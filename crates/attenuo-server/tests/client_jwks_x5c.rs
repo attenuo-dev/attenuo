@@ -1080,11 +1080,19 @@ async fn a_pep_authenticates_with_a_certificate_in_its_set() {
     let a = post!(&c.gateway, "/access/v1/evaluations", batch.clone()).await;
     a.ok("a batch");
     assert_eq!(a.body["evaluations"].as_array().unwrap().len(), 2);
-    let a = post!(&c.stranger, "/access/v1/evaluation", evaluation).await;
+    let a = post!(&c.stranger, "/access/v1/evaluation", evaluation.clone()).await;
     assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
     assert_eq!(a.body["error_description"], FAILED, "{}", a.body);
     let a = post!(&c.stranger, "/access/v1/evaluations", batch).await;
     assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
+    // A batch that names many ids looks up only the entries with the setting.
+    let mut many = evaluation.clone();
+    many["evaluations"] = (0..200)
+        .map(|i| json!({"pep_id": format!("pep-{i}")}))
+        .chain([json!({"pep_id": "gateway"})])
+        .collect();
+    let a = post!(&c.stranger, "/access/v1/evaluations", many).await;
+    assert_ne!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(
         h.keys.hits("/pep"),
         2,

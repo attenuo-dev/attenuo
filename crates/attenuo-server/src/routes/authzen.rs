@@ -1007,8 +1007,10 @@ impl PepKeys {
                     .and_then(Value::as_str)
                     .into_iter()
                     .chain(entries.into_iter().flatten().filter_map(pep_id));
+                // Only the ids of such entries are kept, so `ids` is no longer than the
+                // list, whatever the number of evaluations.
                 for id in named {
-                    if !ids.contains(&id) {
+                    if clients.peps.fetches_certificates_of(id) && !ids.contains(&id) {
                         ids.push(id);
                     }
                 }

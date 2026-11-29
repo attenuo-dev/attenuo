@@ -908,6 +908,13 @@ impl Clients {
         self.list.iter().any(|c| c.remote.is_some())
     }
 
+    /// Whether `id` names an entry whose certificates [`fetch_certificate`](Self::fetch_certificate)
+    /// looks up: one with `jwks_url` and `tls_client_cert_from_jwks`.
+    pub(crate) fn fetches_certificates_of(&self, id: &str) -> bool {
+        self.find(id)
+            .is_some_and(|c| c.cert_from_jwks && c.remote.is_some())
+    }
+
     /// Fetch, on the async side, the key `assertion` will be checked with, when its `sub`
     /// names an entry with `jwks_url`; hand the result to
     /// [`authenticate_with`](Self::authenticate_with). Nothing is fetched for an assertion
@@ -4119,6 +4126,9 @@ mod tests {
             policy(),
         )
         .unwrap();
+        assert!(c.fetches_certificates_of("coder"));
+        assert!(!c.fetches_certificates_of("planner"));
+        assert!(!c.fetches_certificates_of("nobody"));
         let mut f = FetchedKey::none();
         c.fetch_certificate(&mut f, &["coder"], None).await;
         assert!(f.certs.is_empty());
