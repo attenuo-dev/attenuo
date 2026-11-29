@@ -26,6 +26,26 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "ATTENUO_ADMIN_SERVER", value_name = "URL")]
     pub admin_server: Option<String>,
 
+    /// PEM file of the CA certificates to trust for the server's TLS certificate, for a server
+    /// whose certificate comes from a private CA. When set, only these are trusted for
+    /// `--server`, `--admin-server` and `--jwks` URLs, not the public roots built into the
+    /// CLI. Without the flag, `ATTENUO_TLS_CA_CERT` is used (empty counts as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_ca_cert: Option<std::path::PathBuf>,
+
+    /// PEM file of a TLS client certificate to present to the origin of an `https://`
+    /// `--server` (never to an `--admin-server` on another origin), for an agent pinned with
+    /// `tls_client_cert_sha256`. Needs `--tls-client-key`. Without the flag,
+    /// `ATTENUO_TLS_CLIENT_CERT` is used (empty counts as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_client_cert: Option<std::path::PathBuf>,
+
+    /// PEM file of the private key of `--tls-client-cert` (unencrypted). Needs
+    /// `--tls-client-cert`. Without the flag, `ATTENUO_TLS_CLIENT_KEY` is used (empty counts
+    /// as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_client_key: Option<std::path::PathBuf>,
+
     /// Bearer token for `/admin/*` (token root, lease, audit, policy). Without this flag,
     /// `--admin-token-stdin` or `--admin-token-file`, the `ATTENUO_ADMIN_TOKEN` environment
     /// variable is used.
@@ -344,6 +364,20 @@ pub(crate) enum AdminCmd {
     /// The server's token signing key and the retired keys that still verify (`[issuer]`).
     #[command(subcommand)]
     Key(AdminKeyCmd),
+    /// The main listener's TLS certificate (`[server.tls]`).
+    #[command(subcommand)]
+    Tls(AdminTlsCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AdminTlsCmd {
+    /// Ask the server to re-read the certificate and key files of `[server.tls]` (the paths it
+    /// was started with) and use them for new connections without a restart
+    /// (`POST /admin/tls/reload`, role `admin`). Open connections keep the old certificate.
+    /// Prints the SHA-256 of the certificate before and after, and its validity dates. On a
+    /// refusal (a file that cannot be read or used, a key that does not match, a certificate
+    /// that has expired or is not valid yet) the certificate in force is unchanged.
+    Reload,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1230,6 +1264,29 @@ pub(crate) enum AuditCmd {
         /// given, must equal).
         #[arg(long, conflicts_with = "before", requires = "archive")]
         reuse_archive: bool,
+    },
+    /// Shrink the server's SQLite file after a prune, offline, with the server stopped. Talks
+    /// to no server and needs no token. Take a backup first.
+    ///
+    /// A prune frees pages inside the file but the file does not get smaller. This runs
+    /// SQLite's `VACUUM` on the file in place and truncates its write-ahead log, between
+    /// checks. It refuses, and changes nothing, when the file is in use (the server's
+    /// `<db>.lock` is held, or SQLite's exclusive lock cannot be taken within 2 seconds),
+    /// when it is not in WAL mode or is on a network filesystem, when `PRAGMA
+    /// integrity_check` is not `ok`, when the schema version is not the one this
+    /// attenuo reads, when the hash chain does not verify, or when there is not enough free
+    /// space for `VACUUM`'s copy. After `VACUUM` it checks that the integrity check, the schema
+    /// version, the entry count, the chain head, the prune marker, the newest anchor and every
+    /// row of every table are as before. It writes no audit entry. Exits 2 on a refusal, 3
+    /// when the check after `VACUUM` fails or cannot run (restore the backup), 1 on an
+    /// error.
+    Compact {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// Run the checks before `VACUUM` and print what would be freed. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.

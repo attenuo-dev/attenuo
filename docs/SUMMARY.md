@@ -89,6 +89,14 @@
   - [ADR-0015: Audit retention](decisions/0015-audit-retention.md)
   - [ADR-0016: Admin operators](decisions/0016-admin-operators.md)
   - [ADR-0017: Client authentication with private_key_jwt](decisions/0017-private-key-jwt.md)
+  - [ADR-0018: Native TLS listener](decisions/0018-native-tls-listener.md)
+  - [ADR-0019: Self-signed TLS client certificates](decisions/0019-self-signed-tls-client-auth.md)
+  - [ADR-0020: TLS client certificates from a CA](decisions/0020-pki-tls-client-auth.md)
+  - [ADR-0021: TLS client certificates forwarded by a proxy](decisions/0021-forwarded-client-certificates.md)
+  - [ADR-0022: Certificate-bound access tokens](decisions/0022-certificate-bound-tokens.md)
+  - [ADR-0023: Server certificate reload](decisions/0023-server-certificate-reload.md)
+  - [ADR-0024: CRL files for client certificates](decisions/0024-client-certificate-crls.md)
+  - [ADR-0025: ID-JAG bound to a TLS client certificate](decisions/0025-id-jag-certificate-binding.md)
 
 # Research
 
@@ -136,6 +144,7 @@
 - [Numbers](numbers.md)
 - [FAQ](faq.md)
 - [Comparison with alternatives](comparison.md)
+- [Release 0.2.1](release/0.2.1.md)
 - [Release 0.2.0](release/0.2.0.md)
 - [Release 0.1.0](release/0.1.0.md)
 - [Changelog](project/changelog.md)

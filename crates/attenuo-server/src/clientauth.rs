@@ -4,7 +4,7 @@
 //! exchange) and for PEPs at the AuthZEN endpoints (an unsigned body chain with
 //! `[authzen] allow_unsigned_chain`, or diagnostics).
 //!
-//! A client authenticates in exactly one of two ways per request (RFC 6749 §2.3):
+//! A client authenticates in exactly one of four ways per request (RFC 6749 §2.3):
 //!
 //! - **Client secret.** HTTP Basic (RFC 6749 §2.3.1: id and secret form-encoded, then base64)
 //!   or two body fields, never both. Secrets are stored as the lowercase hex SHA-256 of the
@@ -16,9 +16,28 @@
 //!   assertion's `jti` is recorded in the replay store ([`crate::replay::ReplayCache`]) when
 //!   [`Authenticated::commit`] runs, so an assertion authenticates one request, across restarts
 //!   when the store is a database file.
+//! - **`self_signed_tls_client_auth`** (RFC 8705 §2.2). The client presents a certificate in
+//!   the TLS handshake of `[server.tls]` (with `client_certificates = "optional"`) and names
+//!   itself with the id field (`client_id`, `pep_id`), with no secret, no HTTP Basic and no
+//!   assertion. The TLS layer proved that the client holds the certificate's key
+//!   ([`crate::client_cert_verifier`]); here the certificate's SHA-256 thumbprint must be one
+//!   the entry lists in `tls_client_cert_sha256` (compared in constant time, against decoys
+//!   for unknown ids and entries without thumbprints), and the certificate must be usable at
+//!   the request's time ([`ClientCertificate::check_usable`]: its dates, not a CA, `clientAuth`
+//!   when it names extended key usages). A certificate comes only from the connection, never
+//!   from a header. With a secret or an assertion in the request, that credential decides and
+//!   the certificate is ignored.
+//! - **`tls_client_auth`** (RFC 8705 §2.1). The same request shape, but the certificate is
+//!   issued by a CA: it must chain, through the intermediates the client sent, to a CA of the
+//!   entry's `tls_client_ca_pem_path`, be usable for client authentication at the request's
+//!   time, and carry the entry's `tls_client_auth_san_uri` or `tls_client_auth_san_dns`
+//!   ([`crate::client_pki`]). With `tls_client_crl_paths`, no certificate in its path may be
+//!   listed by the entry's CRL files ([`crate::client_crl`]); no OCSP, and nothing is fetched.
 //!
-//! An entry may hold a secret, keys, or both; it can only be authenticated by what it holds.
-//! Sending a secret and an assertion together is `multiple_client_auth`.
+//! An entry may hold a secret, keys and certificate settings, in any mix, except that it
+//! checks certificates one way: `tls_client_cert_sha256` or `tls_client_ca_pem_path`, not
+//! both. It can only be authenticated by what it holds. Sending a secret and an assertion
+//! together is `multiple_client_auth`.
 //!
 //! # Keys from a URL (`jwks_url`)
 //!
@@ -41,6 +60,7 @@
 //! gets the same answer as an unknown client (`client_authentication_failed`, SR-110); the
 //! cause is logged at warn level (`client JWKS unavailable`) once per failed fetch.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -56,6 +76,8 @@ use time::OffsetDateTime;
 
 pub(crate) use attenuo_token::client_assertion::CLIENT_ASSERTION_TYPE;
 
+use crate::client_cert::ClientCertificate;
+use crate::client_pki::Pki;
 use crate::config::{ActorAuth, AgentConfig, CLIENT_ASSERTION_ALGS};
 use crate::error::ApiError;
 use crate::idp::jwks::{FailurePolicy, JwksCache, JwksError};
@@ -110,14 +132,21 @@ pub(crate) enum ClientMethod {
     Secret,
     /// A `private_key_jwt` client assertion.
     PrivateKeyJwt,
+    /// A self-signed TLS client certificate pinned by its thumbprint (RFC 8705 §2.2).
+    SelfSignedTls,
+    /// A TLS client certificate issued by a CA, matched by a name (RFC 8705 §2.1).
+    Tls,
 }
 
 impl ClientMethod {
-    /// `client_secret` or `private_key_jwt`.
+    /// `client_secret`, `private_key_jwt`, `self_signed_tls_client_auth` or
+    /// `tls_client_auth`.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             ClientMethod::Secret => "client_secret",
             ClientMethod::PrivateKeyJwt => "private_key_jwt",
+            ClientMethod::SelfSignedTls => "self_signed_tls_client_auth",
+            ClientMethod::Tls => "tls_client_auth",
         }
     }
 
@@ -126,6 +155,8 @@ impl ClientMethod {
         match self {
             ClientMethod::Secret => "actor_token+client_secret",
             ClientMethod::PrivateKeyJwt => "actor_token+private_key_jwt",
+            ClientMethod::SelfSignedTls => "actor_token+self_signed_tls_client_auth",
+            ClientMethod::Tls => "actor_token+tls_client_auth",
         }
     }
 }
@@ -199,14 +230,20 @@ pub(crate) fn take_client_assertion(
     }
 }
 
-/// Did the request present client credentials of either kind: a secret (HTTP Basic or the
-/// body field) or an assertion?
+/// Did the request present client credentials of any kind: a secret (HTTP Basic or the body
+/// field), an assertion, or a client id (`body_id`) on a connection with a client certificate
+/// (`cert`, from the TLS handshake)?
 pub(crate) fn presented(
     headers: &HeaderMap,
+    body_id: Option<&str>,
     body_secret: Option<&str>,
     assertion: Option<&str>,
+    cert: Option<&ClientCertificate>,
 ) -> Result<bool, ApiError> {
-    Ok(body_secret.is_some() || assertion.is_some() || basic_credentials(headers)?.is_some())
+    Ok(body_secret.is_some()
+        || assertion.is_some()
+        || basic_credentials(headers)?.is_some()
+        || (body_id.is_some() && cert.is_some()))
 }
 
 /// A public key of a client, bound at startup to the one algorithm it verifies.
@@ -241,6 +278,11 @@ pub struct Client {
     /// The SHA-256 (lowercase hex) of the entry's `ca_pem_path` file as it was read, for the
     /// list digest and the changes of a reload.
     ca_pem_sha256: Option<String>,
+    /// The entry's `tls_client_cert_sha256`, decoded; empty when it has none.
+    cert_sha256: Vec<[u8; 32]>,
+    /// The entry's `tls_client_auth` settings: its CA file, read when the list was built, and
+    /// the name its certificate must carry. Never together with `cert_sha256`.
+    pki: Option<Arc<Pki>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -250,6 +292,8 @@ impl std::fmt::Debug for Client {
             .field("secret", &self.secret_sha256.is_some())
             .field("keys", &self.keys.len())
             .field("jwks_url", &self.remote.is_some())
+            .field("certificates", &self.cert_sha256.len())
+            .field("pki", &self.pki)
             .finish()
     }
 }
@@ -263,6 +307,21 @@ impl Client {
     /// Whether the entry has keys for `private_key_jwt`, inline or at a `jwks_url`.
     pub fn has_keys(&self) -> bool {
         !self.keys.is_empty() || self.remote.is_some()
+    }
+
+    /// Whether the entry accepts client certificates (`tls_client_cert_sha256` or
+    /// `tls_client_ca_pem_path`).
+    pub fn has_certificates(&self) -> bool {
+        !self.cert_sha256.is_empty() || self.pki.is_some()
+    }
+
+    /// The key that gives the entry its certificate settings, for a message.
+    fn certificate_key(&self) -> &'static str {
+        if self.pki.is_some() {
+            "tls_client_ca_pem_path"
+        } else {
+            "tls_client_cert_sha256"
+        }
     }
 }
 
@@ -380,10 +439,83 @@ pub struct Clients {
     policy: AssertionPolicy,
     /// [`DECOY_JWKS`], parsed.
     decoys: Vec<ClientKey>,
+    /// The `tls_client_auth` names of the list (URI as written, DNS in lowercase), each to the
+    /// index of its entry in `list`: a certificate that carries the name of another entry is
+    /// refused ([`Clients::authenticate_pki`]).
+    pki_names: HashMap<PkiNameKey, usize>,
+    /// Whether an entry has `tls_client_crl_paths`.
+    has_crls: bool,
+    /// The log of [`Clients::bound_certificate_refusal`].
+    refusal_log: Arc<LogLimit>,
+}
+
+/// How often, at most, [`Clients::bound_certificate_refusal`] logs a refusal, in seconds.
+pub(crate) const BOUND_REFUSAL_LOG_SECS: i64 = 10;
+
+/// At most one log line per [`BOUND_REFUSAL_LOG_SECS`]: the second of the last line, and how
+/// many were left out since.
+#[derive(Debug, Default)]
+struct LogLimit(std::sync::Mutex<(Option<i64>, u64)>);
+
+impl LogLimit {
+    /// Whether a line may be logged at `now` (Unix seconds): with the number left out before
+    /// it, or `None` when this one is left out.
+    fn admit(&self, now: i64) -> Option<u64> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match last.0 {
+            Some(at) if now >= at && now - at < BOUND_REFUSAL_LOG_SECS => {
+                last.1 += 1;
+                None
+            }
+            _ => {
+                let left_out = last.1;
+                *last = (Some(now), 0);
+                Some(left_out)
+            }
+        }
+    }
+}
+
+/// A key of [`Clients::pki_names`]: (`true` for a DNS name, the name).
+type PkiNameKey = (bool, String);
+
+fn pki_name_key(name: &crate::client_pki::SanName) -> PkiNameKey {
+    (
+        matches!(name, crate::client_pki::SanName::Dns(_)),
+        name.value().to_owned(),
+    )
 }
 
 /// Most keys one entry's `jwks` may hold.
 pub(crate) const MAX_CLIENT_KEYS: usize = 8;
+/// Most thumbprints one entry's `tls_client_cert_sha256` may hold, as for keys.
+pub(crate) const MAX_CLIENT_CERTS: usize = 8;
+/// What a presented certificate's thumbprint is compared with in the slots an entry does not
+/// fill, and for an unknown id: every check makes [`MAX_CLIENT_CERTS`] comparisons, so timing
+/// does not tell which ids exist or how many certificates an entry lists. Never a real
+/// thumbprint: its match counts for nothing.
+const DECOY_CERT_SHA256: [u8; 32] = [0; 32];
+/// The answer to a certificate refused by the CRL check (`reason` from
+/// [`crate::client_crl::Status::reason`]).
+fn crl_refusal(reason: &str) -> ApiError {
+    if reason == crate::client_crl::REVOKED_LOG_REASON {
+        invalid_client(
+            "client_certificate_revoked",
+            "the TLS client certificate, or a CA certificate in its path, is revoked by a CRL \
+             of its issuer",
+        )
+    } else {
+        invalid_client(
+            "client_certificate_revocation_unknown",
+            "the revocation status of the TLS client certificate is unknown: the CRL of a CA \
+             in its path is stale (its nextUpdate has passed) or missing",
+        )
+    }
+}
+
+/// The `detail` of every refused client certificate (SR-110).
+const CERT_REFUSED: &str = "unknown client, or the TLS client certificate is not one the client's \
+                            entry accepts";
 /// Smallest RSA modulus accepted in a client's `jwks`, in bytes (2048 bits).
 const MIN_RSA_MODULUS_BYTES: usize = 256;
 /// Longest `jti` accepted in a client assertion, in bytes.
@@ -406,7 +538,13 @@ impl Clients {
     ///
     /// As [`Clients::from_config`].
     pub fn agents(entries: &[AgentConfig], policy: AssertionPolicy) -> anyhow::Result<Self> {
-        Self::from_config(ClientKind::Agent, entries, policy)
+        Self::from_config(
+            ClientKind::Agent,
+            entries,
+            policy,
+            &mut Vec::new(),
+            &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
+        )
     }
 
     /// Validate the `[[peps]]` entries.
@@ -415,22 +553,37 @@ impl Clients {
     ///
     /// As [`Clients::from_config`].
     pub fn peps(entries: &[AgentConfig], policy: AssertionPolicy) -> anyhow::Result<Self> {
-        Self::from_config(ClientKind::Pep, entries, policy)
+        Self::from_config(
+            ClientKind::Pep,
+            entries,
+            policy,
+            &mut Vec::new(),
+            &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
+        )
     }
 
     /// Validate a list at startup: ids non-empty and unique; at least one of
-    /// `secret_sha256` (64 hex characters) and keys, either `jwks` (see
-    /// [`parse_client_jwks`]) or `jwks_url` (see [`remote_keys`]), not both.
+    /// `secret_sha256` (64 hex characters), keys, either `jwks` (see
+    /// [`parse_client_jwks`]) or `jwks_url` (see [`remote_keys`]), not both, and
+    /// certificate settings, either `tls_client_cert_sha256` (see [`client_cert_pins`]) or
+    /// `tls_client_ca_pem_path` with one name (see [`client_pki_settings`]), not both; no
+    /// thumbprint and no name on two entries. A CA file is read once per path: `ca_files`
+    /// holds the files already read, by path, and is shared by the agents and PEPs of one
+    /// start or reload, so both lists see the same bytes. CRL files likewise, in `crls`, which
+    /// also holds the time the CRLs are checked at ([`crate::client_crl`]).
     pub(crate) fn from_config(
         kind: ClientKind,
         entries: &[AgentConfig],
         policy: AssertionPolicy,
+        ca_files: &mut crate::client_pki::CaFiles,
+        crls: &mut crate::client_crl::Loading,
     ) -> anyhow::Result<Self> {
         let section = kind.section();
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
         // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
         // when there is one.
         let mut shared_client: Option<reqwest::Client> = None;
+        let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         for a in entries {
             if a.id.is_empty() {
                 anyhow::bail!("{section}: id must not be empty");
@@ -460,11 +613,46 @@ impl Clients {
                 Some((cache, ca)) => (Some(Arc::new(cache)), ca),
                 None => (None, None),
             };
-            if secret_sha256.is_none() && keys.is_empty() && remote.is_none() {
+            let cert_sha256 = client_cert_pins(section, a)?;
+            let pki = client_pki_settings(section, a, ca_files, crls)?.map(Arc::new);
+            if secret_sha256.is_none()
+                && keys.is_empty()
+                && remote.is_none()
+                && cert_sha256.is_empty()
+                && pki.is_none()
+            {
                 anyhow::bail!(
-                    "{section} `{}`: set secret_sha256, jwks or jwks_url (private_key_jwt), or a \
-                     secret and keys",
+                    "{section} `{}`: set secret_sha256, jwks or jwks_url (private_key_jwt), or \
+                     tls_client_cert_sha256 or tls_client_ca_pem_path (a TLS client \
+                     certificate); several may be set together",
                     a.id
+                );
+            }
+            // One name, one client: a certificate from a shared CA would otherwise
+            // authenticate both entries.
+            if let Some(p) = &pki {
+                if let Some(&other) = pki_names.get(&pki_name_key(&p.name)) {
+                    anyhow::bail!(
+                        "{section} `{}`: its {} is also the name of `{}`; one certificate name \
+                         may authenticate only one client",
+                        a.id,
+                        p.name.key(),
+                        list[other].id
+                    );
+                }
+                pki_names.insert(pki_name_key(&p.name), list.len());
+            }
+            // One certificate, one client: the certificate alone would otherwise not say
+            // which entry it stands for.
+            if let Some(other) = list
+                .iter()
+                .find(|b| b.cert_sha256.iter().any(|p| cert_sha256.contains(p)))
+            {
+                anyhow::bail!(
+                    "{section} `{}`: a tls_client_cert_sha256 value is also listed by `{}`; one \
+                     certificate may authenticate only one client",
+                    a.id,
+                    other.id
                 );
             }
             list.push(Client {
@@ -473,15 +661,23 @@ impl Clients {
                 keys,
                 remote,
                 ca_pem_sha256,
+                cert_sha256,
+                pki,
             });
         }
         let decoys = parse_client_jwks(DECOY_JWKS)
             .map_err(|e| anyhow::anyhow!("the decoy client keys do not parse: {e}"))?;
+        let has_crls = list
+            .iter()
+            .any(|c| c.pki.as_ref().is_some_and(|p| p.crls.is_some()));
         Ok(Self {
             kind,
             list,
             policy,
             decoys,
+            pki_names,
+            has_crls,
+            refusal_log: Arc::default(),
         })
     }
 
@@ -502,6 +698,81 @@ impl Clients {
 
     fn find(&self, id: &str) -> Option<&Client> {
         self.list.iter().find(|c| c.id == id)
+    }
+
+    /// The CRLs of each entry that has `tls_client_crl_paths`.
+    pub(crate) fn crl_sets(&self) -> impl Iterator<Item = &crate::client_crl::CrlSet> + Clone {
+        self.list
+            .iter()
+            .filter_map(|c| c.pki.as_ref().and_then(|p| p.crls.as_deref()))
+    }
+
+    /// The revocation check of a token bound to a certificate (`cnf.x5t#S256`) whose
+    /// thumbprint matched the request's certificate `cert` ([`crate::cert_binding`]): for each
+    /// agent of the token's `chain`, last hop first, whose entry in this list has
+    /// `tls_client_auth` with `tls_client_crl_paths` and whose name the certificate carries
+    /// ([`crate::client_pki::carries_name`]), the whole check of that entry runs again
+    /// ([`crate::client_pki::verify`]: path, dates, CRLs, name; from the connection's cache
+    /// while it holds). The reason of the first refusal, if any.
+    ///
+    /// Entries are found by the token's agents, then kept only when the certificate is that
+    /// agent's: it carries the entry's `tls_client_auth_san_uri` or `tls_client_auth_san_dns`.
+    /// An entry may also accept a secret or a key, and a hop that authenticated so may have
+    /// used another agent's certificate on its connection (the actor of an exchange shows the
+    /// subject's certificate): that entry does not decide on a certificate that is not its own.
+    /// The name test reads the certificate only, and a revocation never changes its names, so
+    /// a certificate checked once by an entry is checked by it on every request. When no
+    /// agent's entry carries the certificate's name (the entry was removed, has no CRLs, or
+    /// its name rule changed), nothing is checked here: the thumbprint decides, as without
+    /// CRLs. `cert` is `None` only when the caller could not hand the certificate over:
+    /// refused (`certificate_not_shown`) when an agent's entry has CRLs.
+    ///
+    /// A refusal is logged at info level, at most once per [`BOUND_REFUSAL_LOG_SECS`] for the
+    /// list, with the number of refusals left out of the log since.
+    pub(crate) fn bound_certificate_refusal(
+        &self,
+        chain: &attenuo_core::DelegationChain,
+        cert: Option<&ClientCertificate>,
+        now: OffsetDateTime,
+    ) -> Option<&'static str> {
+        if !self.has_crls {
+            return None;
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(chain.hops.len());
+        for hop in chain.hops.iter().rev() {
+            let id = hop.agent.0.as_str();
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let Some(client) = self.find(id) else {
+                continue;
+            };
+            let Some(pki) = client.pki.as_ref().filter(|p| p.crls.is_some()) else {
+                continue;
+            };
+            let reason = match cert {
+                None => "certificate_not_shown",
+                // Not this agent's certificate.
+                Some(cert) if !crate::client_pki::carries_name(pki, cert) => continue,
+                Some(cert) => match crate::client_pki::verify(pki, cert, now) {
+                    Ok(()) => continue,
+                    Err(why) => why.reason,
+                },
+            };
+            if let Some(suppressed) = self.refusal_log.admit(now.unix_timestamp()) {
+                tracing::info!(
+                    reason,
+                    client = ?client.id,
+                    x5t_s256 = %cert.map(ClientCertificate::x5t_s256).unwrap_or_default(),
+                    source = cert.map_or("none", |c| c.source().as_str()),
+                    suppressed,
+                    "certificate-bound token refused: its certificate fails its entry's check"
+                );
+            }
+            return Some(reason);
+        }
+        None
     }
 
     /// The SHA-256 of the `ca_pem_path` file of entry `id`, as it was read when the list was
@@ -596,6 +867,7 @@ impl Clients {
         body_id: Option<&str>,
         body_secret: Option<&str>,
         assertion: Option<&str>,
+        cert: Option<&ClientCertificate>,
         now: OffsetDateTime,
     ) -> Result<Authenticated, ApiError> {
         self.authenticate_with(
@@ -604,13 +876,17 @@ impl Clients {
             body_secret,
             assertion,
             &FetchedKey::none(),
+            cert,
             now,
         )
     }
 
     /// [`authenticate`](Self::authenticate) with the key [`fetch_key`](Self::fetch_key)
     /// fetched for `assertion`. Without it, an assertion of an entry with `jwks_url` is
-    /// refused.
+    /// refused. `cert` is the client certificate of the request's TLS connection, as the
+    /// accept loop attached it ([`ClientCertificate`]); it authenticates only a request that
+    /// carries no other credential and names the client in the id field.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn authenticate_with(
         &self,
         headers: &HeaderMap,
@@ -618,11 +894,19 @@ impl Clients {
         body_secret: Option<&str>,
         assertion: Option<&str>,
         fetched: &FetchedKey,
+        cert: Option<&ClientCertificate>,
         now: OffsetDateTime,
     ) -> Result<Authenticated, ApiError> {
         let kind = self.kind;
         let (id_field, secret_field) = kind.fields();
         let basic = basic_credentials(headers)?;
+        if cert.is_some() && (assertion.is_some() || basic.is_some() || body_secret.is_some()) {
+            tracing::debug!(
+                list = kind.section(),
+                "the request carries a client credential: its TLS client certificate is not used \
+                 to authenticate it"
+            );
+        }
         if let Some(assertion) = assertion {
             if basic.is_some() || body_secret.is_some() {
                 return Err(invalid_request(
@@ -641,6 +925,7 @@ impl Clients {
                 id: v.client,
                 method: ClientMethod::PrivateKeyJwt,
                 replay: Some((v.replay_key, v.replay_until)),
+                client_cert: None,
             });
         }
         let (id, secret) = match (basic, body_secret) {
@@ -669,13 +954,16 @@ impl Clients {
                 }
             },
             (None, None) => {
+                if let (Some(id), Some(cert)) = (body_id, cert) {
+                    return self.authenticate_certificate(id, cert, now);
+                }
                 return Err(invalid_client(
                     "client_auth_missing",
                     format!(
                         "client authentication is required (HTTP Basic, {id_field} and \
                          {secret_field}, or client_assertion)"
                     ),
-                ))
+                ));
             }
         };
         if self.is_empty() {
@@ -697,11 +985,154 @@ impl Clients {
                 id: a.id.clone(),
                 method: ClientMethod::Secret,
                 replay: None,
+                client_cert: None,
             }),
             _ => Err(invalid_client(
                 "client_authentication_failed",
                 "unknown client or wrong secret",
             )),
+        }
+    }
+
+    /// Authenticate client `id` by the TLS client certificate `cert` (RFC 8705 §2.2): its
+    /// thumbprint is one of the entry's `tls_client_cert_sha256`, and it is usable at `now`
+    /// ([`ClientCertificate::check_usable`]). The certificate's own check runs first, whatever
+    /// `id` names, and the thumbprint is compared with [`MAX_CLIENT_CERTS`] values in constant
+    /// time (the entry's, then [`DECOY_CERT_SHA256`]), so the work does not depend on the id.
+    /// Every refusal is the same answer, `client_authentication_failed` with the same
+    /// `detail`; the reason (`unknown_client`, `no_certificate_settings`,
+    /// `thumbprint_mismatch`, `certificate_expired`, `certificate_not_yet_valid`,
+    /// `certificate_not_usable`) goes to the debug log only (SR-110).
+    ///
+    /// An entry with `tls_client_ca_pem_path` is checked by
+    /// [`authenticate_pki`](Self::authenticate_pki) instead. That check takes longer than a
+    /// refusal here, so timing can tell an id with CA settings from other ids; ids are not
+    /// secret, and the answer is the same.
+    fn authenticate_certificate(
+        &self,
+        id: &str,
+        cert: &ClientCertificate,
+        now: OffsetDateTime,
+    ) -> Result<Authenticated, ApiError> {
+        if self.is_empty() {
+            return Err(invalid_client(
+                self.kind.none_configured(),
+                format!("no {} are configured", self.kind.section()),
+            ));
+        }
+        let known = self.find(id);
+        if let Some((c, pki)) = known.and_then(|c| c.pki.as_ref().map(|p| (c, p))) {
+            return self.authenticate_pki(c, pki, cert, now);
+        }
+        let usable = cert.check_usable(now);
+        let pins = known.map_or(&[][..], |c| c.cert_sha256.as_slice());
+        let mut matched = false;
+        for i in 0..MAX_CLIENT_CERTS {
+            let (pin, real) = match pins.get(i) {
+                Some(p) => (p, true),
+                None => (&DECOY_CERT_SHA256, false),
+            };
+            matched |= constant_time_eq(pin, cert.sha256()) & real;
+        }
+        let refused = match (known, usable) {
+            (None, _) => Some("unknown_client"),
+            (Some(c), _) if c.cert_sha256.is_empty() => Some("no_certificate_settings"),
+            (Some(_), _) if !matched => Some("thumbprint_mismatch"),
+            (Some(_), Err(why)) => Some(why.reason()),
+            (Some(_), Ok(())) => None,
+        };
+        match (refused, known) {
+            (None, Some(c)) => Ok(Authenticated {
+                id: c.id.clone(),
+                method: ClientMethod::SelfSignedTls,
+                replay: None,
+                client_cert: Some(cert.clone()),
+            }),
+            (why, _) => {
+                tracing::debug!(
+                    reason = why.unwrap_or("unknown_client"),
+                    client = ?id,
+                    list = self.kind.section(),
+                    x5t_s256 = %cert.x5t_s256(),
+                    source = cert.source().as_str(),
+                    "TLS client certificate refused"
+                );
+                Err(invalid_client("client_authentication_failed", CERT_REFUSED))
+            }
+        }
+    }
+
+    /// Authenticate entry `c` by the TLS client certificate `cert` issued by one of its CAs
+    /// (RFC 8705 §2.1, [`crate::client_pki::verify`]). A refusal is the answer of every other
+    /// refused certificate; the reason (`too_many_intermediates`, `certificate_not_usable`,
+    /// `certificate_expired`, `certificate_not_yet_valid`, `chain_invalid`, `uri_san_count`,
+    /// `san_mismatch`, `certificate_names_several_clients`) and the certificate's names,
+    /// escaped, go to the debug log only (SR-110, SR-18).
+    ///
+    /// A certificate whose path and name are good is still refused when it also carries the
+    /// `tls_client_auth_san_uri` or `tls_client_auth_san_dns` of another entry of this list:
+    /// one certificate never authenticates two clients of a list. (An agent and a PEP may
+    /// share a name: they are told apart by the endpoint.) The work is one lookup per name of
+    /// the certificate.
+    fn authenticate_pki(
+        &self,
+        c: &Client,
+        pki: &Pki,
+        cert: &ClientCertificate,
+        now: OffsetDateTime,
+    ) -> Result<Authenticated, ApiError> {
+        let outcome = crate::client_pki::verify(pki, cert, now).and_then(|()| {
+            let names = crate::client_pki::names(cert);
+            let keys = names
+                .uris
+                .iter()
+                .map(|n| (false, n))
+                .chain(names.dns.iter().map(|n| (true, n)));
+            for (dns, name) in keys {
+                if let Some(&i) = self.pki_names.get(&(dns, name.clone())) {
+                    if self.list[i].id != c.id {
+                        return Err(crate::client_pki::Refused {
+                            reason: "certificate_names_several_clients",
+                            names: vec![format!("{} is the name of {:?}", name, self.list[i].id)],
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => Ok(Authenticated {
+                id: c.id.clone(),
+                method: ClientMethod::Tls,
+                replay: None,
+                client_cert: Some(cert.clone()),
+            }),
+            // Told apart only for a certificate whose path and name are this entry's
+            // (`crate::client_pki::verify`): the caller holds the key of this client's
+            // certificate, so the answer tells it nothing about other clients.
+            Err(why) if crate::client_crl::revocation_reason(why.reason) => {
+                tracing::info!(
+                    reason = why.reason,
+                    client = ?c.id,
+                    list = self.kind.section(),
+                    x5t_s256 = %cert.x5t_s256(),
+                    source = cert.source().as_str(),
+                    "TLS client certificate refused by its CRLs"
+                );
+                Err(crl_refusal(why.reason))
+            }
+            Err(why) => {
+                tracing::debug!(
+                    reason = why.reason,
+                    client = ?c.id,
+                    list = self.kind.section(),
+                    x5t_s256 = %cert.x5t_s256(),
+                    source = cert.source().as_str(),
+                    names = ?why.names,
+                    "TLS client certificate refused"
+                );
+                Err(invalid_client("client_authentication_failed", CERT_REFUSED))
+            }
         }
     }
 
@@ -833,6 +1264,159 @@ impl Clients {
     }
 }
 
+/// The entry's `tls_client_cert_sha256`, decoded: 1 to [`MAX_CLIENT_CERTS`] values, each
+/// exactly 64 lowercase hex characters (the SHA-256 of a certificate's DER bytes, as
+/// `secret_sha256` writes a digest), none listed twice. Empty when the entry has none. A
+/// refusal names the entry and the problem, never a value.
+fn client_cert_pins(section: &str, a: &AgentConfig) -> anyhow::Result<Vec<[u8; 32]>> {
+    let Some(values) = &a.tls_client_cert_sha256 else {
+        return Ok(Vec::new());
+    };
+    let fail = |msg: String| anyhow::anyhow!("{section} `{}`: tls_client_cert_sha256 {msg}", a.id);
+    if values.is_empty() || values.len() > MAX_CLIENT_CERTS {
+        return Err(fail(format!(
+            "must list 1 to {MAX_CLIENT_CERTS} certificate thumbprints, not {}",
+            values.len()
+        )));
+    }
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(values.len());
+    for (i, v) in values.iter().enumerate() {
+        let lower_hex = v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let decoded = lower_hex
+            .then(|| hex::decode(v).ok())
+            .flatten()
+            .and_then(|d| <[u8; 32]>::try_from(d).ok());
+        let Some(pin) = decoded else {
+            return Err(fail(format!(
+                "value {}: must be 64 lowercase hex characters, the SHA-256 of the certificate's \
+                 DER bytes (openssl x509 -in cert.pem -outform DER | openssl dgst -sha256)",
+                i + 1
+            )));
+        };
+        if out.contains(&pin) {
+            return Err(fail(format!(
+                "value {}: lists the same thumbprint twice",
+                i + 1
+            )));
+        }
+        out.push(pin);
+    }
+    Ok(out)
+}
+
+/// The entry's `tls_client_auth` settings: `None` when it has none of
+/// `tls_client_ca_pem_path`, `tls_client_auth_san_uri` and `tls_client_auth_san_dns`.
+/// Otherwise the CA file and exactly one name are required ([`crate::client_pki::san_uri`],
+/// [`crate::client_pki::san_dns`], [`crate::client_pki::read_ca_file`]), and
+/// `tls_client_cert_sha256` is refused next to them. `ca_files` holds the files already read
+/// for this start or reload, by path, so each is read once. A refusal names the entry, the key
+/// and the problem, never a name's value or the file's content.
+fn client_pki_settings(
+    section: &str,
+    a: &AgentConfig,
+    ca_files: &mut crate::client_pki::CaFiles,
+    crls: &mut crate::client_crl::Loading,
+) -> anyhow::Result<Option<Pki>> {
+    let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
+    let crl_keys = a.tls_client_crl_paths.is_some()
+        || a.tls_client_crl_issuer_pem_path.is_some()
+        || a.tls_client_crl_stale.is_some()
+        || a.tls_client_crl_missing.is_some();
+    if crl_keys && a.tls_client_crl_paths.is_none() {
+        return Err(fail(
+            "tls_client_crl_issuer_pem_path, tls_client_crl_stale and tls_client_crl_missing \
+             need tls_client_crl_paths"
+                .into(),
+        ));
+    }
+    if crl_keys && a.tls_client_ca_pem_path.is_none() {
+        return Err(fail(
+            "tls_client_crl_paths needs tls_client_ca_pem_path: CRLs apply to certificates \
+             from a CA, never to pinned ones (tls_client_cert_sha256)"
+                .into(),
+        ));
+    }
+    let name = match (&a.tls_client_auth_san_uri, &a.tls_client_auth_san_dns) {
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(fail(
+                "set tls_client_auth_san_uri or tls_client_auth_san_dns, not both: a client \
+                 certificate is matched by one name"
+                    .into(),
+            ))
+        }
+        (Some(uri), None) => Some(
+            crate::client_pki::san_uri(uri)
+                .map_err(|e| fail(format!("tls_client_auth_san_uri {e}")))?,
+        ),
+        (None, Some(dns)) => Some(
+            crate::client_pki::san_dns(dns)
+                .map_err(|e| fail(format!("tls_client_auth_san_dns {e}")))?,
+        ),
+    };
+    let (path, name) = match (&a.tls_client_ca_pem_path, name) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => {
+            return Err(fail(
+                "tls_client_ca_pem_path needs tls_client_auth_san_uri or \
+                 tls_client_auth_san_dns: the name the client's certificate must carry"
+                    .into(),
+            ))
+        }
+        (None, Some(name)) => {
+            return Err(fail(format!(
+                "{} needs tls_client_ca_pem_path: the CA certificates that issue the client's \
+                 certificate",
+                name.key()
+            )))
+        }
+        (Some(path), Some(name)) => (path, name),
+    };
+    if a.tls_client_cert_sha256.is_some() {
+        return Err(fail(
+            "set tls_client_cert_sha256 (a self-signed certificate) or tls_client_ca_pem_path \
+             (certificates from a CA), not both: an entry checks client certificates one way"
+                .into(),
+        ));
+    }
+    let ca = match ca_files.iter().find(|(p, _)| p == path) {
+        Some((_, ca)) => ca.clone(),
+        None => {
+            let ca = crate::client_pki::read_ca_file(path).map_err(|e| {
+                fail(format!(
+                    "tls_client_ca_pem_path {:?}: {e}",
+                    path.display().to_string()
+                ))
+            })?;
+            let ca = Arc::new(ca);
+            ca_files.push((path.clone(), ca.clone()));
+            ca
+        }
+    };
+    let crls = match &a.tls_client_crl_paths {
+        None => None,
+        Some(paths) => Some(Arc::new(
+            crate::client_crl::load(
+                &crate::client_crl::Settings {
+                    paths,
+                    issuers: a.tls_client_crl_issuer_pem_path.as_deref(),
+                    stale: a.tls_client_crl_stale,
+                    missing: a.tls_client_crl_missing,
+                },
+                &ca,
+                crls,
+            )
+            .map_err(fail)?,
+        )),
+    };
+    Ok(Some(Pki {
+        ca_path: path.clone(),
+        ca,
+        name,
+        crls,
+    }))
+}
+
 /// The key cache of an entry with `jwks_url`, checked as the `[[idps]]` key URLs are: the
 /// URL is `https://` (plain `http://` only to a loopback host), `jwks_ttl_seconds` is
 /// positive, and `ca_pem_path` names a readable PEM file of CA certificates. `jwks_url` and
@@ -928,12 +1512,19 @@ pub struct ClientChanges {
     pub added: Vec<String>,
     /// Ids in the old list and not in the new one: their credentials stop working.
     pub removed: Vec<String>,
-    /// Ids in both whose `secret_sha256`, `jwks`, `jwks_url`, `jwks_ttl_seconds` or
-    /// `ca_pem_path` differs, or whose `ca_pem_path` file holds other bytes.
+    /// Ids in both whose `secret_sha256`, `jwks`, `jwks_url`, `jwks_ttl_seconds`,
+    /// `ca_pem_path`, `tls_client_cert_sha256` (as a set), `tls_client_ca_pem_path` or
+    /// certificate name differs, or whose `ca_pem_path` or `tls_client_ca_pem_path` file
+    /// holds other bytes.
     pub changed: Vec<String>,
 }
 
 impl ClientSets {
+    /// The CRLs of every entry of both lists.
+    pub(crate) fn crl_sets(&self) -> impl Iterator<Item = &crate::client_crl::CrlSet> + Clone {
+        self.agents.crl_sets().chain(self.peps.crl_sets())
+    }
+
     /// The [`list_sha256`] of `[[agents]]` and of `[[peps]]`.
     pub fn sha256(&self) -> (&str, &str) {
         (&self.agents_sha256, &self.peps_sha256)
@@ -957,7 +1548,10 @@ impl ClientSets {
 /// The changes from `old` to `new` (each the entries and the list built from them), each list
 /// sorted. A digest is compared without regard to case and a `jwks` as JSON, so rewriting the
 /// same value differently is not a change. The settings of a `jwks_url` are compared as
-/// [`remote_row`] gives them, so a new content of the `ca_pem_path` file is a change.
+/// [`remote_row`] gives them, so a new content of the `ca_pem_path` file is a change. The
+/// thumbprints of `tls_client_cert_sha256` are compared as a set ([`cert_row`]), so a new order
+/// is not a change. The `tls_client_auth` settings are compared as [`pki_row`] gives them, so
+/// a new content of the `tls_client_ca_pem_path` file is a change.
 fn entry_changes(
     (old, old_built): (&[AgentConfig], &Clients),
     (new, new_built): (&[AgentConfig], &Clients),
@@ -975,7 +1569,9 @@ fn entry_changes(
             Some(o)
                 if digest(o) != digest(n)
                     || keys(o) != keys(n)
-                    || remote_row(o, old_built) != remote_row(n, new_built) =>
+                    || remote_row(o, old_built) != remote_row(n, new_built)
+                    || cert_row(o) != cert_row(n)
+                    || pki_row(o, old_built) != pki_row(n, new_built) =>
             {
                 out.changed.push(n.id.clone());
             }
@@ -1011,6 +1607,10 @@ pub(crate) struct ClientRules {
     /// table.
     actor_trust: Vec<Option<Vec<String>>>,
     allow_unsigned_chain: bool,
+    /// `[server.tls] client_certificates = "optional"` (the listener asks for client
+    /// certificates) or `[server.forwarded_client_cert]` (a proxy forwards them), so
+    /// `tls_client_cert_sha256` and `tls_client_ca_pem_path` can be used.
+    client_certificates: bool,
 }
 
 /// An id as it is written into a warning or a refusal: escaped, so that one with a newline or
@@ -1042,6 +1642,7 @@ impl ClientRules {
                 })
                 .collect(),
             allow_unsigned_chain: config.authzen.allow_unsigned_chain,
+            client_certificates: config.server.takes_client_certificates(),
         }
     }
 
@@ -1053,17 +1654,54 @@ impl ClientRules {
     ///
     /// # Errors
     ///
-    /// As [`crate::config::check_reserved_client_ids`] and [`Clients::from_config`], and when
-    /// `[authzen] allow_unsigned_chain = true` and `peps` is empty. The message is the one
-    /// startup fails with.
+    /// As [`crate::config::check_reserved_client_ids`] and [`Clients::from_config`], when
+    /// `[authzen] allow_unsigned_chain = true` and `peps` is empty, and when an entry has
+    /// `tls_client_cert_sha256` or `tls_client_ca_pem_path` while no listener takes a client
+    /// certificate (no `[server.tls]` with `client_certificates = "optional"`, and no
+    /// `[server.forwarded_client_cert]`): such a setting could never be used. The message is
+    /// the one startup fails with.
     pub(crate) fn check(
         &self,
         agents: &[AgentConfig],
         peps: &[AgentConfig],
+        now: OffsetDateTime,
     ) -> anyhow::Result<(ClientSets, Vec<String>)> {
         crate::config::check_reserved_client_ids(agents, peps)?;
-        let agent_list = Clients::agents(agents, self.policy.clone())?;
-        let pep_list = Clients::peps(peps, self.policy.clone())?;
+        // One read of each CA file and each CRL file for both lists.
+        let mut ca_files = Vec::new();
+        let mut crls = crate::client_crl::Loading::new(now);
+        let agent_list = Clients::from_config(
+            ClientKind::Agent,
+            agents,
+            self.policy.clone(),
+            &mut ca_files,
+            &mut crls,
+        )?;
+        let pep_list = Clients::from_config(
+            ClientKind::Pep,
+            peps,
+            self.policy.clone(),
+            &mut ca_files,
+            &mut crls,
+        )?;
+        drop(crls);
+        crate::client_crl::check_consistent(agent_list.crl_sets().chain(pep_list.crl_sets()))
+            .map_err(|e| anyhow::anyhow!("[[agents]] and [[peps]]: {e}"))?;
+        if !self.client_certificates {
+            for list in [&agent_list, &pep_list] {
+                if let Some(c) = list.iter().find(|c| c.has_certificates()) {
+                    anyhow::bail!(
+                        "{} `{}`: {} needs [server.tls] with client_certificates = \
+                         \"optional\", or [server.forwarded_client_cert]; without either the \
+                         server takes no client certificate, so this entry's certificates \
+                         could never be used",
+                        list.kind.section(),
+                        c.id,
+                        c.certificate_key()
+                    );
+                }
+            }
+        }
         let mut warnings = Vec::new();
         for (issuer, client_ids) in &self.idps {
             for agent in agent_list.iter().filter(|a| !client_ids.contains(&a.id)) {
@@ -1080,6 +1718,16 @@ impl ClientRules {
             warnings.push(
                 "[[agents]] entries have keys (jwks or jwks_url) but [token] actor_auth = \
                  \"actor_token\": client assertions, like client secrets, are refused"
+                    .into(),
+            );
+        }
+        if self.actor_auth == ActorAuth::ActorToken
+            && agent_list.iter().any(Client::has_certificates)
+        {
+            warnings.push(
+                "[[agents]] entries have tls_client_cert_sha256 or tls_client_ca_pem_path but \
+                 [token] actor_auth = \"actor_token\": TLS client certificates, like client \
+                 secrets, are refused at POST /token"
                     .into(),
             );
         }
@@ -1157,8 +1805,12 @@ impl ClientRules {
 /// (base64url) of the entry's `jwks` keys. An entry with `jwks_url` has four more members,
 /// [`remote_row`]: `[id, secret_sha256, [], jwks_url, jwks_ttl_seconds, ca_pem_path,
 /// ca_pem_sha256]`; an entry without one keeps three, so a list without `jwks_url` has the
-/// digest it had before the setting existed. The keys at a URL are not in it: they change
-/// without a reload. `built` is the list as built from `entries`, which holds the digest of
+/// digest it had before the setting existed. An entry with `tls_client_cert_sha256` has one
+/// more member after those, [`cert_row`]: `{"tls_client_cert_sha256": [sorted thumbprints]}`;
+/// an entry without it has none, so a list without certificates keeps its digest too. An
+/// entry with `tls_client_ca_pem_path` has one more member instead, [`pki_row`]; an entry
+/// without it has none, so lists without it keep their digest as well. The keys
+/// at a URL are not in it: they change without a reload. `built` is the list as built from `entries`, which holds the digest of
 /// each `ca_pem_path` file as it was read. Recorded in the reload's audit record, so that a
 /// config file can be shown to hold the lists that were put in force; no secret or key
 /// material goes into it beyond digests and thumbprints.
@@ -1184,6 +1836,8 @@ pub(crate) fn list_sha256(entries: &[AgentConfig], built: &Clients) -> String {
                 Value::from(thumbprints),
             ];
             row.extend(remote_row(a, built).into_iter().flatten());
+            row.extend(cert_row(a));
+            row.extend(pki_row(a, built));
             Value::Array(row)
         })
         .collect();
@@ -1210,6 +1864,42 @@ fn remote_row(a: &AgentConfig, built: &Clients) -> Option<[Value; 4]> {
             .ca_pem_sha256(&a.id)
             .map_or(Value::Null, |d| Value::from(d.to_owned())),
     ])
+}
+
+/// The certificate settings of an entry, `None` without `tls_client_cert_sha256`: the object
+/// `{"tls_client_cert_sha256": [...]}` with the thumbprints sorted, as written (the list check
+/// accepts lowercase hex only).
+fn cert_row(a: &AgentConfig) -> Option<Value> {
+    let mut pins = a.tls_client_cert_sha256.clone()?;
+    pins.sort();
+    Some(serde_json::json!({ "tls_client_cert_sha256": pins }))
+}
+
+/// The `tls_client_auth` settings of an entry, `None` without them: the object
+/// `{"tls_client_ca_pem_path": <path as written>, "tls_client_ca_pem_sha256": <the lowercase
+/// hex SHA-256 of the file's bytes as built read them>, <name key>: <name>}`, where the name
+/// key is `tls_client_auth_san_uri` (the URI as written) or `tls_client_auth_san_dns` (the
+/// name in lowercase).
+fn pki_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
+    let pki = built.find(&a.id)?.pki.as_ref()?;
+    let mut row = Map::new();
+    row.insert(
+        "tls_client_ca_pem_path".into(),
+        Value::from(pki.ca_path.display().to_string()),
+    );
+    row.insert(
+        "tls_client_ca_pem_sha256".into(),
+        Value::from(pki.ca.sha256().to_owned()),
+    );
+    row.insert(
+        pki.name.key().into(),
+        Value::from(pki.name.value().to_owned()),
+    );
+    // Only for an entry with CRLs, so lists without them keep their digest.
+    if let Some(crls) = &pki.crls {
+        row.insert("tls_client_crls".into(), crls.row());
+    }
+    Some(Value::Object(row))
 }
 
 /// The RFC 7638 SHA-256 thumbprint (base64url) of a public JWK: the required members of its
@@ -1320,6 +2010,9 @@ pub(crate) struct Authenticated {
     id: String,
     method: ClientMethod,
     replay: Option<(String, i64)>,
+    /// The TLS client certificate that authenticated the client, for
+    /// [`ClientMethod::SelfSignedTls`] only.
+    client_cert: Option<ClientCertificate>,
 }
 
 impl Authenticated {
@@ -1331,6 +2024,20 @@ impl Authenticated {
     /// How the client authenticated.
     pub(crate) fn method(&self) -> ClientMethod {
         self.method
+    }
+
+    /// The TLS client certificate that authenticated the client; `None` for any other method.
+    pub(crate) fn client_cert(&self) -> Option<&ClientCertificate> {
+        self.client_cert.as_ref()
+    }
+
+    /// For a client authenticated by its TLS client certificate, the `client_cert` member of
+    /// the audit record's arguments ([`ClientCertificate::audit_value`]); `None` otherwise, so
+    /// the records of other requests digest as before.
+    pub(crate) fn client_cert_audit(&self) -> Option<Value> {
+        self.client_cert
+            .as_ref()
+            .map(ClientCertificate::audit_value)
     }
 
     /// For an agent at `POST /token`, the refusals that come before any work and leave the
@@ -1362,6 +2069,11 @@ impl Authenticated {
         Ok(())
     }
 
+    /// The replay-store key of the client's assertion; `None` for any other method.
+    pub(crate) fn replay_key(&self) -> Option<&str> {
+        self.replay.as_ref().map(|(key, _)| key.as_str())
+    }
+
     /// Record the assertion's `jti` as used (nothing for a secret) and return the client id.
     /// A store write: call it on the blocking pool.
     ///
@@ -1382,6 +2094,38 @@ impl Authenticated {
             })?;
         }
         Ok(self.id)
+    }
+}
+
+/// The answer to a request of an authenticated client refused before
+/// [`Authenticated::commit`], for a refusal the client can correct and send again with the
+/// same assertion (a certificate binding at `POST /token`). `replay_key` is the client's
+/// assertion's ([`Authenticated::replay_key`]).
+///
+/// An assertion that was already used is a replay, whatever else is wrong with the request:
+/// it gets `client_assertion_replayed`, as [`Authenticated::commit`] would give it, and is not
+/// counted by `[limits] token_requests_per_minute`, so a caller holding an old assertion
+/// cannot spend the agent's budget. Otherwise the request is counted for `agent`
+/// ([`crate::limits::Limits::admit_agent`]: 429 over the limit) and refused with `refused`.
+/// Nothing is recorded in the replay store. A store read: call it on the blocking pool.
+pub(crate) fn refuse_before_commit(
+    state: &crate::state::AppState,
+    replay_key: Option<&str>,
+    agent: &str,
+    mark: Option<&crate::limits::CallerMark>,
+    now: OffsetDateTime,
+    refused: ApiError,
+) -> ApiError {
+    if let Some(key) = replay_key {
+        match state.replay.is_used(key, now) {
+            Ok(true) => return AssertionError::Replayed.into(),
+            Ok(false) => {}
+            Err(r) => return r.into(),
+        }
+    }
+    match state.limits.admit_agent(mark, agent) {
+        Ok(()) => refused,
+        Err(limited) => limited,
     }
 }
 
@@ -1776,7 +2520,7 @@ mod tests {
         id: Option<&str>,
         secret: Option<&str>,
     ) -> Result<String, ApiError> {
-        c.authenticate(h, id, secret, None, now())
+        c.authenticate(h, id, secret, None, None, now())
             .map(|a| a.id().to_owned())
     }
 
@@ -2131,6 +2875,14 @@ mod tests {
             jwks_url: None,
             jwks_ttl_seconds: None,
             ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         };
         let e = Clients::agents(&[neither], policy())
             .unwrap_err()
@@ -2142,6 +2894,1016 @@ mod tests {
         let bad = AgentConfig::with_jwks("coder", jwks(&[ed_key().private_jwk()]));
         let e = Clients::peps(&[bad], policy()).unwrap_err().to_string();
         assert!(e.starts_with("[[peps]] `coder`: jwks:"), "{e}");
+    }
+
+    // --- TLS client certificates (RFC 8705 self_signed_tls_client_auth) -----------------
+
+    /// A self-signed client certificate valid around [`now`], and its lowercase hex SHA-256.
+    fn client_cert() -> (ClientCertificate, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
+        params.not_before = now() - time::Duration::days(1);
+        params.not_after = now() + time::Duration::days(1);
+        let der = params.self_signed(&key).unwrap().der().clone();
+        let hex = hex::encode(Sha256::digest(der.as_ref()));
+        (ClientCertificate::new(der), hex)
+    }
+
+    fn pinned(id: &str, pins: &[&str]) -> AgentConfig {
+        AgentConfig::with_tls_client_cert_sha256(id, pins.iter().copied())
+    }
+
+    #[test]
+    fn tls_client_cert_sha256_is_checked() {
+        let refused = |a: AgentConfig| Clients::agents(&[a], policy()).unwrap_err().to_string();
+        let good = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        // 1 to 8 values; a certificate alone is a credential.
+        let c = Clients::agents(&[pinned("coder", &[&good])], policy()).unwrap();
+        let entry = c.iter().next().unwrap();
+        assert!(entry.has_certificates() && !entry.has_secret() && !entry.has_keys());
+        let eight: Vec<String> = (0..8).map(|i| format!("{i:064x}")).collect();
+        let eight_refs: Vec<&str> = eight.iter().map(String::as_str).collect();
+        Clients::agents(&[pinned("coder", &eight_refs)], policy()).unwrap();
+        let nine: Vec<String> = (0..9).map(|i| format!("{i:064x}")).collect();
+        let nine_refs: Vec<&str> = nine.iter().map(String::as_str).collect();
+        let e = refused(pinned("coder", &nine_refs));
+        assert!(e.contains("1 to 8") && e.contains("not 9"), "{e}");
+        let e = refused(pinned("coder", &[]));
+        assert!(e.contains("1 to 8") && e.contains("not 0"), "{e}");
+        // Exactly 64 lowercase hex characters; the message never quotes the value.
+        for bad in [
+            good.to_ascii_uppercase(),
+            good[..63].to_string(),
+            format!("{good}0"),
+            format!("{}zz", &good[..62]),
+            format!("sha256:{good}"),
+            URL_SAFE_NO_PAD.encode([0xabu8; 32]),
+            String::new(),
+        ] {
+            let e = refused(pinned("coder", &[&other, &bad]));
+            assert!(
+                e.starts_with(
+                    "[[agents]] `coder`: tls_client_cert_sha256 value 2: must be 64 lowercase hex"
+                ),
+                "{bad}: {e}"
+            );
+            assert!(bad.is_empty() || !e.contains(&bad), "{e}");
+        }
+        let e = refused(pinned("coder", &[&good, &other, &good]));
+        assert!(
+            e.contains("value 3: lists the same thumbprint twice"),
+            "{e}"
+        );
+        // The same certificate on two entries of one list: one certificate, one client.
+        let e = Clients::peps(
+            &[pinned("a", &[&good]), pinned("b", &[&other, &good])],
+            policy(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.starts_with("[[peps]] `b`: a tls_client_cert_sha256 value is also listed by `a`"),
+            "{e}"
+        );
+        // With a secret and keys too.
+        let mixed = AgentConfig {
+            tls_client_cert_sha256: Some(vec![good.clone()]),
+            ..AgentConfig::with_jwks("coder", jwks(&[public(&ed_key(), None)]))
+        };
+        let mixed = AgentConfig {
+            secret_sha256: Some(sha("s")),
+            ..mixed
+        };
+        let c = Clients::agents(&[mixed], policy()).unwrap();
+        let e = c.iter().next().unwrap();
+        assert!(e.has_certificates() && e.has_secret() && e.has_keys());
+        // The TOML key parses into the field, and unknown spellings are refused.
+        let cfg = crate::config::Config::from_toml(&format!(
+            "[[agents]]\nid = \"coder\"\ntls_client_cert_sha256 = [\"{good}\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.agents[0].tls_client_cert_sha256,
+            Some(vec![good.clone()])
+        );
+        assert!(crate::config::Config::from_toml(&format!(
+            "[[agents]]\nid = \"coder\"\ntls_client_cert_sha256 = \"{good}\"\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn a_pinned_certificate_authenticates_its_client() {
+        let (cert, hex) = client_cert();
+        let (other_cert, other_hex) = client_cert();
+        let c = Clients::agents(
+            &[
+                pinned("coder", &[&"00".repeat(32), &hex]),
+                AgentConfig::with_secret_sha256("planner", sha("p")),
+                pinned("reviewer", &[&other_hex]),
+            ],
+            policy(),
+        )
+        .unwrap();
+        let h = HeaderMap::new();
+        let auth = c
+            .authenticate(&h, Some("coder"), None, None, Some(&cert), now())
+            .unwrap();
+        assert_eq!(auth.id(), "coder");
+        assert_eq!(auth.method(), ClientMethod::SelfSignedTls);
+        assert_eq!(
+            auth.client_cert_audit(),
+            Some(json!({"x5t#S256": cert.x5t_s256(), "source": "tls"}))
+        );
+        assert!(auth.replay.is_none());
+        assert_eq!(
+            auth.commit(
+                &ReplayCache::new(Arc::new(MemoryLeaseStore::new()), 10),
+                now()
+            )
+            .unwrap(),
+            "coder"
+        );
+
+        // Every refusal is the same answer: status, error, sub-code, detail and headers.
+        let refusals = [
+            // Unknown id.
+            c.authenticate(&h, Some("nobody"), None, None, Some(&cert), now()),
+            // An entry without certificates.
+            c.authenticate(&h, Some("planner"), None, None, Some(&cert), now()),
+            // The certificate of another entry.
+            c.authenticate(&h, Some("reviewer"), None, None, Some(&cert), now()),
+            c.authenticate(&h, Some("coder"), None, None, Some(&other_cert), now()),
+            // Expired and not yet valid, though pinned.
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&cert),
+                now() + time::Duration::days(2),
+            ),
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&cert),
+                now() - time::Duration::days(2),
+            ),
+        ];
+        let answers: Vec<_> = refusals
+            .into_iter()
+            .map(|r| {
+                let e = r.unwrap_err();
+                let resp = axum::response::IntoResponse::into_response(e.clone());
+                (
+                    e.status,
+                    e.code.clone(),
+                    e.description,
+                    e.detail.clone(),
+                    resp.headers().clone(),
+                )
+            })
+            .collect();
+        assert_eq!(answers[0].0, StatusCode::UNAUTHORIZED);
+        assert_eq!(answers[0].1, "invalid_client");
+        assert_eq!(answers[0].2, Some("client_authentication_failed"));
+        assert_eq!(answers[0].3, CERT_REFUSED);
+        for a in &answers {
+            assert_eq!(a, &answers[0]);
+        }
+        // Without a client id the certificate authenticates nobody: no credential at all.
+        assert_eq!(
+            code(c.authenticate(&h, None, None, None, Some(&cert), now())),
+            "client_auth_missing"
+        );
+        // A list with no entries.
+        let none = Clients::agents(&[], policy()).unwrap();
+        assert_eq!(
+            code(none.authenticate(&h, Some("coder"), None, None, Some(&cert), now())),
+            "no_agents_configured"
+        );
+        // Rotation: either of two pinned certificates.
+        let both = Clients::peps(&[pinned("gw", &[&hex, &other_hex])], policy()).unwrap();
+        for crt in [&cert, &other_cert] {
+            assert_eq!(
+                both.authenticate(&h, Some("gw"), None, None, Some(crt), now())
+                    .unwrap()
+                    .id(),
+                "gw"
+            );
+        }
+    }
+
+    /// A body credential decides; the certificate is then ignored, even when it is pinned.
+    #[test]
+    fn a_body_credential_wins_over_the_certificate() {
+        let (cert, hex) = client_cert();
+        let mut entry = pinned("coder", &[&hex]);
+        entry.secret_sha256 = Some(sha("s3cret"));
+        let c = Clients::agents(&[entry, pinned("solo", &[&"11".repeat(32)])], policy()).unwrap();
+        let h = HeaderMap::new();
+        let auth = c
+            .authenticate(&h, Some("coder"), Some("s3cret"), None, Some(&cert), now())
+            .unwrap();
+        assert_eq!(auth.method(), ClientMethod::Secret);
+        assert_eq!(auth.client_cert_audit(), None);
+        // A wrong secret is refused though the certificate would have authenticated.
+        assert_eq!(
+            code(c.authenticate(&h, Some("coder"), Some("nope"), None, Some(&cert), now())),
+            "client_authentication_failed"
+        );
+        let b = basic("coder", "nope");
+        assert_eq!(
+            code(c.authenticate(&b, None, None, None, Some(&cert), now())),
+            "client_authentication_failed"
+        );
+        let b = basic("coder", "s3cret");
+        assert_eq!(
+            c.authenticate(&b, Some("coder"), None, None, Some(&cert), now())
+                .unwrap()
+                .method(),
+            ClientMethod::Secret
+        );
+        // An entry with certificates only and a secret in the request: the secret path refuses.
+        assert_eq!(
+            code(c.authenticate(&h, Some("solo"), Some("x"), None, Some(&cert), now())),
+            "client_authentication_failed"
+        );
+    }
+
+    #[test]
+    fn a_client_id_with_a_certificate_counts_as_presented() {
+        let (cert, _) = client_cert();
+        let h = HeaderMap::new();
+        assert!(presented(&h, Some("coder"), None, None, Some(&cert)).unwrap());
+        assert!(!presented(&h, Some("coder"), None, None, None).unwrap());
+        assert!(!presented(&h, None, None, None, Some(&cert)).unwrap());
+        assert!(presented(&h, None, Some("s"), None, None).unwrap());
+        assert!(presented(&h, None, None, Some("a.b.c"), None).unwrap());
+        assert!(presented(&basic("a", "b"), None, None, None, None).unwrap());
+        assert!(!presented(&h, None, None, None, None).unwrap());
+    }
+
+    #[test]
+    fn the_bound_refusal_log_is_limited() {
+        let limit = LogLimit::default();
+        assert_eq!(limit.admit(100), Some(0));
+        assert_eq!(limit.admit(100), None);
+        assert_eq!(limit.admit(109), None);
+        assert_eq!(limit.admit(110), Some(2));
+        assert_eq!(limit.admit(111), None);
+        // A clock set back logs again.
+        assert_eq!(limit.admit(50), Some(1));
+    }
+
+    #[test]
+    fn client_method_strings() {
+        assert_eq!(ClientMethod::Secret.as_str(), "client_secret");
+        assert_eq!(ClientMethod::PrivateKeyJwt.as_str(), "private_key_jwt");
+        assert_eq!(
+            ClientMethod::SelfSignedTls.as_str(),
+            "self_signed_tls_client_auth"
+        );
+        assert_eq!(
+            ClientMethod::SelfSignedTls.with_actor_token(),
+            "actor_token+self_signed_tls_client_auth"
+        );
+        assert_eq!(
+            ClientMethod::Secret.with_actor_token(),
+            "actor_token+client_secret"
+        );
+    }
+
+    /// The digest of a list without certificates is the one the code gave before they
+    /// existed (a fixed value); an entry with certificates gets one more member; the order of
+    /// the thumbprints is no change, a new set is.
+    #[test]
+    fn the_list_digest_and_the_changes_cover_certificates() {
+        let built = |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap();
+        let sha256 = |list: &[AgentConfig]| list_sha256(list, &built(list));
+        let changed = |old: &[AgentConfig], new: &[AgentConfig]| {
+            entry_changes((old, &built(old)), (new, &built(new))).changed
+        };
+        let s = AgentConfig::with_secret_sha256("planner", sha("p"));
+        assert_eq!(
+            sha256(std::slice::from_ref(&s)),
+            "2344eebf03579c4299b82a1cbadce9f3e3c2dbc0fa2758e713d38b3353821746"
+        );
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        let ab = pinned("coder", &[&a, &b]);
+        let ba = pinned("coder", &[&b, &a]);
+        let only_a = pinned("coder", &[&a]);
+        let digest = |rows: Value| hex::encode(Sha256::digest(rows.to_string().as_bytes()));
+        assert_eq!(
+            sha256(&[s.clone(), ab.clone()]),
+            digest(json!([
+                ["coder", null, [], {"tls_client_cert_sha256": [a, b]}],
+                ["planner", sha("p"), []]
+            ]))
+        );
+        assert_eq!(
+            sha256(std::slice::from_ref(&ab)),
+            sha256(std::slice::from_ref(&ba))
+        );
+        assert!(changed(std::slice::from_ref(&ab), std::slice::from_ref(&ba)).is_empty());
+        assert_eq!(
+            changed(std::slice::from_ref(&ab), std::slice::from_ref(&only_a)),
+            ["coder"]
+        );
+        assert_ne!(
+            sha256(std::slice::from_ref(&ab)),
+            sha256(std::slice::from_ref(&only_a))
+        );
+        // Adding certificates to an entry that had a secret is a change.
+        let mut with = s.clone();
+        with.tls_client_cert_sha256 = Some(vec![a.clone()]);
+        assert_eq!(
+            changed(std::slice::from_ref(&s), std::slice::from_ref(&with)),
+            ["planner"]
+        );
+        assert_ne!(sha256(std::slice::from_ref(&s)), sha256(&[with]));
+        // With jwks_url as well: the certificate member comes after its four.
+        let url = AgentConfig {
+            tls_client_cert_sha256: Some(vec![a.clone()]),
+            ..AgentConfig::with_jwks_url("coder", "https://keys.example/a")
+        };
+        assert_eq!(
+            sha256(&[url]),
+            digest(json!([[
+                "coder",
+                null,
+                [],
+                "https://keys.example/a",
+                300,
+                null,
+                null,
+                {"tls_client_cert_sha256": [a]}
+            ]]))
+        );
+    }
+
+    /// `tls_client_cert_sha256` is refused at startup and at reload unless the listener asks
+    /// for client certificates; with actor_auth = "actor_token" it is a warning.
+    #[test]
+    fn certificates_need_a_listener_that_asks_for_them() {
+        let pin = "ab".repeat(32);
+        let mut config = crate::config::Config::default();
+        let off = ClientRules::from_config(&config);
+        let agent = [pinned("coder", &[&pin])];
+        let secret = [AgentConfig::with_secret_sha256("gw", sha("g"))];
+        for (agents, peps, section) in [
+            (&agent[..], &secret[..], "[[agents]] `coder`"),
+            (&secret[..], &[pinned("gw2", &[&pin])][..], "[[peps]] `gw2`"),
+        ] {
+            let e = off
+                .check(agents, peps, OffsetDateTime::now_utc())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                e.starts_with(&format!(
+                    "{section}: tls_client_cert_sha256 needs [server.tls]"
+                )),
+                "{e}"
+            );
+        }
+        config.server.public_url = Some("https://localhost:8443".into());
+        config.server.tls = Some(crate::config::ServerTlsSection {
+            cert_pem_path: "c".into(),
+            key_pem_path: "k".into(),
+            client_certificates: crate::config::ClientCertificates::Off,
+        });
+        let tls_off = ClientRules::from_config(&config);
+        assert!(tls_off
+            .check(&agent, &secret, OffsetDateTime::now_utc())
+            .is_err());
+        config.server.tls.as_mut().unwrap().client_certificates =
+            crate::config::ClientCertificates::Optional;
+        let on = ClientRules::from_config(&config);
+        let (sets, warnings) = on
+            .check(&agent, &secret, OffsetDateTime::now_utc())
+            .unwrap();
+        assert!(sets.agents.iter().next().unwrap().has_certificates());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // The same thumbprint on an agent and a PEP is allowed: different lists.
+        on.check(&agent, &[pinned("gw", &[&pin])], OffsetDateTime::now_utc())
+            .unwrap();
+        config.token.actor_auth = ActorAuth::ActorToken;
+        let (_, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &secret, OffsetDateTime::now_utc())
+            .unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("tls_client_cert_sha256")
+                && w.contains("actor_auth = \"actor_token\"")),
+            "{warnings:?}"
+        );
+    }
+
+    // --- TLS client certificates from a CA (RFC 8705 tls_client_auth) ---------------------
+
+    const CODER_ID: &str = "spiffe://example.org/ns/agents/sa/coder";
+    const REVIEWER_ID: &str = "spiffe://example.org/ns/agents/sa/reviewer";
+
+    /// A CA for the `tls_client_auth` tests, its certificate written to a file.
+    struct TestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        pem: String,
+    }
+
+    impl TestCa {
+        fn new(name: &str) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            let pem = params.self_signed(&key).unwrap().pem();
+            Self { params, key, pem }
+        }
+
+        fn write(&self, dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, &self.pem).unwrap();
+            path
+        }
+
+        /// A client certificate with these names, valid around [`now`].
+        fn client(&self, names: Vec<rcgen::SanType>) -> ClientCertificate {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.subject_alt_names = names;
+            params.not_before = now() - time::Duration::days(1);
+            params.not_after = now() + time::Duration::days(1);
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            ClientCertificate::new(params.signed_by(&key, &issuer).unwrap().der().clone())
+        }
+    }
+
+    fn uri(s: &str) -> rcgen::SanType {
+        rcgen::SanType::URI(s.try_into().unwrap())
+    }
+
+    fn dns(s: &str) -> rcgen::SanType {
+        rcgen::SanType::DnsName(s.try_into().unwrap())
+    }
+
+    #[test]
+    fn tls_client_auth_settings_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::new("agents CA").write(dir.path(), "ca.pem");
+        let refused = |a: AgentConfig| Clients::agents(&[a], policy()).unwrap_err().to_string();
+        let entry = AgentConfig::with_tls_client_auth_san_uri("coder", &ca, CODER_ID);
+        let c = Clients::agents(std::slice::from_ref(&entry), policy()).unwrap();
+        let built = c.iter().next().unwrap();
+        assert!(built.has_certificates() && !built.has_secret() && !built.has_keys());
+        assert_eq!(built.certificate_key(), "tls_client_ca_pem_path");
+        let by_dns = AgentConfig::with_tls_client_auth_san_dns("coder", &ca, "Coder.Agents");
+        Clients::peps(std::slice::from_ref(&by_dns), policy()).unwrap();
+
+        // A CA file without a name, a name without a CA file, two names.
+        let e = refused(AgentConfig {
+            tls_client_auth_san_uri: None,
+            ..entry.clone()
+        });
+        assert!(
+            e.starts_with(
+                "[[agents]] `coder`: tls_client_ca_pem_path needs tls_client_auth_san_uri or \
+                 tls_client_auth_san_dns"
+            ),
+            "{e}"
+        );
+        for name in [
+            AgentConfig {
+                tls_client_ca_pem_path: None,
+                ..entry.clone()
+            },
+            AgentConfig {
+                tls_client_ca_pem_path: None,
+                ..by_dns.clone()
+            },
+        ] {
+            let e = refused(name);
+            assert!(e.contains("needs tls_client_ca_pem_path"), "{e}");
+        }
+        let e = refused(AgentConfig {
+            tls_client_auth_san_dns: Some("coder.agents".into()),
+            ..entry.clone()
+        });
+        assert!(
+            e.contains("set tls_client_auth_san_uri or tls_client_auth_san_dns, not both"),
+            "{e}"
+        );
+        // Not with pins; with a secret, fine.
+        let e = refused(AgentConfig {
+            tls_client_cert_sha256: Some(vec!["ab".repeat(32)]),
+            ..entry.clone()
+        });
+        assert!(
+            e.contains(
+                "set tls_client_cert_sha256 (a self-signed certificate) or \
+                        tls_client_ca_pem_path (certificates from a CA), not both"
+            ),
+            "{e}"
+        );
+        Clients::agents(
+            &[AgentConfig {
+                secret_sha256: Some(sha("s")),
+                ..entry.clone()
+            }],
+            policy(),
+        )
+        .unwrap();
+        // Bad names: the message names the key, never the value.
+        for (uri_value, dns_value) in [
+            (Some("spiffe://Example.org/x"), None),
+            (Some("not a uri"), None),
+            (None, Some("*.agents.internal")),
+            (None, Some("10.0.0.1")),
+        ] {
+            let e = refused(AgentConfig {
+                tls_client_auth_san_uri: uri_value.map(Into::into),
+                tls_client_auth_san_dns: dns_value.map(Into::into),
+                ..entry.clone()
+            });
+            let (key, value) = match (uri_value, dns_value) {
+                (Some(v), _) => ("tls_client_auth_san_uri", v),
+                (_, Some(v)) => ("tls_client_auth_san_dns", v),
+                _ => unreachable!(),
+            };
+            assert!(e.starts_with(&format!("[[agents]] `coder`: {key} ")), "{e}");
+            assert!(!e.contains(value), "{e}");
+        }
+        // A file that is not a CA file.
+        let bad = dir.path().join("leaf.pem");
+        std::fs::write(
+            &bad,
+            "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let e = refused(AgentConfig::with_tls_client_auth_san_uri(
+            "coder", &bad, CODER_ID,
+        ));
+        assert!(
+            e.contains("tls_client_ca_pem_path") && e.contains("holds a private key"),
+            "{e}"
+        );
+        assert!(!e.contains("c2VjcmV0"), "{e}");
+        let e = refused(AgentConfig::with_tls_client_auth_san_uri(
+            "coder",
+            dir.path().join("missing.pem"),
+            CODER_ID,
+        ));
+        assert!(e.contains("cannot read the file"), "{e}");
+        // One name, one client: the same name on two entries of a list is refused (a DNS name
+        // without regard to case), on an agent and a PEP it is not.
+        let e = Clients::agents(
+            &[
+                entry.clone(),
+                AgentConfig::with_tls_client_auth_san_uri("other", &ca, CODER_ID),
+            ],
+            policy(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.starts_with(
+                "[[agents]] `other`: its tls_client_auth_san_uri is also the name of `coder`"
+            ),
+            "{e}"
+        );
+        let e = Clients::peps(
+            &[
+                by_dns.clone(),
+                AgentConfig::with_tls_client_auth_san_dns("gw", &ca, "coder.AGENTS"),
+            ],
+            policy(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("tls_client_auth_san_dns is also the name of `coder`"),
+            "{e}"
+        );
+        Clients::agents(
+            &[
+                entry.clone(),
+                AgentConfig::with_tls_client_auth_san_uri("reviewer", &ca, REVIEWER_ID),
+                AgentConfig::with_tls_client_auth_san_dns("dns", &ca, "coder.agents"),
+            ],
+            policy(),
+        )
+        .unwrap();
+        // The TOML keys parse into the fields.
+        let cfg = crate::config::Config::from_toml(&format!(
+            "[[agents]]\nid = \"coder\"\ntls_client_ca_pem_path = \"{}\"\n\
+             tls_client_auth_san_uri = \"{CODER_ID}\"\n\n\
+             [[peps]]\nid = \"gw\"\ntls_client_ca_pem_path = \"ca.pem\"\n\
+             tls_client_auth_san_dns = \"gw.peps\"\n",
+            ca.display()
+        ))
+        .unwrap();
+        assert_eq!(cfg.agents[0], entry);
+        assert_eq!(
+            cfg.peps[0].tls_client_auth_san_dns.as_deref(),
+            Some("gw.peps")
+        );
+    }
+
+    #[test]
+    fn a_certificate_from_the_ca_authenticates_its_client_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents_ca = TestCa::new("agents CA");
+        let ca = agents_ca.write(dir.path(), "ca.pem");
+        let other_ca = TestCa::new("other CA");
+        let (pinned_cert, pinned_hex) = client_cert();
+        let c = Clients::agents(
+            &[
+                AgentConfig::with_tls_client_auth_san_uri("coder", &ca, CODER_ID),
+                AgentConfig::with_tls_client_auth_san_uri("reviewer", &ca, REVIEWER_ID),
+                AgentConfig::with_tls_client_auth_san_dns("builder", &ca, "builder.agents"),
+                pinned("pinned", &[&pinned_hex]),
+                AgentConfig::with_secret_sha256("planner", sha("p")),
+            ],
+            policy(),
+        )
+        .unwrap();
+        let h = HeaderMap::new();
+        let coder = agents_ca.client(vec![uri(CODER_ID)]);
+        let auth = c
+            .authenticate(&h, Some("coder"), None, None, Some(&coder), now())
+            .unwrap();
+        assert_eq!((auth.id(), auth.method()), ("coder", ClientMethod::Tls));
+        assert_eq!(
+            auth.client_cert_audit(),
+            Some(json!({"x5t#S256": coder.x5t_s256(), "source": "tls"}))
+        );
+        assert!(auth.replay.is_none());
+        let builder = agents_ca.client(vec![dns("BUILDER.agents")]);
+        assert_eq!(
+            c.authenticate(&h, Some("builder"), None, None, Some(&builder), now())
+                .unwrap()
+                .method(),
+            ClientMethod::Tls
+        );
+        // Both methods in one list.
+        assert_eq!(
+            c.authenticate(&h, Some("pinned"), None, None, Some(&pinned_cert), now())
+                .unwrap()
+                .method(),
+            ClientMethod::SelfSignedTls
+        );
+
+        // Every refusal is the answer of any refused certificate.
+        let pin_refusal = c
+            .authenticate(&h, Some("pinned"), None, None, Some(&coder), now())
+            .unwrap_err();
+        let refusals = [
+            // Another agent's certificate from the same CA, both ways.
+            c.authenticate(&h, Some("reviewer"), None, None, Some(&coder), now()),
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&agents_ca.client(vec![uri(REVIEWER_ID)])),
+                now(),
+            ),
+            // The right name from another CA.
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&other_ca.client(vec![uri(CODER_ID)])),
+                now(),
+            ),
+            // Expired, and not yet valid.
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&coder),
+                now() + time::Duration::days(2),
+            ),
+            c.authenticate(
+                &h,
+                Some("coder"),
+                None,
+                None,
+                Some(&coder),
+                now() - time::Duration::days(2),
+            ),
+            // A wildcard name for an exact one.
+            c.authenticate(
+                &h,
+                Some("builder"),
+                None,
+                None,
+                Some(&agents_ca.client(vec![dns("*.agents")])),
+                now(),
+            ),
+            // A self-signed certificate pinned for another entry, sent for a CA entry.
+            c.authenticate(&h, Some("coder"), None, None, Some(&pinned_cert), now()),
+            // A CA-issued certificate for an entry with a secret only, or for nobody.
+            c.authenticate(&h, Some("planner"), None, None, Some(&coder), now()),
+            c.authenticate(&h, Some("nobody"), None, None, Some(&coder), now()),
+        ];
+        for r in refusals {
+            assert_eq!(r.unwrap_err(), pin_refusal);
+        }
+        assert_eq!(pin_refusal.code, "invalid_client");
+        assert_eq!(
+            pin_refusal.description,
+            Some("client_authentication_failed")
+        );
+        assert_eq!(pin_refusal.detail, CERT_REFUSED);
+    }
+
+    #[test]
+    fn a_body_credential_wins_over_a_certificate_from_the_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents_ca = TestCa::new("agents CA");
+        let ca = agents_ca.write(dir.path(), "ca.pem");
+        let entry = AgentConfig {
+            secret_sha256: Some(sha("s3cret")),
+            ..AgentConfig::with_tls_client_auth_san_uri("coder", &ca, CODER_ID)
+        };
+        let c = Clients::agents(&[entry], policy()).unwrap();
+        let h = HeaderMap::new();
+        let cert = agents_ca.client(vec![uri(CODER_ID)]);
+        let a = c
+            .authenticate(&h, Some("coder"), Some("s3cret"), None, Some(&cert), now())
+            .unwrap();
+        assert_eq!(a.method(), ClientMethod::Secret);
+        assert_eq!(a.client_cert_audit(), None);
+        assert_eq!(
+            code(c.authenticate(&h, Some("coder"), Some("nope"), None, Some(&cert), now())),
+            "client_authentication_failed"
+        );
+        assert_eq!(
+            c.authenticate(&h, Some("coder"), None, None, Some(&cert), now())
+                .unwrap()
+                .method(),
+            ClientMethod::Tls
+        );
+    }
+
+    /// A certificate that carries the configured name of another entry of the same list is
+    /// refused for every entry, with the answer of any refused certificate. A name no entry
+    /// uses is fine, and an agent and a PEP may share a name.
+    #[test]
+    fn one_certificate_never_authenticates_two_clients_of_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents_ca = TestCa::new("agents CA");
+        let ca = agents_ca.write(dir.path(), "ca.pem");
+        let entries = [
+            AgentConfig::with_tls_client_auth_san_dns("builder", &ca, "builder.agents"),
+            AgentConfig::with_tls_client_auth_san_dns("tester", &ca, "tester.agents"),
+            AgentConfig::with_tls_client_auth_san_uri("coder", &ca, CODER_ID),
+            AgentConfig::with_tls_client_auth_san_uri("web", &ca, "https://agents.example/web"),
+            AgentConfig::with_secret_sha256("planner", sha("p")),
+        ];
+        let c = Clients::agents(&entries, policy()).unwrap();
+        let h = HeaderMap::new();
+        let auth = |id: &str, cert: &ClientCertificate| {
+            c.authenticate(&h, Some(id), None, None, Some(cert), now())
+        };
+        let refusal = auth("builder", &agents_ca.client(vec![dns("tester.agents")])).unwrap_err();
+        assert_eq!(refusal.description, Some("client_authentication_failed"));
+        assert_eq!(refusal.detail, CERT_REFUSED);
+        let refused = |id: &str, cert: &ClientCertificate| {
+            assert_eq!(auth(id, cert).unwrap_err(), refusal, "{id}");
+        };
+
+        // Two DNS names, each another agent's: refused for both.
+        let both = agents_ca.client(vec![dns("builder.agents"), dns("TESTER.agents")]);
+        refused("builder", &both);
+        refused("tester", &both);
+        // A SPIFFE ID and the DNS name of another entry.
+        let spiffe_and_dns = agents_ca.client(vec![uri(CODER_ID), dns("builder.agents")]);
+        refused("coder", &spiffe_and_dns);
+        refused("builder", &spiffe_and_dns);
+        // Two URI names, the second another entry's.
+        let two_uris = agents_ca.client(vec![uri("https://agents.example/web"), uri(CODER_ID)]);
+        refused("web", &two_uris);
+        // A wildcard name never stands for an entry, so it does not refuse either.
+        let wildcard = agents_ca.client(vec![dns("builder.agents"), dns("*.agents")]);
+        assert_eq!(auth("builder", &wildcard).unwrap().id(), "builder");
+        // Extra names that no entry uses are fine.
+        let extra = agents_ca.client(vec![
+            dns("builder.agents"),
+            dns("builder.internal"),
+            uri("https://agents.example/other"),
+        ]);
+        assert_eq!(auth("builder", &extra).unwrap().id(), "builder");
+        let extra = agents_ca.client(vec![uri(CODER_ID), dns("coder.internal")]);
+        assert_eq!(auth("coder", &extra).unwrap().id(), "coder");
+        // The same again on that connection (the cached answer) still checks the other names.
+        refused("builder", &both);
+        refused("builder", &both);
+
+        // The rule is per list: a PEP may carry an agent's name.
+        let peps = Clients::peps(
+            &[AgentConfig::with_tls_client_auth_san_dns(
+                "gateway",
+                &ca,
+                "gateway.peps",
+            )],
+            policy(),
+        )
+        .unwrap();
+        let shared = agents_ca.client(vec![dns("gateway.peps"), dns("builder.agents")]);
+        assert_eq!(
+            peps.authenticate(&h, Some("gateway"), None, None, Some(&shared), now())
+                .unwrap()
+                .id(),
+            "gateway"
+        );
+        let builder_peps = Clients::peps(
+            &[AgentConfig::with_tls_client_auth_san_dns(
+                "builder",
+                &ca,
+                "builder.agents",
+            )],
+            policy(),
+        )
+        .unwrap();
+        let builder = agents_ca.client(vec![dns("builder.agents")]);
+        assert_eq!(auth("builder", &builder).unwrap().id(), "builder");
+        assert_eq!(
+            builder_peps
+                .authenticate(&h, Some("builder"), None, None, Some(&builder), now())
+                .unwrap()
+                .id(),
+            "builder"
+        );
+    }
+
+    #[test]
+    fn tls_client_auth_method_strings() {
+        assert_eq!(ClientMethod::Tls.as_str(), "tls_client_auth");
+        assert_eq!(
+            ClientMethod::Tls.with_actor_token(),
+            "actor_token+tls_client_auth"
+        );
+    }
+
+    /// The digest of lists without `tls_client_auth` settings does not change (the fixed
+    /// value of the test above); an entry with them gets one more member, with the CA file's
+    /// digest; a new file content, a new name or a new path is a change, rewriting the same
+    /// DNS name in another case is not.
+    #[test]
+    fn the_list_digest_and_the_changes_cover_tls_client_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = TestCa::new("first");
+        let ca = first.write(dir.path(), "ca.pem");
+        let built = |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap();
+        let s = AgentConfig::with_secret_sha256("planner", sha("p"));
+        assert_eq!(
+            list_sha256(std::slice::from_ref(&s), &built(std::slice::from_ref(&s))),
+            "2344eebf03579c4299b82a1cbadce9f3e3c2dbc0fa2758e713d38b3353821746"
+        );
+        let coder = AgentConfig::with_tls_client_auth_san_uri("coder", &ca, CODER_ID);
+        let list = [s.clone(), coder.clone()];
+        let old = built(&list);
+        let digest = |rows: Value| hex::encode(Sha256::digest(rows.to_string().as_bytes()));
+        let file_sha = hex::encode(Sha256::digest(first.pem.as_bytes()));
+        assert_eq!(
+            list_sha256(&list, &old),
+            digest(json!([
+                ["coder", null, [], {
+                    "tls_client_ca_pem_path": ca.display().to_string(),
+                    "tls_client_ca_pem_sha256": file_sha,
+                    "tls_client_auth_san_uri": CODER_ID,
+                }],
+                ["planner", sha("p"), []]
+            ]))
+        );
+        let changed = |old: (&[AgentConfig], &Clients), new: (&[AgentConfig], &Clients)| {
+            entry_changes(old, new).changed
+        };
+        // The same file: no change.
+        let again = built(&list);
+        assert!(changed((&list, &old), (&list, &again)).is_empty());
+        assert_eq!(list_sha256(&list, &old), list_sha256(&list, &again));
+        // Another CA in the same file: a change, and another digest.
+        std::fs::write(&ca, TestCa::new("second").pem).unwrap();
+        let rotated = built(&list);
+        assert_eq!(changed((&list, &old), (&list, &rotated)), ["coder"]);
+        assert_ne!(list_sha256(&list, &old), list_sha256(&list, &rotated));
+        // Another name.
+        let renamed = [
+            s.clone(),
+            AgentConfig::with_tls_client_auth_san_uri("coder", &ca, REVIEWER_ID),
+        ];
+        assert_eq!(
+            changed((&list, &rotated), (&renamed, &built(&renamed))),
+            ["coder"]
+        );
+        // A DNS name in another case is the same name.
+        let lower = [AgentConfig::with_tls_client_auth_san_dns(
+            "coder",
+            &ca,
+            "coder.agents",
+        )];
+        let upper = [AgentConfig::with_tls_client_auth_san_dns(
+            "coder",
+            &ca,
+            "CODER.Agents",
+        )];
+        assert!(changed((&lower, &built(&lower)), (&upper, &built(&upper))).is_empty());
+        assert_eq!(
+            list_sha256(&lower, &built(&lower)),
+            list_sha256(&upper, &built(&upper))
+        );
+        // From a secret to CA settings, and back.
+        assert_eq!(
+            changed(
+                (std::slice::from_ref(&s), &built(std::slice::from_ref(&s))),
+                (
+                    &[AgentConfig::with_tls_client_auth_san_uri(
+                        "planner", &ca, CODER_ID
+                    )],
+                    &built(&[AgentConfig::with_tls_client_auth_san_uri(
+                        "planner", &ca, CODER_ID
+                    )])
+                )
+            ),
+            ["planner"]
+        );
+    }
+
+    /// `tls_client_ca_pem_path` needs a listener that asks for client certificates, at start
+    /// and at reload, like `tls_client_cert_sha256`; with actor_auth = "actor_token" it is a
+    /// warning.
+    #[test]
+    fn tls_client_auth_needs_a_listener_that_asks_for_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::new("agents CA").write(dir.path(), "ca.pem");
+        let mut config = crate::config::Config::default();
+        let agent = [AgentConfig::with_tls_client_auth_san_uri(
+            "coder", &ca, CODER_ID,
+        )];
+        let pep = [AgentConfig::with_tls_client_auth_san_dns(
+            "gw", &ca, "gw.peps",
+        )];
+        let e = ClientRules::from_config(&config)
+            .check(&agent, &[], OffsetDateTime::now_utc())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.starts_with(
+                "[[agents]] `coder`: tls_client_ca_pem_path needs [server.tls] with \
+                 client_certificates = \"optional\""
+            ),
+            "{e}"
+        );
+        let e = ClientRules::from_config(&config)
+            .check(&[], &pep, OffsetDateTime::now_utc())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.starts_with("[[peps]] `gw`: tls_client_ca_pem_path needs"),
+            "{e}"
+        );
+        config.server.public_url = Some("https://localhost:8443".into());
+        config.server.tls = Some(crate::config::ServerTlsSection {
+            cert_pem_path: "c".into(),
+            key_pem_path: "k".into(),
+            client_certificates: crate::config::ClientCertificates::Off,
+        });
+        assert!(ClientRules::from_config(&config)
+            .check(&agent, &pep, OffsetDateTime::now_utc())
+            .is_err());
+        config.server.tls.as_mut().unwrap().client_certificates =
+            crate::config::ClientCertificates::Optional;
+        let (sets, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &pep, OffsetDateTime::now_utc())
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // The agents and the PEPs of one start or reload read a shared CA file once: both
+        // lists hold the same file.
+        let ca_of = |c: &Clients| c.iter().next().unwrap().pki.as_ref().unwrap().ca.clone();
+        assert!(Arc::ptr_eq(&ca_of(&sets.agents), &ca_of(&sets.peps)));
+        config.token.actor_auth = ActorAuth::ActorToken;
+        let (_, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &pep, OffsetDateTime::now_utc())
+            .unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("tls_client_ca_pem_path") && w.contains("actor_token")),
+            "{warnings:?}"
+        );
     }
 
     // --- assertions ---------------------------------------------------------------------
@@ -2196,6 +3958,14 @@ mod tests {
                     jwks_url: None,
                     jwks_ttl_seconds: None,
                     ca_pem_path: None,
+                    tls_client_cert_sha256: None,
+                    tls_client_ca_pem_path: None,
+                    tls_client_auth_san_uri: None,
+                    tls_client_auth_san_dns: None,
+                    tls_client_crl_paths: None,
+                    tls_client_crl_issuer_pem_path: None,
+                    tls_client_crl_stale: None,
+                    tls_client_crl_missing: None,
                 },
             ],
             policy(),
@@ -2273,13 +4043,15 @@ mod tests {
         assert!(verify(&c, &new.sign(&patched("coder", &[], &["iat"])), None).is_ok());
         let h = HeaderMap::new();
         let a = both.sign(&claims("both"));
-        let auth = c.authenticate(&h, None, None, Some(&a), now()).unwrap();
+        let auth = c
+            .authenticate(&h, None, None, Some(&a), None, now())
+            .unwrap();
         assert_eq!(
             (auth.id(), auth.method()),
             ("both", ClientMethod::PrivateKeyJwt)
         );
         let auth = c
-            .authenticate(&h, Some("both"), Some("b0th"), None, now())
+            .authenticate(&h, Some("both"), Some("b0th"), None, None, now())
             .unwrap();
         assert_eq!((auth.id(), auth.method()), ("both", ClientMethod::Secret));
     }
@@ -2364,7 +4136,10 @@ mod tests {
         let h = HeaderMap::new();
         let answers: Vec<ApiError> = [&ghost, &secretive, &other_kid, &no_kid, &swapped]
             .into_iter()
-            .map(|a| c.authenticate(&h, None, None, Some(a), now()).unwrap_err())
+            .map(|a| {
+                c.authenticate(&h, None, None, Some(a), None, now())
+                    .unwrap_err()
+            })
             .collect();
         assert!(answers.iter().all(|e| *e == answers[0]), "{answers:?}");
         // Audience: the token endpoint URL, another server, an extra value, an empty array.
@@ -2562,7 +4337,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(header["alg"], s.key.alg());
-            let auth = c.authenticate(&h, None, None, Some(&a), now()).unwrap();
+            let auth = c
+                .authenticate(&h, None, None, Some(&a), None, now())
+                .unwrap();
             assert_eq!(
                 (auth.id(), auth.method()),
                 ("coder", ClientMethod::PrivateKeyJwt)
@@ -2576,7 +4353,7 @@ mod tests {
         .sign(&claims("coder"));
         assert_eq!(unverified(&c, &crossed), Unverified::KeyAlgMismatch);
         assert_eq!(
-            code(c.authenticate(&h, None, None, Some(&crossed), now())),
+            code(c.authenticate(&h, None, None, Some(&crossed), None, now())),
             "client_authentication_failed"
         );
     }
@@ -2588,16 +4365,16 @@ mod tests {
         let a = new.sign(&claims("coder"));
         let h = HeaderMap::new();
         assert_eq!(
-            code(c.authenticate(&h, None, Some("x"), Some(&a), now())),
+            code(c.authenticate(&h, None, Some("x"), Some(&a), None, now())),
             "multiple_client_auth"
         );
         assert_eq!(
-            code(c.authenticate(&basic("coder", "x"), None, None, Some(&a), now())),
+            code(c.authenticate(&basic("coder", "x"), None, None, Some(&a), None, now())),
             "multiple_client_auth"
         );
         let b = both.sign(&claims("both"));
         assert_eq!(
-            code(c.authenticate(&h, Some("both"), Some("b0th"), Some(&b), now())),
+            code(c.authenticate(&h, Some("both"), Some("b0th"), Some(&b), None, now())),
             "multiple_client_auth"
         );
         // A key-only entry has no secret, whatever is sent; an empty secret neither.
@@ -2614,12 +4391,12 @@ mod tests {
         // A secret-only entry cannot be authenticated by an assertion.
         let fake = new.sign(&claims("secretive"));
         assert_eq!(
-            code(c.authenticate(&h, None, None, Some(&fake), now())),
+            code(c.authenticate(&h, None, None, Some(&fake), None, now())),
             "client_authentication_failed"
         );
         let none = Clients::agents(&[], policy()).unwrap();
         assert_eq!(
-            code(none.authenticate(&h, None, None, Some(&a), now())),
+            code(none.authenticate(&h, None, None, Some(&a), None, now())),
             "no_agents_configured"
         );
     }
@@ -2630,7 +4407,10 @@ mod tests {
         let h = HeaderMap::new();
         let a = new.sign(&claims("coder"));
         let replay = ReplayCache::new(Arc::new(MemoryLeaseStore::new()), 10);
-        let auth = |a: &str| c.authenticate(&h, None, None, Some(a), now()).unwrap();
+        let auth = |a: &str| {
+            c.authenticate(&h, None, None, Some(a), None, now())
+                .unwrap()
+        };
         assert_eq!(auth(&a).commit(&replay, now()).unwrap(), "coder");
         // The whole refusal, as it was when the replay was recognised by its sub-code.
         let e = auth(&a).commit(&replay, now()).unwrap_err();
@@ -2657,7 +4437,7 @@ mod tests {
         )
         .unwrap();
         let before = replay.len();
-        s.authenticate(&h, Some("secretive"), Some("s3cret"), None, now())
+        s.authenticate(&h, Some("secretive"), Some("s3cret"), None, None, now())
             .unwrap()
             .commit(&replay, now())
             .unwrap();
@@ -2741,7 +4521,7 @@ mod tests {
         let (c2, _, new, _, _) = setup();
         let a = new.sign(&patched("coder", &[("aud", "https://other".into())], &[]));
         let e = c2
-            .authenticate(&HeaderMap::new(), None, None, Some(&a), now())
+            .authenticate(&HeaderMap::new(), None, None, Some(&a), None, now())
             .unwrap_err();
         assert!(
             !e.detail.contains(&a) && !e.detail.contains("other"),
