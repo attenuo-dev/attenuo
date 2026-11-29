@@ -257,7 +257,7 @@ Notes:
 - A certificate on the connection makes `client_id` a credential, also next to an actor token. With an actor token, send no `client_id`, or present no certificate: otherwise the certificate counts too. Under `[token] actor_auth = "actor_token"` the request is then refused with `client_auth_not_accepted`, whatever the certificate. Under `"either"` it is refused with `client_authentication_failed` when the certificate is not pinned for that id.
 - The certificate's dates are checked on every request. An expired certificate stops working without a reload, so renew it in time.
 - There is no CRL or OCSP check. To revoke a certificate, remove its thumbprint and reload. CRL files apply to certificates from a CA only.
-- Tokens issued this way are bearer tokens (or DPoP-bound, if the client sends a DPoP proof). With `[token] tls_client_certificate_bound_access_tokens = true` they are bound to the certificate instead, and every later request with them must show it ([binding tokens to a TLS client certificate](binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)).
+- Tokens issued this way are bearer tokens (or DPoP-bound, if the client sends a DPoP proof). With `[token] tls_client_certificate_bound_access_tokens = true` they are bound to the certificate instead, every later request with them must show it, and they expire no later than the certificate ([binding tokens to a TLS client certificate](binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)).
 - Every refusal is the same `401 client_authentication_failed`. The reason is in the server's debug log.
 
 The full rules are in the [config reference](../reference/config.md#tls-client-certificates).

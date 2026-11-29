@@ -189,6 +189,7 @@ The server needs a listener that takes client certificates: `[server.tls] client
 - **Once bound, always bound.** Turning the setting off does not unbind tokens issued while it was on.
 - **ID-JAG.** An ID-JAG from an IdP that is bound to a certificate (`cnf.x5t#S256`) is accepted at hop 0 only from an agent that authenticated with that same certificate, and only with this setting on. The root token is then bound to that certificate. With the setting off it is refused (`credential_cert_required`), so the IdP's binding is never dropped. See [identity providers](identity-providers.md#id-jag) and [ADR-0025](../decisions/0025-id-jag-certificate-binding.md).
 - **Rotation.** A token dies with its certificate. After a rotation, the tokens bound to the old certificate are refused with `client_certificate_mismatch`, even when both certificates are pinned for the agent. Get new tokens with the new certificate. With short-lived certificates (SPIFFE SVIDs), keep token lifetimes below the rotation interval.
+- **Lifetime.** A certificate-bound token never outlives its certificate: its `exp` is at most the certificate's `notAfter`, at hop 0 and at every exchange, so a renewal cannot take its lease past `notAfter` either. A token gets less than it asked for when the certificate expires first, and a certificate with less than a second left gets no token (400 `invalid_request` / `no_lifetime_left`). An expired certificate no longer authenticates (401 `client_authentication_failed`).
 
 | Situation | Answer |
 | --- | --- |

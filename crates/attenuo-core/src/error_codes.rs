@@ -252,7 +252,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("multiple_client_auth", BAD_REQUEST, NO_RPC, "Client credentials were sent in more than one way (HTTP Basic and the body, or a secret and a client assertion)."),
     e("no_agents_configured", BAD_CLIENT, NO_RPC, "No `[[agents]]` are configured, so no agent can authenticate."),
     e("no_capabilities_requested", BAD_REQUEST, NO_RPC, "The token request (`POST /token`, `POST /admin/root-token`) asks for no capability."),
-    e("no_lifetime_left", BAD_REQUEST, NO_RPC, "The new token would expire immediately."),
+    e("no_lifetime_left", BAD_REQUEST, NO_RPC, "The new token would expire immediately: a cap on its lifetime (the actor token's `exp`, or the `notAfter` of the TLS client certificate it is bound to) leaves under a second."),
     e("no_peps_configured", BAD_CLIENT, NO_RPC, "No `[[peps]]` are configured, so no PEP can authenticate."),
     e("no_root_grant", &[r(403, "no_root_grant"), r(400, "invalid_scope")], NO_RPC, "No `[[root_grants]]` entry covers the agent and user."),
     e("not_found", &[r(404, "not_found")], NO_RPC, "The resource does not exist, or is not visible to the caller."),

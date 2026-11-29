@@ -183,7 +183,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `multiple_client_auth` | 400 `invalid_request` |  |  | Client credentials were sent in more than one way (HTTP Basic and the body, or a secret and a client assertion). |
 | `no_agents_configured` | 401 `invalid_client` |  |  | No `[[agents]]` are configured, so no agent can authenticate. |
 | `no_capabilities_requested` | 400 `invalid_request` |  |  | The token request (`POST /token`, `POST /admin/root-token`) asks for no capability. |
-| `no_lifetime_left` | 400 `invalid_request` |  |  | The new token would expire immediately. |
+| `no_lifetime_left` | 400 `invalid_request` |  |  | The new token would expire immediately: a cap on its lifetime (the actor token's `exp`, or the `notAfter` of the TLS client certificate it is bound to) leaves under a second. |
 | `no_peps_configured` | 401 `invalid_client` |  |  | No `[[peps]]` are configured, so no PEP can authenticate. |
 | `no_root_grant` | 403, 400 `invalid_scope` |  |  | No `[[root_grants]]` entry covers the agent and user. |
 | `not_found` | 404 |  |  | The resource does not exist, or is not visible to the caller. |
@@ -370,7 +370,7 @@ A later-hop request authenticates its `actor` with `client_id` / `client_secret`
 | authenticated agent or actor token is not `actor` | `invalid_request` / `actor_mismatch` | `actor_mismatch` | `exchange_actor_mismatch` |
 | `actor` already in the chain | `invalid_request` / `duplicate_actor` | `duplicate_actor` | `exchange_duplicate_actor` |
 | `actor` is `attenuo` | `invalid_request` / `reserved_agent` | `reserved_agent` | `exchange_reserved_agent` |
-| actor token expires now | `invalid_request` / `actor_token_expired`, `no_lifetime_left` | the same | `exchange_no_lifetime_left` |
+| actor token expires now; or the child would be bound to a TLS client certificate that expires now | `invalid_request` / `actor_token_expired`, `no_lifetime_left` | the same | `exchange_no_lifetime_left` |
 | parent already delegated to this actor, or actor token reused | `invalid_grant` / `replayed` | `replayed` | `exchange_replayed` |
 | a requested capability has an invalid name or limit | `invalid_grant` | `invalid_capability` | `exchange_invalid_capability` |
 | the request is over a size bound (1,024 capabilities, argument constraints or `one_of` values in all, 1,024 values in a `one_of`) | `invalid_scope` | `too_many_capabilities`, `too_many_constraints`, `too_many_one_of_values`, `one_of_too_long` | `exchange_invalid_capability` |

@@ -36,6 +36,11 @@
 //! certificate from it. A key-bound (`cnf.jkt`) subject token keeps the DPoP rules of
 //! [`crate::dpop`] exactly, whatever this setting says: its child is key-bound.
 //!
+//! **Lifetime.** A certificate-bound token never outlives its certificate: wherever one is
+//! minted (hop 0 and every exchange), its `exp` is capped at the bound certificate's
+//! `notAfter` ([`bound_not_after`]), and a certificate with less than a second left gets no
+//! token (`no_lifetime_left`). A renewal never takes a lease past the token's `exp`.
+//!
 //! The certificate a token is bound to is the one thing that proves its holder. A new
 //! certificate (a rotation) does not carry the binding over: the agent gets new tokens.
 
@@ -364,6 +369,40 @@ pub(crate) fn bind_root(
     Ok(dpop.bind_new(header, "POST", url, now)?)
 }
 
+/// The latest expiry a new token with `cnf` may have: for a token bound to a certificate, the
+/// `notAfter` of `cert`, the certificate it is bound to (the one that authenticated the agent,
+/// or the one an exchange request showed for its certificate-bound subject token); `None` for
+/// any other token. The caller passes it as [`attenuo_token::IssueOptions::not_after`], so a
+/// certificate-bound token never outlives its certificate, whether or not the entry has CRLs,
+/// and a certificate that leaves under a second is refused as
+/// [`attenuo_token::TokenError::NoLifetimeLeft`] (`no_lifetime_left`).
+///
+/// Fails closed: when `cert` is not the bound certificate or its `notAfter` cannot be read
+/// (neither happens, since the binding was taken from `cert` or checked against it), the
+/// answer is the Unix epoch, which leaves no lifetime.
+pub(crate) fn bound_not_after(
+    cnf: Option<&Confirmation>,
+    cert: Option<&ClientCertificate>,
+) -> Option<OffsetDateTime> {
+    let bound = cnf?.cert_thumbprint()?;
+    let not_after = cert
+        .filter(|c| check_cert(bound, Some(c.sha256())).is_ok())
+        .and_then(|c| crate::client_pki::not_after(c.der().as_ref()))
+        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+    Some(not_after.unwrap_or(OffsetDateTime::UNIX_EPOCH))
+}
+
+/// The earlier of two optional caps on a token's expiry.
+pub(crate) fn earliest(
+    a: Option<OffsetDateTime>,
+    b: Option<OffsetDateTime>,
+) -> Option<OffsetDateTime> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// What an exchange request carries that decides its child's binding.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExchangeBinding<'a> {
@@ -514,6 +553,46 @@ mod tests {
             check_cert(&bound[..42], Some(a.sha256())),
             Err(CertFailure::Mismatch)
         );
+    }
+
+    /// A certificate-bound token is capped at its certificate's `notAfter`; any other token is
+    /// not capped; a certificate that is not the bound one, or whose `notAfter` cannot be read,
+    /// leaves no lifetime.
+    #[test]
+    fn a_bound_token_is_capped_at_the_certificate_not_after() {
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
+        params.not_before = at(1_000_000);
+        params.not_after = at(2_000_000);
+        let real = ClientCertificate::new(params.self_signed(&key).unwrap().der().clone());
+        let bound = Confirmation::x5t_s256(real.x5t_s256());
+        assert_eq!(
+            bound_not_after(Some(&bound), Some(&real)),
+            Some(at(2_000_000))
+        );
+        let unreadable = cert(b"a");
+        for (cnf, cert, want) in [
+            (None, Some(&real), None),
+            (Some(Confirmation::jkt("x")), Some(&real), None),
+            (Some(bound.clone()), None, Some(OffsetDateTime::UNIX_EPOCH)),
+            (
+                Some(bound.clone()),
+                Some(&unreadable),
+                Some(OffsetDateTime::UNIX_EPOCH),
+            ),
+            (
+                Some(Confirmation::x5t_s256(unreadable.x5t_s256())),
+                Some(&unreadable),
+                Some(OffsetDateTime::UNIX_EPOCH),
+            ),
+        ] {
+            assert_eq!(bound_not_after(cnf.as_ref(), cert), want, "{cnf:?}");
+        }
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(earliest(Some(at(5)), None), Some(at(5)));
+        assert_eq!(earliest(None, Some(at(5))), Some(at(5)));
+        assert_eq!(earliest(Some(at(5)), Some(at(3))), Some(at(3)));
     }
 
     #[test]
