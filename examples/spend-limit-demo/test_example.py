@@ -200,3 +200,7 @@ def test_run_sh_end_to_end() -> None:
     )
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     assert "5 purchases reached the payments server" in proc.stdout
+    # The budget_exhausted record names the limit and what the refused purchase asked for.
+    assert "refused by  hop 0 cap 0  sum amount: 10000 of 10000 used, the call asked for 3000" in (
+        proc.stdout
+    )

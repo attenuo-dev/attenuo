@@ -663,11 +663,20 @@ impl Pipeline {
                             max: c.max,
                         })
                         .collect();
-                    charged = (!limits.is_empty()).then_some(RecordBudget { charged: limits });
+                    charged = (!limits.is_empty()).then_some(RecordBudget {
+                        charged: limits,
+                        refused: None,
+                    });
                 }
-                Ok(ChargeOutcome::Exhausted { index, used }) => {
+                Ok(ChargeOutcome::Exhausted {
+                    index,
+                    used,
+                    before,
+                    requested,
+                }) => {
                     exhausted_at = ExhaustedAt::Charge;
-                    let hit = LimitHit::of(&budget.charges[index], used);
+                    let c = &budget.charges[index];
+                    let hit = LimitHit::of(c, used, before, requested);
                     diagnostics.push(hit.detail());
                     limit = Some(hit);
                     (decision, reason, policy_ids) = (
@@ -724,6 +733,15 @@ impl Pipeline {
             record.approval = Some(ApprovalInfo::new(Uuid::parse_str(id).unwrap_or_default()));
         }
         record.budget = charged.clone();
+        if record.reason == REASON_BUDGET_EXHAUSTED {
+            // Which limit refused the call and what it asked for (nothing was charged).
+            if let Some(hit) = &limit {
+                record.budget = Some(RecordBudget {
+                    charged: Vec::new(),
+                    refused: Some(hit.to_record()),
+                });
+            }
+        }
         record.usage = budget
             .usage
             .as_ref()
@@ -1084,7 +1102,25 @@ impl Pipeline {
                 LimitKind::CallsPer | LimitKind::Distinct => context.destination_new &= u == 0,
             }
             if hit.is_none() && held.checked_add(adds).is_none_or(|n| n > c.max) {
-                hit = Some(LimitHit::of(c, held));
+                // The record's figures: for `distinct`, the count before the call and how
+                // many of the call's values for this limit are new to it; else as charged.
+                let (before, requested) = match c.kind {
+                    LimitKind::Distinct => {
+                        let new = charges
+                            .iter()
+                            .zip(&used)
+                            .filter(|(o, &seen)| {
+                                !o.usage
+                                    && o.kind == LimitKind::Distinct
+                                    && (o.hop, o.cap) == (c.hop, c.cap)
+                                    && seen == 0
+                            })
+                            .count();
+                        (count, u64::try_from(new).unwrap_or(u64::MAX))
+                    }
+                    _ => (held, adds),
+                };
+                hit = Some(LimitHit::of(c, held, before, requested));
             }
         }
         if let Some(h) = &hit {

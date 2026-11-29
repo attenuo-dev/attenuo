@@ -81,7 +81,12 @@ fn call_is_charged_to_every_ancestor_hop_all_or_nothing() {
         // is charged, not even the root's counter, which still has room.
         assert_eq!(
             store.charge("d2", &call, t0()).unwrap(),
-            ChargeOutcome::Exhausted { index: 1, used: 1 },
+            ChargeOutcome::Exhausted {
+                index: 1,
+                used: 1,
+                before: 1,
+                requested: 1
+            },
             "{name}"
         );
         assert_eq!(store.budget_used(&call).unwrap(), vec![1, 1, 40], "{name}");
@@ -97,7 +102,12 @@ fn call_is_charged_to_every_ancestor_hop_all_or_nothing() {
         // ... and then the root's counter refuses the sibling's next one.
         assert_eq!(
             store.charge("d4", &sibling, t0()).unwrap(),
-            ChargeOutcome::Exhausted { index: 0, used: 2 },
+            ChargeOutcome::Exhausted {
+                index: 0,
+                used: 2,
+                before: 2,
+                requested: 1
+            },
             "{name}"
         );
     }
@@ -117,7 +127,12 @@ fn calls_per_counts_each_value_separately_and_a_call_cannot_double_count() {
         );
         assert_eq!(
             store.charge("d3", &[per("root", "emma", 1)], t0()).unwrap(),
-            ChargeOutcome::Exhausted { index: 0, used: 1 },
+            ChargeOutcome::Exhausted {
+                index: 0,
+                used: 1,
+                before: 1,
+                requested: 1
+            },
             "{name}"
         );
         // Two charges of one counter in one call add up.
@@ -133,7 +148,13 @@ fn calls_per_counts_each_value_separately_and_a_call_cannot_double_count() {
         ];
         assert_eq!(
             store.charge("d5", &thrice, t0()).unwrap(),
-            ChargeOutcome::Exhausted { index: 2, used: 2 },
+            // The counter held 0 before the call, whose three charges asked for 3.
+            ChargeOutcome::Exhausted {
+                index: 2,
+                used: 2,
+                before: 0,
+                requested: 3
+            },
             "{name}"
         );
         assert_eq!(
@@ -283,7 +304,12 @@ fn sqlite_counters_survive_reopen_and_hold_no_values_in_clear() {
         store
             .charge("d2", &[per("root", "FR00EMMA", 1)], t0())
             .unwrap(),
-        ChargeOutcome::Exhausted { index: 0, used: 1 }
+        ChargeOutcome::Exhausted {
+            index: 0,
+            used: 1,
+            before: 1,
+            requested: 1
+        }
     );
     let dump: Vec<String> = store
         .with_connection(|c| {
@@ -424,7 +450,14 @@ fn distinct_counts_new_values_once_and_refunds_them() {
                     t0()
                 )
                 .unwrap(),
-            ChargeOutcome::Exhausted { index: 1, used: 2 },
+            // `used` counts b.example, new earlier in the call; the limit held 1 before the
+            // call, which brought 2 new values.
+            ChargeOutcome::Exhausted {
+                index: 1,
+                used: 2,
+                before: 1,
+                requested: 2
+            },
             "{name}"
         );
         assert_eq!(count(store.as_ref()), 1, "{name}");
@@ -442,7 +475,12 @@ fn distinct_counts_new_values_once_and_refunds_them() {
             store
                 .charge("d5", &[distinct("root", "c.example", 2)], t0())
                 .unwrap(),
-            ChargeOutcome::Exhausted { index: 0, used: 2 },
+            ChargeOutcome::Exhausted {
+                index: 0,
+                used: 2,
+                before: 2,
+                requested: 1
+            },
             "{name}"
         );
         assert_eq!(
@@ -500,7 +538,12 @@ fn a_distinct_refund_keeps_a_value_a_later_call_used_sr62() {
         assert_eq!(count(store.as_ref()), 1, "{name}");
         assert_eq!(
             store.charge("c", &y(), t0()).unwrap(),
-            ChargeOutcome::Exhausted { index: 0, used: 1 },
+            ChargeOutcome::Exhausted {
+                index: 0,
+                used: 1,
+                before: 1,
+                requested: 1
+            },
             "{name}: y must not fit while b's x counts"
         );
         // A repeat of x after A's refund still passes and is logged too.

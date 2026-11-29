@@ -193,11 +193,14 @@ function chainPanel(r, leaseStates) {
 }
 
 // Run limits (ADR-0010): `budget.charged` lists every counter an allowed call drew on, with
-// what it held afterwards; `usage` is the run's usage of a destructive tool as the policy saw
-// it before the call. Argument names come from tokens and catalogs; h() renders them as text.
+// what it held afterwards; `budget.refused` is the limit that refused a `budget_exhausted`
+// call, with what the call asked for; `usage` is the run's usage of a destructive tool as the
+// policy saw it before the call. Argument names come from tokens and catalogs; h() renders
+// them as text.
 export function budgetPanel(r) {
   const charged = (r.budget && r.budget.charged) || [];
-  if (!charged.length && !r.usage) return null;
+  const refused = r.budget && r.budget.refused;
+  if (!charged.length && !refused && !r.usage) return null;
   const panel = h('section', { class: 'panel' }, h('header', null, h('h2', null, 'Run limits and usage')));
   if (charged.length) {
     const rows = charged.map((c) => {
@@ -214,6 +217,20 @@ export function budgetPanel(r) {
     append(panel, [
       h('p', { class: 'small muted' }, 'Every limit this call was charged against, in every hop of the chain, and what its counter held afterwards. For ', mono('distinct'), ', the counter is how many values the limit has seen.'),
       table(['Hop', 'Capability', 'Kind', 'Argument', 'Used after', 'Max', 'Left'], rows, { short: true })]);
+  }
+  if (refused) {
+    const lease = r.leases[refused.hop];
+    append(panel, [
+      h('p', { class: 'small muted' }, 'The limit that refused this call, what its counter held before the call, and what the call asked for: 1 for a call count, the amount for a ', mono('sum'), ', or the number of new values for a ', mono('distinct'), '. Nothing was charged.'),
+      table(['Hop', 'Capability', 'Kind', 'Argument', 'Used', 'Max', 'Asked for'], [
+        h('tr', null,
+          h('td', null, `hop ${refused.hop} `, lease ? link(['lease', lease], short(lease, 10)) : null),
+          h('td', { class: 'num' }, mono(refused.cap)),
+          h('td', null, h('span', { class: 'tag' }, refused.kind)),
+          h('td', null, refused.arg ? mono(refused.arg) : h('span', { class: 'muted' }, '—')),
+          h('td', { class: 'num' }, mono(refused.used)),
+          h('td', { class: 'num' }, mono(refused.max)),
+          h('td', { class: 'num' }, mono(refused.requested)))], { short: true })]);
   }
   if (r.usage) {
     append(panel, [kv([
