@@ -235,7 +235,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-audit@0.22.2
       - run: cargo audit --file Cargo.lock
@@ -259,6 +259,10 @@ jobs:
       # the binaries built above and fails on any step, audit count or upstream count that differs.
       - name: Multi-hop delegation demo
         run: bash examples/multi-hop-demo/run.sh
+      # The spend limit demo (a run budget, an approval above a threshold, budget_exhausted),
+      # with its Python fake payments server and scripted agent; same checks as above.
+      - name: Spend limit demo
+        run: bash examples/spend-limit-demo/run.sh
       # Hop 0 from an ID token: a mock OIDC IdP (the server's mock_idp example), POST /token with
       # the dev mint off, one exchange, one allowed and one denied call. Same checks as above.
       - name: IdP exchange demo
@@ -381,7 +385,7 @@ jobs:
         with:
           shared-key: debug
           save-if: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "20"
           cache: npm
@@ -418,7 +422,7 @@ jobs:
           shared-key: debug
           save-if: false
       - name: attenuo policy test
-        run: cargo run --locked -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml
+        run: cargo run --locked -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml examples/spend-limit-demo/policy_test.yaml
       - name: attenuo policy test (config/policies)
         run: cargo run --locked -q -p attenuo-cli -- policy test --fail-on-unexercised config/policies/*_test.yaml
 

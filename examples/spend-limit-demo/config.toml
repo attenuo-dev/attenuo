@@ -1,0 +1,67 @@
+# attenuo-server config for the spend limit demo (see README.md).
+#
+# run.sh copies this file, rewrites the two ports and the policy path, and starts the server
+# from the copy. Nothing here is secret: the admin token is a demo value that is accepted only
+# because the server listens on loopback.
+
+[server]
+listen = "127.0.0.1:18085"
+
+[issuer]
+issuer = "http://127.0.0.1:18085"
+audience = "attenuo"
+default_ttl_seconds = 900
+# No key path: an ephemeral key per start, which is what a throwaway demo wants.
+
+[policy]
+policies_path = "examples/spend-limit-demo/policy.cedar"
+
+# The one tool of the fake payments server. `amount` is in cents: run limits and Cedar
+# comparisons count whole numbers, so it is a `long`, not a `decimal`. A whole-valued number such
+# as 12.0 or 1e3 still counts as a `long`: it is charged as 12 or 1000 and forwarded to the
+# upstream as written. A fraction (12.5) is refused with `limit_arg_invalid`. Every action a policy
+# names must be in the catalog, with the argument types it tests. A tool that is not readonly is
+# destructive by default.
+#
+# The tool's output keeps the default label, `untrusted` (output labelling, ADR-0009): the audit
+# log marks each receipt `label=untrusted`. This policy reads no run labels, so it changes nothing
+# here.
+[policy.catalog.payments.purchase]
+inputs = { merchant = "string", item = "string", amount = "long", currency = "string" }
+
+[audit]
+sqlite_path = ":memory:"
+
+# Purchases above the threshold in policy.cedar wait for an approval. Only an ID token with this
+# audience may approve at POST /approvals/{id}; nothing in the demo issues one, so approvals here
+# come from the operator (`attenuo approval grant` / `decline`). Unset, the server warns, and
+# off loopback refuses to start (SR-64).
+[approvals]
+client_id = "demo-approval-page"
+
+[[upstreams]]
+name = "payments"
+url = "http://127.0.0.1:13005/mcp"
+
+[admin]
+# A placeholder is accepted only because listen is loopback (the server warns). Never reuse it.
+token = "demo-admin-token"
+
+# The run's budget. alice's `shopper` agent may call `purchase`, only in euros, and the whole run
+# may spend at most 10000 cents (100.00 EUR) in all: a `sum` limit over the `amount` argument.
+# The limit is copied into the root token, so it is signed into the token, counted by the server
+# per run (the root lease), and charged for every hop the shopper delegates to as well. A call
+# that would go over it is refused with `budget_exhausted` before policy runs; no approval can
+# pass it. Denied and held calls are not charged.
+[[root_grants]]
+subject = "alice"
+issuer = "https://idp.example"
+agent = "shopper"
+capabilities = [
+  { server = "payments", tool = "purchase", constraints = { currency = { op = "equals", value = "EUR" } }, limits = { sum = { arg = "amount", max = 10000 } } },
+]
+
+# Demo only: mounts POST /admin/root-token so step 1 works without an identity provider.
+# Real deployments leave this off and mint root tokens from an OIDC ID token or ID-JAG.
+[dev]
+allow_root_mint = true

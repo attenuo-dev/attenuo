@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local pre-push checks: fmt, clippy, tests, and the three scripted demos.
+# Local pre-push checks: fmt, clippy, tests, and the four scripted demos.
 #
 #   scripts/dev.sh            # everything
 #   scripts/dev.sh fmt|clippy|test|demo|guide|walkthrough|snippets|policy|docs|deny|links|fuzz|lean   # one step
@@ -14,7 +14,7 @@ clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
 test_()  { cargo test --workspace; }
 demo()   {
   bash examples/github-leak-demo/run.sh && bash examples/multi-hop-demo/run.sh \
-    && bash examples/idp-exchange-demo/run.sh
+    && bash examples/spend-limit-demo/run.sh && bash examples/idp-exchange-demo/run.sh
 }
 guide()  { bash scripts/check-getting-started.sh; }
 walkthrough() { bash scripts/check-doc-commands.sh docs/guides/walkthrough.md; }
@@ -30,7 +30,7 @@ snippets() {
   else echo "sdk/typescript/node_modules missing (npm ci), skipping the TypeScript snippets"; fi
 }
 policy() {
-  cargo run -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml
+  cargo run -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml examples/spend-limit-demo/policy_test.yaml
   cargo run -q -p attenuo-cli -- policy test --fail-on-unexercised config/policies/*_test.yaml
 }
 docs()   { RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps; }
