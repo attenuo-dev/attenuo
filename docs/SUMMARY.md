@@ -12,6 +12,7 @@
   - [Binding tokens to keys](guides/binding-tokens-to-keys.md)
   - [Admin console](guides/admin-console.md)
   - [Observability](guides/observability.md)
+  - [Audit records to a SIEM](guides/audit-to-siem.md)
   - [agentgateway](guides/agentgateway.md)
 - [Demo recordings](demo/README.md)
 
