@@ -16,8 +16,9 @@
 //!    are never trusted here, and neither is a `tls_client_spiffe_bundle_ca_pem_path`.
 //! 2. The SVID. It is not a CA certificate (`CA:TRUE` is refused here too); it has a
 //!    `keyUsage` extension with `digitalSignature` and without `keyCertSign` and `cRLSign`
-//!    (X509-SVID §4.3); and it carries exactly one URI name, counted in the DER as well, equal
-//!    byte for byte to `tls_client_spiffe_bundle_endpoint_spiffe_id`.
+//!    (X509-SVID §4.3); and it carries exactly one URI name, counted in the DER (every
+//!    encoding of `[6]`), readable as UTF-8 text, and equal byte for byte to
+//!    `tls_client_spiffe_bundle_endpoint_spiffe_id`.
 //! 3. No host name check: the configured SPIFFE ID is the endpoint's name in this profile.
 //!
 //! The signature of the handshake is checked by rustls's own functions
@@ -30,8 +31,13 @@
 //! # The bundle held
 //!
 //! At start (and when an agents reload builds a new source) the bundle held is the one of the
-//! state file (`tls_client_spiffe_bundle_state_path`) when that file exists, else the one of
-//! the bootstrap file (`tls_client_spiffe_bundle_bootstrap_path`). Every bundle a fetch puts
+//! state file (`tls_client_spiffe_bundle_state_path`) when that file exists and was written
+//! for the entry's settings with the bootstrap file of today, else the one of the bootstrap file
+//! (`tls_client_spiffe_bundle_bootstrap_path`). The state file records the SHA-256 of the
+//! bootstrap file it was written with: when the bootstrap file changed since, the new
+//! bootstrap bundle is held (a warning says so), and the next good fetch replaces the state
+//! file. Changing the bootstrap file is the way out after a compromise of the endpoint or of a
+//! root. The bundle held, where it came from and its roots digest are logged. Every bundle a fetch puts
 //! in force, by the rules of [`crate::client_spiffe`] (sequence floor included), becomes the
 //! bundle held at once, and is written to the state file ([`write_state`]). Only its roots
 //! within their dates check the endpoint. Its age does not matter here: past the maximum age
@@ -45,19 +51,23 @@
 //! # The state file
 //!
 //! Written atomically (a new file of mode 0600 in the same directory, flushed, renamed over
-//! the old one, and the directory flushed) by one writer at a time per source, after a
-//! fetch put a bundle with other roots or another sequence in force. Read as data an
-//! attacker may have changed, though only someone who can write the server's state directory
-//! can: a regular file (not a symbolic link) of at most [`MAX_STATE_BYTES`], on Unix owned
-//! by the server's user and not writable by group or others, with exactly the members
-//! [`state_document`] writes, for this URL, trust domain and endpoint SPIFFE ID, and a bundle
-//! that passes [`crate::client_spiffe::parse`]. A file that breaks any rule refuses the
-//! start (or the reload): the message says to remove it, which makes the bootstrap bundle the
-//! one held again.
+//! the old one, and the directory flushed) after a fetch put a bundle with other roots or
+//! another sequence in force. One writer at a time per state file in the process (a lock per
+//! canonical path), and a source an agents reload replaced writes no more ([`Endpoint::retire`]),
+//! so an old source never overwrites what the new one wrote. Read as data an attacker may
+//! have changed, though only someone who can write the server's state directory can (a
+//! warning says so when the directory is writable by group or others): a regular file, opened
+//! without following a symbolic link (`O_NOFOLLOW` on Unix), of at most [`MAX_STATE_BYTES`],
+//! on Unix owned by the server's user and not writable by group or others ([`owner_and_mode`]),
+//! of format [`STATE_FORMAT`], with exactly the members [`state_document`] writes, and a
+//! bundle that passes [`crate::client_spiffe::parse`]. A file that breaks any rule refuses
+//! the start (or the reload): the message says to remove it, which makes the bootstrap bundle
+//! the one held again. A good file written with another bootstrap file, or for another URL,
+//! trust domain or endpoint SPIFFE ID than the entry's, is not used ([`StateRead::Stale`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -69,7 +79,9 @@ use sha2::{Digest, Sha256};
 use crate::client_spiffe::{Parsed, Roots, MAX_BUNDLE_BYTES};
 
 /// The `attenuo_spiffe_bundle_state` version [`state_document`] writes, and the only one read.
-pub(crate) const STATE_FORMAT: u64 = 1;
+/// Version 2 added `bootstrap_sha256`; a file of version 1 (never released) is refused with
+/// the message to remove it.
+pub(crate) const STATE_FORMAT: u64 = 2;
 /// Largest state file read: a bundle and a few names.
 pub(crate) const MAX_STATE_BYTES: usize = MAX_BUNDLE_BYTES + 64 * 1024;
 /// The longest presented URI name a refusal names in the log.
@@ -125,12 +137,18 @@ pub(crate) struct Endpoint {
     /// `tls_client_spiffe_bundle_bootstrap_path` as written, and the SHA-256 of its bytes.
     pub(crate) bootstrap_path: PathBuf,
     pub(crate) bootstrap_sha256: String,
-    /// `tls_client_spiffe_bundle_state_path` as written.
+    /// `tls_client_spiffe_bundle_state_path` as written, and as [`canonical`] makes it.
     pub(crate) state_path: PathBuf,
+    pub(crate) state_key: PathBuf,
     pub(crate) trust: Arc<Trust>,
-    /// The roots digest and sequence the state file holds, as far as this source knows; one
-    /// writer at a time.
-    pub(crate) persisted: tokio::sync::Mutex<Option<(String, Option<u64>)>>,
+    /// The roots digest and sequence the state file holds, as far as this source knows; read
+    /// and set under `write_lock`.
+    pub(crate) persisted: Mutex<Option<(String, Option<u64>)>>,
+    /// The writers' lock of the state file, shared by every source of the process with the
+    /// same `state_key` ([`state_lock`]).
+    pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Set when an agents reload replaced the source: it writes the state file no more.
+    retired: AtomicBool,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -164,21 +182,63 @@ impl Endpoint {
                     settings.bootstrap_path.display().to_string()
                 )
             })?;
-        let state =
-            read_state(settings.state_path, key, trust_domain, settings.id).map_err(|e| {
-                format!(
+        let state = read_state(
+            settings.state_path,
+            key,
+            trust_domain,
+            settings.id,
+            &bootstrap_sha256,
+        )
+        .map_err(|e| {
+            format!(
                 "tls_client_spiffe_bundle_state_path {:?}: {e}. Remove the file to start again \
                  from the bundle of tls_client_spiffe_bundle_bootstrap_path",
                 settings.state_path.display().to_string()
             )
-            })?;
+        })?;
         let (roots, from, persisted) = match state {
-            Some((parsed, roots)) => {
+            StateRead::Held { parsed, roots } => {
                 let mark = (roots.sha256().to_owned(), parsed.sequence);
                 (roots, TrustFrom::StateFile, Some(mark))
             }
-            None => (bootstrap, TrustFrom::Bootstrap, None),
+            StateRead::Stale(why) => {
+                tracing::warn!(
+                    trust_domain,
+                    state_path = %settings.state_path.display(),
+                    bootstrap_path = %settings.bootstrap_path.display(),
+                    bootstrap_sha256 = %bootstrap_sha256,
+                    "SPIFFE state file not used: {why}. The bundle of the bootstrap file is \
+                     held for the https_spiffe bundle endpoint, not the state file's, and the \
+                     next good fetch replaces the state file"
+                );
+                (bootstrap, TrustFrom::Bootstrap, None)
+            }
+            StateRead::Missing => (bootstrap, TrustFrom::Bootstrap, None),
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(parent_dir(settings.state_path)) {
+                if meta.permissions().mode() & 0o022 != 0 {
+                    tracing::warn!(
+                        trust_domain,
+                        state_path = %settings.state_path.display(),
+                        "the directory of tls_client_spiffe_bundle_state_path is writable by its \
+                         group or by others: they can remove or replace the state file, and so \
+                         make the server hold the bootstrap bundle or refuse to start. Give the \
+                         directory to the server's user alone (mode 0700)"
+                    );
+                }
+            }
+        }
+        tracing::info!(
+            trust_domain,
+            endpoint_spiffe_id = settings.id,
+            endpoint_trust = from.label(),
+            roots_sha256 = roots.sha256(),
+            roots_in_date = roots.in_date_count(now),
+            "SPIFFE bundle held for the https_spiffe bundle endpoint"
+        );
         if roots.in_date_count(now) == 0 {
             tracing::warn!(
                 trust_domain,
@@ -188,34 +248,145 @@ impl Endpoint {
                  in tls_client_spiffe_bundle_bootstrap_path, remove the state file, and reload"
             );
         }
+        let state_key = canonical(settings.state_path);
         Ok(Self {
             id: settings.id.to_owned(),
             bootstrap_path: settings.bootstrap_path.to_path_buf(),
             bootstrap_sha256,
             state_path: settings.state_path.to_path_buf(),
+            write_lock: state_lock(&state_key),
+            state_key,
             trust: Arc::new(Trust::new(roots, from)),
-            persisted: tokio::sync::Mutex::new(persisted),
+            persisted: Mutex::new(persisted),
+            retired: AtomicBool::new(false),
         })
     }
 
     /// The settings that must be equal for a reload to keep a source's bundle.
     pub(crate) fn reload_key(&self) -> (&str, &str, &Path) {
-        (&self.id, &self.bootstrap_sha256, &self.state_path)
+        (&self.id, &self.bootstrap_sha256, &self.state_key)
+    }
+
+    /// The source was replaced by an agents reload: it writes the state file no more.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+}
+
+/// The directory of a file path (`.` for a bare name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` with its directory made canonical (symbolic links and `..` resolved) and its file
+/// name kept, so that two spellings of one file compare equal even before the file exists.
+/// Absolute without resolving anything when the directory cannot be read.
+pub(crate) fn canonical(path: &Path) -> PathBuf {
+    let absolute = || std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(name) = path.file_name() else {
+        return absolute();
+    };
+    match std::fs::canonicalize(parent_dir(path)) {
+        Ok(dir) => dir.join(name),
+        Err(_) => absolute(),
+    }
+}
+
+/// The writers' lock of the state file `key` (a [`canonical`] path), one per path in the
+/// process while a source holds it.
+fn state_lock(key: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = Vec<(PathBuf, Weak<tokio::sync::Mutex<()>>)>;
+    static LOCKS: Mutex<Locks> = Mutex::new(Vec::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(lock) = locks
+        .iter()
+        .find(|(p, _)| p == key)
+        .and_then(|(_, w)| w.upgrade())
+    {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.push((key.to_path_buf(), Arc::downgrade(&lock)));
+    lock
+}
+
+/// The owner and mode rule of the state file on Unix: owned by `euid` (the user the server
+/// runs as, which writes it) and not writable by its group or by others.
+pub(crate) fn owner_and_mode(uid: u32, euid: u32, mode: u32) -> Result<(), &'static str> {
+    if mode & 0o022 != 0 {
+        return Err(
+            "the file is writable by its group or by others; the server writes it with \
+                    mode 0600",
+        );
+    }
+    if uid != euid {
+        return Err("the file is not owned by the user the server runs as, which writes it");
+    }
+    Ok(())
+}
+
+/// Open `path` for reading. Without `follow`, a symbolic link is refused by the open itself
+/// (`O_NOFOLLOW`, with `O_NONBLOCK` so that a FIFO does not block it) on Unix, and by a
+/// check before the open elsewhere.
+fn open(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
+    if follow {
+        return std::fs::File::open(path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits().cast_signed())
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::other("a symbolic link"));
+        }
+        std::fs::File::open(path)
+    }
+}
+
+/// Whether an open without following failed on a symbolic link.
+fn is_symlink_refusal(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        e.to_string() == "a symbolic link"
     }
 }
 
 /// The bytes of a small regular file (a symbolic link to one is followed when `follow`),
-/// checked on the open file, read with a bound.
-fn read_small(path: &Path, max: usize, follow: bool) -> Result<(Vec<u8>, std::fs::File), String> {
+/// checked on the open file, read with a bound. `Ok(None)` when it does not exist.
+fn read_small(
+    path: &Path,
+    max: usize,
+    follow: bool,
+) -> Result<Option<(Vec<u8>, std::fs::File)>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
-    if !follow {
-        let meta = std::fs::symlink_metadata(path).map_err(unreadable)?;
-        if !meta.file_type().is_file() {
-            return Err("not a regular file (a symbolic link is refused)".into());
+    let file = match open(path, follow) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if !follow && is_symlink_refusal(&e) => {
+            return Err("not a regular file (a symbolic link is refused)".into())
         }
-    }
-    let file = std::fs::File::open(path).map_err(unreadable)?;
+        Err(e) => return Err(unreadable(e)),
+    };
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err("not a regular file".into());
@@ -232,7 +403,7 @@ fn read_small(path: &Path, max: usize, follow: bool) -> Result<(Vec<u8>, std::fs
     if bytes.len() > max {
         return Err(too_big());
     }
-    Ok((bytes, file))
+    Ok(Some((bytes, file)))
 }
 
 /// A bundle document read by the rules of a fetched one, as roots.
@@ -243,46 +414,59 @@ fn bundle_roots(doc: &Value) -> Result<(Parsed, Arc<Roots>), String> {
 }
 
 /// The bootstrap bundle file: a SPIFFE bundle document, by the rules of a fetched one; its
-/// roots and the SHA-256 of the file's bytes.
+/// roots and the SHA-256 of the file's bytes. A symbolic link is followed: the operator's
+/// file, which a Kubernetes ConfigMap or Secret volume mounts as one.
 pub(crate) fn read_bootstrap(path: &Path) -> Result<(Arc<Roots>, String), String> {
-    let (bytes, _) = read_small(path, MAX_BUNDLE_BYTES, true)?;
+    let (bytes, _) = read_small(path, MAX_BUNDLE_BYTES, true)?
+        .ok_or_else(|| "cannot read the file (it does not exist)".to_owned())?;
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "not a JSON document (a SPIFFE bundle, as `spire-server bundle show -format spiffe` prints it)".to_owned())?;
     let (_, roots) = bundle_roots(&doc)?;
     Ok((roots, hex::encode(Sha256::digest(&bytes))))
 }
 
-/// The state file, `None` when it does not exist. See the module docs for the rules.
+/// What the state file gives the source.
+pub(crate) enum StateRead {
+    /// There is no state file.
+    Missing,
+    /// A state file of this source: its bundle is the one held.
+    Held { parsed: Parsed, roots: Arc<Roots> },
+    /// A good state file written with another bootstrap file than today's, or for other
+    /// settings than the entry's (why, for the warning): the bootstrap bundle is held, and the
+    /// next good fetch replaces the file.
+    Stale(&'static str),
+}
+
+/// The members of a state file, all of them.
+const STATE_MEMBERS: [&str; 7] = [
+    "attenuo_spiffe_bundle_state",
+    "bundle_url",
+    "trust_domain",
+    "endpoint_spiffe_id",
+    "bootstrap_sha256",
+    "fetched_at",
+    "bundle",
+];
+
+/// The state file for the source of `key`, `trust_domain` and `endpoint_id`, whose bootstrap
+/// file has the SHA-256 `bootstrap_sha256` today. See the module docs for the rules.
 pub(crate) fn read_state(
     path: &Path,
     key: &str,
     trust_domain: &str,
     endpoint_id: &str,
-) -> Result<Option<(Parsed, Arc<Roots>)>, String> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read the file ({e})")),
-        Ok(_) => {}
-    }
-    let (bytes, file) = read_small(path, MAX_STATE_BYTES, false)?;
+    bootstrap_sha256: &str,
+) -> Result<StateRead, String> {
+    let Some((bytes, file)) = read_small(path, MAX_STATE_BYTES, false)? else {
+        return Ok(StateRead::Missing);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot read the file ({e})"))?;
-        if meta.mode() & 0o022 != 0 {
-            return Err(
-                "the file is writable by its group or by others; the server writes \
-                        it with mode 0600"
-                    .into(),
-            );
-        }
-        if meta.uid() != rustix::process::geteuid().as_raw() {
-            return Err(
-                "the file is not owned by the user the server runs as, which writes it".into(),
-            );
-        }
+        owner_and_mode(meta.uid(), rustix::process::geteuid().as_raw(), meta.mode())?;
     }
     #[cfg(not(unix))]
     drop(file);
@@ -291,23 +475,35 @@ pub(crate) fn read_state(
     let Some(obj) = doc.as_object() else {
         return Err("not a JSON object".into());
     };
-    const MEMBERS: [&str; 6] = [
-        "attenuo_spiffe_bundle_state",
-        "bundle_url",
-        "trust_domain",
-        "endpoint_spiffe_id",
-        "fetched_at",
-        "bundle",
-    ];
-    if obj.len() != MEMBERS.len() || !MEMBERS.iter().all(|m| obj.contains_key(*m)) {
+    // The version first, so that a file of another version is named as such.
+    if obj
+        .get("attenuo_spiffe_bundle_state")
+        .and_then(Value::as_u64)
+        != Some(STATE_FORMAT)
+    {
         return Err(format!(
-            "not a state file of this server: it must hold exactly the members {}",
-            MEMBERS.join(", ")
+            "attenuo_spiffe_bundle_state is not {STATE_FORMAT}, the only version this server \
+             reads (an earlier build wrote version 1)"
         ));
     }
-    if obj["attenuo_spiffe_bundle_state"].as_u64() != Some(STATE_FORMAT) {
+    if obj.len() != STATE_MEMBERS.len() || !STATE_MEMBERS.iter().all(|m| obj.contains_key(*m)) {
         return Err(format!(
-            "attenuo_spiffe_bundle_state is not {STATE_FORMAT}, the only version read"
+            "not a state file of this server: it must hold exactly the members {}",
+            STATE_MEMBERS.join(", ")
+        ));
+    }
+    if obj["fetched_at"].as_i64().is_none() {
+        return Err("fetched_at is not an integer".into());
+    }
+    let Some(recorded) = obj["bootstrap_sha256"].as_str() else {
+        return Err("bootstrap_sha256 is not a string".into());
+    };
+    let (parsed, roots) =
+        bundle_roots(&obj["bundle"]).map_err(|e| format!("its bundle is refused: {e}"))?;
+    // A new bootstrap file wins over everything the state file says: the operator's way out.
+    if recorded != bootstrap_sha256 {
+        return Ok(StateRead::Stale(
+            "the bootstrap file changed since the state file was written",
         ));
     }
     let matches = |member: &str, want: &str| obj[member].as_str() == Some(want);
@@ -315,28 +511,24 @@ pub(crate) fn read_state(
         || !matches("trust_domain", trust_domain)
         || !matches("endpoint_spiffe_id", endpoint_id)
     {
-        return Err(
-            "it was written for another bundle URL, trust domain or endpoint SPIFFE \
-                    ID than the entry's"
-                .into(),
-        );
+        return Ok(StateRead::Stale(
+            "the state file was written for another bundle URL, trust domain or endpoint \
+             SPIFFE ID than the entry's",
+        ));
     }
-    if obj["fetched_at"].as_i64().is_none() {
-        return Err("fetched_at is not an integer".into());
-    }
-    bundle_roots(&obj["bundle"])
-        .map(Some)
-        .map_err(|e| format!("its bundle is refused: {e}"))
+    Ok(StateRead::Held { parsed, roots })
 }
 
 /// The state file's content for a bundle of `roots` and `sequence` that a fetch at
-/// `fetched_at` put in force, for the source of `key`, `trust_domain` and `endpoint_id`. The
-/// bundle holds one `x509-svid` key per root, with the root alone in `x5c`, and the
-/// `spiffe_sequence`: what [`crate::client_spiffe::parse`] reads back.
+/// `fetched_at` put in force, for the source of `key`, `trust_domain` and `endpoint_id`
+/// whose bootstrap file has the SHA-256 `bootstrap_sha256`. The bundle holds one `x509-svid`
+/// key per root, with the root alone in `x5c`, and the `spiffe_sequence`: what
+/// [`crate::client_spiffe::parse`] reads back.
 pub(crate) fn state_document(
     key: &str,
     trust_domain: &str,
     endpoint_id: &str,
+    bootstrap_sha256: &str,
     fetched_at: i64,
     roots: &[CertificateDer<'_>],
     sequence: Option<u64>,
@@ -357,6 +549,7 @@ pub(crate) fn state_document(
         "bundle_url": key,
         "trust_domain": trust_domain,
         "endpoint_spiffe_id": endpoint_id,
+        "bootstrap_sha256": bootstrap_sha256,
         "fetched_at": fetched_at,
         "bundle": bundle,
     });
@@ -370,10 +563,7 @@ pub(crate) fn state_document(
 pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
+    let dir = parent_dir(path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -402,17 +592,14 @@ pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return written;
     }
     #[cfg(unix)]
-    std::fs::File::open(&dir)?.sync_all()?;
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 /// Whether the state file's directory exists: checked at start, since the file is written
 /// only after a fetch.
 pub(crate) fn check_state_dir(path: &Path) -> Result<(), String> {
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
+    let dir = parent_dir(path);
     if path.file_name().is_none() {
         return Err("names no file".into());
     }
@@ -521,12 +708,23 @@ pub(crate) fn check_svid(
     key_usage_ok(end_entity.as_ref()).map_err(str::to_owned)?;
     let ee =
         webpki::EndEntityCert::try_from(end_entity).map_err(|_| "it cannot be read".to_owned())?;
+    // Counted in the DER, every encoding of a URI name included; then read.
+    match crate::client_pki::uri_name_count(end_entity.as_ref()) {
+        None => return Err("its subjectAltName extension cannot be read".into()),
+        Some(1) => {}
+        Some(n) => {
+            return Err(format!(
+                "it carries {n} URI names; an X.509-SVID carries exactly one"
+            ))
+        }
+    }
     let names: Vec<&str> = ee.valid_uri_names().collect();
-    if names.len() != 1 || crate::client_pki::uri_name_count(end_entity.as_ref()) != Some(1) {
-        return Err(format!(
-            "it carries {} URI names; an X.509-SVID carries exactly one",
-            crate::client_pki::uri_name_count(end_entity.as_ref()).unwrap_or(names.len())
-        ));
+    if names.len() != 1 {
+        return Err(
+            "its one URI name cannot be read (it is not UTF-8 text, or not encoded as a \
+             primitive [6])"
+                .into(),
+        );
     }
     if names[0] != id {
         let shown: String = names[0].chars().take(LOGGED_NAME_CHARS).collect();
@@ -759,11 +957,13 @@ mod tests {
         )
     }
 
+    /// The answer to a request: a keep-alive one, so that only the client decides whether a
+    /// connection is used again.
     fn answer(doc: &Value) -> Vec<u8> {
         let body = doc.to_string();
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
+             \r\n{body}",
             body.len()
         )
         .into_bytes()
@@ -771,7 +971,12 @@ mod tests {
 
     impl TestEndpoint {
         async fn start(id: Identity, doc: &Value) -> Self {
-            let now = Arc::new(Mutex::new((server_config(id), answer(doc))));
+            Self::start_config(server_config(id), doc).await
+        }
+
+        /// The endpoint with a TLS configuration of the test's own.
+        async fn start_config(config: Arc<rustls::ServerConfig>, doc: &Value) -> Self {
+            let now = Arc::new(Mutex::new((config, answer(doc))));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let handshakes = Arc::new(AtomicUsize::new(0));
@@ -781,24 +986,30 @@ mod tests {
                     let Ok((tcp, _)) = listener.accept().await else {
                         return;
                     };
-                    let (config, answer) = n.lock().unwrap().clone();
-                    let h = h.clone();
+                    let config = n.lock().unwrap().0.clone();
+                    let (n, h) = (n.clone(), h.clone());
                     tokio::spawn(async move {
                         let acceptor = tokio_rustls::TlsAcceptor::from(config);
                         let Ok(mut tls) = acceptor.accept(tcp).await else {
                             return;
                         };
                         h.fetch_add(1, Ordering::SeqCst);
+                        // Every request of the connection, until the client closes it.
                         let mut buf = Vec::new();
                         let mut chunk = [0u8; 1024];
-                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        loop {
+                            while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                buf.drain(..end + 4);
+                                let answer = n.lock().unwrap().1.clone();
+                                if tls.write_all(&answer).await.is_err() {
+                                    return;
+                                }
+                            }
                             match tls.read(&mut chunk).await {
                                 Ok(0) | Err(_) => return,
                                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             }
                         }
-                        let _ = tls.write_all(&answer).await;
-                        let _ = tls.shutdown().await;
                     });
                 }
             });
@@ -811,7 +1022,11 @@ mod tests {
         }
 
         fn set(&self, id: Identity, doc: &Value) {
-            *self.now.lock().unwrap() = (server_config(id), answer(doc));
+            self.set_config(server_config(id), doc);
+        }
+
+        fn set_config(&self, config: Arc<rustls::ServerConfig>, doc: &Value) {
+            *self.now.lock().unwrap() = (config, answer(doc));
         }
 
         fn url(&self) -> String {
@@ -890,13 +1105,29 @@ mod tests {
         crate::idp::jwks::fetch_json(&s.inner.client, &s.inner.url, MAX_BUNDLE_BYTES).await
     }
 
-    /// Whether the state file holds the roots `want` for `s`, once a write reached it (the
-    /// write runs after the fetch answered its callers).
+    /// What the state file gives a source of `s`'s settings and today's bootstrap file.
+    fn state_of(files: &Files, s: &BundleSource) -> Result<StateRead, String> {
+        read_state(
+            &files.state_path(),
+            &s.inner.key,
+            TD,
+            ENDPOINT_ID,
+            &boot_sha(files),
+        )
+    }
+
+    /// The SHA-256 of the bootstrap file's bytes.
+    fn boot_sha(files: &Files) -> String {
+        hex::encode(Sha256::digest(
+            std::fs::read(files.bootstrap_path()).unwrap(),
+        ))
+    }
+
+    /// Whether the state file holds the roots `want` for `s` and today's bootstrap file, once
+    /// a write reached it (the write runs after the fetch answered its callers).
     async fn state_roots(files: &Files, s: &BundleSource, want: &str) -> bool {
         for _ in 0..250 {
-            if let Ok(Some((_, roots))) =
-                read_state(&files.state_path(), &s.inner.key, TD, ENDPOINT_ID)
-            {
+            if let Ok(StateRead::Held { roots, .. }) = state_of(files, s) {
                 if roots.sha256() == want {
                     return true;
                 }
@@ -904,6 +1135,30 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    /// What `f` logs, and its result.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        let out = tracing::subscriber::with_default(sub, f);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, text)
     }
 
     #[tokio::test]
@@ -918,6 +1173,11 @@ mod tests {
         assert_eq!(b.roots.sha256(), sha(&[&root]));
         assert_eq!(held(&s), (sha(&[&root]), TrustFrom::Fetched));
         assert!(state_roots(&files, &s, &sha(&[&root])).await);
+        // The endpoint keeps connections open; the client does not use one again: every fetch
+        // is a full handshake, checked against the bundle held then.
+        assert_eq!(endpoint.handshakes(), 1);
+        assert!(fetch(&s).await.is_ok());
+        assert_eq!(endpoint.handshakes(), 2, "one handshake per fetch");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -955,6 +1215,75 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// A server certificate resolver that presents a chain with a key of the test's choice,
+    /// whether it is the chain's or not.
+    #[derive(Debug)]
+    struct Presents(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for Presents {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// A server configuration of one TLS version that presents `chain` and signs the
+    /// handshake with `key`.
+    fn signing_with(
+        version: &'static rustls::SupportedProtocolVersion,
+        chain: Vec<CertificateDer<'static>>,
+        key: &rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Arc<rustls::ServerConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let signer = provider
+            .key_provider
+            .load_private_key(key.clone_key())
+            .unwrap();
+        let certified = rustls::sign::CertifiedKey::new(chain, signer);
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Presents(Arc::new(certified)))),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_good_svid_with_another_key_is_refused_on_tls_1_3_and_1_2() {
+        let root = TestCa::new("example.org SPIRE root");
+        let (chain, key) = root.svid(|_| {});
+        // Another key of the same kind: the good SVID chain, signed for by a key that is not
+        // its own, as an endpoint that copied the SVID without its key would present it.
+        let (_, other_key) = root.svid(|_| {});
+        let endpoint = TestEndpoint::start(root.svid(|_| {}), &doc(&[&root], 1)).await;
+        let files = Files::new(&[&root]);
+        let clock = attenuo_core::ManualClock::new();
+        let s = source(&clock, &endpoint.url(), &files).unwrap();
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            // The control: the chain with its own key is accepted on this version.
+            endpoint.set_config(
+                signing_with(version, chain.clone(), &key),
+                &doc(&[&root], 1),
+            );
+            let ok = fetch(&s).await;
+            assert!(ok.is_ok(), "{version:?}: {ok:?}");
+            endpoint.set_config(
+                signing_with(version, chain.clone(), &other_key),
+                &doc(&[&root], 1),
+            );
+            let e = fetch(&s).await.expect_err(&format!("{version:?}"));
+            // The certificate check passed; the handshake signature did not.
+            assert!(!e.contains("https_spiffe"), "{version:?}: {e}");
+            assert!(
+                e.to_ascii_lowercase().contains("signature"),
+                "{version:?}: {e}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1127,6 +1456,92 @@ mod tests {
         .is_ok());
     }
 
+    /// A DER element: `tag`, a definite length, `content`.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(u8::try_from(len).unwrap());
+        } else {
+            let bytes: Vec<u8> = len
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|b| *b == 0)
+                .collect();
+            out.push(0x80 | u8::try_from(bytes.len()).unwrap());
+            out.extend_from_slice(&bytes);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn the_svid_check_counts_uri_names_in_the_der_and_reads_them() {
+        let root = TestCa::new("root");
+        let roots = Roots::new(vec![root.cert.der().clone()]).unwrap();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        // An SVID whose subjectAltName is the DER `names` (the elements of its SEQUENCE).
+        let with_san = |names: &[Vec<u8>]| {
+            let san = tlv(0x30, &names.concat());
+            root.svid(|p| {
+                p.subject_alt_names = Vec::new();
+                p.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+                    &[2, 5, 29, 17],
+                    san,
+                )];
+            })
+            .0
+            .remove(0)
+        };
+        let good = tlv(0x86, ENDPOINT_ID.as_bytes());
+        let check = |cert: &CertificateDer<'_>| check_svid(ENDPOINT_ID, &roots, cert, &[], now);
+        // The hand-built encoding of the good name is accepted (the control).
+        assert_eq!(check(&with_san(std::slice::from_ref(&good))), Ok(()));
+        // A constructed [6] next to the good name: rustls-webpki skips it, the DER count does
+        // not.
+        let constructed = tlv(0xa6, &tlv(0x16, b"spiffe://example.org/x"));
+        let e = check(&with_san(&[good.clone(), constructed.clone()])).unwrap_err();
+        assert!(e.contains("carries 2 URI names"), "{e}");
+        // A constructed [6] alone: one name in the DER, none readable.
+        let e = check(&with_san(std::slice::from_ref(&constructed))).unwrap_err();
+        assert!(e.contains("its one URI name cannot be read"), "{e}");
+        // A URI name that is not UTF-8, alone and next to the good name.
+        let not_utf8 = tlv(0x86, b"spiffe://example.org/\xff\xfe");
+        let e = check(&with_san(std::slice::from_ref(&not_utf8))).unwrap_err();
+        assert!(e.contains("its one URI name cannot be read"), "{e}");
+        assert!(e.contains("not UTF-8"), "{e}");
+        let e = check(&with_san(&[not_utf8, good])).unwrap_err();
+        assert!(e.contains("carries 2 URI names"), "{e}");
+    }
+
+    #[test]
+    fn a_long_presented_name_is_cut_in_the_refusal() {
+        let root = TestCa::new("root");
+        let roots = Roots::new(vec![root.cert.der().clone()]).unwrap();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let long = format!("spiffe://example.org/{}", "a".repeat(400));
+        let (chain, _) = root.svid(|p| p.subject_alt_names = vec![uri(&long)]);
+        let e = check_svid(ENDPOINT_ID, &roots, &chain[0], &[], now).unwrap_err();
+        let shown = &long[..LOGGED_NAME_CHARS];
+        assert!(e.contains(&format!("{shown:?}")), "{e}");
+        assert!(!e.contains(&long[..LOGGED_NAME_CHARS + 1]), "{e}");
+    }
+
+    #[test]
+    fn the_state_file_owner_and_mode_rule() {
+        assert_eq!(owner_and_mode(1000, 1000, 0o100600), Ok(()));
+        assert_eq!(owner_and_mode(1000, 1000, 0o100644), Ok(()));
+        assert_eq!(owner_and_mode(1000, 1000, 0o100400), Ok(()));
+        for mode in [0o100620, 0o100602, 0o100666, 0o100660] {
+            let e = owner_and_mode(1000, 1000, mode).unwrap_err();
+            assert!(e.contains("writable by its group or by others"), "{mode:o}");
+        }
+        let e = owner_and_mode(0, 1000, 0o100600).unwrap_err();
+        assert!(e.contains("not owned by the user"), "{e}");
+        let e = owner_and_mode(1000, 0, 0o100600).unwrap_err();
+        assert!(e.contains("not owned by the user"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_rotation_is_followed_and_the_next_fetch_uses_the_new_bundle() {
         let (r1, r2, r3) = (
@@ -1224,6 +1639,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_bootstrap_file_wins_over_the_state_file() {
+        let (r1, r2) = (TestCa::new("root 1"), TestCa::new("root 2"));
+        let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r1], 1)).await;
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let s = source(&clock, &endpoint.url(), &files).unwrap();
+        s.bundle(now(&clock), |_| true).await.unwrap();
+        assert!(state_roots(&files, &s, &sha(&[&r1])).await);
+        drop(s);
+        // A restart with the same bootstrap file: the state file's bundle, logged as such.
+        let (s, log) = logged(|| source(&clock, &endpoint.url(), &files).unwrap());
+        assert_eq!(held(&s), (sha(&[&r1]), TrustFrom::StateFile));
+        assert!(log.contains("SPIFFE bundle held"), "{log}");
+        assert!(log.contains("endpoint_trust=\"state file\""), "{log}");
+        assert!(log.contains(&sha(&[&r1])), "{log}");
+        assert!(!log.contains("WARN"), "{log}");
+        drop(s);
+        // r1 is compromised: the operator puts a bundle of r2 alone in the bootstrap file, and
+        // the endpoint moves to r2. The state file (r1) loses.
+        files.bootstrap(&[&r2]);
+        endpoint.set(r2.svid(|_| {}), &doc(&[&r2], 2));
+        let (s, log) = logged(|| source(&clock, &endpoint.url(), &files).unwrap());
+        assert_eq!(held(&s), (sha(&[&r2]), TrustFrom::Bootstrap));
+        assert!(log.contains("WARN"), "{log}");
+        assert!(
+            log.contains("the bootstrap file changed since the state file was written"),
+            "{log}"
+        );
+        assert!(
+            log.contains("the next good fetch replaces the state file"),
+            "{log}"
+        );
+        assert!(log.contains("endpoint_trust=\"bootstrap file\""), "{log}");
+        assert!(log.contains(&sha(&[&r2])), "{log}");
+        // The state file still holds r1 until a good fetch replaces it.
+        assert!(matches!(state_of(&files, &s), Ok(StateRead::Stale(_))));
+        s.bundle(now(&clock), |_| true).await.unwrap();
+        assert!(state_roots(&files, &s, &sha(&[&r2])).await);
+        drop(s);
+        let s = source(&clock, &endpoint.url(), &files).unwrap();
+        assert_eq!(held(&s), (sha(&[&r2]), TrustFrom::StateFile));
+        drop(s);
+        // Other bytes of the same bundle in the bootstrap file count as a new one: the state
+        // file is replaced at the next fetch even though the bundle it holds is the same.
+        std::fs::write(files.bootstrap_path(), format!("{}\n", doc(&[&r2], 1))).unwrap();
+        let s = source(&clock, &endpoint.url(), &files).unwrap();
+        assert_eq!(held(&s), (sha(&[&r2]), TrustFrom::Bootstrap));
+        s.bundle(now(&clock), |_| true).await.unwrap();
+        assert!(state_roots(&files, &s, &sha(&[&r2])).await);
+        drop(s);
+        // A state file written for other settings is not used either; it is replaced too.
+        let url = endpoint.url();
+        let key = crate::clientauth::normalised_url(&url);
+        let boot = boot_sha(&files);
+        for (k, td, id) in [
+            ("https://127.0.0.1:2/bundle", TD, ENDPOINT_ID),
+            (key.as_str(), "other.org", ENDPOINT_ID),
+            (key.as_str(), TD, "spiffe://example.org/other"),
+        ] {
+            let other = state_document(k, td, id, &boot, 1, &[r1.cert.der().clone()], Some(9));
+            std::fs::remove_file(files.state_path()).unwrap();
+            write_state(&files.state_path(), &other).unwrap();
+            let (s, log) = logged(|| source(&clock, &url, &files).unwrap());
+            assert_eq!(
+                held(&s),
+                (sha(&[&r2]), TrustFrom::Bootstrap),
+                "{k} {td} {id}"
+            );
+            assert!(log.contains("written for another bundle URL"), "{log}");
+            s.bundle(now(&clock), |_| true).await.unwrap();
+            assert!(state_roots(&files, &s, &sha(&[&r2])).await, "{k} {td} {id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_directory_others_can_write_is_warned_of() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestCa::new("root");
+        let files = Files::new(&[&root]);
+        let clock = attenuo_core::ManualClock::new();
+        let url = "https://127.0.0.1:1/bundle";
+        let warned = "writable by its group or by others: they can remove or replace";
+        let set = |mode| {
+            std::fs::set_permissions(files.dir.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        set(0o700);
+        let (_, log) = logged(|| source(&clock, url, &files).unwrap());
+        assert!(!log.contains(warned), "{log}");
+        for mode in [0o770, 0o707, 0o777] {
+            set(mode);
+            let (_, log) = logged(|| source(&clock, url, &files).unwrap());
+            assert!(log.contains(warned), "{mode:o}: {log}");
+        }
+        set(0o700);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_source_writes_the_state_file_no_more() {
+        let (r1, r2, r3) = (
+            TestCa::new("root 1"),
+            TestCa::new("root 2"),
+            TestCa::new("root 3"),
+        );
+        let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r1], 1)).await;
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let old = source(&clock, &endpoint.url(), &files).unwrap();
+        // The same state file by another spelling (L-8): one writers' lock.
+        let (b, odd) = (
+            files.bootstrap_path(),
+            files.dir.path().join(".").join("state.json"),
+        );
+        let settings = Settings {
+            id: ENDPOINT_ID,
+            bootstrap_path: &b,
+            state_path: &odd,
+        };
+        let new = Sources::new(clock.clone(), None, Vec::new())
+            .source(&endpoint.url(), TD, Profile::Spiffe(&settings))
+            .unwrap();
+        let (o, n) = (
+            old.inner.endpoint.as_ref().unwrap(),
+            new.inner.endpoint.as_ref().unwrap(),
+        );
+        assert_eq!(o.state_key, n.state_key);
+        assert!(Arc::ptr_eq(&o.write_lock, &n.write_lock));
+        assert_eq!(o.reload_key(), n.reload_key());
+        // The reload replaces `old`: from now on only `new` writes.
+        new.inherit(&old);
+        o.retire();
+        endpoint.set(r1.svid(|_| {}), &doc(&[&r1, &r3], 3));
+        new.bundle(now(&clock), |_| true).await.unwrap();
+        assert!(state_roots(&files, &new, &sha(&[&r1, &r3])).await);
+        // A fetch of the old source still running (a request that holds the old lists):
+        // its bundle is in force for it, but it is not written, by its own write after the
+        // fetch or by a later one.
+        endpoint.set(r1.svid(|_| {}), &doc(&[&r1, &r2], 2));
+        old.bundle(now(&clock), |_| true).await.unwrap();
+        crate::client_spiffe::persist(&old.inner).await;
+        let _wait = n.write_lock.lock().await;
+        assert!(
+            matches!(state_of(&files, &new),
+                Ok(StateRead::Held { roots, .. }) if roots.sha256() == sha(&[&r1, &r3])),
+            "the retired source left the state file as the new one wrote it"
+        );
+    }
+
+    #[tokio::test]
     async fn a_reload_keeps_the_endpoint_trust() {
         let (r1, r2) = (TestCa::new("root 1"), TestCa::new("root 2"));
         let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r2], 2)).await;
@@ -1246,8 +1811,9 @@ mod tests {
         let url = "https://127.0.0.1:1/bundle";
         let clock = attenuo_core::ManualClock::new();
         let key = crate::clientauth::normalised_url(url);
+        let boot = boot_sha(&files);
         let good = |key: &str, td: &str, id: &str| {
-            state_document(key, td, id, 1, &[root.cert.der().clone()], Some(3))
+            state_document(key, td, id, &boot, 1, &[root.cert.der().clone()], Some(3))
         };
         let write = |bytes: &[u8]| {
             let _ = std::fs::remove_file(files.state_path());
@@ -1257,28 +1823,54 @@ mod tests {
         let s = source(&clock, url, &files).unwrap();
         assert_eq!(held(&s), (sha(&[&root]), TrustFrom::StateFile));
         let leaf = TestCa::new("x").svid(|_| {}).0.remove(0);
-        let not_ca = json!({"attenuo_spiffe_bundle_state": 1, "bundle_url": key,
-            "trust_domain": TD, "endpoint_spiffe_id": ENDPOINT_ID, "fetched_at": 1,
-            "bundle": {"keys": [{"use": "x509-svid",
-                "x5c": [base64::engine::general_purpose::STANDARD.encode(&leaf)]}]}});
-        let mut extra: Value = serde_json::from_slice(&good(&key, TD, ENDPOINT_ID)).unwrap();
-        extra["more"] = true.into();
-        let mut v2: Value = serde_json::from_slice(&good(&key, TD, ENDPOINT_ID)).unwrap();
-        v2["attenuo_spiffe_bundle_state"] = 2.into();
+        let mut not_ca: Value = serde_json::from_slice(&good(&key, TD, ENDPOINT_ID)).unwrap();
+        not_ca["bundle"] = json!({"keys": [{"use": "x509-svid",
+            "x5c": [base64::engine::general_purpose::STANDARD.encode(&leaf)]}]});
+        let member = |edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+            let mut v: Value = serde_json::from_slice(&good(&key, TD, ENDPOINT_ID)).unwrap();
+            edit(v.as_object_mut().unwrap());
+            v.to_string().into_bytes()
+        };
+        // A file of version 1, as the first build of this profile wrote it: no
+        // bootstrap_sha256.
+        let v1 = member(&|o| {
+            o.insert("attenuo_spiffe_bundle_state".into(), 1.into());
+            o.remove("bootstrap_sha256");
+        });
         for (bytes, want) in [
             (b"not json".to_vec(), "not a JSON document"),
             (b"[]".to_vec(), "not a JSON object"),
             (
-                good("https://127.0.0.1:2/bundle", TD, ENDPOINT_ID),
-                "another bundle URL",
+                member(&|o| {
+                    o.insert("more".into(), true.into());
+                }),
+                "exactly the members",
             ),
-            (good(&key, "other.org", ENDPOINT_ID), "another bundle URL"),
             (
-                good(&key, TD, "spiffe://example.org/other"),
-                "another bundle URL",
+                member(&|o| {
+                    o.remove("bootstrap_sha256");
+                }),
+                "exactly the members",
             ),
-            (extra.to_string().into_bytes(), "exactly the members"),
-            (v2.to_string().into_bytes(), "the only version read"),
+            (
+                member(&|o| {
+                    o.insert("bootstrap_sha256".into(), 1.into());
+                }),
+                "bootstrap_sha256 is not a string",
+            ),
+            (
+                member(&|o| {
+                    o.insert("fetched_at".into(), "now".into());
+                }),
+                "fetched_at is not an integer",
+            ),
+            (v1, "is not 2, the only version this server reads"),
+            (
+                member(&|o| {
+                    o.remove("attenuo_spiffe_bundle_state");
+                }),
+                "the only version this server reads",
+            ),
             (not_ca.to_string().into_bytes(), "its bundle is refused"),
             (vec![b' '; MAX_STATE_BYTES + 1], "larger than"),
         ] {
@@ -1313,6 +1905,18 @@ mod tests {
             std::os::unix::fs::symlink(&real, files.state_path()).unwrap();
             let e = source(&clock, url, &files).unwrap_err();
             assert!(e.contains("symbolic link"), "{e}");
+            std::fs::remove_file(files.state_path()).unwrap();
+            // A FIFO is refused, and does not block the open.
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                files.state_path(),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let e = source(&clock, url, &files).unwrap_err();
+            assert!(e.contains("not a regular file"), "{e}");
             std::fs::remove_file(files.state_path()).unwrap();
         }
         // A missing state file is the bootstrap bundle; a bad bootstrap file refuses.
@@ -1387,6 +1991,47 @@ mod tests {
             .source("https://127.0.0.1:3/bundle", TD, Profile::Spiffe(&set(&b)))
             .unwrap_err();
         assert!(e.contains("must not be"), "{e}");
+        // Other spellings of the same files: compared with their directories made canonical.
+        let sub = files.dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let dotted = sub.join("..").join("bootstrap.json");
+        let e = sources
+            .source(
+                "https://127.0.0.1:3/bundle",
+                TD,
+                Profile::Spiffe(&set(&dotted)),
+            )
+            .unwrap_err();
+        assert!(e.contains("must not be"), "{e}");
+        let st_dotted = sub.join("..").join("state.json");
+        let e = sources
+            .source(
+                "https://127.0.0.1:2/bundle",
+                TD,
+                Profile::Spiffe(&set(&st_dotted)),
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("each bundle URL needs a state file of its own"),
+            "{e}"
+        );
+        let through_link = files.dir.path().join("link").join("state.json");
+        #[cfg(unix)]
+        {
+            let link = files.dir.path().join("link");
+            std::os::unix::fs::symlink(files.dir.path(), &link).unwrap();
+            let e = sources
+                .source(
+                    "https://127.0.0.1:2/bundle",
+                    TD,
+                    Profile::Spiffe(&set(&through_link)),
+                )
+                .unwrap_err();
+            assert!(
+                e.contains("each bundle URL needs a state file of its own"),
+                "{e}"
+            );
+        }
         let e = sources
             .source(
                 "https://127.0.0.1:4/bundle",

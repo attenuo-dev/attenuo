@@ -575,6 +575,12 @@ impl BundleSource {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Whether a bundle is in force (fetched or inherited).
+    #[cfg(test)]
+    pub(crate) fn has_bundle(&self) -> bool {
+        self.inner.lock().bundle.is_some()
+    }
+
     /// Take the bundle and the fetch timers of `old`, a source of the lists before a reload
     /// with the same URL, trust domain and endpoint CA file, so that a reload does not drop a
     /// good bundle or start a fetch. The bundle keeps its fetch time: its age goes on.
@@ -909,18 +915,27 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
 
 /// For an `https_spiffe` source: write the bundle in force to the state file when its roots
 /// or its sequence are not what the file holds, so that a restart checks the endpoint against
-/// it (ADR-0034). One writer at a time per source; the bundle written is the one in force when
-/// the writer runs, so a later fetch is never overwritten by an earlier one. A failure is
-/// logged and leaves the bundle in force as it is.
-async fn persist(inner: &Arc<Inner>) {
+/// it (ADR-0034). One writer at a time per state file in the process; a source an agents
+/// reload replaced writes no more; the bundle written is the one in force when the writer
+/// runs, so a later fetch is never overwritten by an earlier one. A failure is logged and
+/// leaves the bundle in force as it is.
+pub(crate) async fn persist(inner: &Arc<Inner>) {
     let Some(ep) = &inner.endpoint else {
         return;
     };
-    let mut held = ep.persisted.lock().await;
+    let _writer = ep.write_lock.lock().await;
+    if ep.retired() {
+        return;
+    }
     let Some(bundle) = inner.lock().bundle.clone() else {
         return;
     };
     let mark = (bundle.roots.sha256().to_owned(), bundle.sequence);
+    let held = ep
+        .persisted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     if held.as_ref() == Some(&mark) {
         return;
     }
@@ -928,6 +943,7 @@ async fn persist(inner: &Arc<Inner>) {
         &inner.key,
         &inner.trust_domain,
         &ep.id,
+        &ep.bootstrap_sha256,
         bundle.fetched_at,
         &bundle.roots.ders(),
         bundle.sequence,
@@ -947,7 +963,7 @@ async fn persist(inner: &Arc<Inner>) {
                 "SPIFFE bundle written to the state file; the https_spiffe bundle endpoint is \
                  checked against it after a restart"
             );
-            *held = Some(mark);
+            *ep.persisted.lock().unwrap_or_else(PoisonError::into_inner) = Some(mark);
         }
         Ok(Err(e)) => tracing::warn!(
             trust_domain = %inner.trust_domain,
@@ -1111,8 +1127,11 @@ impl Sources {
                          X.509-SVID is checked in the TLS handshake)"
                     ));
                 }
-                let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or(p.to_path_buf());
-                if abs(set.state_path) == abs(set.bootstrap_path) {
+                // Compared with their directories made canonical: two spellings of one file
+                // are one file.
+                let canonical = crate::client_spiffe_endpoint::canonical;
+                let state_key = canonical(set.state_path);
+                if state_key == canonical(set.bootstrap_path) {
                     return Err("tls_client_spiffe_bundle_state_path must not be \
                          tls_client_spiffe_bundle_bootstrap_path: the server writes the state \
                          file, and the bootstrap file is the operator's"
@@ -1122,7 +1141,7 @@ impl Sources {
                     s.inner
                         .endpoint
                         .as_ref()
-                        .is_some_and(|e| abs(&e.state_path) == abs(set.state_path))
+                        .is_some_and(|e| e.state_key == state_key)
                 });
                 if taken {
                     return Err(

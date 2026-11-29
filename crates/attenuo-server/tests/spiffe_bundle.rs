@@ -1172,6 +1172,15 @@ async fn an_https_spiffe_endpoint_serves_the_bundle() {
     let s = read_state().unwrap();
     assert_eq!(s["trust_domain"], "example.org");
     assert_eq!(s["endpoint_spiffe_id"], ENDPOINT);
+    assert_eq!(s["attenuo_spiffe_bundle_state"], 2);
+    {
+        use sha2::Digest;
+        let bootstrap = std::fs::read(h.dir.path().join("bootstrap.json")).unwrap();
+        assert_eq!(
+            s["bootstrap_sha256"],
+            hex::encode(sha2::Sha256::digest(bootstrap))
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
