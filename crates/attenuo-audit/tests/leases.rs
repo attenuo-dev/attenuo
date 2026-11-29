@@ -597,6 +597,52 @@ fn subjects_are_write_once_and_only_for_known_leases() {
     }
 }
 
+/// `record_resources` keeps a lease's resources (ADR-0032), write-once: none recorded reads as
+/// none, an empty list is a no-op, the same list again is a no-op, another list is a conflict,
+/// an unknown lease is refused, and the row goes with the lease when it is deleted.
+#[test]
+fn lease_resources_are_write_once_and_only_for_known_leases() {
+    let github = vec!["https://a.test/mcp/github".to_string()];
+    let both = vec![
+        "https://a.test/mcp/files".to_string(),
+        "https://a.test/mcp/github".to_string(),
+    ];
+    for (name, store) in stores() {
+        tree(store.as_ref());
+        assert!(store.resources(&id("a")).unwrap().is_empty(), "{name}");
+        store.record_resources(&id("a"), &[]).unwrap();
+        assert!(store.resources(&id("a")).unwrap().is_empty(), "{name}");
+        store.record_resources(&id("a"), &github).unwrap();
+        store.record_resources(&id("a"), &github).unwrap();
+        assert_eq!(store.resources(&id("a")).unwrap(), github, "{name}");
+        assert!(
+            matches!(
+                store.record_resources(&id("a"), &both),
+                Err(AuditError::BindingConflict(_))
+            ),
+            "{name}"
+        );
+        assert_eq!(store.resources(&id("a")).unwrap(), github, "{name}");
+        assert!(
+            matches!(
+                store.record_resources(&id("ghost"), &github),
+                Err(AuditError::UnknownLease(_))
+            ),
+            "{name}"
+        );
+        store.record_resources(&id("b"), &both).unwrap();
+        assert_eq!(store.resources(&id("b")).unwrap(), both, "{name}");
+        // Pruning takes the row with the lease: the same id registered again has none.
+        let later = t0() + Duration::hours(2) + RETAIN;
+        assert_eq!(prune_leases_all(store.as_ref(), later, 100), 6, "{name}");
+        store
+            .register(&id("a"), None, later + Duration::hours(1))
+            .unwrap();
+        assert!(store.resources(&id("a")).unwrap().is_empty(), "{name}");
+        store.record_resources(&id("a"), &both).unwrap();
+    }
+}
+
 /// `record_originating_user` keeps the issuer with the subject, write-once: the same pair
 /// again is a no-op, another subject or issuer a conflict, and a lease whose subject was
 /// recorded without an issuer has no originating user and is never given one (the same
@@ -857,10 +903,10 @@ fn sqlite_store_from_before_subjects_gains_the_table_at_open() {
         tree(&s);
         s.with_connection(|c| {
             // An older server's file: no table, no replay table (schema version 3), no anchor
-            // table (version 5), and no schema version.
+            // table (version 5), no resources table (version 7), and no schema version.
             c.execute_batch(
                 "DROP TABLE lease_subjects; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; PRAGMA user_version = 0;",
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; PRAGMA user_version = 0;",
             )?;
             Ok(())
         })
@@ -1033,10 +1079,11 @@ fn sqlite_store_from_before_sessions_gains_the_table_at_open() {
         two_users(&s);
         s.with_connection(|c| {
             // An older server's file: no table, no replay table (schema version 3), no
-            // subject issuer (version 4), no anchor table (version 5), and no schema version.
+            // subject issuer (version 4), no anchor table (version 5), no resources table
+            // (version 7), and no schema version.
             c.execute_batch(
                 "DROP TABLE lease_sessions; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?;
             Ok(())
         })

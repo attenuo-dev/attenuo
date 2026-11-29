@@ -70,6 +70,14 @@ impl LeaseRegistry for Rendezvous {
         self.inner.binding(l)
     }
 
+    fn record_resources(&self, l: &LeaseId, r: &[String]) -> Result<(), AuditError> {
+        self.inner.record_resources(l, r)
+    }
+
+    fn resources(&self, l: &LeaseId) -> Result<Vec<String>, AuditError> {
+        self.inner.resources(l)
+    }
+
     fn record_subject(&self, l: &LeaseId, s: &str) -> Result<(), AuditError> {
         self.inner.record_subject(l, s)
     }

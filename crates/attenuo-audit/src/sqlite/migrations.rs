@@ -44,7 +44,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -98,6 +98,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       request that asked for an approval showed, so only that certificate can \
                       consume it; existing approvals have none",
         apply: v6_approval_certificate,
+    },
+    Migration {
+        version: 7,
+        description: "`lease_resources`: the RFC 8707 resources of each lease whose token is \
+                      bound to some (JSON list), so an AuthZEN body chain is held to them \
+                      (ADR-0032); empty for every lease issued before",
+        apply: v7_lease_resources,
     },
 ];
 
@@ -329,6 +336,19 @@ fn v5_audit_anchors(conn: &Connection) -> Result<(), AuditError> {
 /// reads as one asked for without a certificate, which is what it was. No row changes.
 fn v6_approval_certificate(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch("ALTER TABLE approvals ADD COLUMN x5t_s256 TEXT NULL;")?;
+    Ok(())
+}
+
+/// Migration 7: `lease_resources`, keyed by lease id like `lease_bindings`. A lease issued
+/// before has no row and reads as bound to no resource, which is what every token issued
+/// before resource indicators was. No row changes.
+fn v7_lease_resources(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(
+        "CREATE TABLE lease_resources (
+             id        TEXT PRIMARY KEY,
+             resources TEXT NOT NULL
+         );",
+    )?;
     Ok(())
 }
 
@@ -605,6 +625,14 @@ mod tests {
     #[test]
     fn a_build_before_migration_6_refuses_a_migrated_file() {
         a_build_ending_at_refuses_a_migrated_file(5);
+    }
+
+    /// A build from before migration 7 (its list ends at 6) refuses a migrated file. So a
+    /// build that does not keep a lease's resources never reads a PEP's chain of a bound
+    /// token as unbound (ADR-0032).
+    #[test]
+    fn a_build_before_migration_7_refuses_a_migrated_file() {
+        a_build_ending_at_refuses_a_migrated_file(6);
     }
 
     /// A negative `user_version` was not written by attenuo.

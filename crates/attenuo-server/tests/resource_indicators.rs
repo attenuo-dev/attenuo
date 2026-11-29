@@ -11,6 +11,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
+use attenuo_policy::authzen;
 use attenuo_proxy::testing::{FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use attenuo_server::{AppState, Config};
@@ -57,6 +58,11 @@ struct Server {
 /// A server from `text` with the `github` and `files` upstreams, the dev root mint, agents
 /// `coder`, `reviewer` and `tester`, and a gateway route for each server.
 async fn start(dir: &Path, text: &str) -> Server {
+    start_tweaked(dir, text, |_| {}).await
+}
+
+/// [`start`], with `tweak` applied to the config last.
+async fn start_tweaked(dir: &Path, text: &str, tweak: impl FnOnce(&mut Config)) -> Server {
     let upstream = FakeMcpServer::new(&["read_file"]);
     let upstream_task = upstream.spawn().await.unwrap();
     let mut cfg = Config::from_toml(text).unwrap();
@@ -77,6 +83,17 @@ async fn start(dir: &Path, text: &str) -> Server {
             dpop_url: None,
         })
         .collect();
+    // `read_file` on both servers in the catalog,
+    let read = || attenuo_policy::ToolAttrs::new().readonly(true);
+    cfg.policy.catalog = ["github", "files"]
+        .iter()
+        .map(|s| ((*s).to_string(), [("read_file".to_string(), read())].into()))
+        .collect();
+    // And a policy that permits it: what is left to refuse is the binding.
+    let policies = dir.join("policies.cedar");
+    std::fs::write(&policies, "permit(principal, action, resource);\n").unwrap();
+    cfg.policy.policies_path = Some(policies);
+    tweak(&mut cfg);
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     Server {
         _upstream: upstream,
@@ -716,6 +733,151 @@ async fn authzen_and_the_gateway_route_check_resources_adr0032() {
     };
     let r: Value = search("files").await.unwrap().json().await.unwrap();
     assert_eq!(r["results"], json!([]), "{r}");
+    // The server it is bound to answers with its capability there.
+    let r: Value = search("github").await.unwrap().json().await.unwrap();
+    assert_eq!(
+        r["results"],
+        json!([{"name": "read_file", "properties": {"server": "github"}}]),
+        "{r}"
+    );
+    s.stop().await;
+}
+
+const PEP_SECRET: &str = "pep-secret-for-tests";
+
+/// A server from `text` that takes unsigned chains from the `[[peps]]` entry `gateway`.
+async fn start_with_pep(dir: &Path, text: &str) -> Server {
+    start_tweaked(dir, text, |cfg| {
+        cfg.authzen.allow_unsigned_chain = true;
+        cfg.peps = vec![attenuo_server::config::PepConfig::with_secret_sha256(
+            "gateway",
+            common::sha256_hex(PEP_SECRET),
+        )];
+    })
+    .await
+}
+
+impl Server {
+    /// The delegation chain of `token`, as a PEP that verified it would send it.
+    fn chain_of(&self, token: &str) -> attenuo_core::DelegationChain {
+        self.state
+            .keys()
+            .verifier
+            .verify_ignoring_resources(token, OffsetDateTime::now_utc())
+            .unwrap()
+            .chain
+    }
+
+    /// `POST /access/v1/{path}` from the PEP `gateway` with `chain` in the body and no bearer:
+    /// an evaluation of `server/read_file`, or (`search`) an action search on `server`.
+    async fn pep(
+        &self,
+        chain: &attenuo_core::DelegationChain,
+        server: &str,
+        search: bool,
+    ) -> Value {
+        let call = attenuo_core::ToolCall::new(server, "read_file", json!({}));
+        let mut body = serde_json::to_value(authzen::to_request(chain, &call)).unwrap();
+        let obj = body.as_object_mut().unwrap();
+        obj.insert("pep_id".into(), json!("gateway"));
+        obj.insert("pep_secret".into(), json!(PEP_SECRET));
+        let path = if search {
+            obj.remove("action");
+            obj.insert(
+                "resource".into(),
+                json!({"type": "mcp_server", "id": server}),
+            );
+            "/access/v1/search/action"
+        } else {
+            "/access/v1/evaluation"
+        };
+        let resp = self
+            .client
+            .post(self.url(path))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v
+    }
+}
+
+/// An unsigned chain from a `[[peps]]` entry is held to the resources of the token it came
+/// from, read from its last hop's lease (recorded when the token was issued), as a bearer is:
+/// a token bound to `github` that also holds a `files` capability gets `decision: false` with
+/// a deny record for `files`, and its search for `files` finds nothing. Without this, a PEP
+/// could send the chain of a bound token for a server the token is not bound to.
+#[tokio::test]
+async fn unsigned_pep_chains_are_held_to_their_resources_adr0032() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start_with_pep(dir.path(), ON).await;
+    let root = s.root().await;
+    let token = s
+        .exchange(
+            &root,
+            "coder",
+            &["github:read_file", "files:read_file"],
+            json!(GITHUB),
+        )
+        .await;
+    let chain = s.chain_of(&token);
+    let a = s.pep(&chain, "files", false).await;
+    assert_eq!(a["decision"], false, "{a}");
+    assert_eq!(a["context"]["reason"], "resource_mismatch", "{a}");
+    let record = s
+        .record(a["context"]["decision_id"].as_str().unwrap())
+        .await;
+    assert_eq!(record["decision"], "deny");
+    assert_eq!(record["reason"], "resource_mismatch");
+    assert_eq!(record["server"], "files");
+    let a = s.pep(&chain, "github", false).await;
+    assert_eq!(a["decision"], true, "{a}");
+
+    let r = s.pep(&chain, "files", true).await;
+    assert_eq!(r["results"], json!([]), "{r}");
+    let r = s.pep(&chain, "github", true).await;
+    assert_eq!(
+        r["results"],
+        json!([{"name": "read_file", "properties": {"server": "github"}}]),
+        "{r}"
+    );
+
+    // The chain of an unbound token is decided as before, for either server.
+    let unbound = s
+        .exchange(&root, "reviewer", &["files:read_file"], Value::Null)
+        .await;
+    let a = s.pep(&s.chain_of(&unbound), "files", false).await;
+    assert_eq!(a["decision"], true, "{a}");
+    s.stop().await;
+}
+
+/// `"required"`: an unsigned chain whose last lease is bound to no resource is refused with
+/// `resource_required`, as an unbound bearer is; the chain of a bound token works at its server.
+#[tokio::test]
+async fn required_refuses_unbound_pep_chains_adr0032() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!("{ON}\n[token]\nresource_indicators = \"required\"\n");
+    let s = start_with_pep(dir.path(), &text).await;
+    let root = s.root().await;
+    let a = s.pep(&s.chain_of(&root), "github", false).await;
+    assert_eq!(a["decision"], false, "{a}");
+    assert_eq!(a["context"]["reason"], "resource_required", "{a}");
+    let unbound = s
+        .exchange(&root, "reviewer", &["github:read_file"], Value::Null)
+        .await;
+    let a = s.pep(&s.chain_of(&unbound), "github", false).await;
+    assert_eq!(a["context"]["reason"], "resource_required", "{a}");
+    let r = s.pep(&s.chain_of(&unbound), "github", true).await;
+    assert_eq!(r["results"], json!([]), "{r}");
+
+    let bound = s
+        .exchange(&root, "coder", &["github:read_file"], json!(GITHUB))
+        .await;
+    let a = s.pep(&s.chain_of(&bound), "github", false).await;
+    assert_eq!(a["decision"], true, "{a}");
     s.stop().await;
 }
 

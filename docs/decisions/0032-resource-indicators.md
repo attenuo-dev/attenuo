@@ -25,7 +25,7 @@ How should a token carry the endpoints it is for, how does an exchange treat the
 - Delegation only narrows. A child token must never reach an endpoint its parent could not.
 - The URLs come from configuration only, never from a request, as in ADR-0031.
 - Every refusal has a specific code, and a refusal of a token that verified is recorded.
-- No new dependency, no storage migration, and no new member in audit records.
+- No new dependency and no new member in audit records. One storage migration, for the PEP chains below (schema version 7).
 - Small, local edits to the proxy: the token check, not the forwarding code.
 
 ## Considered Options
@@ -123,7 +123,7 @@ The refusal record has no record window, as `session_mismatch` has none. A clien
 
 - The gateway route (`/ext-authz/v1/mcp/{server}`, ext_authz) makes the same check, with the same codes and record, as the proxy would for the request the gateway forwards. Its `401` carries no `resource_metadata`, as ADR-0031 decided for that route: the agent's endpoint is the gateway's URL, and attenuo cannot name its metadata.
 - AuthZEN, for a bearer token: before the pipeline, the bearer's resources must allow the server of the evaluation. If not, the answer is `decision: false` with `context.reason` `resource_mismatch` (or `resource_required`) and a `deny` record. No policy runs, nothing is charged and no approval is asked for. AuthZEN answers decisions in the body, not with a `401`, so this follows the rest of AuthZEN. An action search for such a server finds nothing.
-- A PEP that sends an unsigned chain (`[authzen] allow_unsigned_chain`) sends no token, and so no resources. Its decisions are not checked against resources, even under `"required"`. The PEP is trusted for its chains as before, and it is the PEP's job to check the agent's token at its own endpoint.
+- A PEP that sends an unsigned chain (`[authzen] allow_unsigned_chain`) sends no token. Its chain is held to the resources of the token it came from all the same. When a token is issued, `register_issued` records its resources with its lease (`LeaseRegistry::record_resources`, table `lease_resources`), before the lease is bound to its chain. AuthZEN already checks that each hop of an unsigned chain is one this server issued, with that hop's lease bound to that chain prefix (`check_issued`, SR-08), and each lease belongs to one token. So the last hop's lease names the token, and its resources are the ones to check. An evaluation for another server is `decision: false` with `resource_mismatch` and a `deny` record, and under `"required"` a chain whose last lease is bound to no resource gets `resource_required`, as for a bearer. An action search answers the same way. A lease with no row is bound to no resource; a row that cannot be read is a store fault, never "unbound". Without this, a PEP could send the chain of a token bound to `github` that also holds a `files` capability, and have `files` calls allowed. Leases from before the migration have no row and read as unbound. That is no gap: bound tokens did not exist before it.
 - `Authorizer::authenticate`, the method that sees a token and no request, refuses a resource-bound token, as it refuses a DPoP-bound one. Without a request there is no endpoint to hold it to. The server does not call it on any route; it is the trait's fallback.
 
 ### The setting
@@ -131,7 +131,7 @@ The refusal record has no record window, as `session_mismatch` has none. A clien
 `[token] resource_indicators`:
 
 - `"optional"` (the default): a request with `resource` gets a bound token. A token bound to none is accepted everywhere, as before. Nothing changes for a deployment that does not send `resource`.
-- `"required"`: as `"optional"`, and a token bound to no resource is also refused at `/mcp/{server}`, at the gateway route and in AuthZEN decisions for a bearer (`resource_required`). Issuance does not require `resource`: a root may stay unbound so that its children can be bound to different endpoints, and an unbound token is useless at the endpoints anyway. `POST /token/renew` and `GET /approvals/{id}` are not endpoints and accept it.
+- `"required"`: as `"optional"`, and a token bound to no resource is also refused at `/mcp/{server}`, at the gateway route and in AuthZEN decisions for a bearer or a PEP's unsigned chain (`resource_required`). Issuance does not require `resource`: a root may stay unbound so that its children can be bound to different endpoints, and an unbound token is useless at the endpoints anyway. `POST /token/renew` and `GET /approvals/{id}` are not endpoints and accept it.
 - `"off"`: `resource` at `/token` is refused with `resource_unavailable`, so an operator can keep tokens as they were. A token bound earlier is still held to its endpoints. Turning the setting off never widens a token.
 
 The canonical URLs exist only when OAuth discovery is on (ADR-0031), since they are its `resource` values. With discovery off, `resource` is refused with `resource_unavailable`, and `"required"` refuses to start: no token could be bound, so every token would be refused. If discovery is turned off later, a token bound earlier is refused everywhere: no endpoint has a URL it could match. The same happens to a bound token after `[server] public_url` changes or an upstream is renamed. That is fail closed, and a new token fixes it.
@@ -159,8 +159,8 @@ No new member in decision records, so every existing record hashes the same. The
 - Bad, because a bound token is refused by attenuo 0.2.1 and earlier, and by any other verifier that reads `aud` as a string. A mixed fleet must upgrade every verifier before clients send `resource`, or set `"off"` until then.
 - Bad, because a bound token stops working when `public_url` or an upstream's name changes, or discovery is turned off. Clients must get a new one.
 - Bad, because the refusal records have no window, so a client stuck on the wrong endpoint fills the log faster than one stuck on a revoked lease.
-- Bad, because under `"required"` a PEP's unsigned chain is still decided without a resource check. The setting covers tokens only.
-- Neutral, because the Rust API gains `Claims::resources`, `IssueOptions::resources`, `IssuedToken::resources`, `ExchangeRequest::resources`, `TokenError::InvalidResource` and `TokenError::ResourceNotInParent` in `attenuo-token`, and `ResourceBinding`, `ProxyConfig::resource_binding`, `ProxyConfig::with_resource_binding`, `Authenticated::resources` and `AuthError::Resource` in `attenuo-proxy`. Code that builds these structs with literals must add the fields. `Claims` now serializes through a private wire form, so its serde shape is the same JSON as before for an unbound token.
+- Bad, because the database goes to schema version 7 (`lease_resources`), so a build from before it refuses the migrated file. Back up the file before the upgrade.
+- Neutral, because the Rust API gains `Claims::resources`, `IssueOptions::resources`, `IssuedToken::resources`, `ExchangeRequest::resources`, `TokenError::InvalidResource` and `TokenError::ResourceNotInParent` in `attenuo-token`, the required methods `LeaseRegistry::record_resources` and `LeaseRegistry::resources` in `attenuo-audit`, and `ResourceBinding`, `ProxyConfig::resource_binding`, `ProxyConfig::with_resource_binding`, `Authenticated::resources` and `AuthError::Resource` in `attenuo-proxy`. Code that builds these structs with literals must add the fields. `Claims` now serializes through a private wire form, so its serde shape is the same JSON as before for an unbound token.
 
 ### Confirmation
 
@@ -171,6 +171,7 @@ No new member in decision records, so every existing record hashes the same. The
 - `crates/attenuo-server/tests/e2e.rs`: `resource_unavailable` in the stable-code sweep. The codes are in `ERROR_CODES` and the [HTTP API reference](../reference/http-api.md#errors).
 - Unit tests in `crates/attenuo-proxy/src/resource.rs` (the table above, and the byte-for-byte comparison) and `crates/attenuo-server/src/resources.rs` (canonical URLs, the modes, the capability check).
 - SDK tests for the `resource` parameter and for `aud` lists in `verify_token`.
+- PEP chains, in `crates/attenuo-server/tests/resource_indicators.rs`: `unsigned_pep_chains_are_held_to_their_resources_adr0032` (a token bound to `github` that holds a `files` capability: `decision: false` and a `deny` record for `files`, an empty search for `files` and a non-empty one for `github`, and an unbound token's chain decided as before) and `required_refuses_unbound_pep_chains_adr0032`. The store: `lease_resources_are_write_once_and_only_for_known_leases` (`crates/attenuo-audit/tests/leases.rs`), and `a_version_6_file_gains_the_lease_resources` and `a_build_before_migration_7_refuses_a_migrated_file` for the migration.
 
 ### What could not be checked against the texts
 
@@ -224,4 +225,3 @@ Follow-ups, not in this change:
 - A record window for resource refusals, as for lease refusals.
 - `attenuo connect` and the CLI's token commands: a `--resource` option, and printing a token's resources.
 - The SDKs: read the challenge and the metadata to find the `resource` to send.
-- Check resources for a PEP's unsigned chain, if a PEP ever forwards the agent's token, or a resource, with it.

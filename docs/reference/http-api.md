@@ -513,7 +513,7 @@ The three endpoints check the bearer token first. A bad bearer is 401 `invalid_t
 
 This is stricter, never more permissive: none of these requests was ever allowed. A valid client assertion in such a request is not spent, so the PEP can send it again with a bearer. A PEP's keys at a `jwks_url` are fetched only after the bearer check has passed.
 
-A bearer token bound to resources ([RFC 8707](#token)) is decided only for a server whose endpoint is one of them. For another server an evaluation is `decision: false` with `context.reason` `resource_mismatch` and a `deny` record (no policy runs, nothing is charged, no approval is asked for), and an action search finds nothing. With `[token] resource_indicators = "required"`, a bearer bound to no resource gets `resource_required` the same way. A PEP's unsigned chain carries no token and no resources, and is not checked against them.
+A bearer token bound to resources ([RFC 8707](#token)) is decided only for a server whose endpoint is one of them. For another server an evaluation is `decision: false` with `context.reason` `resource_mismatch` and a `deny` record (no policy runs, nothing is charged, no approval is asked for), and an action search finds nothing. With `[token] resource_indicators = "required"`, a bearer bound to no resource gets `resource_required` the same way. A PEP's unsigned chain is held to the resources of the token it came from, read from the lease of its last hop (recorded when the token was issued), in the same way.
 
 ## MCP proxy
 
