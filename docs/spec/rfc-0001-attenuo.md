@@ -145,6 +145,7 @@ A delegation token is a compact JWS, EdDSA (Ed25519), with header `typ` = `atten
 - **Canonical JSON** in this document means RFC 8785 (JCS), as implemented by `attenuo_core::jcs`: members sorted by UTF-16 code units, no whitespace, the RFC's string escaping, numbers as ECMAScript writes the IEEE 754 double. One departure, outside the RFC's I-JSON domain: an integer beyond ±2^53 is written with all its digits rather than rounded to a double, so two different integers never share bytes. NaN and infinities have no canonical form. Everything attenuo hashes or signs as JSON uses it: `ou_sig`, the chain digest (`DelegationChain::digest`, also the lease bindings), the argument digest, audit entry hashes, checkpoint signatures. Constraint values compare the same way (`1` equals `1.0`; member order does not matter), so two chains with the same digest admit the same calls.
 - `may_act` is optional (RFC 8693 §4.4): the agents allowed to exchange this token. See "`may_act`" below.
 - `cnf` is optional (RFC 7800, RFC 9449): `{"jkt": "<RFC 7638 SHA-256 thumbprint>"}` binds the token to a key. See section 4.1.
+- `aud` is the audience string for a token bound to no resource. A token bound to MCP endpoints (RFC 8707, [ADR-0032](../decisions/0032-resource-indicators.md)) has a list instead: the audience first, then the endpoints' canonical URLs, sorted and once each (`Claims::resources`). A verifier that reads `aud` as a string only refuses such a token. An exchange keeps or narrows the parent's resources and never adds one (`TokenError::ResourceNotInParent`).
 
 **Root issuance** (`Issuer::issue_root`) builds the chain, signs the user block and mints. The server calls it only after verifying a user credential (hop 0):
 
@@ -195,7 +196,7 @@ When both are sent, both are checked. An agent id MUST NOT appear more than once
 **Verification order** (`Verifier::verify`; `now` is supplied by the caller, never read from the system clock):
 1. EdDSA signature and algorithm;
 2. header and claim `typ` equal `attenuo+jwt`;
-3. `iss`, then 4. `aud`, then 5. `exp > now`;
+3. `iss`, then 4. `aud` (its first element, when it is a list; the rest must be sorted, unique resources), then 5. `exp > now`;
 6. `sub` equals `chain.originating_user.subject`, and `act` equals the actor chain rebuilt from `chain.hops`;
 7. `exp` equals the last hop's `expires_at`;
 8. `ou_sig_v` equals 3, then `ou_sig` (construction above, RFC 8785 canonical JSON) under the trusted key named by `ou_kid` (that key only; no `ou_kid`, or one naming no trusted key, fails);

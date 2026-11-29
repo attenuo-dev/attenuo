@@ -103,6 +103,7 @@
   - [ADR-0029: A declined approval can block asking again](decisions/0029-declined-approvals.md)
   - [ADR-0030: The proxy sends an upstream's credential](decisions/0030-upstream-credentials.md)
   - [ADR-0031: OAuth discovery for MCP clients](decisions/0031-mcp-oauth-discovery.md)
+  - [ADR-0032: Resource indicators](decisions/0032-resource-indicators.md)
 
 # Research
 
