@@ -2010,9 +2010,16 @@ mod tests {
             }
         }
 
-        // The two UTCTime values of the validity: `0x17 0x0d` then 13 bytes.
+        // The two UTCTime values of the validity: `0x17 0x0d` then 12 digits and `Z`. The
+        // digits are checked too: the random serial number, key and signature bytes can hold
+        // `0x17 0x0d` by chance.
         let times: Vec<usize> = (0..der.len() - 15)
-            .filter(|&i| der[i] == 0x17 && der[i + 1] == 13)
+            .filter(|&i| {
+                der[i] == 0x17
+                    && der[i + 1] == 13
+                    && der[i + 2..i + 14].iter().all(u8::is_ascii_digit)
+                    && der[i + 14] == b'Z'
+            })
             .collect();
         assert_eq!(times.len(), 2, "{times:?}");
         let with = |at: usize, edit: &dyn Fn(&mut [u8])| {
