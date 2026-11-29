@@ -208,9 +208,9 @@ pub(crate) struct CrlSet {
     /// The subject names, as text, of the CA file's anchors that a CRL of the set lists as
     /// revoked, for the warning of [`log_in_force`].
     revoked_anchors: Vec<String>,
-    /// With `tls_client_crl_missing = "allow"`: the subject names, as text, of the CA
-    /// certificates of the entry that may issue certificates and have no CRL in the set, for
-    /// the warning of [`log_in_force`].
+    /// The subject names, as text, of the CA certificates of the entry's files that may issue
+    /// certificates and have no CRL in the set, for the warning of [`log_in_force`] (which
+    /// says what `missing` does with their certificates).
     uncovered: Vec<String>,
     /// The CAs (subject name contents, `subjectPublicKeyInfo` contents) whose CRL was
     /// ignored at load: every certificate they issue is [`Status::Ignored`].
@@ -317,6 +317,44 @@ impl CrlSet {
     /// earliest `nextUpdate`, when stale CRLs refuse. `None` when they do not.
     pub(crate) fn cache_until(&self) -> Option<i64> {
         (self.stale == ClientCrlRule::Refuse).then(|| self.earliest_next_update.saturating_sub(1))
+    }
+
+    /// Whether the set holds a CRL of the CA with subject name contents `issuer` and
+    /// `subjectPublicKeyInfo` contents `spki`, ignored or not.
+    pub(crate) fn has_crl(&self, issuer: &[u8], spki: &[u8]) -> bool {
+        self.by_issuer
+            .get(issuer)
+            .is_some_and(|keys| keys.iter().any(|(k, _)| k.as_slice() == spki))
+    }
+
+    /// With CA certificates of the entry's files that may issue certificates and have no CRL:
+    /// the warning, after `prefix` (the entry), that says what `tls_client_crl_missing` does
+    /// with their certificates. One per entry, under either rule, so that two entries never
+    /// hide each other's warning. A start logs it; a reload logs it and answers it.
+    pub(crate) fn missing_warning(&self, prefix: &str) -> Option<String> {
+        if self.uncovered.is_empty() {
+            return None;
+        }
+        let cas = self
+            .uncovered
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(match self.missing {
+            ClientCrlRule::Refuse => format!(
+                "{prefix}: no CRL in tls_client_crl_paths for the CA {cas}: with \
+                 tls_client_crl_missing = \"refuse\" (the default), every certificate it issues \
+                 is refused as client_certificate_revocation_unknown. List its CRL, or set \
+                 tls_client_crl_missing = \"allow\" to accept them with no revocation check"
+            ),
+            ClientCrlRule::Allow => format!(
+                "{prefix}: no CRL in tls_client_crl_paths for the CA {cas}: with \
+                 tls_client_crl_missing = \"allow\", every certificate it issues is accepted \
+                 with no revocation check, so a revoked one keeps working. List its CRL to \
+                 check them"
+            ),
+        })
     }
 
     /// Whether the CRL of the CA with this name and key was ignored at load.
@@ -688,7 +726,9 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
         }
     }
     let stale = s.stale.unwrap_or(ClientCrlRule::Refuse);
-    let missing = s.missing.unwrap_or(ClientCrlRule::Allow);
+    // "refuse" by default: an entry with CRLs asks for revocation checks, so a CA in a path
+    // without a CRL is not silently left unchecked (ADR-0024, amended 2026-11-29).
+    let missing = s.missing.unwrap_or(ClientCrlRule::Refuse);
     let issuer_file = match s.issuers {
         None => None,
         Some(p) => Some((
@@ -816,7 +856,7 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
         }
     }
     set.anchors = anchors;
-    if missing == ClientCrlRule::Allow {
+    {
         let mut seen: Vec<(&[u8], &[u8])> = Vec::new();
         for node in &nodes {
             let key = (node.subject, node.spki);
@@ -861,6 +901,8 @@ fn signed_by(
     if named.is_empty() {
         return Err(
             "its issuer is not a CA certificate of tls_client_ca_pem_path or \
+             tls_client_crl_issuer_pem_path. For the CRL of an intermediate CA that the \
+             clients send in their chain, add that intermediate's certificate to \
              tls_client_crl_issuer_pem_path"
                 .into(),
         );
@@ -1327,14 +1369,12 @@ pub(crate) fn check_not_older<'a>(
 /// size.
 ///
 /// Then, at warning level, once per name: each trust anchor of a CA file that a CRL of its
-/// entry lists as revoked (client certificates whose path ends at it are refused), and, for
-/// entries with `tls_client_crl_missing = "allow"`, each CA certificate that may issue
-/// certificates and has no CRL in its entry (certificates it issues are accepted with no
-/// revocation check); and each CA whose CRL was ignored (certificates it issues are refused).
-/// By subject name, never by path.
+/// entry lists as revoked (client certificates whose path ends at it are refused); and each CA
+/// whose CRL was ignored (certificates it issues are refused). By subject name, never by
+/// path. The CAs without a CRL are in the check's warnings instead
+/// ([`CrlSet::missing_warning`]).
 pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
     let mut revoked = HashSet::new();
-    let mut uncovered = HashSet::new();
     let mut ignored = HashSet::new();
     for set in sets.clone() {
         for (name, why) in &set.ignored_crls {
@@ -1367,16 +1407,9 @@ pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
                 );
             }
         }
-        for name in &set.uncovered {
-            if uncovered.insert(name.as_str()) {
-                tracing::warn!(
-                    subject = %name,
-                    "a client certificate CA has no CRL in tls_client_crl_paths: with \
-                     tls_client_crl_missing = \"allow\", certificates it issues are accepted \
-                     with no revocation check"
-                );
-            }
-        }
+        // The CAs without a CRL are warned about per entry by the check of the lists
+        // ([`CrlSet::missing_warning`]): a start logs those warnings, and a reload logs and
+        // answers them.
     }
     for crls in in_force_by_ca(sets).values() {
         let c = crls[0];
@@ -1770,7 +1803,8 @@ mod tests {
         let set = load_at(&settings(&good), &ca, NOW).unwrap();
         assert_eq!(set.files.len(), 1);
         assert_eq!(set.stale, ClientCrlRule::Refuse);
-        assert_eq!(set.missing, ClientCrlRule::Allow);
+        // "refuse" by default too (ADR-0024, amended 2026-11-29).
+        assert_eq!(set.missing, ClientCrlRule::Refuse);
 
         // Another CA's CRL: its issuer is not in the file.
         let p = [dir.write("other.crl", other.crl(&[1], NOW - 60, NOW + 3600, 1))];
@@ -1943,12 +1977,15 @@ mod tests {
             Status::Good
         );
         assert_eq!(set.cache_until(), Some(NOW + 3599));
-        // Another key with the same name has no CRL here: as for a CA without one.
+        // Another key with the same name has no CRL here: as for a CA without one, refused
+        // under the default tls_client_crl_missing.
         let fake = root.impostor("root");
         assert_eq!(
             set.status(&name, &spki(&fake), &serial(&leaf), NOW),
-            Status::Good
+            Status::Missing
         );
+        assert!(set.has_crl(&name, &key));
+        assert!(!set.has_crl(&name, &spki(&fake)));
         let strict = load_at(
             &Settings {
                 missing: Some(ClientCrlRule::Refuse),
@@ -2383,6 +2420,7 @@ FUf681lvm/SY8PiGiAc8cEZOOFLjLQAUEEQipJ03GNO6fs9AsQyxwBnH6oGLA5kO
             load_at(
                 &Settings {
                     issuers: Some(&issuers),
+                    missing: Some(ClientCrlRule::Allow),
                     ..settings(paths)
                 },
                 &ca,
@@ -2504,9 +2542,9 @@ FUf681lvm/SY8PiGiAc8cEZOOFLjLQAUEEQipJ03GNO6fs9AsQyxwBnH6oGLA5kO
         assert!(e.contains("leaves keyCertSign out"), "{e}");
     }
 
-    /// The anchors a CRL of the entry revokes, and the CAs without a CRL under
-    /// `tls_client_crl_missing = "allow"`, are kept by name for the warnings of
-    /// [`log_in_force`]; none under "refuse", which refuses their certificates instead.
+    /// The anchors a CRL of the entry revokes, and the CAs without a CRL, are kept by name for
+    /// the warnings of [`log_in_force`], under either `tls_client_crl_missing` (the warning
+    /// says what the rule does with their certificates).
     #[test]
     fn revoked_anchors_and_cas_without_a_crl_are_named() {
         let dir = Dir::new();
@@ -2515,7 +2553,15 @@ FUf681lvm/SY8PiGiAc8cEZOOFLjLQAUEEQipJ03GNO6fs9AsQyxwBnH6oGLA5kO
         let leafless = Ca::with_usages("crl only", None, vec![rcgen::KeyUsagePurpose::CrlSign]);
         let ca = dir.ca_file("ca.pem", &[&root, &mid, &leafless]);
         let p = [dir.write("root.crl", root.crl(&[99], NOW - 60, NOW + 3600, 1))];
-        let set = load_at(&settings(&p), &ca, NOW).unwrap();
+        let set = load_at(
+            &Settings {
+                missing: Some(ClientCrlRule::Allow),
+                ..settings(&p)
+            },
+            &ca,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(set.revoked_anchors, ["CN=mid"]);
         // The root has its CRL; a CA that may not sign certificates issues no client's.
         assert_eq!(set.uncovered, ["CN=mid"]);
@@ -2536,7 +2582,7 @@ FUf681lvm/SY8PiGiAc8cEZOOFLjLQAUEEQipJ03GNO6fs9AsQyxwBnH6oGLA5kO
             NOW,
         )
         .unwrap();
-        assert!(strict.uncovered.is_empty());
+        assert_eq!(strict.uncovered, ["CN=mid"]);
         assert_eq!(strict.revoked_anchors, ["CN=mid"]);
         // Not revoked: no warning for it.
         let p = [dir.write("root2.crl", root.crl(&[], NOW - 60, NOW + 3600, 1))];

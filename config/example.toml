@@ -279,12 +279,20 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # tls_client_cert_sha256 = ["<64 lowercase hex characters>"]
 # Or TLS client certificates from a CA (RFC 8705 tls_client_auth): the CA file and exactly
 # one name the certificate must carry, a URI (a SPIFFE ID: then its only URI name) or a DNS
-# name (no wildcard). Not with tls_client_cert_sha256. No CRL or OCSP check. The agent may
+# name (no wildcard). Not with tls_client_cert_sha256. No OCSP check. The agent may
 # send at most 4 intermediate CA certificates after its own.
 # tls_client_ca_pem_path = "/etc/attenuo/agents-ca.pem"
 # tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/planner"
 # # or, instead of the URI:
 # # tls_client_auth_san_dns = "planner.agents.internal"
+# Optional CRL files for those certificates, read at start and on every agents reload. By
+# default every CA in a certificate's path needs its CRL here, or the certificate is refused.
+# An intermediate the agents send needs its CRL listed and its certificate in
+# tls_client_crl_issuer_pem_path.
+# tls_client_crl_paths = ["/etc/attenuo/agents-ca.crl", "/etc/attenuo/agents-int.crl"]
+# tls_client_crl_issuer_pem_path = "/etc/attenuo/agents-int.pem"
+# tls_client_crl_stale = "refuse"     # the default; "allow" keeps using a CRL past nextUpdate
+# tls_client_crl_missing = "refuse"   # the default; "allow" accepts a CA's certificates unchecked
 
 # Agents also authenticate on every token exchange (hop n to n+1) as the `actor` they name.
 [[agents]]
