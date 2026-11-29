@@ -224,6 +224,12 @@ pub enum AuthError {
     },
 }
 
+/// The detail of the [`AuthError::InvalidToken`] for an `Authorization` header that holds no
+/// bearer or DPoP token: another scheme (`Basic ...`), or the scheme with nothing after it. No
+/// token was presented, so its challenge names no `error` (RFC 6750 §3.1), as for
+/// [`AuthError::MissingToken`]; its reason code stays `invalid_token`.
+pub const NO_BEARER_TOKEN: &str = "expected `Bearer <token>`";
+
 /// Reason code of [`AuthError::MissingToken`].
 pub const REASON_MISSING_TOKEN: &str = "missing_token";
 /// Reason code of [`AuthError::InvalidToken`].
@@ -293,16 +299,30 @@ impl AuthError {
             // RFC 6750 §3.1: a token was presented and it is expired, does not verify, has a
             // lease that is no longer live, or (RFC 8705 §3) lacks its certificate. The
             // description is the stable reason code, never the verifier's detail (SR-17).
+            AuthError::InvalidToken(detail) if detail == NO_BEARER_TOKEN => {
+                "Bearer realm=\"attenuo\"".to_string()
+            }
             AuthError::TokenExpired
             | AuthError::InvalidToken(_)
             | AuthError::CertificateBinding(_) => self.invalid_token_challenge(),
             AuthError::LeaseInactive(reason) if reason != LEASE_ERROR => {
                 self.invalid_token_challenge()
             }
-            // No token (RFC 6750 §3.1: no error code when the request has no credentials), a
+            // No token (RFC 6750 §3.1: no error code when the request has no credentials, or
+            // tried another scheme; the arm above), a
             // lease store that could not be read (a fault of the server, not of the token),
             // and the refusals that are not answered with a `401`.
             _ => "Bearer realm=\"attenuo\"".to_string(),
+        }
+    }
+
+    /// The request presented no token: no `Authorization` header, or one with another scheme
+    /// or nothing after the scheme ([`NO_BEARER_TOKEN`]).
+    fn presents_no_token(&self) -> bool {
+        match self {
+            AuthError::MissingToken => true,
+            AuthError::InvalidToken(detail) => detail == NO_BEARER_TOKEN,
+            _ => false,
         }
     }
 
@@ -343,7 +363,7 @@ impl AuthError {
             None => String::new(),
         };
         let mut out = vec![format!("{}{param}", self.challenge())];
-        if offer_dpop && matches!(self, AuthError::MissingToken) {
+        if offer_dpop && self.presents_no_token() {
             out.push(format!("DPoP algs=\"{DPOP_ALGS}\"{param}"));
         }
         out
@@ -735,10 +755,23 @@ mod challenge_tests {
         assert!(!AuthError::InvalidToken("bad kid".into())
             .challenge()
             .contains("kid"));
-        // No token: no error code (RFC 6750 §3.1), as before.
+        // No token: no error code (RFC 6750 §3.1), as before. Another scheme, or the scheme
+        // alone, presents no token either: no error code, and DPoP is offered too.
         assert_eq!(
             AuthError::MissingToken.challenge(),
             "Bearer realm=\"attenuo\""
+        );
+        let no_bearer = AuthError::InvalidToken(NO_BEARER_TOKEN.into());
+        assert_eq!(no_bearer.challenge(), "Bearer realm=\"attenuo\"");
+        assert_eq!(no_bearer.reason(), REASON_INVALID_TOKEN);
+        assert_eq!(
+            no_bearer.challenges(Some(rm), true),
+            AuthError::MissingToken.challenges(Some(rm), true)
+        );
+        // A header that is not ASCII presented something: it is named.
+        assert_eq!(
+            AuthError::InvalidToken("authorization header is not ASCII".into()).challenge(),
+            "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"invalid_token\""
         );
         // A lease store that could not be read is the server's fault, not the token's.
         assert_eq!(

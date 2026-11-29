@@ -511,6 +511,20 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
         assert_unauthorized(&body, "invalid_token");
         assert_eq!(challenges, invalid("invalid_token"), "{method}");
+
+        // Another scheme, or the scheme with nothing after it: no token was presented, so
+        // the challenges are those of no token (no `error`), and the status is still 401.
+        for value in ["Basic dTpw", "Bearer "] {
+            let other = [("authorization", value.to_owned())];
+            let (status, challenges, _, body) = s.mcp(method.clone(), "github", &other).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {value}");
+            assert_unauthorized(&body, "invalid_token");
+            assert_eq!(
+                challenges,
+                [bearer.clone(), format!("DPoP {algs}, {rm}")],
+                "{method} {value}"
+            );
+        }
     }
 
     // A DPoP-bound token sent without a proof, then with a proof that does not verify.
