@@ -449,11 +449,19 @@ pub(crate) fn judge_fetched(
 /// Whether a token that was just fetched is bound as `--resource` asked
 /// ([`crate::resource::judge`]): an error for a token bound to other endpoints, a warning to
 /// print for one bound to none.
-fn judge_resources(token: &str, wanted: &[String]) -> Result<Option<&'static str>, String> {
+fn judge_resources(
+    token: &str,
+    wanted: &[String],
+    allow_unbound: bool,
+) -> Result<Option<&'static str>, String> {
     if wanted.is_empty() {
         return Ok(None);
     }
-    crate::resource::judge(crate::resource::of_token(token).as_deref(), wanted)
+    crate::resource::judge(
+        crate::resource::of_token(token).as_deref(),
+        wanted,
+        allow_unbound,
+    )
 }
 
 /// Seconds from `now_ms` to `exp`, for the log. Never overflows.
@@ -635,14 +643,16 @@ struct Tokens {
     revoked: watch::Sender<bool>,
     /// The "token has expired" line was written.
     expired_said: AtomicBool,
-    /// The `--resource` values: each new token must be bound to all of them, or be bound to
-    /// none (with a warning).
+    /// The `--resource` values: each new token must be bound to all of them.
     resources: Vec<String>,
+    /// `--allow-unbound-token`: a token bound to none, or not an attenuo token, is used with a
+    /// warning instead of refused.
+    allow_unbound: bool,
 }
 
 impl Tokens {
     /// Get the first token. An error here ends the command before stdin is read.
-    async fn start(source: Source, resources: Vec<String>) -> Result<Self> {
+    async fn start(source: Source, resources: Vec<String>, allow_unbound: bool) -> Result<Self> {
         if matches!(source, Source::Env) && std::env::var_os(crate::secrets::TOKEN_ENV).is_none() {
             bail!(
                 "a delegation token is needed: pass --token-command CMD or --token-file PATH, or \
@@ -666,7 +676,7 @@ impl Tokens {
             }
             bail!("{} {why}; nothing was started", source.describe());
         }
-        let note = match judge_resources(&token, &resources) {
+        let note = match judge_resources(&token, &resources, allow_unbound) {
             Ok(note) => note,
             Err(why) => bail!("{} {why}; nothing was started", source.describe()),
         };
@@ -682,6 +692,7 @@ impl Tokens {
             revoked,
             expired_said: AtomicBool::new(false),
             resources,
+            allow_unbound,
         })
     }
 
@@ -819,7 +830,7 @@ impl Tokens {
                 let (exp, _) = token_meta(&token);
                 judge_fetched(&token, Some(&cur.token), exp, now_ms())
                     .map_err(str::to_owned)
-                    .and_then(|()| judge_resources(&token, &self.resources))
+                    .and_then(|()| judge_resources(&token, &self.resources, self.allow_unbound))
                     .map(|note| (token, note))
                     .map_err(|why| format!("{} {why}", self.source.describe()))
             }
@@ -2203,7 +2214,7 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
         );
         source.ask_for(&resources);
     }
-    let tokens = Tokens::start(source, resources).await?;
+    let tokens = Tokens::start(source, resources, args.allow_unbound_token).await?;
     let (out, out_rx) = mpsc::channel(OUT_QUEUE);
     tokio::spawn(write_stdout(out_rx));
     let max_message = usize::try_from(args.max_message_bytes).unwrap_or(usize::MAX);

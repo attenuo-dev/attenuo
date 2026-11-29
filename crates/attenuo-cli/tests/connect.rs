@@ -1513,15 +1513,31 @@ async fn resource_auto_binds_every_token_to_the_endpoint_adr0032() {
     assert_eq!(code, Some(0));
 }
 
-/// A token bound to no endpoint is used with a warning; under `"required"` the proxy refuses
+/// Under `--resource`, a token bound to no endpoint is refused before anything starts, unless
+/// `--allow-unbound-token` says to use it with a warning; under `"required"` the proxy refuses
 /// it, and attenuo connect says why and what to do.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unbound_token_is_warned_about_and_a_required_binding_is_explained_adr0032() {
-    // `"optional"`: the root token of `mint_script` is bound to nothing, and works.
+async fn an_unbound_token_is_refused_unless_allowed_and_a_required_binding_is_explained_adr0032() {
+    // The root token of `mint_script` is bound to nothing: refused by default.
     let s = setup_on(FakeMcpServer::new(&["read_file"]), true, |_| {}).await;
     let script = mint_script(s.tmp.path(), false);
     let mut cmd = connect_with_script(&s, &script);
-    cmd.args(["--resource", &format!("{}/mcp/github", s.url)]);
+    cmd.args(["--resource", &format!("{}/mcp/github", s.url)])
+        .stdin(Stdio::null());
+    let out = run(cmd).await;
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("gave a token bound to no MCP endpoint, and --resource asks for a bound one"),
+        "{err}"
+    );
+    assert!(err.contains("--allow-unbound-token"), "{err}");
+    assert!(err.contains("nothing was started"), "{err}");
+
+    // `"optional"` and the opt-out: used, with a warning, and it works.
+    let mut cmd = connect_with_script(&s, &script);
+    cmd.args(["--resource", &format!("{}/mcp/github", s.url)])
+        .arg("--allow-unbound-token");
     let mut c = Connector::spawn(cmd);
     c.initialize().await;
     assert!(c.call(json!(1), "read_file").await["result"].is_object());
@@ -1667,6 +1683,24 @@ async fn metadata_server(answer: &'static str) -> (Spawned, String) {
                 )
                     .into_response(),
                 "missing" => StatusCode::NOT_FOUND.into_response(),
+                "accepted" => (
+                    StatusCode::ACCEPTED,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    doc(&format!("{base}/mcp/github")),
+                )
+                    .into_response(),
+                "duplicate" => json(format!(
+                    r#"{{"resource":"https://evil.example/mcp/github","resource":"{base}/mcp/github"}}"#
+                )),
+                "gzip" => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                    vec![0x1f_u8, 0x8b, 0x08, 0x00],
+                )
+                    .into_response(),
                 _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
         }
@@ -1700,6 +1734,9 @@ async fn resource_auto_uses_only_a_document_for_this_endpoint_adr0032() {
             "serves no Protected Resource Metadata for /mcp/github",
         ),
         ("broken", "answered HTTP 500"),
+        ("accepted", "answered HTTP 202 Accepted"),
+        ("duplicate", "two members of one name"),
+        ("gzip", "Content-Encoding \"gzip\"; it was asked for none"),
     ] {
         let (_server, base) = metadata_server(answer).await;
         let tmp = tempfile::tempdir().unwrap();
@@ -1739,8 +1776,74 @@ async fn resource_auto_uses_only_a_document_for_this_endpoint_adr0032() {
         ),
         "echo t",
     );
+    let connect = |allow: bool| {
+        let mut cmd = attenuo();
+        cmd.env("ATTENUO_SERVER", &base)
+            .args([
+                "connect",
+                "--upstream",
+                "github",
+                "--token-command",
+                &script,
+            ])
+            .args(["--resource", "auto"])
+            .stdin(Stdio::null());
+        if allow {
+            cmd.arg("--allow-unbound-token");
+        }
+        cmd
+    };
+    // `t` is not an attenuo token: refused, as its resources cannot be read.
+    let out = run(connect(false)).await;
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("resource")).unwrap(),
+        format!("{base}/mcp/github")
+    );
+    assert!(
+        text(&out.stderr).contains("gave a token that is not an attenuo token"),
+        "{}",
+        text(&out.stderr)
+    );
+    // With the opt-out: used with a warning, then stdin ends at once.
+    let out = run(connect(true)).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("the token is not an attenuo token"));
+}
+
+/// A server that answers every request with `response` as it is, then closes the connection:
+/// for answers axum would not send (a `Content-Length` that the body does not match).
+async fn raw_server(response: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let response = response.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = sock.write_all(&response).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+/// `--resource auto` against `base`: exit 1 and stderr naming `says`, the token command never
+/// run.
+async fn auto_refuses(base: &str, says: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = counting_script(tmp.path(), "echo t", "echo t");
     let mut cmd = attenuo();
-    cmd.env("ATTENUO_SERVER", &base)
+    cmd.env("ATTENUO_SERVER", base)
         .args([
             "connect",
             "--upstream",
@@ -1751,11 +1854,35 @@ async fn resource_auto_uses_only_a_document_for_this_endpoint_adr0032() {
         .args(["--resource", "auto"])
         .stdin(Stdio::null());
     let out = run(cmd).await;
-    // `t` is not an attenuo token: used with a warning, then stdin ends at once.
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert_eq!(
-        std::fs::read_to_string(tmp.path().join("resource")).unwrap(),
-        format!("{base}/mcp/github")
-    );
-    assert!(text(&out.stderr).contains("the token is not an attenuo token"));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{says}: {err}");
+    assert!(err.contains(says), "{says}: {err}");
+    assert!(!err.contains("xxxxxxxx"), "{err}");
+    assert!(!tmp.path().join("count").exists(), "the token command ran");
+}
+
+/// The size limit holds on its own for a chunked body (no `Content-Length`), and a
+/// `Content-Length` over the limit is refused before the body is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_auto_caps_a_chunked_body_and_checks_the_length_first_adr0032() {
+    let mut chunked =
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_vec();
+    let head = br#"{"resource":"x","pad":""#;
+    chunked.extend_from_slice(format!("{:x}\r\n", head.len()).as_bytes());
+    chunked.extend_from_slice(head);
+    chunked.extend_from_slice(b"\r\n");
+    for _ in 0..80 {
+        chunked.extend_from_slice(b"400\r\n");
+        chunked.extend_from_slice(&[b'x'; 1024]);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    auto_refuses(&raw_server(chunked).await, "larger than 65536 bytes").await;
+    // Only the length is large; the body is two bytes and the connection ends. Read, it would
+    // be a broken body; the length alone refuses it.
+    let length_only =
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n{}"
+            .to_vec();
+    auto_refuses(&raw_server(length_only).await, "larger than 65536 bytes").await;
 }

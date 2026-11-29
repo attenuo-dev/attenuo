@@ -264,10 +264,17 @@ pub(crate) struct ConnectArgs {
     /// be `<--server>/mcp/<--upstream>` exactly; or the endpoint's URL itself. Repeatable.
     /// attenuo connect gets no token itself: it puts the values in `ATTENUO_RESOURCE`
     /// (separated by spaces) for `--token-command`, which `attenuo token exchange` reads, and
-    /// it refuses a token bound to other endpoints. Off by default: a server with `[token]
-    /// resource_indicators = "off"` or without OAuth discovery refuses `resource`.
+    /// it refuses a token bound to other endpoints, to none, or that is not an attenuo token.
+    /// Off by default: a server with `[token] resource_indicators = "off"` or without OAuth
+    /// discovery refuses `resource`.
     #[arg(long = "resource", value_name = "URL|auto")]
     pub resources: Vec<String>,
+    /// With `--resource`: use a token that is bound to no MCP endpoint, or that is not an
+    /// attenuo token (its resources cannot be read), with a warning on stderr, instead of
+    /// refusing it. For a token command that gets its tokens another way. A token bound to
+    /// other endpoints is still refused.
+    #[arg(long, requires = "resources")]
+    pub allow_unbound_token: bool,
 }
 
 impl std::fmt::Debug for ConnectArgs {
@@ -285,6 +292,7 @@ impl std::fmt::Debug for ConnectArgs {
             .field("max_stream_bytes", &self.max_stream_bytes)
             .field("max_in_flight", &self.max_in_flight)
             .field("resources", &self.resources)
+            .field("allow_unbound_token", &self.allow_unbound_token)
             .finish()
     }
 }

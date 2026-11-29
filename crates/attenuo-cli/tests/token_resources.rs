@@ -262,6 +262,24 @@ async fn exchange_binds_the_new_token_to_the_resources_it_names_adr0032() {
     // Without one, nothing changes: an unbound token, and no `resources` line.
     let out = ok(&run(s.exchange(&s.root().await, "coder", &["--cap", "github:*"])).await);
     assert!(!out.contains("resources"), "{out}");
+
+    // A value that is not UTF-8 is an error, not quietly no binding.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut c = s.exchange(&s.root().await, "coder", &["--cap", "github:*"]);
+        c.env(
+            "ATTENUO_RESOURCE",
+            std::ffi::OsStr::from_bytes(b"https://attenuo.example/mcp/\xff"),
+        );
+        let out = run(c).await;
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        assert!(
+            text(&out.stderr).contains("ATTENUO_RESOURCE is not UTF-8"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

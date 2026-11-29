@@ -29,6 +29,18 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 /// How long the metadata request may take, answer included.
 const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The value of [`RESOURCE_ENV`]: `None` when it is unset, an error when it is not UTF-8
+/// (it is not ignored: the caller asked for a binding).
+pub(crate) fn env_value() -> Result<Option<String>> {
+    match std::env::var(RESOURCE_ENV) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{RESOURCE_ENV} is not UTF-8; a resource is the ASCII URL of an MCP endpoint")
+        }
+    }
+}
+
 /// The resources to send: the `--resource` flags when there are any, else the words of
 /// `env` (the value of [`RESOURCE_ENV`]; empty or unset means none). Checked with
 /// [`check_resource`], repeats dropped, at most [`MAX_RESOURCES`].
@@ -151,28 +163,42 @@ pub(crate) fn of_token(token: &str) -> Option<Vec<String>> {
         .map(|d| d.claims.resources)
 }
 
-/// What `connect --resource` makes of a token it was given: `Ok(None)` when it is fine,
-/// `Ok(Some(note))` when it is used with a warning (it is bound to no resource, or it is not an
-/// attenuo token), and an error naming what is missing when it is bound but not to every one of
-/// `wanted`. `token_resources` is [`of_token`]. Nothing here quotes the token.
+/// What `connect --resource` makes of a token it was given: `Ok(None)` when it is bound to
+/// every one of `wanted`, and an error naming what is missing when it is bound to others. A
+/// token bound to no resource, or that is not an attenuo token, is an error too: `--resource`
+/// asked for a bound token, and the stderr of a stdio bridge is rarely read. With
+/// `allow_unbound` (`--allow-unbound-token`) such a token is used with the warning
+/// `Ok(Some(note))`. `token_resources` is [`of_token`]. Nothing here quotes the token.
 pub(crate) fn judge(
     token_resources: Option<&[String]>,
     wanted: &[String],
+    allow_unbound: bool,
 ) -> Result<Option<&'static str>, String> {
     if wanted.is_empty() {
         return Ok(None);
     }
     match token_resources {
-        None => Ok(Some(
+        None if allow_unbound => Ok(Some(
             "attenuo connect: warning: --resource was given, but the token is not an attenuo \
-             token, so its resources cannot be read",
+             token, so its resources cannot be read; it is used (--allow-unbound-token)",
         )),
-        Some([]) => Ok(Some(
+        None => Err(
+            "gave a token that is not an attenuo token, so its resources cannot be \
+                     read, and --resource asks for a bound one. Pass --allow-unbound-token if \
+                     the token command gets its tokens another way"
+                .to_owned(),
+        ),
+        Some([]) if allow_unbound => Ok(Some(
             "attenuo connect: warning: --resource was given, but the token is bound to no MCP \
-             endpoint, so it is accepted at any of them. The token command did not ask for \
-             one: pass --resource to its `attenuo token exchange`, or have it read \
-             ATTENUO_RESOURCE",
+             endpoint, so it is accepted at any of them; it is used (--allow-unbound-token)",
         )),
+        Some([]) => Err(
+            "gave a token bound to no MCP endpoint, and --resource asks for a \
+                         bound one. Pass --resource to the command's `attenuo token exchange`, \
+                         or have it read ATTENUO_RESOURCE; or pass --allow-unbound-token to \
+                         use such tokens"
+                .to_owned(),
+        ),
         Some(has) => {
             let missing: Vec<&str> = wanted
                 .iter()
@@ -250,6 +276,7 @@ pub(crate) async fn discover(http: &reqwest::Client, base: &str, upstream: &str)
     let resp = http
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .timeout(METADATA_TIMEOUT)
         .send()
         .await
@@ -269,14 +296,32 @@ pub(crate) async fn discover(http: &reqwest::Client, base: &str, upstream: &str)
              --resource"
         )));
     }
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(fail(format!("{url} answered HTTP {status}")));
+    }
+    if let Some(encoding) = resp.headers().get(reqwest::header::CONTENT_ENCODING) {
+        let encoding = String::from_utf8_lossy(encoding.as_bytes())
+            .trim()
+            .to_ascii_lowercase();
+        if !encoding.is_empty() && encoding != "identity" {
+            let cut: String = encoding.chars().take(40).collect();
+            return Err(fail(format!(
+                "{url} answered a body with Content-Encoding {:?}; it was asked for none",
+                escape_controls(&cut)
+            )));
+        }
     }
     let body = read_capped(resp, MAX_METADATA_BYTES)
         .await
         .map_err(|why| fail(format!("{url}: {why}")))?;
     let doc: Value = serde_json::from_slice(&body)
         .map_err(|_| fail(format!("{url} did not answer a JSON document")))?;
+    if has_duplicate_member(&body) {
+        return Err(fail(format!(
+            "the document at {url} has an object with two members of one name, which parsers \
+             read differently"
+        )));
+    }
     let Some(resource) = doc.get("resource").and_then(Value::as_str) else {
         return Err(fail(format!(
             "the document at {url} has no `resource` string"
@@ -293,6 +338,57 @@ pub(crate) async fn discover(http: &reqwest::Client, base: &str, upstream: &str)
     }
     check_resource(resource).map_err(fail)?;
     Ok(resource.to_owned())
+}
+
+/// Does `json`, which serde_json has read as a JSON value, hold an object with two members of
+/// one name (after unescaping)? serde_json keeps the last one; another parser may keep the
+/// first, so such a document is not used.
+fn has_duplicate_member(json: &[u8]) -> bool {
+    // One entry per open object (its names) or array (`None`).
+    let mut open: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+    let mut want_name = false;
+    let mut i = 0;
+    while i < json.len() {
+        match json[i] {
+            b'{' => {
+                open.push(Some(std::collections::HashSet::new()));
+                want_name = true;
+            }
+            b'[' => {
+                open.push(None);
+                want_name = false;
+            }
+            b'}' | b']' => {
+                open.pop();
+                want_name = false;
+            }
+            b',' => want_name = matches!(open.last(), Some(Some(_))),
+            b':' => want_name = false,
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < json.len() && json[i] != b'"' {
+                    i += if json[i] == b'\\' { 2 } else { 1 };
+                }
+                if want_name {
+                    let Ok(name) =
+                        serde_json::from_slice::<String>(&json[start..=i.min(json.len() - 1)])
+                    else {
+                        return true;
+                    };
+                    if let Some(Some(names)) = open.last_mut() {
+                        if !names.insert(name) {
+                            return true;
+                        }
+                    }
+                    want_name = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The body of `resp`, refused when it is over `max` bytes.
@@ -413,28 +509,61 @@ mod tests {
     }
 
     #[test]
+    fn a_member_twice_is_found_at_any_depth_and_after_unescaping() {
+        for (doc, dup) in [
+            (r#"{"resource":"a","resource":"b"}"#, true),
+            (r#"{"resource":"a","reso\u0075rce":"b"}"#, true),
+            (r#"{"x":{"a":1,"a":2}}"#, true),
+            (r#"{"x":[{"a":1},{"a":2,"a":3}]}"#, true),
+            (r#"{"a":{"a":1},"b":[{"a":1},{"a":1}]}"#, false),
+            (r#"{"a":"\"a\":1,","b":"}"}"#, false),
+            (r#"{"a":"x\\","a2":1}"#, false),
+            (r#"[1,"a","a"]"#, false),
+        ] {
+            assert_eq!(has_duplicate_member(doc.as_bytes()), dup, "{doc}");
+            serde_json::from_str::<Value>(doc).unwrap();
+        }
+    }
+
+    #[test]
     fn connect_judges_the_resources_of_each_token() {
         let wanted = vec![GITHUB.to_owned()];
         let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         // No --resource: nothing to judge.
-        assert_eq!(judge(Some(&owned(&[FILES])), &[]), Ok(None));
+        assert_eq!(judge(Some(&owned(&[FILES])), &[], false), Ok(None));
+        assert_eq!(judge(None, &[], false), Ok(None));
         // Bound to it (and maybe more): fine.
-        assert_eq!(judge(Some(&owned(&[GITHUB])), &wanted), Ok(None));
-        assert_eq!(judge(Some(&owned(&[FILES, GITHUB])), &wanted), Ok(None));
-        // Unbound, or unreadable: used, with a warning.
-        assert!(judge(Some(&[]), &wanted)
+        assert_eq!(judge(Some(&owned(&[GITHUB])), &wanted, false), Ok(None));
+        assert_eq!(
+            judge(Some(&owned(&[FILES, GITHUB])), &wanted, false),
+            Ok(None)
+        );
+        // Unbound, or unreadable: refused, unless --allow-unbound-token says to use it.
+        let err = judge(Some(&[]), &wanted, false).unwrap_err();
+        assert!(
+            err.contains("bound to no") && err.contains("--allow-unbound-token"),
+            "{err}"
+        );
+        let err = judge(None, &wanted, false).unwrap_err();
+        assert!(
+            err.contains("not an attenuo") && err.contains("--allow-unbound-token"),
+            "{err}"
+        );
+        assert!(judge(Some(&[]), &wanted, true)
             .unwrap()
             .unwrap()
             .contains("bound to no"));
-        assert!(judge(None, &wanted)
+        assert!(judge(None, &wanted, true)
             .unwrap()
             .unwrap()
             .contains("not an attenuo"));
-        // Bound elsewhere: refused, naming what is missing.
-        let err = judge(Some(&owned(&[FILES])), &wanted).unwrap_err();
-        assert!(err.contains(GITHUB), "{err}");
-        let both = vec![GITHUB.to_owned(), FILES.to_owned()];
-        let err = judge(Some(&owned(&[GITHUB])), &both).unwrap_err();
-        assert!(err.contains(FILES) && !err.contains(GITHUB), "{err}");
+        // Bound elsewhere: refused, naming what is missing, with or without the opt-out.
+        for allow in [false, true] {
+            let err = judge(Some(&owned(&[FILES])), &wanted, allow).unwrap_err();
+            assert!(err.contains(GITHUB), "{err}");
+            let both = vec![GITHUB.to_owned(), FILES.to_owned()];
+            let err = judge(Some(&owned(&[GITHUB])), &both, allow).unwrap_err();
+            assert!(err.contains(FILES) && !err.contains(GITHUB), "{err}");
+        }
     }
 }

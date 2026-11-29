@@ -141,7 +141,7 @@ attenuo --server https://attenuo.example.com connect --upstream github --resourc
   --token-command '/usr/local/bin/get-attenuo-token alice'
 ```
 
-The connector then checks each new token: one bound to other endpoints is refused, and one bound to none is used with a warning on stderr. You can also pass the URL itself, `--resource https://attenuo.example.com/mcp/github`, for example when `--server` is a loopback address in front of the public name and `auto` therefore refuses the metadata.
+The connector then checks each new token: one bound to other endpoints, to none, or that is not an attenuo token is refused. `--allow-unbound-token` uses a token bound to none (or not an attenuo token) with a warning on stderr instead, for a token command that gets its tokens another way. You can also pass the URL itself, `--resource https://attenuo.example.com/mcp/github`, for example when `--server` is a loopback address in front of the public name and `auto` therefore refuses the metadata.
 
 It is off by default, because the connector cannot tell whether the server binds tokens: a server with `[token] resource_indicators = "off"`, or without discovery, refuses every `resource` with `resource_unavailable`, and the metadata does not say which kind of server it is. Turn it on for a server you know binds tokens, and set `"required"` on the server to make every client do it. A connector without `--resource` that meets `"required"` says on stderr what to do (`resource_required`). The full rules are in the [CLI reference](../reference/cli.md#connect---upstream-name).
 

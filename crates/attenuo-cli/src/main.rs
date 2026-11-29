@@ -305,10 +305,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
             if let Some(ttl) = a.ttl_seconds {
                 body["requested_ttl_seconds"] = ttl.into();
             }
-            let resources = resource::resolve(
-                &a.resources,
-                std::env::var(resource::RESOURCE_ENV).ok().as_deref(),
-            )?;
+            let resources = resource::resolve(&a.resources, resource::env_value()?.as_deref())?;
             if !resources.is_empty() {
                 body["resource"] = json!(resources);
             }
