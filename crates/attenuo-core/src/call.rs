@@ -28,6 +28,13 @@ pub struct ToolCall {
     /// `cnf.x5t#S256`, RFC 8705 §3). Recorded in the audit log; not part of the policy input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cert_bound: bool,
+    /// The kind of credential the proxy adds to the request that forwards this call to its
+    /// upstream (`bearer` or `header`, ADR-0030), or `None` when it adds none. Never the
+    /// value. Set by the proxy only; an allowed decision records it, as
+    /// [`crate::DecisionRecord::upstream_credential`]. Not serialized and not read from
+    /// input, so no caller can set it, and not part of the policy input or the call hash.
+    #[serde(skip)]
+    pub upstream_credential: Option<String>,
 }
 
 impl ToolCall {
@@ -44,6 +51,7 @@ impl ToolCall {
             session_id: None,
             dpop_bound: false,
             cert_bound: false,
+            upstream_credential: None,
         }
     }
 
@@ -56,6 +64,13 @@ impl ToolCall {
     /// Mark whether the request showed the TLS client certificate its token is bound to.
     pub fn with_cert_bound(mut self, bound: bool) -> Self {
         self.cert_bound = bound;
+        self
+    }
+
+    /// Name the kind of credential the proxy adds when it forwards the call (ADR-0030):
+    /// [`ToolCall::upstream_credential`].
+    pub fn with_upstream_credential(mut self, kind: Option<&str>) -> Self {
+        self.upstream_credential = kind.map(str::to_owned);
         self
     }
 
@@ -86,7 +101,8 @@ impl ToolCall {
 
     /// The hash an approval is bound to (ADR-0009): SHA-256, hex, of the RFC 8785 canonical
     /// JSON of `{"server", "tool", "arguments"}`. Any change to the server, the tool or one
-    /// argument gives another hash; the session and the DPoP flag are not part of it.
+    /// argument gives another hash; the session, the DPoP flag and the upstream credential are
+    /// not part of it.
     pub fn call_hash(&self) -> String {
         sha256_json(&serde_json::json!({
             "server": self.server,
@@ -119,7 +135,11 @@ mod tests {
         ] {
             assert_ne!(call.call_hash(), other.call_hash());
         }
-        let tagged = call.clone().with_session("abc").with_dpop_bound(true);
+        let tagged = call
+            .clone()
+            .with_session("abc")
+            .with_dpop_bound(true)
+            .with_upstream_credential(Some("bearer"));
         assert_eq!(call.call_hash(), tagged.call_hash());
     }
 }

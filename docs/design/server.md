@@ -179,7 +179,7 @@ sequenceDiagram
         P->>G: append(DecisionRecord)
         G-->>P: entry (seq, hash)
         alt allow
-            P->>U: forward tools/call (no attenuo token)
+            P->>U: forward tools/call (no attenuo token; the upstream's own credential if configured)
             U-->>P: result
             P-->>A: result + X-Attenuo-Decision-Id
         else deny

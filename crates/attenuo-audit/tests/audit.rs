@@ -863,6 +863,41 @@ fn search_and_ceiling_records_keep_existing_hashes_and_pin_their_own() {
     );
 }
 
+/// ADR-0030: `upstream_credential` is omitted when absent, so the golden decision record keeps
+/// its bytes and hash, and an allowed decision that names the credential's kind pins its own.
+#[test]
+fn upstream_credential_records_keep_existing_hashes_and_pin_their_own() {
+    let base = serde_json::json!({
+        "agents": ["agent:planner"], "arguments_digest": "ab".repeat(32), "chain_depth": 1,
+        "chain_digest": "cd".repeat(32), "chain_id": "l1", "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001", "kind": "decision", "leases": ["l1"],
+        "originating_subject": "user:mudit", "reason": "policy_allow", "server": "github",
+        "tool": "read_file", "at": "2026-10-23T12:00:00Z"
+    });
+    let record: attenuo_core::DecisionRecord = serde_json::from_value(base.clone()).unwrap();
+    assert!(record.upstream_credential.is_none());
+    let json = attenuo_audit::canonical_record_json(&record);
+    assert!(!json.contains("upstream_credential"), "{json}");
+    assert_eq!(json, attenuo_core::jcs::to_string(&base).unwrap());
+    assert_eq!(
+        compute_entry_hash(7, &"11".repeat(32), &record),
+        "e8ababad86538918f6eee2d5edb7e6aa4bfa8f8f6ea032f2b5fde00dfe52d693"
+    );
+
+    let mut bearer = base;
+    bearer["upstream_credential"] = "bearer".into();
+    let bearer: attenuo_core::DecisionRecord = serde_json::from_value(bearer).unwrap();
+    let json = attenuo_audit::canonical_record_json(&bearer);
+    assert!(
+        json.contains(r#""tool":"read_file","upstream_credential":"bearer"}"#),
+        "{json}"
+    );
+    assert_eq!(
+        compute_entry_hash(12, &"11".repeat(32), &bearer),
+        "7b782513e58497cf6e6b35ca5e10a70e9203956323fa55b25870b2dd26ac5467"
+    );
+}
+
 /// Fuzzing F4: an entry whose `seq` is `u64::MAX`, with a correct hash, used to overflow
 /// `seq + 1` in the chain walk (a panic with overflow checks on). It is now a bad entry.
 #[test]

@@ -679,6 +679,7 @@ fn call_for(g: &mut Gen, c: &Capability) -> ToolCall {
         session_id: None,
         dpop_bound: false,
         cert_bound: false,
+        upstream_credential: None,
     }
 }
 

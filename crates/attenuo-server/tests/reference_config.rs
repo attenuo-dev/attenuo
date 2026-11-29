@@ -139,6 +139,13 @@ headers = { X-Team = "ops" }
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
 
+[upstreams.credential]
+kind = "header"
+header = "X-Api-Key"
+secret_env = "GITHUB_MCP_TOKEN"
+secret_path = "/run/secrets/github-mcp-token"
+allow_insecure_http = true
+
 [[ext_authz]]
 server = "github"
 secret_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -550,6 +557,9 @@ url = "https://notify.example/revoked"
 [[upstreams]]
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
+
+[upstreams.credential]
+kind = "bearer"
 
 [[idps]]
 issuer = "https://idp.example"

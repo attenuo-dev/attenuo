@@ -130,6 +130,7 @@ impl Row {
             usage: None,
             search: None,
             id_jag_ceiling: None,
+            upstream_credential: None,
         }
     }
 }

@@ -214,6 +214,7 @@ pub(crate) fn admin_record(
         usage: None,
         search: None,
         id_jag_ceiling: None,
+        upstream_credential: None,
     }
 }
 

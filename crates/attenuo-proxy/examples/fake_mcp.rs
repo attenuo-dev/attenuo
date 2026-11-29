@@ -20,6 +20,11 @@
 //! `tools/call`. A `tools/call` whose arguments hold `"hold_ms": N` then gets the first event at
 //! once and the response N milliseconds later, so a test can keep the stream open (the SDKs'
 //! streaming tests revoke the lease meanwhile and see the proxy cut the stream).
+//!
+//! A credential check, like a real upstream's: `--require-header NAME=ENV_VAR` answers `401` to
+//! every request to `/mcp` that does not carry the header `NAME` with exactly the value of the
+//! environment variable `ENV_VAR`, for trying `[upstreams.credential]` (ADR-0030). The value is
+//! read from the environment so it is not on the command line.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -167,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
         "delete_repo".to_string(),
     ];
     let mut sse = false;
+    let mut required: Option<(String, String)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -190,24 +196,37 @@ async fn main() -> anyhow::Result<()> {
                     .collect()
             }
             "--sse" => sse = true,
+            "--require-header" => {
+                let spec = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--require-header needs NAME=ENV_VAR"))?;
+                let (name, var) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--require-header needs NAME=ENV_VAR"))?;
+                let value = std::env::var(var)
+                    .map_err(|_| anyhow::anyhow!("--require-header: {var} is not set"))?;
+                required = Some((name.to_owned(), value));
+            }
             other => {
                 anyhow::bail!(
-                    "unknown argument `{other}` (try --port N, --host ADDR, --tools a,b, --sse)"
+                    "unknown argument `{other}` (try --port N, --host ADDR, --tools a,b, --sse, \
+                     --require-header NAME=ENV_VAR)"
                 )
             }
         }
     }
     let names: Vec<&str> = tools.iter().map(String::as_str).collect();
     let script = Script::default();
+    let mut fake = FakeMcpServer::new(&names)
+        .with_sse(sse)
+        .with_sse_event_per_response(sse);
+    if let Some((name, value)) = &required {
+        fake = fake.with_required_header(name, value);
+    }
     let router = Router::new()
         .route("/script", post(set_script))
         .with_state(script.clone())
-        .merge(
-            FakeMcpServer::new(&names)
-                .with_sse(sse)
-                .with_sse_event_per_response(sse)
-                .router(),
-        )
+        .merge(fake.router())
         .layer(from_fn_with_state(script, log_calls));
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     println!("listening on http://{}/mcp", listener.local_addr()?);

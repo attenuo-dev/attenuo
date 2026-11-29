@@ -136,8 +136,10 @@
 //!   other content type, or with a body that does not parse, gets `502` instead of an
 //!   unfiltered result. Denials inside a JSON-RPC batch whose remainder is answered over SSE
 //!   are emitted as leading SSE `message` events on the same stream.
-//! - The proxy does not add credentials for the upstream; the bearer token it receives is
-//!   attenuo's, not the upstream's, and is never forwarded.
+//! - The bearer token the proxy receives is attenuo's, not the upstream's, and is never
+//!   forwarded. The only credential an upstream sees is a static one configured for it
+//!   ([`UpstreamConfig::credential`], [`credential`], ADR-0030), the same for every caller:
+//!   there are no per-user upstream tokens, no OAuth exchange to the upstream and no refresh.
 //! - On a server-to-client stream (the `GET` SSE channel, including one resumed with
 //!   `Last-Event-ID`) the proxy did not see the requests, so a response there whose `result`
 //!   holds a list array is filtered by its shape ([`filter::list_kinds_by_shape`]), answers to
@@ -161,6 +163,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod credential;
 pub mod filter;
 pub mod guard;
 pub mod http_trace;
@@ -224,6 +227,9 @@ pub use auth::{
     REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
 pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamConfig};
+pub use credential::{
+    CredentialConfig, CredentialError, CredentialKind, UpstreamCredential, UpstreamCredentials,
+};
 pub use guard::{StreamEndCause, REASON_UPSTREAM_STREAM_END_SHAPE};
 pub use proxy::ext_authz::{
     GATEWAY_SECRET_HEADER, PARTIAL_BODY_HEADER, REASON_EXT_AUTHZ_AMBIGUOUS_BODY,

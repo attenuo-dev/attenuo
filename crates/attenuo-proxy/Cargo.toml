@@ -36,6 +36,8 @@ tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# Zeroes the copy of an upstream secret made while building its header (`src/credential.rs`).
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # Enables the `testing` module for this crate's own integration tests.

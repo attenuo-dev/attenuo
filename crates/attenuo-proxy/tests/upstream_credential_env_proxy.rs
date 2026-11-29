@@ -1,0 +1,88 @@
+//! ADR-0030: a credential bound for a plain `http://` or loopback upstream does not go through
+//! a forward proxy named in the environment, which would see it. One test in its own binary,
+//! because it sets `HTTP_PROXY` and `ALL_PROXY` for the whole process before any client is
+//! built.
+
+use std::sync::Arc;
+
+use attenuo_core::Capability;
+use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, StaticAuthorizer};
+use attenuo_proxy::{
+    router, CredentialConfig, CredentialKind, ProxyConfig, UpstreamConfig, UpstreamCredential,
+    UpstreamCredentials,
+};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "agent-token";
+const SECRET: &str = "ghp_ENVPROXY-s3cr3t-0123456789";
+
+#[tokio::test]
+async fn an_environment_proxy_never_sees_a_credential_for_http_or_loopback() {
+    // A port nothing listens on: every request sent through the proxy fails to connect.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_proxy = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        std::env::set_var(var, &dead_proxy);
+    }
+    for var in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+        std::env::remove_var(var);
+    }
+
+    let with_credential = FakeMcpServer::new(&["read_file"])
+        .with_required_header("authorization", &format!("Bearer {SECRET}"));
+    let by_localhost = FakeMcpServer::new(&["read_file"])
+        .with_required_header("authorization", &format!("Bearer {SECRET}"));
+    let without = FakeMcpServer::new(&["read_file"]);
+    let a = with_credential.spawn().await.unwrap();
+    let b = by_localhost.spawn().await.unwrap();
+    let c = without.spawn().await.unwrap();
+    let a_url = a.url("/mcp");
+    let b_url = format!("http://localhost:{}/mcp", b.addr.port());
+    let c_url = c.url("/mcp");
+
+    let mut credentials = UpstreamCredentials::new();
+    let source = CredentialConfig::new(CredentialKind::Bearer).with_secret_env("UNUSED");
+    let mut upstreams = Vec::new();
+    for (name, url) in [("ip", &a_url), ("name", &b_url)] {
+        credentials.insert(
+            name,
+            UpstreamCredential::new(CredentialKind::Bearer, None, SECRET, url.as_str()).unwrap(),
+        );
+        upstreams.push(UpstreamConfig::new(name, url.as_str()).with_credential(source.clone()));
+    }
+    upstreams.push(UpstreamConfig::new("plain", &c_url));
+    let config =
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstreams).with_credentials(credentials);
+    let caps = ["ip", "name", "plain"].map(|s| Capability::new(s, "*"));
+    let auth = Arc::new(
+        StaticAuthorizer::new().with_chain(TOKEN, test_chain("user:alice", "agent:a", caps)),
+    );
+    let proxy = spawn_router(router(config, auth)).await.unwrap();
+    // The test's own client talks to the proxy directly.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let call = |server: &str| {
+        client
+            .post(proxy.url(&format!("/mcp/{server}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(TOKEN)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "read_file", "arguments": {}}}))
+            .send()
+    };
+
+    for (server, fake) in [("ip", &with_credential), ("name", &by_localhost)] {
+        let resp = call(server).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{server}");
+        let v: Value = resp.json().await.unwrap();
+        assert!(v["result"].is_object(), "{server}: {v}");
+        assert_eq!(fake.recorded_requests().len(), 1, "{server}");
+    }
+    // The control: without a credential the environment's proxy is used, and it is dead.
+    let resp = call("plain").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["data"]["reason"], "upstream_unreachable", "{v}");
+    assert!(without.recorded_requests().is_empty());
+}

@@ -14,7 +14,7 @@ attenuo mounts each configured upstream at `/mcp/<name>` and speaks MCP Streamab
 
 1. Change the MCP server URL in your client from the upstream's URL to `https://<attenuo host>/mcp/<name>`.
 2. Send `Authorization: Bearer <delegation token>` on every request, including `initialize`, `tools/list` and the `GET` and `DELETE` session requests. Without it, or with a bad one, you get HTTP 401 and JSON-RPC error `-32001`.
-3. Keep sending `Accept: application/json, text/event-stream` and `Content-Type: application/json` as MCP requires. The proxy forwards `Accept`, `Content-Type`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Last-Event-ID` to the upstream.
+3. Keep sending `Accept: application/json, text/event-stream` and `Content-Type: application/json` as MCP requires. The proxy forwards `Accept`, `Content-Type`, `Last-Event-ID` and the `Mcp-Session-Id` it checked to the upstream, and no other header of yours.
 
 ```sh
 curl -s -X POST https://attenuo.example.com/mcp/github \
@@ -27,13 +27,63 @@ curl -s -X POST https://attenuo.example.com/mcp/github \
 Things that are different from a plain MCP server:
 
 - **Tokens can be bound to keys.** A token with `cnf.jkt` needs a DPoP proof on every request, and the 401 then says `WWW-Authenticate: DPoP`. A request with no token gets a `Bearer` and a `DPoP` challenge, unless `[token] dpop = "off"`. See [Binding tokens to keys](binding-tokens-to-keys.md).
-- **The bearer is not forwarded.** The upstream never sees the attenuo token. If the upstream needs its own credential, attenuo has no setting for injecting one in v0. Today that means the upstream must trust the proxy by network placement, or hold its own static credential.
+- **The bearer is not forwarded.** The upstream never sees the attenuo token. If the upstream needs its own credential, the proxy can add it ([below](#giving-the-upstream-its-own-credential)); the agent does not hold it.
 - **OAuth discovery finds the token endpoint, not a login page.** attenuo publishes OAuth discovery documents and names them in every 401 it answers itself (see [OAuth discovery](#oauth-discovery) below). But attenuo's token endpoint only exchanges credentials the agent already holds. There is no authorization code flow and no client registration, so a client that wants to open a browser and log the user in cannot get a token from attenuo alone. Configure the bearer yourself, as a static header or through a token provider you write, or use [`attenuo connect`](#desktop-clients-claude-desktop-claude-code-cursor).
 - **Whether your MCP client lets you set a header** (and refresh it) depends on the client. Most Streamable HTTP clients take custom headers. Which ones support changing the header between requests is untested here. If yours cannot, or it starts MCP servers as local commands, give it [`attenuo connect`](#desktop-clients-claude-desktop-claude-code-cursor), which adds a fresh bearer to every request. The SDKs have the per-request hook: `TokenAuth(provider)` in Python and `mcpFetch(provider)` in TypeScript, and a token refresher is such a provider.
 - **`tools/list` is filtered.** You see only the tools the token may call. A tool missing from the list is not necessarily missing upstream.
 - **Resources and prompts are authorized like tool calls.** `resources/read`, `resources/subscribe`, `prompts/get` and `completion/complete` need a capability with the method name as the tool, for example `github:resources/read`. Any other method outside a short allowlist is denied unless a capability and the policy permit it. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` show only entries your capabilities could permit (the cursor is passed through, so a page can be empty while `nextCursor` is set). See [design/server.md](../design/server.md#mcp-method-coverage).
 
 Every response to a request that was decided carries the header `X-Attenuo-Decision-Id`, a comma-separated list in request order when the body is a batch.
+
+## Giving the upstream its own credential
+
+Most real MCP servers want a credential of their own: a GitHub token, a Slack token, an API key. Do not give it to the agent. Give it to attenuo, and the proxy adds it to every request it sends to that upstream: a tool call once the policy has allowed it, and the requests that carry no decision (`initialize`, `tools/list`, `ping`, notifications, the `GET` stream, `DELETE`) only for a token that holds a capability for that server. The agent holds only its attenuo token, so it cannot call the upstream around attenuo. Keys and rules: [`[upstreams.credential]`](../reference/config.md#upstreamscredential); the design: [ADR-0030](../decisions/0030-upstream-credentials.md).
+
+```toml
+[[upstreams]]
+name = "github"
+url = "http://127.0.0.1:3901/mcp"
+
+[upstreams.credential]
+kind = "bearer"                  # Authorization: Bearer <secret>
+secret_env = "GITHUB_MCP_TOKEN"  # the variable's name; or secret_path = "/path/to/a/0600/file"
+```
+
+The secret is never written in the config file, and `secret_env` takes the variable's name, not its value. attenuo never prints what `secret_env` holds, in case a secret was pasted there by mistake: errors say "the variable named by secret_env". The secret must be 16 to 4096 bytes of printable ASCII. It is read once, when the server starts, so a new one takes a restart. A file given with `secret_path` must not be readable by others: a Docker or Kubernetes secret is mounted world-readable by default and refuses to start until it is given mode `0440` and the server's group (Docker swarm's `mode` and `gid`, Kubernetes `defaultMode: 0440` with `fsGroup`; details in [the reference](../reference/config.md#upstreamscredential)). The upstream URL must be `https://`, or `http://` on the same machine (as here). Use `kind = "header"` with `header = "X-Api-Key"` for an API key header.
+
+To try it on one machine, start the example upstream so that it answers `401` unless it gets the right `Authorization` header, then start the server with the variable set:
+
+```sh
+export GITHUB_MCP_TOKEN=ghp_example-upstream-token
+EXPECTED="Bearer $GITHUB_MCP_TOKEN" \
+  cargo run -p attenuo-proxy --features testing --example fake_mcp -- \
+  --port 3901 --require-header authorization=EXPECTED &
+attenuo-server --config attenuo.toml &
+export ATTENUO_ADMIN_TOKEN=<the [admin] token of attenuo.toml>
+TOKEN=$(attenuo --server http://127.0.0.1:8899 token root --subject alice --agent planner --cap 'github:*' --print token)
+```
+
+A call through attenuo, with only the agent's token, is answered by the upstream:
+
+```sh
+curl -s -X POST http://127.0.0.1:8899/mcp/github \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"README.md"}}}'
+```
+
+```text
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"{\"arguments\":{\"path\":\"README.md\"},\"name\":\"read_file\"}","type":"text"}],"isError":false}}
+```
+
+The same request sent straight to the upstream with the agent's token gets `401`: the agent's token is not the upstream's. The run above used a config with `[server] listen = "127.0.0.1:8899"`, `[dev] allow_root_mint = true`, an admin token and a policy that permits `github/read_file`; afterwards the secret appeared in neither the server's log nor the audit database. It was run on 2026-11-29 on Linux, against the fake upstream only, not a real MCP server.
+
+What the agent sends: the proxy forwards `Accept`, `Content-Type`, `Last-Event-ID` and the checked `Mcp-Session-Id`, nothing else. The agent's `Authorization` header never reaches the upstream, with or without a credential, and a header the agent sends with the credential's name is dropped like any other. A denied call sends nothing to the upstream. A token with no capability for `github` (say one for `jira:*` only) gets `403` `capability_denied` for anything it sends to `/mcp/github`, `initialize` included, and nothing reaches the upstream. Redirects are not followed, so the credential goes to `url` only, and a plain `http://` or loopback upstream is called directly, never through a proxy set in `HTTP_PROXY` or `ALL_PROXY`. An allowed call's audit record says `"upstream_credential": "bearer"` (or `"header"`), never the value; the undecided requests that carry the credential have no record.
+
+An upstream that copies its request headers into an answer hands the credential to the agent, which can then call the upstream directly. attenuo searches every answer from such an upstream (the headers it forwards, every body it does not stream, each SSE event) and withholds one that holds the secret byte for byte: the agent gets `-32005` `upstream_invalid_response` instead. To search them, attenuo reads non-streamed bodies whole, so a body over `max_upstream_body_bytes` is refused `upstream_body_too_large`. That is best effort: a copy in another encoding (base64, say) or one split across SSE events gets through. Do not give a credential to an upstream that reflects headers.
+
+What this does not do: the credential is the same for every user (no per-user upstream tokens), and attenuo does not get or refresh it with OAuth. Whoever can read the server's files, environment or memory can read it ([threat model](../spec/threat-model.md#what-attenuo-does-not-prevent)).
 
 ## OAuth discovery
 

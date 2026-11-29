@@ -223,6 +223,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -271,6 +272,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

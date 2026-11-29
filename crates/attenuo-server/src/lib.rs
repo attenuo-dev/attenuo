@@ -123,6 +123,8 @@ pub mod sink;
 pub(crate) mod state;
 pub mod telemetry;
 pub(crate) mod tls;
+// Used by the integration tests.
+pub mod upstream_credentials;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client
@@ -602,7 +604,9 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
                     .unwrap_or_default(),
                 config.token.dpop != config::DpopMode::Off,
             )
-            .expect("`Discovery::from_config` checked every metadata URL"),
+            .expect("`Discovery::from_config` checked every metadata URL")
+            // Read at start (`AppState::from_config`); each is used only for its own URL.
+            .with_credentials(state.upstream_credentials.clone()),
         authorizer,
         state.clock.clone(),
     )

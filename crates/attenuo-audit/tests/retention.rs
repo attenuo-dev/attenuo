@@ -89,6 +89,7 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
         usage: None,
         search: None,
         id_jag_ceiling: None,
+        upstream_credential: None,
     }
 }
 

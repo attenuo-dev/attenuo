@@ -685,6 +685,23 @@ impl Labeller {
         out
     }
 
+    /// Strike the `POST`'s own calls from `awaited` without labelling them, for a body the
+    /// proxy withheld whole (ADR-0030): nobody gets that answer, and a later one in the scope
+    /// is not taken for it. Nothing on a listen stream.
+    pub(crate) fn strike_own(&self) {
+        if let Calls::Request {
+            pending,
+            awaited: Some((awaited, scope)),
+            ..
+        } = &self.calls
+        {
+            let now = Instant::now();
+            for p in pending.iter() {
+                let _ = awaited.take(scope, &p.id, now);
+            }
+        }
+    }
+
     /// One `label_error` denial per pending call, for an upstream body the proxy cannot read
     /// (JSON that does not parse, or a content type that is neither JSON nor SSE).
     pub(crate) fn failure_replies(&self) -> Vec<Value> {

@@ -306,6 +306,8 @@ pub struct Metrics {
     lease_refusal_suppressed: Mutex<BTreeMap<(String, usize), u64>>,
     /// `tools/list` entries the list screen hid (ADR-0011), by [`LIST_HIDE_REASONS`] index.
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
+    /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
+    upstream_credential_echoes: AtomicU64,
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
@@ -385,6 +387,7 @@ impl Default for Metrics {
             stream_end_suppressed: Default::default(),
             lease_refusal_suppressed: Mutex::default(),
             list_entries_hidden: Default::default(),
+            upstream_credential_echoes: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
@@ -1147,6 +1150,7 @@ impl Metrics {
         );
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
+        self.render_upstream_credentials(&mut out);
         out
     }
 
@@ -1739,6 +1743,28 @@ impl Metrics {
         if let Some(i) = LIST_HIDE_REASONS.iter().position(|r| *r == reason) {
             self.list_entries_hidden[i].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Count one upstream answer withheld because it held the credential the proxy sends to
+    /// that upstream (ADR-0030).
+    pub fn upstream_credential_echo(&self) {
+        self.upstream_credential_echoes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render_upstream_credentials(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_upstream_credential_echoes_total",
+            "Upstream answers the proxy withheld because they held, byte for byte, the \
+             credential it sends to that upstream ([upstreams.credential], ADR-0030): a \
+             forwarded header or a body it does not stream (answered 502), or an SSE event \
+             (the stream ends there). Best effort: a copy in another encoding, or one split \
+             across SSE events, is not found.",
+            "counter",
+        );
+        let n = self.upstream_credential_echoes.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{PREFIX}_proxy_upstream_credential_echoes_total {n}");
     }
 
     fn render_list_screen(&self, out: &mut String) {

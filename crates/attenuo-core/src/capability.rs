@@ -1544,6 +1544,13 @@ impl CapabilitySet {
     pub fn permits(&self, call: &ToolCall) -> bool {
         self.0.iter().any(|c| c.permits(call))
     }
+
+    /// Does any capability in the set name `server`: is there one whose server pattern
+    /// matches it ([`pattern_matches`], as [`Capability::permits`] reads it)? A set without
+    /// one can permit no call on that server, whatever the tool or the arguments.
+    pub fn names_server(&self, server: &str) -> bool {
+        self.0.iter().any(|c| pattern_matches(&c.server, server))
+    }
 }
 
 #[cfg(test)]
@@ -1565,6 +1572,25 @@ mod tests {
         assert!(!pattern_covers("github", "git*"));
         assert!(pattern_covers("github", "github"));
         assert!(!pattern_covers("github", "gitlab"));
+    }
+
+    #[test]
+    fn a_set_names_a_server_when_a_server_pattern_matches_it() {
+        let set: CapabilitySet = [
+            Capability::new("jira", "read_*"),
+            Capability::new("git*", "x")
+                .with_constraint("path", ArgConstraint::path_prefix("/repo/").unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(set.names_server("jira"));
+        assert!(set.names_server("github"));
+        assert!(set.names_server("gitlab"));
+        assert!(!set.names_server("slack"));
+        assert!(!set.names_server("jir"));
+        assert!(!CapabilitySet::new().names_server("jira"));
+        let all: CapabilitySet = std::iter::once(Capability::new("*", "*")).collect();
+        assert!(all.names_server("anything"));
     }
 
     #[test]
