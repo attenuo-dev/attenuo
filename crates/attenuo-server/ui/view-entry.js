@@ -221,7 +221,7 @@ export function budgetPanel(r) {
   if (refused) {
     const lease = r.leases[refused.hop];
     append(panel, [
-      h('p', { class: 'small muted' }, 'The limit that refused this call. Asked for is 1 for a call count, or the amount the call would have added to a ', mono('sum'), '. Nothing was charged.'),
+      h('p', { class: 'small muted' }, 'The limit that refused this call, what its counter held before the call, and what the call asked for: 1 for a call count, the amount for a ', mono('sum'), ', or the number of new values for a ', mono('distinct'), '. Nothing was charged.'),
       table(['Hop', 'Capability', 'Kind', 'Argument', 'Used', 'Max', 'Asked for'], [
         h('tr', null,
           h('td', null, `hop ${refused.hop} `, lease ? link(['lease', lease], short(lease, 10)) : null),

@@ -668,10 +668,15 @@ impl Pipeline {
                         refused: None,
                     });
                 }
-                Ok(ChargeOutcome::Exhausted { index, used }) => {
+                Ok(ChargeOutcome::Exhausted {
+                    index,
+                    used,
+                    before,
+                    requested,
+                }) => {
                     exhausted_at = ExhaustedAt::Charge;
                     let c = &budget.charges[index];
-                    let hit = LimitHit::of(c, used, c.amount);
+                    let hit = LimitHit::of(c, used, before, requested);
                     diagnostics.push(hit.detail());
                     limit = Some(hit);
                     (decision, reason, policy_ids) = (
@@ -1097,7 +1102,25 @@ impl Pipeline {
                 LimitKind::CallsPer | LimitKind::Distinct => context.destination_new &= u == 0,
             }
             if hit.is_none() && held.checked_add(adds).is_none_or(|n| n > c.max) {
-                hit = Some(LimitHit::of(c, held, adds));
+                // The record's figures: for `distinct`, the count before the call and how
+                // many of the call's values for this limit are new to it; else as charged.
+                let (before, requested) = match c.kind {
+                    LimitKind::Distinct => {
+                        let new = charges
+                            .iter()
+                            .zip(&used)
+                            .filter(|(o, &seen)| {
+                                !o.usage
+                                    && o.kind == LimitKind::Distinct
+                                    && (o.hop, o.cap) == (c.hop, c.cap)
+                                    && seen == 0
+                            })
+                            .count();
+                        (count, u64::try_from(new).unwrap_or(u64::MAX))
+                    }
+                    _ => (held, adds),
+                };
+                hit = Some(LimitHit::of(c, held, before, requested));
             }
         }
         if let Some(h) = &hit {

@@ -587,13 +587,13 @@ pub async fn refund_budget(
 /// The refusal of a refund whose decision has no entry in the charge log, told apart by the
 /// decision's audit record, which outlives the charge log:
 ///
-/// - the record carries `budget` (the allowed call charged run-limit counters): the entry can
-///   only have gone by run-state pruning, so 410 `charge_pruned`;
+/// - the record carries `budget.charged` (the allowed call charged run-limit counters): the
+///   entry can only have gone by run-state pruning, so 410 `charge_pruned`;
 /// - an allowed decision whose `usage` carries `user_window` charged per-user windows, which
 ///   go only by their own retention: 410 `charge_pruned`;
-/// - an allowed decision with `usage` and no `budget` charged run usage only, which is dropped
-///   when its run's root lease is revoked as well as when it is pruned: 404 `not_found` saying
-///   so (the two cannot be told apart from the record);
+/// - an allowed decision with `usage` and no `budget.charged` charged run usage only, which
+///   is dropped when its run's root lease is revoked as well as when it is pruned: 404
+///   `not_found` saying so (the two cannot be told apart from the record);
 /// - any other record charged nothing: 404 `not_found`, "charged nothing";
 /// - no record with that id (or not a UUID): 404 `not_found`, "unknown decision", naming the
 ///   prune boundary when the audit log was pruned (`[audit.retention]`).

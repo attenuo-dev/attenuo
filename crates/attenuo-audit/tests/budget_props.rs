@@ -203,7 +203,22 @@ impl Model {
                     logged.push((s.counter, 1));
                     after.push(count + 1);
                 } else {
-                    return (ChargeOutcome::Exhausted { index, used: count }, Vec::new());
+                    let mut new: Vec<Counter> = Vec::new();
+                    for t in steps {
+                        if matches!(t.counter, Counter::Distinct(l, _) if l == lease)
+                            && self.value(t.counter) == 0
+                            && !new.contains(&t.counter)
+                        {
+                            new.push(t.counter);
+                        }
+                    }
+                    let outcome = ChargeOutcome::Exhausted {
+                        index,
+                        used: count,
+                        before: self.count(lease),
+                        requested: new.len() as u64,
+                    };
+                    return (outcome, Vec::new());
                 }
                 continue;
             }
@@ -225,6 +240,11 @@ impl Model {
                     ChargeOutcome::Exhausted {
                         index,
                         used: current as u64,
+                        before: self.value(s.counter),
+                        requested: steps
+                            .iter()
+                            .filter(|t| t.counter == s.counter)
+                            .fold(0u64, |n, t| n.saturating_add(t.amount)),
                     },
                     Vec::new(),
                 );

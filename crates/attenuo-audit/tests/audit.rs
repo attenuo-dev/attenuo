@@ -714,7 +714,8 @@ fn approval_records_keep_existing_hashes_and_pin_their_own() {
 }
 
 /// ADR-0010: `budget` is omitted when a call matched no limit, so the golden decision record
-/// keeps its hash, and a decision that drew on limits pins its own.
+/// keeps its hash, and a decision that drew on limits pins its own, as does a
+/// `budget_exhausted` denial with `budget.refused`.
 #[test]
 fn budget_records_keep_existing_hashes_and_pin_their_own() {
     let base = serde_json::json!({
@@ -732,7 +733,7 @@ fn budget_records_keep_existing_hashes_and_pin_their_own() {
         "e8ababad86538918f6eee2d5edb7e6aa4bfa8f8f6ea032f2b5fde00dfe52d693"
     );
 
-    let mut charged = base;
+    let mut charged = base.clone();
     charged["budget"] = serde_json::json!({"charged": [
         {"hop": 0, "cap": 0, "kind": "calls", "used_after": 1, "max": 1},
         {"hop": 0, "cap": 0, "kind": "sum", "arg": "amount", "used_after": 10, "max": 10}
@@ -748,6 +749,27 @@ fn budget_records_keep_existing_hashes_and_pin_their_own() {
     assert_eq!(
         compute_entry_hash(8, &"11".repeat(32), &charged),
         "aeeec4df27c4b372b736a3d09458a7a9798c0e01f9027d49a6d1acc3fb24e1b6"
+    );
+
+    // A `budget_exhausted` denial names the refusing limit and carries no `charged` member.
+    let mut refused = base;
+    refused["decision"] = "deny".into();
+    refused["reason"] = "budget_exhausted".into();
+    refused["budget"] = serde_json::json!({"refused": {
+        "hop": 1, "cap": 0, "kind": "sum", "arg": "amount", "max": 10, "used": 4, "requested": 20
+    }});
+    let refused: attenuo_core::DecisionRecord = serde_json::from_value(refused).unwrap();
+    let json = attenuo_audit::canonical_record_json(&refused);
+    assert!(
+        json.contains(
+            r#""budget":{"refused":{"arg":"amount","cap":0,"hop":1,"kind":"sum","max":10,"requested":20,"used":4}}"#
+        ),
+        "{json}"
+    );
+    assert!(!json.contains("charged"), "{json}");
+    assert_eq!(
+        compute_entry_hash(9, &"11".repeat(32), &refused),
+        "d7b77de7c00edf31ad19896460c2bbe5ee4307d7dca227ee085ed0a0109742dc"
     );
 }
 

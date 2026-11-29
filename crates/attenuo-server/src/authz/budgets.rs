@@ -51,12 +51,17 @@ pub struct LimitHit {
     pub used: u64,
     /// Index of the capability in the hop's capability set.
     pub cap: usize,
-    /// What the call would have added: 1, or the summed amount.
+    /// What the counter held before the call, for the decision record. It differs from
+    /// `used` only for a `distinct` limit counting a list: `used` there includes the values
+    /// new to the limit earlier in the same call, as the denial has always reported.
+    pub before: u64,
+    /// What the call would have added, for the decision record: 1, the summed amount, or for
+    /// `distinct` the number of the call's values new to the limit.
     pub requested: u64,
 }
 
 impl LimitHit {
-    pub(super) fn of(charge: &Charge, used: u64, requested: u64) -> Self {
+    pub(super) fn of(charge: &Charge, used: u64, before: u64, requested: u64) -> Self {
         Self {
             hop: charge.hop,
             kind: charge.kind,
@@ -64,11 +69,13 @@ impl LimitHit {
             max: charge.max,
             used,
             cap: charge.cap,
+            before,
             requested,
         }
     }
 
-    /// The decision record's `budget.refused`.
+    /// The decision record's `budget.refused`: `used` is what the counter held before the
+    /// call ([`LimitHit::before`]), not the denial's `used`.
     pub fn to_record(&self) -> attenuo_core::BudgetRefused {
         attenuo_core::BudgetRefused {
             hop: self.hop,
@@ -76,7 +83,7 @@ impl LimitHit {
             kind: self.kind,
             arg: self.arg.clone(),
             max: self.max,
-            used: self.used,
+            used: self.before,
             requested: self.requested,
         }
     }

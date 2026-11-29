@@ -137,7 +137,12 @@ fn an_exhausted_limit_charges_no_window_and_a_window_never_refuses() {
         charge(store, "d1", &charges, &windows("alice", 10, t0()));
         assert_eq!(
             charge(store, "d2", &charges, &windows("alice", 10, t0())),
-            ChargeOutcome::Exhausted { index: 0, used: 1 },
+            ChargeOutcome::Exhausted {
+                index: 0,
+                used: 1,
+                before: 1,
+                requested: 1
+            },
             "{name}"
         );
         assert_eq!(

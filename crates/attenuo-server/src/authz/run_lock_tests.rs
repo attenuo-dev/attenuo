@@ -335,6 +335,23 @@ fn runs_with(
     OffsetDateTime,
     DelegationChain,
 ) {
+    let (p, chain, now, other, _) = runs_with_audit(policies, limits, stale, no_windows);
+    (p, chain, now, other)
+}
+
+/// As [`runs_with`], also handing back the audit log the pipeline writes to.
+fn runs_with_audit(
+    policies: &str,
+    limits: Limits,
+    stale: bool,
+    no_windows: bool,
+) -> (
+    Arc<Pipeline>,
+    DelegationChain,
+    OffsetDateTime,
+    DelegationChain,
+    Arc<MemoryAudit>,
+) {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(Rendezvous {
         inner: MemoryLeaseStore::new(),
@@ -357,11 +374,8 @@ fn runs_with(
         .with_policies_str(policies)
         .build()
         .unwrap();
-    let pipeline = Pipeline::new(
-        Arc::new(SharedPolicy::new(engine)),
-        leases,
-        Arc::new(MemoryAudit::new()),
-    );
+    let audit = Arc::new(MemoryAudit::new());
+    let pipeline = Pipeline::new(Arc::new(SharedPolicy::new(engine)), leases, audit.clone());
     let root = |lease: &str| {
         DelegationChain::root(
             OriginatingUser {
@@ -378,7 +392,13 @@ fn runs_with(
         )
         .unwrap()
     };
-    (Arc::new(pipeline), root("l1"), now, root("l2"))
+    (Arc::new(pipeline), root("l1"), now, root("l2"), audit)
+}
+
+/// The `budget` member of the last record in `audit`, as JSON.
+fn last_budget(audit: &MemoryAudit) -> serde_json::Value {
+    let records = audit.snapshot().unwrap();
+    serde_json::to_value(&records.last().unwrap().record.budget).unwrap()
 }
 
 /// Two payments of one run, sent at the same moment.
@@ -459,16 +479,23 @@ when { context.budget.calls_remaining <= 1 && !context.approval.present };
 /// charge transaction (the read saw room) is counted at `charge`, not `check`.
 #[test]
 fn metrics_time_the_run_lock_and_tell_a_charge_time_exhaustion() {
-    let (p, chain, now) = run_with(
+    let (p, chain, now, _, audit) = runs_with_audit(
         "permit(principal, action, resource);",
         Limits::default().with_calls(1),
         true,
+        false,
     );
     let call = ToolCall::new("bank", "send", json!({"amount": 1}));
     assert!(p.decide(&chain, &call, now).is_allow());
     let d = p.decide(&chain, &call, now);
     assert_eq!(d.reason, REASON_BUDGET_EXHAUSTED);
     assert_eq!(d.limit.as_ref().map(|l| l.kind), Some(LimitKind::Calls));
+    // The record names the limit the store's charge met, with what it held and was asked.
+    assert_eq!(
+        last_budget(&audit),
+        json!({"refused": {"hop": 0, "cap": 0, "kind": "calls", "max": 1, "used": 1,
+                           "requested": 1}})
+    );
     let text = p.metrics().render();
     crate::metrics::check_text_format(&text).unwrap();
     for line in [
@@ -487,6 +514,54 @@ fn metrics_time_the_run_lock_and_tell_a_charge_time_exhaustion() {
         .metrics()
         .render()
         .contains("attenuo_run_lock_wait_seconds_count 2\n"));
+}
+
+/// A `distinct` limit counting a list: the record says what the limit held before the call
+/// and how many of the call's values were new to it, whether the limit is met at the check
+/// or only in the store's charge. The denial's `data.limit.used` keeps counting the values
+/// new earlier in the call, as it always has.
+#[test]
+fn a_distinct_refusal_records_the_count_before_the_call_and_the_new_values() {
+    for stale in [false, true] {
+        let (p, chain, now, _, audit) = runs_with_audit(
+            "permit(principal, action, resource);",
+            Limits::default().with_distinct("to", 2),
+            stale,
+            false,
+        );
+        let send = |to: serde_json::Value| ToolCall::new("bank", "send", json!({"to": to}));
+        assert!(p.decide(&chain, &send(json!("a")), now).is_allow());
+        let d = p.decide(&chain, &send(json!(["b", "c"])), now);
+        assert_eq!(d.reason, REASON_BUDGET_EXHAUSTED, "stale {stale}");
+        let hit = d.limit.as_ref().unwrap();
+        assert_eq!(
+            hit.to_json(),
+            json!({"hop": 0, "kind": "distinct", "arg": "to", "max": 2, "used": 2}),
+            "stale {stale}: the wire figure is unchanged"
+        );
+        assert_eq!(
+            last_budget(&audit),
+            json!({"refused": {"hop": 0, "cap": 0, "kind": "distinct", "arg": "to", "max": 2,
+                               "used": 1, "requested": 2}}),
+            "stale {stale}"
+        );
+        let at = if stale { "charge" } else { "check" };
+        assert!(
+            p.metrics().render().contains(&format!(
+                "attenuo_budget_exhausted_total{{kind=\"distinct\",at=\"{at}\"}} 1\n"
+            )),
+            "stale {stale}"
+        );
+        if stale {
+            continue;
+        }
+        // A seen value with two new ones, read from the store at the check: 2 new values
+        // asked for, against a count of 1.
+        let d = p.decide(&chain, &send(json!(["a", "b", "c"])), now);
+        assert_eq!(d.reason, REASON_BUDGET_EXHAUSTED);
+        assert_eq!(last_budget(&audit)["refused"]["requested"], 2);
+        assert_eq!(last_budget(&audit)["refused"]["used"], 1);
+    }
 }
 
 /// A user's daily cap over every run (run limits phase 3).

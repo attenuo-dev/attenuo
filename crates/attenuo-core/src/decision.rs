@@ -199,9 +199,10 @@ pub struct DecisionRecord {
     /// other record, which keeps the hashes of older records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalInfo>,
-    /// For an allowed decision that drew on run limits (ADR-0010): every counter it charged
-    /// and what each held afterwards. Absent when the call matched no limit, which keeps the
-    /// hashes of older records unchanged.
+    /// Run limits (ADR-0010). For an allowed decision that drew on them, `budget.charged`:
+    /// every counter it charged and what each held afterwards. For a `budget_exhausted`
+    /// denial, `budget.refused`: the limit that refused it. Absent when the call matched no
+    /// limit, which keeps the hashes of older records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<RecordBudget>,
     /// For a decision on a call to a destructive tool: the run usage the policy saw
@@ -331,8 +332,9 @@ pub struct RecordBudget {
 /// The limit that refused a `budget_exhausted` call (see [`RecordBudget::refused`]): which
 /// limit, of which capability of which hop, what its counter held and what the call asked
 /// for. The figures are counts or amounts, never an argument's value: `requested` is 1 for a
-/// `calls`, `calls_per` or `distinct` limit and the summed amount for a `sum` limit, the same
-/// number a [`BudgetCharge`] of an allowed call adds to `used_after`.
+/// `calls` or `calls_per` limit, the summed amount for a `sum` limit, and for a `distinct`
+/// limit the number of the call's values new to it (a list can bring several). When several
+/// limits are met, the record names the first in [`crate::limits::charges_for`] order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetRefused {
     /// Position of the hop in the chain (0 is the root).
@@ -346,7 +348,9 @@ pub struct BudgetRefused {
     pub arg: Option<String>,
     /// The limit's `max`.
     pub max: u64,
-    /// What the counter held before the call (for `distinct`, how many values it has seen).
+    /// What the counter held before the call (for `distinct`, how many values it had seen).
+    /// Unlike the denial's `data.limit.used`, it never counts values new earlier in the same
+    /// call.
     pub used: u64,
     /// What the call would have added.
     pub requested: u64,

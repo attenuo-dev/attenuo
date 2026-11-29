@@ -11,7 +11,7 @@
 //! Checked after every step, in both stores:
 //!
 //! - both stores give the same outcome (`Charged` with the same figures, the same `Exhausted`
-//!   index and figure, the same refund count or error kind) and the same counters, and so does
+//!   index and figures, the same refund count or error kind) and the same counters, and so does
 //!   the model;
 //! - a `distinct` count equals the number of its value rows with `used > 0`;
 //! - no token-limit counter exceeds its `max`; a refund never takes one below zero (the stores
@@ -347,7 +347,29 @@ impl Model {
                         logged.push((key, 1));
                         after.push(count + 1);
                     } else {
-                        return (ChargeOutcome::Exhausted { index, used: count }, Vec::new());
+                        // What the record names: the count before the call, and every value
+                        // of the call for this limit that the limit has not seen.
+                        let mut new: Vec<Counter> = Vec::new();
+                        for t in steps {
+                            if let Counter::Distinct {
+                                lease: l, cap: c, ..
+                            } = t.counter
+                            {
+                                if (l, c) == (lease, cap)
+                                    && self.value(t.counter) == 0
+                                    && !new.contains(&t.counter)
+                                {
+                                    new.push(t.counter);
+                                }
+                            }
+                        }
+                        let outcome = ChargeOutcome::Exhausted {
+                            index,
+                            used: count,
+                            before: self.count(dc),
+                            requested: new.len() as u64,
+                        };
+                        return (outcome, Vec::new());
                     }
                 }
                 c => {
@@ -375,6 +397,11 @@ impl Model {
                             ChargeOutcome::Exhausted {
                                 index,
                                 used: current as u64,
+                                before: self.value(c),
+                                requested: steps
+                                    .iter()
+                                    .filter(|t| t.counter == c)
+                                    .fold(0u64, |n, t| n.saturating_add(t.amount)),
                             },
                             Vec::new(),
                         );
