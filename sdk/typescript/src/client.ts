@@ -21,6 +21,7 @@ import {
   TransportTimeoutError,
 } from "./errors.js";
 import { Http, type HttpOptions } from "./http.js";
+import { discoverResource, type DiscoverResourceOptions } from "./discovery.js";
 import { RetryPolicy, retryHooks } from "./retry.js";
 import {
   bearer,
@@ -710,6 +711,23 @@ export class AttenuoClient {
   async authzenConfiguration(): Promise<w.AuthzenConfiguration> {
     const res = await this.retrying(() => this.http.get("/.well-known/authzen-configuration"));
     return w.authzenConfigurationFromJson(await w.jsonBody(res));
+  }
+
+  /**
+   * The `resource` to pass to `exchange` for an MCP endpoint: an upstream name (`"github"`, the
+   * endpoint `<serverUrl>/mcp/github`) or an endpoint URL. Reads the metadata named by
+   * `opts.response` (the endpoint's `401`) or `opts.wwwAuthenticate`, else the endpoint's
+   * well-known metadata URL, with this client's fetch and TLS settings but none of its
+   * headers. See `discoverResource`; nothing is exchanged here.
+   */
+  discoverResource(
+    serverOrEndpoint: string,
+    opts: Omit<DiscoverResourceOptions, "fetch"> = {},
+  ): Promise<string> {
+    const endpoint = serverOrEndpoint.includes("://")
+      ? serverOrEndpoint
+      : `${this.serverUrl}/mcp/${pathSegment(serverOrEndpoint, "server")}`;
+    return discoverResource(endpoint, { ...opts, fetch: this.http.fetcher });
   }
 
   /** `GET /.well-known/jwks.json`. */
