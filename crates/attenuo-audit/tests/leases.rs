@@ -643,6 +643,39 @@ fn lease_resources_are_write_once_and_only_for_known_leases() {
     }
 }
 
+/// A `lease_resources` row that does not read back as a non-empty list of strings is a store
+/// fault, never "bound to no resource": reading it as unbound would let a PEP's chain of a
+/// bound token be decided for any server (ADR-0032).
+#[test]
+fn an_unreadable_lease_resources_row_is_a_store_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leases.sqlite");
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    tree(&store);
+    store
+        .record_resources(&id("a"), &["https://a.test/mcp/github".to_string()])
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for bad in [
+        "not json",
+        "[]",
+        "\"https://a.test/mcp/github\"",
+        "[1]",
+        "{}",
+    ] {
+        conn.execute(
+            "UPDATE lease_resources SET resources = ?1 WHERE id = 'a'",
+            [bad],
+        )
+        .unwrap();
+        assert!(
+            matches!(store.resources(&id("a")), Err(AuditError::Storage(_))),
+            "{bad}: {:?}",
+            store.resources(&id("a"))
+        );
+    }
+}
+
 /// `record_originating_user` keeps the issuer with the subject, write-once: the same pair
 /// again is a no-op, another subject or issuer a conflict, and a lease whose subject was
 /// recorded without an issuer has no originating user and is never given one (the same

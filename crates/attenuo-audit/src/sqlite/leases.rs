@@ -936,9 +936,19 @@ impl LeaseRegistry for SqliteLeaseStore {
             .optional()?;
         match have {
             None => Ok(Vec::new()),
-            // A row that does not read back is a fault, never "unbound".
-            Some(h) => serde_json::from_str(&h)
-                .map_err(|e| AuditError::Storage(format!("lease_resources of {}: {e}", lease.0))),
+            // A row that does not read back as the non-empty list `record_resources` writes
+            // is a fault, never "unbound".
+            Some(h) => match serde_json::from_str::<Vec<String>>(&h) {
+                Ok(list) if !list.is_empty() => Ok(list),
+                Ok(_) => Err(AuditError::Storage(format!(
+                    "lease_resources of {}: an empty list",
+                    lease.0
+                ))),
+                Err(e) => Err(AuditError::Storage(format!(
+                    "lease_resources of {}: {e}",
+                    lease.0
+                ))),
+            },
         }
     }
 
