@@ -52,7 +52,7 @@ Chosen option: "a CA file per entry and exactly one SAN, URI or DNS", because it
 
 - Good, because a CA can issue and renew certificates with no change to attenuo, and short-lived SVIDs work.
 - Good, because agent A's certificate never authenticates agent B of the same list, even from the same CA, and even when it carries both names.
-- Bad, because there is no CRL or OCSP check. A revoked certificate works until it expires, or until its CA or name is removed from the entry and the lists are reloaded.
+- Bad, because there is no CRL or OCSP check. A revoked certificate works until it expires, or until its CA or name is removed from the entry and the lists are reloaded. (ADR-0024 later adds CRL files.)
 - Bad, because a CA that issues a certificate with another agent's name makes that agent's identity available. Trust a CA only for the names it should vouch for.
 - Bad, because a rotated CA file (a new SPIRE bundle) needs `attenuo admin agent reload`.
 - Bad, because the check of an entry with a CA takes longer than a refusal for an unknown id, so timing can show which ids use a CA. The answer is the same.
@@ -94,3 +94,7 @@ Chosen option: "a CA file per entry and exactly one SAN, URI or DNS", because it
 Not done here: subject DN, IP and e-mail names; CRL files; CAs from a SPIFFE bundle endpoint; certificate-bound tokens (`cnf.x5t#S256`); forwarded certificate headers; CLI and SDK support.
 
 Related: ADR-0018, the TLS listener; ADR-0019, self-signed certificates, whose request rules this follows.
+
+### Update 2026-11-24: forwarded certificates
+
+The decision above stands. A CA-issued certificate can now also come from a trusted proxy, with its intermediates in `Client-Cert-Chain` (at most 4, as here), through `[server.forwarded_client_cert]` ([ADR-0021](0021-forwarded-client-certificates.md)). The checks are the same. The answer cache is kept per request there, not per connection, since one proxy connection carries many clients.

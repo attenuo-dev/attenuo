@@ -51,8 +51,9 @@ use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 
 use cli::{
-    AdminCmd, AdminKeyCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd, Cli, Command,
-    ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd, TokenCmd,
+    AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
+    Cli, Command, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd,
+    TokenCmd,
 };
 use client::{query_escape, Client};
 use prune_cmd::{audit_prune, PruneArgs};
@@ -895,6 +896,15 @@ async fn run(cli: Cli) -> Result<Outcome> {
             err!("{}", render::keys_reload_warnings(&resp));
             Ok(Outcome::Ok)
         }
+        Command::Admin(AdminCmd::Tls(AdminTlsCmd::Reload)) => {
+            let resp = client?.admin_post("/admin/tls/reload", &json!({})).await?;
+            if json {
+                print_json(&resp)?;
+            } else {
+                out!("{}", render::render_tls_reload(&resp))?;
+            }
+            Ok(Outcome::Ok)
+        }
         Command::Admin(AdminCmd::Operator(OperatorCmd::Reload)) => {
             let resp = client?
                 .admin_post("/admin/operators/reload", &json!({}))
@@ -1173,11 +1183,17 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
             _ => c.may_act.as_ref(),
         };
         outln!("{}", render::fmt_may_act(may_act))?;
-        if let Some(cnf) = &c.cnf {
-            outln!(
-                "bound to DPoP key jkt {} (needs a proof by that key)",
-                cnf.jkt
-            )?;
+        match &c.cnf {
+            Some(attenuo_token::Confirmation::Jkt(jkt)) => {
+                outln!("bound to DPoP key jkt {jkt} (needs a proof by that key)")?;
+            }
+            Some(attenuo_token::Confirmation::X5tS256(t)) => {
+                outln!(
+                    "bound to TLS client certificate x5t#S256 {t} (needs a connection that \
+                     shows that certificate)"
+                )?;
+            }
+            None => {}
         }
         match &verdict {
             None => outln!("signature NOT verified (decoded only; pass --verify to check it)")?,
