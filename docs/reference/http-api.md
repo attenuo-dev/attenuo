@@ -229,6 +229,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `session_registry_full` |  | `-32006` (503) |  | No free session slot (`[proxy] max_sessions`). |
 | `session_unknown` |  | `-32600` (404) |  | The `Mcp-Session-Id` is not bound; start a new session. |
 | `sink_behind` | 409 |  |  | The checkpoint sink is degraded or has not delivered the checkpoint at the requested boundary. |
+| `export_behind` | 409 |  |  | An `[[audit.export]]` sink has not delivered the records through the requested boundary, and its `max_lag_records` does not let the prune drop them. |
 | `tenant_mismatch` | 400 `invalid_grant` |  |  | The ID-JAG's `tenant` is not the `[[idps]] tenant` of its issuer. |
 | `tls_certificate_expired` | 422 |  |  | A TLS certificate reload: the first certificate of `[server.tls] cert_pem_path` has expired (its `notAfter` is in the past). The certificate in force is unchanged. |
 | `tls_certificate_not_yet_valid` | 422 |  |  | A TLS certificate reload: the first certificate of `[server.tls] cert_pem_path` is not valid yet (its `notBefore` is in the future). The certificate in force is unchanged. |
@@ -1047,6 +1048,7 @@ From then on every read starts at B + 1. The rows at or below B are deleted afte
 | `prune_too_recent` | the entry at B is younger than `min_age_seconds` |
 | `prune_live_run` | a run whose root lease is still in the lease registry has an entry at or below B |
 | `sink_behind` | `[audit.sink]` is degraded, has not delivered the checkpoint at B or a later one since the server started, or has not delivered the anchor of the previous prune |
+| `export_behind` | an active `[[audit.export]]` sink has not delivered the records through B, and B is above `head - max_lag_records` for it (or it has no `max_lag_records`); see [ADR-0036](../decisions/0036-audit-export-to-siem.md) |
 | `prune_in_progress` | the rows of an earlier prune are still being deleted |
 | `prune_conflict` | B was already pruned with another `archive_sha256` |
 | `prune_archive_mismatch` | `from` is not the first retained seq, or `through_hash` is not the entry hash at B; for a repeat of a prune that succeeded, they differ from the stored anchor (`previous_through_seq + 1`, or 1, and `through_hash`) |

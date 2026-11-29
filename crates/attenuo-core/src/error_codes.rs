@@ -300,6 +300,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("session_registry_full", NONE, &[j(UNAVAILABLE, 503)], "No free session slot (`[proxy] max_sessions`)."),
     e("session_unknown", NONE, &[j(INVALID_REQUEST, 404)], "The `Mcp-Session-Id` is not bound; start a new session."),
     e("sink_behind", &[r(409, "sink_behind")], NO_RPC, "The checkpoint sink is degraded or has not delivered the checkpoint at the requested boundary."),
+    e("export_behind", &[r(409, "export_behind")], NO_RPC, "An `[[audit.export]]` sink has not delivered the records through the requested boundary, and its `max_lag_records` does not let the prune drop them."),
     e("tenant_mismatch", BAD_GRANT, NO_RPC, "The ID-JAG's `tenant` is not the `[[idps]] tenant` of its issuer."),
     e("tls_certificate_expired", &[r(422, "tls_certificate_expired")], NO_RPC, "A TLS certificate reload: the first certificate of `[server.tls] cert_pem_path` has expired (its `notAfter` is in the past). The certificate in force is unchanged."),
     e("tls_certificate_not_yet_valid", &[r(422, "tls_certificate_not_yet_valid")], NO_RPC, "A TLS certificate reload: the first certificate of `[server.tls] cert_pem_path` is not valid yet (its `notBefore` is in the future). The certificate in force is unchanged."),

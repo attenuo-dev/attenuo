@@ -89,6 +89,9 @@ pub enum PruneGuard {
     ArchiveMismatch,
     /// The boundary is at or below the log's first retained seq already.
     AlreadyPruned,
+    /// An `[[audit.export]]` sink has not delivered the records through the boundary, and
+    /// its `max_lag_records` does not let the prune drop them (ADR-0036).
+    ExportBehind,
 }
 
 impl PruneGuard {
@@ -103,6 +106,7 @@ impl PruneGuard {
             Self::Conflict => "prune_conflict",
             Self::ArchiveMismatch => "prune_archive_mismatch",
             Self::AlreadyPruned => "audit_pruned",
+            Self::ExportBehind => "export_behind",
         }
     }
 }
@@ -503,6 +507,7 @@ fn check_guards(
             ));
         }
     }
+    super::export_cursor::check_prune(conn, through)?;
     Ok(cp)
 }
 
@@ -715,6 +720,9 @@ impl SqliteAudit {
             };
             limit(delivered, PruneGuard::SinkBehind.code(), &mut upper);
         }
+        if let Some((b, _)) = super::export_cursor::prune_bound(&tx, head)? {
+            limit(b, PruneGuard::ExportBehind.code(), &mut upper);
+        }
         if let Some(l) = live {
             limit(l.saturating_sub(1), PruneGuard::LiveRun.code(), &mut upper);
         }
@@ -923,6 +931,14 @@ impl SqliteAudit {
                 through,
                 &cp_b.head_hash,
                 "the log",
+            )?;
+            // ADR-0036: a sink whose max_lag_records let the prune past it drops records.
+            super::export_cursor::record_prune_drops(
+                &tx,
+                through,
+                &cp_b.head_hash,
+                previous.unwrap_or(0),
+                now,
             )?;
             self.fail_prune_at(1)?;
             // 2. The "before" checkpoint of the head, if it has none.

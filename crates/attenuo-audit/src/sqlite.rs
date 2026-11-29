@@ -25,6 +25,7 @@ mod approvals;
 mod budgets;
 mod compact;
 mod connection;
+mod export_cursor;
 mod fence;
 pub mod filesystem;
 mod leases;
@@ -45,6 +46,7 @@ pub use compact::{
     TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
 pub use connection::Durability;
+pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
 pub use leases::SqliteLeaseStore;

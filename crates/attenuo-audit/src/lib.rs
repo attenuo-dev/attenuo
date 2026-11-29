@@ -89,6 +89,7 @@ pub use sqlite::{
     DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
     WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
+pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use sqlite::{WalRound, WalTimings};
