@@ -2,7 +2,8 @@
 //! key URL tests with `ca_pem_path` (`key_url_ca.rs`, `client_jwks_uri.rs`), the server
 //! certificate files and TLS clients of the `[server.tls]` tests (`server_tls.rs`), and
 //! client certificates for the mTLS client authentication tests (`mtls.rs`): self-signed
-//! ones, and ones a CA or an intermediate CA issued; and the CRLs of `client_crl.rs`.
+//! ones, and ones a CA or an intermediate CA issued, with their JWKs for the `x5c` tests
+//! (`client_jwks_x5c.rs`); and the CRLs of `client_crl.rs`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -377,6 +378,56 @@ impl ClientCert {
         use sha2::Digest;
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(sha2::Sha256::digest(self.der.as_ref()))
+    }
+
+    /// The public JWK of the certificate's key (P-256, as [`ClientCert::made`] makes it),
+    /// with `kid` and the certificate as its `x5c` (standard base64 DER): how a client
+    /// registers its certificate in its JWK Set (RFC 8705 §2.2.2).
+    pub fn jwk(&self, kid: &str) -> Value {
+        use base64::Engine as _;
+        let mut jwk = self.public_jwk(kid);
+        jwk["x5c"] =
+            serde_json::json!(
+                [base64::engine::general_purpose::STANDARD.encode(self.der.as_ref())]
+            );
+        jwk
+    }
+
+    /// The public JWK of the certificate's key with `kid`, without `x5c`.
+    pub fn public_jwk(&self, kid: &str) -> Value {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let point = self.ring_key().public_key().as_ref().to_vec();
+        assert_eq!(point.len(), 65, "a P-256 key");
+        serde_json::json!({"kty": "EC", "crv": "P-256", "kid": kid, "alg": "ES256",
+                           "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+                           "y": URL_SAFE_NO_PAD.encode(&point[33..])})
+    }
+
+    /// A compact JWS of `claims` with `header`, signed ES256 with the certificate's key.
+    pub fn sign_es256(&self, header: &Value, claims: &Value) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let sig = self
+            .ring_key()
+            .sign(&ring::rand::SystemRandom::new(), input.as_bytes())
+            .unwrap();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+    }
+
+    fn ring_key(&self) -> ring::signature::EcdsaKeyPair {
+        ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &self.key_der,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap()
     }
 
     /// For a reqwest client: the certificate, the intermediates, the key.

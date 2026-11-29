@@ -477,7 +477,16 @@ impl<K: Clone + Send + Sync + 'static> JwksCache<K> {
                                 return Err(JwksError::UnknownKid);
                             }
                             st.last_forced = Some(Instant::now());
-                            tracing::info!(issuer = %inner.issuer, kid = ?kid, "unknown kid; refetching JWKS");
+                            // A lookup without a `kid` is a key set certificate or a key without
+                            // a `kid`: the log line must not say "unknown kid".
+                            if kid.is_some() {
+                                tracing::info!(issuer = %inner.issuer, kid = ?kid, "unknown kid; refetching JWKS");
+                            } else {
+                                tracing::info!(
+                                    issuer = %inner.issuer,
+                                    "key or certificate not in the set; refetching JWKS"
+                                );
+                            }
                             start = Some(self.begin_fetch(&mut st, true));
                         }
                     } else if !st.fetching {

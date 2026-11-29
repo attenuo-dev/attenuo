@@ -47,7 +47,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::extract::Body;
 use super::parse_json;
@@ -90,6 +90,7 @@ pub async fn evaluation(
         body,
         evaluate_bearer,
         evaluate,
+        false,
     )
     .await
 }
@@ -125,6 +126,7 @@ async fn in_two_steps<P, R>(
     body: Bytes,
     first: FirstStep<P>,
     second: SecondStep<P, R>,
+    batch: bool,
 ) -> Result<Json<R>, Response>
 where
     P: Send + 'static,
@@ -136,12 +138,13 @@ where
         .blocking(move |s| first(s, &h, c.as_ref(), &b))
         .await
         .map_err(refused)?;
-    // Between the bearer check and the decision there can now be a key fetch (at most 5
-    // seconds). That is safe: the bearer's signature and expiry were checked in `first`, and
+    // Between the bearer check and the decision there can now be a key fetch for an
+    // assertion and, for a certificate in a key set, up to
+    // `clientauth::MAX_CERTIFICATE_LOOKUPS` lookups (each at most 5 seconds). That is safe: the bearer's signature and expiry were checked in `first`, and
     // the decision in `second` looks up the chain's leases and their expiry again, as of its
     // own time (a lease never outlives its token).
     let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
-    let peps = PepKeys::fetch(&state, &body, wanted, cert).await;
+    let peps = PepKeys::fetch(&state, &headers, &body, wanted, batch, cert).await;
     state
         .blocking(move |s| second(s, &headers, prepared, bearer, &peps))
         .await
@@ -200,6 +203,7 @@ pub async fn evaluations(
         body,
         batch_bearer,
         evaluate_batch,
+        true,
     )
     .await
 }
@@ -453,6 +457,7 @@ pub async fn search_action(
         body,
         search_bearer,
         search_actions,
+        false,
     )
     .await
 }
@@ -907,13 +912,23 @@ struct PepKeys {
 /// snapshot of the lists ([`PepKeys`]), so the result cannot go stale within it.
 pub(crate) struct ConnCert {
     cert: Option<ClientCertificate>,
+    /// For a PEP with `jwks_url` and `tls_client_cert_from_jwks` that the request names: the
+    /// lookup of the certificate in its key set, made on the async side
+    /// ([`clientauth::Clients::fetch_certificate`]).
+    fetched: clientauth::FetchedKey,
     authenticated: std::sync::Mutex<Vec<String>>,
 }
 
 impl ConnCert {
+    #[cfg(test)]
     pub(crate) fn new(cert: Option<ClientCertificate>) -> Self {
+        Self::with_fetched(cert, clientauth::FetchedKey::none())
+    }
+
+    fn with_fetched(cert: Option<ClientCertificate>, fetched: clientauth::FetchedKey) -> Self {
         Self {
             cert,
+            fetched,
             authenticated: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -950,33 +965,103 @@ impl PepKeys {
     /// The lists in force, and the key of the body's assertion, fetched only when `wanted`.
     async fn fetch(
         state: &AppState,
+        headers: &HeaderMap,
         body: &Bytes,
         wanted: bool,
+        batch: bool,
         cert: Option<ClientCertificate>,
     ) -> Self {
-        /// The top-level `client_assertion` of a body, the only place it may be.
-        #[derive(serde::Deserialize)]
-        struct Top {
-            client_assertion: Option<Value>,
-        }
         let clients = state.clients.snapshot();
-        let fetched = if wanted && clients.peps.fetches_keys() {
-            // A body that does not parse is refused later, by the check that parses it.
-            let top = serde_json::from_slice::<Top>(body).ok();
-            let assertion = top
-                .as_ref()
-                .and_then(|t| t.client_assertion.as_ref())
-                .and_then(Value::as_str);
-            clients.peps.fetch_key(assertion).await
-        } else {
-            clientauth::FetchedKey::none()
+        // The body as the check reads it: a JSON object whose member written last wins when
+        // one is written twice, so this view and the check agree. The top-level
+        // `client_assertion` (the only place it may be), `pep_id`, `pep_secret` and
+        // `evaluations` are read from it. A body that does not parse is refused later, by the
+        // check that parses it.
+        let top = (wanted && clients.peps.fetches_keys())
+            .then(|| serde_json::from_slice::<Map<String, Value>>(body).ok())
+            .flatten();
+        let assertion = top
+            .as_ref()
+            .and_then(|t| t.get("client_assertion"))
+            .and_then(Value::as_str);
+        let fetched = match &top {
+            Some(_) => clients.peps.fetch_key(assertion).await,
+            None => clientauth::FetchedKey::none(),
         };
+        // For a PEP with `jwks_url` and `tls_client_cert_from_jwks` that names itself with
+        // `pep_id` over a connection with a certificate and sends no assertion and no Basic
+        // credentials: the lookup of the certificate in its key set. At most one per entry
+        // of `[[peps]]` with these settings, whatever the body holds
+        // ([`certificate_pep_ids`]), and at most `clientauth::MAX_CERTIFICATE_LOOKUPS`.
+        let mut cert_fetched = clientauth::FetchedKey::none();
+        if let Some(t) = top
+            .as_ref()
+            .filter(|_| assertion.is_none() && cert.is_some())
+        {
+            if clientauth::basic_credentials(headers).is_ok_and(|b| b.is_none()) {
+                // Only a batch reads `evaluations`; the other endpoints ignore it.
+                let entries = t
+                    .get("evaluations")
+                    .and_then(Value::as_array)
+                    .filter(|_| batch);
+                let ids = certificate_pep_ids(
+                    t.get("pep_id"),
+                    t.get("pep_secret"),
+                    entries.map(Vec::as_slice),
+                    |id| clients.peps.fetches_certificates_of(id),
+                );
+                clients
+                    .peps
+                    .fetch_certificate(&mut cert_fetched, &ids, cert.as_ref(), state.now())
+                    .await;
+            }
+        }
         Self {
             clients,
             fetched,
-            cert: ConnCert::new(cert),
+            cert: ConnCert::with_fetched(cert, cert_fetched),
         }
     }
+}
+
+/// The `pep_id`s of a body whose key sets [`PepKeys::fetch`] looks the connection's certificate
+/// up in: each id a check of the request may authenticate by its certificate alone, and only
+/// those `wanted` says fetch certificates (entries with `jwks_url` and
+/// `tls_client_cert_from_jwks`), each once, in the order of the body. So the list is never
+/// longer than the number of such entries, whatever the body holds.
+///
+/// `top_id` and `top_secret` are the top-level `pep_id` and `pep_secret`, and `entries` the
+/// `evaluations` of a batch. An evaluation of `entries` is checked with the top-level members
+/// it does not set (see [`evaluate_batch`]), so its `pep_id` and `pep_secret` are its own when
+/// present and the top-level ones otherwise. Without entries (none, or an empty array) the
+/// top level is the one evaluation. An id whose evaluation carries a `pep_secret` is skipped:
+/// that evaluation authenticates with the secret, never with the certificate.
+fn certificate_pep_ids<'a>(
+    top_id: Option<&'a Value>,
+    top_secret: Option<&'a Value>,
+    entries: Option<&'a [Value]>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let text = |v: Option<&'a Value>| v.and_then(Value::as_str);
+    let entries = entries.unwrap_or_default();
+    let top = (entries.is_empty()).then(|| (text(top_id), text(top_secret).is_some()));
+    let named = top.into_iter().chain(entries.iter().map(|e| {
+        let field = |k: &str, default: Option<&'a Value>| e.get(k).or(default);
+        (
+            text(field("pep_id", top_id)),
+            text(field("pep_secret", top_secret)).is_some(),
+        )
+    }));
+    let mut ids: Vec<&'a str> = Vec::new();
+    for (id, with_secret) in named {
+        let Some(id) = id.filter(|_| !with_secret) else {
+            continue;
+        };
+        if !ids.contains(&id) && wanted(id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// The bearer's chain and DPoP binding, checked once per HTTP request: a batch's entries share
@@ -1191,7 +1276,8 @@ fn by_certificate(
     now: time::OffsetDateTime,
 ) -> Result<String, ApiError> {
     let check = || {
-        let a = peps.authenticate(headers, pep_id, None, None, conn.get(), now)?;
+        let a =
+            peps.authenticate_with(headers, pep_id, None, None, &conn.fetched, conn.get(), now)?;
         let by_cert = a.client_cert_audit().is_some();
         Ok((a.commit(&state.replay, now)?, by_cert))
     };
@@ -1355,6 +1441,68 @@ pub(crate) fn attach_chain(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The ids a batch looks a certificate up for: only those of entries with the setting,
+    /// each once, however many distinct ids the body names; none whose evaluation carries a
+    /// `pep_secret`, its own or the top level's.
+    #[test]
+    fn the_certificate_lookups_of_a_body_are_bounded_by_the_list() {
+        let configured = ["gw-1", "gw-2", "gw-3"];
+        let wanted = |id: &str| configured.contains(&id);
+        let entries: Vec<Value> = (0..200)
+            .map(|i| json!({"pep_id": format!("pep-{i}")}))
+            .chain((0..50).map(|i| json!({"pep_id": configured[i % 3]})))
+            .chain([json!({}), json!({"pep_id": 7}), json!("not an object")])
+            .collect();
+        let top = json!("gw-1");
+        let ids = certificate_pep_ids(Some(&top), None, Some(&entries), wanted);
+        assert_eq!(ids, ["gw-1", "gw-2", "gw-3"]);
+        assert!(ids.len() <= configured.len());
+        // 200 distinct ids, some of them configured: each configured one once.
+        let many: Vec<String> = (0..200).map(|i| format!("p{i}")).collect();
+        let entries: Vec<Value> = many.iter().map(|id| json!({"pep_id": id})).collect();
+        let some = |id: &str| id.ends_with('7');
+        let ids = certificate_pep_ids(None, None, Some(&entries), some);
+        assert_eq!(ids.len(), many.iter().filter(|id| some(id)).count());
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "never listed twice");
+        // A top-level secret covers the top level and every entry that does not replace it.
+        let secret = json!("s");
+        let entries = vec![
+            json!({"pep_id": "gw-2"}),
+            json!({"pep_id": "gw-3", "pep_secret": null}),
+        ];
+        assert_eq!(
+            certificate_pep_ids(Some(&top), Some(&secret), Some(&entries), wanted),
+            ["gw-3"]
+        );
+        // An entry's own secret skips that entry only.
+        let entries = vec![json!({"pep_id": "gw-2", "pep_secret": "s"}), json!({})];
+        assert_eq!(
+            certificate_pep_ids(Some(&top), None, Some(&entries), wanted),
+            ["gw-1"]
+        );
+        let entries = vec![json!({"pep_id": "gw-2", "pep_secret": "s"})];
+        assert!(certificate_pep_ids(None, None, Some(&entries), wanted).is_empty());
+        // Without entries the top level is the one evaluation; with entries it is only their
+        // defaults.
+        assert_eq!(
+            certificate_pep_ids(Some(&top), None, None, wanted),
+            ["gw-1"]
+        );
+        assert_eq!(
+            certificate_pep_ids(Some(&top), None, Some(&[]), wanted),
+            ["gw-1"]
+        );
+        assert!(certificate_pep_ids(Some(&top), Some(&secret), None, wanted).is_empty());
+        let entries = vec![json!({"pep_id": "gw-2"})];
+        assert_eq!(
+            certificate_pep_ids(Some(&top), None, Some(&entries), wanted),
+            ["gw-2"]
+        );
+    }
 
     /// A batch checks a PEP's certificate once per `pep_id`: later entries reuse the result. A
     /// refusal, or an id that did not authenticate by the certificate, is not kept.

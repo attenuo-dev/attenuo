@@ -27,6 +27,15 @@
 //!   when it names extended key usages). A certificate comes only from the connection, never
 //!   from a header. With a secret or an assertion in the request, that credential decides and
 //!   the certificate is ignored.
+//!
+//!   With `tls_client_cert_from_jwks = true` instead of `tls_client_cert_sha256`, the
+//!   certificates are those the client registers in its JWK Set (RFC 8705 §2.2.2): the first
+//!   certificate of the `x5c` of a key of the entry's `jwks`, or of the key set fetched from its
+//!   `jwks_url` ([`crate::client_x5c`]). The presented certificate must be one of them, byte for
+//!   byte, and pass the same [`ClientCertificate::check_usable`]. For `jwks_url` the set is
+//!   fetched on the async side, like an assertion's key ([`Clients::fetch_certificate`]), so a
+//!   client rotates its certificate by publishing a new set. Without the setting a key's `x5c`
+//!   is never read. A key with `x5c` is still a key for `private_key_jwt`.
 //! - **`tls_client_auth`** (RFC 8705 §2.1). The same request shape, but the certificate is
 //!   issued by a CA: it must chain, through the intermediates the client sent, to a CA of the
 //!   entry's `tls_client_ca_pem_path`, be usable for client authentication at the request's
@@ -35,9 +44,9 @@
 //!   listed by the entry's CRL files ([`crate::client_crl`]); no OCSP, and nothing is fetched.
 //!
 //! An entry may hold a secret, keys and certificate settings, in any mix, except that it
-//! checks certificates one way: `tls_client_cert_sha256` or `tls_client_ca_pem_path`, not
-//! both. It can only be authenticated by what it holds. Sending a secret and an assertion
-//! together is `multiple_client_auth`.
+//! checks certificates one way: `tls_client_cert_sha256`, `tls_client_cert_from_jwks` or
+//! `tls_client_ca_pem_path`, only one of them. It can only be authenticated by what it
+//! holds. Sending a secret and an assertion together is `multiple_client_auth`.
 //!
 //! # Keys from a URL (`jwks_url`)
 //!
@@ -53,6 +62,14 @@
 //! [`CLIENT_JWKS_FAILURE_BACKOFF`]; a failed refetch for an unknown `kid` keeps the keys still
 //! within their TTL; and the cache logs each failed fetch once. Nothing is fetched at startup;
 //! a fetch is only ever for an id that is configured with `jwks_url`.
+//!
+//! A certificate looked up in a fetched set goes through the same cache and the same limits:
+//! a certificate the fresh set does not hold is a refetch, at most once per
+//! [`crate::idp::jwks::UNKNOWN_KID_REFETCH_COOLDOWN`] for the entry, shared with unknown
+//! `kid`s; a failed fetch holds the next one back for [`CLIENT_JWKS_FAILURE_BACKOFF`]. So an
+//! anonymous caller that names such an entry with a certificate of its own makes at most one
+//! fetch per 30 seconds per entry while the URL answers, and one per 5 seconds while it fails,
+//! however many requests it sends.
 //!
 //! Verification is synchronous (the AuthZEN endpoints and the exchange run on the blocking
 //! pool), so the keys are fetched first, on the async side, by [`Clients::fetch_key`], and the
@@ -78,6 +95,7 @@ pub(crate) use attenuo_token::client_assertion::CLIENT_ASSERTION_TYPE;
 
 use crate::client_cert::ClientCertificate;
 use crate::client_pki::Pki;
+use crate::client_x5c::X5c;
 use crate::config::{ActorAuth, AgentConfig, CLIENT_ASSERTION_ALGS};
 use crate::error::ApiError;
 use crate::idp::jwks::{FailurePolicy, JwksCache, JwksError};
@@ -246,12 +264,31 @@ pub(crate) fn presented(
         || (body_id.is_some() && cert.is_some()))
 }
 
+/// The client id a request authenticates by its TLS client certificate, as
+/// [`Clients::authenticate_with`] decides: the request names it (`body_id`), has a
+/// certificate, and carries no assertion, no body secret and no HTTP Basic credentials.
+/// `None` otherwise, malformed Basic credentials included (refused later). For the callers
+/// that fetch a key set before that check ([`Clients::fetch_certificate`]).
+pub(crate) fn certificate_client<'a>(
+    headers: &HeaderMap,
+    body_id: Option<&'a str>,
+    body_secret: Option<&str>,
+    assertion: Option<&str>,
+    cert: Option<&ClientCertificate>,
+) -> Option<&'a str> {
+    let basic = basic_credentials(headers).map_or(true, |b| b.is_some());
+    body_id.filter(|_| cert.is_some() && assertion.is_none() && body_secret.is_none() && !basic)
+}
+
 /// A public key of a client, bound at startup to the one algorithm it verifies.
 #[derive(Clone)]
 struct ClientKey {
     kid: Option<String>,
     alg: Algorithm,
     key: DecodingKey,
+    /// The certificate the key's `x5c` registers, read only for an entry with
+    /// `tls_client_cert_from_jwks` ([`crate::client_x5c`]); `None` otherwise.
+    x5c: Option<X5c>,
 }
 
 impl std::fmt::Debug for ClientKey {
@@ -259,6 +296,7 @@ impl std::fmt::Debug for ClientKey {
         f.debug_struct("ClientKey")
             .field("kid", &self.kid)
             .field("alg", &self.alg)
+            .field("x5c", &self.x5c)
             .finish_non_exhaustive()
     }
 }
@@ -283,6 +321,12 @@ pub struct Client {
     /// The entry's `tls_client_auth` settings: its CA file, read when the list was built, and
     /// the name its certificate must carry. Never together with `cert_sha256`.
     pki: Option<Arc<Pki>>,
+    /// `tls_client_cert_from_jwks`: the certificates of the `x5c` of the keys of `jwks` or of
+    /// `remote` authenticate the client. Never with `cert_sha256` or `pki`.
+    cert_from_jwks: bool,
+    /// With `cert_from_jwks` and `jwks`: the SHA-256 of each certificate the keys register,
+    /// compared like `cert_sha256`; empty otherwise.
+    x5c_sha256: Vec<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Client {
@@ -294,6 +338,7 @@ impl std::fmt::Debug for Client {
             .field("jwks_url", &self.remote.is_some())
             .field("certificates", &self.cert_sha256.len())
             .field("pki", &self.pki)
+            .field("cert_from_jwks", &self.cert_from_jwks)
             .finish()
     }
 }
@@ -309,16 +354,18 @@ impl Client {
         !self.keys.is_empty() || self.remote.is_some()
     }
 
-    /// Whether the entry accepts client certificates (`tls_client_cert_sha256` or
-    /// `tls_client_ca_pem_path`).
+    /// Whether the entry accepts client certificates (`tls_client_cert_sha256`,
+    /// `tls_client_cert_from_jwks` or `tls_client_ca_pem_path`).
     pub fn has_certificates(&self) -> bool {
-        !self.cert_sha256.is_empty() || self.pki.is_some()
+        !self.cert_sha256.is_empty() || self.pki.is_some() || self.cert_from_jwks
     }
 
     /// The key that gives the entry its certificate settings, for a message.
     fn certificate_key(&self) -> &'static str {
         if self.pki.is_some() {
             "tls_client_ca_pem_path"
+        } else if self.cert_from_jwks {
+            "tls_client_cert_from_jwks"
         } else {
             "tls_client_cert_sha256"
         }
@@ -335,9 +382,27 @@ const DEFAULT_CLIENT_JWKS_TTL_SECONDS: u64 = 300;
 pub(crate) const CLIENT_JWKS_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The key one client assertion is verified with, fetched by [`Clients::fetch_key`] before
-/// the (synchronous) check, for an entry with `jwks_url`. Empty for anything else.
+/// the (synchronous) check, for an entry with `jwks_url`, and the outcome of the lookup of a
+/// client certificate in the fetched key sets of entries with `jwks_url` and
+/// `tls_client_cert_from_jwks` ([`Clients::fetch_certificate`]). Empty for anything else.
 #[derive(Default)]
-pub(crate) struct FetchedKey(Option<Fetched>);
+pub(crate) struct FetchedKey {
+    assertion: Option<Fetched>,
+    certs: Vec<FetchedCert>,
+}
+
+/// Whether one entry's fetched key set registers one certificate.
+struct FetchedCert {
+    /// The entry the request named.
+    client: String,
+    /// That entry's cache, so that an outcome for another list is never used.
+    cache: Arc<JwksCache<ClientKey>>,
+    /// The SHA-256 of the certificate looked up.
+    sha256: [u8; 32],
+    /// `Ok(())`: a key of the set registers the certificate. Otherwise the reason for the log
+    /// (`x5c_mismatch`, `jwks_unavailable`).
+    outcome: Result<(), &'static str>,
+}
 
 struct Fetched {
     /// The entry the assertion's `sub` named.
@@ -350,7 +415,7 @@ struct Fetched {
 impl FetchedKey {
     /// No key fetched: for a request without an assertion, or lists without `jwks_url`.
     pub(crate) fn none() -> Self {
-        Self(None)
+        Self::default()
     }
 
     /// The outcome fetched for `client`, whose cache is `cache`.
@@ -359,10 +424,24 @@ impl FetchedKey {
         client: &str,
         cache: &Arc<JwksCache<ClientKey>>,
     ) -> Option<&Result<ClientKey, Unverified>> {
-        self.0
+        self.assertion
             .as_ref()
             .filter(|f| f.client == client && Arc::ptr_eq(&f.cache, cache))
             .map(|f| &f.outcome)
+    }
+
+    /// The outcome of the lookup of the certificate with SHA-256 `sha256` in the key set of
+    /// `client`, whose cache is `cache`; `None` when none was made.
+    fn cert_for(
+        &self,
+        client: &str,
+        cache: &Arc<JwksCache<ClientKey>>,
+        sha256: &[u8; 32],
+    ) -> Option<Result<(), &'static str>> {
+        self.certs
+            .iter()
+            .find(|f| f.client == client && Arc::ptr_eq(&f.cache, cache) && &f.sha256 == sha256)
+            .map(|f| f.outcome)
     }
 }
 
@@ -394,7 +473,15 @@ fn pick_key<'a>(
 /// The keys of a fetched client JWK Set: [`parse_client_jwk_set`] with `skip_foreign`, so a
 /// key the server cannot use is left out instead of refusing the set.
 fn parse_fetched_client_jwks(doc: &Value, label: &str) -> Result<Vec<ClientKey>, String> {
-    parse_client_jwk_set(doc, Some(label))
+    parse_client_jwk_set(doc, Some(label), false)
+        .map_err(|e| format!("the client's key set is refused: {e}"))
+}
+
+/// [`parse_fetched_client_jwks`] for an entry with `tls_client_cert_from_jwks`: each `x5c` is
+/// read too ([`crate::client_x5c::parse`]), and a bad one refuses the whole set, as a key
+/// whose members are not what a JWK holds does.
+fn parse_fetched_client_jwks_x5c(doc: &Value, label: &str) -> Result<Vec<ClientKey>, String> {
+    parse_client_jwk_set(doc, Some(label), true)
         .map_err(|e| format!("the client's key set is refused: {e}"))
 }
 
@@ -445,8 +532,16 @@ pub struct Clients {
     pki_names: HashMap<PkiNameKey, usize>,
     /// Whether an entry has `tls_client_crl_paths`.
     has_crls: bool,
+    /// The SHA-256 of each certificate an entry of the list names in its config
+    /// (`tls_client_cert_sha256`, or `x5c` in `jwks` with `tls_client_cert_from_jwks`), to the
+    /// index of that entry: a certificate a fetched set registers for another entry is refused
+    /// ([`Clients::authenticate_certificate`]).
+    cert_index: HashMap<[u8; 32], usize>,
     /// The log of [`Clients::bound_certificate_refusal`].
     refusal_log: Arc<LogLimit>,
+    /// The log of a check that finds no fetch for an entry with `jwks_url`, a caller's bug
+    /// ([`Clients::verify_assertion`], [`Clients::authenticate_certificate`]).
+    unfetched_log: Arc<LogLimit>,
     /// The logs of [`Clients::authenticate_pki`].
     pki_logs: Arc<PkiLogs>,
     /// Where [`Clients::authenticate_pki`] counts; `None` in tests that build a list alone.
@@ -601,6 +696,13 @@ fn pki_name_key(name: &crate::client_pki::SanName) -> PkiNameKey {
 pub(crate) const MAX_CLIENT_KEYS: usize = 8;
 /// Most thumbprints one entry's `tls_client_cert_sha256` may hold, as for keys.
 pub(crate) const MAX_CLIENT_CERTS: usize = 8;
+/// Most key-set lookups of a certificate one request makes ([`Clients::fetch_certificate`]).
+/// One certificate authenticates one client, so a request that authenticates needs one; an
+/// AuthZEN batch can name more PEPs, and each lookup may wait for a fetch of up to 5 seconds.
+pub(crate) const MAX_CERTIFICATE_LOOKUPS: usize = 2;
+// An inline `jwks` registers at most one certificate per key, and the certificate check has
+// `MAX_CLIENT_CERTS` slots for them.
+const _: () = assert!(MAX_CLIENT_KEYS <= MAX_CLIENT_CERTS);
 /// What a presented certificate's thumbprint is compared with in the slots an entry does not
 /// fill, and for an unknown id: every check makes [`MAX_CLIENT_CERTS`] comparisons, so timing
 /// does not tell which ids exist or how many certificates an entry lists. Never a real
@@ -676,10 +778,11 @@ impl Clients {
     /// Validate a list at startup: ids non-empty and unique; at least one of
     /// `secret_sha256` (64 hex characters), keys, either `jwks` (see
     /// [`parse_client_jwks`]) or `jwks_url` (see [`remote_keys`]), not both, and
-    /// certificate settings, either `tls_client_cert_sha256` (see [`client_cert_pins`]) or
-    /// `tls_client_ca_pem_path` with one name (see [`client_pki_settings`]), not both; no
-    /// thumbprint and no name on two entries. A CA file is read once per path: `ca_files`
-    /// holds the files already read, by path, and is shared by the agents and PEPs of one
+    /// certificate settings, one of `tls_client_cert_sha256` (see [`client_cert_pins`]),
+    /// `tls_client_cert_from_jwks` (see [`jwks_cert_settings`]; with `jwks`, a key with `x5c`)
+    /// and `tls_client_ca_pem_path` with one name (see [`client_pki_settings`]); no
+    /// certificate (a thumbprint or an inline `x5c`) and no name on two entries. A CA file is
+    /// read once per path: `ca_files` holds the files already read, by path, and is shared by the agents and PEPs of one
     /// start or reload, so both lists see the same bytes. CRL files likewise, in `crls`, which
     /// also holds the time the CRLs are checked at ([`crate::client_crl`]).
     pub(crate) fn from_config(
@@ -695,6 +798,9 @@ impl Clients {
         // when there is one.
         let mut shared_client: Option<reqwest::Client> = None;
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
+        let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
+        // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
+        let mut cert_urls: HashMap<String, usize> = HashMap::new();
         for a in entries {
             if a.id.is_empty() {
                 anyhow::bail!("{section}: id must not be empty");
@@ -715,15 +821,45 @@ impl Clients {
                     Some(h)
                 }
             };
+            jwks_cert_settings(section, a)?;
             let keys = match &a.jwks {
                 None => Vec::new(),
-                Some(text) => parse_client_jwks(text)
+                Some(text) => parse_client_jwks(text, a.tls_client_cert_from_jwks)
                     .map_err(|e| anyhow::anyhow!("{section} `{}`: jwks: {e}", a.id))?,
             };
+            let x5c_sha256: Vec<[u8; 32]> = keys
+                .iter()
+                .filter_map(|k| k.x5c.as_ref().map(|x| *x.sha256()))
+                .collect();
+            if a.tls_client_cert_from_jwks && a.jwks.is_some() && x5c_sha256.is_empty() {
+                anyhow::bail!(
+                    "{section} `{}`: tls_client_cert_from_jwks = true needs a key with x5c in \
+                     jwks: the certificate the client presents",
+                    a.id
+                );
+            }
             let (remote, ca_pem_sha256) = match remote_keys(section, a, &mut shared_client)? {
                 Some((cache, ca)) => (Some(Arc::new(cache)), ca),
                 None => (None, None),
             };
+            // One key set, one client: two entries that read their certificates from one URL
+            // would each accept every certificate of it.
+            if let Some(url) = a
+                .jwks_url
+                .as_deref()
+                .filter(|_| a.tls_client_cert_from_jwks)
+            {
+                let key = normalised_url(url);
+                if let Some(&other) = cert_urls.get(&key) {
+                    anyhow::bail!(
+                        "{section} `{}`: its jwks_url is also the jwks_url of `{}`, and both \
+                         have tls_client_cert_from_jwks; use one key set per entry",
+                        a.id,
+                        list[other].id
+                    );
+                }
+                cert_urls.insert(key, list.len());
+            }
             let cert_sha256 = client_cert_pins(section, a)?;
             let pki = client_pki_settings(section, a, ca_files, crls)?.map(Arc::new);
             if secret_sha256.is_none()
@@ -754,17 +890,29 @@ impl Clients {
                 pki_names.insert(pki_name_key(&p.name), list.len());
             }
             // One certificate, one client: the certificate alone would otherwise not say
-            // which entry it stands for.
-            if let Some(other) = list
-                .iter()
-                .find(|b| b.cert_sha256.iter().any(|p| cert_sha256.contains(p)))
-            {
-                anyhow::bail!(
-                    "{section} `{}`: a tls_client_cert_sha256 value is also listed by `{}`; one \
-                     certificate may authenticate only one client",
-                    a.id,
-                    other.id
-                );
+            // which entry it stands for. A pinned thumbprint and a certificate in `jwks` count
+            // alike.
+            for sha in cert_sha256.iter().chain(&x5c_sha256) {
+                if let Some(&other) = cert_index.get(sha) {
+                    if other == list.len() {
+                        anyhow::bail!("{section} `{}`: lists the same certificate twice", a.id);
+                    }
+                    if a.tls_client_cert_from_jwks {
+                        anyhow::bail!(
+                            "{section} `{}`: a certificate in its jwks (x5c) is also one of \
+                             `{}`; one certificate may authenticate only one client",
+                            a.id,
+                            list[other].id
+                        );
+                    }
+                    anyhow::bail!(
+                        "{section} `{}`: a tls_client_cert_sha256 value is also listed by `{}`; \
+                         one certificate may authenticate only one client",
+                        a.id,
+                        list[other].id
+                    );
+                }
+                cert_index.insert(*sha, list.len());
             }
             list.push(Client {
                 id: a.id.clone(),
@@ -774,9 +922,11 @@ impl Clients {
                 ca_pem_sha256,
                 cert_sha256,
                 pki,
+                cert_from_jwks: a.tls_client_cert_from_jwks,
+                x5c_sha256,
             });
         }
-        let decoys = parse_client_jwks(DECOY_JWKS)
+        let decoys = parse_client_jwks(DECOY_JWKS, false)
             .map_err(|e| anyhow::anyhow!("the decoy client keys do not parse: {e}"))?;
         let has_crls = list
             .iter()
@@ -788,7 +938,9 @@ impl Clients {
             decoys,
             pki_names,
             has_crls,
+            cert_index,
             refusal_log: Arc::default(),
+            unfetched_log: Arc::default(),
             pki_logs: Arc::default(),
             metrics: None,
         })
@@ -900,6 +1052,14 @@ impl Clients {
         self.list.iter().any(|c| c.remote.is_some())
     }
 
+    /// Whether `id` names an entry whose certificates
+    /// [`fetch_certificate`](Self::fetch_certificate) looks up: one with `jwks_url` and
+    /// `tls_client_cert_from_jwks`.
+    pub(crate) fn fetches_certificates_of(&self, id: &str) -> bool {
+        self.find(id)
+            .is_some_and(|c| c.cert_from_jwks && c.remote.is_some())
+    }
+
     /// Fetch, on the async side, the key `assertion` will be checked with, when its `sub`
     /// names an entry with `jwks_url`; hand the result to
     /// [`authenticate_with`](Self::authenticate_with). Nothing is fetched for an assertion
@@ -946,11 +1106,105 @@ impl Clients {
             Err(JwksError::AlgMismatch { .. }) => Err(Unverified::KeyAlgMismatch),
             Err(JwksError::UnknownKid | JwksError::MissingKid) => Err(Unverified::UnknownKid),
         };
-        FetchedKey(Some(Fetched {
-            client: client.id.clone(),
-            cache: Arc::clone(cache),
-            outcome,
-        }))
+        FetchedKey {
+            assertion: Some(Fetched {
+                client: client.id.clone(),
+                cache: Arc::clone(cache),
+                outcome,
+            }),
+            certs: Vec::new(),
+        }
+    }
+
+    /// Fetch, on the async side, the key sets of the entries `ids` names that have
+    /// `jwks_url` and `tls_client_cert_from_jwks`, and look `cert` up in each: a key whose
+    /// `x5c` registers it. The outcomes go into `fetched`, for
+    /// [`authenticate_with`](Self::authenticate_with). Nothing is fetched without a
+    /// certificate, for an id no such entry has, or twice for one id; nothing here refuses the
+    /// request: the check does, at its usual step.
+    ///
+    /// The lookup goes through the entry's cache ([`JwksCache::find`]): a certificate the
+    /// fresh keys do not register makes one refetch, at most once per 30 seconds for the
+    /// entry, so a client that publishes a new certificate can use it at once, and a caller
+    /// with a certificate no set holds cannot make the server fetch more often than that.
+    ///
+    /// Two bounds on top: a certificate that is not usable at `now` (expired, a CA
+    /// certificate, one a CA issued: [`ClientCertificate::check_usable`]) is never looked up,
+    /// and one request makes at most [`MAX_CERTIFICATE_LOOKUPS`] lookups, so a request waits
+    /// for at most that many fetches one after another. Both are recorded as refused, with
+    /// the reason the check logs; the answer is the usual one.
+    pub(crate) async fn fetch_certificate(
+        &self,
+        fetched: &mut FetchedKey,
+        ids: &[&str],
+        cert: Option<&ClientCertificate>,
+        now: OffsetDateTime,
+    ) {
+        let Some(cert) = cert else {
+            return;
+        };
+        // Checked once, and only when an id needs a lookup.
+        let mut usable: Option<Result<(), &'static str>> = None;
+        for id in ids {
+            let Some((client, cache)) = self
+                .find(id)
+                .filter(|c| c.cert_from_jwks)
+                .and_then(|c| c.remote.as_ref().map(|r| (c, r)))
+            else {
+                continue;
+            };
+            if fetched.cert_for(&client.id, cache, cert.sha256()).is_some() {
+                continue;
+            }
+            let usable = *usable.get_or_insert_with(|| {
+                cert.check_usable(now)
+                    .map_err(crate::client_cert::NotUsable::reason)
+            });
+            let refused = match usable {
+                Err(why) => Some(why),
+                Ok(()) if fetched.certs.len() >= MAX_CERTIFICATE_LOOKUPS => {
+                    Some("too_many_certificate_lookups")
+                }
+                Ok(()) => None,
+            };
+            if let Some(why) = refused {
+                fetched.certs.push(FetchedCert {
+                    client: client.id.clone(),
+                    cache: Arc::clone(cache),
+                    sha256: *cert.sha256(),
+                    outcome: Err(why),
+                });
+                continue;
+            }
+            let found = cache
+                .find(None, |keys| {
+                    Ok(keys
+                        .iter()
+                        .any(|k| k.x5c.as_ref().is_some_and(|x| x.is(cert)))
+                        .then_some(()))
+                })
+                .await;
+            let outcome = match found {
+                Ok(()) => Ok(()),
+                Err(JwksError::Unavailable(detail)) => {
+                    // Logged at warn level by the cache, once per failed fetch (SR-17).
+                    tracing::debug!(
+                        client = ?client.id,
+                        list = self.kind.section(),
+                        detail = ?detail,
+                        "client JWKS unavailable; TLS client certificate refused"
+                    );
+                    Err("jwks_unavailable")
+                }
+                Err(_) => Err("x5c_mismatch"),
+            };
+            fetched.certs.push(FetchedCert {
+                client: client.id.clone(),
+                cache: Arc::clone(cache),
+                sha256: *cert.sha256(),
+                outcome,
+            });
+        }
     }
 
     /// Verify `assertion` against the decoy key of `alg` and throw the outcome away: the work
@@ -1039,6 +1293,7 @@ impl Clients {
                 method: ClientMethod::PrivateKeyJwt,
                 replay: Some((v.replay_key, v.replay_until)),
                 client_cert: None,
+                cert_registered: None,
             });
         }
         let (id, secret) = match (basic, body_secret) {
@@ -1068,7 +1323,7 @@ impl Clients {
             },
             (None, None) => {
                 if let (Some(id), Some(cert)) = (body_id, cert) {
-                    return self.authenticate_certificate(id, cert, now);
+                    return self.authenticate_certificate(id, cert, fetched, now);
                 }
                 return Err(invalid_client(
                     "client_auth_missing",
@@ -1099,6 +1354,7 @@ impl Clients {
                 method: ClientMethod::Secret,
                 replay: None,
                 client_cert: None,
+                cert_registered: None,
             }),
             _ => Err(invalid_client(
                 "client_authentication_failed",
@@ -1108,23 +1364,36 @@ impl Clients {
     }
 
     /// Authenticate client `id` by the TLS client certificate `cert` (RFC 8705 §2.2): its
-    /// thumbprint is one of the entry's `tls_client_cert_sha256`, and it is usable at `now`
-    /// ([`ClientCertificate::check_usable`]). The certificate's own check runs first, whatever
-    /// `id` names, and the thumbprint is compared with [`MAX_CLIENT_CERTS`] values in constant
-    /// time (the entry's, then [`DECOY_CERT_SHA256`]), so the work does not depend on the id.
-    /// Every refusal is the same answer, `client_authentication_failed` with the same
-    /// `detail`; the reason (`unknown_client`, `no_certificate_settings`,
-    /// `thumbprint_mismatch`, `certificate_expired`, `certificate_not_yet_valid`,
-    /// `certificate_not_usable`) goes to the debug log only (SR-110).
+    /// thumbprint is one of the entry's `tls_client_cert_sha256`, or, with
+    /// `tls_client_cert_from_jwks`, it is the first certificate of the `x5c` of a key of the
+    /// entry's `jwks` (the thumbprint, then the DER bytes) or of the key set `fetched` holds
+    /// for its `jwks_url` ([`Clients::fetch_certificate`]); and it is usable at `now`
+    /// ([`ClientCertificate::check_usable`]), the one check for both. The certificate's own
+    /// check runs first, whatever `id` names, and the thumbprint is compared with
+    /// [`MAX_CLIENT_CERTS`] values in constant time (the entry's, then
+    /// [`DECOY_CERT_SHA256`]), so the work does not depend on the id. Every refusal is the
+    /// same answer, `client_authentication_failed` with the same `detail`; the reason
+    /// (`unknown_client`, `no_certificate_settings`, `thumbprint_mismatch`, `x5c_mismatch`,
+    /// `jwks_unavailable`, `jwks_not_fetched`, `certificate_of_another_client`,
+    /// `too_many_certificate_lookups`, `certificate_expired`, `certificate_not_yet_valid`,
+    /// `certificate_not_usable`) goes to
+    /// the debug log only (SR-110).
+    ///
+    /// A certificate a fetched set registers is still refused when the config gives it to
+    /// another entry of the list (its pin, or an `x5c` of its `jwks`): one certificate never
+    /// authenticates two clients that the config tells apart.
     ///
     /// An entry with `tls_client_ca_pem_path` is checked by
     /// [`authenticate_pki`](Self::authenticate_pki) instead. That check takes longer than a
     /// refusal here, so timing can tell an id with CA settings from other ids; ids are not
-    /// secret, and the answer is the same.
+    /// secret, and the answer is the same. An entry with `jwks_url` and
+    /// `tls_client_cert_from_jwks` may have made a fetch before this check; that too can be
+    /// told by timing.
     fn authenticate_certificate(
         &self,
         id: &str,
         cert: &ClientCertificate,
+        fetched: &FetchedKey,
         now: OffsetDateTime,
     ) -> Result<Authenticated, ApiError> {
         if self.is_empty() {
@@ -1138,7 +1407,14 @@ impl Clients {
             return self.authenticate_pki(c, pki, cert, now);
         }
         let usable = cert.check_usable(now);
-        let pins = known.map_or(&[][..], |c| c.cert_sha256.as_slice());
+        // An entry has pins or certificates in `jwks`, never both.
+        let pins = known.map_or(&[][..], |c| {
+            if c.cert_from_jwks {
+                c.x5c_sha256.as_slice()
+            } else {
+                c.cert_sha256.as_slice()
+            }
+        });
         let mut matched = false;
         for i in 0..MAX_CLIENT_CERTS {
             let (pin, real) = match pins.get(i) {
@@ -1147,12 +1423,66 @@ impl Clients {
             };
             matched |= constant_time_eq(pin, cert.sha256()) & real;
         }
-        let refused = match (known, usable) {
-            (None, _) => Some("unknown_client"),
-            (Some(c), _) if c.cert_sha256.is_empty() => Some("no_certificate_settings"),
-            (Some(_), _) if !matched => Some("thumbprint_mismatch"),
-            (Some(_), Err(why)) => Some(why.reason()),
-            (Some(_), Ok(())) => None,
+        // Where the certificate is registered, for the audit record: `jwks` or `jwks_url`.
+        let mut registered = None;
+        let found: Result<(), &'static str> = match known {
+            None => Err("unknown_client"),
+            Some(c) if !c.cert_from_jwks && c.cert_sha256.is_empty() => {
+                Err("no_certificate_settings")
+            }
+            Some(c) if !c.cert_from_jwks => {
+                if matched {
+                    Ok(())
+                } else {
+                    Err("thumbprint_mismatch")
+                }
+            }
+            Some(c) => match &c.remote {
+                None => {
+                    // The thumbprint, then the bytes: the certificate is the `x5c`'s, byte
+                    // for byte.
+                    let same = c
+                        .keys
+                        .iter()
+                        .any(|k| k.x5c.as_ref().is_some_and(|x| x.is(cert)));
+                    registered = Some("jwks");
+                    if matched && same {
+                        Ok(())
+                    } else {
+                        Err("x5c_mismatch")
+                    }
+                }
+                Some(cache) => {
+                    registered = Some("jwks_url");
+                    match fetched.cert_for(&c.id, cache, cert.sha256()) {
+                        None => {
+                            // A caller that did not run `fetch_certificate` first: fail closed.
+                            if let Some(suppressed) = self.unfetched_log.admit(now.unix_timestamp())
+                            {
+                                tracing::warn!(
+                                    client = ?c.id,
+                                    suppressed,
+                                    "TLS client certificate checked without fetching the \
+                                     client's keys"
+                                );
+                            }
+                            Err("jwks_not_fetched")
+                        }
+                        Some(Err(why)) => Err(why),
+                        Some(Ok(())) => match self.cert_index.get(cert.sha256()) {
+                            Some(&i) if self.list[i].id != c.id => {
+                                Err("certificate_of_another_client")
+                            }
+                            _ => Ok(()),
+                        },
+                    }
+                }
+            },
+        };
+        let refused = match (found, usable) {
+            (Err(why), _) => Some(why),
+            (Ok(()), Err(why)) => Some(why.reason()),
+            (Ok(()), Ok(())) => None,
         };
         match (refused, known) {
             (None, Some(c)) => Ok(Authenticated {
@@ -1160,6 +1490,7 @@ impl Clients {
                 method: ClientMethod::SelfSignedTls,
                 replay: None,
                 client_cert: Some(cert.clone()),
+                cert_registered: registered,
             }),
             (why, _) => {
                 tracing::debug!(
@@ -1224,6 +1555,7 @@ impl Clients {
                     method: ClientMethod::Tls,
                     replay: None,
                     client_cert: Some(cert.clone()),
+                    cert_registered: None,
                 })
             }
             // Told apart only for a certificate whose path and name are this entry's
@@ -1417,10 +1749,13 @@ impl Clients {
                 Some(Err(why)) => return Err(refuse(*why)),
                 None => {
                     // A caller that did not run `fetch_key` first: fail closed.
-                    tracing::warn!(
-                        client = ?client.id,
-                        "client assertion checked without fetching the client's keys"
-                    );
+                    if let Some(suppressed) = self.unfetched_log.admit(now.unix_timestamp()) {
+                        tracing::warn!(
+                            client = ?client.id,
+                            suppressed,
+                            "client assertion checked without fetching the client's keys"
+                        );
+                    }
                     return Err(refuse(Unverified::KeysUnavailable));
                 }
             },
@@ -1482,6 +1817,66 @@ impl Clients {
         })
     }
 }
+
+/// `url` as the URL parser writes it, without a fragment: scheme and host in lower case, no
+/// default port, `.` and `..` segments resolved. A URL that does not parse (refused elsewhere)
+/// is kept as written.
+fn normalised_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => url.to_owned(),
+    }
+}
+
+/// The rules of `tls_client_cert_from_jwks = true`: the entry has `jwks` or `jwks_url` (the
+/// key set that registers its certificates), and neither `tls_client_cert_sha256` nor
+/// `tls_client_ca_pem_path`, so that one place says which certificates are in force. Nothing
+/// to check when it is off.
+fn jwks_cert_settings(section: &str, a: &AgentConfig) -> anyhow::Result<()> {
+    if !a.tls_client_cert_from_jwks {
+        return Ok(());
+    }
+    let fail = |msg: &str| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
+    if a.jwks.is_none() && a.jwks_url.is_none() {
+        return Err(fail(
+            "tls_client_cert_from_jwks = true needs jwks or jwks_url: the key set whose x5c \
+             certificates the client presents",
+        ));
+    }
+    if a.tls_client_cert_sha256.is_some() {
+        return Err(fail(
+            "set tls_client_cert_sha256 or tls_client_cert_from_jwks, not both: an entry \
+             checks client certificates one way",
+        ));
+    }
+    if a.tls_client_ca_pem_path.is_some()
+        || a.tls_client_auth_san_uri.is_some()
+        || a.tls_client_auth_san_dns.is_some()
+    {
+        return Err(fail(
+            "set tls_client_cert_from_jwks (self-signed certificates in the key set) or \
+             tls_client_ca_pem_path (certificates from a CA), not both: an entry checks client \
+             certificates one way",
+        ));
+    }
+    // Removing a certificate from the set is how it is revoked, and the set is kept this long.
+    if a.jwks_ttl_seconds
+        .is_some_and(|t| t > MAX_CERT_JWKS_TTL_SECONDS)
+    {
+        return Err(fail(&format!(
+            "jwks_ttl_seconds may be at most {MAX_CERT_JWKS_TTL_SECONDS} (one day) with \
+             tls_client_cert_from_jwks = true: a certificate removed from the set works until \
+             the set is fetched again"
+        )));
+    }
+    Ok(())
+}
+
+/// The longest `jwks_ttl_seconds` of an entry with `tls_client_cert_from_jwks`: one day.
+pub(crate) const MAX_CERT_JWKS_TTL_SECONDS: u64 = 86_400;
 
 /// The entry's `tls_client_cert_sha256`, decoded: 1 to [`MAX_CLIENT_CERTS`] values, each
 /// exactly 64 lowercase hex characters (the SHA-256 of a certificate's DER bytes, as
@@ -1694,7 +2089,11 @@ fn remote_keys(
             keep_fresh_keys: true,
             warn: true,
         },
-        parse_fetched_client_jwks,
+        if a.tls_client_cert_from_jwks {
+            parse_fetched_client_jwks_x5c
+        } else {
+            parse_fetched_client_jwks
+        },
     );
     Ok(Some((cache, ca_pem_sha256)))
 }
@@ -1732,9 +2131,9 @@ pub struct ClientChanges {
     /// Ids in the old list and not in the new one: their credentials stop working.
     pub removed: Vec<String>,
     /// Ids in both whose `secret_sha256`, `jwks`, `jwks_url`, `jwks_ttl_seconds`,
-    /// `ca_pem_path`, `tls_client_cert_sha256` (as a set), `tls_client_ca_pem_path` or
-    /// certificate name differs, or whose `ca_pem_path` or `tls_client_ca_pem_path` file
-    /// holds other bytes.
+    /// `ca_pem_path`, `tls_client_cert_sha256` (as a set), `tls_client_cert_from_jwks`,
+    /// `tls_client_ca_pem_path` or certificate name differs, or whose `ca_pem_path` or
+    /// `tls_client_ca_pem_path` file holds other bytes.
     pub changed: Vec<String>,
 }
 
@@ -1790,7 +2189,8 @@ fn entry_changes(
                     || keys(o) != keys(n)
                     || remote_row(o, old_built) != remote_row(n, new_built)
                     || cert_row(o) != cert_row(n)
-                    || pki_row(o, old_built) != pki_row(n, new_built) =>
+                    || pki_row(o, old_built) != pki_row(n, new_built)
+                    || jwks_cert_row(o, old_built) != jwks_cert_row(n, new_built) =>
             {
                 out.changed.push(n.id.clone());
             }
@@ -1981,9 +2381,9 @@ impl ClientRules {
             && agent_list.iter().any(Client::has_certificates)
         {
             warnings.push(
-                "[[agents]] entries have tls_client_cert_sha256 or tls_client_ca_pem_path but \
-                 [token] actor_auth = \"actor_token\": TLS client certificates, like client \
-                 secrets, are refused at POST /token"
+                "[[agents]] entries have tls_client_cert_sha256, tls_client_cert_from_jwks or \
+                 tls_client_ca_pem_path but [token] actor_auth = \"actor_token\": TLS client \
+                 certificates, like client secrets, are refused at POST /token"
                     .into(),
             );
         }
@@ -2065,7 +2465,9 @@ impl ClientRules {
 /// more member after those, [`cert_row`]: `{"tls_client_cert_sha256": [sorted thumbprints]}`;
 /// an entry without it has none, so a list without certificates keeps its digest too. An
 /// entry with `tls_client_ca_pem_path` has one more member instead, [`pki_row`]; an entry
-/// without it has none, so lists without it keep their digest as well. The keys
+/// without it has none, so lists without it keep their digest as well. An entry with
+/// `tls_client_cert_from_jwks` has one more member after those, [`jwks_cert_row`]; lists
+/// without the setting keep their digest. The keys
 /// at a URL are not in it: they change without a reload. `built` is the list as built from `entries`, which holds the digest of
 /// each `ca_pem_path` file as it was read. Recorded in the reload's audit record, so that a
 /// config file can be shown to hold the lists that were put in force; no secret or key
@@ -2094,6 +2496,7 @@ pub(crate) fn list_sha256(entries: &[AgentConfig], built: &Clients) -> String {
             row.extend(remote_row(a, built).into_iter().flatten());
             row.extend(cert_row(a));
             row.extend(pki_row(a, built));
+            row.extend(jwks_cert_row(a, built));
             Value::Array(row)
         })
         .collect();
@@ -2154,6 +2557,28 @@ fn pki_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
     // Only for an entry with CRLs, so lists without them keep their digest.
     if let Some(crls) = &pki.crls {
         row.insert("tls_client_crls".into(), crls.row());
+    }
+    Some(Value::Object(row))
+}
+
+/// The `tls_client_cert_from_jwks` setting of an entry, `None` without it: the object
+/// `{"tls_client_cert_from_jwks": true}`, with, for an entry with `jwks`, the member
+/// `"x5c_sha256"`: the sorted lowercase hex SHA-256 of each certificate its keys register (the
+/// RFC 7638 thumbprints of the keys leave `x5c` out). The certificates of a `jwks_url` are not
+/// in it: they change without a reload.
+fn jwks_cert_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
+    if !a.tls_client_cert_from_jwks {
+        return None;
+    }
+    let mut row = Map::new();
+    row.insert("tls_client_cert_from_jwks".into(), Value::Bool(true));
+    if a.jwks.is_some() {
+        let mut certs: Vec<String> = built
+            .find(&a.id)
+            .map(|c| c.x5c_sha256.iter().map(hex::encode).collect())
+            .unwrap_or_default();
+        certs.sort();
+        row.insert("x5c_sha256".into(), Value::from(certs));
     }
     Some(Value::Object(row))
 }
@@ -2267,8 +2692,11 @@ pub(crate) struct Authenticated {
     method: ClientMethod,
     replay: Option<(String, i64)>,
     /// The TLS client certificate that authenticated the client, for
-    /// [`ClientMethod::SelfSignedTls`] only.
+    /// [`ClientMethod::SelfSignedTls`] and [`ClientMethod::Tls`] only.
     client_cert: Option<ClientCertificate>,
+    /// For a certificate registered in the entry's key set (`tls_client_cert_from_jwks`):
+    /// `"jwks"` or `"jwks_url"`, the `x5c` member of the audit record's `client_cert`.
+    cert_registered: Option<&'static str>,
 }
 
 impl Authenticated {
@@ -2289,11 +2717,18 @@ impl Authenticated {
 
     /// For a client authenticated by its TLS client certificate, the `client_cert` member of
     /// the audit record's arguments ([`ClientCertificate::audit_value`]); `None` otherwise, so
-    /// the records of other requests digest as before.
+    /// the records of other requests digest as before. For a certificate registered in the
+    /// entry's key set it has one more member, `"x5c": "jwks"` or `"x5c": "jwks_url"`, so the
+    /// records of pinned and CA-issued certificates digest as before too.
     pub(crate) fn client_cert_audit(&self) -> Option<Value> {
-        self.client_cert
+        let mut value = self
+            .client_cert
             .as_ref()
-            .map(ClientCertificate::audit_value)
+            .map(ClientCertificate::audit_value)?;
+        if let (Some(from), Some(obj)) = (self.cert_registered, value.as_object_mut()) {
+            obj.insert("x5c".into(), Value::from(from));
+        }
+        Some(value)
     }
 
     /// For an agent at `POST /token`, the refusals that come before any work and leave the
@@ -2550,6 +2985,17 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), AssertionError> {
     ))
 }
 
+/// For the fuzz targets ([`crate::fuzzing`]): [`parse_client_jwks`], with the SHA-256 of the
+/// certificate each key's `x5c` registers.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn x5c_of_jwks(text: &str, certs: bool) -> Result<Vec<Option<[u8; 32]>>, String> {
+    parse_client_jwks(text, certs).map(|keys| {
+        keys.iter()
+            .map(|k| k.x5c.as_ref().map(|x| *x.sha256()))
+            .collect()
+    })
+}
+
 /// Parse and check a client's `jwks` (a JWK Set as JSON text) at startup. Refused: text that
 /// is not a JSON object with a `keys` array, an empty set, more than [`MAX_CLIENT_KEYS`] keys,
 /// a key with a private or symmetric member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`; the
@@ -2557,9 +3003,13 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), AssertionError> {
 /// not `sig`, a key of a type, curve or `alg` outside [`CLIENT_ASSERTION_ALGS`] (RSA with
 /// RS256, P-256 with ES256, Ed25519 with EdDSA), an RSA modulus under 2048 bits, a `kid`
 /// listed twice, and a key without `kid` in a set of several.
-fn parse_client_jwks(text: &str) -> Result<Vec<ClientKey>, String> {
+///
+/// With `certs` (`tls_client_cert_from_jwks`), each key's `x5c` is read as well
+/// ([`crate::client_x5c::parse`]); a bad one, or a certificate two keys register, is refused.
+/// Without it, `x5c` is ignored.
+fn parse_client_jwks(text: &str, certs: bool) -> Result<Vec<ClientKey>, String> {
     let doc: Value = serde_json::from_str(text).map_err(|e| format!("not JSON ({e})"))?;
-    parse_client_jwk_set(&doc, None)
+    parse_client_jwk_set(&doc, None, certs)
 }
 
 /// [`parse_client_jwks`] of a parsed document. `fetched` is the label of the cache of a key
@@ -2569,8 +3019,13 @@ fn parse_client_jwks(text: &str) -> Result<Vec<ClientKey>, String> {
 /// info line naming its `kid` and the reason, never the key. A set published for several
 /// consumers may hold such keys. Still refused whole: a private or symmetric member, a member
 /// that is not a JWK, more than [`MAX_CLIENT_KEYS`] keys, a `kid` listed twice among the keys
-/// kept, and a set with no key left.
-fn parse_client_jwk_set(doc: &Value, fetched: Option<&str>) -> Result<Vec<ClientKey>, String> {
+/// kept, and a set with no key left. With `certs`, also a bad `x5c` on a key that is kept and
+/// a certificate registered by two keys; a key that is skipped is skipped with its `x5c`.
+fn parse_client_jwk_set(
+    doc: &Value,
+    fetched: Option<&str>,
+    certs: bool,
+) -> Result<Vec<ClientKey>, String> {
     let keys = doc
         .get("keys")
         .and_then(Value::as_array)
@@ -2637,8 +3092,19 @@ fn parse_client_jwk_set(doc: &Value, fetched: Option<&str>) -> Result<Vec<Client
             )?;
             continue;
         }
-        let jwk: Jwk = serde_json::from_value(raw.clone())
-            .map_err(|e| format!("{label} is not a JWK ({e})"))?;
+        // With `certs`, `x5c` and `x5t#S256` are read by `client_x5c::parse`, whose refusals
+        // are fixed texts; the JWK parser would quote a member of the wrong type.
+        let jwk_value = match (certs, raw) {
+            (true, Value::Object(o)) => {
+                let mut o = o.clone();
+                o.remove("x5c");
+                o.remove("x5t#S256");
+                Value::Object(o)
+            }
+            _ => raw.clone(),
+        };
+        let jwk: Jwk =
+            serde_json::from_value(jwk_value).map_err(|e| format!("{label} is not a JWK ({e})"))?;
         match obj.get("use") {
             None => {}
             Some(Value::String(u)) if u == "sig" => {}
@@ -2658,13 +3124,28 @@ fn parse_client_jwk_set(doc: &Value, fetched: Option<&str>) -> Result<Vec<Client
         };
         let key =
             DecodingKey::from_jwk(&jwk).map_err(|e| format!("{label} is not usable ({e})"))?;
+        let x5c = if certs {
+            crate::client_x5c::parse(obj, &jwk).map_err(|e| format!("{label}: {e}"))?
+        } else {
+            None
+        };
         let kid = jwk.common.key_id.clone();
         if let Some(kid) = &kid {
             if out.iter().any(|k| k.kid.as_deref() == Some(kid)) {
                 return Err(format!("kid `{kid}` is listed twice"));
             }
         }
-        out.push(ClientKey { kid, alg, key });
+        if let Some(x) = &x5c {
+            if out
+                .iter()
+                .any(|k| k.x5c.as_ref().is_some_and(|y| y.sha256() == x.sha256()))
+            {
+                return Err(format!(
+                    "{label}: its x5c certificate is also another key's"
+                ));
+            }
+        }
+        out.push(ClientKey { kid, alg, key, x5c });
     }
     if out.is_empty() {
         return Err(format!(
@@ -2846,7 +3327,7 @@ mod tests {
     }
 
     fn parse_err(keys: Value) -> String {
-        match parse_client_jwks(&keys.to_string()) {
+        match parse_client_jwks(&keys.to_string(), false) {
             Ok(_) => panic!("accepted {keys}"),
             Err(e) => e,
         }
@@ -2858,11 +3339,11 @@ mod tests {
         let ec = json!({"kty": "EC", "crv": "P-256", "kid": "ec", "alg": "ES256",
             "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
             "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"});
-        let keys = parse_client_jwks(&jwks(&[ed, ec, rsa_jwk("rsa", 256)])).unwrap();
+        let keys = parse_client_jwks(&jwks(&[ed, ec, rsa_jwk("rsa", 256)]), false).unwrap();
         let algs: Vec<_> = keys.iter().map(|k| k.alg).collect();
         assert_eq!(algs, [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256]);
         // One key needs no kid.
-        assert!(parse_client_jwks(&jwks(&[public(&ed_key(), None)])).is_ok());
+        assert!(parse_client_jwks(&jwks(&[public(&ed_key(), None)]), false).is_ok());
     }
 
     #[test]
@@ -2900,7 +3381,7 @@ mod tests {
             .contains("every key needs a kid"));
         assert!(parse_err(json!({"keys": []})).contains("empty"));
         assert!(parse_err(json!({"nokeys": []})).contains("JWK Set"));
-        assert!(parse_client_jwks("not json")
+        assert!(parse_client_jwks("not json", false)
             .unwrap_err()
             .contains("not JSON"));
         let many: Vec<Value> = (0..=MAX_CLIENT_KEYS)
@@ -3139,6 +3620,7 @@ mod tests {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         };
         let e = Clients::agents(&[neither], policy())
             .unwrap_err()
@@ -3653,6 +4135,656 @@ mod tests {
             let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
             ClientCertificate::new(params.signed_by(&key, &issuer).unwrap().der().clone())
         }
+    }
+
+    // --- tls_client_cert_from_jwks (x5c in the client's JWK Set) ----------------------------
+
+    /// A self-signed client certificate of a new P-256 key, valid around [`now`] with `edit`
+    /// applied, and the key's public JWK with `kid` and the certificate as its `x5c`.
+    fn x5c_key(
+        kid: &str,
+        edit: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> (ClientCertificate, Value) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
+        params.not_before = now() - time::Duration::days(1);
+        params.not_after = now() + time::Duration::days(1);
+        edit(&mut params);
+        let der = params.self_signed(&key).unwrap().der().clone();
+        let raw = key.public_key_raw();
+        let jwk = json!({"kty": "EC", "crv": "P-256", "kid": kid,
+                         "x": URL_SAFE_NO_PAD.encode(&raw[1..33]),
+                         "y": URL_SAFE_NO_PAD.encode(&raw[33..]),
+                         "x5c": [STANDARD.encode(der.as_ref())]});
+        (ClientCertificate::new(der), jwk)
+    }
+
+    /// An entry with `jwks` and `tls_client_cert_from_jwks = true`.
+    fn from_jwks(id: &str, keys: &[Value]) -> AgentConfig {
+        AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks(id, jwks(keys))
+        }
+    }
+
+    #[test]
+    fn tls_client_cert_from_jwks_is_checked() {
+        let refused =
+            |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap_err().to_string();
+        let (_, k1) = x5c_key("k1", |_| {});
+        let (other_cert, k2) = x5c_key("k2", |_| {});
+        // A certificate in jwks is a credential.
+        let c =
+            Clients::agents(&[from_jwks("coder", std::slice::from_ref(&k1))], policy()).unwrap();
+        let e = c.iter().next().unwrap();
+        assert!(e.has_certificates() && e.has_keys() && !e.has_secret());
+        // Off: the same key is a key only, as before.
+        let c = Clients::agents(
+            &[AgentConfig::with_jwks(
+                "coder",
+                jwks(std::slice::from_ref(&k1)),
+            )],
+            policy(),
+        )
+        .unwrap();
+        assert!(!c.iter().next().unwrap().has_certificates());
+        // An x5c or x5t#S256 of the wrong type is a fixed text that quotes nothing.
+        for (member, value) in [
+            ("x5c", json!("SECRET-LOOKING-TEXT")),
+            ("x5c", json!(["SECRET-LOOKING-TEXT"])),
+            ("x5t#S256", json!(["SECRET-LOOKING-TEXT"])),
+        ] {
+            let mut key = k1.clone();
+            key[member] = value;
+            let e = refused(&[from_jwks("coder", &[key])]);
+            assert!(
+                e.starts_with("[[agents]] `coder`: jwks: key 0 (kid `k1`): "),
+                "{e}"
+            );
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+        // Needs jwks or jwks_url.
+        let bare = AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_secret_sha256("coder", sha("s"))
+        };
+        let e = refused(&[bare]);
+        assert!(
+            e.starts_with(
+                "[[agents]] `coder`: tls_client_cert_from_jwks = true needs jwks or jwks_url"
+            ),
+            "{e}"
+        );
+        // Not with pins, not with a CA.
+        let e = refused(&[AgentConfig {
+            tls_client_cert_sha256: Some(vec!["ab".repeat(32)]),
+            ..from_jwks("coder", std::slice::from_ref(&k1))
+        }]);
+        assert!(
+            e.contains("tls_client_cert_sha256 or tls_client_cert_from_jwks, not both"),
+            "{e}"
+        );
+        for edit in [
+            |a: &mut AgentConfig| a.tls_client_ca_pem_path = Some("/no/such/ca.pem".into()),
+            |a: &mut AgentConfig| a.tls_client_auth_san_dns = Some("coder.example".into()),
+        ] {
+            let mut a = from_jwks("coder", std::slice::from_ref(&k1));
+            edit(&mut a);
+            let e = refused(&[a]);
+            assert!(
+                e.contains("tls_client_ca_pem_path (certificates from a CA), not both"),
+                "{e}"
+            );
+        }
+        // CRLs never apply here.
+        let e = refused(&[AgentConfig {
+            tls_client_crl_paths: Some(vec!["/no/such.crl".into()]),
+            ..from_jwks("coder", std::slice::from_ref(&k1))
+        }]);
+        assert!(e.contains("CRLs apply to certificates from a CA"), "{e}");
+        // Inline: at least one key with x5c.
+        let mut plain = k1.clone();
+        plain.as_object_mut().unwrap().remove("x5c");
+        let e = refused(&[from_jwks("coder", std::slice::from_ref(&plain))]);
+        assert!(e.contains("needs a key with x5c in jwks"), "{e}");
+        // A key without x5c next to one with it is fine: a key for assertions only.
+        Clients::agents(&[from_jwks("coder", &[plain, k2.clone()])], policy()).unwrap();
+        // A bad x5c stops the start, with the entry named and nothing of the file shown.
+        let mut swapped = k1.clone();
+        swapped["x5c"] = k2["x5c"].clone();
+        let e = refused(&[from_jwks("coder", std::slice::from_ref(&swapped))]);
+        assert!(
+            e.starts_with("[[agents]] `coder`: jwks: key 0 (kid `k1`): the public key of x5c certificate 0 is not this JWK's key"),
+            "{e}"
+        );
+        assert!(!e.contains(&k2["x5c"][0].as_str().unwrap()[..16]), "{e}");
+        let mut url_safe = k1.clone();
+        url_safe["x5c"] = json!([URL_SAFE_NO_PAD.encode(other_cert.der().as_ref())]);
+        let e = refused(&[from_jwks("coder", std::slice::from_ref(&url_safe))]);
+        assert!(e.contains("not standard base64"), "{e}");
+        // Off, the same bad x5c is ignored, as it always was.
+        for k in [swapped, url_safe] {
+            Clients::agents(&[AgentConfig::with_jwks("coder", jwks(&[k]))], policy()).unwrap();
+        }
+        // One certificate, one client: two keys, two entries, a pin and an x5c.
+        let mut k1_again = k1.clone();
+        k1_again["kid"] = "k1b".into();
+        let e = refused(&[from_jwks("coder", &[k1.clone(), k1_again.clone()])]);
+        assert!(
+            e.contains("its x5c certificate is also another key's"),
+            "{e}"
+        );
+        let e = refused(&[
+            from_jwks("a", std::slice::from_ref(&k1)),
+            from_jwks("b", &[k1_again]),
+        ]);
+        assert!(
+            e.starts_with("[[agents]] `b`: a certificate in its jwks (x5c) is also one of `a`"),
+            "{e}"
+        );
+        let cert1: [u8; 32] =
+            Clients::agents(&[from_jwks("a", std::slice::from_ref(&k1))], policy())
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .x5c_sha256[0];
+        let e = refused(&[
+            from_jwks("a", std::slice::from_ref(&k1)),
+            pinned("b", &[&hex::encode(cert1)]),
+        ]);
+        assert!(
+            e.starts_with("[[agents]] `b`: a tls_client_cert_sha256 value is also listed by `a`"),
+            "{e}"
+        );
+        // An agent and a PEP may share one: different lists.
+        let rules = ClientRules::from_config(&tls_config());
+        rules
+            .check(
+                &[from_jwks("a", std::slice::from_ref(&k1))],
+                &[from_jwks("a-pep", std::slice::from_ref(&k1))],
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        // The TOML key parses, defaults to false, and is not written when false.
+        let cfg = crate::config::Config::from_toml(
+            "[[agents]]\nid = \"coder\"\njwks_url = \"https://keys.example/a\"\n\
+             tls_client_cert_from_jwks = true\n",
+        )
+        .unwrap();
+        assert!(cfg.agents[0].tls_client_cert_from_jwks);
+        let cfg = crate::config::Config::from_toml(
+            "[[agents]]\nid = \"coder\"\njwks_url = \"https://keys.example/a\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.agents[0].tls_client_cert_from_jwks);
+        assert!(!serde_json::to_string(&cfg.agents[0])
+            .unwrap()
+            .contains("tls_client_cert_from_jwks"));
+        assert!(crate::config::Config::from_toml(
+            "[[agents]]\nid = \"coder\"\njwks_url = \"https://keys.example/a\"\n\
+             tls_client_cert_from_jwks = \"yes\"\n",
+        )
+        .is_err());
+    }
+
+    /// A config whose listener asks for client certificates.
+    fn tls_config() -> crate::config::Config {
+        let mut config = crate::config::Config::default();
+        config.server.public_url = Some("https://localhost:8443".into());
+        config.server.tls = Some(crate::config::ServerTlsSection {
+            cert_pem_path: "c".into(),
+            key_pem_path: "k".into(),
+            client_certificates: crate::config::ClientCertificates::Optional,
+        });
+        config
+    }
+
+    /// Without a listener that takes client certificates the setting is refused, as pins are.
+    #[test]
+    fn tls_client_cert_from_jwks_needs_a_listener_that_asks_for_certificates() {
+        let (_, k) = x5c_key("k", |_| {});
+        let off = ClientRules::from_config(&crate::config::Config::default());
+        let url = AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks_url("coder", "https://keys.example/a")
+        };
+        for agents in [
+            vec![from_jwks("coder", std::slice::from_ref(&k))],
+            vec![url],
+        ] {
+            let e = off
+                .check(&agents, &[], OffsetDateTime::now_utc())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                e.starts_with("[[agents]] `coder`: tls_client_cert_from_jwks needs [server.tls]"),
+                "{e}"
+            );
+            ClientRules::from_config(&tls_config())
+                .check(&agents, &[], OffsetDateTime::now_utc())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_certificate_in_jwks_authenticates_its_client() {
+        let (cert, k1) = x5c_key("k1", |_| {});
+        let (next, k2) = x5c_key("k2", |_| {});
+        let (expired, k3) = x5c_key("k3", |p| {
+            p.not_after = now() - time::Duration::hours(1);
+        });
+        let (server_only, k4) = x5c_key("k4", |p| {
+            p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        });
+        let (stranger, _) = x5c_key("x", |_| {});
+        let (pin_cert, pin_hex) = client_cert();
+        let c = Clients::agents(
+            &[
+                from_jwks("coder", &[k1.clone(), k2, k3.clone(), k4]),
+                // Its keys carry x5c, but the setting is off.
+                AgentConfig::with_jwks("planner", jwks(&[k3])),
+                pinned("reviewer", &[&pin_hex]),
+            ],
+            policy(),
+        )
+        .unwrap();
+        let h = HeaderMap::new();
+        let none = FetchedKey::none();
+        let auth = |id: &str, crt: &ClientCertificate| {
+            c.authenticate_with(&h, Some(id), None, None, &none, Some(crt), now())
+        };
+        // Either registered certificate authenticates: a rotation.
+        for crt in [&cert, &next] {
+            let a = auth("coder", crt).unwrap();
+            assert_eq!(a.id(), "coder");
+            assert_eq!(a.method(), ClientMethod::SelfSignedTls);
+            assert_eq!(
+                a.client_cert_audit(),
+                Some(json!({"x5t#S256": crt.x5t_s256(), "source": "tls", "x5c": "jwks"}))
+            );
+            assert!(a.replay.is_none());
+        }
+        // A pinned certificate's record is as before: no `x5c` member.
+        assert_eq!(
+            auth("reviewer", &pin_cert).unwrap().client_cert_audit(),
+            Some(json!({"x5t#S256": pin_cert.x5t_s256(), "source": "tls"}))
+        );
+        // Every refusal is the one answer (SR-110): a certificate no key registers, an expired
+        // or a server-only one that a key registers, the certificate of another entry, a key's
+        // certificate while the setting is off, an unknown id.
+        let reference = auth("coder", &stranger).unwrap_err();
+        for refused in [
+            auth("coder", &expired),
+            auth("coder", &server_only),
+            auth("coder", &pin_cert),
+            auth("reviewer", &cert),
+            auth("planner", &expired),
+            auth("nobody", &cert),
+        ] {
+            let e = refused.unwrap_err();
+            assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(e.description, Some("client_authentication_failed"));
+            assert_eq!(e.detail, reference.detail);
+            assert_eq!(e.code, reference.code);
+        }
+        // The thumbprint alone is not enough: the bytes must be the x5c's. (A different
+        // certificate with the same SHA-256 cannot be made; the check is the DER compare.)
+        let coder = c.find("coder").unwrap();
+        assert!(coder.keys[0].x5c.as_ref().unwrap().is(&cert));
+        assert!(!coder.keys[0].x5c.as_ref().unwrap().is(&next));
+        // A body secret or an assertion decides instead of the certificate.
+        assert_eq!(
+            code(c.authenticate_with(
+                &h,
+                Some("coder"),
+                Some("x"),
+                None,
+                &none,
+                Some(&cert),
+                now()
+            )),
+            "client_authentication_failed"
+        );
+        // The key with x5c still verifies assertions: it is a key of the entry.
+        assert!(coder.keys.iter().all(|k| k.alg == Algorithm::ES256));
+    }
+
+    /// For an entry with `jwks_url`, the certificate is decided by what
+    /// [`Clients::fetch_certificate`] found; without that lookup it is refused (fail closed).
+    #[test]
+    fn a_certificate_in_a_fetched_set_is_decided_by_the_lookup() {
+        let (cert, k1) = x5c_key("k1", |_| {});
+        let (expired, _) = x5c_key("k3", |p| {
+            p.not_after = now() - time::Duration::hours(1);
+        });
+        let url = AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks_url("coder", "https://keys.example/a")
+        };
+        let url_off = AgentConfig::with_jwks_url("planner", "https://keys.example/b");
+        let c = Clients::agents(
+            &[url.clone(), url_off, from_jwks("reviewer", &[k1])],
+            policy(),
+        )
+        .unwrap();
+        let coder = c.find("coder").unwrap();
+        let cache = coder.remote.clone().unwrap();
+        let planner_cache = c.find("planner").unwrap().remote.clone().unwrap();
+        let h = HeaderMap::new();
+        let with =
+            |client: &str, cache: &Arc<JwksCache<ClientKey>>, crt: &ClientCertificate, outcome| {
+                FetchedKey {
+                    assertion: None,
+                    certs: vec![FetchedCert {
+                        client: client.into(),
+                        cache: Arc::clone(cache),
+                        sha256: *crt.sha256(),
+                        outcome,
+                    }],
+                }
+            };
+        let auth = |id: &str, f: &FetchedKey, crt: &ClientCertificate| {
+            c.authenticate_with(&h, Some(id), None, None, f, Some(crt), now())
+        };
+        // Not looked up: refused.
+        assert_eq!(
+            code(auth("coder", &FetchedKey::none(), &expired)),
+            "client_authentication_failed"
+        );
+        // Found: accepted, and the record says where.
+        let (fresh, _) = x5c_key("k9", |_| {});
+        let found = with("coder", &cache, &fresh, Ok(()));
+        let a = auth("coder", &found, &fresh).unwrap();
+        assert_eq!(a.method(), ClientMethod::SelfSignedTls);
+        assert_eq!(
+            a.client_cert_audit(),
+            Some(json!({"x5t#S256": fresh.x5t_s256(), "source": "tls", "x5c": "jwks_url"}))
+        );
+        // Found, but for another certificate, another entry or another cache: refused.
+        assert_eq!(
+            code(auth("coder", &found, &cert)),
+            "client_authentication_failed"
+        );
+        assert_eq!(
+            code(auth(
+                "coder",
+                &with("coder", &planner_cache, &fresh, Ok(())),
+                &fresh
+            )),
+            "client_authentication_failed"
+        );
+        assert_eq!(
+            code(auth(
+                "planner",
+                &with("planner", &planner_cache, &fresh, Ok(())),
+                &fresh
+            )),
+            "client_authentication_failed"
+        );
+        // Not found, or the set unavailable: refused.
+        for why in ["x5c_mismatch", "jwks_unavailable"] {
+            assert_eq!(
+                code(auth(
+                    "coder",
+                    &with("coder", &cache, &fresh, Err(why)),
+                    &fresh
+                )),
+                "client_authentication_failed"
+            );
+        }
+        // Found, but expired: the dates are checked as for a pin.
+        assert_eq!(
+            code(auth(
+                "coder",
+                &with("coder", &cache, &expired, Ok(())),
+                &expired
+            )),
+            "client_authentication_failed"
+        );
+        // Found, but the config gives the certificate to another entry: refused.
+        assert_eq!(
+            code(auth("coder", &with("coder", &cache, &cert, Ok(())), &cert)),
+            "client_authentication_failed"
+        );
+        // That entry itself is fine.
+        assert!(auth("reviewer", &FetchedKey::none(), &cert).is_ok());
+    }
+
+    /// The lookup goes through the entry's cache, so it fetches nothing for a request without
+    /// a certificate, for an entry without the setting, or twice for one id.
+    #[tokio::test]
+    async fn fetch_certificate_only_looks_where_it_may() {
+        let (cert, _) = x5c_key("k1", |_| {});
+        let c = Clients::agents(
+            &[
+                // Loopback, port 9: nothing answers, the lookup fails at once.
+                AgentConfig {
+                    tls_client_cert_from_jwks: true,
+                    ..AgentConfig::with_jwks_url("coder", "http://127.0.0.1:9/jwks")
+                },
+                AgentConfig::with_jwks_url("planner", "http://127.0.0.1:9/jwks"),
+            ],
+            policy(),
+        )
+        .unwrap();
+        assert!(c.fetches_certificates_of("coder"));
+        assert!(!c.fetches_certificates_of("planner"));
+        assert!(!c.fetches_certificates_of("nobody"));
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(&mut f, &["coder"], None, now()).await;
+        assert!(f.certs.is_empty());
+        c.fetch_certificate(&mut f, &["planner", "nobody"], Some(&cert), now())
+            .await;
+        assert!(f.certs.is_empty());
+        c.fetch_certificate(&mut f, &["coder", "coder"], Some(&cert), now())
+            .await;
+        assert_eq!(f.certs.len(), 1);
+        assert_eq!(f.certs[0].outcome, Err("jwks_unavailable"));
+        // Asked again with the same certificate: nothing new.
+        c.fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
+        assert_eq!(f.certs.len(), 1);
+    }
+
+    /// A certificate that is not usable is never looked up, and one request makes at most
+    /// `MAX_CERTIFICATE_LOOKUPS` lookups: the others are refused without one.
+    #[tokio::test]
+    async fn fetch_certificate_is_bounded() {
+        let entry = |id: &str| AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks_url(id, format!("http://127.0.0.1:9/{id}"))
+        };
+        let c = Clients::agents(&[entry("a"), entry("b"), entry("c")], policy()).unwrap();
+        let (expired, _) = x5c_key("k1", |p| {
+            p.not_before = now() - time::Duration::days(2);
+            p.not_after = now() - time::Duration::days(1);
+        });
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(&mut f, &["a", "b", "c"], Some(&expired), now())
+            .await;
+        let outcomes: Vec<_> = f.certs.iter().map(|c| c.outcome).collect();
+        assert_eq!(outcomes, [Err("certificate_expired"); 3]);
+        // No lookup was made, so none failed: nothing started a backoff either.
+        let (cert, _) = x5c_key("k1", |_| {});
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(&mut f, &["a", "b", "c"], Some(&cert), now())
+            .await;
+        let outcomes: Vec<_> = f.certs.iter().map(|c| c.outcome).collect();
+        assert_eq!(MAX_CERTIFICATE_LOOKUPS, 2);
+        assert_eq!(
+            outcomes,
+            [
+                Err("jwks_unavailable"),
+                Err("jwks_unavailable"),
+                Err("too_many_certificate_lookups")
+            ]
+        );
+        // The check refuses the third with the one answer.
+        let refused = c.authenticate_with(
+            &HeaderMap::new(),
+            Some("c"),
+            None,
+            None,
+            &f,
+            Some(&cert),
+            now(),
+        );
+        assert_eq!(code(refused), "client_authentication_failed");
+    }
+
+    /// Two entries that read their certificates from one key set are refused, also when the
+    /// URLs differ only in how they are written; without the setting on both they are not.
+    #[test]
+    fn one_key_set_url_per_certificate_entry() {
+        let entry = |id: &str, url: &str, on: bool| AgentConfig {
+            tls_client_cert_from_jwks: on,
+            ..AgentConfig::with_jwks_url(id, url)
+        };
+        let e = Clients::agents(
+            &[
+                entry("a", "https://keys.example/a/jwks.json", true),
+                entry("b", "HTTPS://Keys.Example:443/a/./x/../jwks.json#k", true),
+            ],
+            policy(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            e,
+            "[[agents]] `b`: its jwks_url is also the jwks_url of `a`, and both have \
+             tls_client_cert_from_jwks; use one key set per entry"
+        );
+        for (on_a, on_b) in [(true, false), (false, true), (false, false)] {
+            Clients::agents(
+                &[
+                    entry("a", "https://keys.example/jwks.json", on_a),
+                    entry("b", "https://keys.example/jwks.json", on_b),
+                ],
+                policy(),
+            )
+            .unwrap();
+        }
+        Clients::agents(
+            &[
+                entry("a", "https://keys.example/a.json", true),
+                entry("b", "https://keys.example/b.json", true),
+            ],
+            policy(),
+        )
+        .unwrap();
+    }
+
+    /// With the setting, `jwks_ttl_seconds` is at most a day.
+    #[test]
+    fn the_key_set_ttl_of_a_certificate_entry_is_bounded() {
+        let entry = |ttl: u64, on: bool| AgentConfig {
+            tls_client_cert_from_jwks: on,
+            jwks_ttl_seconds: Some(ttl),
+            ..AgentConfig::with_jwks_url("a", "https://keys.example/jwks.json")
+        };
+        Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS, true)], policy()).unwrap();
+        Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS + 1, false)], policy()).unwrap();
+        let e = Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS + 1, true)], policy())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("[[agents]] `a`: jwks_ttl_seconds may be at most 86400 (one day)"),
+            "{e}"
+        );
+    }
+
+    /// The certificate path is taken only for a client id and a certificate with nothing else.
+    #[test]
+    fn the_certificate_client_is_the_one_authenticate_would_use() {
+        let (cert, _) = client_cert();
+        let h = HeaderMap::new();
+        assert_eq!(
+            certificate_client(&h, Some("coder"), None, None, Some(&cert)),
+            Some("coder")
+        );
+        assert_eq!(
+            certificate_client(&h, Some("coder"), None, None, None),
+            None
+        );
+        assert_eq!(certificate_client(&h, None, None, None, Some(&cert)), None);
+        assert_eq!(
+            certificate_client(&h, Some("coder"), Some("s"), None, Some(&cert)),
+            None
+        );
+        assert_eq!(
+            certificate_client(&h, Some("coder"), None, Some("a.b.c"), Some(&cert)),
+            None
+        );
+        assert_eq!(
+            certificate_client(&basic("coder", "s"), Some("coder"), None, None, Some(&cert)),
+            None
+        );
+        let mut bad = HeaderMap::new();
+        bad.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic !!!"));
+        assert_eq!(
+            certificate_client(&bad, Some("coder"), None, None, Some(&cert)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_list_digest_and_the_changes_cover_tls_client_cert_from_jwks() {
+        let built = |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap();
+        let sha256 = |list: &[AgentConfig]| list_sha256(list, &built(list));
+        let changed = |old: &[AgentConfig], new: &[AgentConfig]| {
+            entry_changes((old, &built(old)), (new, &built(new))).changed
+        };
+        let digest = |rows: Value| hex::encode(Sha256::digest(rows.to_string().as_bytes()));
+        let (c1, k1) = x5c_key("k1", |_| {});
+        let (_, k2) = x5c_key("k2", |_| {});
+        let off = AgentConfig::with_jwks("coder", jwks(std::slice::from_ref(&k1)));
+        let on = from_jwks("coder", std::slice::from_ref(&k1));
+        // Off: the row of before, the keys' RFC 7638 thumbprints (which leave x5c out).
+        assert_eq!(
+            sha256(std::slice::from_ref(&off)),
+            digest(json!([["coder", null, [jwk_thumbprint(&k1)]]]))
+        );
+        assert_eq!(
+            sha256(std::slice::from_ref(&on)),
+            digest(json!([[
+                "coder", null, [jwk_thumbprint(&k1)],
+                {"tls_client_cert_from_jwks": true, "x5c_sha256": [hex::encode(c1.sha256())]}
+            ]]))
+        );
+        assert_eq!(
+            changed(std::slice::from_ref(&off), std::slice::from_ref(&on)),
+            ["coder"]
+        );
+        // Another certificate in the set is a change, in the digest too.
+        let on2 = from_jwks("coder", &[k1.clone(), k2.clone()]);
+        assert_eq!(
+            changed(std::slice::from_ref(&on), std::slice::from_ref(&on2)),
+            ["coder"]
+        );
+        assert_ne!(
+            sha256(std::slice::from_ref(&on)),
+            sha256(std::slice::from_ref(&on2))
+        );
+        // jwks_url: only the flag, the certificates change without a reload.
+        let url = AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks_url("coder", "https://keys.example/a")
+        };
+        assert_eq!(
+            sha256(std::slice::from_ref(&url)),
+            digest(json!([[
+                "coder", null, [], "https://keys.example/a", 300, null, null,
+                {"tls_client_cert_from_jwks": true}
+            ]]))
+        );
+        let url_off = AgentConfig::with_jwks_url("coder", "https://keys.example/a");
+        assert_eq!(
+            changed(std::slice::from_ref(&url_off), std::slice::from_ref(&url)),
+            ["coder"]
+        );
+        assert!(changed(std::slice::from_ref(&url), std::slice::from_ref(&url)).is_empty());
     }
 
     fn uri(s: &str) -> rcgen::SanType {
@@ -4276,6 +5408,7 @@ mod tests {
                     tls_client_crl_issuer_pem_path: None,
                     tls_client_crl_stale: None,
                     tls_client_crl_missing: None,
+                    tls_client_cert_from_jwks: false,
                 },
             ],
             policy(),

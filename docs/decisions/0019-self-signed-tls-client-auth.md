@@ -120,3 +120,7 @@ The decision above stands. The Python and TypeScript SDKs can now present a clie
 ### Update 2026-11-24: forwarded certificates
 
 The decision above stands. The option "a certificate forwarded in a header" is now done, behind its own fences: `[server.forwarded_client_cert]` reads `Client-Cert` and `Client-Cert-Chain` (RFC 9440) on a listener of its own, from listed peer addresses only, and every other listener refuses those headers while it is set ([ADR-0021](0021-forwarded-client-certificates.md)). Without that section the headers are never read, as decided here. Pins now need `[server.tls] client_certificates = "optional"` or that section. Audit records of such requests say `"source": "forwarded"`.
+
+### Update 2026-11-29: certificates in a client's JWK Set
+
+The decision above stands. `x5c` in JWK Sets is now done, as an opt-in per entry: with `tls_client_cert_from_jwks = true` the first certificate of a key's `x5c` in the entry's `jwks` or `jwks_url` authenticates the client, by the checks decided here and with the same one answer ([ADR-0026](0026-x5c-in-client-jwks.md)). Without that setting `x5c` is not read. CRL and OCSP for pinned certificates are still not done.

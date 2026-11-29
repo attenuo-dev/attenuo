@@ -97,6 +97,7 @@
   - [ADR-0023: Server certificate reload](decisions/0023-server-certificate-reload.md)
   - [ADR-0024: CRL files for client certificates](decisions/0024-client-certificate-crls.md)
   - [ADR-0025: ID-JAG bound to a TLS client certificate](decisions/0025-id-jag-certificate-binding.md)
+  - [ADR-0026: TLS client certificates in a client's JWK Set](decisions/0026-x5c-in-client-jwks.md)
 
 # Research
 
