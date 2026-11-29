@@ -461,7 +461,78 @@ Notes:
 
 The audit log's hash chain does not depend on the issuer key, but its signed checkpoints and prune anchors do. Each one names the `kid` that signed it, and `audit verify` checks it against the JWKS. So a rotation keeps `audit verify` passing as long as every key that signed a checkpoint or anchor you keep stays in `previous_key_paths`. A reload refuses to drop such a key unless asked. Old leases stay in the database but belong to tokens that no longer verify.
 
-The PEM is the most sensitive file attenuo owns. Whoever has it can mint any token for any user. Back it up apart from the database, with the same care as any signing key.
+The PEM is the most sensitive file attenuo owns. Whoever has it can mint any token for any user. Back it up apart from the database, with the same care as any signing key. To keep it off the host altogether, see the next section.
+
+## Holding the signing key outside the host
+
+With `[issuer.vault]` the issuer key is an Ed25519 key in the Transit secrets engine of HashiCorp Vault, and attenuo asks Vault for every signature: each token, the originating-user block, each approval token, each audit checkpoint and each prune anchor ([ADR-0035](../decisions/0035-external-signer.md), [config](../reference/config.md#issuervault)). The private key never reaches the attenuo host, so a stolen disk, backup, image or core dump holds no signing key, and revoking Vault's token for attenuo ends its ability to sign at once. Tokens and checkpoints look exactly as they do with a key file, so the SDKs, third-party verifiers and `attenuo audit verify` need no change.
+
+attenuo checks every signature Vault returns against the key's public key before it uses it. A signature that does not verify is refused and counted, never issued.
+
+### Set it up
+
+1. Create the key in Vault: `vault secrets enable transit` (once), then `vault write -f transit/keys/attenuo-issuer type=ed25519`. Leave it not exportable.
+2. Give attenuo a policy that can only read the key and sign with it:
+
+   ```hcl
+   path "transit/keys/attenuo-issuer" { capabilities = ["read"] }
+   path "transit/sign/attenuo-issuer" { capabilities = ["update"] }
+   ```
+
+3. Get attenuo a Vault token with that policy. The simplest secure way is a Vault Agent next to the server (a sidecar in Kubernetes) that logs in with the Kubernetes or AppRole method, renews the token and writes it to a file sink. attenuo reads that file and never writes it. When Vault refuses the token, attenuo reads the file again and tries once more, so the agent can replace the token without a restart. Make the file readable by attenuo's account only; a file open to other accounts refuses to start.
+4. Configure the server. Remove `private_key_pem_path` (both together refuse to start):
+
+   ```toml
+   [issuer.vault]
+   address    = "https://vault.internal.example:8200"
+   key        = "attenuo-issuer"
+   token_path = "/vault/secrets/token"
+   ca_pem_path = "/etc/attenuo/vault-ca.pem"   # the CA of your Vault's certificate
+   ```
+
+   `token_env = "VAULT_TOKEN"` works in place of `token_path`, but then a new token takes a restart. The token is never written in the config file.
+5. Start the server. At start it reads the key, signs a fixed self-test message twice and checks both signatures, and logs the backend, the key, the signing version and the `kid`. Anything wrong (Vault unreachable, the token refused, the key not `ed25519`, the self-test failing) stops it with a message that says which.
+
+`address` must be `https://`, or `http://` to a loopback host only (a Vault Agent listener on the same host, with its own cache or proxy). With `ca_pem_path`, only the CAs in that file are trusted for Vault, not the public web PKI roots; set it whenever your Vault uses a private CA, and prefer it even when it does not. Redirects are not followed.
+
+Do not list `signature` in the Transit mount's `audit_non_hmac_response_keys`. One signature, made once at start, keys the DPoP nonces and the subject digests, and Vault's audit log would then hold it in clear.
+
+### Moving from a key file
+
+1. Create the Vault key as above. It is a new key with a new `kid`.
+2. In the config, remove `private_key_pem_path`, add `[issuer.vault]`, and put the old key's public file in `previous_key_paths`, so live tokens and the audit checkpoints it signed keep verifying.
+3. Restart, or run `attenuo admin key reload`. The reload's usual checks apply (`keys_reload_drops_current`). With replicas or cached JWKS, publish the Vault key first, as in [rotation with replicas](#rotation-with-replicas-or-cached-jwks): add its public key to `previous_key_paths` on every replica while they still sign with the file, reload them all, and only then switch. `vault read transit/keys/attenuo-issuer` shows the public key as standard base64 of the 32 raw bytes; turn it into a PEM file with `(printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "$B64" | base64 -d) | openssl pkey -pubin -inform DER -out vault-v1.pub`.
+4. Destroy the old private key once the overlap has passed, and keep its public file.
+
+The DPoP nonces and subject digests change with the key, as for any key change, and only at a restart.
+
+### Rotating a Vault key
+
+Every version of the Transit key that Vault lists is a verifying key in the JWKS. The signing version is the newest one unless `key_version` pins one.
+
+1. `vault write -f transit/keys/attenuo-issuer/rotate`.
+2. `attenuo admin key reload`. The reload reads the versions again, runs the self-test and swaps the keys in one step. Without `key_version` the new version signs from now on; the old versions stay trusted because Vault still lists them.
+3. To retire an old version, raise the key's minimum versions in Vault and trim it, then reload. The reload refuses while the audit log still holds a checkpoint or anchor that version signed (`keys_reload_drops_audit_key`), as for a key file.
+
+With replicas, pin `key_version` to the old version first, rotate in Vault, reload every replica (each now trusts the new version), wait for JWKS caches, then remove the pin and reload again. A reload that cannot reach or use Vault is refused with `422 keys_signer_failed` and keeps the keys in force. A reload also picks up a new token file and a new CA file.
+
+### When Vault is down
+
+attenuo fails closed:
+
+- A request that needs a new token (`POST /token`, the IdP intake, `POST /admin/root-token`) answers `503` with code `signer_unavailable`. No token is half issued.
+- Tool calls with tokens already issued go on, because verifying needs only the public key, until the audit log reaches its next checkpoint (every `[audit] checkpoint_every` entries). That append fails and rolls back, and decisions are refused (`audit_error`) until Vault answers again. So the log never runs more than `checkpoint_every` entries past its last signed checkpoint.
+- A granted approval is shown without its `approval_token` until the token can be signed.
+
+Each request to Vault has `timeout_ms` (default 1000) and is tried up to `max_attempts` times (default 2) when Vault cannot be reached, times out or answers `429` or `5xx`. A root mint makes two signatures and an exchange one, so plan for that many round trips to Vault on each. An audit checkpoint is signed inside the writer's transaction, so a slow Vault slows every append at the boundary.
+
+Watch `signer_requests_total{result}` (alert on anything but `ok`; `bad_signature` means Vault, or the path to it, answered with a signature that is not of the key) and `signer_request_duration_seconds`. Vault's own audit log has one entry per signature, which you can reconcile with attenuo's tokens and checkpoints.
+
+### What this does not protect
+
+Whoever controls the attenuo host, or holds its Vault token, can still ask Vault to sign anything while the token works: tokens for any user, approval tokens, checkpoints over a rewritten log. What changes is that this stops when you revoke the token or its policy, and that every such signature is in Vault's audit log. The Vault token, and the DPoP nonce and subject digest secrets, are still on the host. Whoever can rotate or replace the Transit key in Vault can put a key of their choosing in the JWKS at the next reload, so give write access to `transit/keys/attenuo-issuer` to as few people as you can. Vault also becomes part of what must be up for attenuo to issue tokens.
+
+Only Vault Transit with an Ed25519 key is supported in this release. Vault login methods other than a token, cloud KMS services, PKCS#11 and ES256 are not; see the follow-ups in [ADR-0035](../decisions/0035-external-signer.md#not-done-here-follow-ups).
 
 ## SQLite file: placement and backup
 
