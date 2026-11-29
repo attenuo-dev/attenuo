@@ -1,0 +1,458 @@
+//! Upstream credentials (ADR-0030): a static secret the proxy adds to every request it sends to
+//! one upstream, so the agent holds only its attenuo token and never the upstream's
+//! credential.
+//!
+//! The configuration ([`CredentialConfig`], `[upstreams.credential]` in the server's file)
+//! names where the secret is, never the secret itself: an environment variable
+//! (`secret_env`) or a file (`secret_path`). The server reads it once at start and hands the
+//! proxy an [`UpstreamCredential`] per upstream ([`UpstreamCredentials`],
+//! [`crate::ProxyConfig::credentials`]).
+//!
+//! What the proxy does with it ([`crate::proxy`]):
+//!
+//! - it sets the header on every request it sends to that upstream, last, replacing any value
+//!   of the same name. The agent's own headers are not forwarded except `Accept`,
+//!   `Content-Type` and `Last-Event-ID`, which [`RESERVED_HEADERS`] keeps out of reach, and
+//!   the agent's `Authorization` never is. So nothing the agent sends can take the
+//!   credential's place or travel next to it;
+//! - a denied call is answered by the proxy and sends nothing upstream;
+//! - redirects are never followed ([`crate::proxy`]'s client), so the credential goes only to
+//!   the configured URL;
+//! - the value is never logged, recorded or shown: [`UpstreamCredential`]'s `Debug` prints
+//!   `[redacted]`, the header value is marked sensitive, and an audit record names only the
+//!   credential's kind ([`attenuo_core::DecisionRecord::upstream_credential`]).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use axum::http::{HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
+
+/// The longest secret accepted, in bytes. Far more than any API token; a bound so a wrong
+/// file cannot become a megabyte header.
+pub const MAX_SECRET_BYTES: usize = 4096;
+
+/// Header names a credential may not use (compared in lowercase): the ones the proxy sets or
+/// forwards itself and MCP's own (`Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Session-Id`,
+/// `Mcp-Protocol-Version`, `traceparent`, `tracestate`), the ones HTTP itself owns
+/// (`Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers), `DPoP` (a proof
+/// is made per request, a static one is no proof) and `Proxy-Authorization`, which is for a
+/// forward proxy, not the upstream. Every `X-Attenuo-*` name is refused too.
+pub const RESERVED_HEADERS: &[&str] = &[
+    "accept",
+    "connection",
+    "content-length",
+    "content-type",
+    "dpop",
+    "host",
+    "keep-alive",
+    "last-event-id",
+    "mcp-protocol-version",
+    "mcp-session-id",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "traceparent",
+    "tracestate",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// How the secret is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// `Authorization: Bearer <secret>` (RFC 6750).
+    Bearer,
+    /// `<header>: <secret>`, the header named by [`CredentialConfig::header`], for an API key
+    /// header such as `X-Api-Key`, or an `Authorization` value in another scheme.
+    Header,
+}
+
+impl CredentialKind {
+    /// The kind as the configuration and the audit record write it: `bearer` or `header`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialKind::Bearer => "bearer",
+            CredentialKind::Header => "header",
+        }
+    }
+}
+
+impl std::fmt::Display for CredentialKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `[upstreams.credential]`: where the secret of one upstream is and how it is sent. Holds no
+/// secret, so it can be serialized, compared and printed like the rest of the configuration.
+/// Exactly one of `secret_env` and `secret_path` must be set; the server checks the rest at
+/// start (`Config::check_upstream_credentials`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialConfig {
+    /// `bearer` or `header`.
+    pub kind: CredentialKind,
+    /// For `kind = "header"`: the header name. Not for `bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The environment variable that holds the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
+    /// The file that holds the secret (one trailing newline is dropped). On Unix it must not
+    /// be open to others, as the TLS private key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_path: Option<PathBuf>,
+    /// Send the credential to a plain `http://` upstream whose host is not loopback. Default
+    /// `false`: such an upstream refuses to start, because the secret would cross the network
+    /// in cleartext.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
+}
+
+impl CredentialConfig {
+    /// A credential of `kind` with no source and no header set yet.
+    pub fn new(kind: CredentialKind) -> Self {
+        Self {
+            kind,
+            header: None,
+            secret_env: None,
+            secret_path: None,
+            allow_insecure_http: false,
+        }
+    }
+
+    /// Read the secret from the environment variable `name`.
+    pub fn with_secret_env(mut self, name: impl Into<String>) -> Self {
+        self.secret_env = Some(name.into());
+        self
+    }
+
+    /// Read the secret from the file at `path`.
+    pub fn with_secret_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.secret_path = Some(path.into());
+        self
+    }
+
+    /// Send the secret in the header `name` (for [`CredentialKind::Header`]).
+    pub fn with_header(mut self, name: impl Into<String>) -> Self {
+        self.header = Some(name.into());
+        self
+    }
+}
+
+/// Why a secret or a header name cannot be used. The text never holds the secret or any part
+/// of it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialError {
+    /// The secret has no bytes (after one trailing newline is dropped).
+    #[error("the secret is empty")]
+    Empty,
+    /// The secret is longer than [`MAX_SECRET_BYTES`].
+    #[error("the secret is longer than {MAX_SECRET_BYTES} bytes")]
+    TooLong,
+    /// The secret holds a byte that cannot be sent in a header value as it is.
+    #[error(
+        "the secret holds a byte that is not printable ASCII (a control character, a second \
+         line or a non-ASCII character)"
+    )]
+    InvalidByte,
+    /// The secret starts or ends with a space, or a bearer secret holds one.
+    #[error("the secret starts or ends with a space, or a bearer secret holds a space")]
+    Space,
+    /// The header name is not a valid HTTP header name.
+    #[error("{0:?} is not a valid header name")]
+    InvalidHeaderName(String),
+    /// The header name is one the proxy or HTTP owns ([`RESERVED_HEADERS`], `X-Attenuo-*`).
+    #[error(
+        "the header {0:?} is set by the proxy or by HTTP itself and cannot carry a credential"
+    )]
+    ReservedHeader(String),
+}
+
+/// The header name `name` checked for a credential: valid, and not reserved
+/// ([`RESERVED_HEADERS`], `X-Attenuo-*`).
+///
+/// # Errors
+///
+/// [`CredentialError::InvalidHeaderName`] or [`CredentialError::ReservedHeader`].
+pub fn credential_header(name: &str) -> Result<HeaderName, CredentialError> {
+    let parsed = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| CredentialError::InvalidHeaderName(name.to_owned()))?;
+    let lower = parsed.as_str();
+    if RESERVED_HEADERS.contains(&lower) || lower.starts_with("x-attenuo-") {
+        return Err(CredentialError::ReservedHeader(name.to_owned()));
+    }
+    Ok(parsed)
+}
+
+/// A credential ready to send: the header, its value, and the upstream URL it was configured
+/// for. The proxy adds it only to requests for that exact URL. `Debug` never prints the value.
+#[derive(Clone)]
+pub struct UpstreamCredential {
+    kind: CredentialKind,
+    header: HeaderName,
+    value: HeaderValue,
+    url: String,
+}
+
+impl UpstreamCredential {
+    /// A credential of `kind` holding `secret`, for the upstream at `url`. `header` is the
+    /// header for [`CredentialKind::Header`]; a bearer goes in `Authorization` whatever it is.
+    ///
+    /// The secret must be 1 to [`MAX_SECRET_BYTES`] bytes of printable ASCII (space to `~`),
+    /// with no space at either end, and no space at all for a bearer. The header value is
+    /// marked sensitive, so HTTP/2 never puts it in a compression table and `Debug` of the
+    /// value hides it.
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialError`]: an empty, too long or unprintable secret, a space where none may be,
+    /// or a header name [`credential_header`] refuses.
+    pub fn new(
+        kind: CredentialKind,
+        header: Option<&str>,
+        secret: &str,
+        url: impl Into<String>,
+    ) -> Result<Self, CredentialError> {
+        check_secret(kind, secret)?;
+        let header = match kind {
+            CredentialKind::Bearer => axum::http::header::AUTHORIZATION,
+            CredentialKind::Header => credential_header(header.unwrap_or_default())?,
+        };
+        let mut value = match kind {
+            CredentialKind::Bearer => {
+                // A copy of the secret, zeroed when it is dropped here.
+                let mut text = zeroize::Zeroizing::new(String::with_capacity(7 + secret.len()));
+                text.push_str("Bearer ");
+                text.push_str(secret);
+                HeaderValue::from_str(&text)
+            }
+            CredentialKind::Header => HeaderValue::from_str(secret),
+        }
+        .map_err(|_| CredentialError::InvalidByte)?;
+        value.set_sensitive(true);
+        Ok(Self {
+            kind,
+            header,
+            value,
+            url: url.into(),
+        })
+    }
+
+    /// `bearer` or `header`.
+    pub fn kind(&self) -> CredentialKind {
+        self.kind
+    }
+
+    /// The header the value goes in (`authorization` for a bearer).
+    pub fn header(&self) -> &HeaderName {
+        &self.header
+    }
+
+    /// The upstream URL the credential is for.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The value, for the request to the upstream only.
+    pub(crate) fn value(&self) -> &HeaderValue {
+        &self.value
+    }
+}
+
+impl std::fmt::Debug for UpstreamCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamCredential")
+            .field("kind", &self.kind)
+            .field("header", &self.header)
+            .field("url", &self.url)
+            .field("value", &"[redacted]")
+            .finish()
+    }
+}
+
+impl PartialEq for UpstreamCredential {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.header == other.header
+            && self.url == other.url
+            && self.value.as_bytes() == other.value.as_bytes()
+    }
+}
+
+impl Eq for UpstreamCredential {}
+
+/// The credentials of the upstreams, by upstream name ([`crate::ProxyConfig::credentials`]).
+/// `Debug` lists names, kinds, headers and URLs, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamCredentials(BTreeMap<String, UpstreamCredential>);
+
+impl UpstreamCredentials {
+    /// No credentials.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the credential of the upstream named `name`, replacing any it had.
+    pub fn insert(&mut self, name: impl Into<String>, credential: UpstreamCredential) {
+        self.0.insert(name.into(), credential);
+    }
+
+    /// The credential of the upstream named `name`.
+    pub fn get(&self, name: &str) -> Option<&UpstreamCredential> {
+        self.0.get(name)
+    }
+
+    /// How many upstreams have a credential.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// No upstream has a credential.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn check_secret(kind: CredentialKind, secret: &str) -> Result<(), CredentialError> {
+    let bytes = secret.as_bytes();
+    if bytes.is_empty() {
+        return Err(CredentialError::Empty);
+    }
+    if bytes.len() > MAX_SECRET_BYTES {
+        return Err(CredentialError::TooLong);
+    }
+    if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return Err(CredentialError::InvalidByte);
+    }
+    let space_at_end = bytes.first() == Some(&b' ') || bytes.last() == Some(&b' ');
+    if space_at_end || (kind == CredentialKind::Bearer && bytes.contains(&b' ')) {
+        return Err(CredentialError::Space);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "ghp_s3cr3t-VALUE.0123456789";
+
+    #[test]
+    fn a_bearer_goes_in_authorization_and_is_sensitive() {
+        let c =
+            UpstreamCredential::new(CredentialKind::Bearer, None, SECRET, "https://u/mcp").unwrap();
+        assert_eq!(c.header(), &axum::http::header::AUTHORIZATION);
+        assert_eq!(c.value().as_bytes(), format!("Bearer {SECRET}").as_bytes());
+        assert!(c.value().is_sensitive());
+        assert_eq!(c.kind().as_str(), "bearer");
+    }
+
+    #[test]
+    fn a_header_credential_goes_in_its_header_as_it_is() {
+        let c = UpstreamCredential::new(
+            CredentialKind::Header,
+            Some("X-Api-Key"),
+            SECRET,
+            "https://u/mcp",
+        )
+        .unwrap();
+        assert_eq!(c.header().as_str(), "x-api-key");
+        assert_eq!(c.value().as_bytes(), SECRET.as_bytes());
+        assert!(c.value().is_sensitive());
+        // Another scheme in Authorization, with a space inside.
+        let c = UpstreamCredential::new(
+            CredentialKind::Header,
+            Some("Authorization"),
+            "token abc",
+            "https://u/mcp",
+        )
+        .unwrap();
+        assert_eq!(c.value().as_bytes(), b"token abc");
+    }
+
+    #[test]
+    fn debug_never_shows_the_value() {
+        let c =
+            UpstreamCredential::new(CredentialKind::Bearer, None, SECRET, "https://u/mcp").unwrap();
+        let mut all = UpstreamCredentials::new();
+        all.insert("github", c.clone());
+        for text in [
+            format!("{c:?}"),
+            format!("{c:#?}"),
+            format!("{all:?}"),
+            format!("{:?}", c.value()),
+        ] {
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains("s3cr3t"), "{text}");
+        }
+        assert!(format!("{c:?}").contains("[redacted]"));
+    }
+
+    #[test]
+    fn bad_secrets_are_refused_without_echoing_them() {
+        let bad = |secret: &str, kind| {
+            UpstreamCredential::new(kind, Some("x-api-key"), secret, "https://u").unwrap_err()
+        };
+        use CredentialKind::{Bearer, Header};
+        assert_eq!(bad("", Bearer), CredentialError::Empty);
+        let long = "a".repeat(MAX_SECRET_BYTES + 1);
+        assert_eq!(bad(&long, Header), CredentialError::TooLong);
+        UpstreamCredential::new(Header, Some("x-k"), &long[1..], "https://u").unwrap();
+        for s in ["a\nb", "a\rb", "a\tb", "caf\u{e9}", "a\u{7f}"] {
+            let err = bad(s, Header);
+            assert_eq!(err, CredentialError::InvalidByte, "{s:?}");
+            assert!(!err.to_string().contains(s));
+        }
+        for (s, kind) in [(" a", Header), ("a ", Header), ("a b", Bearer)] {
+            assert_eq!(bad(s, kind), CredentialError::Space, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_and_invalid_header_names_are_refused() {
+        for name in RESERVED_HEADERS.iter().copied().chain([
+            "Content-Type",
+            "HOST",
+            "x-attenuo-decision-id",
+            "X-Attenuo-Anything",
+        ]) {
+            assert!(
+                matches!(
+                    credential_header(name),
+                    Err(CredentialError::ReservedHeader(_))
+                ),
+                "{name}"
+            );
+        }
+        for name in ["", "x api key", "x:y", "caf\u{e9}"] {
+            assert!(
+                matches!(
+                    credential_header(name),
+                    Err(CredentialError::InvalidHeaderName(_))
+                ),
+                "{name:?}"
+            );
+        }
+        for name in ["authorization", "x-api-key", "PRIVATE-TOKEN", "cookie"] {
+            credential_header(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_config_holds_no_secret_and_serializes_without_empty_members() {
+        let c = CredentialConfig::new(CredentialKind::Bearer).with_secret_env("GITHUB_TOKEN");
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "bearer", "secret_env": "GITHUB_TOKEN"})
+        );
+        let back: CredentialConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back, c);
+        let unknown = serde_json::json!({"kind": "bearer", "secret": "x"});
+        assert!(serde_json::from_value::<CredentialConfig>(unknown).is_err());
+    }
+}

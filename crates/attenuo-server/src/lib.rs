@@ -119,6 +119,8 @@ pub mod sink;
 pub(crate) mod state;
 pub mod telemetry;
 pub(crate) mod tls;
+// Used by the integration tests.
+pub mod upstream_credentials;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client
@@ -571,7 +573,9 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         config
             .proxy
             .apply(ProxyConfig::new(config.server.listen, upstreams))
-            .with_ext_authz(config.ext_authz.clone()),
+            .with_ext_authz(config.ext_authz.clone())
+            // Read at start (`AppState::from_config`); each is used only for its own URL.
+            .with_credentials(state.upstream_credentials.clone()),
         authorizer,
         state.clock.clone(),
     )

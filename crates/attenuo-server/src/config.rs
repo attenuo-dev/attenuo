@@ -4265,14 +4265,23 @@ impl Config {
     /// # Errors
     ///
     /// When the file cannot be read, or as [`from_toml`](Self::from_toml); the message names the
-    /// path. The path is kept as [`source_path`](Self::source_path).
+    /// path, and the line and key of a TOML error without quoting the file. The path is kept
+    /// as [`source_path`](Self::source_path).
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
-        let mut config = Self::from_toml(&text)
+        let mut config = Self::from_toml_quiet(&text)
             .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
         config.source_path = Some(path.to_path_buf());
         Ok(config)
+    }
+
+    /// [`from_toml`](Self::from_toml) for a file the server starts from: a TOML error names
+    /// its line and key and never quotes the file ([`toml_error_text`]), as at a reload, so a
+    /// secret written on a line the parser refuses (an inline `secret` under
+    /// `[upstreams.credential]`, say) does not end up in the start-up error.
+    fn from_toml_quiet(text: &str) -> anyhow::Result<Self> {
+        toml::from_str(text).map_err(|e| anyhow::anyhow!(toml_error_text(text, &e)))
     }
 
     /// Read and parse a file, then apply the environment overrides in `env`, as
@@ -4290,11 +4299,11 @@ impl Config {
     {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
-        let base = Self::from_toml(&text)
+        let base = Self::from_toml_quiet(&text)
             .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
-        let file: toml::Table = text
-            .parse()
-            .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        let file: toml::Table = text.parse().map_err(|e| {
+            anyhow::anyhow!("parsing {}: {}", path.display(), toml_error_text(&text, &e))
+        })?;
         let (mut config, applied) = overrides::apply(file, base, env)?;
         config.source_path = Some(path.to_path_buf());
         Ok((config, applied))

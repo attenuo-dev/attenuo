@@ -324,7 +324,54 @@ One table per MCP server, using streamable HTTP.
 | Key | Meaning |
 | --- | --- |
 | `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`; `attenuo` is reserved. |
-| `url` | Upstream MCP endpoint. |
+| `url` | Upstream MCP endpoint. Do not put a secret in it (a query parameter or user info): the URL is not treated as a secret. Use `[upstreams.credential]`. |
+
+The proxy forwards only `Accept`, `Content-Type`, `Last-Event-ID` and the checked `Mcp-Session-Id` of the agent's request. The agent's `Authorization` header (its attenuo token) and every other header it sends are never forwarded.
+
+### `[upstreams.credential]`
+
+A static credential that the proxy adds to every request it sends to this upstream ([ADR-0030](../decisions/0030-upstream-credentials.md)). The agent holds only its attenuo token; the proxy holds the upstream's token. Optional: without it the proxy adds nothing.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `kind` | required | `"bearer"`: sent as `Authorization: Bearer <secret>`. `"header"`: sent as `<header>: <secret>`, for an API key header or an `Authorization` value in another scheme (`token ...`, `Basic ...`). |
+| `header` | unset | For `kind = "header"` only: the header name, for example `"X-Api-Key"`. Refused: names the proxy or HTTP sets (`Host`, `Content-Type`, `Content-Length`, `Accept`, `Last-Event-ID`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `traceparent`, `tracestate`, `DPoP`, `Proxy-Authorization`, the hop-by-hop headers) and every `X-Attenuo-*` name. |
+| `secret_env` | unset | The environment variable that holds the secret. |
+| `secret_path` | unset | The file that holds the secret. One trailing newline is dropped. On Unix the file follows the rule of the TLS private key: owned by the server's user with mode `0600` or `0400`, or owned by root with mode at most `0640`. A file open to others, or to its group when the server's user owns it, refuses to start. |
+| `allow_insecure_http` | `false` | Send the secret to a plain `http://` upstream whose host is not loopback. Without it such an upstream refuses to start, because the secret would cross the network in cleartext. Set on an `https://` or loopback URL, it refuses to start, since it would do nothing. |
+
+Set exactly one of `secret_env` and `secret_path`. There is no key for the secret itself: it is never written in the config file. The secret must be 1 to 4096 bytes of printable ASCII, with no space at either end (and none at all for a bearer).
+
+What the proxy does with it:
+
+- It sets the header on every request to this upstream: `initialize`, list requests, allowed calls, notifications, the `GET` listen stream, the session `DELETE`, and the `DELETE` it sends itself for a session it refused. It sets it last, so no header of the same name can be there next to it.
+- A call the policy denies is answered by the proxy. Nothing is sent to the upstream.
+- It sends it only to `url`. Redirects are never followed: a `3xx` is returned to the agent without its `Location`.
+- An allowed decision record says that a credential was added and of which kind (`"upstream_credential": "bearer"` or `"header"`), never the value or the header name ([audit log](../concepts/audit-log.md#what-a-record-holds)).
+- The secret is in no log line, error message, trace, metric, audit record or admin answer.
+
+The secret is read once, at start. A start-up refusal names the upstream and the variable or file, never the secret: a variable that is unset, empty or not UTF-8; a file that cannot be read, is not a regular file, is larger than the limit, is open to others, or is not UTF-8; a secret that is empty, too long or holds a byte that is not printable ASCII (a second line, say). No reload route reads `[[upstreams]]`: a new secret, a changed file or a changed key takes a restart. `attenuo admin agent reload` and `attenuo admin key reload` list `[[upstreams]]` under `restart_needed` when the file's section changed; a changed secret file or variable does not show there, as the file only names it.
+
+```toml
+[[upstreams]]
+name = "github"
+url = "https://api.githubcopilot.com/mcp/"
+
+[upstreams.credential]
+kind = "bearer"
+secret_path = "/run/secrets/github-mcp-token"
+
+[[upstreams]]
+name = "search"
+url = "https://search.internal.example/mcp"
+
+[upstreams.credential]
+kind = "header"
+header = "X-Api-Key"
+secret_env = "SEARCH_MCP_API_KEY"
+```
+
+`[upstreams.credential]` keys cannot be set from `ATTENUO__...` variables, like every key of an array of tables ([Environment overrides](#environment-overrides)). The secret itself comes from the variable that `secret_env` names, which is read as it is, not as an override.
 
 ## `[[ext_authz]]`
 

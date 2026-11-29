@@ -190,6 +190,19 @@ batch_rows = 10000
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
 
+# The upstream's own credential, which the proxy adds to every request it sends there
+# (ADR-0030). The agent holds only its attenuo token; its Authorization header is never
+# forwarded. The secret is never written here: name an environment variable (secret_env) or a
+# file (secret_path, mode 0600, one trailing newline dropped). Read once at start; a new secret
+# takes a restart. kind = "bearer" sends Authorization: Bearer <secret>; kind = "header" sends
+# <header>: <secret>. The upstream URL must be https://, or http:// to a loopback host;
+# plain http:// elsewhere needs allow_insecure_http = true. See docs/reference/config.md.
+# [upstreams.credential]
+# kind = "bearer"
+# secret_path = "/run/secrets/github-mcp-token"   # or secret_env = "GITHUB_MCP_TOKEN"
+# # kind = "header"
+# # header = "X-Api-Key"
+
 # An external gateway (agentgateway's HTTP extAuthz) may ask for the proxy's decision about a
 # request it is about to forward, at /ext-authz/v1/mcp/<server>. Off unless an entry is set.
 # The gateway sends the secret in X-Attenuo-Gateway-Secret; dpop_url is the URL agents call

@@ -155,6 +155,11 @@ pub struct AppState {
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
     pub(crate) forwarded: Option<crate::forwarded::Settings>,
+    /// `[upstreams.credential]`: the secret of each upstream that has one, read once at
+    /// start ([`crate::upstream_credentials::resolve`], ADR-0030). The proxy adds it to the
+    /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
+    /// value. A new secret takes a restart.
+    pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -175,7 +180,8 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// When a check of the config fails (server names, public URL, admin token, listeners,
+    /// When a check of the config fails (server names, upstream credentials and their
+    /// secrets, public URL, admin token, listeners,
     /// `[authzen]`, `[proxy]`, `[limits]`, `[token] dpop`, `[approvals]`, `[leases]`), when the issuer's keys
     /// cannot be loaded, when the policies do not parse or validate, when the audit log or lease
     /// store cannot be opened, or when the IdP, agent, PEP or actor-trust entries are invalid.
@@ -191,6 +197,11 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         config.check_server_names()?;
         config.check_ext_authz()?;
+        config.check_upstream_credentials()?;
+        // Read once, here, so a secret that cannot be used stops the server before anything
+        // starts; no message names the value.
+        let upstream_credentials =
+            crate::upstream_credentials::resolve(config, |var| std::env::var_os(var))?;
         for warning in config.root_grant_warnings() {
             tracing::warn!("{warning}");
         }
@@ -473,6 +484,7 @@ impl AppState {
             )),
             main_tls,
             forwarded,
+            upstream_credentials,
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),

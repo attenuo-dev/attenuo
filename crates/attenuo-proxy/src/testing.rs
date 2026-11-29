@@ -79,6 +79,15 @@ pub struct RecordedCall {
     pub params: Value,
 }
 
+/// One HTTP request the fake upstream received: its method and every header as sent.
+#[derive(Debug, Clone)]
+pub struct RecordedRequest {
+    /// `POST`, `GET` or `DELETE`.
+    pub method: String,
+    /// The request's headers.
+    pub headers: HeaderMap,
+}
+
 /// A minimal Streamable HTTP MCP server: `initialize`, `tools/list`, `tools/call`,
 /// `resources/list`, `resources/templates/list`, `prompts/list` (all optionally paginated),
 /// notifications, batches. Mounted at `POST /mcp`; `DELETE /mcp` ends a session and is recorded
@@ -122,6 +131,11 @@ pub struct FakeMcpServer {
     replay: Vec<Value>,
     /// `Last-Event-ID` of every `GET` that carried one, in order.
     last_event_ids: Arc<Mutex<Vec<String>>>,
+    /// Every request received, with its headers, in order.
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    /// A header every request must carry with this exact value, or get `401`, like an
+    /// upstream that checks its own credential.
+    required_header: Option<(String, String)>,
 }
 
 impl FakeMcpServer {
@@ -156,7 +170,21 @@ impl FakeMcpServer {
             replay: Vec::new(),
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            required_header: None,
         }
+    }
+
+    /// Answer `401` to every request that does not carry `name: value` exactly, as an
+    /// upstream that checks its own credential does. The request is recorded either way.
+    pub fn with_required_header(mut self, name: &str, value: &str) -> Self {
+        self.required_header = Some((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Every HTTP request received, with its method and headers, in order.
+    pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests mutex").clone()
     }
 
     /// Serve a `GET` listen stream (one `notifications/message` event, then open until the
@@ -310,7 +338,13 @@ impl FakeMcpServer {
         } else {
             routes
         };
-        Router::new().route("/mcp", routes).with_state(self.clone())
+        Router::new()
+            .route("/mcp", routes)
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                record_request,
+            ))
+            .with_state(self.clone())
     }
 
     /// Serve [`router`](Self::router) on an ephemeral port.
@@ -442,6 +476,31 @@ pub fn stream_end_lookalike() -> Value {
 /// `tests/listen_stream_cost.rs`.
 pub fn disown_chunk(chunk: Bytes) -> Bytes {
     crate::guard::disown_chunk(chunk)
+}
+
+/// Record every request, and refuse one without [`FakeMcpServer::with_required_header`].
+async fn record_request(
+    axum::extract::State(server): axum::extract::State<FakeMcpServer>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    server
+        .requests
+        .lock()
+        .expect("requests mutex")
+        .push(RecordedRequest {
+            method: request.method().to_string(),
+            headers: request.headers().clone(),
+        });
+    if let Some((name, value)) = &server.required_header {
+        let mut got = request.headers().get_all(name.as_str()).iter();
+        let ok =
+            got.next().is_some_and(|v| v.as_bytes() == value.as_bytes()) && got.next().is_none();
+        if !ok {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    next.run(request).await
 }
 
 async fn fake_handle(

@@ -1,0 +1,383 @@
+//! `[upstreams.credential]` (ADR-0030): the checks of the configuration and the one read of
+//! each secret, at start.
+//!
+//! [`Config::check_upstream_credentials`] checks what the file says: one source, a header
+//! only for `kind = "header"` and one the proxy may set, and an upstream URL the secret may
+//! travel to (`https://`, or `http://` to a loopback host, or `http://` elsewhere only with
+//! `allow_insecure_http`). [`resolve`] then reads each secret from its environment variable or
+//! file and hands the proxy an [`UpstreamCredential`] per upstream. A secret that is missing,
+//! empty, too long or not printable ASCII stops the server; so does a file that is open to
+//! others (the rule of the TLS private key file, `tls.rs`). No message holds the secret.
+//!
+//! The secret is read once: no reload route reads `[[upstreams]]`, so a new secret, a new
+//! file or a changed file takes a restart.
+
+use std::ffi::OsString;
+
+use anyhow::Context as _;
+use attenuo_proxy::credential::{credential_header, MAX_SECRET_BYTES};
+use attenuo_proxy::{CredentialConfig, CredentialKind, UpstreamCredential, UpstreamCredentials};
+use zeroize::Zeroizing;
+
+use crate::config::{url_host_is_loopback, Config};
+
+impl Config {
+    /// Check every `[upstreams.credential]` as the file states it (the secrets are read by
+    /// [`resolve`]).
+    ///
+    /// # Errors
+    ///
+    /// When an entry has neither or both of `secret_env` and `secret_path`, an empty
+    /// `secret_env` or `secret_path`; `header` with `kind = "bearer"` or none with
+    /// `kind = "header"`; a header name that is not valid or that the proxy or HTTP sets; an
+    /// upstream `url` that is not an `http(s)://` URL with a host, carries user info, or is
+    /// plain `http://` to a host that is not loopback without `allow_insecure_http`; or
+    /// `allow_insecure_http` with an `https://` or loopback URL. The message names the
+    /// upstream, never a secret.
+    pub fn check_upstream_credentials(&self) -> anyhow::Result<()> {
+        for u in &self.upstreams {
+            if let Some(c) = &u.credential {
+                check_one(&u.name, &u.url, c)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> {
+    let at = format!("[[upstreams]] `{name}` credential");
+    match (&c.secret_env, &c.secret_path) {
+        (None, None) => anyhow::bail!(
+            "{at}: set secret_env (an environment variable) or secret_path (a file) to say \
+             where the secret is; a secret cannot be written in the config file"
+        ),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("{at}: set one of secret_env and secret_path, not both")
+        }
+        (Some(env), None) if env.is_empty() => {
+            anyhow::bail!("{at}: secret_env must name an environment variable")
+        }
+        (None, Some(path)) if path.as_os_str().is_empty() => {
+            anyhow::bail!("{at}: secret_path must name a file")
+        }
+        _ => {}
+    }
+    match (c.kind, &c.header) {
+        (CredentialKind::Bearer, Some(_)) => anyhow::bail!(
+            "{at}: kind = \"bearer\" always uses Authorization; remove header, or use \
+             kind = \"header\""
+        ),
+        (CredentialKind::Header, None) => {
+            anyhow::bail!("{at}: kind = \"header\" needs header, the header name")
+        }
+        (CredentialKind::Header, Some(h)) => {
+            credential_header(h).map_err(|e| anyhow::anyhow!("{at}: header: {e}"))?;
+        }
+        (CredentialKind::Bearer, None) => {}
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| anyhow::anyhow!("{at}: the upstream url is not a URL: {e}"))?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("{at}: the upstream url must be an https:// or http:// URL with a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!(
+            "{at}: the upstream url carries user info, a second credential; remove it from the \
+             URL"
+        );
+    }
+    let http = parsed.scheme() == "http";
+    let loopback = url_host_is_loopback(url);
+    if c.allow_insecure_http && !(http && !loopback) {
+        anyhow::bail!(
+            "{at}: allow_insecure_http is only for a plain http:// upstream whose host is not \
+             loopback; remove it"
+        );
+    }
+    if http && !loopback {
+        if !c.allow_insecure_http {
+            anyhow::bail!(
+                "{at}: the upstream url is plain http:// on a host that is not loopback, so the \
+                 secret would cross the network in cleartext. Use an https:// URL, or set \
+                 allow_insecure_http = true in [upstreams.credential] if this network is one \
+                 you trust"
+            );
+        }
+        tracing::warn!(
+            upstream = ?name,
+            "[upstreams.credential] allow_insecure_http = true: the upstream credential is \
+             sent over plain http:// off loopback, in cleartext"
+        );
+    }
+    Ok(())
+}
+
+/// Read the secret of every `[upstreams.credential]` of `config`, with `env` as the
+/// environment ([`std::env::var_os`] at start). Call after
+/// [`Config::check_upstream_credentials`].
+///
+/// # Errors
+///
+/// When the variable is unset, empty or not UTF-8; when the file cannot be read, is not a
+/// regular file, is larger than the limit, is open to others or to its group (Unix), or is
+/// not UTF-8; or when the secret is empty, longer than [`MAX_SECRET_BYTES`] or holds a byte
+/// that is not printable ASCII (one trailing newline is dropped first). The message names the
+/// upstream and the variable or file, never the secret.
+pub fn resolve(
+    config: &Config,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> anyhow::Result<UpstreamCredentials> {
+    let mut out = UpstreamCredentials::new();
+    for u in &config.upstreams {
+        let Some(c) = &u.credential else { continue };
+        let at = format!("[[upstreams]] `{}` credential", u.name);
+        let (source, secret): (String, Zeroizing<String>) = match (&c.secret_env, &c.secret_path) {
+            (Some(var), _) => {
+                let source = format!("secret_env {var}");
+                let value = env(var).ok_or_else(|| anyhow::anyhow!("{at}: {source} is not set"))?;
+                let value = value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("{at}: {source} is not UTF-8 text"))?;
+                (source, Zeroizing::new(value))
+            }
+            (None, Some(path)) => {
+                let source = format!("secret_path {}", path.display());
+                // Room for the limit and a trailing CRLF; more is refused unread.
+                let max = u64::try_from(MAX_SECRET_BYTES + 2).unwrap_or(u64::MAX);
+                let bytes = Zeroizing::new(
+                    crate::tls::read_file(path, max, true)
+                        .map_err(|why| anyhow::anyhow!("{at}: {source}: {why}"))?,
+                );
+                // Borrowed, so a refusal holds no copy of the bytes.
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| anyhow::anyhow!("{at}: {source}: the file is not UTF-8 text"))?;
+                (source, Zeroizing::new(text.to_owned()))
+            }
+            (None, None) => anyhow::bail!("{at}: no secret_env or secret_path"),
+        };
+        let trimmed = strip_one_newline(&secret);
+        let credential = UpstreamCredential::new(c.kind, c.header.as_deref(), trimmed, &u.url)
+            .with_context(|| format!("{at}: {source}"))?;
+        out.insert(u.name.clone(), credential);
+    }
+    Ok(out)
+}
+
+/// `text` without one trailing `\n` or `\r\n`, as `echo` and most editors leave in a file.
+fn strip_one_newline(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use attenuo_proxy::UpstreamConfig;
+
+    const SECRET: &str = "upstream-S3CRET-value-42";
+
+    fn config_with(url: &str, credential: CredentialConfig) -> Config {
+        Config {
+            upstreams: vec![UpstreamConfig::new("github", url).with_credential(credential)],
+            ..Config::default()
+        }
+    }
+
+    fn bearer_env(var: &str) -> CredentialConfig {
+        CredentialConfig::new(CredentialKind::Bearer).with_secret_env(var)
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    fn check_err(url: &str, c: CredentialConfig) -> String {
+        format!(
+            "{:#}",
+            config_with(url, c)
+                .check_upstream_credentials()
+                .unwrap_err()
+        )
+    }
+
+    #[test]
+    fn the_file_states_one_source_and_a_header_only_for_header() {
+        let url = "https://mcp.example/mcp";
+        let none = CredentialConfig::new(CredentialKind::Bearer);
+        assert!(check_err(url, none).contains("set secret_env"));
+        let both = bearer_env("A").with_secret_path("/x");
+        assert!(check_err(url, both).contains("not both"));
+        assert!(check_err(url, bearer_env("")).contains("must name an environment variable"));
+        let empty_path = CredentialConfig::new(CredentialKind::Bearer).with_secret_path("");
+        assert!(check_err(url, empty_path).contains("must name a file"));
+        let bearer_header = bearer_env("A").with_header("x-api-key");
+        assert!(check_err(url, bearer_header).contains("always uses Authorization"));
+        let header_none = CredentialConfig::new(CredentialKind::Header).with_secret_env("A");
+        assert!(check_err(url, header_none).contains("needs header"));
+        for reserved in [
+            "Host",
+            "content-type",
+            "x-attenuo-decision-id",
+            "mcp-session-id",
+        ] {
+            let c = CredentialConfig::new(CredentialKind::Header)
+                .with_secret_env("A")
+                .with_header(reserved);
+            assert!(
+                check_err(url, c).contains("cannot carry a credential"),
+                "{reserved}"
+            );
+        }
+        let ok = CredentialConfig::new(CredentialKind::Header)
+            .with_secret_env("A")
+            .with_header("X-Api-Key");
+        config_with(url, ok).check_upstream_credentials().unwrap();
+    }
+
+    #[test]
+    fn plain_http_is_for_loopback_unless_allowed() {
+        for url in [
+            "http://127.0.0.1:3001/mcp",
+            "http://localhost:3001/mcp",
+            "http://[::1]:3001/mcp",
+            "https://mcp.example/mcp",
+        ] {
+            config_with(url, bearer_env("A"))
+                .check_upstream_credentials()
+                .unwrap();
+        }
+        for url in [
+            "http://mcp.example/mcp",
+            "http://10.0.0.5/mcp",
+            "http://127.example/mcp",
+        ] {
+            let err = check_err(url, bearer_env("A"));
+            assert!(
+                err.contains("cleartext") && err.contains("allow_insecure_http"),
+                "{err}"
+            );
+        }
+        let mut open = bearer_env("A");
+        open.allow_insecure_http = true;
+        config_with("http://mcp.internal/mcp", open.clone())
+            .check_upstream_credentials()
+            .unwrap();
+        for url in ["https://mcp.example/mcp", "http://127.0.0.1/mcp"] {
+            assert!(check_err(url, open.clone()).contains("remove it"), "{url}");
+        }
+        for url in [
+            "https://user:pw@mcp.example/mcp",
+            "https://user@mcp.example/mcp",
+        ] {
+            assert!(
+                check_err(url, bearer_env("A")).contains("user info"),
+                "{url}"
+            );
+        }
+        for url in ["ftp://mcp.example/", "not a url", "file:///tmp/x"] {
+            assert!(check_err(url, bearer_env("A")).contains("url"), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_env_secret_is_read_and_checked_without_being_echoed() {
+        let url = "https://mcp.example/mcp";
+        let cfg = config_with(url, bearer_env("UPSTREAM_TOKEN"));
+        let got = resolve(&cfg, |v| {
+            (v == "UPSTREAM_TOKEN").then(|| format!("{SECRET}\n").into())
+        })
+        .unwrap();
+        let c = got.get("github").unwrap();
+        assert_eq!(c.kind(), CredentialKind::Bearer);
+        assert_eq!(c.url(), url);
+
+        let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+        assert!(err.contains("UPSTREAM_TOKEN is not set"), "{err}");
+        for (value, why) in [
+            (String::new(), "empty"),
+            ("\n".to_owned(), "empty"),
+            ("x".repeat(MAX_SECRET_BYTES + 1), "longer than 4096"),
+            (format!("{SECRET}\nsecond-line"), "not printable ASCII"),
+            (format!("{SECRET} with space"), "space"),
+        ] {
+            let err = format!(
+                "{:#}",
+                resolve(&cfg, |_| Some(value.clone().into())).unwrap_err()
+            );
+            assert!(err.contains(why), "{why}: {err}");
+            assert!(
+                err.contains("`github`") && err.contains("UPSTREAM_TOKEN"),
+                "{err}"
+            );
+            assert!(!err.contains(SECRET) && !err.contains("xxxx"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_secret_is_read_and_must_not_be_open_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let url = "https://mcp.example/mcp";
+        let cfg = config_with(
+            url,
+            CredentialConfig::new(CredentialKind::Header)
+                .with_header("x-api-key")
+                .with_secret_path(&path),
+        );
+        write(&format!("{SECRET}\r\n"), 0o600);
+        let got = resolve(&cfg, no_env).unwrap();
+        assert_eq!(got.get("github").unwrap().header().as_str(), "x-api-key");
+
+        // The TLS key file's rule: nothing for others, no group write; group read only when
+        // root owns the file (so 0640 is refused here unless the test runs as root).
+        let root = rustix::process::geteuid().is_root();
+        for mode in [0o644, 0o604, 0o660, 0o666, 0o640] {
+            write(SECRET, mode);
+            if mode == 0o640 && root {
+                resolve(&cfg, no_env).unwrap();
+                continue;
+            }
+            let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+            assert!(
+                err.contains("secret_path") && err.contains("chmod 600"),
+                "{mode:o}: {err}"
+            );
+            assert!(!err.contains(SECRET), "{err}");
+        }
+        write("", 0o600);
+        let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+        assert!(err.contains("empty"), "{err}");
+        write(&"k".repeat(MAX_SECRET_BYTES + 3), 0o600);
+        let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        assert!(!err.contains("kkkk"), "{err}");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+        assert!(err.contains("not UTF-8"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+        assert!(err.contains("cannot read the file"), "{err}");
+        let dir_cfg = config_with(
+            url,
+            CredentialConfig::new(CredentialKind::Bearer).with_secret_path(dir.path()),
+        );
+        let err = format!("{:#}", resolve(&dir_cfg, no_env).unwrap_err());
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn the_config_holds_only_where_the_secret_is() {
+        let cfg = config_with("https://mcp.example/mcp", bearer_env("UPSTREAM_TOKEN"));
+        let text = format!("{cfg:?}");
+        assert!(text.contains("UPSTREAM_TOKEN"), "{text}");
+        let got = resolve(&cfg, |_| Some(SECRET.into())).unwrap();
+        assert!(!format!("{got:?}").contains(SECRET));
+    }
+}

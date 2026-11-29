@@ -25,6 +25,7 @@ use crate::auth::{
     META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
 use crate::config::ProxyConfig;
+use crate::credential::UpstreamCredential;
 use crate::filter::{list_kinds_by_shape, ListFilter, ListKind};
 use crate::guard::{disown_stream, disown_stream_end, guard_stream, StreamEndCause, StreamGuard};
 use crate::jsonrpc::{
@@ -112,9 +113,11 @@ pub const REASON_SESSION_UNKNOWN: &str = "session_unknown";
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 
 /// Request headers forwarded to the upstream. `Authorization` is deliberately absent: the
-/// bearer the proxy receives is attenuo's token, not an upstream credential. So is
+/// bearer the proxy receives is attenuo's token, not an upstream credential, and an upstream
+/// with a configured credential gets that one instead ([`Upstream::headers`], ADR-0030). So is
 /// `Mcp-Session-Id`: the proxy inserts the one value it checked ([`session_id_of`],
-/// [`with_session_header`]), never the client's headers as sent (SR-27).
+/// [`with_session_header`]), never the client's headers as sent (SR-27). Every other header
+/// of the client is dropped.
 const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event-id"];
 
 /// Upstream response headers forwarded back to the client. `Content-Length` and hop-by-hop
@@ -126,8 +129,44 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
 ];
 
+/// One mounted upstream: where it is and the credential added to every request sent there.
+struct Upstream {
+    url: String,
+    /// [`ProxyConfig::credentials`] for this upstream, when its URL is this one.
+    credential: Option<UpstreamCredential>,
+}
+
+impl Upstream {
+    /// `headers` as they go to this upstream: with its credential set last, so it replaces
+    /// any header of the same name already there (ADR-0030). The only path by which a
+    /// request to an upstream gets its headers.
+    fn headers(&self, mut headers: HeaderMap) -> HeaderMap {
+        if let Some(c) = &self.credential {
+            headers.insert(c.header().clone(), c.value().clone());
+        }
+        headers
+    }
+
+    /// A `method` request to this upstream with `headers` ([`Upstream::headers`]).
+    fn request(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        headers: HeaderMap,
+    ) -> reqwest::RequestBuilder {
+        client
+            .request(method, &self.url)
+            .headers(self.headers(headers))
+    }
+
+    /// The kind of credential added, for the decision record (`bearer`, `header`).
+    fn credential_kind(&self) -> Option<&'static str> {
+        self.credential.as_ref().map(|c| c.kind().as_str())
+    }
+}
+
 struct AppState {
-    upstreams: HashMap<String, String>,
+    upstreams: HashMap<String, Arc<Upstream>>,
     client: reqwest::Client,
     /// [`ProxyConfig::upstream_response_timeout`].
     response_timeout: Duration,
@@ -208,10 +247,31 @@ pub fn router_with_clock(
     let response_timeout = config.upstream_response_timeout;
     let sessions = SessionRegistry::new(config.session_ttl, config.max_sessions)
         .with_max_per_principal(config.max_sessions_per_principal);
+    let credentials = config.credentials;
     let upstreams = config
         .upstreams
         .into_iter()
-        .map(|u| (u.name, u.url))
+        .filter_map(|u| {
+            // A credential counts only for the URL it was configured for.
+            let credential = credentials
+                .get(&u.name)
+                .filter(|c| c.url() == u.url)
+                .cloned();
+            if u.credential.is_some() && credential.is_none() {
+                // Fail closed: without its credential the upstream would be called without
+                // one, which is not what the configuration says.
+                tracing::error!(
+                    server = ?u.name,
+                    "upstream names a credential that was not resolved for its URL; not mounted"
+                );
+                return None;
+            }
+            let upstream = Upstream {
+                url: u.url,
+                credential,
+            };
+            Some((u.name, Arc::new(upstream)))
+        })
         .collect();
     let ext_authz: HashMap<String, ext_authz::Entry> = config
         .ext_authz
@@ -838,7 +898,7 @@ async fn session_gate(
 /// deleted there ([`delete_upstream_session`]), so refused attempts leave nothing open.
 async fn adopt_session(
     state: &AppState,
-    upstream: &str,
+    upstream: &Upstream,
     owner: Option<&SessionOwner>,
     response: &mut Response,
 ) {
@@ -915,12 +975,14 @@ fn new_session_digest(requested: Option<&str>, response: &Response) -> Option<St
 
 /// End, at the upstream, a session the proxy refused to bind (SR-49): the MCP `DELETE` with
 /// its `Mcp-Session-Id`. Best effort: a failure or a timeout is logged, and the refusal stands.
-async fn delete_upstream_session(state: &AppState, upstream: &str, session_id: &str) {
+async fn delete_upstream_session(state: &AppState, upstream: &Upstream, session_id: &str) {
     let tag = session_tag(session_id);
-    let req = state
-        .client
-        .delete(upstream)
-        .headers(with_session_header(HeaderMap::new(), Some(session_id)))
+    let req = upstream
+        .request(
+            &state.client,
+            Method::DELETE,
+            with_session_header(HeaderMap::new(), Some(session_id)),
+        )
         .timeout(UPSTREAM_DELETE_TIMEOUT);
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -1145,7 +1207,7 @@ async fn handle_passthrough(
 async fn passthrough_request(
     state: &Arc<AppState>,
     otel: &tracing::Span,
-    upstream: String,
+    upstream: Arc<Upstream>,
     server: String,
     uri: axum::http::Uri,
     method: Method,
@@ -1198,10 +1260,8 @@ async fn passthrough_request(
             session_id.as_deref(),
         );
         let up = upstream_span(&state, &server, &mut req_headers);
-        let req = state
-            .client
-            .request(method, &upstream)
-            .headers(req_headers)
+        let req = upstream
+            .request(&state.client, method, req_headers)
             .body(body);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
@@ -1382,6 +1442,10 @@ struct Screened {
     /// Allowed mediated calls whose responses must be labelled before they are relayed
     /// (ADR-0009).
     results: Vec<PendingResult>,
+    /// The kind of credential the request that forwards these messages carries (ADR-0030),
+    /// for [`ToolCall::upstream_credential`]. Set before screening; `None` for a gateway's
+    /// question (`ext_authz`), whose forwarding the proxy does not do.
+    upstream_credential: Option<&'static str>,
 }
 
 /// Stage timings of one `POST`, filled in by [`handle_post_inner`] and reported by
@@ -1406,12 +1470,12 @@ async fn handle_post(
 ) -> Response {
     let cert = cert.map(|c| c.0);
     let started = Instant::now();
-    let Some(upstream) = state.upstreams.get(&server) else {
+    let Some(upstream) = state.upstreams.get(&server).cloned() else {
         return unknown_server(&server);
     };
     let otel = otel_request_span(&state, &Method::POST, &server, &headers);
     let response = post_request(
-        &state, &otel, upstream, &server, &uri, &headers, cert, body, started,
+        &state, &otel, &upstream, &server, &uri, &headers, cert, body, started,
     )
     .instrument(otel.clone())
     .await;
@@ -1427,7 +1491,7 @@ async fn handle_post(
 async fn post_request(
     state: &AppState,
     otel: &tracing::Span,
-    upstream: &str,
+    upstream: &Upstream,
     server: &str,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
@@ -1500,7 +1564,7 @@ async fn post_request(
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_inner(
     state: &AppState,
-    upstream: &str,
+    upstream: &Upstream,
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
@@ -1550,7 +1614,10 @@ async fn handle_post_inner(
         return json_response(StatusCode::BAD_REQUEST, &body);
     }
 
-    let mut screened = Screened::default();
+    let mut screened = Screened {
+        upstream_credential: upstream.credential_kind(),
+        ..Screened::default()
+    };
     for msg in messages {
         screen_message(state, who, server, session_id, msg, now, &mut screened).await;
     }
@@ -1634,10 +1701,8 @@ async fn handle_post_inner(
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
     // cut by it.
     let deadline = tokio::time::Instant::now() + state.response_timeout;
-    let req = state
-        .client
-        .post(upstream)
-        .headers(req_headers)
+    let req = upstream
+        .request(&state.client, Method::POST, req_headers)
         .body(upstream_body);
     let resp = match send_upstream(up, req, deadline).await {
         Ok(r) => r,
@@ -1978,7 +2043,8 @@ async fn screen_message(
 
     let mut call = ToolCall::new(server, tool.clone(), arguments)
         .with_dpop_bound(who.dpop_bound)
-        .with_cert_bound(who.cert_bound);
+        .with_cert_bound(who.cert_bound)
+        .with_upstream_credential(out.upstream_credential);
     if let Some(sid) = session_id {
         // Policy and the audit log see a stable hash prefix, not the session id (SR-11).
         call = call.with_session(session_tag(sid));

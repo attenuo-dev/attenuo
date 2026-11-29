@@ -639,7 +639,7 @@ pub(crate) fn key_mode_ok(file_uid: u32, mode: u32, euid: u32) -> Result<(), Str
     let perm = mode & 0o7777;
     if file_uid != euid && file_uid != 0 {
         return Err(format!(
-            "the private key file is owned by uid {file_uid}, which is neither the server's \
+            "the file is owned by uid {file_uid}, which is neither the server's \
              account (uid {euid}) nor root; another account could change or swap it. Make the \
              server's account (chown {euid}, chmod 600) or root (chown 0, chmod 640, group of \
              the server's account) its owner"
@@ -647,28 +647,28 @@ pub(crate) fn key_mode_ok(file_uid: u32, mode: u32, euid: u32) -> Result<(), Str
     }
     if perm & 0o007 != 0 {
         return Err(format!(
-            "the private key file has mode {perm:04o}, which gives others access; no bit for \
+            "the file has mode {perm:04o}, which gives others access; no bit for \
              others is allowed. Use mode 0600 or 0400 owned by the server's account (chmod 600), \
              or 0640 or 0440 owned by root with the server's group"
         ));
     }
     if perm & 0o030 != 0 {
         return Err(format!(
-            "the private key file has mode {perm:04o}, which lets its group write or execute it; \
+            "the file has mode {perm:04o}, which lets its group write or execute it; \
              at most group read is allowed, and only when root owns the file. Use mode 0600 or \
              0400 owned by the server's account (chmod 600), or 0640 or 0440 owned by root"
         ));
     }
     if perm & 0o040 != 0 && file_uid != 0 {
         return Err(format!(
-            "the private key file has mode {perm:04o} and is not owned by root, so its group may \
+            "the file has mode {perm:04o} and is not owned by root, so its group may \
              read it; group read is allowed only when root owns the file. Use mode 0600 or 0400 \
              (chmod 600), or make root the owner (0640 or 0440, group of the server's account)"
         ));
     }
     if perm & 0o7000 != 0 {
         return Err(format!(
-            "the private key file has mode {perm:04o}, with a setuid, setgid or sticky bit; \
+            "the file has mode {perm:04o}, with a setuid, setgid or sticky bit; \
              use mode 0600 (chmod 600)"
         ));
     }

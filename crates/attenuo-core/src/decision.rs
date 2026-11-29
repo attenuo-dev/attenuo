@@ -222,6 +222,13 @@ pub struct DecisionRecord {
     /// ceiling included, which keeps the hashes of older records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_jag_ceiling: Option<CeilingInfo>,
+    /// For an allowed [`RecordKind::Decision`] made by the MCP proxy: the kind of credential
+    /// the proxy adds when it forwards the call to an upstream configured with one
+    /// (`[upstreams.credential]`, ADR-0030), `bearer` or `header`. Never the value or the
+    /// header name. Absent on a deny, on every other kind and when the upstream has no
+    /// credential, which keeps the hashes of older records unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_credential: Option<String>,
 }
 
 /// What a [`RecordKind::Search`] record says about one action search (see
@@ -559,8 +566,12 @@ pub fn chain_id_of(chain: &DelegationChain) -> Option<String> {
 
 impl DecisionRecord {
     /// Set the record's kind (the default from [`new`](Self::new) is [`RecordKind::Decision`]).
+    /// Any kind but [`RecordKind::Decision`] drops [`DecisionRecord::upstream_credential`].
     pub fn with_kind(mut self, kind: RecordKind) -> Self {
         self.kind = kind;
+        if kind != RecordKind::Decision {
+            self.upstream_credential = None;
+        }
         self
     }
 
@@ -574,6 +585,12 @@ impl DecisionRecord {
         call: &ToolCall,
         policy_ids: Vec<String>,
     ) -> Self {
+        // Only an allow is forwarded, so only an allow says a credential is added.
+        let upstream_credential = if decision.is_allow() {
+            call.upstream_credential.clone()
+        } else {
+            None
+        };
         Self {
             id: Uuid::new_v4(),
             at,
@@ -601,6 +618,7 @@ impl DecisionRecord {
             usage: None,
             search: None,
             id_jag_ceiling: None,
+            upstream_credential,
         }
     }
 
@@ -666,3 +684,64 @@ pub const REASON_TOOL_RESULT: &str = "tool_result";
 
 /// `reason` of every [`RecordKind::Search`] record: an AuthZEN action search was answered.
 pub const REASON_SEARCH_ANSWERED: &str = "search_answered";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::OriginatingUser;
+
+    fn chain() -> DelegationChain {
+        DelegationChain {
+            originating_user: OriginatingUser {
+                subject: "user:a".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: OffsetDateTime::UNIX_EPOCH,
+                attributes: Default::default(),
+            },
+            hops: Vec::new(),
+        }
+    }
+
+    /// ADR-0030: only an allowed decision says the proxy adds a credential; a deny, a result
+    /// record and any other kind never do.
+    #[test]
+    fn only_an_allowed_decision_names_the_upstream_credential() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let call = ToolCall::new("github", "read_file", serde_json::json!({}))
+            .with_upstream_credential(Some("bearer"));
+        let allow =
+            DecisionRecord::new(at, Decision::Allow, "policy_allow", &chain(), &call, vec![]);
+        assert_eq!(allow.upstream_credential.as_deref(), Some("bearer"));
+        let deny = DecisionRecord::new(at, Decision::Deny, "policy_deny", &chain(), &call, vec![]);
+        assert_eq!(deny.upstream_credential, None);
+        let result = DecisionRecord::tool_result(
+            at,
+            &chain(),
+            &call,
+            Uuid::nil(),
+            serde_json::from_value(serde_json::json!({
+                "digest": "ab", "size": 1, "label": "trusted", "fingerprints": 0
+            }))
+            .unwrap(),
+        );
+        assert_eq!(result.upstream_credential, None);
+        let grant = allow.clone().with_kind(RecordKind::ApprovalGrant);
+        assert_eq!(grant.upstream_credential, None);
+        assert_eq!(
+            allow
+                .with_kind(RecordKind::Decision)
+                .upstream_credential
+                .as_deref(),
+            Some("bearer")
+        );
+        // Never read from input: a call as a client could send it carries none.
+        let sent: ToolCall = serde_json::from_value(serde_json::json!({
+            "server": "github", "tool": "read_file", "upstream_credential": "bearer"
+        }))
+        .unwrap();
+        assert_eq!(sent.upstream_credential, None);
+        assert!(!serde_json::to_string(&call)
+            .unwrap()
+            .contains("upstream_credential"));
+    }
+}

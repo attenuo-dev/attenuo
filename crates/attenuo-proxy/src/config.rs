@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::credential::{CredentialConfig, UpstreamCredentials};
 use crate::screen::ListFilterMode;
 
 /// One upstream MCP server, mounted at `/mcp/{name}`.
@@ -17,15 +18,28 @@ pub struct UpstreamConfig {
     pub name: String,
     /// Full URL of the upstream's Streamable HTTP endpoint (e.g. `http://127.0.0.1:3001/mcp`).
     pub url: String,
+    /// Where the credential the proxy adds to every request to this upstream is, and how it is
+    /// sent (`[upstreams.credential]`, ADR-0030). `None` (the default): none is added. The
+    /// secret itself is resolved by the caller into [`ProxyConfig::credentials`]; an upstream
+    /// that names a credential without a resolved one there is not mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialConfig>,
 }
 
 impl UpstreamConfig {
-    /// An upstream mounted at `/mcp/{name}` and forwarded to `url`.
+    /// An upstream mounted at `/mcp/{name}` and forwarded to `url`, with no credential.
     pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             url: url.into(),
+            credential: None,
         }
+    }
+
+    /// Set [`UpstreamConfig::credential`].
+    pub fn with_credential(mut self, credential: CredentialConfig) -> Self {
+        self.credential = Some(credential);
+        self
     }
 }
 
@@ -133,6 +147,11 @@ pub struct ProxyConfig {
     /// default): the route is not mounted.
     #[serde(default)]
     pub ext_authz: Vec<ExtAuthzRoute>,
+    /// The resolved credentials of the upstreams, by upstream name (ADR-0030). An upstream's
+    /// credential is added to its requests only when the credential's URL is the upstream's
+    /// `url`. Never serialized; its `Debug` never shows a value. Default: none.
+    #[serde(skip)]
+    pub credentials: UpstreamCredentials,
 }
 
 fn default_upstream_connect_timeout() -> Duration {
@@ -198,7 +217,14 @@ impl ProxyConfig {
             upstream_connect_timeout: DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
             upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
             ext_authz: Vec::new(),
+            credentials: UpstreamCredentials::new(),
         }
+    }
+
+    /// Set [`ProxyConfig::credentials`].
+    pub fn with_credentials(mut self, credentials: UpstreamCredentials) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// Set [`ProxyConfig::ext_authz`].
