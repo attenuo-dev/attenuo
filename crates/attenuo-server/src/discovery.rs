@@ -75,6 +75,10 @@ const CACHE_CONTROL: &str = "public, max-age=300";
 /// Longest `resource_name`, in characters.
 const MAX_RESOURCE_NAME_CHARS: usize = 200;
 
+/// Longest `resource_documentation`, in bytes: the URL length every common client and server
+/// handles.
+const MAX_RESOURCE_DOCUMENTATION_BYTES: usize = 2000;
+
 /// The documents, built once from the config.
 #[derive(Debug)]
 pub(crate) struct Discovery {
@@ -116,7 +120,24 @@ impl Discovery {
             }
             return Ok(None);
         }
-        Ok(Some(Self::build(config)))
+        for why in non_canonical(config) {
+            tracing::warn!("OAuth discovery for MCP clients: {why}");
+        }
+        let built = Self::build(config);
+        // `unavailable_because` and the server name rules already keep a quote, a backslash
+        // and anything but visible ASCII out; checked again because the proxy refuses such a
+        // URL (`attenuo_proxy::ProxyConfig::with_challenges`).
+        if let Some((server, url)) = built
+            .metadata_urls
+            .iter()
+            .find(|(_, url)| !attenuo_proxy::is_challenge_url(url))
+        {
+            anyhow::bail!(
+                "[oauth_discovery]: the metadata URL {url:?} of upstream {server:?} cannot be put \
+                 in a WWW-Authenticate challenge"
+            );
+        }
+        Ok(Some(built))
     }
 
     /// The documents of a config [`unavailable_because`] has nothing against.
@@ -178,6 +199,12 @@ pub(crate) fn unavailable_because(config: &Config) -> Option<String> {
              are at the root of the host, which attenuo does not serve behind a path"
         ));
     }
+    if after_scheme.contains('@') {
+        return Some(format!(
+            "[server] public_url = {url:?} holds userinfo (`@` before the host); the metadata \
+             would put it in every resource and challenge URL"
+        ));
+    }
     let issuer = config.issuer.issuer.as_str();
     if issuer != base && issuer.strip_suffix('/') != Some(base) {
         return Some(format!(
@@ -186,6 +213,38 @@ pub(crate) fn unavailable_because(config: &Config) -> Option<String> {
         ));
     }
     None
+}
+
+/// What in `[server] public_url` a client may not see as the URL it called, for a warning at
+/// startup: RFC 9728 §3.3 has the client compare `resource` with that URL, and a client that
+/// lowercases the host or drops a default port, as RFC 3986 §6.2.3 normalization does, may
+/// compare them byte for byte. Only for a config [`unavailable_because`] has nothing against.
+fn non_canonical(config: &Config) -> Vec<String> {
+    let url = config.server.public_url.as_deref().unwrap_or_default();
+    let base = url.trim_end_matches('/');
+    let Some((scheme, authority)) = base.split_once("://") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if authority.bytes().any(|b| b.is_ascii_uppercase()) {
+        out.push(format!(
+            "[server] public_url = {url:?} has uppercase letters in the host; a client that \
+             lowercases it may not match the `resource` of the metadata"
+        ));
+    }
+    let default_port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => return out,
+    };
+    if authority.ends_with(default_port) {
+        out.push(format!(
+            "[server] public_url = {url:?} names the default port {}; a client that drops it \
+             may not match the `resource` of the metadata",
+            &default_port[1..]
+        ));
+    }
+    out
 }
 
 /// A byte RFC 3986 allows in a URL unescaped (unreserved, reserved, `%`): no `"`, `\`,
@@ -209,10 +268,14 @@ fn check_section(section: &OAuthDiscoverySection) -> anyhow::Result<()> {
         let rest = url
             .strip_prefix("https://")
             .or_else(|| url.strip_prefix("http://"));
-        if rest.is_none_or(str::is_empty) || !url.bytes().all(is_url_byte) {
+        if rest.is_none_or(str::is_empty)
+            || !url.bytes().all(is_url_byte)
+            || url.len() > MAX_RESOURCE_DOCUMENTATION_BYTES
+        {
             anyhow::bail!(
                 "[oauth_discovery] resource_documentation = {url:?} must be an https:// or \
-                 http:// URL with no space, quote or control character"
+                 http:// URL of at most {MAX_RESOURCE_DOCUMENTATION_BYTES} bytes with no space, \
+                 quote or control character"
             );
         }
     }
@@ -307,22 +370,41 @@ fn authorization_server(config: &Config, base: &str) -> Value {
 }
 
 /// The client authentication methods `POST /token` takes (RFC 8414 §2, names from the IANA
-/// registry of RFC 7591 and RFC 8705 §2). With `[token] actor_auth = "actor_token"` no client
-/// credential is accepted and the agent authenticates with an RFC 8693 `actor_token`, which is
-/// not a client authentication method: `none` then, since leaving the member out would mean
-/// `client_secret_basic` (RFC 8414 §2). The TLS methods only with a listener that takes client
-/// certificates. Which method a given client uses is its `[[agents]]` entry.
+/// registry of RFC 7591 and RFC 8705 §2). Leaving the member out would mean
+/// `client_secret_basic` (RFC 8414 §2), so it is always there.
+///
+/// The client credential methods unless `[token] actor_auth = "actor_token"`, which refuses
+/// them; the TLS methods only with a listener that takes client certificates. Which method a
+/// given client uses is its `[[agents]]` entry.
+///
+/// `none` whenever some token request succeeds with no client credential under this config:
+///
+/// - `actor_auth = "actor_token"`: the agent authenticates with an RFC 8693 `actor_token`,
+///   which is not a client authentication method;
+/// - `actor_auth = "either"` (the default) with an `[[actor_trust]]` entry: an `actor_token`
+///   alone is accepted, at hop 0 and in an exchange;
+/// - `[token] require_actor_auth = false`: an exchange of an attenuo token needs no
+///   authentication at all.
 fn token_endpoint_auth_methods(config: &Config) -> Vec<&'static str> {
-    if config.token.actor_auth == ActorAuth::ActorToken {
-        return vec!["none"];
+    let token = &config.token;
+    let mut methods = Vec::new();
+    if token.actor_auth != ActorAuth::ActorToken {
+        methods.extend([
+            "client_secret_basic",
+            "client_secret_post",
+            "private_key_jwt",
+        ]);
+        if config.server.takes_client_certificates() {
+            methods.extend(["tls_client_auth", "self_signed_tls_client_auth"]);
+        }
     }
-    let mut methods = vec![
-        "client_secret_basic",
-        "client_secret_post",
-        "private_key_jwt",
-    ];
-    if config.server.takes_client_certificates() {
-        methods.extend(["tls_client_auth", "self_signed_tls_client_auth"]);
+    let actor_token_alone = match token.actor_auth {
+        ActorAuth::ActorToken => true,
+        ActorAuth::Either => !config.actor_trust.is_empty(),
+        ActorAuth::Secret => false,
+    };
+    if actor_token_alone || !token.require_actor_auth {
+        methods.push("none");
     }
     methods
 }
@@ -429,11 +511,51 @@ mod tests {
                  [issuer]\nissuer = \"https://attenuo.\\\"example\"\n",
                 "cannot hold unescaped",
             ),
+            (
+                "[server]\npublic_url = \"https://user@attenuo.example\"\n\
+                 [issuer]\nissuer = \"https://user@attenuo.example\"\n",
+                "userinfo",
+            ),
+            (
+                "[server]\npublic_url = \"https://u:p@attenuo.example:8443\"\n\
+                 [issuer]\nissuer = \"https://u:p@attenuo.example:8443\"\n",
+                "userinfo",
+            ),
         ];
         for (text, why) in cases {
             let got = unavailable_because(&config(text)).unwrap();
             assert!(got.contains(why), "{text}: {got}");
         }
+    }
+
+    #[test]
+    fn a_host_in_uppercase_or_a_default_port_is_warned_about() {
+        let at = |url: &str| {
+            config(&format!(
+                "[server]\npublic_url = \"{url}\"\n[issuer]\nissuer = \"{url}\"\n"
+            ))
+        };
+        for url in [
+            "https://attenuo.example",
+            "https://attenuo.example:8443/",
+            "http://127.0.0.1:8080",
+            "http://attenuo.example:443",
+        ] {
+            assert!(unavailable_because(&at(url)).is_none(), "{url}");
+            assert!(non_canonical(&at(url)).is_empty(), "{url}");
+        }
+        for (url, why) in [
+            ("https://Attenuo.example", "uppercase"),
+            ("https://attenuo.example:443", "default port 443"),
+            ("https://attenuo.example:443/", "default port 443"),
+            ("http://localhost:80", "default port 80"),
+        ] {
+            assert!(unavailable_because(&at(url)).is_none(), "{url}");
+            let got = non_canonical(&at(url));
+            assert_eq!(got.len(), 1, "{url}: {got:?}");
+            assert!(got[0].contains(why), "{url}: {got:?}");
+        }
+        assert_eq!(non_canonical(&at("https://ATTENUO.example:443")).len(), 2);
     }
 
     #[test]
@@ -445,6 +567,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("mode = \"on\""), "{err}");
+        let userinfo = "[server]\npublic_url = \"https://u@attenuo.example\"\n\
+                        [issuer]\nissuer = \"https://u@attenuo.example\"\n";
+        assert!(Discovery::from_config(&config(userinfo)).unwrap().is_none());
+        let on = format!("{userinfo}[oauth_discovery]\nmode = \"on\"\n");
+        let err = Discovery::from_config(&config(&on))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("userinfo"), "{err}");
         let off = format!("{BASE}[oauth_discovery]\nmode = \"off\"\n");
         assert!(Discovery::from_config(&config(&off)).unwrap().is_none());
         assert!(Discovery::from_config(&config(BASE)).unwrap().is_some());
@@ -463,6 +593,15 @@ mod tests {
             let text = format!("{BASE}[oauth_discovery]\nmode = \"off\"\n{bad}\n");
             assert!(Discovery::from_config(&config(&text)).is_err(), "{bad}");
         }
+        let path = "x".repeat(MAX_RESOURCE_DOCUMENTATION_BYTES - "https://d.example/".len());
+        let text = format!(
+            "{BASE}[oauth_discovery]\nresource_documentation = \"https://d.example/{path}\"\n"
+        );
+        assert!(Discovery::from_config(&config(&text)).unwrap().is_some());
+        let text = format!(
+            "{BASE}[oauth_discovery]\nresource_documentation = \"https://d.example/{path}x\"\n"
+        );
+        assert!(Discovery::from_config(&config(&text)).is_err());
         let long = "x".repeat(MAX_RESOURCE_NAME_CHARS + 1);
         let text = format!("{BASE}[oauth_discovery]\nresource_name = \"{long}\"\n");
         assert!(Discovery::from_config(&config(&text)).is_err());
@@ -470,19 +609,33 @@ mod tests {
 
     #[test]
     fn auth_methods_follow_actor_auth_and_the_listeners() {
-        assert_eq!(
-            token_endpoint_auth_methods(&config(BASE)),
-            [
-                "client_secret_basic",
-                "client_secret_post",
-                "private_key_jwt"
-            ]
-        );
-        let actor = format!("{BASE}[token]\nactor_auth = \"actor_token\"\n");
-        assert_eq!(token_endpoint_auth_methods(&config(&actor)), ["none"]);
+        const CLIENT: [&str; 3] = [
+            "client_secret_basic",
+            "client_secret_post",
+            "private_key_jwt",
+        ];
+        let trust = "[[actor_trust]]\nissuer = \"https://w.example\"\n\
+                     jwks_url = \"https://w.example/keys\"\naudience = \"attenuo\"\n";
+        let methods = |text: &str| token_endpoint_auth_methods(&config(text));
+        // The default: `either`, no `[[actor_trust]]`, `require_actor_auth = true`.
+        assert_eq!(methods(BASE), CLIENT);
+        // `either` with `[[actor_trust]]`: an actor_token alone is accepted.
+        let either = format!("{BASE}{trust}");
+        assert_eq!(methods(&either), [&CLIENT[..], &["none"]].concat());
+        // `secret` refuses an actor_token, with or without `[[actor_trust]]`.
+        let secret = format!("{BASE}[token]\nactor_auth = \"secret\"\n{trust}");
+        assert_eq!(methods(&secret), CLIENT);
+        // `actor_token`: no client credential is accepted at all.
+        let actor = format!("{BASE}[token]\nactor_auth = \"actor_token\"\n{trust}");
+        assert_eq!(methods(&actor), ["none"]);
         let doc = authorization_server(&config(&actor), "https://attenuo.example");
         assert!(doc
             .get("token_endpoint_auth_signing_alg_values_supported")
             .is_none());
+        // `require_actor_auth = false`: an exchange needs no authentication.
+        let open = format!("{BASE}[token]\nactor_auth = \"secret\"\nrequire_actor_auth = false\n");
+        assert_eq!(methods(&open), [&CLIENT[..], &["none"]].concat());
+        let open = format!("{BASE}[token]\nrequire_actor_auth = false\n");
+        assert_eq!(methods(&open), [&CLIENT[..], &["none"]].concat());
     }
 }

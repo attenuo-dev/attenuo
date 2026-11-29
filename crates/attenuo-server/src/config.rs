@@ -5458,6 +5458,26 @@ mod tests {
         assert!(Config::from_toml("[policy]\nunknown_tools = \"maybe\"\n").is_err());
     }
 
+    /// `.` and `..` are path dot segments: `/mcp/..` is `/` to a client that normalizes paths.
+    #[test]
+    fn dot_segment_upstream_names_are_rejected() {
+        for name in [".", ".."] {
+            let upstream =
+                format!("[[upstreams]]\nname = \"{name}\"\nurl = \"http://127.0.0.1:1/mcp\"\n");
+            let err = Config::from_toml(&upstream)
+                .unwrap()
+                .check_server_names()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dot segment"), "{name}: {err}");
+        }
+        let upstream = "[[upstreams]]\nname = \"v1.2\"\nurl = \"http://127.0.0.1:1/mcp\"\n";
+        Config::from_toml(upstream)
+            .unwrap()
+            .check_server_names()
+            .unwrap();
+    }
+
     /// SR-13: `/` in a server name makes `Tool::"<server>/<tool>"` ambiguous.
     #[test]
     fn slash_in_server_names_is_rejected() {

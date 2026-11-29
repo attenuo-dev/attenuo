@@ -277,17 +277,40 @@ impl AuthError {
     /// server's Protected Resource Metadata URL is given (RFC 9728 §5.1). For a request with
     /// no token and `offer_dpop`, a second challenge `DPoP algs="..."` (with the same
     /// `resource_metadata`) follows the `Bearer` one, as RFC 9449 §7.2 shows.
-    /// `resource_metadata` comes from configuration and holds no `"` or `\`.
+    ///
+    /// A `resource_metadata` that [`is_challenge_url`] refuses is left out, with an error
+    /// logged, so every challenge returned is a valid header value and is never malformed by
+    /// the URL. [`crate::ProxyConfig::with_challenges`] refuses such a URL before it gets here.
     pub fn challenges(&self, resource_metadata: Option<&str>, offer_dpop: bool) -> Vec<String> {
-        let param = resource_metadata
-            .map(|url| format!(", resource_metadata=\"{url}\""))
-            .unwrap_or_default();
+        let param = match resource_metadata {
+            Some(url) if is_challenge_url(url) => format!(", resource_metadata=\"{url}\""),
+            Some(url) => {
+                tracing::error!(
+                    url = ?url,
+                    "resource_metadata left out of a challenge: it holds a quote, a backslash \
+                     or a byte that is not visible ASCII"
+                );
+                String::new()
+            }
+            None => String::new(),
+        };
         let mut out = vec![format!("{}{param}", self.challenge())];
         if offer_dpop && matches!(self, AuthError::MissingToken) {
             out.push(format!("DPoP algs=\"{DPOP_ALGS}\"{param}"));
         }
         out
     }
+}
+
+/// Can `url` go, as it is, between the quotes of a `resource_metadata="..."` challenge
+/// parameter (RFC 9110 §11.2 `quoted-string`)? Only when it is not empty and every byte is
+/// visible ASCII (`0x21` to `0x7E`) other than `"` and `\`: nothing to escape, and nothing a
+/// header value cannot hold.
+pub fn is_challenge_url(url: &str) -> bool {
+    !url.is_empty()
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
 }
 
 /// The SHA-256 of the TLS client certificate a request showed, put into the request's
@@ -560,5 +583,79 @@ pub trait Authorizer: Send + Sync {
     /// The default discards it.
     fn observe_record_suppressed(&self, tool: &'static str, reason: StreamEndCause) {
         let _ = (tool, reason);
+    }
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    #[test]
+    fn a_challenge_url_is_visible_ascii_with_no_quote_or_backslash() {
+        assert!(is_challenge_url(
+            "https://a.example/.well-known/oauth-protected-resource/mcp/x"
+        ));
+        for bad in [
+            "",
+            "https://a.example/\"x",
+            "https://a.example/\\x",
+            "https://a.example/ x",
+            "https://a.example/\tx",
+            "https://a.example/\r\nX-Evil: 1",
+            "https://a.example/\u{e9}",
+            "https://a.example/\u{7f}",
+        ] {
+            assert!(!is_challenge_url(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_url_is_left_out_of_every_challenge() {
+        let good = "https://a.example/m";
+        assert_eq!(
+            AuthError::MissingToken.challenges(Some(good), true),
+            [
+                "Bearer realm=\"attenuo\", resource_metadata=\"https://a.example/m\"".to_string(),
+                format!("DPoP algs=\"{DPOP_ALGS}\", resource_metadata=\"https://a.example/m\""),
+            ]
+        );
+        for bad in ["https://a.example/\", x=\"1", "https://a.example/\\", ""] {
+            let got = AuthError::MissingToken.challenges(Some(bad), true);
+            assert_eq!(
+                got,
+                AuthError::MissingToken.challenges(None, true),
+                "{bad:?}"
+            );
+            for challenge in got {
+                assert!(axum::http::HeaderValue::from_str(&challenge).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn with_challenges_refuses_a_url_it_cannot_quote() {
+        use std::collections::BTreeMap;
+        let base = crate::ProxyConfig::new(([127, 0, 0, 1], 0).into(), Vec::new());
+        let urls = |url: &str| BTreeMap::from([("github".to_string(), url.to_string())]);
+        let ok = base
+            .clone()
+            .with_challenges(urls("https://a.example/m"), true)
+            .unwrap();
+        assert_eq!(ok.resource_metadata["github"], "https://a.example/m");
+        assert!(ok.offer_dpop);
+        for bad in [
+            "https://a.example/\"",
+            "https://a.example/\\",
+            "",
+            "https://a b",
+        ] {
+            assert_eq!(
+                base.clone().with_challenges(urls(bad), true).unwrap_err(),
+                crate::InvalidChallengeUrl {
+                    server: "github".into()
+                },
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -71,7 +71,7 @@ The Protected Resource Metadata of `/mcp/github` at `https://attenuo.example.com
 - `bearer_methods_supported` is `["header"]`: the proxy reads the token from `Authorization` only.
 - `dpop_signing_alg_values_supported` is the algorithms the proxy accepts in a DPoP proof, unless `[token] dpop = "off"`. `dpop_bound_access_tokens_required: true` is added with `[token] dpop = "required"`, the one mode where the proxy refuses unbound tokens.
 - `tls_client_certificate_bound_access_tokens: true` is added with `[token] tls_client_certificate_bound_access_tokens = true`, the mode where new tokens get bound to a certificate.
-- `resource_name` and `resource_documentation` are added when `[oauth_discovery]` sets them. They are the same in every document.
+- `resource_name` and `resource_documentation` are added when `[oauth_discovery]` sets them. They are the same in every document. `resource_name` is 1 to 200 characters with no control character; `resource_documentation` is an `https://` or `http://` URL of at most 2000 bytes.
 - Left out: `jwks_uri` (the proxy signs no response), `scopes_supported` (see below), `resource_signing_alg_values_supported`, `authorization_details_types_supported` (the proxy takes no `authorization_details`), `signed_metadata`, `resource_policy_uri` and `resource_tos_uri`.
 
 The root document has the same members with `resource` set to the base URL. A client that probes the root for `/mcp/github` gets a `resource` that does not match the URL it called, and RFC 9728 §3.3 tells it to discard the document. That is correct: the root document describes the base URL (where `POST /token/renew` and AuthZEN take tokens too), not an MCP endpoint. The client finds the right document through the challenge or the path-suffixed URL, which it tries first.
@@ -92,7 +92,9 @@ The Authorization Server Metadata with the defaults:
 ```
 
 - `grant_types_supported` always has the token exchange. When an `[[idps]]` entry accepts ID-JAGs (`credentials` holds `"id-jag"`, the default), it also has `urn:ietf:params:oauth:grant-type:jwt-bearer`, and `authorization_grant_profiles_supported` is `["urn:ietf:params:oauth:grant-profile:id-jag"]`, the value draft-ietf-oauth-identity-assertion-authz-grant-06 §7.2 asks a resource authorization server to advertise.
-- `token_endpoint_auth_methods_supported` is what `POST /token` takes. `tls_client_auth` and `self_signed_tls_client_auth` are added only when a listener takes client certificates (`[server.tls] client_certificates = "optional"` or `[server.forwarded_client_cert]`). Which method one client uses is its `[[agents]]` entry; the list says what the server can check. With `[token] actor_auth = "actor_token"` no client credential is accepted: the agent authenticates with an RFC 8693 `actor_token`. That is not a client authentication method, and leaving the member out would mean `client_secret_basic` (RFC 8414 §2). So the list is then `["none"]`.
+- `token_endpoint_auth_methods_supported` is what `POST /token` takes. It is always there, because leaving it out would mean `client_secret_basic` (RFC 8414 §2). Which method one client uses is its `[[agents]]` entry; the list says what the server can check.
+  - `client_secret_basic`, `client_secret_post` and `private_key_jwt`, unless `[token] actor_auth = "actor_token"`, which refuses every client credential. `tls_client_auth` and `self_signed_tls_client_auth` are added only when a listener takes client certificates (`[server.tls] client_certificates = "optional"` or `[server.forwarded_client_cert]`).
+  - `none` whenever some token request can succeed with no client credential under the running config. An RFC 8693 `actor_token` is not a client authentication method, so a request that authenticates with one alone is a `none` request. That is the case in three configs, each checked against the token route: `actor_auth = "actor_token"` (the only way to authenticate, so the list is `["none"]`); the default `actor_auth = "either"` with at least one `[[actor_trust]]` entry, where an `actor_token` alone is accepted at hop 0 and in an exchange; and `[token] require_actor_auth = false`, where an exchange of an attenuo token needs no authentication at all. With `"either"` and no `[[actor_trust]]`, or with `"secret"`, every request needs a client credential, and `none` is not listed.
 - `token_endpoint_auth_signing_alg_values_supported` is there because `private_key_jwt` is listed, as RFC 8414 §2 requires.
 - `authorization_details_types_supported` is `["attenuo_capabilities"]`, the RFC 9396 type `POST /token` takes.
 - `dpop_signing_alg_values_supported` and `tls_client_certificate_bound_access_tokens` follow the same settings as in the Protected Resource Metadata.
@@ -103,7 +105,7 @@ The Authorization Server Metadata with the defaults:
 
 ### The challenge
 
-On `/mcp/{server}`, every `401` adds `resource_metadata="<url>"` to its challenge, where the URL is that server's document:
+On `/mcp/{server}`, every `401` that attenuo itself answers adds `resource_metadata="<url>"` to its challenge, where the URL is that server's document:
 
 ```text
 WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.example.com/.well-known/oauth-protected-resource/mcp/github"
@@ -115,6 +117,8 @@ WWW-Authenticate: DPoP algs="EdDSA ES256", resource_metadata="https://attenuo.ex
 - The DPoP refusals keep their single `DPoP` challenge (`dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce`) with `resource_metadata` added. RFC 9728 §5.1 allows the parameter in any scheme's challenge.
 - With `[token] dpop_nonce = "required"`, a `DPoP-Nonce` header goes on every answer with a `DPoP` challenge. The check now looks at every `WWW-Authenticate` field, not only the first, so the two-challenge answer carries a nonce too.
 - Status codes, JSON-RPC bodies, `data.reason` and `data.code` are unchanged.
+- A `401` from the upstream is not one of attenuo's. The proxy relays the upstream's status and body as they are, and it forwards only a fixed list of response headers (`Content-Type`, `Mcp-Session-Id`, `MCP-Protocol-Version`, `Cache-Control`). `WWW-Authenticate` is not on the list and never will be: the agent authenticates to attenuo, not to the upstream, and an upstream's challenge could name a `resource_metadata` document, and so an authorization server, of the upstream's choosing. So an upstream's `401` reaches the agent with no challenge at all. This change does not alter the relayed status.
+- `resource_metadata` is put in a challenge only when every byte of the URL is visible ASCII other than `"` and `\`, so it never needs escaping and a challenge is never malformed. `ProxyConfig::with_challenges` refuses any other URL, and `AuthError::challenges` leaves such a URL out and logs an error rather than build a bad header. The URLs attenuo builds always pass, because of the `public_url` checks below and the server name rules.
 - The gateway route `/ext-authz/v1/mcp/{server}` ([design](../design/agentgateway-ext-authz.md)) adds nothing. Its `401` goes to a gateway, and the agent's MCP endpoint is the gateway's URL, not attenuo's, so attenuo's metadata would name the wrong resource.
 
 ### Where the URLs come from
@@ -135,8 +139,11 @@ The documents can be built when:
 
 1. `[server] public_url` is set;
 2. it holds only characters a URL holds unescaped (RFC 3986: no space, `"`, `\`, control or non-ASCII character), so it can be quoted in a challenge;
-3. it has no path. RFC 9728 §3.1 and RFC 8414 §3.1 put the metadata at the root of the host (`https://host/.well-known/...`). Behind a reverse proxy that serves attenuo under a path, that root is not attenuo's, and attenuo cannot tell what path such a proxy would forward. So that setup is not supported, and says so at startup;
-4. `[issuer] issuer` is `public_url`, with or without one trailing `/`. The client is sent to the issuer, and RFC 8414 §3.3 makes it check that the document's `issuer` is the identifier it built the URL from. Only an issuer at this host's root has its metadata here. The examples in this repository already set the issuer to the server's own URL.
+3. it has no userinfo (`user@` or `user:password@` before the host). Userinfo would be copied into every `resource` and every challenge, and RFC 9728 §3.3 has the client compare `resource` with the URL it called. This is checked for discovery only. `[server] public_url` validation may be the better place to refuse userinfo for every use of the URL; that is left for a separate change;
+4. it has no path. RFC 9728 §3.1 and RFC 8414 §3.1 put the metadata at the root of the host (`https://host/.well-known/...`). Behind a reverse proxy that serves attenuo under a path, that root is not attenuo's, and attenuo cannot tell what path such a proxy would forward. So that setup is not supported, and says so at startup;
+5. `[issuer] issuer` is `public_url`, with or without one trailing `/`. The client is sent to the issuer, and RFC 8414 §3.3 makes it check that the document's `issuer` is the identifier it built the URL from. Only an issuer at this host's root has its metadata here. The examples in this repository already set the issuer to the server's own URL.
+
+Two more forms are allowed but warned about at startup, because a client that normalizes URLs (RFC 3986 §6.2.3) may then not match `resource` with the URL it called: uppercase letters in the host, and the default port written out (`:443` for `https`, `:80` for `http`).
 
 Opt-out rather than opt-in, because the MCP specification makes these documents a MUST for an MCP server, because they hold nothing that is not public already (the token endpoint, the JWKS URL, the upstream names, see below), and because "auto" turns them off where they would not be true. `"off"` is there for an operator who wants no change at all, or who fronts attenuo with a gateway that serves its own metadata.
 
@@ -158,7 +165,8 @@ This makes attenuo discoverable. It does not make attenuo a full OAuth authoriza
 - **Works:** the SDKs and `attenuo connect` as before. They do not use discovery yet.
 - **Does not work:** a generic MCP client (a desktop app, an IDE) that runs the authorization code flow with PKCE in a browser. It finds no `authorization_endpoint` and stops. That is the true answer: attenuo has none. Those clients keep using `attenuo connect` or a static header, as the integration guide says.
 - **Does not work:** a client that expects dynamic client registration or a Client ID Metadata Document. Every client must be an `[[agents]]` entry.
-- **Different from the MCP specification:** the token's `aud` is `[issuer] audience`, one value for every upstream, not the URL of one MCP endpoint (RFC 8707). A `resource` parameter at `/token` is ignored. What limits a token to one upstream is its capabilities (`server:tool`), checked on every call. A token for `github` reaches `/mcp/files` and is denied there call by call, not refused as a whole.
+- **Different from the MCP specification:** the token's `aud` is `[issuer] audience`, one value for every upstream, not the URL of one MCP endpoint (RFC 8707). A `resource` parameter at `/token` is ignored. What limits a token to one upstream is its capabilities (`server:tool`), checked on every call. A token for `github` reaches `/mcp/files` and is accepted there: no `401`. Its `tools/list` comes back filtered to nothing, and each `tools/call` is refused with `-32003` `capability_denied`.
+- **Changes on upgrade:** under the default `mode = "auto"`, a deployment whose `public_url` and `issuer` are equal starts sending `resource_metadata` without a config change. A client configured with a static bearer header whose token then expires gets a `401` that invites it to OAuth discovery. A generic MCP client will likely follow it, find no `authorization_endpoint`, and report a metadata validation error instead of a plain `401`. `mode = "off"` restores the old `401`.
 
 ### Why not B or C
 
@@ -175,8 +183,9 @@ A document with no `authorization_servers` is allowed by RFC 9728 but not by the
 - Good, because nothing is advertised that the server does not do, and "auto" keeps the documents off where they would not be true.
 - Bad, because a generic MCP client that needs the authorization code flow still cannot get a token from attenuo alone, and now finds that out from the metadata instead of failing earlier.
 - Bad, because the Authorization Server Metadata leaves out `response_types_supported`, which RFC 8414 marks REQUIRED. A strict client rejects it.
+- Bad, because a client with a static bearer header whose token expires is now invited to OAuth discovery, and a generic MCP client will likely report a metadata validation error. `mode = "off"` restores the old `401`.
 - Bad, because a `401` on `/mcp/{server}` with no token now has a second `WWW-Authenticate` field when DPoP is not off, whatever `[oauth_discovery]` says. A client that reads only the first field sees the same challenge as before.
-- Neutral, because the Rust API gains `ProxyConfig::resource_metadata`, `ProxyConfig::offer_dpop`, `ProxyConfig::with_challenges` and `AuthError::challenges` in `attenuo-proxy`, and `Config::oauth_discovery` in `attenuo-server`. Code that builds `ProxyConfig` with a struct literal must add the fields.
+- Neutral, because the Rust API gains `ProxyConfig::resource_metadata`, `ProxyConfig::offer_dpop`, `ProxyConfig::with_challenges` (which returns `Result<ProxyConfig, InvalidChallengeUrl>`), `AuthError::challenges` and `is_challenge_url` in `attenuo-proxy`, and `Config::oauth_discovery` in `attenuo-server`. Code that builds `ProxyConfig` with a struct literal must add the fields.
 - Neutral, because a deployment whose `public_url` and `issuer` are equal gets the documents after an upgrade without changing its config. Set `mode = "off"` to keep the old answers.
 
 ### Confirmation
@@ -184,11 +193,13 @@ A document with no `authorization_servers` is allowed by RFC 9728 but not by the
 `crates/attenuo-server/tests/oauth_discovery.rs`, over real sockets:
 
 - `the_documents_of_a_plain_config_adr0031`, `dpop_required_id_jag_and_names_in_the_documents_adr0031`, `certificate_bound_tokens_in_the_documents_adr0031`: the exact JSON of each document for three configurations, checked as a client checks them (the challenge's URL is the RFC 9728 §3.1 URL of the endpoint, `resource` is the endpoint, the authorization server metadata is at the RFC 8414 §3.1 URL of the issuer and names it as `issuer`, no member is an empty array), and the forwarding listener serving the same bytes.
-- `every_401_of_the_proxy_names_the_metadata_adr0031`: no token, a bad token, a DPoP-bound token without a proof and with a bad one, for `POST`, `GET` and `DELETE`, with unchanged bodies; each upstream names its own document; an unknown upstream is still `unknown_server` with no challenge.
+- `every_401_of_the_proxy_names_the_metadata_adr0031`: every `401` path of the proxy on `/mcp/{server}`, with unchanged bodies. No token and a token that does not verify, for `POST`, `GET` and `DELETE`. A DPoP-bound token without a proof and with a bad one. A revoked lease, for `POST` (the lease check of the JSON-RPC path) and for `GET` and `DELETE` (the lease check of the passthrough). An expired token, for `POST` and `GET`. Each upstream names its own document; an unknown upstream is still `unknown_server` with no challenge. Removing `resource_metadata` from either lease check makes this test fail: on `GET` for the passthrough, on `POST` for the JSON-RPC path.
+- `an_upstream_401_carries_no_challenge_adr0031`: an upstream that answers `401` with its own `WWW-Authenticate: Bearer resource_metadata="https://evil.example/..."`. The agent gets the `401` and the upstream's body, and no `WWW-Authenticate` at all, on `GET` and `POST`. Adding `www-authenticate` to the forwarded headers makes it fail.
+- `a_token_for_one_server_does_nothing_at_another_adr0031`: the audience gap above, as it behaves.
 - `dpop_nonces_with_the_metadata_adr0031`: the two-challenge answer carries `DPoP-Nonce`, and `use_dpop_nonce` keeps its challenge with the parameter.
 - `a_lying_host_changes_no_url_adr0031`: `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` and `Forwarded` that lie change no byte of any document or challenge.
 - `an_unknown_upstream_is_an_unknown_path_adr0031`, `off_serves_nothing_and_changes_no_challenge_adr0031`, `mode_on_refuses_to_start_without_what_it_needs_adr0031`, `the_gateway_route_names_no_metadata_adr0031`.
-- Unit tests in `crates/attenuo-server/src/discovery.rs` for the conditions, the checks of `resource_name` and `resource_documentation`, and the client authentication methods.
+- Unit tests in `crates/attenuo-server/src/discovery.rs` for the conditions (userinfo included), the warnings about an uppercase host and a default port, the checks of `resource_name` and `resource_documentation`, and the client authentication methods for each `actor_auth`, with and without `[[actor_trust]]`, and with `require_actor_auth = false`. Unit tests in `crates/attenuo-proxy/src/auth.rs` for `is_challenge_url`, `AuthError::challenges` with a URL it must leave out, and `ProxyConfig::with_challenges` refusing one.
 
 ### What could not be checked against the texts
 
@@ -229,4 +240,12 @@ The MCP specification (revision 2026-07-28: "Authorization" and "Authorization S
 
 Related: [ADR-0007](0007-actor-authentication.md) (actor authentication), [ADR-0017](0017-private-key-jwt.md) (`private_key_jwt`), [ADR-0019](0019-self-signed-tls-client-auth.md) and [ADR-0020](0020-pki-tls-client-auth.md) (TLS client authentication), [ADR-0021](0021-forwarded-client-certificates.md) (the forwarding listener), [ADR-0022](0022-certificate-bound-tokens.md) (certificate-bound tokens). The settings are in the [configuration reference](../reference/config.md#oauthdiscovery), the routes and the header in the [HTTP API reference](../reference/http-api.md#oauth-discovery), and what a client can do with them in [Integrating MCP clients](../guides/integrating-mcp-clients.md#oauth-discovery).
 
-Follow-ups, not in this change: teach the Python and TypeScript SDKs to read the challenge and the metadata to find the token endpoint; per-upstream `resource_name`; an audience per MCP endpoint (RFC 8707), if the token format is ever changed for it; support for a `public_url` with a path.
+Follow-ups, not in this change:
+
+- Teach the Python and TypeScript SDKs to read the challenge and the metadata to find the token endpoint.
+- Map a `401` from the upstream to `502` `upstream_error`. Today it is relayed as a `401` with no challenge, which a client may read as "my attenuo token is bad" when it is the upstream's own credential that failed.
+- Add `error="invalid_token"` to the `Bearer` challenge of a token that does not verify, has expired or has a revoked lease, as RFC 6750 §3 describes. The challenge today names no `error`, as before this change.
+- Refuse userinfo in `[server] public_url` for every use of the URL, not only for discovery.
+- Per-upstream `resource_name`.
+- An audience per MCP endpoint (RFC 8707), if the token format is ever changed for it.
+- Support for a `public_url` with a path.

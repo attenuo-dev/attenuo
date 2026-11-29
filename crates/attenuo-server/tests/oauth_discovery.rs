@@ -15,6 +15,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
+use attenuo_core::ManualClock;
 use attenuo_proxy::testing::{FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use attenuo_server::{AppState, Config};
@@ -52,6 +53,7 @@ struct Server {
     server: Running,
     state: Arc<AppState>,
     client: reqwest::Client,
+    clock: Arc<ManualClock>,
 }
 
 /// A server from `text` with the `github` and `files` upstreams (one fake MCP server), the
@@ -74,13 +76,15 @@ async fn start_with(dir: &Path, text: &str, edit: impl FnOnce(&mut Config)) -> S
     cfg.admin.token = Some(ADMIN.into());
     cfg.dev.allow_root_mint = true;
     edit(&mut cfg);
-    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let clock = ManualClock::new();
+    let (router, state) = attenuo_server::build_with_clock(&cfg, clock.clone()).unwrap();
     Server {
         _upstream: upstream,
         _upstream_task: upstream_task,
         server: Running::start(cfg, state.clone(), router).await,
         state,
         client: reqwest::Client::new(),
+        clock,
     }
 }
 
@@ -118,6 +122,11 @@ impl Server {
 
     /// A root token for alice's planner from the dev mint, bound to `key` when given.
     async fn root_token(&self, key: Option<&DpopKey>) -> String {
+        self.root_token_and_lease(key).await.0
+    }
+
+    /// [`Server::root_token`], and its lease.
+    async fn root_token_and_lease(&self, key: Option<&DpopKey>) -> (String, String) {
         let mut req = self
             .client
             .post(self.url("/admin/root-token"))
@@ -138,7 +147,23 @@ impl Server {
         let resp = req.send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let v: Value = resp.json().await.unwrap();
-        v["access_token"].as_str().unwrap().to_owned()
+        (
+            v["access_token"].as_str().unwrap().to_owned(),
+            v["lease"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// `POST /admin/leases/{lease}/revoke`.
+    async fn revoke(&self, lease: &str) {
+        let resp = self
+            .client
+            .post(self.url(&format!("/admin/leases/{lease}/revoke")))
+            .bearer_auth(ADMIN)
+            .json(&json!({"reason": "test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// `method /mcp/{server}` with these headers, as a refusal: status, every
@@ -517,6 +542,39 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
         [format!("DPoP error=\"invalid_dpop_proof\", {algs}, {rm}")]
     );
 
+    // A revoked lease: refused by the proxy's own lease check, on `POST` (the JSON-RPC path)
+    // and on `GET` and `DELETE` (the passthrough).
+    let (token, lease) = s.root_token_and_lease(None).await;
+    let auth = [("authorization", format!("Bearer {token}"))];
+    let (status, _, _, _) = s.mcp(reqwest::Method::POST, "github", &auth).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the token works before the revocation"
+    );
+    s.revoke(&lease).await;
+    for method in [
+        reqwest::Method::POST,
+        reqwest::Method::GET,
+        reqwest::Method::DELETE,
+    ] {
+        let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+        assert_unauthorized(&body, "lease_revoked");
+        assert_eq!(challenges, std::slice::from_ref(&bearer), "{method}");
+    }
+
+    // An expired token, past `[issuer] default_ttl_seconds` (900).
+    let token = s.root_token(None).await;
+    s.clock.advance(std::time::Duration::from_secs(901));
+    let auth = [("authorization", format!("Bearer {token}"))];
+    for method in [reqwest::Method::POST, reqwest::Method::GET] {
+        let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+        assert_unauthorized(&body, "token_expired");
+        assert_eq!(challenges, std::slice::from_ref(&bearer), "{method}");
+    }
+
     // Each server names its own document.
     let (_, challenges, _, _) = s.mcp(reqwest::Method::POST, "files", &[]).await;
     assert_eq!(
@@ -751,5 +809,89 @@ async fn the_gateway_route_names_no_metadata_adr0031() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     let challenges: Vec<_> = r.headers().get_all(WWW_AUTHENTICATE).iter().collect();
     assert_eq!(challenges, ["Bearer realm=\"attenuo\""]);
+    s.stop().await;
+}
+
+/// A `401` from the upstream is relayed as it is, without its `WWW-Authenticate`: the proxy
+/// forwards only a fixed list of response headers, so an upstream cannot send the agent to
+/// a metadata document of its choosing. The claim of ADR-0031 covers attenuo's own `401`s.
+#[tokio::test]
+async fn an_upstream_401_carries_no_challenge_adr0031() {
+    use axum::http::{header, StatusCode as S};
+    use axum::response::IntoResponse;
+    async fn refuse() -> axum::response::Response {
+        (
+            S::UNAUTHORIZED,
+            [
+                (
+                    header::WWW_AUTHENTICATE,
+                    "Bearer resource_metadata=\"https://evil.example/.well-known/\
+                     oauth-protected-resource\"",
+                ),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"upstream says no"}}"#,
+        )
+            .into_response()
+    }
+    let hostile = attenuo_proxy::testing::spawn_router(
+        axum::Router::new().route("/mcp", axum::routing::any(refuse)),
+    )
+    .await
+    .unwrap();
+    let url = hostile.url("/mcp");
+    let dir = tempfile::tempdir().unwrap();
+    let s = start_with(dir.path(), ON, |cfg| {
+        cfg.upstreams = vec![UpstreamConfig::new("github", url)];
+    })
+    .await;
+    let token = s.root_token(None).await;
+    let auth = [("authorization", format!("Bearer {token}"))];
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method}: relayed as it is"
+        );
+        assert_eq!(
+            body["error"]["message"], "upstream says no",
+            "{method}: {body}"
+        );
+        assert!(challenges.is_empty(), "{method}: {challenges:?}");
+    }
+    s.stop().await;
+}
+
+/// The audience gap of ADR-0031: a token is not bound to one `/mcp/{server}`. A token for
+/// `github` is accepted at `/mcp/files`, where its capabilities allow nothing, so every call
+/// is refused there by policy and the tool list is filtered empty.
+#[tokio::test]
+async fn a_token_for_one_server_does_nothing_at_another_adr0031() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), ON).await;
+    let token = s.root_token(None).await;
+    let post = |body: Value| {
+        s.client
+            .post(s.url("/mcp/files"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+    let resp = post(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "accepted: not a 401");
+    let list: Value = resp.json().await.unwrap();
+    assert_eq!(list["result"]["tools"], json!([]), "{list}");
+    let resp = post(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {}},
+    }))
+    .await
+    .unwrap();
+    let call: Value = resp.json().await.unwrap();
+    assert_eq!(call["error"]["code"], -32003, "{call}");
+    assert_eq!(call["error"]["data"]["code"], "capability_denied", "{call}");
     s.stop().await;
 }

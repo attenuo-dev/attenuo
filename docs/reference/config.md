@@ -323,7 +323,7 @@ One table per MCP server, using streamable HTTP.
 
 | Key | Meaning |
 | --- | --- |
-| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`; `attenuo` is reserved. |
+| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. |
 | `url` | Upstream MCP endpoint. |
 
 ## `[[ext_authz]]`
@@ -657,13 +657,13 @@ A request that authenticates as a PEP gets `context.diagnostics` under `[authzen
 
 ## `[oauth_discovery]`
 
-OAuth discovery for MCP clients ([ADR-0031](../decisions/0031-mcp-oauth-discovery.md)). When it is on, the server serves the OAuth 2.0 Protected Resource Metadata (RFC 9728) of each `/mcp/{server}` and of the base URL, and the Authorization Server Metadata (RFC 8414) of its token endpoint, and every `401` on `/mcp/{server}` names the metadata URL in `WWW-Authenticate` ([HTTP API](http-api.md#oauth-discovery)). Every URL in them is built from `[server] public_url` and `[issuer] issuer`, never from a request.
+OAuth discovery for MCP clients ([ADR-0031](../decisions/0031-mcp-oauth-discovery.md)). When it is on, the server serves the OAuth 2.0 Protected Resource Metadata (RFC 9728) of each `/mcp/{server}` and of the base URL, and the Authorization Server Metadata (RFC 8414) of its token endpoint, and every `401` attenuo answers on `/mcp/{server}` names the metadata URL in `WWW-Authenticate` (a `401` from the upstream is relayed with no challenge) ([HTTP API](http-api.md#oauth-discovery)). Every URL in them is built from `[server] public_url` and `[issuer] issuer`, never from a request.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"auto"` | `"auto"`: on when the documents can be built, off otherwise, with one log line at startup that says why. They can be built when `[server] public_url` is set, has no path (`https://attenuo.example.com`, not `https://example.com/attenuo`), holds no space, quote or other character a URL cannot hold unescaped, and `[issuer] issuer` is the same URL (with or without one trailing `/`). `"on"`: the same, but the server refuses to start when they cannot be built. `"off"`: nothing is served, and the challenges carry no `resource_metadata`. Any other value refuses to start. |
+| `mode` | `"auto"` | `"auto"`: on when the documents can be built, off otherwise, with one log line at startup that says why. They can be built when `[server] public_url` is set, has no path (`https://attenuo.example.com`, not `https://example.com/attenuo`), holds no space, quote or other character a URL cannot hold unescaped, has no userinfo (`user@` before the host), and `[issuer] issuer` is the same URL (with or without one trailing `/`). Uppercase letters in the host, or the default port written out (`:443` for `https`, `:80` for `http`), are allowed but warned about at startup: a client that normalizes the URL it called may then not match the `resource` of the metadata. `"on"`: the same, but the server refuses to start when they cannot be built. `"off"`: nothing is served, and the challenges carry no `resource_metadata`. Any other value refuses to start. |
 | `resource_name` | none | RFC 9728 `resource_name`: a name for people, in every Protected Resource Metadata document. 1 to 200 characters, no control characters. |
-| `resource_documentation` | none | RFC 9728 `resource_documentation`: an `https://` or `http://` URL of a page for the people who use these MCP servers, in every Protected Resource Metadata document. No space, quote or control character. |
+| `resource_documentation` | none | RFC 9728 `resource_documentation`: an `https://` or `http://` URL of a page for the people who use these MCP servers, in every Protected Resource Metadata document. At most 2000 bytes, no space, quote or control character. |
 
 `resource_name` and `resource_documentation` are checked at startup in every mode. What the documents say also follows other settings: `[token] dpop` (`dpop_signing_alg_values_supported`, and `dpop_bound_access_tokens_required` with `"required"`), `[token] tls_client_certificate_bound_access_tokens`, `[token] actor_auth`, the listeners that take client certificates, and whether an `[[idps]]` entry accepts ID-JAGs. They are built once at startup: a change needs a restart.
 

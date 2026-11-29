@@ -118,7 +118,10 @@ const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event-id"];
 
 /// Upstream response headers forwarded back to the client. `Content-Length` and hop-by-hop
-/// headers are recomputed by the server.
+/// headers are recomputed by the server. Never `WWW-Authenticate`: the agent authenticates to
+/// attenuo, not to the upstream, and a challenge from the upstream could send it to a
+/// `resource_metadata` document, and an authorization server, of the upstream's choosing
+/// (ADR-0031). An upstream's `401` reaches the agent with no challenge.
 const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     HEADER_MCP_SESSION_ID,
@@ -230,7 +233,24 @@ pub fn router_with_clock(
         .iter()
         .map(|r| (r.server.clone(), ext_authz::Entry::from_config(r)))
         .collect();
-    let resource_metadata = config.resource_metadata.into_iter().collect();
+    // `resource_metadata` is a public field, so a config may hold a URL
+    // `ProxyConfig::with_challenges` would refuse: leave it out, loudly, once here.
+    let resource_metadata = config
+        .resource_metadata
+        .into_iter()
+        .filter(|(server, url)| {
+            let ok = crate::auth::is_challenge_url(url);
+            if !ok {
+                tracing::error!(
+                    server = %server.escape_debug(),
+                    url = ?url,
+                    "resource_metadata not used: it holds a quote, a backslash or a byte that is \
+                     not visible ASCII"
+                );
+            }
+            ok
+        })
+        .collect();
     let offer_dpop = config.offer_dpop;
     let state = Arc::new(AppState {
         upstreams,
@@ -447,9 +467,17 @@ fn unauthorized_with(
         add_decision_header(&mut resp, &[id]);
     }
     for challenge in err.challenges(extras.resource_metadata, extras.offer_dpop) {
-        if let Ok(challenge) = HeaderValue::from_str(&challenge) {
-            resp.headers_mut()
-                .append(header::WWW_AUTHENTICATE, challenge);
+        // `AuthError::challenges` puts only visible ASCII in a challenge, so this does not
+        // fail; if it ever did, the answer says so in the log rather than lose it quietly.
+        match HeaderValue::from_str(&challenge) {
+            Ok(challenge) => {
+                resp.headers_mut()
+                    .append(header::WWW_AUTHENTICATE, challenge);
+            }
+            Err(_) => tracing::error!(
+                challenge = ?challenge,
+                "a WWW-Authenticate challenge is not a valid header value and was not sent"
+            ),
         }
     }
     resp

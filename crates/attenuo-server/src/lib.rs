@@ -601,7 +601,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
                     .map(|d| d.metadata_urls())
                     .unwrap_or_default(),
                 config.token.dpop != config::DpopMode::Off,
-            ),
+            )
+            .expect("`Discovery::from_config` checked every metadata URL"),
         authorizer,
         state.clock.clone(),
     )

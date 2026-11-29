@@ -149,6 +149,18 @@ pub struct ProxyConfig {
     pub offer_dpop: bool,
 }
 
+/// A [`ProxyConfig::resource_metadata`] URL that cannot be put in a `WWW-Authenticate`
+/// challenge as it is ([`ProxyConfig::with_challenges`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the resource_metadata URL of server {server:?} is empty or holds a quote, a backslash or a \
+     byte that is not visible ASCII"
+)]
+pub struct InvalidChallengeUrl {
+    /// The server whose URL was refused.
+    pub server: String,
+}
+
 fn default_upstream_connect_timeout() -> Duration {
     DEFAULT_UPSTREAM_CONNECT_TIMEOUT
 }
@@ -218,14 +230,28 @@ impl ProxyConfig {
     }
 
     /// Set [`ProxyConfig::resource_metadata`] and [`ProxyConfig::offer_dpop`].
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidChallengeUrl`] for the first URL that cannot be quoted in a challenge as it
+    /// is ([`crate::auth::is_challenge_url`]: empty, or holding `"`, `\` or a byte that is not
+    /// visible ASCII); the config is then not changed.
     pub fn with_challenges(
         mut self,
         resource_metadata: BTreeMap<String, String>,
         offer_dpop: bool,
-    ) -> Self {
+    ) -> Result<Self, InvalidChallengeUrl> {
+        if let Some((server, _)) = resource_metadata
+            .iter()
+            .find(|(_, url)| !crate::auth::is_challenge_url(url))
+        {
+            return Err(InvalidChallengeUrl {
+                server: server.clone(),
+            });
+        }
         self.resource_metadata = resource_metadata;
         self.offer_dpop = offer_dpop;
-        self
+        Ok(self)
     }
 
     /// Set [`ProxyConfig::ext_authz`].

@@ -391,13 +391,13 @@ The Authorization Server Metadata:
 ```
 
 - `grant_types_supported` adds `urn:ietf:params:oauth:grant-type:jwt-bearer`, and `authorization_grant_profiles_supported` is `["urn:ietf:params:oauth:grant-profile:id-jag"]`, when an `[[idps]]` entry accepts ID-JAGs.
-- `token_endpoint_auth_methods_supported` adds `tls_client_auth` and `self_signed_tls_client_auth` when a listener takes client certificates. With `[token] actor_auth = "actor_token"` it is `["none"]`: no client credential is accepted, and the agent authenticates with an `actor_token` instead.
+- `token_endpoint_auth_methods_supported` adds `tls_client_auth` and `self_signed_tls_client_auth` when a listener takes client certificates. It adds `none` whenever a token request can succeed with no client credential: with `[token] actor_auth = "either"` (the default) and an `[[actor_trust]]` entry, where an `actor_token` alone is accepted, and with `[token] require_actor_auth = false`, where an exchange needs no authentication. With `actor_auth = "actor_token"` it is `["none"]`: no client credential is accepted, and the agent authenticates with an `actor_token` instead.
 - `dpop_signing_alg_values_supported` and `tls_client_certificate_bound_access_tokens` follow the same settings as above.
 - There is no `authorization_endpoint`, `registration_endpoint`, `response_types_supported` or `scopes_supported`: attenuo has no authorization code flow and no client registration. A client that needs them cannot get a token from attenuo alone ([what works](../guides/integrating-mcp-clients.md#oauth-discovery)).
 
 Every URL in the documents is built at startup from `[server] public_url`. No request header (`Host`, `X-Forwarded-*`, `Forwarded`) changes any of them.
 
-**The `401` challenge.** With discovery on, every `401` on `/mcp/{server}` names that server's document in a `resource_metadata` parameter (RFC 9728 §5.1):
+**The `401` challenge.** With discovery on, every `401` that attenuo itself answers on `/mcp/{server}` names that server's document in a `resource_metadata` parameter (RFC 9728 §5.1):
 
 ```text
 WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.example.com/.well-known/oauth-protected-resource/mcp/github"
@@ -406,6 +406,7 @@ WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.exa
 - A request with no token gets a second field when `[token] dpop` is not `"off"`, whether discovery is on or not: `WWW-Authenticate: DPoP algs="EdDSA ES256"`, with the same `resource_metadata` when discovery is on (RFC 9449 §7.2). `Bearer` is always the first field.
 - A DPoP refusal keeps its one `DPoP` challenge (`error="invalid_token", error_description="dpop_required"`, `error="invalid_dpop_proof"` or `error="use_dpop_nonce"`, each with `algs`), plus `resource_metadata`.
 - The status, the JSON-RPC body and `data.reason` do not change.
+- A `401` from the upstream is relayed with the upstream's status and body and no `WWW-Authenticate` at all. The proxy never forwards the upstream's `WWW-Authenticate`: the agent authenticates to attenuo, not to the upstream, and an upstream's challenge could send the agent to a metadata document and an authorization server of the upstream's choosing.
 - The gateway route `/ext-authz/v1/mcp/{server}` adds nothing to its challenges.
 
 ## Token
