@@ -299,7 +299,8 @@ pub(crate) async fn discover(http: &reqwest::Client, base: &str, upstream: &str)
     if status != reqwest::StatusCode::OK {
         return Err(fail(format!("{url} answered HTTP {status}")));
     }
-    if let Some(encoding) = resp.headers().get(reqwest::header::CONTENT_ENCODING) {
+    // Every field: a second `Content-Encoding` field encodes the body too.
+    for encoding in resp.headers().get_all(reqwest::header::CONTENT_ENCODING) {
         let encoding = String::from_utf8_lossy(encoding.as_bytes())
             .trim()
             .to_ascii_lowercase();

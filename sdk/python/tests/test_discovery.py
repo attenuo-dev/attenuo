@@ -231,6 +231,9 @@ def test_http_to_loopback_is_only_for_the_endpoints_own_loopback_origin() -> Non
         "0177.0.0.1",
         "127.0.0.01",
         "[0:0:0:0:0:0:0:1]",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:7f00:1%25eth0]",
+        "[fe80::1%25eth0]",
         "%61ttenuo.example",
         "256.0.0.1",
     ],
@@ -247,6 +250,15 @@ def test_a_host_written_another_way_is_refused(host: str) -> None:
             allow_other_origin=True,
         )
     assert e.value.reason == "invalid_metadata_url"
+
+
+def test_an_ipv6_host_with_an_ipv4_part_is_refused_on_every_python() -> None:
+    # Python 3.13 writes ::ffff:7f00:1 as ::ffff:127.0.0.1; older ones do not. Refused by
+    # its own rule, so every version answers the same.
+    with pytest.raises(ResourceDiscoveryError) as e:
+        metadata_url("http://[::ffff:127.0.0.1]/mcp/github")
+    assert e.value.reason == "invalid_endpoint"
+    assert "IPv4 part or a zone id" in str(e.value)
 
 
 def test_port_zero_is_not_the_default_port() -> None:
@@ -328,6 +340,8 @@ async def test_the_resource_of_attenuos_document_is_returned(discover: Any) -> N
             "metadata_redirect",
         ),
         (lambda r: httpx.Response(404), "metadata_status"),
+        (lambda r: httpx.Response(202, json={"resource": ENDPOINT}), "metadata_status"),
+        (lambda r: httpx.Response(204), "metadata_status"),
         (lambda r: httpx.Response(500, json={"resource": ENDPOINT}), "metadata_status"),
     ],
 )
@@ -398,6 +412,13 @@ class Body(httpx.SyncByteStream, httpx.AsyncByteStream):
         self.pause = pause
         self.fail = fail
         self.read = 0
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
 
     def __iter__(self) -> Iterator[bytes]:
         for c in self.chunks:
@@ -570,6 +591,71 @@ async def test_the_client_methods_refuse_another_server_by_default(make: Any) ->
     client, _ = make(lambda r: doc("https://attenuo.example:443/mcp/github"))
     got = await call(client, "discover_resource", "https://attenuo.example:443/mcp/github")
     assert got == "https://attenuo.example:443/mcp/github"
+
+
+async def test_the_response_is_closed_whatever_the_answer(discover: Any) -> None:
+    good = json.dumps({"resource": ENDPOINT}).encode()
+    for headers, chunks, ok in [
+        (None, [good], True),
+        (None, [good, b"x" * 70000], False),  # too large
+        ({"content-encoding": "gzip"}, [good], False),
+        ({"content-length": "70000"}, [good], False),
+    ]:
+        body = Body(chunks)
+        got, _ = await discover(streamed(body, headers), ENDPOINT)
+        assert (got == ENDPOINT) is ok, got
+        assert body.closed, (headers, ok)
+    body = Body([good])
+    got, _ = await discover(lambda r: httpx.Response(202, stream=body), ENDPOINT)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_status"
+    assert body.closed
+
+
+class OneAnswer(httpx.BaseTransport, httpx.AsyncBaseTransport):
+    """A transport that answers every request with these raw headers and body."""
+
+    def __init__(self, headers: list[tuple[bytes, bytes]], body: bytes) -> None:
+        self.headers = headers
+        self.body = body
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=self.headers, stream=Body([self.body]))
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return self.handle_request(request)
+
+
+def test_a_content_length_of_other_digits_is_not_read_as_a_number() -> None:
+    good = json.dumps({"resource": ENDPOINT}).encode()
+    # Superscript two and full-width digits are str.isdigit() but not a length.
+    for length in ("\u00b2", "\uff17\uff10\uff10\uff10\uff10"):
+        transport = OneAnswer([(b"content-length", length.encode())], good)
+        with httpx.Client(transport=transport) as c:
+            assert discover_resource(ENDPOINT, client=c) == ENDPOINT, length
+
+
+def test_httpx_has_the_method_the_request_is_sent_through() -> None:
+    assert "_transport_for_url" in vars(httpx.Client)
+    assert "_transport_for_url" in vars(httpx.AsyncClient)
+
+
+async def test_the_wrong_kind_of_client_or_a_closed_one_is_a_clear_error() -> None:
+    with (
+        httpx.Client() as sync_client,
+        pytest.raises(TypeError, match=r"httpx\.AsyncClient, not Client"),
+    ):
+        await discover_resource_async(ENDPOINT, client=sync_client)  # type: ignore[arg-type]
+    async with httpx.AsyncClient() as async_client:
+        with pytest.raises(TypeError, match=r"httpx\.Client, not AsyncClient"):
+            discover_resource(ENDPOINT, client=async_client)  # type: ignore[arg-type]
+    closed = httpx.Client()
+    closed.close()
+    with pytest.raises(RuntimeError, match="client is closed"):
+        discover_resource(ENDPOINT, client=closed)
+    aclosed = httpx.AsyncClient()
+    await aclosed.aclose()
+    with pytest.raises(RuntimeError, match="client is closed"):
+        await discover_resource_async(ENDPOINT, client=aclosed)
 
 
 def test_response_and_header_values_are_not_both_given() -> None:

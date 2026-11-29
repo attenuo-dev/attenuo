@@ -265,8 +265,11 @@ def _host_problem(host: str) -> str | None:
     ``None``. A name is letters, digits, ``.``, ``-`` and ``_``; a host whose last label is a
     number must be a dotted quad (``127.1``, ``0x7f000001`` and ``2130706433`` are refused, as
     a browser would read them as other addresses); an IPv6 address must be in its compressed
-    form (``::1``, not ``0:0:0:0:0:0:0:1``)."""
+    form (``::1``, not ``0:0:0:0:0:0:0:1``), with no ``.`` (an IPv4-mapped form) and no ``%``
+    (a zone id), which Python versions and URL parsers read differently."""
     if ":" in host:
+        if "." in host or "%" in host:
+            return "is an IPv6 address with an IPv4 part or a zone id"
         try:
             canonical = ipaddress.IPv6Address(host).compressed
         except ValueError:
@@ -449,8 +452,26 @@ def _transport_of(client: httpx.Client | httpx.AsyncClient, url: httpx.URL) -> A
     hooks are not used, and a ``Set-Cookie`` of the answer does not reach its cookie jar."""
     pick = getattr(client, "_transport_for_url", None)
     if pick is None:
-        raise TypeError("client must be an httpx.Client or httpx.AsyncClient")
+        # Sending on the transport hooks this httpx method; without it, fail closed.
+        raise RuntimeError(
+            "this httpx version has no Client._transport_for_url, so the metadata request "
+            "cannot be sent without the client's headers and cookies"
+        )
     return pick(url)
+
+
+def _check_client(client: object, want: type[httpx.Client] | type[httpx.AsyncClient]) -> None:
+    """``client`` is a ``want`` that is not closed: a clear error before anything is sent."""
+    if client is None:
+        return
+    if not isinstance(client, want):
+        other = "discover_resource" if want is httpx.AsyncClient else "discover_resource_async"
+        raise TypeError(
+            f"client must be an httpx.{want.__name__}, not {type(client).__name__}; use "
+            f"{other} for the other kind"
+        )
+    if client.is_closed:
+        raise RuntimeError("client is closed; pass an open one, or none")
 
 
 def _check_head(resp: httpx.Response, url: str, max_bytes: int) -> None:
@@ -468,7 +489,8 @@ def _check_head(resp: httpx.Response, url: str, max_bytes: int) -> None:
             "for none",
         )
     length = resp.headers.get("content-length")
-    if length is not None and length.strip().isdigit() and int(length) > max_bytes:
+    length = None if length is None else length.strip()
+    if length is not None and length.isascii() and length.isdigit() and int(length) > max_bytes:
         raise _too_large(url, max_bytes)
 
 
@@ -583,6 +605,7 @@ def discover_resource(
     :class:`ResourceDiscoveryError` with a ``reason`` for each failure.
     """
     _check_limits(timeout, max_bytes)
+    _check_client(client, httpx.Client)
     url = metadata_url(
         endpoint,
         _www_authenticate_of(response, www_authenticate),
@@ -637,6 +660,7 @@ async def discover_resource_async(
     """The ``asyncio`` :func:`discover_resource`, with an ``httpx.AsyncClient``. The whole
     request is cancelled at ``timeout``."""
     _check_limits(timeout, max_bytes)
+    _check_client(client, httpx.AsyncClient)
     url = metadata_url(
         endpoint,
         _www_authenticate_of(response, www_authenticate),

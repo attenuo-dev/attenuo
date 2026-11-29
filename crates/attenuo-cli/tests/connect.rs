@@ -1886,3 +1886,15 @@ async fn resource_auto_caps_a_chunked_body_and_checks_the_length_first_adr0032()
             .to_vec();
     auto_refuses(&raw_server(length_only).await, "larger than 65536 bytes").await;
 }
+
+/// Each `Content-Encoding` field counts: `identity` first and `gzip` second is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_auto_reads_every_content_encoding_field_adr0032() {
+    let two = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: identity\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\n{}"
+        .to_vec();
+    auto_refuses(
+        &raw_server(two).await,
+        "Content-Encoding \"gzip\"; it was asked for none",
+    )
+    .await;
+}

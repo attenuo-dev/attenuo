@@ -277,6 +277,8 @@ describe("discoverResource", () => {
       "metadata_redirect",
     ],
     ["a 404", () => new Response(null, { status: 404 }), "metadata_status"],
+    ["a 202", () => jsonResponse({ resource: ENDPOINT }, 202), "metadata_status"],
+    ["a 204", () => new Response(null, { status: 204 }), "metadata_status"],
     ["a 500 with a good body", () => jsonResponse({ resource: ENDPOINT }, 500), "metadata_status"],
   ])("does not use %s", async (_name, answer, reason) => {
     const rec = recorder(answer);
@@ -362,6 +364,49 @@ describe("discoverResource", () => {
     expect(e.reason).toBe("metadata_unreachable");
     expect(Date.now() - started).toBeLessThan(1500);
     expect(sent).toBeLessThan(100);
+  });
+
+  it("cancels the body at the deadline when fetch ignores its signal", async () => {
+    let cancelled = false;
+    const drip: FetchLike = () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(c) {
+              await new Promise((r) => setTimeout(r, 20));
+              c.enqueue(new Uint8Array([0x20]));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+      );
+    const e = await refusal(discoverResource(ENDPOINT, { fetch: drip, timeoutMs: 100 }));
+    expect(e.reason).toBe("metadata_unreachable");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a body over the limit", async () => {
+    let cancelled = false;
+    const big: FetchLike = () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              c.enqueue(new Uint8Array(4096));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+      );
+    const e = await refusal(discoverResource(ENDPOINT, { fetch: big, maxBytes: 10_000 }));
+    expect(e.reason).toBe("metadata_too_large");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toBe(true);
   });
 
   it("times out a body that stops arriving", async () => {
@@ -484,6 +529,9 @@ describe("metadataUrl and hosts", () => {
     "0177.0.0.1",
     "127.0.0.01",
     "[0:0:0:0:0:0:0:1]",
+    "[::ffff:127.0.0.1]",
+    "[::ffff:7f00:1%25eth0]",
+    "[fe80::1%25eth0]",
     "%61ttenuo.example",
     "256.0.0.1",
   ])("refuses the host %s, written another way", (host) => {
@@ -495,6 +543,12 @@ describe("metadataUrl and hosts", () => {
       syncRefusal(() => metadataUrl(ENDPOINT, header, { allowHttp: true, allowOtherOrigin: true }))
         .reason,
     ).toBe("invalid_metadata_url");
+  });
+
+  it("refuses an IPv6 host with an IPv4 part by its own rule, as the Python SDK does", () => {
+    const e = syncRefusal(() => metadataUrl("http://[::ffff:127.0.0.1]/mcp/github"));
+    expect(e.reason).toBe("invalid_endpoint");
+    expect(e.message).toContain("IPv4 part or a zone id");
   });
 
   it("does not read port 0 as the default port", () => {

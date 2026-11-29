@@ -280,7 +280,8 @@ function split(url: string, what: string, reason: string): Split {
       : authority.replace(/:[^:]*$/, "")
   ).toLowerCase();
   const bare = written.replace(/^\[|\]$/g, "");
-  const problem = written !== u.hostname ? "is not written the one plain way" : hostProblem(bare);
+  const problem =
+    hostProblem(bare) ?? (written !== u.hostname ? "is not written the one plain way" : undefined);
   if (problem !== undefined) {
     throw new ResourceDiscoveryError(reason, `the host of ${what} ${shown(url)} ${problem}`);
   }
@@ -304,7 +305,12 @@ const QUAD = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
  * Python SDK: a name of letters, digits, `.`, `-` and `_`, a dotted quad when its last label
  * is a number, or an IPv6 address (the URL parser has checked its form). */
 function hostProblem(host: string): string | undefined {
-  if (host.includes(":")) return undefined;
+  if (host.includes(":")) {
+    // An IPv4-mapped form or a zone id: read differently by parsers, refused in both SDKs.
+    return host.includes(".") || host.includes("%")
+      ? "is an IPv6 address with an IPv4 part or a zone id"
+      : undefined;
+  }
   if (!/^[a-z0-9._-]+$/.test(host)) {
     return "holds a character that is not a letter, a digit, '.', '-' or '_'";
   }
@@ -437,15 +443,21 @@ async function readCapped(
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await orAbort(reader.read(), signal);
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw tooLarge();
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await orAbort(reader.read(), signal);
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw tooLarge();
+      chunks.push(value);
     }
-    chunks.push(value);
+    finished = true;
+  } finally {
+    // Too large, the deadline (even with a fetch that ignores its signal) or a failed read:
+    // the stream is cancelled, so its source stops. Not awaited: a source that hangs in its
+    // cancel must not hold the caller past the deadline.
+    if (!finished) void reader.cancel().catch(() => undefined);
   }
   const out = new Uint8Array(total);
   let at = 0;
