@@ -47,7 +47,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::extract::Body;
 use super::parse_json;
@@ -138,8 +138,9 @@ where
         .blocking(move |s| first(s, &h, c.as_ref(), &b))
         .await
         .map_err(refused)?;
-    // Between the bearer check and the decision there can now be a key fetch (at most 5
-    // seconds). That is safe: the bearer's signature and expiry were checked in `first`, and
+    // Between the bearer check and the decision there can now be a key fetch for an
+    // assertion and, for a certificate in a key set, up to
+    // `clientauth::MAX_CERTIFICATE_LOOKUPS` lookups (each at most 5 seconds). That is safe: the bearer's signature and expiry were checked in `first`, and
     // the decision in `second` looks up the chain's leases and their expiry again, as of its
     // own time (a lease never outlives its token).
     let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
@@ -970,23 +971,18 @@ impl PepKeys {
         batch: bool,
         cert: Option<ClientCertificate>,
     ) -> Self {
-        /// The top-level `client_assertion` of a body, the only place it may be, and the
-        /// `pep_id`s of the body and of its `evaluations`.
-        #[derive(serde::Deserialize)]
-        struct Top {
-            client_assertion: Option<Value>,
-            pep_id: Option<Value>,
-            pep_secret: Option<Value>,
-            evaluations: Option<Value>,
-        }
         let clients = state.clients.snapshot();
-        // A body that does not parse is refused later, by the check that parses it.
+        // The body as the check reads it: a JSON object whose member written last wins when
+        // one is written twice, so this view and the check agree. The top-level
+        // `client_assertion` (the only place it may be), `pep_id`, `pep_secret` and
+        // `evaluations` are read from it. A body that does not parse is refused later, by the
+        // check that parses it.
         let top = (wanted && clients.peps.fetches_keys())
-            .then(|| serde_json::from_slice::<Top>(body).ok())
+            .then(|| serde_json::from_slice::<Map<String, Value>>(body).ok())
             .flatten();
         let assertion = top
             .as_ref()
-            .and_then(|t| t.client_assertion.as_ref())
+            .and_then(|t| t.get("client_assertion"))
             .and_then(Value::as_str);
         let fetched = match &top {
             Some(_) => clients.peps.fetch_key(assertion).await,
@@ -1005,13 +1001,12 @@ impl PepKeys {
             if clientauth::basic_credentials(headers).is_ok_and(|b| b.is_none()) {
                 // Only a batch reads `evaluations`; the other endpoints ignore it.
                 let entries = t
-                    .evaluations
-                    .as_ref()
+                    .get("evaluations")
                     .and_then(Value::as_array)
                     .filter(|_| batch);
                 let ids = certificate_pep_ids(
-                    t.pep_id.as_ref(),
-                    t.pep_secret.as_ref(),
+                    t.get("pep_id"),
+                    t.get("pep_secret"),
                     entries.map(Vec::as_slice),
                     |id| clients.peps.fetches_certificates_of(id),
                 );

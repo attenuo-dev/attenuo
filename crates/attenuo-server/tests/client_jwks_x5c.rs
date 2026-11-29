@@ -341,6 +341,19 @@ impl Harness {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> Answer {
+        self.send_text(via, method, path, token, body.map(Value::to_string))
+            .await
+    }
+
+    /// As [`Self::send`], with the JSON body as text.
+    async fn send_text(
+        &self,
+        via: Via<'_>,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> Answer {
         let (client, url) = match via {
             Via::Native(cert) => (self.ca.reqwest_client(cert), self.running.https_url(path)),
             Via::Fwd(_) => (
@@ -364,7 +377,7 @@ impl Harness {
             req = req.bearer_auth(t);
         }
         if let Some(b) = body {
-            req = req.json(b);
+            req = req.header("content-type", "application/json").body(b);
         }
         Answer::of(req.send().await.unwrap()).await
     }
@@ -1194,6 +1207,39 @@ async fn a_pep_authenticates_with_a_certificate_in_its_set() {
         2,
         "one fetch, one refetch for the stranger"
     );
+    h.stop().await;
+}
+
+/// A PEP with `jwks_url` that authenticates with a client assertion is not affected by the
+/// certificate setting: a body that names `pep_id` twice (the check takes the last one, as
+/// every JSON member) still fetches the assertion's key and authenticates.
+#[tokio::test]
+async fn a_pep_assertion_with_a_duplicate_member_authenticates() {
+    let h = Harness::start(Opts::default()).await;
+    let c = &h.certs;
+    let root = h.root().await;
+    let assertion = c.gateway.sign_es256(
+        &json!({"alg": "ES256", "kid": "g1", "typ": "JWT"}),
+        &assertion_claims("gateway"),
+    );
+    let body = format!(
+        r#"{{"pep_id": "nobody", "pep_id": "gateway",
+            "client_assertion_type": "{ASSERTION_TYPE}", "client_assertion": "{assertion}",
+            "subject": {{"type": "agent", "id": ""}}, "action": {{"name": "read_file"}},
+            "resource": {{"type": "tool", "id": "github/read_file"}},
+            "context": {{"input": {{"repo": "acme/api"}}}}}}"#
+    );
+    let a = h
+        .send_text(
+            Via::Native(None),
+            Method::POST,
+            "/access/v1/evaluation",
+            Some(&root),
+            Some(body),
+        )
+        .await;
+    a.ok("an assertion next to a duplicate pep_id");
+    assert_eq!(h.keys.hits("/pep"), 1);
     h.stop().await;
 }
 

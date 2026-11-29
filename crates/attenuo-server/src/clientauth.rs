@@ -1375,7 +1375,8 @@ impl Clients {
     /// same answer, `client_authentication_failed` with the same `detail`; the reason
     /// (`unknown_client`, `no_certificate_settings`, `thumbprint_mismatch`, `x5c_mismatch`,
     /// `jwks_unavailable`, `jwks_not_fetched`, `certificate_of_another_client`,
-    /// `certificate_expired`, `certificate_not_yet_valid`, `certificate_not_usable`) goes to
+    /// `too_many_certificate_lookups`, `certificate_expired`, `certificate_not_yet_valid`,
+    /// `certificate_not_usable`) goes to
     /// the debug log only (SR-110).
     ///
     /// A certificate a fetched set registers is still refused when the config gives it to
