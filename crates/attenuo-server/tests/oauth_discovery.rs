@@ -482,6 +482,12 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
     let s = start(dir.path(), ON).await;
     let rm = format!("resource_metadata=\"{RM_GITHUB}\"");
     let bearer = format!("Bearer realm=\"attenuo\", {rm}");
+    // A token was presented and is not good: RFC 6750 §3.1 `invalid_token`, with the reason.
+    let invalid = |reason: &str| {
+        vec![format!(
+            "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"{reason}\", {rm}"
+        )]
+    };
     let algs = "algs=\"EdDSA ES256\"";
 
     for method in [
@@ -504,7 +510,21 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
         let (status, challenges, _, body) = s.mcp(method.clone(), "github", &bad).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
         assert_unauthorized(&body, "invalid_token");
-        assert_eq!(challenges, std::slice::from_ref(&bearer), "{method}");
+        assert_eq!(challenges, invalid("invalid_token"), "{method}");
+
+        // Another scheme, or the scheme with nothing after it: no token was presented, so
+        // the challenges are those of no token (no `error`), and the status is still 401.
+        for value in ["Basic dTpw", "Bearer "] {
+            let other = [("authorization", value.to_owned())];
+            let (status, challenges, _, body) = s.mcp(method.clone(), "github", &other).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {value}");
+            assert_unauthorized(&body, "invalid_token");
+            assert_eq!(
+                challenges,
+                [bearer.clone(), format!("DPoP {algs}, {rm}")],
+                "{method} {value}"
+            );
+        }
     }
 
     // A DPoP-bound token sent without a proof, then with a proof that does not verify.
@@ -561,7 +581,7 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
         let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
         assert_unauthorized(&body, "lease_revoked");
-        assert_eq!(challenges, std::slice::from_ref(&bearer), "{method}");
+        assert_eq!(challenges, invalid("lease_revoked"), "{method}");
     }
 
     // An expired token, past `[issuer] default_ttl_seconds` (900).
@@ -572,7 +592,7 @@ async fn every_401_of_the_proxy_names_the_metadata_adr0031() {
         let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
         assert_unauthorized(&body, "token_expired");
-        assert_eq!(challenges, std::slice::from_ref(&bearer), "{method}");
+        assert_eq!(challenges, invalid("token_expired"), "{method}");
     }
 
     // Each server names its own document.

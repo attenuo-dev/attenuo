@@ -156,6 +156,16 @@ export {
   USE_DPOP_NONCE,
 } from "./dpop.js";
 export type { DpopKeyLike, Jwk } from "./dpop.js";
+export {
+  DEFAULT_DISCOVERY_TIMEOUT_MS,
+  DEFAULT_MAX_METADATA_BYTES,
+  MAX_CHALLENGE_LENGTH,
+  ResourceDiscoveryError,
+  discoverResource,
+  metadataUrl,
+  parseChallenges,
+} from "./discovery.js";
+export type { Challenge, DiscoverResourceOptions, MetadataUrlOptions } from "./discovery.js";
 export { AttenuoClient } from "./client.js";
 export type {
   ApprovalWaitOptions,

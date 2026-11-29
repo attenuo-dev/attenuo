@@ -191,6 +191,11 @@ export class Http {
     return guardBody(res, method, url, ownTimeout);
   }
 
+  /** This client's fetch (with its TLS settings), without its default headers or timeout. */
+  get fetcher(): FetchLike {
+    return this.doFetch;
+  }
+
   /** GET an absolute URL (a JWKS served elsewhere) with this client's fetch and timeout. */
   getUrl(url: string): Promise<Response> {
     const init: RequestInit = { method: "GET", headers: { ...this.headers } };

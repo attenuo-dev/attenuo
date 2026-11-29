@@ -574,7 +574,7 @@ fn bearer_of(headers: &HeaderMap) -> Result<&str, AuthError> {
         .to_str()
         .map_err(|_| AuthError::InvalidToken("authorization header is not ASCII".into()))?;
     attenuo_core::authorization::token_of(raw)
-        .ok_or_else(|| AuthError::InvalidToken("expected `Bearer <token>`".into()))
+        .ok_or_else(|| AuthError::InvalidToken(crate::auth::NO_BEARER_TOKEN.into()))
 }
 
 /// Whether the `Authorization` header names the `DPoP` scheme (in any letter case).
@@ -3347,18 +3347,23 @@ mod tests {
         assert_eq!(bearer_of(&HeaderMap::new()), Err(AuthError::MissingToken));
         assert_eq!(bearer_of(&headers_with_auth("Bearer abc")), Ok("abc"));
         assert_eq!(bearer_of(&headers_with_auth("bearer abc ")), Ok("abc"));
-        assert!(matches!(
-            bearer_of(&headers_with_auth("Basic abc")),
-            Err(AuthError::InvalidToken(_))
-        ));
-        assert!(matches!(
-            bearer_of(&headers_with_auth("Bearer ")),
-            Err(AuthError::InvalidToken(_))
-        ));
-        assert!(matches!(
-            bearer_of(&headers_with_auth("abc")),
-            Err(AuthError::InvalidToken(_))
-        ));
+        // Another scheme, the scheme alone, or no scheme: no token presented (its challenge
+        // names no error, RFC 6750 §3.1).
+        for value in ["Basic abc", "Bearer ", "Bearer", "DPoP  ", "abc"] {
+            let err = bearer_of(&headers_with_auth(value)).unwrap_err();
+            assert_eq!(
+                err,
+                AuthError::InvalidToken(crate::auth::NO_BEARER_TOKEN.into()),
+                "{value}"
+            );
+            assert_eq!(err.challenge(), "Bearer realm=\"attenuo\"", "{value}");
+        }
+        assert_eq!(
+            bearer_of(&headers_with_auth("Bearer abc"))
+                .map_err(|e| e.challenge())
+                .ok(),
+            Some("abc")
+        );
     }
 
     #[test]

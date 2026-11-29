@@ -117,6 +117,14 @@ from .capability import (
     path_problem,
 )
 from .client import AsyncClient, Client
+from .discovery import (
+    Challenge,
+    ResourceDiscoveryError,
+    discover_resource,
+    discover_resource_async,
+    metadata_url,
+    parse_challenges,
+)
 from .dpop import (
     NONCE_HEADER,
     PROOF_TYPE,
@@ -207,6 +215,7 @@ __all__ = [
     "BudgetRefund",
     "Capability",
     "Chain",
+    "Challenge",
     "CheckpointPage",
     "Client",
     "ClientListChanges",
@@ -247,6 +256,7 @@ __all__ = [
     "Range",
     "RateLimited",
     "RefreshError",
+    "ResourceDiscoveryError",
     "RevokeResult",
     "RpcError",
     "RunUsage",
@@ -279,11 +289,15 @@ __all__ = [
     "capabilities_to_json",
     "cross_check",
     "decode_token",
+    "discover_resource",
+    "discover_resource_async",
     "entry_hash",
     "is_use_dpop_nonce",
     "jwk_thumbprint",
     "mcp_headers",
     "mcp_url",
+    "metadata_url",
+    "parse_challenges",
     "parse_shipped",
     "parse_shipped_anchors",
     "path_problem",

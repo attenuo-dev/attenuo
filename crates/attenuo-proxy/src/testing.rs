@@ -55,6 +55,19 @@ impl Drop for Spawned {
 /// When `127.0.0.1:0` cannot be bound or its local address cannot be read.
 pub async fn spawn_router(router: Router) -> anyhow::Result<Spawned> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    spawn_router_on(listener, router).await
+}
+
+/// Serve `router` on `listener` in a background task: for a test that must know the address
+/// before it builds the router (a config that names its own URL).
+///
+/// # Errors
+///
+/// When the listener's local address cannot be read.
+pub async fn spawn_router_on(
+    listener: tokio::net::TcpListener,
+    router: Router,
+) -> anyhow::Result<Spawned> {
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;

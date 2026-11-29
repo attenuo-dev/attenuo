@@ -242,10 +242,10 @@ Related: [ADR-0007](0007-actor-authentication.md) (actor authentication), [ADR-0
 
 Follow-ups, not in this change:
 
-- Teach the Python and TypeScript SDKs to read the challenge and the metadata to find the token endpoint.
+- Teach the Python and TypeScript SDKs to read the challenge and the metadata to find the token endpoint. (Amended 2026-11-29: partly done. The SDKs now read the challenge and the protected resource metadata to find the `resource` of an endpoint ([ADR-0032](0032-resource-indicators.md)). They still do not read the authorization server metadata or find the token endpoint from it.)
 - Done (after this ADR): a `401` from the upstream (and a `407` that reaches attenuo as an answer, not to a `CONNECT`) is answered `502`, `-32005`, `data.reason` `upstream_auth_refused`, on `POST`, `GET` and `DELETE`, without the upstream's body or challenge. Every `401` on `/mcp/{server}` is now attenuo's own. The test `an_upstream_401_carries_no_challenge_adr0031` checks the new answer. See the [HTTP API reference](../reference/http-api.md#mcp-proxy).
 - MCP revision 2026-07-28. The proxy implements the Streamable HTTP transport of MCP revisions 2025-03-26 to 2025-11-25: sessions (`Mcp-Session-Id`), the `GET` listen stream and the session `DELETE`. It does not support revision 2026-07-28 yet: it does not forward the `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers that revision requires, and that revision has no sessions, `GET` stream or `DELETE`. The Python and TypeScript SDKs do not send `Mcp-Protocol-Version`.
-- Add `error="invalid_token"` to the `Bearer` challenge of a token that does not verify, has expired or has a revoked lease, as RFC 6750 §3 describes. The challenge today names no `error`, as before this change.
+- Add `error="invalid_token"` to the `Bearer` challenge of a token that does not verify, has expired or has a revoked lease, as RFC 6750 §3 describes. The challenge today names no `error`, as before this change. (Done 2026-11-29, after this ADR: such a challenge now has `error="invalid_token"` and the reason code as `error_description`; a request with no token and a `lease_error` still name no `error`. The statuses and bodies are unchanged. See the [HTTP API reference](../reference/http-api.md#oauth-discovery).)
 - Refuse userinfo in `[server] public_url` for every use of the URL, not only for discovery.
 - Per-upstream `resource_name`.
 - An audience per MCP endpoint (RFC 8707): done in [ADR-0032](0032-resource-indicators.md).
