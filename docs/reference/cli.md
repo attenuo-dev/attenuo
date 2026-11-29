@@ -641,6 +641,40 @@ With `--json` every answer is one object on stdout with `ok`:
 
 The database file does not shrink after a prune: SQLite reuses the freed pages for new entries. To make it smaller, stop the server and run [`audit compact`](#audit-compact---db-path). See [Bounding the audit log](../guides/deploying.md#bounding-the-audit-log).
 
+### `audit backup --db <PATH> --out <PATH>`
+
+```sh
+attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /backups/attenuo-2026-11-29.sqlite
+```
+
+Unreleased (after 0.2.1). Copy the server's SQLite file to a new file while the server runs. It reads the file named by `--db` directly, so run it on the server's host (or in its pod) as the user the server runs as. It talks to no server and needs no token. Use the same attenuo version as the server.
+
+The steps:
+
+1. Refuse when `--out` exists or its directory does not. The copy is never written over a file.
+2. Open the database without creating it, as a reader only (`query_only`, and no WAL checkpoint when it closes). In WAL mode a reader does not block the server.
+3. Refuse a file whose schema version is not the one this attenuo reads (`schema_version`), or that is not an attenuo file (`not_attenuo`).
+4. In one read transaction: record the state of the file (the entry count, the chain head, the newest anchor, the hash chain walked without keys, and a SHA-256 of every row of every table), and copy every page with SQLite's online backup API. The copy is that one snapshot, whatever the server commits meanwhile.
+5. Switch the copy out of WAL mode, so it is one file with no `-wal`. Run `PRAGMA integrity_check` on it and record its state again. It must match step 4, or the copy is deleted.
+6. Flush the copy to disk with mode `0600` and put it at `--out`.
+
+| Flag | Meaning |
+|---|---|
+| `--db <PATH>` | Required. The database file (`[audit] sqlite_path`). It is never created. |
+| `--out <PATH>` | Required. The new file. Refused if it exists. |
+
+It prints the path, the size, the SHA-256 of the copy, the schema version, the entry count and head, the newest signed checkpoint, the lease and approval counts, and whether the hash chain verifies. With `--json`: `{ok, source, out, bytes, sha256, schema_version, entries, head_seq, head_hash, pruned_through, newest_checkpoint: {seq, head_hash} | null, chain, tables: [{name, rows}]}`.
+
+It does not copy the issuer key, the config, the policy or TLS files. While it runs, the server's WAL cannot be checkpointed past the snapshot, so the `-wal` file grows for that long. How to restore, and what a restore of an older copy brings back, is in [Backup and restore](../guides/backup-restore.md).
+
+Exit status:
+
+- 0 when the copy was written and its hash chain verifies.
+- 2 on a refusal, printed as `backup refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}`). Nothing was written. The codes are `out_exists`, `no_directory`, `same_file`, `schema_version` and `not_attenuo`.
+- 2 when the copy did not match the snapshot (`{ok: false, copy_mismatch: [...]}`). The copy was deleted.
+- 2 when the copy was written but the hash chain of the snapshot does not verify (`ok: false` in the report). The copy is kept as evidence. Do not treat it as a known good state.
+- 1 on any other error, such as a missing file.
+
 ### `audit compact --db <PATH>`
 
 ```sh

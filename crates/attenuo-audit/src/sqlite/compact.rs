@@ -687,7 +687,7 @@ fn u64_of(v: i64) -> u64 {
 }
 
 /// Record everything [`compact`] compares.
-fn state(conn: &Connection) -> Result<CompactState, CompactError> {
+pub(super) fn state(conn: &Connection) -> Result<CompactState, CompactError> {
     let page_size = pragma_u64(conn, "page_size")?;
     let anchors = all_anchors(conn)?;
     let head: Option<(i64, String)> = conn
@@ -863,7 +863,7 @@ fn schema_digest(conn: &Connection) -> Result<String, CompactError> {
 }
 
 /// Every item of `before` and `after` that differs, except the size and the free pages.
-fn differences(before: &CompactState, after: &CompactState) -> Vec<String> {
+pub(super) fn differences(before: &CompactState, after: &CompactState) -> Vec<String> {
     let mut out = Vec::new();
     let mut cmp = |what: &str, a: String, b: String| {
         if a != b {

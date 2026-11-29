@@ -1300,6 +1300,28 @@ pub(crate) enum AuditCmd {
         #[arg(long, conflicts_with = "before", requires = "archive")]
         reuse_archive: bool,
     },
+    /// Copy the server's SQLite file to a new file, while the server runs. Reads the file
+    /// directly (run it as the server's user, on the server's host or in its pod), talks to no
+    /// server and needs no token.
+    ///
+    /// The copy is taken with SQLite's online backup API inside one read transaction, so it
+    /// is one consistent snapshot of the audit log, the lease registry, the run-limit
+    /// counters, the approvals and the single-use credential markers, whatever the server
+    /// commits meanwhile. The command then checks the copy: `PRAGMA integrity_check`, and the
+    /// schema version, the entry count, the chain head, the newest anchor, the hash chain
+    /// walk and every row of every table equal the snapshot. The copy is a single file (no
+    /// `-wal`), mode 0600, and is never written over an existing file. It does not copy the
+    /// issuer key, the config or the policy: back those up too. Exits 2 when a check refuses
+    /// (nothing is written) or when the hash chain of the snapshot does not verify (the copy
+    /// is kept, as evidence), 1 on an error.
+    Backup {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// The new file to write. Refused if it exists.
+        #[arg(long, value_name = "PATH")]
+        out: std::path::PathBuf,
+    },
     /// Shrink the server's SQLite file after a prune, offline, with the server stopped. Talks
     /// to no server and needs no token. Take a backup first.
     ///
