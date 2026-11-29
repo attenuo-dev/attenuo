@@ -26,14 +26,42 @@ curl -s -X POST https://attenuo.example.com/mcp/github \
 
 Things that are different from a plain MCP server:
 
-- **Tokens can be bound to keys.** A token with `cnf.jkt` needs a DPoP proof on every request, and the 401 then says `WWW-Authenticate: DPoP`. See [Binding tokens to keys](binding-tokens-to-keys.md).
+- **Tokens can be bound to keys.** A token with `cnf.jkt` needs a DPoP proof on every request, and the 401 then says `WWW-Authenticate: DPoP`. A request with no token gets a `Bearer` and a `DPoP` challenge, unless `[token] dpop = "off"`. See [Binding tokens to keys](binding-tokens-to-keys.md).
 - **The bearer is not forwarded.** The upstream never sees the attenuo token. If the upstream needs its own credential, attenuo has no setting for injecting one in v0. Today that means the upstream must trust the proxy by network placement, or hold its own static credential.
-- **No OAuth discovery.** attenuo does not serve Protected Resource Metadata (RFC 9728) or an authorization server. A 401 carries `WWW-Authenticate: Bearer realm="attenuo"` and nothing else. An MCP client that tries to discover an authorization server will not find one. Configure the bearer yourself, as a static header or through a token provider you write.
+- **OAuth discovery finds the token endpoint, not a login page.** attenuo publishes OAuth discovery documents and names them in every 401 (see [OAuth discovery](#oauth-discovery) below). But attenuo's token endpoint only exchanges credentials the agent already holds. There is no authorization code flow and no client registration, so a client that wants to open a browser and log the user in cannot get a token from attenuo alone. Configure the bearer yourself, as a static header or through a token provider you write, or use [`attenuo connect`](#desktop-clients-claude-desktop-claude-code-cursor).
 - **Whether your MCP client lets you set a header** (and refresh it) depends on the client. Most Streamable HTTP clients take custom headers. Which ones support changing the header between requests is untested here. If yours cannot, or it starts MCP servers as local commands, give it [`attenuo connect`](#desktop-clients-claude-desktop-claude-code-cursor), which adds a fresh bearer to every request. The SDKs have the per-request hook: `TokenAuth(provider)` in Python and `mcpFetch(provider)` in TypeScript, and a token refresher is such a provider.
 - **`tools/list` is filtered.** You see only the tools the token may call. A tool missing from the list is not necessarily missing upstream.
 - **Resources and prompts are authorized like tool calls.** `resources/read`, `resources/subscribe`, `prompts/get` and `completion/complete` need a capability with the method name as the tool, for example `github:resources/read`. Any other method outside a short allowlist is denied unless a capability and the policy permit it. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` show only entries your capabilities could permit (the cursor is passed through, so a page can be empty while `nextCursor` is set). See [design/server.md](../design/server.md#mcp-method-coverage).
 
 Every response to a request that was decided carries the header `X-Attenuo-Decision-Id`, a comma-separated list in request order when the body is a batch.
+
+## OAuth discovery
+
+The MCP authorization specification describes how a client finds out where to get a token. attenuo follows it when `[oauth_discovery]` is on, which it is by default when `[server] public_url` is set, has no path, and `[issuer] issuer` is the same URL ([config](../reference/config.md#oauthdiscovery), [ADR-0031](../decisions/0031-mcp-oauth-discovery.md)).
+
+1. The client calls `/mcp/github` without a token. The 401 says where the metadata is:
+
+   ```text
+   WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.example.com/.well-known/oauth-protected-resource/mcp/github"
+   WWW-Authenticate: DPoP algs="EdDSA ES256", resource_metadata="https://attenuo.example.com/.well-known/oauth-protected-resource/mcp/github"
+   ```
+
+2. The client fetches that URL. The document names the endpoint in `resource` and attenuo's issuer in `authorization_servers`, and says whether tokens must be bound to a DPoP key or a TLS client certificate.
+3. The client fetches `https://attenuo.example.com/.well-known/oauth-authorization-server`. The document names `token_endpoint` (`/token`), the grant types, the client authentication methods and the JWKS.
+4. The client asks `/token` for a token with a credential it already has, and calls `/mcp/github` with it.
+
+What works:
+
+- An agent that is an `[[agents]]` entry and holds a credential from the user's identity provider: an OIDC ID token, sent with the token exchange grant (as in [Getting the first token](#getting-the-first-token)), or an ID-JAG, sent with the token exchange or with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and `assertion=<ID-JAG>`. The second is the flow of the MCP "Enterprise-Managed Authorization" extension: the client gets an ID-JAG for attenuo from the identity provider (its `aud` is attenuo's issuer) and presents it at attenuo's token endpoint. The metadata advertises it with `authorization_grant_profiles_supported: ["urn:ietf:params:oauth:grant-profile:id-jag"]` when an `[[idps]]` entry accepts ID-JAGs. If the ID-JAG carries a `resource` claim, use the `resource` of the metadata (`https://attenuo.example.com/mcp/github`), and map it to upstreams with `[idps.id_jag_ceiling] resources`.
+- The SDKs and `attenuo connect`, as before. They do not read the metadata yet.
+
+What does not work:
+
+- A client that runs the authorization code flow with PKCE in a browser, as most desktop and IDE clients do. The authorization server metadata has no `authorization_endpoint`, because attenuo has none, and the client stops there. Use `attenuo connect` for those clients.
+- A client that registers itself (dynamic client registration, or a Client ID Metadata Document). Every client must be configured as an `[[agents]]` entry.
+- Audience per endpoint. A client sends `resource=https://attenuo.example.com/mcp/github` as RFC 8707 asks; attenuo ignores it. Its token's `aud` is `[issuer] audience` for every upstream, and what limits it to `github` is its capabilities, checked on every call.
+
+A client that cannot read the header can find the same document by its well-known URL: `/.well-known/oauth-protected-resource` followed by the endpoint's path. Every URL in the documents comes from `public_url`, so what a client sees does not depend on the `Host` it sent.
 
 ## Desktop clients: Claude Desktop, Claude Code, Cursor
 

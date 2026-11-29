@@ -15,7 +15,7 @@
 [server]
 listen = "127.0.0.1:8080"
 # Externally visible base URL: the only source of the URLs in
-# /.well-known/authzen-configuration. Required when `listen` is not a loopback address (the
+# /.well-known/authzen-configuration and the OAuth discovery documents ([oauth_discovery]). Required when `listen` is not a loopback address (the
 # server refuses to start without it). On loopback it may stay unset: discovery then uses
 # http://<Host>, and only a Host of localhost, 127.0.0.1 or [::1] is accepted (400 otherwise).
 # Terminate TLS at a reverse proxy and give its https:// URL here, or turn on [server.tls]
@@ -519,6 +519,19 @@ record_window_max_keys = 10000
 # has started is never cut by it. Raise it for tools that answer in JSON after a long run.
 upstream_connect_timeout_seconds = 5
 upstream_response_timeout_seconds = 120
+
+# OAuth discovery for MCP clients (RFC 9728 and RFC 8414): the metadata of each /mcp/<name> at
+# /.well-known/oauth-protected-resource/mcp/<name>, the metadata of the token endpoint at
+# /.well-known/oauth-authorization-server, and resource_metadata="..." in every 401 of the
+# proxy. "auto" (the default) turns it on when [server] public_url is set, has no path, and
+# [issuer] issuer is the same URL; this file sets no public_url, so it is off here (the server
+# logs why). "on" refuses to start when it cannot be built; "off" serves nothing. The token
+# endpoint only exchanges credentials an agent already holds: a client that wants a browser
+# login flow cannot get a token from attenuo alone. See docs/guides/integrating-mcp-clients.md.
+[oauth_discovery]
+mode = "auto"
+# resource_name = "Acme MCP servers"
+# resource_documentation = "https://wiki.example.com/mcp"
 
 [limits]
 # Basic protection of this one process against too much work at once (not a security

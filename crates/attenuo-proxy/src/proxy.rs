@@ -160,6 +160,10 @@ struct AppState {
     clock: Arc<dyn Clock>,
     /// [`ProxyConfig::ext_authz`], by server name.
     ext_authz: HashMap<String, ext_authz::Entry>,
+    /// [`ProxyConfig::resource_metadata`], by server name.
+    resource_metadata: HashMap<String, String>,
+    /// [`ProxyConfig::offer_dpop`].
+    offer_dpop: bool,
 }
 
 impl AppState {
@@ -181,6 +185,14 @@ impl AppState {
         .with_clock(self.clock.clone())
         .recording(server, session_id, who.dpop_bound)
         .with_cert_bound(who.cert_bound)
+    }
+
+    /// What a `401` on `/mcp/{server}` adds to its `WWW-Authenticate` challenges.
+    fn challenge_extras(&self, server: &str) -> ChallengeExtras<'_> {
+        ChallengeExtras {
+            resource_metadata: self.resource_metadata.get(server).map(String::as_str),
+            offer_dpop: self.offer_dpop,
+        }
     }
 }
 
@@ -218,6 +230,8 @@ pub fn router_with_clock(
         .iter()
         .map(|r| (r.server.clone(), ext_authz::Entry::from_config(r)))
         .collect();
+    let resource_metadata = config.resource_metadata.into_iter().collect();
+    let offer_dpop = config.offer_dpop;
     let state = Arc::new(AppState {
         upstreams,
         client,
@@ -238,6 +252,8 @@ pub fn router_with_clock(
         lease_refusal_records: RecordWindow::with_max_keys(record_window, record_window_max_keys),
         clock,
         ext_authz,
+        resource_metadata,
+        offer_dpop,
     });
     let mut router = Router::new().route(
         "/mcp/{server}",
@@ -366,6 +382,24 @@ fn unauthorized(err: AuthError) -> Response {
 /// under that earlier record of its window ([`record_lease_refusal`]): the id goes in
 /// `X-Attenuo-Decision-Id` and `data.decision_id`.
 fn unauthorized_recorded(err: AuthError, decision_id: Option<Uuid>) -> Response {
+    unauthorized_with(err, decision_id, ChallengeExtras::default())
+}
+
+/// What a `401` adds to its `WWW-Authenticate` challenges ([`AuthError::challenges`]): on
+/// `/mcp/{server}` the server's [`ProxyConfig::resource_metadata`] URL and
+/// [`ProxyConfig::offer_dpop`] ([`AppState::challenge_extras`]); nothing on the gateway route.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChallengeExtras<'a> {
+    resource_metadata: Option<&'a str>,
+    offer_dpop: bool,
+}
+
+/// [`unauthorized_recorded`], with `extras` in the challenges of a `401`.
+fn unauthorized_with(
+    err: AuthError,
+    decision_id: Option<Uuid>,
+    extras: ChallengeExtras<'_>,
+) -> Response {
     let reason = err.reason();
     if let AuthError::RateLimited(secs) = &err {
         // Over a per-run rate limit: the token is good, so not a 401. Logged by the
@@ -412,9 +446,11 @@ fn unauthorized_recorded(err: AuthError, decision_id: Option<Uuid>) -> Response 
     if let Some(id) = decision_id {
         add_decision_header(&mut resp, &[id]);
     }
-    if let Ok(challenge) = HeaderValue::from_str(&err.challenge()) {
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, challenge);
+    for challenge in err.challenges(extras.resource_metadata, extras.offer_dpop) {
+        if let Ok(challenge) = HeaderValue::from_str(&challenge) {
+            resp.headers_mut()
+                .append(header::WWW_AUTHENTICATE, challenge);
+        }
     }
     resp
 }
@@ -1157,7 +1193,7 @@ async fn passthrough_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(&state, otel, &method, &uri, &headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized(e),
+        Err(e) => return unauthorized_with(e, None, state.challenge_extras(&server)),
     };
     let chain = who.chain.clone();
     if let Err(e) = state.authorizer.check_active(&chain, now).await {
@@ -1168,7 +1204,7 @@ async fn passthrough_request(
         };
         let sid = session_id_of(&headers).ok().flatten();
         let id = record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, now).await;
-        return unauthorized_recorded(e, id);
+        return unauthorized_with(e, id, state.challenge_extras(&server));
     }
     let session_id = match session_id_of(&headers) {
         Ok(s) => s,
@@ -1438,7 +1474,7 @@ async fn post_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(state, otel, &Method::POST, uri, headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized(e),
+        Err(e) => return unauthorized_with(e, None, state.challenge_extras(server)),
     };
     let chain = &who.chain;
     let session_id = match session_id_of(headers) {
@@ -1560,7 +1596,7 @@ async fn handle_post_inner(
     // authentication failure for the whole request.
     if !is_batch && screened.forward.is_empty() && screened.decision_ids.is_empty() {
         if let Some(Err(e)) = screened.lease_check.take() {
-            return unauthorized_recorded(e, screened.lease_refusal);
+            return unauthorized_with(e, screened.lease_refusal, state.challenge_extras(server));
         }
     }
 

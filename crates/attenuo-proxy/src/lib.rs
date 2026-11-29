@@ -61,6 +61,10 @@
 //!    `Authorization: Bearer <token>` or `Authorization: DPoP <token>` is accepted; the
 //!    binding comes from the token. Decisions record whether the request was bound
 //!    ([`attenuo_core::ToolCall::dpop_bound`]).
+//!    On `/mcp/{server}`, every `401` names the server's OAuth 2.0 Protected Resource
+//!    Metadata in `resource_metadata` (RFC 9728 §5.1) when [`ProxyConfig::resource_metadata`]
+//!    has its URL, and a request with no token also gets a `DPoP` challenge after the
+//!    `Bearer` one with [`ProxyConfig::offer_dpop`] (RFC 9449 §7.2).
 //!
 //! 9. re-checks every response it streams (the `GET` listen stream, and a `POST` answered with
 //!    a streamed body such as SSE) every [`ProxyConfig::stream_recheck`] (default 2 s) against

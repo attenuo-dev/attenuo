@@ -101,6 +101,11 @@ pub struct Config {
     /// `[token]`: the `POST /token` exchange endpoint.
     #[serde(default)]
     pub token: TokenSection,
+    /// `[oauth_discovery]`: OAuth discovery for MCP clients, the Protected Resource Metadata
+    /// of each `/mcp/{server}` (RFC 9728) and the metadata of the token endpoint (RFC 8414).
+    /// See [`OAuthDiscoverySection`] and [`crate::discovery`].
+    #[serde(default)]
+    pub oauth_discovery: OAuthDiscoverySection,
     /// Approvals of calls gated by `@obligation("approval")` (ADR-0009). See
     /// [`ApprovalsSection`].
     #[serde(default)]
@@ -2507,6 +2512,46 @@ impl Default for AdminUiSection {
 
 fn default_admin_ui_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9101))
+}
+
+/// `[oauth_discovery]`: OAuth discovery documents for MCP clients
+/// ([ADR-0031](../../docs/decisions/0031-mcp-oauth-discovery.md), [`crate::discovery`]).
+///
+/// When it is on, the server serves the OAuth 2.0 Protected Resource Metadata (RFC 9728) of
+/// each `/mcp/{server}` and of the server's own base URL, the Authorization Server Metadata
+/// (RFC 8414) of its token endpoint, and names the metadata URL in the `WWW-Authenticate`
+/// challenges of the proxy's `401` answers. Every URL comes from `[server] public_url`,
+/// never from a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthDiscoverySection {
+    /// `"auto"` (default): on when [`crate::discovery`] can build the documents (`[server]
+    /// public_url` set, with no path, and `[issuer] issuer` equal to it), off otherwise, with
+    /// a log line at startup that says why. `"on"`: the same, but the server refuses to start
+    /// when they cannot be built. `"off"`: nothing is served and no challenge changes.
+    #[serde(default)]
+    pub mode: OAuthDiscoveryMode,
+    /// RFC 9728 `resource_name`: a name for people, the same in every Protected Resource
+    /// Metadata document. 1 to 200 characters, no control characters. Unset: left out.
+    #[serde(default)]
+    pub resource_name: Option<String>,
+    /// RFC 9728 `resource_documentation`: an `http://` or `https://` URL of a page for people
+    /// who use the MCP servers, the same in every document. Unset: left out.
+    #[serde(default)]
+    pub resource_documentation: Option<String>,
+}
+
+/// `[oauth_discovery] mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthDiscoveryMode {
+    /// On when the documents can be built, off otherwise (logged at startup).
+    #[default]
+    Auto,
+    /// On; the server refuses to start when the documents cannot be built.
+    On,
+    /// Off.
+    Off,
 }
 
 /// `[proxy]`: the MCP proxy mounted at `/mcp/{server}`.

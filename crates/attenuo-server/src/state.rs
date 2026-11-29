@@ -114,6 +114,9 @@ pub struct AppState {
     pub authzen_diagnostics: crate::config::AuthzenDiagnostics,
     /// `[server] public_url`.
     pub public_url: Option<String>,
+    /// `[oauth_discovery]`: the RFC 9728 and RFC 8414 documents, built at startup; `None`
+    /// when off ([`crate::discovery`]).
+    pub(crate) oauth_discovery: Option<Arc<crate::discovery::Discovery>>,
     /// `[issuer] lease_interval_seconds`: lifetime of a lease after issuance or renewal.
     pub lease_interval: Duration,
     /// The server's metrics, served on the `[metrics]` listener.
@@ -175,8 +178,9 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// When a check of the config fails (server names, public URL, admin token, listeners,
-    /// `[authzen]`, `[proxy]`, `[limits]`, `[token] dpop`, `[approvals]`, `[leases]`), when the issuer's keys
+    /// When a check of the config fails (server names, public URL, `[oauth_discovery]`, admin
+    /// token, listeners, `[authzen]`, `[proxy]`, `[limits]`, `[token] dpop`, `[approvals]`,
+    /// `[leases]`), when the issuer's keys
     /// cannot be loaded, when the policies do not parse or validate, when the audit log or lease
     /// store cannot be opened, or when the IdP, agent, PEP or actor-trust entries are invalid.
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
@@ -195,6 +199,7 @@ impl AppState {
             tracing::warn!("{warning}");
         }
         config.server.check_public_url()?;
+        let oauth_discovery = crate::discovery::Discovery::from_config(config)?.map(Arc::new);
         // Read once, here: a file that cannot be used stops the server before anything starts.
         let main_tls = config
             .server
@@ -454,6 +459,7 @@ impl AppState {
             cert_bound_tokens: config.token.tls_client_certificate_bound_access_tokens,
             actor_trust,
             public_url: config.server.public_url.clone(),
+            oauth_discovery,
             lease_interval: lease_interval(config)?,
             metrics,
             replay,

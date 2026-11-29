@@ -271,6 +271,23 @@ impl AuthError {
             _ => "Bearer realm=\"attenuo\"".to_string(),
         }
     }
+
+    /// The `WWW-Authenticate` challenges of a `401` for this error on `/mcp/{server}`, one per
+    /// header field: [`AuthError::challenge`], with `resource_metadata="<url>"` added when the
+    /// server's Protected Resource Metadata URL is given (RFC 9728 §5.1). For a request with
+    /// no token and `offer_dpop`, a second challenge `DPoP algs="..."` (with the same
+    /// `resource_metadata`) follows the `Bearer` one, as RFC 9449 §7.2 shows.
+    /// `resource_metadata` comes from configuration and holds no `"` or `\`.
+    pub fn challenges(&self, resource_metadata: Option<&str>, offer_dpop: bool) -> Vec<String> {
+        let param = resource_metadata
+            .map(|url| format!(", resource_metadata=\"{url}\""))
+            .unwrap_or_default();
+        let mut out = vec![format!("{}{param}", self.challenge())];
+        if offer_dpop && matches!(self, AuthError::MissingToken) {
+            out.push(format!("DPoP algs=\"{DPOP_ALGS}\"{param}"));
+        }
+        out
+    }
 }
 
 /// The SHA-256 of the TLS client certificate a request showed, put into the request's

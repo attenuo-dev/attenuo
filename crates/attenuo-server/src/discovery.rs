@@ -1,0 +1,488 @@
+//! OAuth discovery for MCP clients
+//! ([ADR-0031](../../docs/decisions/0031-mcp-oauth-discovery.md)), `[oauth_discovery]`.
+//!
+//! An MCP client that follows the MCP authorization specification calls `/mcp/{server}`
+//! without a token, reads `resource_metadata` from the `WWW-Authenticate` challenge of the
+//! `401` (RFC 9728 §5.1), fetches that OAuth 2.0 Protected Resource Metadata document, and
+//! from its `authorization_servers` the Authorization Server Metadata (RFC 8414) of the
+//! server that issues the tokens. This module builds those documents and serves them:
+//!
+//! | Route | Document |
+//! |---|---|
+//! | `GET /.well-known/oauth-protected-resource/mcp/{server}` | RFC 9728 metadata of `/mcp/{server}`, for each `[[upstreams]]` entry; any other name is `404` |
+//! | `GET /.well-known/oauth-protected-resource` | RFC 9728 metadata of the base URL itself |
+//! | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata of the issuer (`[issuer] issuer`) and its token endpoint |
+//!
+//! **Only from configuration.** Every document is built once, at startup, from the config,
+//! and served as the same bytes to every caller: no request header (`Host`,
+//! `X-Forwarded-*`) and no part of the path but the server name (looked up, never echoed)
+//! goes into a document or a challenge. The routes are public, as RFC 9728 and RFC 8414
+//! intend: no credential is asked for and `Authorization` is ignored. An answer is a map
+//! lookup and a copy of a few hundred bytes, and carries `Cache-Control: public,
+//! max-age=300`.
+//!
+//! **When it is on.** `[oauth_discovery] mode = "auto"` (the default) turns it on when the
+//! documents can be built truthfully, and off otherwise, with a log line at startup that says
+//! why (`unavailable_because`); `"on"` refuses to start instead; `"off"` serves nothing. The
+//! documents can be built when `[server] public_url` is set, has no path, and holds only
+//! characters a URL may hold unescaped (so it can be quoted in a challenge), and when
+//! `[issuer] issuer` is that same URL (with or without one trailing `/`): the authorization
+//! server a client is sent to must be the one whose `iss` the proxy accepts, and its metadata
+//! must be served where RFC 8414 §3.1 puts it, at this host's
+//! `/.well-known/oauth-authorization-server`.
+//!
+//! **Truthful.** Only what the server does is listed. Attenuo's token endpoint is not a full
+//! OAuth authorization server: there is no authorization endpoint, no dynamic client
+//! registration, no refresh token. So the authorization server metadata names no
+//! `authorization_endpoint`, `registration_endpoint` or `response_types_supported`, and the
+//! grant types are the token exchange (RFC 8693) and, when an `[[idps]]` entry accepts ID-JAGs,
+//! the JWT bearer grant (RFC 7523) with the ID-JAG profile. A generic MCP client that needs
+//! an authorization code flow cannot complete against attenuo alone; see the ADR.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use attenuo_token::{AUTHORIZATION_DETAILS_TYPE, TOKEN_EXCHANGE_GRANT_TYPE};
+use axum::body::Bytes;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Map, Value};
+
+use crate::config::{
+    ActorAuth, Config, DpopMode, IdpCredential, OAuthDiscoveryMode, OAuthDiscoverySection,
+    CLIENT_ASSERTION_ALGS,
+};
+use crate::idp::JWT_BEARER_GRANT_TYPE;
+use crate::state::AppState;
+
+/// Path of the Protected Resource Metadata of the base URL (RFC 9728 §3); the metadata of
+/// `/mcp/{server}` is at this path followed by `/mcp/{server}` (§3.1).
+pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
+
+/// Path of the Authorization Server Metadata of an issuer with no path (RFC 8414 §3.1).
+pub const AUTHORIZATION_SERVER_PATH: &str = "/.well-known/oauth-authorization-server";
+
+/// The ID-JAG authorization grant profile (draft-ietf-oauth-identity-assertion-authz-grant
+/// -06 §7.2), for `authorization_grant_profiles_supported`.
+pub const ID_JAG_GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:id-jag";
+
+/// `Cache-Control` of every discovery document. They change only with the config, which
+/// changes only at a restart; five minutes keeps a changed setting from being cached long.
+const CACHE_CONTROL: &str = "public, max-age=300";
+
+/// Longest `resource_name`, in characters.
+const MAX_RESOURCE_NAME_CHARS: usize = 200;
+
+/// The documents, built once from the config.
+#[derive(Debug)]
+pub(crate) struct Discovery {
+    /// The Protected Resource Metadata of the base URL.
+    root: Bytes,
+    /// The Protected Resource Metadata of each `/mcp/{server}`, by server name.
+    servers: HashMap<String, Bytes>,
+    /// The Authorization Server Metadata of the issuer.
+    authorization_server: Bytes,
+    /// The URL of each server's Protected Resource Metadata, for the proxy's challenges.
+    metadata_urls: BTreeMap<String, String>,
+}
+
+impl Discovery {
+    /// The documents `config` describes, or `None` when `[oauth_discovery]` is off or, with
+    /// `mode = "auto"`, they cannot be built (logged).
+    ///
+    /// # Errors
+    ///
+    /// When `resource_name` or `resource_documentation` is malformed (whatever the mode), or
+    /// when `mode = "on"` and the documents cannot be built ([`unavailable_because`]).
+    pub(crate) fn from_config(config: &Config) -> anyhow::Result<Option<Self>> {
+        let section = &config.oauth_discovery;
+        check_section(section)?;
+        if section.mode == OAuthDiscoveryMode::Off {
+            return Ok(None);
+        }
+        if let Some(why) = unavailable_because(config) {
+            if section.mode == OAuthDiscoveryMode::On {
+                anyhow::bail!("[oauth_discovery] mode = \"on\", but {why}");
+            }
+            if config.server.public_url.is_none() {
+                tracing::info!("OAuth discovery for MCP clients is off: {why}");
+            } else {
+                tracing::warn!(
+                    "OAuth discovery for MCP clients is off: {why}. Set [oauth_discovery] mode = \
+                     \"off\" to silence this."
+                );
+            }
+            return Ok(None);
+        }
+        Ok(Some(Self::build(config)))
+    }
+
+    /// The documents of a config [`unavailable_because`] has nothing against.
+    fn build(config: &Config) -> Self {
+        let base = config
+            .server
+            .public_url
+            .as_deref()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_owned();
+        let to_bytes = |v: &Value| Bytes::from(serde_json::to_vec(v).unwrap_or_default());
+        let root = to_bytes(&protected_resource(config, &base));
+        let mut servers = HashMap::new();
+        let mut metadata_urls = BTreeMap::new();
+        for upstream in &config.upstreams {
+            let resource = format!("{base}/mcp/{}", upstream.name);
+            servers.insert(
+                upstream.name.clone(),
+                to_bytes(&protected_resource(config, &resource)),
+            );
+            metadata_urls.insert(
+                upstream.name.clone(),
+                format!("{base}{PROTECTED_RESOURCE_PATH}/mcp/{}", upstream.name),
+            );
+        }
+        Self {
+            root,
+            servers,
+            authorization_server: to_bytes(&authorization_server(config, &base)),
+            metadata_urls,
+        }
+    }
+
+    /// The URL of each `/mcp/{server}`'s Protected Resource Metadata, by server name, for
+    /// [`attenuo_proxy::ProxyConfig::resource_metadata`].
+    pub(crate) fn metadata_urls(&self) -> BTreeMap<String, String> {
+        self.metadata_urls.clone()
+    }
+}
+
+/// Why the documents cannot be built from `config`, or `None` when they can.
+pub(crate) fn unavailable_because(config: &Config) -> Option<String> {
+    let Some(url) = config.server.public_url.as_deref() else {
+        return Some(
+            "[server] public_url is not set, and the documents are built from it only".into(),
+        );
+    };
+    if !url.bytes().all(is_url_byte) {
+        return Some(format!(
+            "[server] public_url = {url:?} holds a character a URL cannot hold unescaped"
+        ));
+    }
+    let base = url.trim_end_matches('/');
+    let after_scheme = base.split_once("://").map_or("", |(_, rest)| rest);
+    if after_scheme.contains('/') {
+        return Some(format!(
+            "[server] public_url = {url:?} has a path; the metadata URLs of RFC 9728 and RFC 8414 \
+             are at the root of the host, which attenuo does not serve behind a path"
+        ));
+    }
+    let issuer = config.issuer.issuer.as_str();
+    if issuer != base && issuer.strip_suffix('/') != Some(base) {
+        return Some(format!(
+            "[issuer] issuer = {issuer:?} is not [server] public_url = {url:?}; clients would be \
+             sent to an authorization server whose metadata is not served here"
+        ));
+    }
+    None
+}
+
+/// A byte RFC 3986 allows in a URL unescaped (unreserved, reserved, `%`): no `"`, `\`,
+/// space, control character or non-ASCII byte, so the URL can be put in a quoted-string.
+fn is_url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b)
+}
+
+/// The checks of `[oauth_discovery]` that do not depend on the rest of the config.
+fn check_section(section: &OAuthDiscoverySection) -> anyhow::Result<()> {
+    if let Some(name) = &section.resource_name {
+        let chars = name.chars().count();
+        if chars == 0 || chars > MAX_RESOURCE_NAME_CHARS || name.chars().any(char::is_control) {
+            anyhow::bail!(
+                "[oauth_discovery] resource_name must be 1 to {MAX_RESOURCE_NAME_CHARS} \
+                 characters with no control character"
+            );
+        }
+    }
+    if let Some(url) = &section.resource_documentation {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        if rest.is_none_or(str::is_empty) || !url.bytes().all(is_url_byte) {
+            anyhow::bail!(
+                "[oauth_discovery] resource_documentation = {url:?} must be an https:// or \
+                 http:// URL with no space, quote or control character"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The RFC 9728 document of `resource`.
+fn protected_resource(config: &Config, resource: &str) -> Value {
+    let mut doc = Map::new();
+    doc.insert("resource".into(), json!(resource));
+    doc.insert(
+        "authorization_servers".into(),
+        json!([config.issuer.issuer.as_str()]),
+    );
+    // RFC 6750 §2.1 only: the proxy reads the token from `Authorization`, never from a body
+    // or the query.
+    doc.insert("bearer_methods_supported".into(), json!(["header"]));
+    insert_binding(config, &mut doc);
+    if config.token.dpop == DpopMode::Required {
+        doc.insert("dpop_bound_access_tokens_required".into(), json!(true));
+    }
+    let section = &config.oauth_discovery;
+    if let Some(name) = &section.resource_name {
+        doc.insert("resource_name".into(), json!(name));
+    }
+    if let Some(url) = &section.resource_documentation {
+        doc.insert("resource_documentation".into(), json!(url));
+    }
+    Value::Object(doc)
+}
+
+/// `dpop_signing_alg_values_supported` (RFC 9449 §5.1, RFC 9728 §2) unless `[token] dpop =
+/// "off"`, and `tls_client_certificate_bound_access_tokens` (RFC 8705 §3.3, RFC 9728 §2) when
+/// `[token] tls_client_certificate_bound_access_tokens` is on: the bindings new tokens can
+/// get, which are also the ones the proxy checks.
+fn insert_binding(config: &Config, doc: &mut Map<String, Value>) {
+    if config.token.dpop != DpopMode::Off {
+        doc.insert(
+            "dpop_signing_alg_values_supported".into(),
+            json!(attenuo_token::dpop::DPOP_ALGS),
+        );
+    }
+    if config.token.tls_client_certificate_bound_access_tokens {
+        doc.insert(
+            "tls_client_certificate_bound_access_tokens".into(),
+            json!(true),
+        );
+    }
+}
+
+/// The RFC 8414 document of the issuer, whose token endpoint is `{base}/token`.
+fn authorization_server(config: &Config, base: &str) -> Value {
+    let id_jag = config
+        .idps
+        .iter()
+        .any(|i| i.credentials.contains(&IdpCredential::IdJag));
+    let mut grants = vec![TOKEN_EXCHANGE_GRANT_TYPE];
+    if id_jag {
+        grants.push(JWT_BEARER_GRANT_TYPE);
+    }
+    let mut doc = Map::new();
+    doc.insert("issuer".into(), json!(config.issuer.issuer.as_str()));
+    doc.insert("token_endpoint".into(), json!(format!("{base}/token")));
+    doc.insert(
+        "jwks_uri".into(),
+        json!(format!("{base}/.well-known/jwks.json")),
+    );
+    doc.insert("grant_types_supported".into(), json!(grants));
+    if id_jag {
+        doc.insert(
+            "authorization_grant_profiles_supported".into(),
+            json!([ID_JAG_GRANT_PROFILE]),
+        );
+    }
+    let methods = token_endpoint_auth_methods(config);
+    if methods.contains(&"private_key_jwt") {
+        doc.insert(
+            "token_endpoint_auth_signing_alg_values_supported".into(),
+            json!(CLIENT_ASSERTION_ALGS),
+        );
+    }
+    doc.insert(
+        "token_endpoint_auth_methods_supported".into(),
+        json!(methods),
+    );
+    doc.insert(
+        "authorization_details_types_supported".into(),
+        json!([AUTHORIZATION_DETAILS_TYPE]),
+    );
+    insert_binding(config, &mut doc);
+    Value::Object(doc)
+}
+
+/// The client authentication methods `POST /token` takes (RFC 8414 §2, names from the IANA
+/// registry of RFC 7591 and RFC 8705 §2). With `[token] actor_auth = "actor_token"` no client
+/// credential is accepted and the agent authenticates with an RFC 8693 `actor_token`, which is
+/// not a client authentication method: `none` then, since leaving the member out would mean
+/// `client_secret_basic` (RFC 8414 §2). The TLS methods only with a listener that takes client
+/// certificates. Which method a given client uses is its `[[agents]]` entry.
+fn token_endpoint_auth_methods(config: &Config) -> Vec<&'static str> {
+    if config.token.actor_auth == ActorAuth::ActorToken {
+        return vec!["none"];
+    }
+    let mut methods = vec![
+        "client_secret_basic",
+        "client_secret_post",
+        "private_key_jwt",
+    ];
+    if config.server.takes_client_certificates() {
+        methods.extend(["tls_client_auth", "self_signed_tls_client_auth"]);
+    }
+    methods
+}
+
+/// A document as the answer: `200`, `application/json`, [`CACHE_CONTROL`].
+fn document(body: &Bytes) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL),
+            ),
+        ],
+        body.clone(),
+    )
+        .into_response()
+}
+
+/// `404` with an empty body, as a path the router does not know.
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// The documents, when on.
+fn discovery(state: &AppState) -> Option<&Arc<Discovery>> {
+    state.oauth_discovery.as_ref()
+}
+
+/// `GET /.well-known/oauth-protected-resource`: the RFC 9728 metadata of the base URL.
+pub async fn protected_resource_root(State(state): State<Arc<AppState>>) -> Response {
+    match discovery(&state) {
+        Some(d) => document(&d.root),
+        None => not_found(),
+    }
+}
+
+/// `GET /.well-known/oauth-protected-resource/mcp/{server}`: the RFC 9728 metadata of
+/// `/mcp/{server}`. A name that is not an `[[upstreams]]` entry, or not UTF-8, is `404` with
+/// an empty body, as an unknown path; the name is not logged or echoed.
+pub async fn protected_resource_server(
+    State(state): State<Arc<AppState>>,
+    server: Result<Path<String>, PathRejection>,
+) -> Response {
+    let doc = discovery(&state)
+        .zip(server.ok())
+        .and_then(|(d, Path(name))| d.servers.get(&name));
+    match doc {
+        Some(body) => document(body),
+        None => not_found(),
+    }
+}
+
+/// `GET /.well-known/oauth-authorization-server`: the RFC 8414 metadata of the issuer.
+pub async fn authorization_server_metadata(State(state): State<Arc<AppState>>) -> Response {
+    match discovery(&state) {
+        Some(d) => document(&d.authorization_server),
+        None => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    const BASE: &str = "[server]\npublic_url = \"https://attenuo.example\"\n\
+                        [issuer]\nissuer = \"https://attenuo.example\"\n";
+
+    #[test]
+    fn the_documents_need_a_public_url_without_a_path_and_the_issuer_at_it() {
+        assert!(unavailable_because(&config(BASE)).is_none());
+        let slash = "[server]\npublic_url = \"https://attenuo.example/\"\n\
+                     [issuer]\nissuer = \"https://attenuo.example/\"\n";
+        assert!(unavailable_because(&config(slash)).is_none());
+        let cases = [
+            (
+                "[issuer]\nissuer = \"https://attenuo.example\"\n",
+                "not set",
+            ),
+            (
+                "[server]\npublic_url = \"https://attenuo.example/a\"\n\
+                 [issuer]\nissuer = \"https://attenuo.example/a\"\n",
+                "has a path",
+            ),
+            (
+                "[server]\npublic_url = \"https://attenuo.example\"\n\
+                 [issuer]\nissuer = \"https://other.example\"\n",
+                "is not [server] public_url",
+            ),
+            (
+                "[server]\npublic_url = \"https://attenuo.example\"\n",
+                "is not [server] public_url",
+            ),
+            (
+                "[server]\npublic_url = \"https://attenuo.\\\"example\"\n\
+                 [issuer]\nissuer = \"https://attenuo.\\\"example\"\n",
+                "cannot hold unescaped",
+            ),
+        ];
+        for (text, why) in cases {
+            let got = unavailable_because(&config(text)).unwrap();
+            assert!(got.contains(why), "{text}: {got}");
+        }
+    }
+
+    #[test]
+    fn mode_on_refuses_what_auto_turns_off() {
+        let text = "[server]\npublic_url = \"https://attenuo.example\"\n";
+        assert!(Discovery::from_config(&config(text)).unwrap().is_none());
+        let on = format!("{text}[oauth_discovery]\nmode = \"on\"\n");
+        let err = Discovery::from_config(&config(&on))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mode = \"on\""), "{err}");
+        let off = format!("{BASE}[oauth_discovery]\nmode = \"off\"\n");
+        assert!(Discovery::from_config(&config(&off)).unwrap().is_none());
+        assert!(Discovery::from_config(&config(BASE)).unwrap().is_some());
+    }
+
+    #[test]
+    fn resource_name_and_documentation_are_checked_in_every_mode() {
+        for bad in [
+            "resource_name = \"\"",
+            "resource_name = \"a\\nb\"",
+            "resource_documentation = \"ftp://x\"",
+            "resource_documentation = \"https://\"",
+            "resource_documentation = \"https://a b\"",
+            "resource_documentation = \"https://a\\\"b\"",
+        ] {
+            let text = format!("{BASE}[oauth_discovery]\nmode = \"off\"\n{bad}\n");
+            assert!(Discovery::from_config(&config(&text)).is_err(), "{bad}");
+        }
+        let long = "x".repeat(MAX_RESOURCE_NAME_CHARS + 1);
+        let text = format!("{BASE}[oauth_discovery]\nresource_name = \"{long}\"\n");
+        assert!(Discovery::from_config(&config(&text)).is_err());
+    }
+
+    #[test]
+    fn auth_methods_follow_actor_auth_and_the_listeners() {
+        assert_eq!(
+            token_endpoint_auth_methods(&config(BASE)),
+            [
+                "client_secret_basic",
+                "client_secret_post",
+                "private_key_jwt"
+            ]
+        );
+        let actor = format!("{BASE}[token]\nactor_auth = \"actor_token\"\n");
+        assert_eq!(token_endpoint_auth_methods(&config(&actor)), ["none"]);
+        let doc = authorization_server(&config(&actor), "https://attenuo.example");
+        assert!(doc
+            .get("token_endpoint_auth_signing_alg_values_supported")
+            .is_none());
+    }
+}

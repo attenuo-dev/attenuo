@@ -1,5 +1,6 @@
 //! Proxy configuration.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -133,6 +134,19 @@ pub struct ProxyConfig {
     /// default): the route is not mounted.
     #[serde(default)]
     pub ext_authz: Vec<ExtAuthzRoute>,
+    /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each
+    /// upstream, by server name. A `401` on `/mcp/{server}` names it in a `resource_metadata`
+    /// parameter of each `WWW-Authenticate` challenge (RFC 9728 §5.1). Built by the caller
+    /// from its configuration, never from a request. Empty (the default): no challenge names
+    /// one. Not used on `/ext-authz/v1/mcp/{server}`, whose `401` goes to a gateway.
+    #[serde(default)]
+    pub resource_metadata: BTreeMap<String, String>,
+    /// Answer a request to `/mcp/{server}` that carries no token with a `DPoP` challenge as
+    /// well as the `Bearer` one (RFC 9449 §7.2), as two `WWW-Authenticate` header fields,
+    /// `Bearer` first. Set it when the authorizer accepts DPoP-bound tokens. Default `false`:
+    /// only the `Bearer` challenge.
+    #[serde(default)]
+    pub offer_dpop: bool,
 }
 
 fn default_upstream_connect_timeout() -> Duration {
@@ -198,7 +212,20 @@ impl ProxyConfig {
             upstream_connect_timeout: DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
             upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
             ext_authz: Vec::new(),
+            resource_metadata: BTreeMap::new(),
+            offer_dpop: false,
         }
+    }
+
+    /// Set [`ProxyConfig::resource_metadata`] and [`ProxyConfig::offer_dpop`].
+    pub fn with_challenges(
+        mut self,
+        resource_metadata: BTreeMap<String, String>,
+        offer_dpop: bool,
+    ) -> Self {
+        self.resource_metadata = resource_metadata;
+        self.offer_dpop = offer_dpop;
+        self
     }
 
     /// Set [`ProxyConfig::ext_authz`].

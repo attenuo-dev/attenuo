@@ -896,11 +896,14 @@ pub async fn nonce_header(State(dpop): State<Arc<Dpop>>, req: Request, next: Nex
     let Some(nonce) = dpop.current_nonce(OffsetDateTime::now_utc()) else {
         return resp;
     };
+    // Any of the challenges: the proxy's answer to a request with no token has `Bearer` first
+    // and `DPoP` second (RFC 9449 §7.2).
     let challenged = resp
         .headers()
-        .get(header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("DPoP"));
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.starts_with("DPoP"));
     if proof_sent || challenged {
         if let Ok(v) = HeaderValue::from_str(&nonce) {
             resp.headers_mut().insert(DPOP_NONCE_HEADER, v);

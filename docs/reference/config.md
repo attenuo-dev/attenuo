@@ -9,7 +9,7 @@ The annotated source of truth is [config/example.toml](https://github.com/attenu
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:8080` | Address to bind. |
-| `public_url` | none | Externally visible base URL (`https://attenuo.example.com`), the only source of the URLs in `/.well-known/authzen-configuration`. **Required** when `listen` is not a loopback address: the server refuses to start without it. On loopback it may be left out; discovery then uses `http://<Host>` and answers 400 `invalid_host` unless `Host` is `localhost`, `127.0.0.1` or `[::1]` (with an optional port). Must be `http(s)://host[:port][/path]`, without query or fragment. A plain `http://` URL whose host is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`) is refused unless `allow_insecure_http = true`. With TLS at a reverse proxy, give the proxy's `https://` URL; nothing else is needed. With `[server.tls]` or `[server.forwarded_client_cert]` it is required, even on loopback, and must be `https://`. |
+| `public_url` | none | Externally visible base URL (`https://attenuo.example.com`), the only source of the URLs in `/.well-known/authzen-configuration` and in the [OAuth discovery](#oauthdiscovery) documents, which are off without it. **Required** when `listen` is not a loopback address: the server refuses to start without it. On loopback it may be left out; discovery then uses `http://<Host>` and answers 400 `invalid_host` unless `Host` is `localhost`, `127.0.0.1` or `[::1]` (with an optional port). Must be `http(s)://host[:port][/path]`, without query or fragment. A plain `http://` URL whose host is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`) is refused unless `allow_insecure_http = true`. With TLS at a reverse proxy, give the proxy's `https://` URL; nothing else is needed. With `[server.tls]` or `[server.forwarded_client_cert]` it is required, even on loopback, and must be `https://`. |
 | `allow_insecure_http` | `false` | Accept an `http://` `public_url` whose host is not loopback. Tokens and the admin bearer then cross the network in cleartext; set it only when that hop is on a network you trust. The server logs a warning when it is used. Refused together with `[server.tls]`. |
 
 ### `[server.tls]`
@@ -45,7 +45,7 @@ The names reserved for the server's own audit records are refused at start: `att
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `issuer` | `http://127.0.0.1:8080` | The `iss` of tokens. Also the `aud` an ID-JAG must carry. |
+| `issuer` | `http://127.0.0.1:8080` | The `iss` of tokens. Also the `aud` an ID-JAG must carry, and the `aud` of a `private_key_jwt` client assertion. Set it to `[server] public_url` for the [OAuth discovery](#oauthdiscovery) documents, which name it as the authorization server. |
 | `audience` | `attenuo` | The `aud` of issued tokens. |
 | `max_depth` | `8` | Longest allowed delegation chain. |
 | `default_ttl_seconds` | `900` | Token lifetime when the exchange does not ask for one. Must be positive. A token never outlives its parent, the credential or actor token it was minted from, or, when it is bound to a TLS client certificate, that certificate's `notAfter`. |
@@ -654,6 +654,18 @@ A request that authenticates as a PEP gets `context.diagnostics` under `[authzen
 | `upstream_connect_timeout_seconds` | `5` | How long the proxy waits for the TCP (and TLS) connection to an upstream. Not connected in time: `502`, JSON-RPC `-32005`, reason `upstream_unreachable`, as for a refused connection; nothing was sent, so a retry is safe. Between 1 and 300; anything else refuses to start. |
 | `upstream_response_timeout_seconds` | `120` | How long the proxy waits, from sending a request, for the upstream's response headers, and for the rest of a body it buffers (a JSON answer it filters, labels or merges replies into). Past it: `504`, JSON-RPC `-32005`, reason `upstream_timeout`. The request was sent, so the upstream may have acted on it. A body relayed as it arrives (SSE, the `GET` listen stream, a JSON answer the proxy does not need to read) is not cut once its headers are in; `stream_recheck_seconds` and the client govern those. Raise it for tools that answer in JSON only after running longer; an upstream that answers over SSE is not affected by the run time. Between 1 and 3600; anything else refuses to start. |
 | `record_window_max_keys` | `10000` | Most delegation chain, tool and reason windows each of the two kinds keeps open. When the table is full of open windows a further occurrence is recorded, not suppressed, so a smaller figure only means more records under a flood of distinct chains. Between 100 and 1000000; anything else refuses to start. |
+
+## `[oauth_discovery]`
+
+OAuth discovery for MCP clients ([ADR-0031](../decisions/0031-mcp-oauth-discovery.md)). When it is on, the server serves the OAuth 2.0 Protected Resource Metadata (RFC 9728) of each `/mcp/{server}` and of the base URL, and the Authorization Server Metadata (RFC 8414) of its token endpoint, and every `401` on `/mcp/{server}` names the metadata URL in `WWW-Authenticate` ([HTTP API](http-api.md#oauth-discovery)). Every URL in them is built from `[server] public_url` and `[issuer] issuer`, never from a request.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"auto"` | `"auto"`: on when the documents can be built, off otherwise, with one log line at startup that says why. They can be built when `[server] public_url` is set, has no path (`https://attenuo.example.com`, not `https://example.com/attenuo`), holds no space, quote or other character a URL cannot hold unescaped, and `[issuer] issuer` is the same URL (with or without one trailing `/`). `"on"`: the same, but the server refuses to start when they cannot be built. `"off"`: nothing is served, and the challenges carry no `resource_metadata`. Any other value refuses to start. |
+| `resource_name` | none | RFC 9728 `resource_name`: a name for people, in every Protected Resource Metadata document. 1 to 200 characters, no control characters. |
+| `resource_documentation` | none | RFC 9728 `resource_documentation`: an `https://` or `http://` URL of a page for the people who use these MCP servers, in every Protected Resource Metadata document. No space, quote or control character. |
+
+`resource_name` and `resource_documentation` are checked at startup in every mode. What the documents say also follows other settings: `[token] dpop` (`dpop_signing_alg_values_supported`, and `dpop_bound_access_tokens_required` with `"required"`), `[token] tls_client_certificate_bound_access_tokens`, `[token] actor_auth`, the listeners that take client certificates, and whether an `[[idps]]` entry accepts ID-JAGs. They are built once at startup: a change needs a restart.
 
 ## `[limits]`
 
