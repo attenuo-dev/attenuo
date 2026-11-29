@@ -1122,7 +1122,7 @@ fn bearer_auth(
     let v = state
         .keys()
         .verifier
-        .verify(token, now)
+        .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::bad_token(&e))?;
     let binding = crate::cert_binding::check_presented(
         &state.dpop,

@@ -86,7 +86,7 @@ pub(crate) fn register_issued(
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
     let chain = verifier
-        .verify(token, now)
+        .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::internal(format!("cannot re-verify an issued token: {e}")))?
         .chain;
     state

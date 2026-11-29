@@ -176,7 +176,50 @@ impl Verifier {
         Ok((data.header, data.claims))
     }
 
-    /// Verify `token` as of `now`.
+    /// Verify `token` as of `now`, for a caller that does not know which MCP endpoint it is at:
+    /// every check of [`Self::verify_ignoring_resources`], and a token bound to RFC 8707
+    /// resources (ADR-0032) is refused with [`TokenError::ResourceBound`]`(None)`. A token
+    /// bound to no resource passes. An endpoint that checks the binding itself verifies with
+    /// [`Self::verify_for`] instead, and a caller that reads [`Claims::resources`] itself (as
+    /// the attenuo server does) with [`Self::verify_ignoring_resources`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_ignoring_resources`], then [`TokenError::ResourceBound`].
+    pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<VerifiedToken, TokenError> {
+        let v = self.verify_ignoring_resources(token, now)?;
+        if v.claims.is_resource_bound() {
+            return Err(TokenError::ResourceBound(None));
+        }
+        Ok(v)
+    }
+
+    /// Verify `token` as of `now` for the MCP endpoint whose canonical URL is `resource`: every
+    /// check of [`Self::verify_ignoring_resources`], and a token bound to resources must name
+    /// `resource` exactly (byte for byte). A token bound to no resource passes, as before
+    /// resource indicators.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_ignoring_resources`], then [`TokenError::ResourceBound`] with
+    /// `resource`.
+    pub fn verify_for(
+        &self,
+        token: &str,
+        resource: &str,
+        now: OffsetDateTime,
+    ) -> Result<VerifiedToken, TokenError> {
+        let v = self.verify_ignoring_resources(token, now)?;
+        if !v.claims.is_bound_to(resource) {
+            return Err(TokenError::ResourceBound(Some(resource.to_owned())));
+        }
+        Ok(v)
+    }
+
+    /// Verify `token` as of `now`, **without enforcing its RFC 8707 resources**: a token bound
+    /// to resources passes here wherever it is used, and the caller must hold it to them
+    /// ([`Claims::resources`], [`Claims::is_bound_to`]). Use [`Self::verify`] or
+    /// [`Self::verify_for`] unless you do.
     ///
     /// Checks, in order: EdDSA signature; header and claim `typ`; `iss`; `aud` (the audience,
     /// its first member when it is an array, see [`Claims`]); `exp` against
@@ -196,7 +239,11 @@ impl Verifier {
     /// [`TokenError::UnsupportedOuSig`] for an `ou_sig_v` other than 3;
     /// [`TokenError::InvalidSignature`] when `ou_kid` names no trusted key or `ou_sig` does not
     /// verify; and [`TokenError::Chain`] from the chain's own validation.
-    pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<VerifiedToken, TokenError> {
+    pub fn verify_ignoring_resources(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<VerifiedToken, TokenError> {
         let (header, claims) = self.decode_signed::<Claims>(token)?;
 
         if header.typ.as_deref() != Some(TOKEN_TYPE) || claims.typ != TOKEN_TYPE {

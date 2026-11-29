@@ -210,6 +210,14 @@ impl TryFrom<ClaimsWire> for Claims {
                     .next()
                     .ok_or_else(|| "`aud` is an empty array".to_owned())?;
                 let resources = check_resources(&aud, list.collect())?;
+                // No issuer writes `[audience]`: a token with no resource has a string `aud`.
+                if resources.is_empty() {
+                    return Err(
+                        "`aud` is an array of one member; a token bound to no resource \
+                         has the audience as a string"
+                            .to_owned(),
+                    );
+                }
                 (aud, resources)
             }
         };

@@ -617,16 +617,27 @@ class Client:
         *,
         issuer: str | None = None,
         audience: str | None = None,
+        resource: str | None = None,
+        ignore_resources: bool = False,
     ) -> Token:
         """Decode a delegation token; with ``verify=True`` also check its Ed25519 signature.
 
         Without ``verify`` nothing is checked and ``Token.verified`` is false. With it, the
         server's JWKS is fetched and :class:`~attenuo.VerificationError` is raised on failure.
+        ``resource`` and ``ignore_resources`` are as for :func:`~attenuo.verify_token`: a token
+        bound to resources is refused unless ``resource`` is one of them.
         """
         raw = jwt.jwt if isinstance(jwt, Token) else jwt
         if not verify:
             return decode_token(raw)
-        return verify_token(raw, self.jwks(), issuer=issuer, audience=audience)
+        return verify_token(
+            raw,
+            self.jwks(),
+            issuer=issuer,
+            audience=audience,
+            resource=resource,
+            ignore_resources=ignore_resources,
+        )
 
 
 class AsyncClient:
@@ -1057,11 +1068,20 @@ class AsyncClient:
         *,
         issuer: str | None = None,
         audience: str | None = None,
+        resource: str | None = None,
+        ignore_resources: bool = False,
     ) -> Token:
         raw = jwt.jwt if isinstance(jwt, Token) else jwt
         if not verify:
             return decode_token(raw)
-        return verify_token(raw, await self.jwks(), issuer=issuer, audience=audience)
+        return verify_token(
+            raw,
+            await self.jwks(),
+            issuer=issuer,
+            audience=audience,
+            resource=resource,
+            ignore_resources=ignore_resources,
+        )
 
 
 def _session_request(

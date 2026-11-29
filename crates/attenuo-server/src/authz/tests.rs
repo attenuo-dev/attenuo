@@ -327,7 +327,13 @@ fn verified_token_cache_stays_bounded() {
     let issued = issuer
         .issue_root(user, AgentId::new("planner"), caps, None, now)
         .unwrap();
-    let v = Arc::new(issuer.verifier().verify(&issued.token, now).unwrap().claims);
+    let v = Arc::new(
+        issuer
+            .verifier()
+            .verify_ignoring_resources(&issued.token, now)
+            .unwrap()
+            .claims,
+    );
     let cache = VerifiedTokens::new(3);
     for i in 0..10 {
         cache.insert(VerifiedTokens::key(0, &format!("t{i}")), v.clone(), now);

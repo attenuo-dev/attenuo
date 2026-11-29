@@ -214,6 +214,40 @@ export interface VerifyOptions {
   audience?: string;
   /** Seconds since the epoch; defaults to the current time. */
   now?: number;
+  /**
+   * The canonical URL of the MCP endpoint the token is used at (`<public_url>/mcp/<server>`). A
+   * token bound to RFC 8707 resources is refused unless this is one of them, exactly; a token
+   * bound to none passes with or without it.
+   */
+  resource?: string;
+  /**
+   * Accept a token bound to resources without checking them. Only for a caller that checks
+   * `Token.resources` itself.
+   */
+  ignoreResources?: boolean;
+}
+
+/** Most RFC 8707 resources one token may be bound to, as the server allows. */
+export const MAX_RESOURCES = 64;
+/** Longest resource, in UTF-8 bytes, as the server allows. */
+export const MAX_RESOURCE_BYTES = 2048;
+
+/**
+ * Throw `TypeError` unless `resources` is within the server's bounds: at most `MAX_RESOURCES`,
+ * each a non-empty string of at most `MAX_RESOURCE_BYTES` UTF-8 bytes.
+ */
+export function checkResources(resources: readonly unknown[]): asserts resources is string[] {
+  if (resources.length > MAX_RESOURCES) {
+    throw new TypeError(`at most ${MAX_RESOURCES} resources, got ${resources.length}`);
+  }
+  for (const r of resources) {
+    if (typeof r !== "string" || r === "") {
+      throw new TypeError("resource must be non-empty strings");
+    }
+    if (new TextEncoder().encode(r).length > MAX_RESOURCE_BYTES) {
+      throw new TypeError(`resource is over ${MAX_RESOURCE_BYTES} bytes`);
+    }
+  }
 }
 
 /**
@@ -224,7 +258,8 @@ export interface VerifyOptions {
  * required to be present), and that `sub` and `act` agree with `chain`. The detached `ou_sig`
  * over the user block is not checked here; the server checks it on every request. A token bound
  * to MCP endpoints has an array `aud`: the audience first, then its `Token.resources`;
- * `audience` pins the first member.
+ * `audience` pins the first member. Such a token is refused unless `resource` names one of its
+ * resources (or `ignoreResources` is set by a caller that checks them itself).
  */
 /**
  * Check that `alg` is `EdDSA` and the Ed25519 signature of `jwt` verifies under the JWKS key its
@@ -270,19 +305,29 @@ export async function checkEd25519Signature(
 /**
  * The audience of `aud`: the string itself, or the first member of an array whose other members
  * are the token's resources (RFC 8707, sorted and once each, as the server writes them; they are
- * ASCII URLs, so code-unit order is byte order). Throws `VerificationError` for an array that is
- * not that, and returns undefined for anything else.
+ * ASCII URLs, so code-unit order is byte order), with no resources for a string. Throws
+ * `VerificationError` for an array that is not that, a one-member array included.
  */
-function audienceOf(aud: unknown): unknown {
-  if (!Array.isArray(aud)) return aud;
+function audienceOf(aud: unknown): [unknown, string[]] {
+  if (!Array.isArray(aud)) return [aud, []];
   if (aud.length === 0 || !aud.every((a) => typeof a === "string" && a !== "")) {
     throw new VerificationError("missing aud claim");
+  }
+  if (aud.length === 1) {
+    throw new VerificationError(
+      "aud is an array of one member; an unbound token's aud is a string",
+    );
   }
   const [first, ...resources] = aud as string[];
   if (resources.includes(first!) || resources.some((r, i) => i > 0 && resources[i - 1]! >= r)) {
     throw new VerificationError("aud resources are not sorted and unique");
   }
-  return first;
+  try {
+    checkResources(resources);
+  } catch (e) {
+    throw new VerificationError(`aud resources: ${(e as Error).message}`);
+  }
+  return [first, resources];
 }
 
 export async function verifyToken(
@@ -299,14 +344,27 @@ export async function verifyToken(
   }
   if (Number(c.exp) <= (opts.now ?? Date.now() / 1000))
     throw new VerificationError("token expired");
+  const [aud, resources] = audienceOf(c.aud);
   for (const [claim, got, want] of [
     ["iss", c.iss, opts.issuer],
-    ["aud", audienceOf(c.aud), opts.audience],
+    ["aud", aud, opts.audience],
   ] as const) {
     if (typeof got !== "string") throw new VerificationError(`missing ${claim} claim`);
     if (want !== undefined && got !== want) {
       throw new VerificationError(
         `${claim} is ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`,
+      );
+    }
+  }
+  if (resources.length > 0 && !opts.ignoreResources) {
+    if (opts.resource === undefined) {
+      throw new VerificationError(
+        "token is bound to resources; pass resource (the endpoint's URL), or ignoreResources to check Token.resources yourself",
+      );
+    }
+    if (!resources.includes(opts.resource)) {
+      throw new VerificationError(
+        `token is not bound to resource ${JSON.stringify(opts.resource)}`,
       );
     }
   }

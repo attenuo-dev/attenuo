@@ -78,6 +78,11 @@ pub enum TokenError {
     /// adds one.
     #[error("the subject token is not bound to the resource `{0}`; a new token keeps or narrows its parent's resources")]
     ResourceNotInParent(String),
+    /// The token is bound to RFC 8707 resources and the caller of [`crate::Verifier::verify`]
+    /// named none, or named one the token is not bound to
+    /// ([`crate::Verifier::verify_for`]). `None`: no resource was named.
+    #[error("{}", match .0 { Some(r) => format!("the token is not bound to the resource `{r}`"), None => "the token is bound to resources; verify it for one of them (Verifier::verify_for)".to_owned() })]
+    ResourceBound(Option<String>),
     /// A key could not be generated, parsed, or used.
     #[error("key error: {0}")]
     Key(String),

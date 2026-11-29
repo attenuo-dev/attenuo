@@ -14,7 +14,14 @@ import {
   UnavailableError,
 } from "./errors.js";
 import type { DpopKeyLike } from "./dpop.js";
-import { b64urlDecode, bearer, decodeToken, parseTime, type Token } from "./token.js";
+import {
+  b64urlDecode,
+  bearer,
+  checkResources,
+  decodeToken,
+  parseTime,
+  type Token,
+} from "./token.js";
 
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt";
@@ -570,15 +577,13 @@ export function exchangeBody(
 
 /**
  * RFC 8707 `resource` as the list `POST /token` takes: undefined or an empty array is none, a
- * string is one. Each must be a non-empty string.
+ * string is one. The server's bounds hold here too (`checkResources`).
  */
 export function resourcesJson(resource: string | readonly string[] | undefined): string[] {
   if (resource === undefined) return [];
   const values: unknown[] = typeof resource === "string" ? [resource] : [...resource];
-  if (!values.every((r) => typeof r === "string" && r !== "")) {
-    throw new TypeError("resource must be non-empty strings");
-  }
-  return values as string[];
+  checkResources(values);
+  return values;
 }
 
 /**

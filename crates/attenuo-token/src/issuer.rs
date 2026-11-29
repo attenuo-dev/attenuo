@@ -367,7 +367,9 @@ impl Issuer {
         now: OffsetDateTime,
         options: &IssueOptions,
     ) -> Result<IssuedToken, TokenError> {
-        let parent = self.verifier().verify(parent_token, now)?;
+        let parent = self
+            .verifier()
+            .verify_ignoring_resources(parent_token, now)?;
         if let Some(may_act) = &parent.claims.may_act {
             if !may_act.permits(&actor.0) {
                 return Err(TokenError::ActorNotPermitted(actor.0));

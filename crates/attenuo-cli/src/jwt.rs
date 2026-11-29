@@ -110,7 +110,7 @@ pub(crate) fn verify_with_jwks(
             }
         }
     }
-    Ok(verifier.verify(token, now)?)
+    Ok(verifier.verify_ignoring_resources(token, now)?)
 }
 
 /// A verifier for `iss`/`aud` trusting every Ed25519 key of `jwks`, the one named `kid` first.

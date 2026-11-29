@@ -102,7 +102,7 @@ describe("verifyToken", () => {
     const files = "https://a.example/mcp/files";
     const gh = "https://a.example/mcp/github";
     const bound = await signer.mint({ claims: { aud: ["attenuo", files, gh] } });
-    const tok = await verifyToken(bound, signer.jwks, { audience: "attenuo" });
+    const tok = await verifyToken(bound, signer.jwks, { audience: "attenuo", resource: gh });
     expect(tok.verified).toBe(true);
     expect(tok.resources).toEqual([files, gh]);
     expect((await verifyToken(await signer.mint(), signer.jwks)).resources).toEqual([]);
@@ -111,19 +111,48 @@ describe("verifyToken", () => {
         audience: "attenuo",
       }),
     ).rejects.toThrow(/aud/);
+    const many = Array.from(
+      { length: 65 },
+      (_, i) => `https://r.example/${String(i).padStart(3, "0")}`,
+    );
     for (const bad of [
       [],
+      ["attenuo"],
       ["attenuo", gh, files],
       ["attenuo", gh, gh],
       ["attenuo", "attenuo"],
       ["attenuo", ""],
       ["attenuo", 3],
       3,
+      ["attenuo", ...many],
+      ["attenuo", `https://r.example/${"a".repeat(2048)}`],
     ]) {
       await expect(
-        verifyToken(await signer.mint({ claims: { aud: bad } }), signer.jwks),
+        verifyToken(await signer.mint({ claims: { aud: bad } }), signer.jwks, {
+          ignoreResources: true,
+        }),
       ).rejects.toThrow(/aud/);
     }
+    const at = await signer.mint({ claims: { aud: ["attenuo", ...many.slice(0, 64)] } });
+    expect((await verifyToken(at, signer.jwks, { ignoreResources: true })).resources).toHaveLength(
+      64,
+    );
+  });
+
+  it("refuses a bound token unless it names the resource (ADR-0032)", async () => {
+    const gh = "https://a.example/mcp/github";
+    const bound = await signer.mint({ claims: { aud: ["attenuo", gh] } });
+    await expect(verifyToken(bound, signer.jwks)).rejects.toThrow(/bound to resources/);
+    for (const other of ["https://a.example/mcp/files", `${gh}/`, gh.toUpperCase()]) {
+      await expect(verifyToken(bound, signer.jwks, { resource: other })).rejects.toThrow(
+        /not bound to resource/,
+      );
+    }
+    expect((await verifyToken(bound, signer.jwks, { resource: gh })).resources).toEqual([gh]);
+    expect((await verifyToken(bound, signer.jwks, { ignoreResources: true })).verified).toBe(true);
+    const unbound = await signer.mint();
+    expect((await verifyToken(unbound, signer.jwks, { resource: gh })).verified).toBe(true);
+    expect((await verifyToken(unbound, signer.jwks)).verified).toBe(true);
   });
 
   it("uses an injected clock", async () => {

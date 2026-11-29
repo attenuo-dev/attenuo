@@ -604,13 +604,15 @@ pub fn verify_allowing_expiry(
     token: &str,
     now: OffsetDateTime,
 ) -> Result<(VerifiedToken, bool), TokenError> {
-    match verifier.verify(token, now) {
+    match verifier.verify_ignoring_resources(token, now) {
         Ok(v) => Ok((v, false)),
         Err(TokenError::Expired) => {
             let at = unverified_exp(token)
                 .and_then(|exp| OffsetDateTime::from_unix_timestamp(exp - 1).ok())
                 .ok_or(TokenError::Expired)?;
-            verifier.verify(token, at).map(|v| (v, true))
+            verifier
+                .verify_ignoring_resources(token, at)
+                .map(|v| (v, true))
         }
         Err(e) => Err(e),
     }
@@ -673,7 +675,7 @@ mod tests {
 
         let old = mint(&iss, now - Duration::hours(2));
         assert!(matches!(
-            iss.verifier().verify(&old, now),
+            iss.verifier().verify_ignoring_resources(&old, now),
             Err(TokenError::Expired)
         ));
         let (v, expired) = verify_allowing_expiry(&iss.verifier(), &old, now).unwrap();

@@ -72,7 +72,11 @@ fn payload(token: &str) -> Value {
 }
 
 fn claims(issuer: &Issuer, token: &str) -> Claims {
-    issuer.verifier().verify(token, t0()).unwrap().claims
+    issuer
+        .verifier()
+        .verify_ignoring_resources(token, t0())
+        .unwrap()
+        .claims
 }
 
 fn exchange(
@@ -207,8 +211,8 @@ fn a_string_only_verifier_refuses_a_bound_token_adr0032() {
     assert!(old(&open.token).is_ok());
 }
 
-/// `aud` arrays that no issuer writes are refused: empty, unsorted, a repeated resource, or
-/// the audience among the resources. A one-member array is the audience alone.
+/// `aud` arrays that no issuer writes are refused: one member, empty, unsorted, a repeated
+/// resource, or the audience among the resources.
 #[test]
 fn aud_arrays_are_read_strictly_adr0032() {
     let issuer = issuer();
@@ -219,10 +223,10 @@ fn aud_arrays_are_read_strictly_adr0032() {
         p["aud"] = aud;
         serde_json::from_value::<Claims>(p)
     };
-    let one = read(json!([AUD])).unwrap();
-    assert!(one.resources.is_empty() && one.aud == AUD);
     assert!(read(json!([AUD, FILES, GITHUB])).is_ok());
     for bad in [
+        // One member: a token bound to no resource has a string `aud`.
+        json!([AUD]),
         json!([]),
         json!([AUD, GITHUB, FILES]),
         json!([AUD, GITHUB, GITHUB]),
@@ -238,4 +242,34 @@ fn aud_arrays_are_read_strictly_adr0032() {
         serde_json::to_value(&c).unwrap()["aud"],
         json!([AUD, FILES, GITHUB])
     );
+}
+
+/// `verify` refuses a bound token: a caller that does not say which endpoint it is at must not
+/// accept one as if it were unbound. `verify_for` holds it to the named resource, exactly;
+/// `verify_ignoring_resources` is the explicit opt-out. An unbound token passes all three.
+#[test]
+fn verify_enforces_resources_unless_told_not_to_adr0032() {
+    let issuer = issuer();
+    let v = issuer.verifier();
+    let bound = root(&issuer, &[GITHUB]).unwrap().token;
+    let open = root(&issuer, &[]).unwrap().token;
+    assert!(matches!(
+        v.verify(&bound, t0()),
+        Err(TokenError::ResourceBound(None))
+    ));
+    assert!(v.verify_for(&bound, GITHUB, t0()).is_ok());
+    for other in [
+        FILES,
+        "https://attenuo.example/mcp/github/",
+        "https://ATTENUO.example/mcp/github",
+    ] {
+        assert!(
+            matches!(v.verify_for(&bound, other, t0()), Err(TokenError::ResourceBound(Some(r))) if r == other),
+            "{other}"
+        );
+    }
+    assert!(v.verify_ignoring_resources(&bound, t0()).is_ok());
+    assert!(v.verify(&open, t0()).is_ok());
+    assert!(v.verify_for(&open, FILES, t0()).is_ok());
+    assert!(v.verify_ignoring_resources(&open, t0()).is_ok());
 }

@@ -248,18 +248,43 @@ def _check_ed25519_signature(jwt: str, header: dict[str, Any], jwks: dict[str, A
         raise VerificationError(f"bad JWKS key: {e}") from e
 
 
-def _audience(aud: Any) -> str:
-    """The audience of ``aud``: the string itself, or the first member of a list whose other
-    members are the token's resources (RFC 8707, sorted and once each, as the server writes
-    them). Raises :class:`VerificationError` for anything else."""
+MAX_RESOURCES = 64
+"""Most RFC 8707 resources one token may be bound to, as the server allows."""
+MAX_RESOURCE_BYTES = 2048
+"""Longest resource, in UTF-8 bytes, as the server allows."""
+
+
+def check_resources(resources: list[str]) -> None:
+    """Raise ``ValueError`` unless ``resources`` is within the server's bounds: at most
+    :data:`MAX_RESOURCES`, each a non-empty string of at most :data:`MAX_RESOURCE_BYTES`."""
+    if len(resources) > MAX_RESOURCES:
+        raise ValueError(f"at most {MAX_RESOURCES} resources, got {len(resources)}")
+    for r in resources:
+        if not isinstance(r, str) or not r:
+            raise ValueError(f"resource must be a non-empty string, got {r!r}")
+        if len(r.encode("utf-8")) > MAX_RESOURCE_BYTES:
+            raise ValueError(f"resource is over {MAX_RESOURCE_BYTES} bytes")
+
+
+def _audience(aud: Any) -> tuple[str, list[str]]:
+    """The audience and resources of ``aud``: the string itself and none, or the first member of
+    a list of at least two whose other members are the token's resources (RFC 8707, sorted and
+    once each, within the bounds, as the server writes them). Raises
+    :class:`VerificationError` for anything else, a one-member list included."""
     if isinstance(aud, str):
-        return aud
+        return aud, []
     if not isinstance(aud, list) or not aud or not all(isinstance(a, str) and a for a in aud):
         raise VerificationError("missing aud claim")
-    resources = aud[1:]
+    if len(aud) == 1:
+        raise VerificationError("aud is a list of one member; an unbound token's aud is a string")
+    resources = [str(a) for a in aud[1:]]
     if aud[0] in resources or any(a >= b for a, b in itertools.pairwise(resources)):
         raise VerificationError("aud resources are not sorted and unique")
-    return str(aud[0])
+    try:
+        check_resources(resources)
+    except ValueError as e:
+        raise VerificationError(f"aud resources: {e}") from e
+    return str(aud[0]), resources
 
 
 def verify_token(
@@ -269,8 +294,16 @@ def verify_token(
     issuer: str | None = None,
     audience: str | None = None,
     now: float | None = None,
+    resource: str | None = None,
+    ignore_resources: bool = False,
 ) -> Token:
     """Verify ``jwt`` against a JWKS document and return the decoded, verified token.
+
+    **Resources (RFC 8707).** A token bound to MCP endpoints is refused unless ``resource``
+    names one of them exactly (the endpoint's canonical URL, ``<public_url>/mcp/<server>``):
+    a verifier that does not say where it is must not accept a bound token as if it were
+    unbound. A token bound to none passes with or without ``resource``. Pass
+    ``ignore_resources=True`` only if you check :attr:`Token.resources` yourself.
 
     Checks: ``alg`` is ``EdDSA``, the Ed25519 signature (key chosen by ``kid`` when the header
     has one, else the first Ed25519 key), ``typ``, ``exp``, ``iss``/``aud`` (pinned when given,
@@ -292,9 +325,17 @@ def verify_token(
         raise VerificationError("missing iss claim")
     if issuer is not None and c["iss"] != issuer:
         raise VerificationError(f"iss is {c['iss']!r}, expected {issuer!r}")
-    aud = _audience(c.get("aud"))
+    aud, resources = _audience(c.get("aud"))
     if audience is not None and aud != audience:
         raise VerificationError(f"aud is {aud!r}, expected {audience!r}")
+    if resources and not ignore_resources:
+        if resource is None:
+            raise VerificationError(
+                "token is bound to resources; pass resource= (the endpoint's URL), or "
+                "ignore_resources=True to check Token.resources yourself"
+            )
+        if resource not in resources:
+            raise VerificationError(f"token is not bound to resource {resource!r}")
     if c.get("sub") != tok.chain.user.subject:
         raise VerificationError("sub does not match the chain's originating user")
     if _act_agents(c.get("act")) != list(tok.chain.agents):

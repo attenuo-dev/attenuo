@@ -447,7 +447,11 @@ fn exchange_sync(
         // So do the refusals of a certificate-bound subject token, which the client can
         // correct (`crate::cert_binding::check_exchange_of_cert_bound`). A subject token that
         // does not verify is refused below, in its usual place.
-        if let Ok(parent) = state.keys().verifier.verify(&req.subject_token, now) {
+        if let Ok(parent) = state
+            .keys()
+            .verifier
+            .verify_ignoring_resources(&req.subject_token, now)
+        {
             if let Some(bound) = parent
                 .claims
                 .cnf
@@ -523,7 +527,9 @@ fn exchange_sync(
     // One snapshot of the issuer's keys for the whole exchange: the parent is verified, the
     // child signed and read back with the same keys, whatever a key reload does meanwhile.
     let issuer_keys = state.keys();
-    let parent = issuer_keys.verifier.verify(&req.subject_token, now)?;
+    let parent = issuer_keys
+        .verifier
+        .verify_ignoring_resources(&req.subject_token, now)?;
     // DPoP (SR-24): bind the child to the header proof's key; a bound parent needs proof of
     // its key and a bound child. A certificate-bound parent (RFC 8705 §3) needs the request to
     // show its certificate, and its child is bound to the same one (`crate::cert_binding`).
@@ -733,7 +739,7 @@ fn exchange_verified(
     // The response carries no chain; read it back from the token we just minted.
     let issued = issuer_keys
         .verifier
-        .verify(&resp.access_token, now)
+        .verify_ignoring_resources(&resp.access_token, now)
         .map_err(ApiError::from)?;
     let hop = issued
         .chain

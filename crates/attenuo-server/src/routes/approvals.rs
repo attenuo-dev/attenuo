@@ -465,7 +465,7 @@ pub async fn user_get(
         let verified = state
             .keys()
             .verifier
-            .verify(&token, now)
+            .verify_ignoring_resources(&token, now)
             .map_err(|e| ApiError::bad_token(&e))?;
         // A token bound to a TLS client certificate needs the request's certificate
         // (`crate::cert_binding`).

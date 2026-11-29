@@ -25,7 +25,7 @@ from .errors import (
     Unauthorized,
     Unavailable,
 )
-from .token import Token, _b64url_decode, decode_token, parse_time
+from .token import Token, _b64url_decode, check_resources, decode_token, parse_time
 
 TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
 TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt"
@@ -373,13 +373,11 @@ def resources_json(resource: str | Iterable[str] | None) -> list[str]:
     """RFC 8707 ``resource`` as the list ``POST /token`` takes: ``None`` or an empty iterable is
     none, a string is one. Each must be a non-empty string; the server checks that it is the
     ``resource`` of an MCP endpoint's protected resource metadata (``<public_url>/mcp/<name>``,
-    exactly)."""
+    exactly). The server's bounds hold here too: at most 64, each at most 2,048 bytes."""
     if resource is None:
         return []
     values = [resource] if isinstance(resource, str) else list(resource)
-    for v in values:
-        if not isinstance(v, str) or not v:
-            raise ValueError(f"resource must be a non-empty string, got {v!r}")
+    check_resources(values)
     return values
 
 

@@ -590,7 +590,7 @@ impl Harness {
         self.state
             .keys()
             .verifier
-            .verify(token, now())
+            .verify_ignoring_resources(token, now())
             .unwrap()
             .claims
             .cnf
@@ -3583,7 +3583,13 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     let root = a.body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(h.x5t(&root), Some(c.planner.x5t_s256()));
-    let claims = h.state.keys().verifier.verify(&root, now()).unwrap().claims;
+    let claims = h
+        .state
+        .keys()
+        .verifier
+        .verify_ignoring_resources(&root, now())
+        .unwrap()
+        .claims;
     assert_eq!(claims.resources, std::slice::from_ref(&github));
     let hr = &h;
     let call = |token: String, cert| async move {
@@ -3626,7 +3632,7 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
         .state
         .keys()
         .verifier
-        .verify(&child, now())
+        .verify_ignoring_resources(&child, now())
         .unwrap()
         .claims;
     assert_eq!(claims.resources, std::slice::from_ref(&github));

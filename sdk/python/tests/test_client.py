@@ -247,9 +247,12 @@ async def test_exchange_with_resource_adr0032(make: Any) -> None:
         client_id="planner", client_secret="sec", resource=gh,
     )  # fmt: skip
     assert rec.body()["resource"] == [gh]
-    for bad in ("", [gh, ""], [3]):
+    many = [f"https://r.example/{i}" for i in range(65)]
+    for bad in ("", [gh, ""], [3], many, "https://r.example/" + "a" * 2048):
         with pytest.raises(ValueError):
             await call(client, "exchange", parent, "coder", "github:read_file", resource=bad)
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=many[:64])
+    assert len(rec.body()["resource"]) == 64
 
 
 async def test_exchange_with_a_client_assertion(make: Any) -> None:
@@ -576,6 +579,13 @@ async def test_inspect_without_and_with_verify(make: Any) -> None:
 
     t = await call(client, "inspect", jwt, verify=True, issuer="http://ob.test")
     assert t.verified
+    # A token bound to resources (ADR-0032) passes only for one of them, or with the opt-out.
+    gh = "https://a.example/mcp/github"
+    bound = s.mint(claims={"aud": ["attenuo", gh]})
+    with pytest.raises(VerificationError, match="bound to resources"):
+        await call(client, "inspect", bound, verify=True)
+    assert (await call(client, "inspect", bound, verify=True, resource=gh)).verified
+    assert (await call(client, "inspect", bound, verify=True, ignore_resources=True)).verified
 
     other = Signer()
     client, _ = make(lambda r: httpx.Response(200, json=other.jwks))

@@ -120,13 +120,15 @@ impl ServerAuthorizer {
                 true,
             ));
         }
-        let VerifiedToken { chain, claims } = verifier.verify(token, now).map_err(|e| {
-            if crate::error::is_expiry(&e) {
-                AuthError::TokenExpired
-            } else {
-                AuthError::InvalidToken(e.to_string())
-            }
-        })?;
+        let VerifiedToken { chain, claims } = verifier
+            .verify_ignoring_resources(token, now)
+            .map_err(|e| {
+                if crate::error::is_expiry(&e) {
+                    AuthError::TokenExpired
+                } else {
+                    AuthError::InvalidToken(e.to_string())
+                }
+            })?;
         // The cache is bounded by count; a size bound per entry makes it bounded in bytes
         // (SR-46). Larger tokens are verified on every call.
         let claims = Arc::new(claims);
