@@ -416,7 +416,7 @@ WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.exa
 - The status, the JSON-RPC body and `data.reason` do not change.
 - A `401` from the upstream is not relayed: the agent gets `502` `upstream_auth_refused`, without the upstream's body and with no `WWW-Authenticate` at all, so every `401` on `/mcp/{server}` is attenuo's own ([below](#mcp-proxy)). The proxy never forwards the upstream's `WWW-Authenticate`: the agent authenticates to attenuo, not to the upstream, and an upstream's challenge could send the agent to a metadata document and an authorization server of the upstream's choosing.
 - The gateway route `/ext-authz/v1/mcp/{server}` adds nothing to its challenges.
-- A token bound to other endpoints (RFC 8707, below) gets `Bearer realm="attenuo", error="invalid_token", error_description="resource_mismatch"` (or `resource_required`), plus `resource_metadata`. The metadata is the one of the endpoint the client called, where it finds the `resource` to ask for.
+- A token bound to other endpoints (RFC 8707, below) gets `Bearer realm="attenuo", error="invalid_token", error_description="resource_mismatch"` (or `resource_required`), plus `resource_metadata`. A DPoP-bound token gets `DPoP error="invalid_token", error_description="resource_mismatch", algs="EdDSA ES256"` instead, as its other refusals do. The metadata is the one of the endpoint the client called, where it finds the `resource` to ask for.
 
 ## Token
 
@@ -437,9 +437,9 @@ A later-hop request authenticates its `actor` with `client_id` / `client_secret`
 | not the URL of an endpoint here (the base URL, another host, a trailing `/`, another letter case) | `resource_unknown` | no |
 | the new token holds no capability for the endpoint's server | `resource_without_capability` | no |
 | an exchange names a resource the parent is not bound to | `resource_exceeds_parent` | yes, reason `exchange_widening` |
-| more than 64 resources | `invalid_target` | no |
+| more than 64 resources, or one over 2,048 bytes (only with more than 64 upstreams, or a very long endpoint URL) | `invalid_target` | in an exchange, yes, reason `exchange_refused`; at hop 0, no |
 
-The first three are checked before the subject token is read, as a malformed request is. `POST /token/renew` and `POST /admin/root-token` take no `resource`; the root token of the dev mint is bound to none.
+In an exchange, the first three are checked before the subject token is read, as a malformed request is. At hop 0, `resource_without_capability` needs the root's capabilities, so it is checked after the IdP's credential is verified; it is not recorded. `POST /token/renew` and `POST /admin/root-token` take no `resource`; the root token of the dev mint is bound to none.
 
 **Refused exchanges are audited.** When the subject token verified (signature, issuer, audience, expiry, chain) and so did its DPoP proof, a refusal the request caused is a `deny` record against the parent's chain: server `attenuo`, tool `token.exchange`, kind `decision`, the parent's subject, agents, leases and `chain_id`. The 400 carries the record id in `X-Attenuo-Decision-Id` and as `decision_id` in the body:
 
@@ -546,7 +546,7 @@ Other refusals of the proxy. Each also carries its stable code in `data.code` (l
 | 429 | `-32007` | `rate_limited` | the run (root lease) used up `[limits] mcp_requests_per_minute`, with `Retry-After` until its minute ends; counted after the token verified, never recorded |
 | 503 | `-32006` | `overloaded` | `[limits] max_in_flight` requests are already being handled, with `Retry-After: 1` |
 
-A token bound to resources ([RFC 8707](#token)) is refused at an endpoint that is not one of them: `401`, JSON-RPC `-32001`, `data.reason` and `data.code` `resource_mismatch`, a `deny` record (tool `http.POST`, `http.GET` or `http.DELETE`) named by `X-Attenuo-Decision-Id`, and the challenge above. With `[token] resource_indicators = "required"`, a token bound to no resource is refused the same way with `resource_required`. The check comes after the token and its DPoP proof or certificate have verified, and before the lease check. It is not a 403: the token is not valid for this endpoint, and the client can get one that is.
+A token bound to resources ([RFC 8707](#token)) is refused at an endpoint that is not one of them: `401`, JSON-RPC `-32001`, `data.reason` and `data.code` `resource_mismatch`, a `deny` record (tool `http.POST`, `http.GET` or `http.DELETE`) named by `X-Attenuo-Decision-Id`, and the challenge above. The records are bounded as lease refusals are: one per delegation chain, tool and reason per `[proxy] record_window_seconds`; a repeat inside the window is refused all the same and names the window's record. With `[token] resource_indicators = "required"`, a token bound to no resource is refused the same way with `resource_required`. The check comes after the token and its DPoP proof or certificate have verified, and before the lease check. It is not a 403: the token is not valid for this endpoint, and the client can get one that is.
 
 ## Gateway external authorization
 

@@ -64,9 +64,9 @@ Refusals are `400` with `error` `invalid_target` (RFC 8707 §2), and the reason 
 | `resource_unknown` | not the URL of an endpoint here | no |
 | `resource_without_capability` | the new token holds no capability for the endpoint's server | no |
 | `resource_exceeds_parent` | an exchange names a resource its subject token is not bound to | yes, reason `exchange_widening` |
-| `invalid_target` | more than 64 resources, or one over 2,048 bytes (the token format's bounds) | no |
+| `invalid_target` | more than 64 resources, or one over 2,048 bytes (the token format's bounds) | in an exchange, yes, reason `exchange_refused`; at hop 0, no |
 
-The first three are checked before the subject token is read, as a malformed request is. Recording them would let anyone write to the audit log (SR-18). The fourth needs the verified parent, so it is recorded like every other widening.
+In an exchange, the first three are checked before the subject token is read, as a malformed request is. Recording them would let anyone write to the audit log (SR-18). At hop 0, `resource_unavailable` and `resource_unknown` are checked before the IdP's credential is read too, but `resource_without_capability` needs the capabilities the root will hold, so it comes after the credential is verified. It is not recorded either: no hop-0 refusal before minting is. `resource_exceeds_parent` needs the verified parent, so it is recorded like every other widening. A bare `invalid_target` comes from the token library when it mints, so in an exchange it is recorded like any other refusal of a verified parent. It can only happen with more than 64 upstreams, or with an endpoint URL over 2,048 bytes: each resource is an endpoint URL here, and repeats are dropped.
 
 `resource_without_capability` is about consistency with capabilities. A token bound to `/mcp/files` that holds only `github:*` can do nothing anywhere: refused at `/mcp/github` by its binding and at `/mcp/files` by its capabilities. That is a client mistake, and the client should hear about it at `/token` rather than through an empty tool list. A capability for `*` names every server. At hop 0 the check is made against the capabilities the root token will hold, after `[[root_grants]]` and an ID-JAG ceiling have narrowed them. In an exchange it is made against the requested capabilities. An exchange that asks for more than its parent is refused anyway, with `scope_exceeds_parent`.
 
@@ -83,7 +83,7 @@ A token bound to resources carries them in `aud`, after the audience:
 A token with none has `"aud": "attenuo"`, byte for byte as before.
 
 - The audience is always the first element, so an audience check is "the first element is `[issuer] audience`". RFC 7519 §4.1.3 allows a list, and lets a recipient accept a token when it finds itself in it.
-- The resources come after it, sorted and once each. A token is refused at verification when they are not: an empty list, an unsorted list, a repeated resource, an empty string, the audience among the resources, more than 64 resources, or one over 2,048 bytes. No issuer writes such a token, so a verifier that accepted one would be reading something attenuo never made.
+- The resources come after it, sorted and once each. A token is refused at verification when they are not: an empty list, a list of the audience alone (a bound token names at least one resource, and an unbound one has a string `aud`), an unsorted list, a repeated resource, an empty string, the audience among the resources, more than 64 resources, or one over 2,048 bytes. No issuer writes such a token, so a verifier that accepted one would be reading something attenuo never made.
 - At startup, `[issuer] audience` may not be one of the endpoint URLs: the audience and the resources must be told apart.
 - In Rust, `Claims::aud` stays a `String` (the audience), and `Claims::resources: Vec<String>` holds the rest, empty for an unbound token. Code that reads `aud` keeps compiling and keeps reading the audience.
 
@@ -115,9 +115,11 @@ WWW-Authenticate: Bearer realm="attenuo", error="invalid_token", error_descripti
 
 Why D, a `401`, and not E, a `403`. RFC 6750 §3.1 gives `invalid_token` (401) for a token that is "invalid for other reasons", and `insufficient_scope` (403) for a token that is valid here but lacks the privileges. A token bound to `/mcp/github` is not a token for `/mcp/files` at all. The MCP specification says a token not issued for the server is refused as an invalid token, which is a `401`. And a `401` carries the ADR-0031 challenge, whose metadata names the `resource` the client should ask for. A client that follows it gets a token that works. A `403` carries no challenge and tells the client to give up. A `403` with `capability_denied` stays what it is: a token that is for this endpoint but may not make this call.
 
+A DPoP-bound token gets a `DPoP` challenge instead, as its other refusals do (RFC 9449 §7.1): `DPoP error="invalid_token", error_description="resource_mismatch", algs="EdDSA ES256"`, with the same `resource_metadata`.
+
 This is the first `Bearer` challenge of the proxy with an `error` parameter. The others still name none, as ADR-0031 recorded in its follow-ups.
 
-The refusal record has no record window, as `session_mismatch` has none. A client that keeps sending a bound token to the wrong endpoint adds one record per request until the token expires. This is the same as a `tools/call` denial, and it keeps the proxy edit small. A window like the one for lease refusals is a follow-up.
+The refusal records are bounded as lease refusals are, in the same window (`[proxy] record_window_seconds`, default 60 s): one record per delegation chain, tool and reason. A repeat inside the window is still refused with the `401`, names the window's record in `X-Attenuo-Decision-Id`, and is logged (`warn`, with `record_suppressed`). It is not counted in `audit_records_suppressed_total`, whose `reason` labels are those of lease refusals and stream ends; adding one would widen that metric's label set. A record that could not be written opens no window (SR-81). The gateway route shares the window.
 
 ### The gateway route and AuthZEN
 
@@ -144,7 +146,11 @@ The resource binding is checked on its own, after the key or certificate binding
 
 ### The SDKs
 
-The Python and TypeScript SDKs take an optional `resource` (a string or a list) when they exchange. By default they send nothing, as before. Their offline `verify_token` / `verifyToken` now read an `aud` list. The audience check means "the first element is the expected audience", and the result has the resources.
+The Python and TypeScript SDKs take an optional `resource` (a string or a list) when they exchange. By default they send nothing, as before. They apply the token format's bounds (64 resources, 2,048 bytes each) before sending. Their offline `verify_token` / `verifyToken` now read an `aud` list. The audience check means "the first element is the expected audience", and the result has the resources.
+
+A verifier that reads the list must not then accept a bound token as if it were unbound: that would undo the fail-closed driver above for every caller that upgrades the SDK. So `verify_token` / `verifyToken` refuse a bound token unless the caller names the endpoint it serves, with `resource=` / `{ resource }`, and that endpoint is one of the token's resources, compared exactly. A caller that names a resource still accepts an unbound token (as the proxy does under `"optional"`). The opt-out is explicit: `ignore_resources=True` / `{ ignoreResources: true }`, for a caller that checks `resources` itself. `Client.inspect` passes both on.
+
+The Rust `Verifier` works the same way. `Verifier::verify` refuses a bound token (`TokenError::ResourceBound`). `Verifier::verify_for(token, resource, now)` accepts it only when `resource` is one of its resources, and accepts an unbound token. `Verifier::verify_ignoring_resources` checks everything but the resources. The server uses it, since it checks resources itself against the endpoint of each request, and so do the issuer's exchange and the CLI.
 
 ### Audit
 
@@ -154,13 +160,14 @@ No new member in decision records, so every existing record hashes the same. The
 
 - Good, because a client that follows the MCP specification gets a token that only the endpoint it asked for accepts, and a token sent to another endpoint gets a `401` that tells the client where to start over.
 - Good, because a token minted without `resource` is unchanged, byte for byte, and so are its answers.
-- Good, because a verifier that does not know about resources refuses a bound token rather than accepts it unbound.
+- Good, because a verifier that does not know about resources refuses a bound token rather than accepts it unbound, and so do the verifiers that do know, unless they are told the resource or told to skip the check.
 - Good, because an exchange can only narrow the endpoints, as it can only narrow capabilities.
 - Bad, because a bound token is refused by attenuo 0.2.1 and earlier, and by any other verifier that reads `aud` as a string. A mixed fleet must upgrade every verifier before clients send `resource`, or set `"off"` until then.
 - Bad, because a bound token stops working when `public_url` or an upstream's name changes, or discovery is turned off. Clients must get a new one.
-- Bad, because the refusal records have no window, so a client stuck on the wrong endpoint fills the log faster than one stuck on a revoked lease.
+- Bad, because a refusal inside the record window is in the proxy log only, not in the audit log or a metric.
 - Bad, because the database goes to schema version 7 (`lease_resources`), so a build from before it refuses the migrated file. Back up the file before the upgrade.
-- Neutral, because the Rust API gains `Claims::resources`, `IssueOptions::resources`, `IssuedToken::resources`, `ExchangeRequest::resources`, `TokenError::InvalidResource` and `TokenError::ResourceNotInParent` in `attenuo-token`, the required methods `LeaseRegistry::record_resources` and `LeaseRegistry::resources` in `attenuo-audit`, and `ResourceBinding`, `ProxyConfig::resource_binding`, `ProxyConfig::with_resource_binding`, `Authenticated::resources` and `AuthError::Resource` in `attenuo-proxy`. Code that builds these structs with literals must add the fields. `Claims` now serializes through a private wire form, so its serde shape is the same JSON as before for an unbound token.
+- Bad, because `Verifier::verify` now refuses a bound token, so Rust code that verified any token with it must choose `verify_for` or `verify_ignoring_resources` once tokens may be bound.
+- Neutral, because the Rust API gains `Verifier::verify_for`, `Verifier::verify_ignoring_resources`, `TokenError::ResourceBound`, `Claims::resources`, `IssueOptions::resources`, `IssuedToken::resources`, `ExchangeRequest::resources`, `TokenError::InvalidResource` and `TokenError::ResourceNotInParent` in `attenuo-token`, the required methods `LeaseRegistry::record_resources` and `LeaseRegistry::resources` in `attenuo-audit`, and `ResourceBinding`, `ProxyConfig::resource_binding`, `ProxyConfig::with_resource_binding`, `Authenticated::resources` and `AuthError::Resource { reason, dpop }` in `attenuo-proxy`. Code that builds these structs with literals must add the fields. `Claims` now serializes through a private wire form, so its serde shape is the same JSON as before for an unbound token.
 
 ### Confirmation
 
@@ -170,7 +177,9 @@ No new member in decision records, so every existing record hashes the same. The
 - `crates/attenuo-server/tests/oauth_discovery.rs`, `a_token_for_one_server_does_nothing_at_another_adr0031`: the unbound case, unchanged.
 - `crates/attenuo-server/tests/e2e.rs`: `resource_unavailable` in the stable-code sweep. The codes are in `ERROR_CODES` and the [HTTP API reference](../reference/http-api.md#errors).
 - Unit tests in `crates/attenuo-proxy/src/resource.rs` (the table above, and the byte-for-byte comparison) and `crates/attenuo-server/src/resources.rs` (canonical URLs, the modes, the capability check).
-- SDK tests for the `resource` parameter and for `aud` lists in `verify_token`.
+- SDK tests for the `resource` parameter, its bounds, `aud` lists in `verify_token`, the refusal of a bound token without `resource=` (and with another one), `ignore_resources`, and a one-member list.
+- `crates/attenuo-token/tests/resources.rs`, `verify_enforces_resources_unless_told_not_to_adr0032`: `verify`, `verify_for` and `verify_ignoring_resources`.
+- `crates/attenuo-server/tests/resource_indicators.rs`: `resource_refusals_are_recorded_once_per_window_adr0032` (the window), the `DPoP` challenge in `dpop_bound_tokens_with_resources_adr0032`, `an_audience_that_is_an_endpoint_url_does_not_start_adr0032`, and a non-empty search for the bound server. `crates/attenuo-server/tests/cert_bound_tokens.rs`: `resource_without_capability` at hop 0. `authz::tests::authenticate_refuses_resource_bound_tokens`: `Authorizer::authenticate`. `crates/attenuo-cli/tests/token_resources.rs`: `attenuo token inspect` prints the resources.
 - PEP chains, in `crates/attenuo-server/tests/resource_indicators.rs`: `unsigned_pep_chains_are_held_to_their_resources_adr0032` (a token bound to `github` that holds a `files` capability: `decision: false` and a `deny` record for `files`, an empty search for `files` and a non-empty one for `github`, and an unbound token's chain decided as before) and `required_refuses_unbound_pep_chains_adr0032`. The store: `lease_resources_are_write_once_and_only_for_known_leases` (`crates/attenuo-audit/tests/leases.rs`), and `a_version_6_file_gains_the_lease_resources` and `a_build_before_migration_7_refuses_a_migrated_file` for the migration.
 
 ### What could not be checked against the texts
@@ -222,6 +231,5 @@ Related: [ADR-0031](0031-mcp-oauth-discovery.md) (the metadata and the challenge
 
 Follow-ups, not in this change:
 
-- A record window for resource refusals, as for lease refusals.
-- `attenuo connect` and the CLI's token commands: a `--resource` option, and printing a token's resources.
+- `attenuo connect` and the CLI's token commands: a `--resource` option. (`attenuo token inspect` prints a bound token's resources.)
 - The SDKs: read the challenge and the metadata to find the `resource` to send.
