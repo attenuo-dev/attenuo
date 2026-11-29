@@ -312,7 +312,13 @@ def test_verify_approval_token_checks_a_certificate_binding() -> None:
     with pytest.raises(VerificationError):
         verify_approval_token(bearer, signer.jwks, x5t_s256=x5t)
     # One member exactly.
-    for cnf in ({"jkt": JKT, "x5t#S256": x5t}, {}, {"jwk": {}}, {"x5t#S256": 1}):
+    several: tuple[dict[str, object], ...] = (
+        {"jkt": JKT, "x5t#S256": x5t},
+        {},
+        {"jwk": {}},
+        {"x5t#S256": 1},
+    )
+    for cnf in several:
         with pytest.raises(VerificationError, match="exactly one"):
             verify_approval_token(approval_token(signer, cnf=cnf), signer.jwks)
     with pytest.raises(ValueError):
