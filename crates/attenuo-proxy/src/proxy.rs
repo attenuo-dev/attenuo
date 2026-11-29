@@ -121,9 +121,13 @@ const REASON_CAPABILITY_DENIED: &str = "capability_denied";
 /// bearer the proxy receives is attenuo's token, not an upstream credential, and an upstream
 /// with a configured credential gets that one instead ([`Upstream::headers`], ADR-0030). So is
 /// `Mcp-Session-Id`: the proxy inserts the one value it checked ([`session_id_of`],
-/// [`with_session_header`]), never the client's headers as sent (SR-27). Every other header
-/// of the client is dropped.
+/// [`with_session_header`]), never the client's headers as sent (SR-27). `Mcp-Protocol-Version`
+/// is not on the list either: it goes to the upstream only as the one value
+/// [`protocol_version_of`] accepts ([`upstream_request_headers`]). Every other header of the
+/// client is dropped.
 const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event-id"];
+
+const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
 /// Upstream response headers forwarded back to the client. `Content-Length` and hop-by-hop
 /// headers are recomputed by the server. Never `WWW-Authenticate`: the agent authenticates to
@@ -133,7 +137,7 @@ const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event
 const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     HEADER_MCP_SESSION_ID,
-    "mcp-protocol-version",
+    HEADER_MCP_PROTOCOL_VERSION,
     "cache-control",
 ];
 
@@ -1169,11 +1173,13 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// caller's principal already holds its share, by `429` `too_many_sessions` (SR-49). The
 /// client cannot use a session the proxy would not let it back into, and no other user's live
 /// binding is given up for it. In both refusals the session the upstream just created is
-/// deleted there ([`delete_upstream_session`]), so refused attempts leave nothing open.
+/// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
+/// refused attempts leave nothing open.
 async fn adopt_session(
     state: &AppState,
     upstream: &Upstream,
     owner: Option<&SessionOwner>,
+    protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
     if !response.status().is_success() {
@@ -1211,7 +1217,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid).await;
+            delete_upstream_session(upstream, &sid, protocol_version).await;
         }
         BindOutcome::PrincipalFull => {
             tracing::warn!(
@@ -1229,7 +1235,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid).await;
+            delete_upstream_session(upstream, &sid, protocol_version).await;
         }
     }
 }
@@ -1248,14 +1254,26 @@ fn new_session_digest(requested: Option<&str>, response: &Response) -> Option<St
 }
 
 /// End, at the upstream, a session the proxy refused to bind (SR-49): the MCP `DELETE` with
-/// its `Mcp-Session-Id`. Best effort: a failure or a timeout is logged, and the refusal stands.
-async fn delete_upstream_session(upstream: &Upstream, session_id: &str) {
+/// its `Mcp-Session-Id`, and the `Mcp-Protocol-Version` of the request whose answer opened the
+/// session when it carried a valid one ([`protocol_version_of`]). The proxy keeps no other
+/// record of a session's negotiated version, and a client usually sends none on `initialize`,
+/// so this `DELETE` then goes without the header, as before. Best effort: a failure or a
+/// timeout is logged, and the refusal stands.
+async fn delete_upstream_session(
+    upstream: &Upstream,
+    session_id: &str,
+    protocol_version: Option<&HeaderValue>,
+) {
     let tag = session_tag(session_id);
+    let mut headers = with_session_header(HeaderMap::new(), Some(session_id));
+    if let Some(v) = protocol_version {
+        headers.insert(
+            HeaderName::from_static(HEADER_MCP_PROTOCOL_VERSION),
+            v.clone(),
+        );
+    }
     let req = upstream
-        .request(
-            Method::DELETE,
-            with_session_header(HeaderMap::new(), Some(session_id)),
-        )
+        .request(Method::DELETE, headers)
         .timeout(UPSTREAM_DELETE_TIMEOUT);
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -1434,6 +1452,60 @@ fn sanitize_session_header(headers: &mut HeaderMap) {
     }
 }
 
+/// Is `value` a protocol version of the shape the MCP specification gives its revisions:
+/// `YYYY-MM-DD`, exactly ten bytes, ASCII digits and two hyphens? The date itself is not
+/// checked: which versions exist is the upstream's business, not the proxy's.
+fn is_valid_protocol_version(value: &[u8]) -> bool {
+    value.len() == 10
+        && value.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// The request's `Mcp-Protocol-Version`, when it has exactly one such header and its value is
+/// well formed ([`is_valid_protocol_version`]). Anything else (two or more headers, even equal
+/// ones; a value of another shape, length or charset) gives `None`: the header is dropped,
+/// as every value was before the proxy forwarded it, and the request goes on. It is not
+/// refused: the proxy does not negotiate the version, the upstream does, and a client that
+/// works today with a value of another shape (one copied from an upstream's `initialize`
+/// answer, say) keeps working.
+fn protocol_version_of(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all(HEADER_MCP_PROTOCOL_VERSION).iter();
+    let first = values.next()?;
+    let several = values.next().is_some();
+    if several || !is_valid_protocol_version(first.as_bytes()) {
+        tracing::debug!(
+            several,
+            "Mcp-Protocol-Version header repeated or not YYYY-MM-DD; not forwarded"
+        );
+        return None;
+    }
+    Some(first.clone())
+}
+
+/// The headers of the agent's request as they go to the upstream (before
+/// [`Upstream::headers`] adds its credential): [`FORWARD_REQUEST_HEADERS`], the checked
+/// session id ([`with_session_header`]) and the checked protocol version
+/// ([`protocol_version_of`] of the same headers).
+fn upstream_request_headers(
+    headers: &HeaderMap,
+    session_id: Option<&str>,
+    protocol_version: Option<&HeaderValue>,
+) -> HeaderMap {
+    let mut out = with_session_header(
+        forward_headers(headers, FORWARD_REQUEST_HEADERS),
+        session_id,
+    );
+    if let Some(v) = protocol_version {
+        out.insert(
+            HeaderName::from_static(HEADER_MCP_PROTOCOL_VERSION),
+            v.clone(),
+        );
+    }
+    out
+}
+
 fn forward_headers(headers: &HeaderMap, names: &[&'static str]) -> HeaderMap {
     let mut out = HeaderMap::new();
     for name in names {
@@ -1541,10 +1613,9 @@ async fn passthrough_request(
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
-        let mut req_headers = with_session_header(
-            forward_headers(&headers, FORWARD_REQUEST_HEADERS),
-            session_id.as_deref(),
-        );
+        let version = protocol_version_of(&headers);
+        let mut req_headers =
+            upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
         let req = upstream.request(method, req_headers).body(body);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
@@ -1612,7 +1683,16 @@ async fn passthrough_request(
         match (is_delete, session_id.as_deref()) {
             (true, Some(sid)) if response.status().is_success() => state.sessions.remove(sid),
             (true, _) => {}
-            (false, _) => adopt_session(&state, &upstream, owner.as_ref(), &mut response).await,
+            (false, _) => {
+                adopt_session(
+                    &state,
+                    &upstream,
+                    owner.as_ref(),
+                    version.as_ref(),
+                    &mut response,
+                )
+                .await;
+            }
         }
         response
     }
@@ -1842,19 +1922,28 @@ async fn post_request(
             Err(resp) => return resp,
         };
         let mut timing = PostTiming::default();
+        let version = protocol_version_of(headers);
         let mut response = handle_post_inner(
             state,
             upstream,
             server,
             &who,
             session_id.as_deref(),
+            version.as_ref(),
             headers,
             body,
             now,
             &mut timing,
         )
         .await;
-        adopt_session(state, upstream, owner.as_ref(), &mut response).await;
+        adopt_session(
+            state,
+            upstream,
+            owner.as_ref(),
+            version.as_ref(),
+            &mut response,
+        )
+        .await;
         if let Some(digest) = new_session_digest(session_id.as_deref(), &response) {
             state
                 .authorizer
@@ -1877,6 +1966,7 @@ async fn handle_post_inner(
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
+    protocol_version: Option<&HeaderValue>,
     headers: &HeaderMap,
     body: Bytes,
     now: OffsetDateTime,
@@ -1980,10 +2070,7 @@ async fn handle_post_inner(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
-    let mut req_headers = with_session_header(
-        forward_headers(headers, FORWARD_REQUEST_HEADERS),
-        session_id,
-    );
+    let mut req_headers = upstream_request_headers(headers, session_id, protocol_version);
     if !req_headers.contains_key(header::CONTENT_TYPE) {
         req_headers.insert(
             header::CONTENT_TYPE,
@@ -3176,6 +3263,65 @@ mod tests {
         );
         sanitize_session_header(&mut h);
         assert!(h.get(HEADER_MCP_SESSION_ID).is_none());
+    }
+
+    #[test]
+    fn a_protocol_version_is_one_header_of_shape_yyyy_mm_dd() {
+        for good in ["2025-06-18", "2024-11-05", "0000-00-00", "9999-99-99"] {
+            assert!(is_valid_protocol_version(good.as_bytes()), "{good}");
+        }
+        for bad in [
+            &b""[..],
+            b"2025-06-1",
+            b"2025-06-188",
+            b"2025_06_18",
+            b"2025-06-1a",
+            b"-025-06-18",
+            b"2025-06--8",
+            b"20250-6-18",
+            b" 2025-06-18",
+            b"2025-06-1\xb8",
+            "２０２５-06-18".as_bytes(),
+        ] {
+            assert!(!is_valid_protocol_version(bad), "{bad:?}");
+        }
+
+        let with = |values: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in values {
+                h.append(
+                    HEADER_MCP_PROTOCOL_VERSION,
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+        assert_eq!(protocol_version_of(&HeaderMap::new()), None);
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18"])).unwrap(),
+            "2025-06-18"
+        );
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18", "2025-06-18"])),
+            None
+        );
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18", "2025-03-26"])),
+            None
+        );
+        assert_eq!(protocol_version_of(&with(&["draft"])), None);
+
+        // Inserted after the forwarded headers, once; nothing else of the client's comes along.
+        let mut h = with(&["2025-06-18"]);
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        h.insert("x-other", HeaderValue::from_static("1"));
+        let v = protocol_version_of(&h);
+        let out = upstream_request_headers(&h, Some("s-1"), v.as_ref());
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[HEADER_MCP_PROTOCOL_VERSION], "2025-06-18");
+        assert_eq!(out[HEADER_MCP_SESSION_ID], "s-1");
+        let out = upstream_request_headers(&with(&["x", "y"]), None, None);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]

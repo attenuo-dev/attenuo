@@ -103,7 +103,7 @@ A header or body that holds it is replaced by HTTP 502, `-32005`, `upstream_inva
 - Token refresh: a short-lived upstream token renewed by the server.
 - Secret managers: Vault, cloud KMS and secret stores, read directly rather than through a file or variable.
 - Reloading a credential without a restart.
-- `Mcp-Protocol-Version` is not forwarded to the upstream (true before this ADR, for every upstream); a client's negotiated version does not reach it. To forward it, it would join `FORWARD_REQUEST_HEADERS` after a check of its value.
+- Done (after this ADR): `Mcp-Protocol-Version` is forwarded to the upstream on `POST`, `GET` and `DELETE`, for every upstream. It does not join `FORWARD_REQUEST_HEADERS`: the proxy inserts the one value it checked (exactly one header, `YYYY-MM-DD` in ASCII digits), and drops anything else, as before. The name stays reserved, so a credential cannot use it. See the [HTTP API reference](../reference/http-api.md#mcp-proxy).
 
 ### Confirmation
 
