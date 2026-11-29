@@ -344,6 +344,8 @@ fn world() -> &'static World {
                     upstream_response_timeout:
                         attenuo_proxy::config::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
                     ext_authz: Vec::new(),
+                    resource_metadata: Default::default(),
+                    offer_dpop: false,
                 };
                 attenuo_proxy::router(config, auth.clone())
             })

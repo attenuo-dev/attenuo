@@ -684,6 +684,18 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "/.well-known/authzen-configuration",
         "PEPs discover the endpoints at the public URL",
     ),
+    (
+        "/.well-known/oauth-protected-resource",
+        "MCP clients discover the authorization server at the public URL (RFC 9728)",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/mcp/{server}",
+        "MCP clients read the metadata a 401 on /mcp/{server} names (RFC 9728)",
+    ),
+    (
+        "/.well-known/oauth-authorization-server",
+        "MCP clients read the token endpoint's metadata at the public URL (RFC 8414)",
+    ),
     ("/healthz", "the proxy's health check"),
     ("/readyz", "the proxy's readiness check"),
 ];
