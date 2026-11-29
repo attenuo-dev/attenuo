@@ -3,6 +3,24 @@
 
 use super::*;
 
+/// Where a request reached the resource check: `/mcp/{server}` or the gateway route.
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    /// `POST`, `GET` or `DELETE /mcp/{server}`.
+    Mcp,
+    /// `/ext-authz/v1/mcp/{server}`.
+    Gateway,
+}
+
+impl Route {
+    fn as_str(self) -> &'static str {
+        match self {
+            Route::Mcp => "mcp",
+            Route::Gateway => "gateway",
+        }
+    }
+}
+
 /// May `who`'s token be used at `server` ([`crate::ResourceBinding::check`])? On a refusal,
 /// a `deny` record against the token's chain under the fixed name `tool` (`http.POST`,
 /// `http.GET`, `http.DELETE`) with the reason, as other refusals of a verified token are
@@ -10,8 +28,10 @@ use super::*;
 /// principal attenuo issued a token to (SR-18).
 ///
 /// The records are bounded as lease refusals are ([`record_lease_refusal`], the same
-/// [`AppState::lease_refusal_records`] window): one per delegation chain, tool and reason per
-/// `[proxy] record_window_seconds`. A refusal inside the window is still refused, names the
+/// [`AppState::lease_refusal_records`] window): one per delegation chain, server, route, tool
+/// and reason per `[proxy] record_window_seconds`. The server and the route
+/// ([`Route`]) are in the key so that a repeat only ever names a record of the same server
+/// and route; as for lease refusals, the session is not (a client could vary it at will). A refusal inside the window is still refused, names the
 /// window's record and is logged with `record_suppressed`. It is not counted in
 /// `audit_records_suppressed_total`, whose `reason` labels are the lease and stream ones. A
 /// record that could not be written opens no window and names no id (SR-81).
@@ -19,6 +39,7 @@ pub(super) async fn check(
     state: &AppState,
     who: &Authenticated,
     server: &str,
+    route: Route,
     tool: &'static str,
     session_id: Option<&str>,
     now: OffsetDateTime,
@@ -30,7 +51,8 @@ pub(super) async fn check(
         reason,
         dpop: who.dpop_bound,
     };
-    let key = who.chain.digest();
+    // The chain digest is hex and a server name has no NUL, so keys cannot run together.
+    let key = format!("{}\0{server}\0{}", who.chain.digest(), route.as_str());
     let records = &state.lease_refusal_records;
     match records.admit(&key, tool, reason, state.clock.now()) {
         Admission::Suppress { first } => {
@@ -39,6 +61,7 @@ pub(super) async fn check(
                 reason,
                 tool,
                 decision_id = ?first.map(|id| id.to_string()),
+                chain_id = ?chain_id_of(&who.chain),
                 record_suppressed = true,
                 "request refused, not recorded: the token is not bound to this resource, \
                  recorded earlier in the window"

@@ -218,6 +218,9 @@ pub async fn evaluate_policies(
     let mut req: EvaluationRequest = serde_json::from_value(raw)
         .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
 
+    // RFC 8707 (ADR-0032): the token's resources, held against the call's server as AuthZEN
+    // does. An admin-supplied chain carries no token, so none are checked for it.
+    let mut resources: Option<Vec<String>> = None;
     let (chain, call, source, token_expired) = match token {
         Some(token) => {
             let (v, expired) = verify_allowing_expiry(&state.keys().verifier, &token, now)
@@ -228,6 +231,7 @@ pub async fn evaluate_policies(
             // the certificate, and a dry run shows none.
             let call = call
                 .with_dpop_bound(crate::cert_binding::Binding::of(v.claims.cnf.as_ref()).dpop());
+            resources = Some(v.claims.resources.clone());
             (chain, call, CHAIN_SOURCE_TOKEN, expired)
         }
         None => {
@@ -305,9 +309,22 @@ pub async fn evaluate_policies(
         budget: budget.context.clone(),
         usage,
     };
-    let o = state
+    let mut o = state
         .pipeline
         .evaluate_policy(engine, &chain, &call, &labels, now);
+    if let Some(Err(reason)) = resources
+        .as_ref()
+        .map(|r| state.resource_indicators.binding().check(&call.server, r))
+    {
+        // What the real request would answer: refused before any policy runs.
+        o.decision = attenuo_core::Decision::Deny;
+        o.reason = reason.to_owned();
+        o.policy_ids = Vec::new();
+        o.diagnostics = vec![format!(
+            "the token is not bound to the endpoint of server `{}` (RFC 8707)",
+            call.server
+        )];
+    }
     let mut out = json!({
         "decision": o.decision,
         "reason": o.reason,

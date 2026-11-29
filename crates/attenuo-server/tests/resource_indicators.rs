@@ -71,11 +71,13 @@ async fn start_tweaked(dir: &Path, text: &str, tweak: impl FnOnce(&mut Config)) 
     cfg.upstreams = vec![
         UpstreamConfig::new("github", upstream_task.url("/mcp")),
         UpstreamConfig::new("files", upstream_task.url("/mcp")),
+        // A third endpoint, for a token refused at two servers (no capability needed).
+        UpstreamConfig::new("notes", upstream_task.url("/mcp")),
     ];
     cfg.admin.token = Some(ADMIN.into());
     cfg.dev.allow_root_mint = true;
     cfg.agents = common::agent_configs(&["coder", "reviewer", "tester"], secret);
-    cfg.ext_authz = ["github", "files"]
+    cfg.ext_authz = ["github", "files", "notes"]
         .iter()
         .map(|s| attenuo_proxy::ExtAuthzRoute {
             server: (*s).into(),
@@ -405,6 +407,35 @@ async fn resource_refusals_are_recorded_once_per_window_adr0032() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_ne!(id.unwrap(), ids[0]);
     assert_eq!(s.records_with("resource_mismatch").await.len(), 3);
+
+    // Another server in the same window: its own record, naming that server, and the repeat
+    // at `files` still names the `files` record.
+    let (status, _, notes_id, _) = s.mcp(reqwest::Method::POST, "notes", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let notes_id = notes_id.unwrap();
+    assert_ne!(notes_id, ids[0]);
+    assert_eq!(s.record(&notes_id).await["server"], "notes");
+    let (_, _, again, _) = s.mcp(reqwest::Method::POST, "files", &token, None).await;
+    assert_eq!(again.as_deref(), Some(ids[0].as_str()));
+    assert_eq!(s.record(&ids[0]).await["server"], "files");
+    let (_, _, again, _) = s.mcp(reqwest::Method::POST, "notes", &token, None).await;
+    assert_eq!(again.as_deref(), Some(notes_id.as_str()));
+    assert_eq!(s.records_with("resource_mismatch").await.len(), 4);
+
+    // The gateway route keeps its own window: its first refusal is recorded, and repeats
+    // there name that record, never one of `/mcp/files`.
+    let gateway_id = |body: &Value| {
+        body["error"]["data"]["decision_id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let (status, first) = s.gateway(&token, "files").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{first}");
+    let first = gateway_id(&first).expect("decision_id");
+    assert_ne!(first, ids[0]);
+    let (_, again) = s.gateway(&token, "files").await;
+    assert_eq!(gateway_id(&again), Some(first));
+    assert_eq!(s.records_with("resource_mismatch").await.len(), 5);
     s.stop().await;
 }
 
@@ -817,6 +848,25 @@ async fn authzen_and_the_gateway_route_check_resources_adr0032() {
     let a = s.authzen(&root, "files").await;
     assert_ne!(a["context"]["reason"], "resource_mismatch", "{a}");
 
+    // The dry run answers what the evaluation would, without a record.
+    let dry = |server: &str| {
+        s.client
+            .post(s.url("/admin/policies/evaluate"))
+            .bearer_auth(ADMIN)
+            .json(&json!({
+                "token": token,
+                "subject": {"type": "agent", "id": ""},
+                "action": {"name": "read_file"},
+                "resource": {"type": "tool", "id": format!("{server}/read_file")},
+            }))
+            .send()
+    };
+    let d: Value = dry("files").await.unwrap().json().await.unwrap();
+    assert_eq!(d["decision"], "deny", "{d}");
+    assert_eq!(d["reason"], "resource_mismatch", "{d}");
+    let d: Value = dry("github").await.unwrap().json().await.unwrap();
+    assert_eq!(d["decision"], "allow", "{d}");
+
     let (status, body) = s.gateway(&token, "files").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["data"]["code"], "resource_mismatch", "{body}");
@@ -954,6 +1004,48 @@ async fn unsigned_pep_chains_are_held_to_their_resources_adr0032() {
     let a = s.pep(&s.chain_of(&unbound), "files", false).await;
     assert_eq!(a["decision"], true, "{a}");
     s.stop().await;
+}
+
+/// What the binding of a child does not cover against a PEP (ADR-0032). A PEP that sends
+/// unsigned chains may send any prefix of a chain this server issued, an ancestor's chain, and
+/// that prefix is held to the ancestor's resources. So the chain of an unbound root, whose
+/// child is bound to `github`, is decided for `files` under `"optional"`, as the root's wider
+/// capabilities are. Under `"required"` the same prefix is refused, `resource_required`.
+#[tokio::test]
+async fn an_ancestors_chain_from_a_pep_has_the_ancestors_binding_adr0032() {
+    for (mode, decision, reason) in [
+        ("optional", true, None),
+        ("required", false, Some("resource_required")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{ON}\n[token]\nresource_indicators = \"{mode}\"\n");
+        let s = start_with_pep(dir.path(), &text).await;
+        let root = s.root().await;
+        let child = s
+            .exchange(
+                &root,
+                "coder",
+                &["github:read_file", "files:read_file"],
+                json!(GITHUB),
+            )
+            .await;
+        let chain = s.chain_of(&child);
+        // The child's own chain is held to `github`.
+        let a = s.pep(&chain, "files", false).await;
+        assert_eq!(a["context"]["reason"], "resource_mismatch", "{mode}: {a}");
+        // Its one-hop prefix is the root's chain, which this server issued too.
+        let prefix = attenuo_core::DelegationChain {
+            originating_user: chain.originating_user.clone(),
+            hops: chain.hops[..1].to_vec(),
+        };
+        assert_eq!(prefix, s.chain_of(&root));
+        let a = s.pep(&prefix, "files", false).await;
+        assert_eq!(a["decision"], decision, "{mode}: {a}");
+        if let Some(reason) = reason {
+            assert_eq!(a["context"]["reason"], reason, "{mode}: {a}");
+        }
+        s.stop().await;
+    }
 }
 
 /// `"required"`: an unsigned chain whose last lease is bound to no resource is refused with

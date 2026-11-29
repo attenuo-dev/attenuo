@@ -157,7 +157,16 @@ pub(super) async fn handle(
         Method::DELETE => "http.DELETE",
         _ => "http.GET",
     };
-    if let Err((e, id)) = super::resource_gate::check(&state, &who, &server, tool, None, now).await
+    if let Err((e, id)) = super::resource_gate::check(
+        &state,
+        &who,
+        &server,
+        super::resource_gate::Route::Gateway,
+        tool,
+        None,
+        now,
+    )
+    .await
     {
         return unauthorized_recorded(e, id);
     }

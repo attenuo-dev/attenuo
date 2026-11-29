@@ -1589,8 +1589,16 @@ async fn passthrough_request(
         "http.GET"
     };
     let sid = session_id_of(&headers).ok().flatten();
-    if let Err((e, id)) =
-        resource_gate::check(&state, &who, &server, tool, sid.as_deref(), now).await
+    if let Err((e, id)) = resource_gate::check(
+        &state,
+        &who,
+        &server,
+        resource_gate::Route::Mcp,
+        tool,
+        sid.as_deref(),
+        now,
+    )
+    .await
     {
         return unauthorized_with(e, id, state.challenge_extras(&server));
     }
@@ -1975,8 +1983,16 @@ async fn post_request(
         Err(e) => return unauthorized_with(e, None, state.challenge_extras(server)),
     };
     let sid = session_id_of(headers).ok().flatten();
-    if let Err((e, id)) =
-        resource_gate::check(state, &who, server, "http.POST", sid.as_deref(), now).await
+    if let Err((e, id)) = resource_gate::check(
+        state,
+        &who,
+        server,
+        resource_gate::Route::Mcp,
+        "http.POST",
+        sid.as_deref(),
+        now,
+    )
+    .await
     {
         return unauthorized_with(e, id, state.challenge_extras(server));
     }
