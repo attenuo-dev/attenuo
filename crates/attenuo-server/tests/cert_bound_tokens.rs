@@ -242,6 +242,9 @@ struct Opts {
     dpop: &'static str,
     /// More sections, as TOML.
     extra: &'static str,
+    /// `[issuer] issuer`. [`PUBLIC_URL`] turns OAuth discovery on (ADR-0031), and with it the
+    /// canonical URL of `/mcp/github` that a token may be bound to (ADR-0032).
+    issuer: &'static str,
 }
 
 impl Default for Opts {
@@ -252,6 +255,7 @@ impl Default for Opts {
             forwarded: true,
             dpop: "optional",
             extra: "",
+            issuer: ISSUER,
         }
     }
 }
@@ -283,7 +287,7 @@ fn write_config(
     std::fs::write(
         &path,
         format!(
-            "{server}[issuer]\nissuer = \"{ISSUER}\"\nprivate_key_pem_path = \"{}\"\n\n\
+            "{server}[issuer]\nissuer = \"{}\"\nprivate_key_pem_path = \"{}\"\n\n\
              [audit]\nsqlite_path = \"{}\"\n\n\
              [admin]\ntoken = \"{ADMIN}\"\n\n\
              [dev]\nallow_root_mint = true\n\n{}\
@@ -296,6 +300,7 @@ fn write_config(
              [[root_grants]]\nissuer = \"{IDP}\"\nagent = \"planner\"\ncapabilities = [\"github:*\"]\n\n\
              [[root_grants]]\nissuer = \"{IDP}\"\nagent = \"pki-coder\"\ncapabilities = [\"github:*\"]\n\n\
              [[root_grants]]\nissuer = \"{IDP}\"\nagent = \"both\"\ncapabilities = [\"github:*\"]\n\n{}",
+            opts.issuer,
             dir.join("keys/issuer.pem").display(),
             dir.join("audit.sqlite").display(),
             opts.extra,
@@ -2752,6 +2757,7 @@ impl Harness {
                     may_act: None,
                     not_after: None,
                     cnf: Some(attenuo_token::Confirmation::x5t_s256(cert.x5t_s256())),
+                    resources: Vec::new(),
                 },
             )
             .unwrap();
@@ -3547,5 +3553,104 @@ async fn a_decline_blocks_only_its_own_holder_adr0029() {
     let r = h.last("delete_repo").await;
     assert_eq!(r["reason"], "approval_declined", "{r}");
     assert_eq!(r["approval"]["id"], peps.as_str(), "{r}");
+    h.stop().await;
+}
+
+/// A certificate-bound token may also be bound to a resource (ADR-0032), at hop 0 (an ID token
+/// at `POST /token`) and in an exchange: each binding is checked on its own, and the resource
+/// is refused before the IdP's token is read when it is not an endpoint here.
+#[tokio::test]
+async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
+    let h = Harness::start(Opts {
+        issuer: PUBLIC_URL,
+        ..Opts::default()
+    })
+    .await;
+    let c = &h.certs;
+    let github = format!("{PUBLIC_URL}/mcp/github");
+
+    // Hop 0, by the planner's certificate, bound to `/mcp/github`.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &intake_body(
+                &h.idp.id_token("alice"),
+                json!({"client_id": "planner", "resource": github}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let root = a.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(h.x5t(&root), Some(c.planner.x5t_s256()));
+    let claims = h.state.keys().verifier.verify(&root, now()).unwrap().claims;
+    assert_eq!(claims.resources, std::slice::from_ref(&github));
+    let hr = &h;
+    let call = |token: String, cert| async move {
+        hr.send(
+            Via::Native(cert),
+            Method::POST,
+            "/mcp/github",
+            Some((&token, Auth::Bearer)),
+            Some(&read_call()),
+            &[],
+        )
+        .await
+    };
+    let ok = call(root.clone(), Some(&c.planner)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert!(ok.body["error"].is_null(), "{}", ok.body);
+    // The resource does not stand in for the certificate.
+    call(root.clone(), Some(&c.both))
+        .await
+        .refused(MISMATCH, "the resource is right, the certificate is not");
+
+    // A child keeps the resource and the certificate: the exchange shows the bound one.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &exchange_body(
+                &root,
+                "reviewer",
+                json!({"client_id": "reviewer", "client_secret": "reviewer-secret",
+                       "authorization_details": [{"type": "attenuo_capabilities",
+                           "capabilities": [{"server": "github", "tool": "read_file"}]}]}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let child = a.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(h.x5t(&child), Some(c.planner.x5t_s256()));
+    let claims = h
+        .state
+        .keys()
+        .verifier
+        .verify(&child, now())
+        .unwrap()
+        .claims;
+    assert_eq!(claims.resources, std::slice::from_ref(&github));
+    let ok = call(child.clone(), Some(&c.planner)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    call(child, Some(&c.coder))
+        .await
+        .refused(MISMATCH, "the child with another certificate");
+
+    // Not an endpoint of this server: refused at hop 0 with `invalid_target`, nothing minted.
+    let before = h.count("token.root").await;
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &intake_body(
+                &h.idp.id_token("alice"),
+                json!({"client_id": "planner", "resource": PUBLIC_URL}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(a.body["error"], "invalid_target", "{}", a.body);
+    assert_eq!(a.code(), "resource_unknown", "{}", a.body);
+    assert_eq!(h.count("token.root").await, before);
     h.stop().await;
 }

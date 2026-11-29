@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::credential::{CredentialConfig, UpstreamCredentials};
+use crate::resource::ResourceBinding;
 use crate::screen::ListFilterMode;
 
 /// One upstream MCP server, mounted at `/mcp/{name}`.
@@ -166,6 +167,12 @@ pub struct ProxyConfig {
     /// only the `Bearer` challenge.
     #[serde(default)]
     pub offer_dpop: bool,
+    /// The RFC 8707 resource binding enforced on `/mcp/{server}` and
+    /// `/ext-authz/v1/mcp/{server}` (ADR-0032, [`crate::resource`]): each server's resource URL
+    /// and whether a token bound to no resource is refused. Default: no URLs and not required,
+    /// so a token bound to no resource is accepted as before, and a bound one nowhere.
+    #[serde(default)]
+    pub resource_binding: ResourceBinding,
 }
 
 /// A [`ProxyConfig::resource_metadata`] URL that cannot be put in a `WWW-Authenticate`
@@ -246,7 +253,14 @@ impl ProxyConfig {
             credentials: UpstreamCredentials::new(),
             resource_metadata: BTreeMap::new(),
             offer_dpop: false,
+            resource_binding: ResourceBinding::default(),
         }
+    }
+
+    /// Set [`ProxyConfig::resource_binding`].
+    pub fn with_resource_binding(mut self, binding: ResourceBinding) -> Self {
+        self.resource_binding = binding;
+        self
     }
 
     /// Set [`ProxyConfig::credentials`].

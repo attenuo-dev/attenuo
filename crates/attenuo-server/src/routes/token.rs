@@ -25,6 +25,7 @@
 //! | `scope` | form only, alternative to `authorization_details`: space-separated `server:tool` |
 //! | `requested_ttl_seconds` | optional |
 //! | `may_act` | optional RFC 8693 §4.4 `may_act` for the child token: agent ids (JSON list or `{"sub": [...]}`; space-separated in form encoding) |
+//! | `resource` | optional RFC 8707 resources to bind the child to (a JSON string or list; repeated in form encoding); each the canonical URL of an MCP endpoint here, and the parent's when it is bound. Without it the child keeps the parent's. See `crate::resources` |
 //!
 //! **Actor authentication (SR-10).** With `[token] require_actor_auth = true` (the default) the
 //! caller must authenticate as `actor`, with whichever methods `[token] actor_auth` accepts
@@ -349,6 +350,8 @@ fn refusal_reason(e: &attenuo_token::TokenError) -> Option<&'static str> {
         ) => REASON_EXCHANGE_INVALID_CAPABILITY,
         TokenError::ActorNotPermitted(_) => REASON_EXCHANGE_ACTOR_NOT_PERMITTED,
         TokenError::NoLifetimeLeft(_) => REASON_EXCHANGE_NO_LIFETIME_LEFT,
+        // A resource the parent is not bound to widens the parent's binding (ADR-0032).
+        TokenError::ResourceNotInParent(_) => REASON_EXCHANGE_WIDENING,
         _ => REASON_EXCHANGE_REFUSED,
     })
 }
@@ -508,6 +511,13 @@ fn exchange_sync(
         )
         .with_code(NO_CAPABILITIES_REQUESTED));
     }
+    // RFC 8707 `resource` (ADR-0032): each one an MCP endpoint of this server whose server
+    // the child holds a capability for. Checked before the subject token, as a malformed
+    // request is, so it is not audited; one the parent is not bound to is, below.
+    state.resource_indicators.check_request(&req.resources)?;
+    state
+        .resource_indicators
+        .check_capabilities(&req.resources, &req.requested)?;
     // A subject token that does not verify, or whose DPoP proof does not, is refused with a
     // server log line only, so an anonymous caller cannot write to the audit log (SR-18).
     // One snapshot of the issuer's keys for the whole exchange: the parent is verified, the
@@ -564,6 +574,10 @@ fn exchange_sync(
                 "dpop_bound": dpop_bound,
             });
             binding.add_to(&mut args);
+            // Only when the request named resources, so other records digest as before.
+            if !req.resources.is_empty() {
+                args["resources"] = json!(req.resources);
+            }
             if let Some(c) = client_cert {
                 args["client_cert"] = c;
             }
@@ -745,6 +759,11 @@ fn exchange_verified(
         "dpop_bound": dpop_bound,
     });
     binding.add_to(&mut args);
+    // The resources the child is bound to (ADR-0032), asked for or kept from the parent: only
+    // for a bound child, so the digest of every other record is unchanged.
+    if issued.claims.is_resource_bound() {
+        args["resources"] = json!(issued.claims.resources);
+    }
     if let Some((verified, _)) = actor {
         args["actor_subject"] = verified.subject.clone().into();
         args["actor_trust"] = verified.trust.clone().into();
@@ -920,7 +939,13 @@ fn form_to_json(body: &Bytes) -> Result<Value, RequestError> {
         serde_urlencoded::from_bytes(body).map_err(|e| RequestError::Malformed(e.to_string()))?;
     let mut obj = Map::new();
     let mut scope: Option<String> = None;
+    // RFC 8707 §2: `resource` may be sent more than once, one URI each time.
+    let mut resources: Vec<Value> = Vec::new();
     for (k, v) in pairs {
+        if k == "resource" {
+            resources.push(Value::String(v));
+            continue;
+        }
         // `scope` is kept aside until the end, so it is checked here too (SR-88).
         if obj.contains_key(&k) || (k == "scope" && scope.is_some()) {
             // RFC 6749 §3.1: parameters must not be included more than once.
@@ -944,6 +969,9 @@ fn form_to_json(body: &Bytes) -> Result<Value, RequestError> {
             _ => Value::String(v),
         };
         obj.insert(k, value);
+    }
+    if !resources.is_empty() {
+        obj.insert("resource".into(), Value::Array(resources));
     }
     if let Some(scope) = scope {
         if obj.contains_key("authorization_details") {
@@ -1080,6 +1108,26 @@ mod tests {
             assert!(seen.insert(r), "{r} listed twice");
             assert!(r.starts_with("exchange_") || r.starts_with("lease_"), "{r}");
         }
+    }
+
+    /// RFC 8707 §2: `resource` may be repeated; it becomes a list, in order.
+    #[test]
+    fn form_resource_may_be_repeated() {
+        let v = form_to_json(&Bytes::from(
+            "actor=a&resource=https%3A%2F%2Fa.example%2Fmcp%2Fgithub&resource=https%3A%2F%2Fa.example%2Fmcp%2Ffiles",
+        ))
+        .unwrap();
+        assert_eq!(
+            v["resource"],
+            json!([
+                "https://a.example/mcp/github",
+                "https://a.example/mcp/files"
+            ])
+        );
+        assert!(form_to_json(&Bytes::from("actor=a"))
+            .unwrap()
+            .get("resource")
+            .is_none());
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub mod notify;
 // Used by the integration tests.
 pub mod operators;
 pub(crate) mod replay;
+pub(crate) mod resources;
 // Used by the integration tests.
 pub mod routes;
 // Used by the integration tests.
@@ -605,6 +606,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
                 config.token.dpop != config::DpopMode::Off,
             )
             .expect("`Discovery::from_config` checked every metadata URL")
+            // RFC 8707 (ADR-0032): a token bound to resources only at its endpoints.
+            .with_resource_binding(state.resource_indicators.binding().clone())
             // Read at start (`AppState::from_config`); each is used only for its own URL.
             .with_credentials(state.upstream_credentials.clone()),
         authorizer,

@@ -178,7 +178,8 @@ impl Verifier {
 
     /// Verify `token` as of `now`.
     ///
-    /// Checks, in order: EdDSA signature; header and claim `typ`; `iss`; `aud`; `exp` against
+    /// Checks, in order: EdDSA signature; header and claim `typ`; `iss`; `aud` (the audience,
+    /// its first member when it is an array, see [`Claims`]); `exp` against
     /// `now`; `sub`/`act` consistency with the chain; `ou_sig_v` (only 3 is accepted) and
     /// `ou_sig` over `iss`, the originating-user block and the root hop, under the `ou_kid` key;
     /// and finally `chain.validate_at(now, max_depth)`. Time is taken from `now`, never from the
@@ -188,7 +189,8 @@ impl Verifier {
     ///
     /// The first failed check, in the order above: [`TokenError::UnknownKeyId`] or
     /// [`TokenError::InvalidSignature`] for the signature; [`TokenError::Malformed`] for a token
-    /// that is not a JWT of these claims, or whose `sub`, `act` or `exp` disagree with the chain,
+    /// that is not a JWT of these claims (an `aud` array whose resources are not sorted, unique
+    /// and other than the audience among them), or whose `sub`, `act` or `exp` disagree with the chain,
     /// or whose `cnf.jkt` is ill-formed; [`TokenError::WrongType`]; [`TokenError::WrongIssuer`];
     /// [`TokenError::WrongAudience`]; [`TokenError::Expired`];
     /// [`TokenError::UnsupportedOuSig`] for an `ou_sig_v` other than 3;

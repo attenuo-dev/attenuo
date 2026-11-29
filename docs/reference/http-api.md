@@ -158,6 +158,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `invalid_scope` | 400 |  |  | A subject token whose own chain widens a hop or is deeper than `[issuer] max_depth`; a request that asks for more is `scope_exceeds_parent`, `chain_too_deep` or `scope_exceeds_grant`. |
 | `invalid_search_resource` | 400 `invalid_request` |  |  | An AuthZEN action search's `resource` names no MCP server (`resource.properties.server`, or a `resource.id` without `/`). |
 | `invalid_subject` | 400 `invalid_grant` |  |  | The user subject of the root token to mint is empty. |
+| `invalid_target` | 400 |  |  | The `resource` values (RFC 8707) at `POST /token` cannot go in a token: more than 64, or one over 2,048 bytes. Other refused `resource` values have their own `code` (`resource_unknown`, `resource_unavailable`, `resource_without_capability`, `resource_exceeds_parent`). |
 | `invalid_token` | 401 `unauthorized`, 400 | `-32001` (401) |  | The token is malformed, not issued here, or does not verify. |
 | `jwks_unavailable` | 503 `temporarily_unavailable`, 401 `invalid_token` |  |  | The issuer's keys cannot be fetched; retry later. |
 | `key_duplicate` | 422 |  |  | A keys reload: two of the key files hold the same key (the signing key listed in `previous_key_paths` too, or a retired key twice); the message names both files and the `kid`. The keys in force are unchanged. |
@@ -213,6 +214,12 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `request_too_large` | 413 | `-32600` (413) |  | The request body is over the size limit. |
 | `reserved_agent` | 400 `invalid_request` |  |  | The `actor` is the reserved agent `attenuo`. |
 | `reserved_subject` | 400 `invalid_request`, 400 `invalid_grant` |  |  | The subject is reserved. |
+| `resource_exceeds_parent` | 400 `invalid_target` |  |  | An exchange names a `resource` the subject token is not bound to: a child keeps or narrows its parent's resources (ADR-0032). |
+| `resource_mismatch` |  | `-32001` (401) | yes | The token is bound to resources (RFC 8707, ADR-0032) and the MCP endpoint it was sent to, or the server an AuthZEN or gateway decision is for, is not one of them. |
+| `resource_required` |  | `-32001` (401) | yes | `[token] resource_indicators = "required"` and the token is bound to no resource: get one with `resource` set to the endpoint's URL. |
+| `resource_unavailable` | 400 `invalid_target` |  |  | A `resource` was sent to `POST /token`, and this server binds no token to a resource: `[token] resource_indicators = "off"`, or OAuth discovery is off (`[oauth_discovery]`, `[server] public_url`), so no endpoint has a canonical URL. |
+| `resource_unknown` | 400 `invalid_target` |  |  | A `resource` at `POST /token` is not the URL of an MCP endpoint of this server (`[server] public_url` followed by `/mcp/{name}` of an `[[upstreams]]` entry, exactly). |
+| `resource_without_capability` | 400 `invalid_target` |  |  | A `resource` at `POST /token` names an MCP endpoint whose server the new token holds no capability for. |
 | `scope_exceeds_grant` | 400 `invalid_scope` |  |  | The hop-0 request (an IdP credential at `POST /token`, or `POST /admin/root-token`) asks for more than the root grant allows. |
 | `scope_exceeds_id_jag` | 400 `invalid_scope` |  |  | An ID-JAG from an issuer with `[idps.id_jag_ceiling]`: the request is within the root grant but asks for more than the ID-JAG's own claims allow. |
 | `scope_exceeds_parent` | 400 `invalid_scope` |  |  | An exchange asks for more than the subject token holds. |

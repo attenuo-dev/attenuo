@@ -238,14 +238,21 @@ impl VerifiedTokens {
 
 #[async_trait]
 impl Authorizer for ServerAuthorizer {
-    /// Without the request there is no DPoP proof and no client certificate to check: a bound
-    /// token is refused.
+    /// Without the request there is no DPoP proof and no client certificate to check, and no
+    /// server to hold a resource-bound token to: a bound token of any kind is refused.
     async fn authenticate(
         &self,
         bearer: &str,
         now: OffsetDateTime,
     ) -> Result<DelegationChain, AuthError> {
         let v = self.verify(bearer, now)?;
+        // Without the request there is no server to hold a resource-bound token to
+        // (ADR-0032): refused, as a bound token without its proof is.
+        if v.claims.is_resource_bound() {
+            return Err(AuthError::Resource(
+                attenuo_proxy::REASON_RESOURCE_MISMATCH.to_owned(),
+            ));
+        }
         match crate::cert_binding::Binding::of(v.claims.cnf.as_ref()) {
             crate::cert_binding::Binding::None => Ok(v.into_chain()),
             crate::cert_binding::Binding::Dpop => Err(AuthError::DpopRequired),
@@ -335,12 +342,15 @@ impl Authorizer for ServerAuthorizer {
                     .and_then(|c| c.cert_thumbprint().map(str::to_owned))
             })
             .flatten();
+        // The proxy holds the token to these (ADR-0032, `attenuo_proxy::resource`).
+        let resources = v.claims.resources.clone();
         Ok(Authenticated {
             chain: v.into_chain(),
             dpop_bound,
             jkt,
             cert_bound: binding.cert(),
             x5t_s256,
+            resources,
         })
     }
 

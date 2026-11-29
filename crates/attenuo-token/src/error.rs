@@ -67,6 +67,17 @@ pub enum TokenError {
          to the same certificate"
     )]
     BindingMismatch,
+    /// A resource the new token was to be bound to (RFC 8707, ADR-0032) breaks a rule of the
+    /// token format: empty, too long, the audience itself, or one too many
+    /// ([`crate::claims::MAX_RESOURCES`]). Which resources a server binds tokens to is the
+    /// server's check, made before the issuer is asked.
+    #[error("invalid resource: {0}")]
+    InvalidResource(String),
+    /// The exchange asked to bind the new token to a resource the subject token is not bound
+    /// to: a child of a resource-bound token keeps or narrows its parent's resources, and never
+    /// adds one.
+    #[error("the subject token is not bound to the resource `{0}`; a new token keeps or narrows its parent's resources")]
+    ResourceNotInParent(String),
     /// A key could not be generated, parsed, or used.
     #[error("key error: {0}")]
     Key(String),

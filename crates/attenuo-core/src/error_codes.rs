@@ -110,6 +110,8 @@ const BEARER: &[Rest] = &[r(401, "unauthorized")];
 /// A refused hop-0 credential at `POST /token`, or a refused ID token at the approval routes.
 const CREDENTIAL: &[Rest] = &[r(400, "invalid_grant"), r(401, "invalid_token")];
 const UNAVAILABLE_503: &[Rest] = &[r(503, "temporarily_unavailable")];
+/// A `resource` (RFC 8707 §2) refused at `POST /token`.
+const TARGET: &[Rest] = &[r(400, "invalid_target")];
 const DENY: &[JsonRpc] = &[j(DENIED, 200)];
 /// A lease that is no longer live: the proxy's 401, the end event of a cut stream, or a call
 /// denied by the pipeline.
@@ -227,6 +229,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("invalid_scope", &[r(400, "invalid_scope")], NO_RPC, "A subject token whose own chain widens a hop or is deeper than `[issuer] max_depth`; a request that asks for more is `scope_exceeds_parent`, `chain_too_deep` or `scope_exceeds_grant`."),
     e("invalid_search_resource", BAD_REQUEST, NO_RPC, "An AuthZEN action search's `resource` names no MCP server (`resource.properties.server`, or a `resource.id` without `/`)."),
     e("invalid_subject", BAD_GRANT, NO_RPC, "The user subject of the root token to mint is empty."),
+    e("invalid_target", TARGET, NO_RPC, "The `resource` values (RFC 8707) at `POST /token` cannot go in a token: more than 64, or one over 2,048 bytes. Other refused `resource` values have their own `code` (`resource_unknown`, `resource_unavailable`, `resource_without_capability`, `resource_exceeds_parent`)."),
     e("invalid_token", &[r(401, "unauthorized"), r(400, "invalid_token")], &[j(UNAUTHORIZED, 401)], "The token is malformed, not issued here, or does not verify."),
     e("jwks_unavailable", &[r(503, "temporarily_unavailable"), r(401, "invalid_token")], NO_RPC, "The issuer's keys cannot be fetched; retry later."),
     e("key_duplicate", &[r(422, "key_duplicate")], NO_RPC, "A keys reload: two of the key files hold the same key (the signing key listed in `previous_key_paths` too, or a retired key twice); the message names both files and the `kid`. The keys in force are unchanged."),
@@ -282,6 +285,12 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("request_too_large", &[r(413, "request_too_large")], &[j(INVALID_REQUEST, 413)], "The request body is over the size limit."),
     e("reserved_agent", BAD_REQUEST, NO_RPC, "The `actor` is the reserved agent `attenuo`."),
     e("reserved_subject", &[r(400, "invalid_request"), r(400, "invalid_grant")], NO_RPC, "The subject is reserved."),
+    e("resource_exceeds_parent", TARGET, NO_RPC, "An exchange names a `resource` the subject token is not bound to: a child keeps or narrows its parent's resources (ADR-0032)."),
+    d("resource_mismatch", NONE, &[j(UNAUTHORIZED, 401)], "The token is bound to resources (RFC 8707, ADR-0032) and the MCP endpoint it was sent to, or the server an AuthZEN or gateway decision is for, is not one of them."),
+    d("resource_required", NONE, &[j(UNAUTHORIZED, 401)], "`[token] resource_indicators = \"required\"` and the token is bound to no resource: get one with `resource` set to the endpoint's URL."),
+    e("resource_unavailable", TARGET, NO_RPC, "A `resource` was sent to `POST /token`, and this server binds no token to a resource: `[token] resource_indicators = \"off\"`, or OAuth discovery is off (`[oauth_discovery]`, `[server] public_url`), so no endpoint has a canonical URL."),
+    e("resource_unknown", TARGET, NO_RPC, "A `resource` at `POST /token` is not the URL of an MCP endpoint of this server (`[server] public_url` followed by `/mcp/{name}` of an `[[upstreams]]` entry, exactly)."),
+    e("resource_without_capability", TARGET, NO_RPC, "A `resource` at `POST /token` names an MCP endpoint whose server the new token holds no capability for."),
     e("scope_exceeds_grant", &[r(400, "invalid_scope")], NO_RPC, "The hop-0 request (an IdP credential at `POST /token`, or `POST /admin/root-token`) asks for more than the root grant allows."),
     e("scope_exceeds_id_jag", &[r(400, "invalid_scope")], NO_RPC, "An ID-JAG from an issuer with `[idps.id_jag_ceiling]`: the request is within the root grant but asks for more than the ID-JAG's own claims allow."),
     e("scope_exceeds_parent", &[r(400, "invalid_scope")], NO_RPC, "An exchange asks for more than the subject token holds."),

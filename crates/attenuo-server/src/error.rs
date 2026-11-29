@@ -394,6 +394,11 @@ impl From<attenuo_token::TokenError> for ApiError {
                     .with_description("no_lifetime_left")
             }
             TokenError::Key(_) => return ApiError::internal(e),
+            // RFC 8707 §2 (ADR-0032).
+            TokenError::ResourceNotInParent(resource) => {
+                return crate::resources::exceeds_parent(resource)
+            }
+            TokenError::InvalidResource(_) => "invalid_target",
             TokenError::BindingRequired => {
                 return crate::dpop::DpopFailure::Required(e.to_string()).into()
             }

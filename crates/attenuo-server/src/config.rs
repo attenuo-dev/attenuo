@@ -267,6 +267,31 @@ pub struct TokenSection {
     /// `crate::cert_binding`.
     #[serde(default)]
     pub tls_client_certificate_bound_access_tokens: bool,
+    /// RFC 8707 resource indicators (ADR-0032): `"off"`, `"optional"` (default) or
+    /// `"required"`. With `"optional"` and `"required"`, `POST /token` takes `resource`, the
+    /// canonical URL of an MCP endpoint, and binds the new token to it; a bound token is
+    /// accepted only there. `"required"` also refuses, at the proxy and in AuthZEN and gateway
+    /// decisions, a token bound to no resource, and needs OAuth discovery on
+    /// (`[oauth_discovery]`). `"off"` refuses `resource` at `POST /token`. A token already
+    /// bound is held to its resources whatever this says. See `crate::resources`.
+    #[serde(default)]
+    pub resource_indicators: ResourceIndicatorsMode,
+}
+
+/// `[token] resource_indicators`: whether tokens are bound to RFC 8707 resources (ADR-0032).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceIndicatorsMode {
+    /// `resource` at `POST /token` is refused (`invalid_target` / `resource_unavailable`).
+    /// Tokens already bound are still accepted only at their resources.
+    Off,
+    /// `resource` at `POST /token` binds the new token; a token bound to no resource is
+    /// accepted everywhere, as before.
+    #[default]
+    Optional,
+    /// As `optional`, and a token bound to no resource is refused wherever it is used for an
+    /// MCP server (`resource_required`).
+    Required,
 }
 
 /// Default for `[token] dpop_max_age_seconds`.
@@ -304,6 +329,7 @@ impl Default for TokenSection {
             client_assertion_max_lifetime_seconds: DEFAULT_CLIENT_ASSERTION_MAX_LIFETIME_SECONDS,
             client_assertion_clock_skew_seconds: default_clock_skew(),
             tls_client_certificate_bound_access_tokens: false,
+            resource_indicators: ResourceIndicatorsMode::default(),
         }
     }
 }

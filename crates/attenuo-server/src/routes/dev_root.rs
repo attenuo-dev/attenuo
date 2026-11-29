@@ -142,6 +142,8 @@ fn mint_root_sync(
                 may_act,
                 not_after: None,
                 cnf,
+                // `POST /admin/root-token` takes no `resource`: an unbound root (ADR-0032).
+                resources: Vec::new(),
             },
         )
         .map_err(crate::error::mint_refusal)?;

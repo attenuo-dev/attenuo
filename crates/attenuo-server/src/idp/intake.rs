@@ -14,6 +14,7 @@
 //! | `actor` | optional; must equal the authenticated agent when given |
 //! | `authorization_details` / `scope` | requested capabilities, as for an exchange |
 //! | `requested_ttl_seconds` | optional |
+//! | `resource` | optional RFC 8707 resources to bind the root token to, as for an exchange (`crate::resources`) |
 //! | `may_act` | optional RFC 8693 §4.4 `may_act` for the root token (agent ids); within the grant's |
 //!
 //! **Agent authentication** follows `[token] actor_auth`, as for an exchange: client
@@ -119,6 +120,9 @@ struct IntakeRequest {
     requested_ttl_seconds: Option<u64>,
     #[serde(default)]
     may_act: Option<attenuo_token::MayAct>,
+    /// RFC 8707 `resource` (ADR-0032).
+    #[serde(default, deserialize_with = "crate::resources::one_or_many")]
+    resource: Vec<String>,
 }
 
 fn invalid_scope(description: &'static str, detail: impl Into<String>) -> ApiError {
@@ -143,6 +147,9 @@ pub(crate) async fn handle(
     let req: IntakeRequest = serde_json::from_value(body)
         .map_err(|e| invalid_request("malformed_request", e.to_string()))?;
     let (kind, credential) = credential_of(&req)?;
+    // RFC 8707 `resource` (ADR-0032): before anything is verified or used up, as a malformed
+    // request is refused.
+    state.resource_indicators.check_request(&req.resource)?;
 
     // The actor token is verified before anything else touches the request: it may need a
     // JWKS fetch, and it decides which agent this is.
@@ -371,6 +378,11 @@ pub(crate) async fn handle(
     let may_act = grant
         .may_act_for(req.may_act.clone())
         .map_err(|e| invalid_request("may_act_exceeds_grant", e))?;
+    // Each resource's server is one the root token holds a capability for.
+    state
+        .resource_indicators
+        .check_capabilities(&req.resource, &capabilities)?;
+    let resources = req.resource.clone();
 
     // The root token never outlives the credential it was minted from.
     let requested_ttl = req
@@ -427,6 +439,7 @@ pub(crate) async fn handle(
                         may_act,
                         not_after: cert_not_after,
                         cnf,
+                        resources,
                     },
                 )
                 .map_err(crate::error::mint_refusal)?;
@@ -457,6 +470,11 @@ pub(crate) async fn handle(
                 "dpop_bound": dpop_bound,
             });
             binding.add_to(&mut args);
+            // Present only for a token bound to resources (ADR-0032), so the digest of every
+            // other record is unchanged.
+            if !issued.resources.is_empty() {
+                args["resources"] = json!(issued.resources);
+            }
             // Present only for an ID-JAG bound to a certificate, so the digest of every other
             // record is unchanged.
             if id_jag_cert_bound {
@@ -1108,6 +1126,7 @@ mod tests {
             authorization_details: vec![],
             requested_ttl_seconds: None,
             may_act: None,
+            resource: Vec::new(),
         }
     }
 

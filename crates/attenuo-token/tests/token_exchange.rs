@@ -702,6 +702,7 @@ fn exchange_request_response_shapes() {
         requested: caps([Capability::new("*", "*")]),
         ttl_seconds: None,
         may_act: None,
+        resources: Vec::new(),
     };
     assert!(matches!(
         wide.execute(&issuer, now),
@@ -721,6 +722,7 @@ fn exchange_with_maximal_requested_ttl_is_clamped_not_a_panic() {
         requested: caps([Capability::new("github", "read_file")]),
         ttl_seconds: Some(u64::MAX),
         may_act: None,
+        resources: Vec::new(),
     };
     let resp = req.execute(&issuer, t0()).unwrap();
     let child = issuer.verifier().verify(&resp.access_token, t0()).unwrap();
@@ -744,6 +746,7 @@ fn may_act_on_the_parent_limits_the_next_actor() {
                 may_act: Some(MayAct::new(["agent:coder"])),
                 not_after: None,
                 cnf: None,
+                resources: Vec::new(),
             },
         )
         .unwrap();
@@ -776,6 +779,7 @@ fn may_act_on_the_parent_limits_the_next_actor() {
                 may_act: Some(MayAct::new(Vec::<String>::new())),
                 not_after: None,
                 cnf: None,
+                resources: Vec::new(),
             },
         )
         .unwrap();
@@ -822,6 +826,7 @@ fn not_after_caps_the_child_expiry() {
                 may_act: None,
                 not_after: Some(limit),
                 cnf: None,
+                resources: Vec::new(),
             },
         )
         .unwrap();
@@ -837,6 +842,7 @@ fn not_after_caps_the_child_expiry() {
                 may_act: None,
                 not_after: Some(t0()),
                 cnf: None,
+                resources: Vec::new(),
             },
         )
         .unwrap_err();

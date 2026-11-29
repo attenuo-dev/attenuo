@@ -657,10 +657,19 @@ fn search_actions(
     // filter: no other tool can be a result (the capability stage denies it), and paging over
     // them would count the catalog for the caller (SR-116).
     let caps = a.chain.effective_capabilities();
+    // A bearer bound to resources that do not allow this server (ADR-0032): every evaluation
+    // would be refused, so nothing is a candidate.
+    let resource_ok = bearer.as_ref().is_none_or(|b| {
+        state
+            .resource_indicators
+            .binding()
+            .check(&server, &b.resources)
+            .is_ok()
+    });
     let candidates: Vec<&str> = engine
         .catalog()
         .iter()
-        .filter(|((s, _), _)| *s == server)
+        .filter(|((s, _), _)| resource_ok && *s == server)
         .map(|((_, tool), _)| tool.as_str())
         .filter(|tool| {
             caps.is_some_and(|c| attenuo_proxy::filter::could_permit_tool(c, &server, tool))
@@ -1082,6 +1091,8 @@ struct Bearer {
     cert_bound: bool,
     /// The token's `cnf.x5t#S256` when `cert_bound`.
     x5t_s256: Option<String>,
+    /// The RFC 8707 resources the token is bound to (ADR-0032); empty for none.
+    resources: Vec<String>,
 }
 
 /// Verify the `Authorization: Bearer` (or `DPoP`) token and its DPoP proof, if the request has
@@ -1153,6 +1164,7 @@ fn bearer_auth(
         jkt,
         cert_bound: binding.cert(),
         x5t_s256,
+        resources: v.claims.resources,
     }))
 }
 
@@ -1333,6 +1345,30 @@ fn evaluate_value(
             ))
         }
     };
+    // RFC 8707 (ADR-0032): the bearer's resources allow this server, as the proxy checks them
+    // on `/mcp/{server}`. A refusal is a `deny` record and `decision: false`, before the
+    // pipeline: nothing is charged and no approval is asked for. A PEP's unsigned body chain
+    // carries no token, so no resources.
+    if let Some(b) = bearer {
+        if let Err(reason) = state
+            .resource_indicators
+            .binding()
+            .check(&call.server, &b.resources)
+        {
+            let decision_id = state
+                .pipeline
+                .record_rejection(&chain_value, &call, reason, now);
+            return Ok(EvaluationResponse {
+                decision: false,
+                context: Some(json!({
+                    "reason": reason,
+                    "policy_ids": [],
+                    "diagnostics": [],
+                    "decision_id": decision_id,
+                })),
+            });
+        }
+    }
     let ctx = attenuo_proxy::CallContext {
         approval_token,
         jkt: bearer.and_then(|b| b.jkt.clone()),

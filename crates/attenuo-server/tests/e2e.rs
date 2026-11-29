@@ -4037,6 +4037,33 @@ async fn every_refusal_names_its_specific_reason_in_code() {
         Some("invalid_request"),
     );
 
+    // --- RFC 8707 `resource` (ADR-0032): no OAuth discovery here, so no endpoint has a URL ---
+    let b = a
+        .rest(
+            "token: resource without OAuth discovery",
+            h.client
+                .post(h.url("/token"))
+                .json(&json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "subject_token": live.token,
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                    "actor": "coder",
+                    "authorization_details": [{"type": "attenuo_capabilities",
+                        "capabilities": [{"server": "github", "tool": "read_file"}]}],
+                    "client_id": "coder",
+                    "client_secret": agent_secret("coder"),
+                    "resource": "https://attenuo.example/mcp/github",
+                }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+            Some("resource_unavailable"),
+        )
+        .await;
+    assert_eq!(b["error"], "invalid_target");
+    assert_eq!(b["error_description"], "resource_unavailable", "{b}");
+
     // --- last: an expired subject token (the clock moves past every token here) ---
     h.clock
         .advance(std::time::Duration::from_secs(400 * 24 * 3600));

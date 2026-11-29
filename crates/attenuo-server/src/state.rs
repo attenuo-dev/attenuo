@@ -117,6 +117,9 @@ pub struct AppState {
     /// `[oauth_discovery]`: the RFC 9728 and RFC 8414 documents, built at startup; `None`
     /// when off ([`crate::discovery`]).
     pub(crate) oauth_discovery: Option<Arc<crate::discovery::Discovery>>,
+    /// `[token] resource_indicators` and each MCP endpoint's canonical URL (ADR-0032,
+    /// [`crate::resources`]).
+    pub(crate) resource_indicators: crate::resources::ResourceIndicators,
     /// `[issuer] lease_interval_seconds`: lifetime of a lease after issuance or renewal.
     pub lease_interval: Duration,
     /// The server's metrics, served on the `[metrics]` listener.
@@ -210,6 +213,8 @@ impl AppState {
         }
         config.server.check_public_url()?;
         let oauth_discovery = crate::discovery::Discovery::from_config(config)?.map(Arc::new);
+        let resource_indicators =
+            crate::resources::ResourceIndicators::from_config(config, oauth_discovery.as_deref())?;
         // Read once, here: a file that cannot be used stops the server before anything starts.
         let main_tls = config
             .server
@@ -470,6 +475,7 @@ impl AppState {
             actor_trust,
             public_url: config.server.public_url.clone(),
             oauth_discovery,
+            resource_indicators,
             lease_interval: lease_interval(config)?,
             metrics,
             replay,

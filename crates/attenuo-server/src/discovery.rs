@@ -90,6 +90,9 @@ pub(crate) struct Discovery {
     authorization_server: Bytes,
     /// The URL of each server's Protected Resource Metadata, for the proxy's challenges.
     metadata_urls: BTreeMap<String, String>,
+    /// The `resource` of each server's Protected Resource Metadata: its canonical URL, which
+    /// a client sends as RFC 8707 `resource` (ADR-0032, `crate::resources`).
+    resource_urls: BTreeMap<String, String>,
 }
 
 impl Discovery {
@@ -153,8 +156,10 @@ impl Discovery {
         let root = to_bytes(&protected_resource(config, &base));
         let mut servers = HashMap::new();
         let mut metadata_urls = BTreeMap::new();
+        let mut resource_urls = BTreeMap::new();
         for upstream in &config.upstreams {
             let resource = format!("{base}/mcp/{}", upstream.name);
+            resource_urls.insert(upstream.name.clone(), resource.clone());
             servers.insert(
                 upstream.name.clone(),
                 to_bytes(&protected_resource(config, &resource)),
@@ -169,7 +174,15 @@ impl Discovery {
             servers,
             authorization_server: to_bytes(&authorization_server(config, &base)),
             metadata_urls,
+            resource_urls,
         }
+    }
+
+    /// The canonical URL of each `/mcp/{server}`, by server name: the `resource` member of
+    /// its Protected Resource Metadata, and the only value `POST /token` takes as RFC 8707
+    /// `resource` for it (ADR-0032).
+    pub(crate) fn resource_urls(&self) -> &BTreeMap<String, String> {
+        &self.resource_urls
     }
 
     /// The URL of each `/mcp/{server}`'s Protected Resource Metadata, by server name, for

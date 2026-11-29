@@ -331,7 +331,8 @@ impl StreamGuard {
                 | AuthError::InvalidDpopProof(_)
                 | AuthError::UseDpopNonce(_)
                 | AuthError::RateLimited(_)
-                | AuthError::CertificateBinding(_),
+                | AuthError::CertificateBinding(_)
+                | AuthError::Resource(_),
             ) => fail(
                 "unauthorized".to_owned(),
                 false,
