@@ -352,7 +352,7 @@ fn open(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
     #[cfg(not(unix))]
     {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(std::io::Error::other("a symbolic link"));
+            return Err(std::io::Error::other(SymlinkRefused));
         }
         std::fs::File::open(path)
     }
@@ -366,9 +366,25 @@ fn is_symlink_refusal(e: &std::io::Error) -> bool {
     }
     #[cfg(not(unix))]
     {
-        e.to_string() == "a symbolic link"
+        e.get_ref()
+            .is_some_and(|inner| inner.is::<SymlinkRefused>())
     }
 }
+
+/// The error of [`open`] for a symbolic link where the platform has no `O_NOFOLLOW`.
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct SymlinkRefused;
+
+#[cfg(not(unix))]
+impl std::fmt::Display for SymlinkRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a symbolic link")
+    }
+}
+
+#[cfg(not(unix))]
+impl std::error::Error for SymlinkRefused {}
 
 /// The bytes of a small regular file (a symbolic link to one is followed when `follow`),
 /// checked on the open file, read with a bound. `Ok(None)` when it does not exist.
