@@ -65,8 +65,9 @@
 //!    Metadata in `resource_metadata` (RFC 9728 §5.1) when [`ProxyConfig::resource_metadata`]
 //!    has its URL, and a request with no token also gets a `DPoP` challenge after the
 //!    `Bearer` one with [`ProxyConfig::offer_dpop`] (RFC 9449 §7.2). That is every `401` the
-//!    proxy answers itself; an upstream's `401` is relayed without its `WWW-Authenticate`,
-//!    which is never forwarded, so it carries no challenge.
+//!    proxy answers itself, and the only `401` there: an upstream's `401` is answered `502`
+//!    [`REASON_UPSTREAM_AUTH_REFUSED`], without the upstream's body or its
+//!    `WWW-Authenticate`, which is never forwarded.
 //!
 //! 9. re-checks every response it streams (the `GET` listen stream, and a `POST` answered with
 //!    a streamed body such as SSE) every [`ProxyConfig::stream_recheck`] (default 2 s) against

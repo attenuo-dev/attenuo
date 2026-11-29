@@ -217,6 +217,7 @@ export const REASONS = {
   upstream_body_too_large: 'The upstream response was over the configured limit.',
   upstream_unreachable: 'The upstream MCP server could not be reached.',
   upstream_timeout: 'The upstream MCP server did not answer in time; it may have acted on the request.',
+  upstream_auth_refused: 'The upstream MCP server refused the credentials attenuo sends to it (HTTP 401 or 407); the agent token was not the cause.',
   tool_not_listed: 'The upstream never listed this tool and the catalog does not know it.',
   // Lease and audit stages (attenuo-server).
   lease_revoked: 'A lease in the chain, or one of its ancestors, was revoked.',

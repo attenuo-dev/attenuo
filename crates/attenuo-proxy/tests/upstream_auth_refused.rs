@@ -1,4 +1,4 @@
-//! An upstream's `401` (and a `407` from an HTTP proxy before it) is not relayed: the agent gets
+//! An upstream's `401` (and a `407` that reaches the proxy as an answer) is not relayed: the agent gets
 //! `502` `upstream_auth_refused`, without the upstream's `WWW-Authenticate` and without its
 //! body, on `POST` (buffered JSON, SSE, a streamed body), `GET` and `DELETE`, with and without
 //! an upstream credential. A `403` is still relayed. The session stays bound. Over real
@@ -12,7 +12,7 @@ use attenuo_proxy::jsonrpc::CODE_UPSTREAM;
 use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, Spawned, StaticAuthorizer};
 use attenuo_proxy::{
     router, CredentialConfig, CredentialKind, ProxyConfig, UpstreamConfig, UpstreamCredential,
-    UpstreamCredentials, REASON_UPSTREAM_AUTH_REFUSED,
+    UpstreamCredentials, DECISION_ID_HEADER, REASON_UPSTREAM_AUTH_REFUSED,
 };
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -166,7 +166,15 @@ async fn every_path_is_refused(config: impl Fn(&str) -> ProxyConfig, status: Sta
             .unwrap();
         for body in post_bodies() {
             let what = format!("{status} {content_type} POST {body}");
-            assert_refused(send(&proxy, Method::POST, None, Some(&body)).await, &what).await;
+            let resp = send(&proxy, Method::POST, None, Some(&body)).await;
+            // A request with an allowed call names its decision; one without names none.
+            let decided = body.to_string().contains("tools/call");
+            assert_eq!(
+                resp.headers().contains_key(DECISION_ID_HEADER),
+                decided,
+                "{what}"
+            );
+            assert_refused(resp, &what).await;
         }
         for method in [Method::GET, Method::DELETE] {
             let what = format!("{status} {content_type} {method}");
@@ -254,6 +262,19 @@ async fn a_refusal_keeps_the_session() {
         "DELETE",
     )
     .await;
+
+    // The session id the refusals carried (`up-1`) was not bound from any of them: it is
+    // unknown to the proxy.
+    for method in [Method::POST, Method::GET, Method::DELETE] {
+        let body = (method == Method::POST).then(|| ping.clone());
+        let resp = send(&proxy, method.clone(), Some("up-1"), body.as_ref()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(
+            v["error"]["data"]["code"], "session_unknown",
+            "{method}: {v}"
+        );
+    }
 
     // The upstream accepts again: the session is still bound to the caller (an unknown one
     // would be `404`).

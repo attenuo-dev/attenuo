@@ -103,6 +103,11 @@ async fn the_error_line_names_the_upstream_and_no_secret() {
     assert!(line.contains("server=\"github\""), "{line}");
     assert!(line.contains("status=401"), "{line}");
     assert!(line.contains("credential=\"bearer\""), "{line}");
+    assert!(line.contains("chain_id=Some("), "the run is named: {line}");
+    assert!(
+        line.contains("decision_ids=[]"),
+        "a ping has no decision: {line}"
+    );
     for l in text.lines() {
         assert!(!l.contains(&secret), "the secret is logged: {l}");
         assert!(!l.contains(MARKER), "the upstream's body is logged: {l}");

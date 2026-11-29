@@ -84,8 +84,11 @@ pub const REASON_UPSTREAM_BODY_TOO_LARGE: &str = "upstream_body_too_large";
 /// transport error itself is only logged (SR-17).
 pub const REASON_UPSTREAM_UNREACHABLE: &str = "upstream_unreachable";
 
-/// Reason code (HTTP 502, JSON-RPC `data.reason`) when the upstream answered `401`, or an HTTP
-/// proxy between attenuo and the upstream answered `407`: the request was refused for the
+/// Reason code (HTTP 502, JSON-RPC `data.reason`) when the upstream answered `401`, or a `407`
+/// reached the proxy as an answer (from the upstream, a reverse proxy in front of it, or a
+/// forward proxy before a plain `http://` upstream without a credential; a `407` to the
+/// `CONNECT` of an `https://` upstream is a transport error, [`REASON_UPSTREAM_UNREACHABLE`]):
+/// the request was refused for the
 /// credentials of attenuo's own hop to the upstream (its `[upstreams.credential]`: missing,
 /// wrong or expired), not for the agent's attenuo token. The agent gets `502` so that it does
 /// not start OAuth discovery against attenuo, or fetch a new attenuo token, which cannot help.
@@ -1636,7 +1639,7 @@ async fn passthrough_request(
             // Refused for attenuo's own credentials, not the agent's token: `502`, the body
             // unread, and the session left as it is (a `DELETE` did not end it).
             Ok(resp) if refuses_proxy_auth(resp.status()) => {
-                return upstream_auth_refused(&upstream, &server, resp.status());
+                return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             Ok(resp) if is_delete && upstream.credential.is_some() => {
@@ -1808,8 +1811,9 @@ fn upstream_error(failure: UpstreamFailure) -> Response {
 }
 
 /// Does an upstream answer with `status` refuse the proxy's request for the credentials of
-/// attenuo's hop to the upstream: `401` from the upstream, or `407` from an HTTP proxy on the
-/// way? Neither is about the agent's attenuo token, so neither is relayed
+/// attenuo's hop to the upstream: `401`, or `407` as an answer (see
+/// [`REASON_UPSTREAM_AUTH_REFUSED`] for where one can come from)? Neither is about the agent's
+/// attenuo token, so neither is relayed
 /// ([`upstream_auth_refused`]). A `403` is: it is the upstream's answer to a request it could
 /// authenticate, and without a `WWW-Authenticate` challenge (never forwarded) it sends an MCP
 /// client to no authorization step.
@@ -1824,24 +1828,38 @@ fn refuses_proxy_auth(status: StatusCode) -> bool {
 /// ([`refuses_proxy_auth`]). An agent that got the `401` would read it as attenuo's own: an MCP
 /// client would start OAuth discovery against attenuo or fetch a new attenuo token, which
 /// cannot help. The upstream's body is dropped unread (it may describe the upstream's
-/// credential problem), and so is its challenge. The error log names the upstream, the status
-/// and the kind of credential configured for it, never a value. Counted, like every answer,
-/// in `http_requests_total` under its `502`.
-fn upstream_auth_refused(upstream: &Upstream, server: &str, status: StatusCode) -> Response {
+/// credential problem), and so is its challenge. The error log names the upstream, the status,
+/// the kind of credential configured for it (never a value), the run (`chain_id`) and the
+/// decisions of the request's allowed calls, whose ids also go in `X-Attenuo-Decision-Id`.
+/// Counted, like every answer, in `http_requests_total` under its `502`.
+fn upstream_auth_refused(
+    upstream: &Upstream,
+    server: &str,
+    status: StatusCode,
+    chain: &DelegationChain,
+    decision_ids: &[Uuid],
+) -> Response {
     let credential = upstream.credential_kind().unwrap_or("none");
+    let chain_id = chain_id_of(chain);
+    let decisions: Vec<String> = decision_ids.iter().map(ToString::to_string).collect();
     if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
         tracing::error!(
             server = ?server,
             status = status.as_u16(),
             credential,
-            "an HTTP proxy between attenuo and the upstream asked for credentials; \
-             the agent gets 502 upstream_auth_refused"
+            chain_id = ?chain_id,
+            decision_ids = ?decisions,
+            "the upstream, a reverse proxy in front of it, or a forward proxy before a plain \
+             http upstream answered 407 (proxy credentials asked for); the agent gets 502 \
+             upstream_auth_refused"
         );
     } else {
         tracing::error!(
             server = ?server,
             status = status.as_u16(),
             credential,
+            chain_id = ?chain_id,
+            decision_ids = ?decisions,
             "the upstream refused the proxy's credential for it (missing, wrong or expired; \
              see [upstreams.credential]); the agent gets 502 upstream_auth_refused"
         );
@@ -1854,7 +1872,9 @@ fn upstream_auth_refused(upstream: &Upstream, server: &str, status: StatusCode) 
          the cause",
         Some(serde_json::json!({ "reason": REASON_UPSTREAM_AUTH_REFUSED })),
     );
-    json_response(StatusCode::BAD_GATEWAY, &body)
+    let mut resp = json_response(StatusCode::BAD_GATEWAY, &body);
+    add_decision_header(&mut resp, decision_ids);
+    resp
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2144,7 +2164,9 @@ async fn handle_post_inner(
     // The upstream may answer an allowed call on the `GET` listen stream instead (after a
     // `202`, or on a resumed stream), or in the body of a later `POST` of the session:
     // remember it before the upstream can see it. List requests likewise (SR-87), so their
-    // answer is filtered in a later `POST`'s body too.
+    // answer is filtered in a later `POST`'s body too. Both stay remembered when the request
+    // fails (unreachable, timed out, `401`/`407`): only an answer, or the entry's expiry,
+    // ends them, except for an answer withheld for holding the credential.
     let scope = ResultScope::new(server, session_id, chain);
     if !screened.results.is_empty() {
         state
@@ -2166,7 +2188,14 @@ async fn handle_post_inner(
         .body(upstream_body);
     let resp = match send_upstream(up, req, deadline).await {
         Ok(r) => r,
-        Err(f) => return upstream_error(f),
+        Err(f) => {
+            // The calls were decided and allowed: their ids go with the failure, so the agent
+            // can name them (a refund, say). They stay awaited: the request may have reached
+            // the upstream, which may still answer on the listen stream.
+            let mut resp = upstream_error(f);
+            add_decision_header(&mut resp, &screened.decision_ids);
+            return resp;
+        }
     };
     if upstream.echoes_secret_in_headers(resp.headers()) {
         // Withheld: the allowed calls of this request are not awaited any more.
@@ -2177,13 +2206,17 @@ async fn handle_post_inner(
         return secret_echo_response(server, state.authorizer.as_ref());
     }
     if refuses_proxy_auth(resp.status()) {
-        // Refused for attenuo's own credentials, before any answer: the allowed calls of this
-        // request are not awaited any more, as for a withheld answer.
-        let now = Instant::now();
-        for p in &screened.results {
-            let _ = state.awaited.take(&scope, &p.id, now);
-        }
-        return upstream_auth_refused(upstream, server, resp.status());
+        // Refused for attenuo's own credentials. The allowed calls and list requests stay
+        // awaited, as on a transport failure: an upstream that answered `401` here could still
+        // send their answers on the listen stream, and there they must be labelled and
+        // filtered like any late answer (fail safe). The entries expire on their own.
+        return upstream_auth_refused(
+            upstream,
+            server,
+            resp.status(),
+            chain,
+            &screened.decision_ids,
+        );
     }
     let headers_in = Instant::now();
     timing.upstream = Some(headers_in - sent);
