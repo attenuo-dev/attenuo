@@ -756,6 +756,8 @@ pub struct MemoryLeaseStore {
     budgets: Mutex<Budgets>,
     /// The limited capabilities of each hop, as issued (display only).
     hop_limits: Mutex<BTreeMap<LeaseId, Vec<HopLimit>>>,
+    /// The RFC 8707 resources of each bound lease (`record_resources`).
+    resources: Mutex<BTreeMap<LeaseId, Vec<String>>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
 }
@@ -1086,6 +1088,7 @@ impl PruneOps for MemoryPrune<'_> {
         s.labels.lock()?.remove(lease);
         s.spans.lock()?.runs.remove(lease);
         s.hop_limits.lock()?.remove(lease);
+        s.resources.lock()?.remove(lease);
         Ok(found)
     }
 }
@@ -1176,6 +1179,33 @@ impl LeaseRegistry for MemoryLeaseStore {
 
     fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
         Ok(self.bindings.lock()?.get(lease).cloned())
+    }
+
+    fn record_resources(&self, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        if !self.rows.lock()?.contains_key(lease) {
+            return Err(AuditError::UnknownLease(lease.0.clone()));
+        }
+        let mut all = self.resources.lock()?;
+        match all.get(lease) {
+            Some(r) if r.as_slice() == resources => Ok(()),
+            Some(_) => Err(AuditError::BindingConflict(lease.0.clone())),
+            None => {
+                all.insert(lease.clone(), resources.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+        Ok(self
+            .resources
+            .lock()?
+            .get(lease)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {

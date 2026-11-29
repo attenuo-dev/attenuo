@@ -92,3 +92,48 @@ def test_verify_key_selection() -> None:
         verify_token(s.mint(header={"kid": "zzz"}), s.jwks)
     with pytest.raises(VerificationError, match="no Ed25519"):
         verify_token(jwt, {"keys": []})
+
+
+def test_verify_a_token_bound_to_resources_adr0032() -> None:
+    """A bound token's ``aud`` is a list: the audience, then its resources, sorted and once
+    each. ``audience`` pins the first member; any other list is refused, a one-member list
+    and lists over the server's bounds included."""
+    s = Signer()
+    files, gh = "https://a.example/mcp/files", "https://a.example/mcp/github"
+    t = verify_token(
+        s.mint(claims={"aud": ["attenuo", files, gh]}), s.jwks, audience="attenuo", resource=gh
+    )
+    assert t.verified and t.resources == (files, gh)
+    assert verify_token(s.mint(), s.jwks).resources == ()
+    assert decode_token(s.mint(claims={"aud": ["attenuo", gh]})).resources == (gh,)
+    with pytest.raises(VerificationError, match="aud"):
+        verify_token(s.mint(claims={"aud": [gh, "attenuo"]}), s.jwks, audience="attenuo")
+    many = sorted(f"https://r.example/{i:03}" for i in range(65))
+    for bad in ([], ["attenuo"], ["attenuo", gh, files], ["attenuo", gh, gh],
+                ["attenuo", "attenuo"], ["attenuo", ""], ["attenuo", 3], 3,
+                ["attenuo", *many], ["attenuo", "https://r.example/" + "a" * 2048]):  # fmt: skip
+        with pytest.raises(VerificationError, match="aud"):
+            verify_token(s.mint(claims={"aud": bad}), s.jwks, ignore_resources=True)
+    # Exactly at the bounds: accepted.
+    at = ["attenuo", *many[:64]]
+    assert (
+        len(verify_token(s.mint(claims={"aud": at}), s.jwks, ignore_resources=True).resources) == 64
+    )
+
+
+def test_verify_enforces_the_resources_of_a_bound_token_adr0032() -> None:
+    """A bound token is refused without ``resource`` or with one it does not name (exactly);
+    ``ignore_resources=True`` is the explicit opt-out. An unbound token passes either way."""
+    s = Signer()
+    gh = "https://a.example/mcp/github"
+    bound = s.mint(claims={"aud": ["attenuo", gh]})
+    with pytest.raises(VerificationError, match="bound to resources"):
+        verify_token(bound, s.jwks)
+    for other in ("https://a.example/mcp/files", gh + "/", gh.upper()):
+        with pytest.raises(VerificationError, match="not bound to resource"):
+            verify_token(bound, s.jwks, resource=other)
+    assert verify_token(bound, s.jwks, resource=gh).resources == (gh,)
+    assert verify_token(bound, s.jwks, ignore_resources=True).verified
+    unbound = s.mint()
+    assert verify_token(unbound, s.jwks, resource=gh).verified
+    assert verify_token(unbound, s.jwks).verified

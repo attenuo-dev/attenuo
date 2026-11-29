@@ -14,7 +14,14 @@ import {
   UnavailableError,
 } from "./errors.js";
 import type { DpopKeyLike } from "./dpop.js";
-import { b64urlDecode, bearer, decodeToken, parseTime, type Token } from "./token.js";
+import {
+  b64urlDecode,
+  bearer,
+  checkResources,
+  decodeToken,
+  parseTime,
+  type Token,
+} from "./token.js";
 
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt";
@@ -463,6 +470,13 @@ export interface ExchangeOptions {
   /** RFC 8693 §4.4 `may_act` for the new token: the agents allowed to exchange it next. */
   mayAct?: readonly string[];
   /**
+   * RFC 8707 `resource`: the MCP endpoints the new token is for, each the `resource` of the
+   * endpoint's protected resource metadata (`<public_url>/mcp/<server>`, exactly). The token is
+   * then refused at any other endpoint. Left out, a hop-0 token is bound to none and a child keeps
+   * its parent's; a child may name fewer of its parent's resources, never another one.
+   */
+  resource?: string | readonly string[];
+  /**
    * The key `subjectToken` is bound to (DPoP), when the new token is bound to another key and
    * this process holds both keys: the sign-off (see `DpopKey.signOff`) is made here.
    */
@@ -515,6 +529,7 @@ export function exchangeBody(
     throw new TypeError("actorToken is empty");
   }
   const mayAct = opts.mayAct === undefined ? undefined : mayActJson(opts.mayAct);
+  const resources = resourcesJson(opts.resource);
   // A hop n+1 exchange authenticates as its actor.
   const clientId = opts.clientSecret && opts.clientId === undefined ? actor : opts.clientId;
   // Agent credentials (a client secret or an actor token) alone do not make this hop 0: the
@@ -555,7 +570,20 @@ export function exchangeBody(
     body.actor_token_type = TYPE_JWT;
   }
   if (mayAct !== undefined) body.may_act = mayAct;
+  // RFC 8707: the MCP endpoints the new token is for (ADR-0032).
+  if (resources.length > 0) body.resource = resources;
   return body;
+}
+
+/**
+ * RFC 8707 `resource` as the list `POST /token` takes: undefined or an empty array is none, a
+ * string is one. The server's bounds hold here too (`checkResources`).
+ */
+export function resourcesJson(resource: string | readonly string[] | undefined): string[] {
+  if (resource === undefined) return [];
+  const values: unknown[] = typeof resource === "string" ? [resource] : [...resource];
+  checkResources(values);
+  return values;
 }
 
 /**

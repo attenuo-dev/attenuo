@@ -6,7 +6,9 @@ use attenuo_core::{AgentId, CapabilitySet, DelegationChain, LeaseId, Originating
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use time::{Duration, OffsetDateTime};
 
-use crate::claims::{ou_sig_message, ActClaim, Claims, MayAct, OU_SIG_VERSION, TOKEN_TYPE};
+use crate::claims::{
+    normalize_resources, ou_sig_message, ActClaim, Claims, MayAct, OU_SIG_VERSION, TOKEN_TYPE,
+};
 use crate::detached::DetachedSigner;
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
@@ -43,6 +45,13 @@ pub struct IssueOptions {
     /// checked possession of the parent's key or certificate, since the issuer cannot see the
     /// request.
     pub cnf: Option<Confirmation>,
+    /// The RFC 8707 resources to bind the new token to ([`Claims::resources`], ADR-0032). For a
+    /// root token, empty means bound to no resource. For an exchange, empty means the parent's
+    /// resources (none for an unbound parent); otherwise each must be one of the parent's when
+    /// the parent is bound ([`TokenError::ResourceNotInParent`]). The issuer checks only the
+    /// token format's rules ([`crate::claims::normalize_resources`]); that each one names a
+    /// resource the server serves is the caller's check.
+    pub resources: Vec<String>,
 }
 
 impl IssueOptions {
@@ -83,6 +92,8 @@ pub struct IssuedToken {
     pub lease: LeaseId,
     /// The key binding, when the token is sender-constrained.
     pub cnf: Option<Confirmation>,
+    /// The RFC 8707 resources the token is bound to ([`Claims::resources`]); empty for none.
+    pub resources: Vec<String>,
 }
 
 /// Holder of the signing key. Mints root tokens and exchanges them for narrower child tokens.
@@ -356,13 +367,16 @@ impl Issuer {
         now: OffsetDateTime,
         options: &IssueOptions,
     ) -> Result<IssuedToken, TokenError> {
-        let parent = self.verifier().verify(parent_token, now)?;
+        let parent = self
+            .verifier()
+            .verify_ignoring_resources(parent_token, now)?;
         if let Some(may_act) = &parent.claims.may_act {
             if !may_act.permits(&actor.0) {
                 return Err(TokenError::ActorNotPermitted(actor.0));
             }
         }
         check_child_binding(parent.claims.cnf.as_ref(), options.cnf.as_ref())?;
+        let resources = child_resources(&parent.claims.resources, &options.resources)?;
         let lease = new_lease();
         let chain = parent.chain.extend(
             actor,
@@ -379,7 +393,10 @@ impl Issuer {
                 kid: parent.claims.ou_kid,
             },
             lease,
-            options,
+            &IssueOptions {
+                resources,
+                ..options.clone()
+            },
             now,
         )
     }
@@ -407,9 +424,12 @@ impl Issuer {
             .ok_or(TokenError::Chain(attenuo_core::ChainError::NoHops))?;
         let act = ActClaim::from_chain(&chain)
             .ok_or(TokenError::Chain(attenuo_core::ChainError::NoHops))?;
+        let resources = normalize_resources(&self.config.audience, &options.resources)
+            .map_err(TokenError::InvalidResource)?;
         let claims = Claims {
             iss: self.config.issuer.clone(),
             aud: self.config.audience.clone(),
+            resources: resources.clone(),
             sub: chain.originating_user.subject.clone(),
             act,
             jti: uuid::Uuid::new_v4().to_string(),
@@ -433,8 +453,23 @@ impl Issuer {
             expires_at,
             lease,
             cnf: options.cnf.clone(),
+            resources,
         })
     }
+}
+
+/// The resources of an exchange's child: the parent's when the exchange names none, else the
+/// ones it names, each of which must be the parent's when the parent is bound to any.
+fn child_resources(parent: &[String], requested: &[String]) -> Result<Vec<String>, TokenError> {
+    if requested.is_empty() {
+        return Ok(parent.to_vec());
+    }
+    if !parent.is_empty() {
+        if let Some(extra) = requested.iter().find(|r| !parent.contains(r)) {
+            return Err(TokenError::ResourceNotInParent(extra.clone()));
+        }
+    }
+    Ok(requested.to_vec())
 }
 
 /// The binding rule of an exchange: a bound parent has a bound child of the same kind, and a

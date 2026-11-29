@@ -865,12 +865,12 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
         }
         let id = log.entry_at(4).unwrap().unwrap().record.id.to_string();
         // Make the file look like one written before the index existed (and so before
-        // schema versions, before the replay table of version 3, the subject issuer of 4 and the
-        // anchor table of 5).
+        // schema versions, before the replay table of version 3, the subject issuer of 4, the
+        // anchor table of 5 and the resources table of 7).
         log.with_connection(|c| {
             Ok(c.execute_batch(
                 "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; \
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; \
                  ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?)
         })
@@ -887,7 +887,8 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
     log.with_connection(|c| {
         c.execute_batch(
             "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-             DROP TABLE audit_anchors; ALTER TABLE lease_subjects DROP COLUMN issuer; \
+             DROP TABLE audit_anchors; DROP TABLE lease_resources; \
+             ALTER TABLE lease_subjects DROP COLUMN issuer; \
              UPDATE audit SET record_json = '{not json' WHERE seq = 2; \
              PRAGMA user_version = 0;",
         )?;

@@ -48,6 +48,7 @@ use crate::stage::Stage;
 use crate::traceparent::{otel_int, TraceParent, OTEL_TARGET, TRACEPARENT_HEADER};
 
 pub(crate) mod ext_authz;
+mod resource_gate;
 
 /// Response header carrying the decision record id(s) of every `tools/call` in the request,
 /// comma separated in request order.
@@ -306,6 +307,8 @@ struct AppState {
     resource_metadata: HashMap<String, String>,
     /// [`ProxyConfig::offer_dpop`].
     offer_dpop: bool,
+    /// [`ProxyConfig::resource_binding`] ([`resource_gate`]).
+    resource_binding: crate::ResourceBinding,
 }
 
 impl AppState {
@@ -431,6 +434,7 @@ pub fn router_with_clock(
         })
         .collect();
     let offer_dpop = config.offer_dpop;
+    let resource_binding = config.resource_binding;
     let state = Arc::new(AppState {
         upstreams,
         response_timeout,
@@ -452,6 +456,7 @@ pub fn router_with_clock(
         ext_authz,
         resource_metadata,
         offer_dpop,
+        resource_binding,
     });
     let mut router = Router::new().route(
         "/mcp/{server}",
@@ -1578,14 +1583,27 @@ async fn passthrough_request(
         Ok(a) => a,
         Err(e) => return unauthorized_with(e, None, state.challenge_extras(&server)),
     };
+    let tool = if method == Method::DELETE {
+        "http.DELETE"
+    } else {
+        "http.GET"
+    };
+    let sid = session_id_of(&headers).ok().flatten();
+    if let Err((e, id)) = resource_gate::check(
+        &state,
+        &who,
+        &server,
+        resource_gate::Route::Mcp,
+        tool,
+        sid.as_deref(),
+        now,
+    )
+    .await
+    {
+        return unauthorized_with(e, id, state.challenge_extras(&server));
+    }
     let chain = who.chain.clone();
     if let Err(e) = state.authorizer.check_active(&chain, now).await {
-        let tool = if method == Method::DELETE {
-            "http.DELETE"
-        } else {
-            "http.GET"
-        };
-        let sid = session_id_of(&headers).ok().flatten();
         let id = record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, now).await;
         return unauthorized_with(e, id, state.challenge_extras(&server));
     }
@@ -1964,6 +1982,20 @@ async fn post_request(
         Ok(a) => a,
         Err(e) => return unauthorized_with(e, None, state.challenge_extras(server)),
     };
+    let sid = session_id_of(headers).ok().flatten();
+    if let Err((e, id)) = resource_gate::check(
+        state,
+        &who,
+        server,
+        resource_gate::Route::Mcp,
+        "http.POST",
+        sid.as_deref(),
+        now,
+    )
+    .await
+    {
+        return unauthorized_with(e, id, state.challenge_extras(server));
+    }
     let chain = &who.chain;
     let session_id = match session_id_of(headers) {
         Ok(s) => s,

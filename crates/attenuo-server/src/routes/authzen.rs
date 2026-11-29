@@ -657,10 +657,17 @@ fn search_actions(
     // filter: no other tool can be a result (the capability stage denies it), and paging over
     // them would count the catalog for the caller (SR-116).
     let caps = a.chain.effective_capabilities();
+    // A chain whose resources do not allow this server (ADR-0032): every evaluation would be
+    // refused, so nothing is a candidate.
+    let resource_ok = state
+        .resource_indicators
+        .binding()
+        .check(&server, &a.resources)
+        .is_ok();
     let candidates: Vec<&str> = engine
         .catalog()
         .iter()
-        .filter(|((s, _), _)| *s == server)
+        .filter(|((s, _), _)| resource_ok && *s == server)
         .map(|((_, tool), _)| tool.as_str())
         .filter(|tool| {
             caps.is_some_and(|c| attenuo_proxy::filter::could_permit_tool(c, &server, tool))
@@ -1082,6 +1089,8 @@ struct Bearer {
     cert_bound: bool,
     /// The token's `cnf.x5t#S256` when `cert_bound`.
     x5t_s256: Option<String>,
+    /// The RFC 8707 resources the token is bound to (ADR-0032); empty for none.
+    resources: Vec<String>,
 }
 
 /// Verify the `Authorization: Bearer` (or `DPoP`) token and its DPoP proof, if the request has
@@ -1111,7 +1120,7 @@ fn bearer_auth(
     let v = state
         .keys()
         .verifier
-        .verify(token, now)
+        .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::bad_token(&e))?;
     let binding = crate::cert_binding::check_presented(
         &state.dpop,
@@ -1153,6 +1162,7 @@ fn bearer_auth(
         jkt,
         cert_bound: binding.cert(),
         x5t_s256,
+        resources: v.claims.resources,
     }))
 }
 
@@ -1165,6 +1175,10 @@ struct Admitted {
     call: attenuo_core::ToolCall,
     /// The caller proved it is a `[[peps]]` entry, which decides whether it sees diagnostics.
     pep_authenticated: bool,
+    /// The RFC 8707 resources the chain's last hop is bound to (ADR-0032): the bearer's, or
+    /// for a PEP's unsigned body chain those recorded with the last hop's lease when it was
+    /// issued. Empty for a token bound to none.
+    resources: Vec<String>,
     /// The time the request was admitted at; the decision is made as of it too.
     now: time::OffsetDateTime,
 }
@@ -1270,6 +1284,21 @@ fn admit(
         })?;
         tracing::debug!(pep = ?pep, "AuthZEN body chain accepted from an authenticated PEP");
     }
+    // RFC 8707 (ADR-0032). Every hop's lease is bound to the chain prefix it was issued for
+    // (`check_issued`), and each lease to one token, so the last hop's lease names the token
+    // whose resources hold for this chain.
+    // Without a bearer the chain is a PEP's body chain, validated and matched above.
+    let resources = match (bearer, chain_value.hops.last()) {
+        (Some(b), _) => b.resources.clone(),
+        (None, Some(hop)) => state.leases.resources(&hop.lease)?,
+        // `validate_at` refuses a chain with no hops; never read one as unbound.
+        (None, None) => {
+            return Err(
+                ApiError::bad_request("invalid_request", "the chain has no hops")
+                    .with_code(INVALID_CHAIN),
+            )
+        }
+    };
     let call = call
         .with_dpop_bound(bearer.is_some_and(|b| b.dpop_bound))
         .with_cert_bound(bearer.is_some_and(|b| b.cert_bound));
@@ -1278,6 +1307,7 @@ fn admit(
         chain: chain_value,
         call,
         pep_authenticated,
+        resources,
         now,
     })
 }
@@ -1321,6 +1351,7 @@ fn evaluate_value(
         chain: chain_value,
         call,
         pep_authenticated,
+        resources,
         now,
     } = admit(state, peps, headers, cert, bearer, pep_by_assertion, raw)?;
     let approval_token = match req.context.as_ref().and_then(|c| c.get("approval_token")) {
@@ -1333,6 +1364,28 @@ fn evaluate_value(
             ))
         }
     };
+    // RFC 8707 (ADR-0032): the chain's resources (the bearer's, or those of a PEP's body
+    // chain's last lease) allow this server, as the proxy checks them on `/mcp/{server}`. A
+    // refusal is a `deny` record and `decision: false`, before the pipeline: nothing is
+    // charged and no approval is asked for.
+    if let Err(reason) = state
+        .resource_indicators
+        .binding()
+        .check(&call.server, &resources)
+    {
+        let decision_id = state
+            .pipeline
+            .record_rejection(&chain_value, &call, reason, now);
+        return Ok(EvaluationResponse {
+            decision: false,
+            context: Some(json!({
+                "reason": reason,
+                "policy_ids": [],
+                "diagnostics": [],
+                "decision_id": decision_id,
+            })),
+        });
+    }
     let ctx = attenuo_proxy::CallContext {
         approval_token,
         jkt: bearer.and_then(|b| b.jkt.clone()),

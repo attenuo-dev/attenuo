@@ -19,6 +19,10 @@
 //! 3. **Verification is strict.** [`Verifier::verify`] checks the signature, `typ`, `iss`,
 //!    `aud`, `exp` against a caller-supplied clock, the consistency of `sub`/`act` with the
 //!    chain, `ou_sig`, and finally `DelegationChain::validate_at(now, max_depth)`.
+//! 4. **Resources only narrow.** A token may be bound to RFC 8707 resources
+//!    ([`Claims::resources`], carried in `aud` after the audience). A child keeps or narrows
+//!    its parent's resources and never adds one. Enforcing the binding where a token is used
+//!    is the resource server's job ([`Claims::is_bound_to`]).
 //!
 //! [`ExchangeRequest`] and [`ExchangeResponse`] give the JSON shapes for an HTTP token-exchange
 //! endpoint.
@@ -88,7 +92,8 @@ pub mod verifier;
 
 pub use approval::{ApprovalClaims, ApprovalGrant, ApprovalMismatch, APPROVAL_TOKEN_TYPE};
 pub use claims::{
-    ActClaim, Claims, MayAct, JWT_TOKEN_TYPE_URN, OU_SIG_CONTEXT, OU_SIG_VERSION, TOKEN_TYPE,
+    normalize_resources, ActClaim, Claims, MayAct, JWT_TOKEN_TYPE_URN, MAX_RESOURCES,
+    MAX_RESOURCE_BYTES, OU_SIG_CONTEXT, OU_SIG_VERSION, TOKEN_TYPE,
 };
 pub use detached::{verify_detached, DetachedSigner};
 pub use dpop::{constant_time_eq, Confirmation, DpopError, DpopKey};

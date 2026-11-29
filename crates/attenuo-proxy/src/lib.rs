@@ -68,6 +68,10 @@
 //!    proxy answers itself, and the only `401` there: an upstream's `401` is answered `502`
 //!    [`REASON_UPSTREAM_AUTH_REFUSED`], without the upstream's body or its
 //!    `WWW-Authenticate`, which is never forwarded.
+//!    A token bound to RFC 8707 resources ([`Authenticated::resources`]) is accepted on
+//!    `/mcp/{server}` only when [`ProxyConfig::resource_binding`] gives that server one of
+//!    them as its URL; otherwise `401` `resource_mismatch`, recorded, with the challenge
+//!    (ADR-0032, [`resource`]).
 //!
 //! 9. re-checks every response it streams (the `GET` listen stream, and a `POST` answered with
 //!    a streamed body such as SSE) every [`ProxyConfig::stream_recheck`] (default 2 s) against
@@ -173,6 +177,7 @@ pub mod label;
 pub mod listed;
 pub mod proxy;
 pub mod records;
+pub mod resource;
 pub mod screen;
 pub mod session;
 pub mod sse;
@@ -244,6 +249,7 @@ pub use proxy::{
     REASON_UPSTREAM_BODY_TOO_LARGE, REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_TIMEOUT,
     REASON_UPSTREAM_UNREACHABLE,
 };
+pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
 pub use session::{SessionOwner, SessionRegistry};
 pub use stage::Stage;

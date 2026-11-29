@@ -419,11 +419,11 @@ fn a_file_from_a_newer_build_is_refused_and_left_alone() {
 
     // A newer file with no tables at all is refused too, and nothing is created in it.
     let empty = dir.path().join("empty.sqlite");
-    set_user_version(&empty, 7);
-    assert!(matches!(
-        SqliteLeaseStore::open(&empty),
-        Err(AuditError::SchemaTooNew { found: 7, .. })
-    ));
+    set_user_version(&empty, newer);
+    match SqliteLeaseStore::open(&empty) {
+        Err(AuditError::SchemaTooNew { found, .. }) => assert_eq!(i64::from(found), newer),
+        other => panic!("expected SchemaTooNew, got {other:?}"),
+    }
     assert!(objects(&empty).is_empty());
 }
 
@@ -522,7 +522,8 @@ const APPROVAL_COLUMNS: &str = "id, chain_id, lease, call_hash, server, tool, ar
 /// Write `path` as a file at schema version 1 with the content of the current-version file
 /// `source`: every table and index as `source` has it (from its own `CREATE` statements),
 /// except `approvals`, which has version 1's shape and gets each approval's position as its
-/// rowid, `used_credentials` (version 3) and `audit_anchors` (version 5), which are left out,
+/// rowid, `used_credentials` (version 3), `audit_anchors` (version 5) and `lease_resources`
+/// (version 7), which are left out,
 /// and `lease_subjects`, without the `issuer` of version 4; every row of every other table;
 /// and `user_version` 1. No
 /// `sqlite_sequence`, as in a real version 1 file.
@@ -534,7 +535,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors') \
+                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources') \
                  ORDER BY type DESC, name",
             )
             .unwrap();
@@ -551,7 +552,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors')",
+                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources')",
             )
             .unwrap();
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
@@ -738,10 +739,12 @@ fn a_version_2_file_gains_the_replay_table() {
     }
     {
         // Version 2 is the current schema without migration 3's table and index, without
-        // migration 4's column, without migration 5's table and without migration 6's column.
+        // migration 4's column, without migration 5's table, without migration 6's column and
+        // without migration 7's table.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE used_credentials; DROP TABLE audit_anchors; PRAGMA user_version = 2;",
+            "DROP TABLE used_credentials; DROP TABLE audit_anchors; \
+             DROP TABLE lease_resources; PRAGMA user_version = 2;",
         )
         .unwrap();
         without_subject_issuer(&conn);
@@ -822,11 +825,12 @@ fn a_version_3_file_gains_the_subject_issuer() {
     }
     {
         // Version 3 is the current schema without migration 4's column, migration 5's
-        // table and migration 6's column.
+        // table, migration 6's column and migration 7's table.
         let conn = Connection::open(&path).unwrap();
         without_subject_issuer(&conn);
         without_approval_certificate(&conn);
-        conn.execute_batch("DROP TABLE audit_anchors;").unwrap();
+        conn.execute_batch("DROP TABLE audit_anchors; DROP TABLE lease_resources;")
+            .unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
     }
     let rows = dump(&path);
@@ -914,11 +918,13 @@ fn a_version_4_file_gains_the_anchor_table() {
         write_leases(&store);
     }
     {
-        // Version 4 is the current schema without migration 5's table and migration 6's
-        // column.
+        // Version 4 is the current schema without migration 5's table, migration 6's column
+        // and migration 7's table.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE audit_anchors; PRAGMA user_version = 4;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; PRAGMA user_version = 4;",
+        )
+        .unwrap();
         without_approval_certificate(&conn);
     }
     assert!(!objects(&path).iter().any(|o| o == "audit_anchors"));
@@ -982,9 +988,11 @@ fn a_version_5_file_gains_the_approval_certificate() {
             .unwrap();
     }
     {
-        // Version 5 is the current schema without migration 6's column.
+        // Version 5 is the current schema without migration 6's column and migration 7's
+        // table.
         let conn = Connection::open(&path).unwrap();
         without_approval_certificate(&conn);
+        conn.execute_batch("DROP TABLE lease_resources;").unwrap();
         conn.pragma_update(None, "user_version", 5).unwrap();
     }
     let rows = dump(&path);
@@ -1088,6 +1096,72 @@ fn a_version_5_file_gains_the_approval_certificate() {
         .unwrap()
         .consumed()
         .is_some());
+}
+
+/// Migration 7 on a version 6 file with a log, checkpoints, leases, an approval and an outbox
+/// notice: every row is kept, the file gains an empty `lease_resources` table (the schema of a
+/// new file), a lease from before reads as bound to no resource, and resources recorded for a
+/// lease after it survive a reopen and cannot be changed (ADR-0032).
+#[test]
+fn a_version_6_file_gains_the_lease_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v6.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 12);
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+    }
+    {
+        // Version 6 is the current schema without migration 7's table.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE lease_resources; PRAGMA user_version = 6;")
+            .unwrap();
+    }
+    assert!(!objects(&path).iter().any(|o| o == "lease_resources"));
+    let rows = dump(&path);
+    let head_before = head(&path);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
+    assert_eq!(store.schema().migrated_from, Some(6));
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, None);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+    assert_eq!(objects(&path), current_objects());
+
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    for (table, content) in &rows {
+        assert_eq!(
+            &kept_columns(&after[table], content),
+            content,
+            "{table} is untouched"
+        );
+    }
+    assert_eq!(after["lease_resources"].1, Vec::<String>::new());
+    assert_eq!(head(&path), head_before);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+
+    // A lease from before the upgrade is bound to no resource.
+    assert!(store.resources(&id("l1")).unwrap().is_empty());
+    // A lease issued after it keeps the resources it was given, across a reopen.
+    let resources = vec!["https://attenuo.test/mcp/github".to_string()];
+    store
+        .register(&id("l3"), Some(&id("l2")), t0() + Duration::hours(1))
+        .unwrap();
+    store.record_resources(&id("l3"), &resources).unwrap();
+    drop((log, store));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, None);
+    assert_eq!(store.resources(&id("l3")).unwrap(), resources);
+    // The same value again is accepted; another one is a conflict.
+    store.record_resources(&id("l3"), &resources).unwrap();
+    assert!(matches!(
+        store.record_resources(&id("l3"), &["https://attenuo.test/mcp/files".to_string()]),
+        Err(AuditError::BindingConflict(_))
+    ));
 }
 
 /// The tables as of commit 3593549 (`kind` and `chain_id` on records, before the record-id

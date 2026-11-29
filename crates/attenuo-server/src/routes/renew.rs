@@ -85,7 +85,7 @@ fn renew_sync(
     let verified = state
         .keys()
         .verifier
-        .verify(bearer, now)
+        .verify_ignoring_resources(bearer, now)
         .map_err(|e| ApiError::bad_token(&e))?;
     // A request on a listener that shows no certificate has none here: a token bound to one
     // is then refused.

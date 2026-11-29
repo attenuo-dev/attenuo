@@ -158,6 +158,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `invalid_scope` | 400 |  |  | A subject token whose own chain widens a hop or is deeper than `[issuer] max_depth`; a request that asks for more is `scope_exceeds_parent`, `chain_too_deep` or `scope_exceeds_grant`. |
 | `invalid_search_resource` | 400 `invalid_request` |  |  | An AuthZEN action search's `resource` names no MCP server (`resource.properties.server`, or a `resource.id` without `/`). |
 | `invalid_subject` | 400 `invalid_grant` |  |  | The user subject of the root token to mint is empty. |
+| `invalid_target` | 400 |  |  | The `resource` values (RFC 8707) at `POST /token` cannot go in a token: more than 64, or one over 2,048 bytes. Other refused `resource` values have their own `code` (`resource_unknown`, `resource_unavailable`, `resource_without_capability`, `resource_exceeds_parent`). |
 | `invalid_token` | 401 `unauthorized`, 400 | `-32001` (401) |  | The token is malformed, not issued here, or does not verify. |
 | `jwks_unavailable` | 503 `temporarily_unavailable`, 401 `invalid_token` |  |  | The issuer's keys cannot be fetched; retry later. |
 | `key_duplicate` | 422 |  |  | A keys reload: two of the key files hold the same key (the signing key listed in `previous_key_paths` too, or a retired key twice); the message names both files and the `kid`. The keys in force are unchanged. |
@@ -213,6 +214,12 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `request_too_large` | 413 | `-32600` (413) |  | The request body is over the size limit. |
 | `reserved_agent` | 400 `invalid_request` |  |  | The `actor` is the reserved agent `attenuo`. |
 | `reserved_subject` | 400 `invalid_request`, 400 `invalid_grant` |  |  | The subject is reserved. |
+| `resource_exceeds_parent` | 400 `invalid_target` |  |  | An exchange names a `resource` the subject token is not bound to: a child keeps or narrows its parent's resources (ADR-0032). |
+| `resource_mismatch` |  | `-32001` (401) | yes | The token is bound to resources (RFC 8707, ADR-0032) and the MCP endpoint it was sent to, or the server an AuthZEN or gateway decision is for, is not one of them. |
+| `resource_required` |  | `-32001` (401) | yes | `[token] resource_indicators = "required"` and the token is bound to no resource: get one with `resource` set to the endpoint's URL. |
+| `resource_unavailable` | 400 `invalid_target` |  |  | A `resource` was sent to `POST /token`, and this server binds no token to a resource: `[token] resource_indicators = "off"`, or OAuth discovery is off (`[oauth_discovery]`, `[server] public_url`), so no endpoint has a canonical URL. |
+| `resource_unknown` | 400 `invalid_target` |  |  | A `resource` at `POST /token` is not the URL of an MCP endpoint of this server (`[server] public_url` followed by `/mcp/{name}` of an `[[upstreams]]` entry, exactly). |
+| `resource_without_capability` | 400 `invalid_target` |  |  | A `resource` at `POST /token` names an MCP endpoint whose server the new token holds no capability for. |
 | `scope_exceeds_grant` | 400 `invalid_scope` |  |  | The hop-0 request (an IdP credential at `POST /token`, or `POST /admin/root-token`) asks for more than the root grant allows. |
 | `scope_exceeds_id_jag` | 400 `invalid_scope` |  |  | An ID-JAG from an issuer with `[idps.id_jag_ceiling]`: the request is within the root grant but asks for more than the ID-JAG's own claims allow. |
 | `scope_exceeds_parent` | 400 `invalid_scope` |  |  | An exchange asks for more than the subject token holds. |
@@ -409,6 +416,7 @@ WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.exa
 - The status, the JSON-RPC body and `data.reason` do not change.
 - A `401` from the upstream is not relayed: the agent gets `502` `upstream_auth_refused`, without the upstream's body and with no `WWW-Authenticate` at all, so every `401` on `/mcp/{server}` is attenuo's own ([below](#mcp-proxy)). The proxy never forwards the upstream's `WWW-Authenticate`: the agent authenticates to attenuo, not to the upstream, and an upstream's challenge could send the agent to a metadata document and an authorization server of the upstream's choosing.
 - The gateway route `/ext-authz/v1/mcp/{server}` adds nothing to its challenges.
+- A token bound to other endpoints (RFC 8707, below) gets `Bearer realm="attenuo", error="invalid_token", error_description="resource_mismatch"` (or `resource_required`), plus `resource_metadata`. A DPoP-bound token gets `DPoP error="invalid_token", error_description="resource_mismatch", algs="EdDSA ES256"` instead, as its other refusals do. The metadata is the one of the endpoint the client called, where it finds the `resource` to ask for.
 
 ## Token
 
@@ -421,6 +429,18 @@ A capability may carry run `limits` (`calls`, `sum: {arg, max}`, `calls_per: {ar
 
 A later-hop request authenticates its `actor` with `client_id` / `client_secret` (or HTTP Basic), with a client assertion (`client_assertion_type` and `client_assertion`, [above](#client-authentication)), with `client_id` alone over a connection with a pinned TLS client certificate, or with `actor_token` and `actor_token_type` = `urn:ietf:params:oauth:token-type:jwt` (RFC 8693 §2.1): a workload-identity JWT, such as a SPIFFE JWT-SVID, from an `[[actor_trust]]` issuer. `[token] actor_auth` decides which are accepted: `"secret"` means client credentials, a secret, an assertion or a certificate according to what the agent's entry holds. A `client_id` sent over a connection with a certificate counts as client credentials, also next to an actor token. Under `"actor_token"` such a request is refused (`client_auth_not_accepted`). Under `"either"` both are checked, so with a certificate that is not pinned for that `client_id` the request is refused (`client_authentication_failed`) even though the actor token is good. A client that uses an actor token should leave `client_id` out, or not present a certificate. An actor token works for one exchange, and the child expires no later than it does. If the parent token carries `may_act`, the `actor` must be listed (`actor_not_permitted` otherwise). `may_act` on the request sets the new token's own list: absent means any authenticated agent may exchange the new token (it does not inherit the parent's list), and `[]` means none may.
 
+**Resource indicators (RFC 8707).** Hop 0 and an exchange take an optional `resource`: one string or a list in JSON, the parameter once per value in a form. Each value must be exactly the `resource` of an endpoint's [Protected Resource Metadata](#oauth-discovery), `[server] public_url` followed by `/mcp/{server}`, and the new token must hold a capability for that server. The token is then accepted only at those endpoints ([ADR-0032](../decisions/0032-resource-indicators.md)); its `aud` is a list, the audience first and then the resources, sorted. Without `resource`, hop 0 gives a token bound to none (its `aud` is the audience string, as before), and an exchange gives a child bound to the parent's resources. A child may name fewer of the parent's resources, never one the parent is not bound to. A parent bound to none may have a bound child. Refusals are 400 `invalid_target` with the reason in `code` and `error_description`:
+
+| Refusal | `code` | Audited |
+| --- | --- | --- |
+| `[token] resource_indicators = "off"`, or OAuth discovery is off, so no endpoint has a URL | `resource_unavailable` | no |
+| not the URL of an endpoint here (the base URL, another host, a trailing `/`, another letter case) | `resource_unknown` | no |
+| the new token holds no capability for the endpoint's server | `resource_without_capability` | no |
+| an exchange names a resource the parent is not bound to | `resource_exceeds_parent` | yes, reason `exchange_widening` |
+| more than 64 resources, or one over 2,048 bytes (only with more than 64 upstreams, or a very long endpoint URL) | `invalid_target` | in an exchange, yes, reason `exchange_refused`; at hop 0, no |
+
+In an exchange, the first three are checked before the subject token is read, as a malformed request is. At hop 0, `resource_without_capability` needs the root's capabilities, so it is checked after the IdP's credential is verified; it is not recorded. `POST /token/renew` and `POST /admin/root-token` take no `resource`; the root token of the dev mint is bound to none.
+
 **Refused exchanges are audited.** When the subject token verified (signature, issuer, audience, expiry, chain) and so did its DPoP proof, a refusal the request caused is a `deny` record against the parent's chain: server `attenuo`, tool `token.exchange`, kind `decision`, the parent's subject, agents, leases and `chain_id`. The 400 carries the record id in `X-Attenuo-Decision-Id` and as `decision_id` in the body:
 
 ```json
@@ -430,6 +450,7 @@ A later-hop request authenticates its `actor` with `client_id` / `client_secret`
 | Refusal | `error` / `error_description` | `code` | Audit `reason` |
 | --- | --- | --- | --- |
 | asks for more than the parent holds | `invalid_scope` | `scope_exceeds_parent` | `exchange_widening` |
+| names a `resource` the parent is not bound to | `invalid_target` / `resource_exceeds_parent` | `resource_exceeds_parent` | `exchange_widening` |
 | chain deeper than `[issuer] max_depth` | `invalid_scope` | `chain_too_deep` | `exchange_too_deep` |
 | actor not in the parent's `may_act` | `invalid_request` / `actor_not_permitted` | `actor_not_permitted` | `exchange_actor_not_permitted` |
 | authenticated agent or actor token is not `actor` | `invalid_request` / `actor_mismatch` | `actor_mismatch` | `exchange_actor_mismatch` |
@@ -492,6 +513,8 @@ The three endpoints check the bearer token first. A bad bearer is 401 `invalid_t
 
 This is stricter, never more permissive: none of these requests was ever allowed. A valid client assertion in such a request is not spent, so the PEP can send it again with a bearer. A PEP's keys at a `jwks_url` are fetched only after the bearer check has passed.
 
+A bearer token bound to resources ([RFC 8707](#token)) is decided only for a server whose endpoint is one of them. For another server an evaluation is `decision: false` with `context.reason` `resource_mismatch` and a `deny` record (no policy runs, nothing is charged, no approval is asked for), and an action search finds nothing. With `[token] resource_indicators = "required"`, a bearer bound to no resource gets `resource_required` the same way. A PEP's unsigned chain is held to the resources of the token it came from, read from the lease of its last hop (recorded when the token was issued), in the same way. A PEP can send any prefix of an issued chain, which is held to that ancestor's resources: a child's binding holds against it only if every ancestor is bound, or under `"required"`. An action search refused for resources evaluates nothing and writes the usual `search` record (`search_answered`, `evaluated: 0`), no `deny` record. The dry run `POST /admin/policies/evaluate` holds a `token` to its resources in the same way (`deny`, `resource_mismatch` or `resource_required`); an admin-supplied chain is not checked.
+
 ## MCP proxy
 
 | Method and path | Auth | Purpose |
@@ -523,6 +546,8 @@ Other refusals of the proxy. Each also carries its stable code in `data.code` (l
 | 429 | `-32007` | `rate_limited` | the run (root lease) used up `[limits] mcp_requests_per_minute`, with `Retry-After` until its minute ends; counted after the token verified, never recorded |
 | 503 | `-32006` | `overloaded` | `[limits] max_in_flight` requests are already being handled, with `Retry-After: 1` |
 
+A token bound to resources ([RFC 8707](#token)) is refused at an endpoint that is not one of them: `401`, JSON-RPC `-32001`, `data.reason` and `data.code` `resource_mismatch`, a `deny` record (tool `http.POST`, `http.GET` or `http.DELETE`) named by `X-Attenuo-Decision-Id`, and the challenge above. The records are bounded as lease refusals are: one per delegation chain, server, route (`/mcp/{server}` or the gateway route), tool and reason per `[proxy] record_window_seconds`; a repeat inside the window is refused all the same and names the window's record. With `[token] resource_indicators = "required"`, a token bound to no resource is refused the same way with `resource_required`. The check comes after the token and its DPoP proof or certificate have verified, and before the lease check. It is not a 403: the token is not valid for this endpoint, and the client can get one that is.
+
 ## Gateway external authorization
 
 Mounted only when `[[ext_authz]]` has an entry ([configuration](config.md#extauthz)); otherwise these paths are unknown. An external gateway (agentgateway's HTTP `extAuthz` mode, [guide](../guides/agentgateway.md)) sends the agent's request here and forwards it to the MCP server only on a 2xx answer. The decision is the proxy's own for `POST /mcp/{server}` ([design](../design/agentgateway-ext-authz.md)), with the gateway's position taken into account.
@@ -533,7 +558,7 @@ Mounted only when `[[ext_authz]]` has an entry ([configuration](config.md#extaut
 | `GET /ext-authz/v1/mcp/{server}` | same | The listen stream: 200 when the token verifies and its lease is live, as the proxy checks before forwarding a `GET`. |
 | `DELETE /ext-authz/v1/mcp/{server}` | same | Session close: as `GET`. |
 
-A token bound to a TLS client certificate is refused here with 401 `client_certificate_required`: the connection is the gateway's, not the agent's. Every request must carry `x-envoy-auth-partial-body: false`, which the gateway sets when it sends the whole body. `Mcp-Session-Id` is ignored, and the decided call has no session. Answers that differ from the proxy's:
+A token bound to a TLS client certificate is refused here with 401 `client_certificate_required`: the connection is the gateway's, not the agent's. A token bound to resources is refused for a server that is not one of them with 401 `resource_mismatch` (or `resource_required`), recorded, as on `/mcp/{server}`, with no `resource_metadata`. Every request must carry `x-envoy-auth-partial-body: false`, which the gateway sets when it sends the whole body. `Mcp-Session-Id` is ignored, and the decided call has no session. Answers that differ from the proxy's:
 
 | HTTP status | JSON-RPC code | `data.code` | When |
 | --- | --- | --- | --- |

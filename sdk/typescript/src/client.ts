@@ -22,7 +22,14 @@ import {
 } from "./errors.js";
 import { Http, type HttpOptions } from "./http.js";
 import { RetryPolicy, retryHooks } from "./retry.js";
-import { bearer, decodeToken, verifyToken, type Jwks, type Token } from "./token.js";
+import {
+  bearer,
+  decodeToken,
+  verifyToken,
+  type Jwks,
+  type Token,
+  type VerifyOptions,
+} from "./token.js";
 import { mcpHeaders } from "./mcp.js";
 import { DEFAULT_MAX_EVENT_BYTES, callStream, type StreamEvent } from "./sse.js";
 import * as w from "./wire.js";
@@ -77,6 +84,10 @@ export interface InspectOptions {
   issuer?: string;
   /** Pin the `aud` claim. */
   audience?: string;
+  /** As for `verifyToken`: a token bound to resources is refused unless this is one of them. */
+  resource?: string;
+  /** As for `verifyToken`: accept a bound token without checking its resources. */
+  ignoreResources?: boolean;
 }
 
 export interface McpOptions {
@@ -251,6 +262,7 @@ export class AttenuoClient {
    * workload-identity JWT (for example a SPIFFE JWT-SVID) from an `[[actor_trust]]` issuer. Each
    * actor token authenticates one request.
    * `mayAct` lists the agents allowed to exchange the new token next (RFC 8693 §4.4).
+   * `resource` (RFC 8707) binds the new token to those MCP endpoints; see `ExchangeOptions`.
    *
    * With a `dpopKey` on the client, the new token is bound to it. When `subjectToken` is bound to
    * another key, the parent's holder must sign off on this delegation (a child of a bound token is
@@ -717,9 +729,11 @@ export class AttenuoClient {
   async inspect(jwt: Token | string, opts: InspectOptions = {}): Promise<Token> {
     const raw = typeof jwt === "string" ? jwt : jwt.jwt;
     if (!opts.verify) return decodeToken(raw);
-    const verifyOpts: { issuer?: string; audience?: string } = {};
+    const verifyOpts: VerifyOptions = {};
     if (opts.issuer !== undefined) verifyOpts.issuer = opts.issuer;
     if (opts.audience !== undefined) verifyOpts.audience = opts.audience;
+    if (opts.resource !== undefined) verifyOpts.resource = opts.resource;
+    if (opts.ignoreResources !== undefined) verifyOpts.ignoreResources = opts.ignoreResources;
     return verifyToken(raw, await this.jwks(opts.jwksUrl), verifyOpts);
   }
 }

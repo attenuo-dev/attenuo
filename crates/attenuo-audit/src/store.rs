@@ -148,6 +148,30 @@ pub trait LeaseRegistry: Send + Sync {
     /// Only a store fault (see [`LeaseStore`]): an unknown or unbound lease is `Ok(None)`.
     fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError>;
 
+    /// Record the RFC 8707 resources the token `lease` was issued for is bound to (ADR-0032),
+    /// so that a chain presented without its token (an AuthZEN body chain from a PEP) is held
+    /// to them as the token would be. The issuer records them, before it binds the lease, for
+    /// every lease whose token is bound; an empty list records nothing. Write-once, like
+    /// [`bind`](Self::bind): the same list again is a no-op, a different one an error.
+    ///
+    /// Required, with no default: a store that kept no resources would make a bound token's
+    /// chain look unbound.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::UnknownLease`] when the store has no row for `lease`,
+    /// [`AuditError::BindingConflict`] when other resources are already recorded, or a store
+    /// fault (see [`LeaseStore`]).
+    fn record_resources(&self, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError>;
+
+    /// The resources [`record_resources`](Self::record_resources) recorded for `lease`, sorted
+    /// as given; empty when none were (an unbound token, or an unknown lease).
+    ///
+    /// # Errors
+    ///
+    /// Only a store fault (see [`LeaseStore`]).
+    fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError>;
+
     /// Record the originating user's subject (`sub` of the chain's originating-user block) of
     /// the token `lease` was issued for, so [`LeaseSelector::Subject`] can find it. The issuer
     /// records it for every lease it registers. Write-once, like [`bind`](Self::bind):

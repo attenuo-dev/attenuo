@@ -150,6 +150,26 @@ pub(super) async fn handle(
         Ok(a) => a,
         Err(e) => return unauthorized(e),
     };
+    // RFC 8707 (ADR-0032): a token bound to resources decides only for a server whose
+    // resource URL is one of them, as on `/mcp/{server}`.
+    let tool = match method {
+        Method::POST => "http.POST",
+        Method::DELETE => "http.DELETE",
+        _ => "http.GET",
+    };
+    if let Err((e, id)) = super::resource_gate::check(
+        &state,
+        &who,
+        &server,
+        super::resource_gate::Route::Gateway,
+        tool,
+        None,
+        now,
+    )
+    .await
+    {
+        return unauthorized_recorded(e, id);
+    }
     if method != Method::POST {
         // As `GET`/`DELETE /mcp/{server}` before it is forwarded: a live lease, recorded when
         // it is not.

@@ -359,6 +359,13 @@ dpop_replay_capacity = 1000000
 # nonce from the server's latest DPoP-Nonce response header, or the request gets 401
 # use_dpop_nonce with the nonce to retry with. "off" (default): no nonces.
 dpop_nonce = "off"
+# Resource indicators (RFC 8707, ADR-0032). A client may send `resource` to POST /token, set
+# to the `resource` of an endpoint's protected resource metadata (public_url + /mcp/<name>),
+# to get a token that only that endpoint accepts. Needs OAuth discovery ([oauth_discovery]).
+# "optional" (default): tokens without a resource work everywhere, as before. "required":
+# they are refused at /mcp/<name>, the gateway route and AuthZEN. "off": `resource` is
+# refused. A token bound to a resource is held to it whatever this says.
+resource_indicators = "optional"
 
 [approvals]
 # A call gated by an @obligation("approval") forbid gets JSON-RPC -32008 with an approval_id.

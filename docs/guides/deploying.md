@@ -877,11 +877,11 @@ The SQLite file carries a schema version (SQLite's `user_version`). Each build k
 3. Start the new binary. Before it serves anything, it brings the file to its schema version, each step in one transaction, and logs it (timestamps left out):
 
    ```text
-   INFO attenuo_server::state: database schema migrated path="/var/lib/attenuo/attenuo.sqlite" from=0 to=6
-   INFO attenuo_server::state: audit store opened (WAL) path="/var/lib/attenuo/attenuo.sqlite" durability=normal wal_checkpoint_seconds=5 schema_version=6
+   INFO attenuo_server::state: database schema migrated path="/var/lib/attenuo/attenuo.sqlite" from=0 to=7
+   INFO attenuo_server::state: audit store opened (WAL) path="/var/lib/attenuo/attenuo.sqlite" durability=normal wal_checkpoint_seconds=5 schema_version=7
    ```
 
-   `from=0` is a new file or one written before schema versions existed; a file from a build whose newest version was 1 to 5 shows `from=1` to `from=5`. Every start logs `schema_version` on the `audit store opened` line, so the version a server runs on is in its start-up log. A step that fails leaves the file at the version before it, and the server does not start; the error names the step.
+   `from=0` is a new file or one written before schema versions existed; a file from a build whose newest version was 1 to 6 shows `from=1` to `from=6`. Every start logs `schema_version` on the `audit store opened` line, so the version a server runs on is in its start-up log. A step that fails leaves the file at the version before it, and the server does not start; the error names the step.
 
 Rules that follow from this:
 

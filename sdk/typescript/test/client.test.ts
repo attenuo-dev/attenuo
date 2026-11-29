@@ -171,6 +171,30 @@ describe("exchange", () => {
     ).rejects.toThrow(TypeError);
   });
 
+  it("sends RFC 8707 resource only when asked (ADR-0032)", async () => {
+    const { fetch, calls } = mockFetch(() => jsonResponse(tokenResponse(coderJwt)));
+    const ob = new AttenuoClient(URL_, { fetch });
+    const gh = "https://attenuo.example/mcp/github";
+    const files = "https://attenuo.example/mcp/files";
+    await ob.exchange(rootJwt, "coder", "github:read_file", { clientSecret: "s" });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: gh });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: [gh, files] });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: [] });
+    const bodies = calls.map((c) => c.body as Record<string, unknown>);
+    expect(bodies[0]).not.toHaveProperty("resource");
+    expect(bodies[1]!.resource).toEqual([gh]);
+    expect(bodies[2]!.resource).toEqual([gh, files]);
+    expect(bodies[3]).not.toHaveProperty("resource");
+    const many = Array.from({ length: 65 }, (_, i) => `https://r.example/${i}`);
+    for (const bad of ["", [gh, ""], many, `https://r.example/${"a".repeat(2048)}`]) {
+      await expect(
+        ob.exchange(rootJwt, "coder", "github:read_file", { resource: bad }),
+      ).rejects.toThrow(TypeError);
+    }
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: many.slice(0, 64) });
+    expect((calls.at(-1)!.body as Record<string, unknown>).resource).toHaveLength(64);
+  });
+
   it("sends a client assertion instead of a secret", async () => {
     const { fetch, calls } = mockFetch(() => jsonResponse(tokenResponse(coderJwt)));
     const ob = new AttenuoClient(URL_, { fetch });
@@ -562,6 +586,16 @@ describe("jwks and inspect", () => {
     await expect(
       ob.inspect(coderJwt, { verify: true, issuer: "http://evil" }),
     ).rejects.toBeInstanceOf(VerificationError);
+  });
+
+  it("passes resource and ignoreResources on to verifyToken (ADR-0032)", async () => {
+    const { fetch } = mockFetch(() => jsonResponse(signer.jwks));
+    const ob = new AttenuoClient(URL_, { fetch });
+    const gh = "https://a.example/mcp/github";
+    const bound = await signer.mint({ claims: { aud: ["attenuo", gh] } });
+    await expect(ob.inspect(bound, { verify: true })).rejects.toThrow(/bound to resources/);
+    expect((await ob.inspect(bound, { verify: true, resource: gh })).verified).toBe(true);
+    expect((await ob.inspect(bound, { verify: true, ignoreResources: true })).verified).toBe(true);
   });
 });
 

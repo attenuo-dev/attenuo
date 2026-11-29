@@ -426,6 +426,7 @@ impl PruneOps for SqlitePrune<'_> {
             ("lease_bindings", "id"),
             ("lease_sessions", "chain_id"),
             ("hop_limits", "lease"),
+            ("lease_resources", "id"),
             ("run_labels", "chain_id"),
             ("run_spans", "chain_id"),
         ] {
@@ -895,6 +896,60 @@ impl LeaseRegistry for SqliteLeaseStore {
     fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
         let conn = self.conn.lock()?;
         binding_in(&conn, lease)
+    }
+
+    fn record_resources(&self, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(resources)
+            .map_err(|e| AuditError::Storage(format!("resources: {e}")))?;
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if get_in(&tx, lease)?.is_none() {
+            return Err(AuditError::UnknownLease(lease.0.clone()));
+        }
+        let have: Option<String> = tx
+            .prepare_cached("SELECT resources FROM lease_resources WHERE id = ?1")?
+            .query_row([&lease.0], |row| row.get(0))
+            .optional()?;
+        match have {
+            Some(h) if h == json => {}
+            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+            None => {
+                tx.execute(
+                    "INSERT INTO lease_resources (id, resources) VALUES (?1, ?2)",
+                    params![lease.0, json],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+        let conn = self.conn.lock()?;
+        let have: Option<String> = conn
+            .prepare_cached("SELECT resources FROM lease_resources WHERE id = ?1")?
+            .query_row([&lease.0], |row| row.get(0))
+            .optional()?;
+        match have {
+            None => Ok(Vec::new()),
+            // A row that does not read back as the non-empty list `record_resources` writes
+            // is a fault, never "unbound".
+            Some(h) => match serde_json::from_str::<Vec<String>>(&h) {
+                Ok(list) if !list.is_empty() => Ok(list),
+                Ok(_) => Err(AuditError::Storage(format!(
+                    "lease_resources of {}: an empty list",
+                    lease.0
+                ))),
+                Err(e) => Err(AuditError::Storage(format!(
+                    "lease_resources of {}: {e}",
+                    lease.0
+                ))),
+            },
+        }
     }
 
     fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {

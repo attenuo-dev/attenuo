@@ -20,7 +20,9 @@
 //! ```
 //!
 //! `may_act` is optional: it becomes the child token's RFC 8693 §4.4 `may_act` claim, the
-//! agents allowed to exchange the child next. Actor authentication (`actor_token`, client
+//! agents allowed to exchange the child next. `resource` is optional too: one RFC 8707
+//! resource (a string) or several (an array), the resources to bind the child to
+//! ([`crate::Claims::resources`], ADR-0032); without it the child keeps the parent's. Actor authentication (`actor_token`, client
 //! credentials) is the server's business and not part of this type.
 
 use attenuo_core::{AgentId, CapabilitySet, LeaseId};
@@ -56,6 +58,10 @@ pub struct ExchangeRequest {
     pub ttl_seconds: Option<u64>,
     /// `may_act` for the child token: who may exchange it next.
     pub may_act: Option<MayAct>,
+    /// RFC 8707 `resource`: the resources to bind the child token to (ADR-0032). Empty: the
+    /// parent's. Which values a server accepts is the server's check, made before
+    /// [`ExchangeRequest::execute_with`].
+    pub resources: Vec<String>,
 }
 
 impl ExchangeRequest {
@@ -119,6 +125,7 @@ impl ExchangeRequest {
                 may_act: self.may_act.clone(),
                 not_after,
                 cnf,
+                resources: self.resources.clone(),
             },
         )?;
         Ok(ExchangeResponse::from_issued(&issued, now))
@@ -146,6 +153,27 @@ struct ExchangeRequestWire {
     requested_ttl_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     may_act: Option<MayAct>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
+    resource: Vec<String>,
+}
+
+/// RFC 8707 `resource` in JSON: one string, or an array of strings.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    })
 }
 
 impl From<ExchangeRequest> for ExchangeRequestWire {
@@ -161,6 +189,7 @@ impl From<ExchangeRequest> for ExchangeRequestWire {
             }],
             requested_ttl_seconds: req.ttl_seconds,
             may_act: req.may_act,
+            resource: req.resources,
         }
     }
 }
@@ -220,6 +249,7 @@ impl TryFrom<ExchangeRequestWire> for ExchangeRequest {
             requested,
             ttl_seconds: wire.requested_ttl_seconds,
             may_act: wire.may_act,
+            resources: wire.resource,
         })
     }
 }
@@ -277,9 +307,11 @@ mod tests {
             requested: CapabilitySet::from_iter([Capability::new("github", "read_*")]),
             ttl_seconds: Some(600),
             may_act: Some(MayAct::new(["agent:reviewer"])),
+            resources: vec!["https://a.example/mcp/github".into()],
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["may_act"], json!({"sub": ["agent:reviewer"]}));
+        assert_eq!(v["resource"], json!(["https://a.example/mcp/github"]));
         assert_eq!(v["grant_type"], json!(TOKEN_EXCHANGE_GRANT_TYPE));
         assert_eq!(v["subject_token_type"], json!(JWT_TOKEN_TYPE_URN));
         assert_eq!(
@@ -359,5 +391,38 @@ mod tests {
         assert!(req.requested.is_empty());
         assert_eq!(req.ttl_seconds, None);
         assert_eq!(req.may_act, None);
+        assert!(req.resources.is_empty());
+        assert!(serde_json::to_value(&req)
+            .unwrap()
+            .get("resource")
+            .is_none());
+    }
+
+    /// RFC 8707 `resource` is one string or an array of them; nothing else.
+    #[test]
+    fn resource_is_a_string_or_an_array() {
+        let base = json!({
+            "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
+            "subject_token": "x",
+            "subject_token_type": JWT_TOKEN_TYPE_URN,
+            "actor": "a",
+        });
+        let with = |v: serde_json::Value| {
+            let mut b = base.clone();
+            b["resource"] = v;
+            ExchangeRequest::from_json(b)
+        };
+        assert_eq!(with(json!("https://r")).unwrap().resources, ["https://r"]);
+        assert_eq!(
+            with(json!(["https://r", "https://s"])).unwrap().resources,
+            ["https://r", "https://s"]
+        );
+        assert!(with(json!(null)).unwrap().resources.is_empty());
+        for bad in [json!(3), json!([3]), json!({"r": 1})] {
+            assert!(
+                matches!(with(bad.clone()), Err(ExchangeRequestError::Malformed(_))),
+                "{bad}"
+            );
+        }
     }
 }

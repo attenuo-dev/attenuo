@@ -1167,6 +1167,10 @@ async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> 
         out!("{}", render::render_chain_tree(&c.chain, now))?;
         outln!()?;
         outln!("iss {}   aud {}   jti {}", c.iss, c.aud, c.jti)?;
+        // RFC 8707 (ADR-0032): the MCP endpoints a bound token is accepted at.
+        if !c.resources.is_empty() {
+            outln!("resources {}", c.resources.join(" "))?;
+        }
         if let Some(kids) = render::fmt_kids(decoded.header["kid"].as_str(), Some(&c.ou_kid)) {
             outln!("{kids}")?;
         }

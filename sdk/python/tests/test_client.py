@@ -225,6 +225,36 @@ async def test_exchange_with_actor_token_and_may_act(make: Any) -> None:
         await call(client, "exchange", parent, "coder", "github:read_file", may_act="reviewer")
 
 
+async def test_exchange_with_resource_adr0032(make: Any) -> None:
+    """RFC 8707 ``resource``: none by default, a string is one, a list is sent in order."""
+    s = Signer()
+    parent = s.mint(("planner",))
+    child = s.mint(("planner", "coder"))
+    client, rec = make(lambda r: httpx.Response(200, json=token_response(child)))
+    gh = "https://attenuo.example/mcp/github"
+    files = "https://attenuo.example/mcp/files"
+    await call(client, "exchange", parent, "coder", "github:read_file", client_secret="cs")
+    assert "resource" not in rec.body()
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=gh)
+    assert rec.body()["resource"] == [gh]
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=[gh, files])
+    assert rec.body()["resource"] == [gh, files]
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=[])
+    assert "resource" not in rec.body()
+    # At hop 0 too.
+    await call(
+        client, "exchange", "ID.TOKEN.JWT", "planner", "github:*",
+        client_id="planner", client_secret="sec", resource=gh,
+    )  # fmt: skip
+    assert rec.body()["resource"] == [gh]
+    many = [f"https://r.example/{i}" for i in range(65)]
+    for bad in ("", [gh, ""], [3], many, "https://r.example/" + "a" * 2048):
+        with pytest.raises(ValueError):
+            await call(client, "exchange", parent, "coder", "github:read_file", resource=bad)
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=many[:64])
+    assert len(rec.body()["resource"]) == 64
+
+
 async def test_exchange_with_a_client_assertion(make: Any) -> None:
     s = Signer()
     parent = s.mint(("planner",))
@@ -549,6 +579,13 @@ async def test_inspect_without_and_with_verify(make: Any) -> None:
 
     t = await call(client, "inspect", jwt, verify=True, issuer="http://ob.test")
     assert t.verified
+    # A token bound to resources (ADR-0032) passes only for one of them, or with the opt-out.
+    gh = "https://a.example/mcp/github"
+    bound = s.mint(claims={"aud": ["attenuo", gh]})
+    with pytest.raises(VerificationError, match="bound to resources"):
+        await call(client, "inspect", bound, verify=True)
+    assert (await call(client, "inspect", bound, verify=True, resource=gh)).verified
+    assert (await call(client, "inspect", bound, verify=True, ignore_resources=True)).verified
 
     other = Signer()
     client, _ = make(lambda r: httpx.Response(200, json=other.jwks))

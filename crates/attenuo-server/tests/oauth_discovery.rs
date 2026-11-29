@@ -883,9 +883,11 @@ async fn an_upstream_401_carries_no_challenge_adr0031() {
     s.stop().await;
 }
 
-/// The audience gap of ADR-0031: a token is not bound to one `/mcp/{server}`. A token for
-/// `github` is accepted at `/mcp/files`, where its capabilities allow nothing, so every call
-/// is refused there by policy and the tool list is filtered empty.
+/// A token bound to no resource (the default of ADR-0032, `[token] resource_indicators =
+/// "optional"`): it is not held to one `/mcp/{server}`. A token for `github` is accepted at
+/// `/mcp/files`, where its capabilities allow nothing, so every call is refused there by
+/// policy and the tool list is filtered empty. A bound token is refused there
+/// (`tests/resource_indicators.rs`).
 #[tokio::test]
 async fn a_token_for_one_server_does_nothing_at_another_adr0031() {
     let dir = tempfile::tempdir().unwrap();
