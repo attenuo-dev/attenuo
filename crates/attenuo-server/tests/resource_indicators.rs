@@ -341,6 +341,9 @@ async fn a_bound_token_for_one_server_is_refused_at_another_adr0032() {
     let (status, _, _, list) = s.mcp(reqwest::Method::POST, "github", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert!(list["result"]["tools"].is_array(), "{list}");
+    // The refusals below are attenuo's own: none of them reaches an upstream.
+    let forwarded = s._upstream.recorded_requests().len();
+    assert!(forwarded > 0, "the upstream records what reaches it");
 
     for method in [
         reqwest::Method::POST,
@@ -358,6 +361,7 @@ async fn a_bound_token_for_one_server_is_refused_at_another_adr0032() {
         assert_eq!(record["server"], "files");
         assert_eq!(record["tool"], format!("http.{method}"));
     }
+    assert_eq!(s._upstream.recorded_requests().len(), forwarded);
     s.stop().await;
 }
 
