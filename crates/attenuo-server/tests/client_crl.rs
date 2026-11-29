@@ -1111,6 +1111,26 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
         ..Rules::default()
     };
     let h = Harness::start(&pki.lists(only_root)).await;
+    // The reload answers the warning that the intermediate's certificates are refused, for
+    // each entry.
+    let r = h.reload(&pki.lists(only_root)).await;
+    r.ok("the same lists");
+    let warned: Vec<String> = r.body["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .filter(|w| w.contains("CN=crl test intermediate CA"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(warned.len(), 2, "{}", r.body);
+    for (w, id) in warned.iter().zip(["coder", "reviewer"]) {
+        assert!(w.starts_with(&format!("[[agents]] `{id}`")), "{w}");
+        assert!(
+            w.contains("is refused as client_certificate_revocation_unknown"),
+            "{w}"
+        );
+    }
     // tls_client_crl_missing unset: "refuse".
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
@@ -1128,6 +1148,13 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
         .await;
     r.ok("reload");
     assert_eq!(r.body["agents"]["changed"], json!(["coder", "reviewer"]));
+    assert!(
+        !r.body["warnings"]
+            .to_string()
+            .contains("CN=crl test intermediate CA"),
+        "under allow, the warning is logged only: {}",
+        r.body
+    );
     // Not listed anywhere the server reads: accepted.
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
@@ -1844,12 +1871,34 @@ fn builder_lists(pki: &Pki, extra: &str) -> String {
     )
 }
 
+/// The warnings of refusals through a client-sent intermediate without a CRL, for `client`.
+fn missing_warnings(client: &str) -> Vec<String> {
+    log_lines("TLS client certificate refused: the intermediate CA")
+        .into_iter()
+        .filter(|l| l.contains(" WARN ") && l.contains(&format!("client=\"{client}\"")))
+        .collect()
+}
+
+/// The warnings of acceptances through a client-sent intermediate without a CRL, for
+/// `client`.
+fn unchecked_warnings(client: &str) -> Vec<String> {
+    log_lines("accepted with no revocation check")
+        .into_iter()
+        .filter(|l| l.contains(" WARN ") && l.contains(&format!("client=\"{client}\"")))
+        .collect()
+}
+
 /// The value of the `list="agents"` series of `client_certificate_crl_unchecked_total`.
 fn unchecked_count(h: &Harness) -> u64 {
+    unchecked_count_of(h, "agents")
+}
+
+/// The value of the `list` series of `client_certificate_crl_unchecked_total`.
+fn unchecked_count_of(h: &Harness, list: &str) -> u64 {
     let text = h.state.metrics.render();
-    let line = "attenuo_client_certificate_crl_unchecked_total{list=\"agents\"} ";
+    let line = format!("attenuo_client_certificate_crl_unchecked_total{{list=\"{list}\"}} ");
     text.lines()
-        .find_map(|l| l.strip_prefix(line))
+        .find_map(|l| l.strip_prefix(line.as_str()))
         .unwrap_or_else(|| panic!("no {line}in {text}"))
         .parse()
         .unwrap()
@@ -1887,17 +1936,24 @@ async fn an_intermediate_the_client_sends_is_never_silently_unchecked() {
             .ok("the root's certificate, checked against its CRL");
     }
     assert_eq!(unchecked_count(&h), 0);
+    // The refusal names the intermediate and the fix, at warning level, once for the four
+    // refusals.
+    let refused = missing_warnings("builder");
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    for part in [
+        "issuer=CN=crl test intermediate CA",
+        "issuers_without_crl=1",
+        "add its certificate to tls_client_crl_issuer_pem_path",
+        "tls_client_crl_missing = \"allow\"",
+    ] {
+        assert!(refused[0].contains(part), "{part}: {}", refused[0]);
+    }
 
     // An explicit "allow": accepted, counted, and warned about once per 10 seconds.
     h.reload(&builder_lists(&pki, "tls_client_crl_missing = \"allow\"\n"))
         .await
         .ok("reload with allow");
-    let warnings = || {
-        log_lines("accepted with no revocation check")
-            .into_iter()
-            .filter(|l| l.contains(" WARN ") && l.contains("client=\"builder\""))
-            .collect::<Vec<_>>()
-    };
+    let warnings = || unchecked_warnings("builder");
     for fwd in [false, true] {
         let a = h.exchange(via(fwd, &mid_revoked), "builder").await;
         a.ok("listed in mid.crl, which the entry does not list: accepted under allow");
@@ -1978,6 +2034,105 @@ async fn an_intermediate_the_client_sends_is_never_silently_unchecked() {
         unchecked_count(&h),
         3,
         "nothing unchecked once both CRLs are listed"
+    );
+    h.stop().await;
+}
+
+/// Two intermediates the client sends (root, then `mid`, then `sub` under it), only the root's
+/// CRL listed: both are named, by default in the refusal's warnings and under "allow" in the
+/// acceptance's, one line each; the metric counts the authentication once.
+#[tokio::test]
+async fn every_client_sent_intermediate_without_a_crl_is_named() {
+    capture_logs();
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let sub = pki.mid.intermediate("crl test sub CA");
+    let leaf = pki.leaf(&sub, 300, "maker");
+    assert_eq!(
+        leaf.chain.len(),
+        2,
+        "the leaf is sent with both intermediates"
+    );
+    let lists = |extra: &str| {
+        builder_lists(&pki, extra)
+            .replace("\"builder\"", "\"maker\"")
+            .replace(&spiffe("builder"), &spiffe("maker"))
+    };
+    let h = Harness::start(&lists("")).await;
+    h.exchange(Via::Native(Some(&leaf)), "maker")
+        .await
+        .refused(UNKNOWN, "two intermediates without a CRL");
+    let named = |lines: Vec<String>| {
+        let mut issuers: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                assert!(l.contains("issuers_without_crl=2"), "{l}");
+                l.split("issuer=")
+                    .nth(1)
+                    .unwrap()
+                    .split(" issuers_")
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        issuers.sort();
+        issuers
+    };
+    let both = ["CN=crl test intermediate CA", "CN=crl test sub CA"];
+    assert_eq!(named(missing_warnings("maker")), both);
+    h.reload(&lists("tls_client_crl_missing = \"allow\"\n"))
+        .await
+        .ok("reload with allow");
+    h.exchange(Via::Fwd(Some(&leaf)), "maker")
+        .await
+        .ok("accepted unchecked under allow");
+    assert_eq!(named(unchecked_warnings("maker")), both);
+    assert_eq!(unchecked_count(&h), 1, "one authentication");
+    h.stop().await;
+}
+
+/// A `[[peps]]` entry under "allow" with a client-sent intermediate without a CRL: the PEP's
+/// certificate authenticates it on the AuthZEN route, and the warning and the metric say
+/// `[[peps]]` and `list="peps"`.
+#[tokio::test]
+async fn a_pep_through_an_intermediate_without_a_crl_is_warned_and_counted() {
+    capture_logs();
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let gate = pki.leaf(&pki.mid, MID_OK, "gate");
+    let lists = format!(
+        "{}\n[[peps]]\nid = \"gate\"\ntls_client_ca_pem_path = \"{}\"\n\
+         tls_client_auth_san_uri = \"{}\"\ntls_client_crl_paths = [\"{}\"]\n\
+         tls_client_crl_missing = \"allow\"\n",
+        builder_lists(&pki, ""),
+        pki.path("ca.pem").display(),
+        spiffe("gate"),
+        pki.path("root.crl").display(),
+    );
+    let h = Harness::start(&lists).await;
+    let token = h.root().await;
+    let mut body = evaluation();
+    body["pep_id"] = json!("gate");
+    for via in [Via::Native(Some(&gate)), Via::Fwd(Some(&gate))] {
+        let a = h
+            .send(
+                via,
+                Method::POST,
+                "/access/v1/evaluation",
+                Some(&token),
+                Some(&body),
+            )
+            .await;
+        a.ok("the PEP's certificate, unchecked under allow");
+    }
+    assert_eq!(unchecked_count_of(&h, "peps"), 2);
+    assert_eq!(unchecked_count_of(&h, "agents"), 0);
+    let seen = unchecked_warnings("gate");
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert!(seen[0].contains("list=\"[[peps]]\""), "{}", seen[0]);
+    assert!(
+        seen[0].contains("issuer=CN=crl test intermediate CA"),
+        "{}",
+        seen[0]
     );
     h.stop().await;
 }

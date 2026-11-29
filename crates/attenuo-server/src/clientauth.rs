@@ -454,12 +454,14 @@ pub struct Clients {
 }
 
 /// The limited logs of [`Clients::authenticate_pki`], each at most one line per
-/// [`BOUND_REFUSAL_LOG_SECS`] and key: a CRL refusal by entry id and reason, and a path
-/// through an intermediate without a CRL by entry id and the intermediate's subject.
+/// [`BOUND_REFUSAL_LOG_SECS`] and key: a CRL refusal by entry id and reason; and a path
+/// through an intermediate the client sent without a CRL, accepted (`unchecked`) or refused
+/// (`missing`), by entry id and the intermediate's subject.
 #[derive(Debug, Default)]
 struct PkiLogs {
     refused: KeyedLogLimit<(String, &'static str)>,
     unchecked: KeyedLogLimit<(String, Arc<str>)>,
+    missing: KeyedLogLimit<(String, Arc<str>)>,
 }
 
 /// How often, at most, [`Clients::bound_certificate_refusal`] logs a refusal, in seconds.
@@ -497,26 +499,55 @@ fn admit_slot(last: &mut (Option<i64>, u64), now: i64) -> Option<u64> {
     }
 }
 
-/// Most keys a [`KeyedLogLimit`] holds. A new key past that starts it again empty, so the
-/// map stays small and a key is logged at least once per [`BOUND_REFUSAL_LOG_SECS`].
+/// Most keys a [`KeyedLogLimit`] holds a slot for.
 const LOG_LIMIT_KEYS: usize = 256;
 
-/// A [`LogLimit`] per key.
+/// A [`LogLimit`] per key, for at most [`LOG_LIMIT_KEYS`] keys. When the map is full, the
+/// slots whose window has passed are dropped first; a new key that still finds it full shares
+/// one overflow slot with every other such key. So at most `LOG_LIMIT_KEYS + 1` lines go out
+/// per [`BOUND_REFUSAL_LOG_SECS`], however many keys there are. Lines left out are never lost
+/// from the count: those of a dropped slot move to the overflow slot.
 #[derive(Debug)]
-struct KeyedLogLimit<K>(std::sync::Mutex<HashMap<K, (Option<i64>, u64)>>);
+struct KeyedLogLimit<K>(std::sync::Mutex<KeyedSlots<K>>);
+
+#[derive(Debug)]
+struct KeyedSlots<K> {
+    slots: HashMap<K, (Option<i64>, u64)>,
+    overflow: (Option<i64>, u64),
+}
 
 impl<K> Default for KeyedLogLimit<K> {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(HashMap::new()))
+        Self(std::sync::Mutex::new(KeyedSlots {
+            slots: HashMap::new(),
+            overflow: (None, 0),
+        }))
     }
 }
 
 impl<K: std::hash::Hash + Eq> KeyedLogLimit<K> {
-    /// [`LogLimit::admit`] for `key`.
+    /// [`LogLimit::admit`] for `key`; for a key past the cap, [`LogLimit::admit`] of the shared
+    /// overflow slot (the number is then that of every overflowing key's lines left out).
     fn admit(&self, key: K, now: i64) -> Option<u64> {
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if slots.len() >= LOG_LIMIT_KEYS && !slots.contains_key(&key) {
-            slots.clear();
+        let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let KeyedSlots { slots, overflow } = &mut *s;
+        if let Some(slot) = slots.get_mut(&key) {
+            return admit_slot(slot, now);
+        }
+        if slots.len() >= LOG_LIMIT_KEYS {
+            let live = |at: Option<i64>| {
+                at.is_some_and(|at| now >= at && now - at < BOUND_REFUSAL_LOG_SECS)
+            };
+            slots.retain(|_, (at, left_out)| {
+                let keep = live(*at);
+                if !keep {
+                    overflow.1 += *left_out;
+                }
+                keep
+            });
+            if slots.len() >= LOG_LIMIT_KEYS {
+                return admit_slot(overflow, now);
+            }
         }
         admit_slot(slots.entry(key).or_default(), now)
     }
@@ -1142,6 +1173,7 @@ impl Clients {
                         return Err(crate::client_pki::Refused {
                             reason: "certificate_names_several_clients",
                             names: vec![format!("{} is the name of {:?}", name, self.list[i].id)],
+                            uncovered: Vec::new(),
                         });
                     }
                 }
@@ -1150,8 +1182,8 @@ impl Clients {
         });
         match outcome {
             Ok(accepted) => {
-                if let Some(issuer) = accepted.unchecked {
-                    self.note_unchecked(c, cert, issuer, now);
+                if !accepted.unchecked.is_empty() {
+                    self.note_unchecked(c, cert, &accepted.unchecked, now);
                 }
                 Ok(Authenticated {
                     id: c.id.clone(),
@@ -1165,6 +1197,33 @@ impl Clients {
             // certificate, so the answer tells it nothing about other clients.
             // At most one line per entry and reason per BOUND_REFUSAL_LOG_SECS: a client can
             // repeat a refused request at will.
+            // A client-sent intermediate without a CRL under "refuse": a warning that names it
+            // and says what to do, since the start could not.
+            Err(why) if !why.uncovered.is_empty() => {
+                for issuer in &why.uncovered {
+                    let key = (c.id.clone(), issuer.clone());
+                    let Some(suppressed) = self.pki_logs.missing.admit(key, now.unix_timestamp())
+                    else {
+                        continue;
+                    };
+                    tracing::warn!(
+                        reason = why.reason,
+                        client = ?c.id,
+                        list = self.kind.section(),
+                        issuer = %issuer,
+                        issuers_without_crl = why.uncovered.len(),
+                        x5t_s256 = %cert.x5t_s256(),
+                        source = cert.source().as_str(),
+                        suppressed,
+                        "TLS client certificate refused: the intermediate CA the client sent has \
+                         no CRL in tls_client_crl_paths, and tls_client_crl_missing = \"refuse\" \
+                         (the default). List its CRL and add its certificate to \
+                         tls_client_crl_issuer_pem_path, or set tls_client_crl_missing = \
+                         \"allow\" to accept such certificates with no revocation check"
+                    );
+                }
+                Err(crl_refusal(why.reason))
+            }
             Err(why) if crate::client_crl::revocation_reason(why.reason) => {
                 let key = (c.id.clone(), why.reason);
                 if let Some(suppressed) = self.pki_logs.refused.admit(key, now.unix_timestamp()) {
@@ -1195,26 +1254,34 @@ impl Clients {
         }
     }
 
-    /// A certificate of entry `c` was accepted through `issuer`, an intermediate CA the client
-    /// sent that has no CRL in the entry, under `tls_client_crl_missing = "allow"`: counted in
-    /// `client_certificate_crl_unchecked_total`, and logged at warning level at most once per
-    /// [`BOUND_REFUSAL_LOG_SECS`] for the entry and the issuer.
+    /// A certificate of entry `c` was accepted through `issuers`, intermediate CAs the client
+    /// sent that have no CRL in the entry, under `tls_client_crl_missing = "allow"`: counted
+    /// once in `client_certificate_crl_unchecked_total`, and logged at warning level for each
+    /// issuer, at most once per [`BOUND_REFUSAL_LOG_SECS`] for the entry and that issuer.
+    ///
+    /// Only client authentication counts and warns. The check of a certificate-bound token
+    /// ([`Clients::bound_certificate_refusal`]) runs again on each later use of the token and
+    /// is not counted, so the metric counts authentications, not uses of their tokens.
     fn note_unchecked(
         &self,
         c: &Client,
         cert: &ClientCertificate,
-        issuer: Arc<str>,
+        issuers: &[Arc<str>],
         now: OffsetDateTime,
     ) {
         if let Some(m) = &self.metrics {
             m.client_certificate_crl_unchecked(self.kind == ClientKind::Pep);
         }
-        let key = (c.id.clone(), issuer.clone());
-        if let Some(suppressed) = self.pki_logs.unchecked.admit(key, now.unix_timestamp()) {
+        for issuer in issuers {
+            let key = (c.id.clone(), issuer.clone());
+            let Some(suppressed) = self.pki_logs.unchecked.admit(key, now.unix_timestamp()) else {
+                continue;
+            };
             tracing::warn!(
                 client = ?c.id,
                 list = self.kind.section(),
                 issuer = %issuer,
+                issuers_without_crl = issuers.len(),
                 source = cert.source().as_str(),
                 suppressed,
                 "TLS client certificate accepted with no revocation check: the intermediate CA \
@@ -1816,6 +1883,19 @@ impl ClientRules {
             }
         }
         let mut warnings = Vec::new();
+        for list in [&agent_list, &pep_list] {
+            for c in &list.list {
+                let prefix = format!("{} `{}`", list.kind.section(), shown(&c.id));
+                if let Some(w) = c
+                    .pki
+                    .as_ref()
+                    .and_then(|p| p.crls.as_ref())
+                    .and_then(|s| s.missing_warning(&prefix))
+                {
+                    warnings.push(w);
+                }
+            }
+        }
         for (issuer, client_ids) in &self.idps {
             for agent in agent_list.iter().filter(|a| !client_ids.contains(&a.id)) {
                 warnings.push(format!(
@@ -3258,6 +3338,33 @@ mod tests {
         assert!(presented(&h, None, None, Some("a.b.c"), None).unwrap());
         assert!(presented(&basic("a", "b"), None, None, None, None).unwrap());
         assert!(!presented(&h, None, None, None, None).unwrap());
+    }
+
+    #[test]
+    fn the_keyed_log_limit_stays_bounded_past_its_key_cap() {
+        let limit = KeyedLogLimit::<usize>::default();
+        let keys = LOG_LIMIT_KEYS + 1;
+        // Ten rounds over 257 keys in one window: one line per key that has a slot, and one
+        // shared line for the key past the cap.
+        let mut logged = 0;
+        for _ in 0..10 {
+            for k in 0..keys {
+                logged += usize::from(limit.admit(k, 100).is_some());
+            }
+        }
+        assert_eq!(logged, LOG_LIMIT_KEYS + 1);
+        // Many more keys, still in the window: only the overflow slot, already used.
+        for k in keys..keys * 10 {
+            assert_eq!(limit.admit(k, 105), None);
+        }
+        // The next window: the old slots have run out and make room; what the overflow left
+        // out is counted on its next line, and nothing was cleared in between.
+        assert_eq!(limit.admit(0, 110), Some(9));
+        let mut logged = 0;
+        for k in 1..keys * 10 {
+            logged += usize::from(limit.admit(k, 110).is_some());
+        }
+        assert!(logged <= LOG_LIMIT_KEYS, "{logged}");
     }
 
     #[test]

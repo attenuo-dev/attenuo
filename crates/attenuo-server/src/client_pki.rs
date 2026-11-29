@@ -311,16 +311,22 @@ pub(crate) struct Refused {
     /// The certificate's names of the matched kind, for a name that did not match: written to
     /// the debug log escaped, a few and cut short, since the client chose them.
     pub(crate) names: Vec<String>,
+    /// For a `crl_missing` refusal: the subject names, as text, of the intermediate CAs the
+    /// client sent, in the refused paths, that have no CRL in the entry (at most
+    /// [`MAX_INTERMEDIATES`](crate::client_cert::MAX_INTERMEDIATES) per path). Empty when
+    /// the CA without a CRL is one of the entry's files, or for any other refusal.
+    pub(crate) uncovered: Vec<Arc<str>>,
 }
 
 /// What [`verify_accepted`] tells about an accepted certificate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Accepted {
-    /// Under `tls_client_crl_missing = "allow"`: the subject name, as text
-    /// ([`crate::client_crl::name_text`]), of an intermediate CA that the client sent in the
-    /// accepted path and that has no CRL in the entry, so the certificate it issued was not
-    /// checked for revocation. `None` otherwise.
-    pub(crate) unchecked: Option<Arc<str>>,
+    /// Under `tls_client_crl_missing = "allow"`: the subject names, as text
+    /// ([`crate::client_crl::name_text`]), of each intermediate CA that the client sent in the
+    /// accepted path and that has no CRL in the entry (at most
+    /// [`MAX_INTERMEDIATES`](crate::client_cert::MAX_INTERMEDIATES)), so the certificate each
+    /// issued was not checked for revocation. Empty otherwise.
+    pub(crate) unchecked: Vec<Arc<str>>,
 }
 
 impl Refused {
@@ -328,6 +334,7 @@ impl Refused {
         Self {
             reason,
             names: Vec::new(),
+            uncovered: Vec::new(),
         }
     }
 }
@@ -668,7 +675,15 @@ fn verify_now(
     // no path avoids it. The worst refusal seen is kept for the answer.
     let revocation: std::cell::Cell<Option<Status>> = std::cell::Cell::new(None);
     // The path accepted last is the one rustls-webpki answers with.
-    let unchecked: std::cell::Cell<Option<Arc<str>>> = std::cell::Cell::new(None);
+    let unchecked: std::cell::Cell<Vec<Arc<str>>> = std::cell::Cell::new(Vec::new());
+    // The client-sent intermediates without a CRL of the paths refused as missing.
+    let missing: std::cell::RefCell<Vec<Arc<str>>> = std::cell::RefCell::new(Vec::new());
+    let names_of = |subjects: Vec<&[u8]>| -> Vec<Arc<str>> {
+        subjects
+            .into_iter()
+            .map(|s| Arc::from(crate::client_crl::name_text(s)))
+            .collect()
+    };
     let crl_check = |path: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
         let Some(crls) = &pki.crls else {
             return Ok(());
@@ -676,14 +691,22 @@ fn verify_now(
         let (status, sent_without_crl) = path_status(crls, path, now.unix_timestamp());
         match status {
             Status::Good => {
-                unchecked.set(
-                    sent_without_crl
-                        .filter(|_| crls.missing == crate::config::ClientCrlRule::Allow)
-                        .map(|subject| crate::client_crl::name_text(subject).into()),
-                );
+                unchecked.set(if crls.missing == crate::config::ClientCrlRule::Allow {
+                    names_of(sent_without_crl)
+                } else {
+                    Vec::new()
+                });
                 Ok(())
             }
             bad => {
+                if bad == Status::Missing {
+                    let mut seen = missing.borrow_mut();
+                    for name in names_of(sent_without_crl) {
+                        if !seen.contains(&name) {
+                            seen.push(name);
+                        }
+                    }
+                }
                 revocation.set(Some(revocation.get().map_or(bad, |seen| seen.worst(bad))));
                 Err(if bad == Status::Revoked {
                     webpki::Error::CertRevoked
@@ -710,7 +733,14 @@ fn verify_now(
             // A revocation refusal is told apart only for a certificate that carries the
             // entry's name: one that names another client gets that client's answer.
             Some(status) => match check_name(pki, cert, &ee) {
-                Ok(()) => Refused::because(status.reason()),
+                Ok(()) => Refused {
+                    uncovered: if status == Status::Missing {
+                        missing.take()
+                    } else {
+                        Vec::new()
+                    },
+                    ..Refused::because(status.reason())
+                },
                 Err(r) => r,
             },
             None => Refused::because(path_error(&e)),
@@ -726,17 +756,17 @@ fn verify_now(
 /// that CA's name and key ([`CrlSet::status`]); then the trust anchor itself, when it is not
 /// self-issued and the entry's files hold its issuer, as an intermediate is
 /// ([`CrlSet::anchor_status`], precomputed at load). The worst status of the path, and the
-/// subject name contents of the first intermediate of the path (one the client sent) that has
-/// no CRL in the entry, if any.
+/// subject name contents of each intermediate of the path (all sent by the client) that has
+/// no CRL in the entry, in path order.
 fn path_status<'p>(
     crls: &CrlSet,
     path: &'p webpki::VerifiedPath<'_>,
     now: i64,
-) -> (Status, Option<&'p [u8]>) {
+) -> (Status, Vec<&'p [u8]>) {
     let mids: Vec<&webpki::Cert<'_>> = path.intermediate_certificates().collect();
     let anchor = path.anchor();
     let mut worst = Status::Good;
-    let mut sent_without_crl = None;
+    let mut sent_without_crl = Vec::new();
     let serials =
         std::iter::once(path.end_entity().serial()).chain(mids.iter().map(|c| c.serial()));
     for (i, serial) in serials.enumerate() {
@@ -744,10 +774,10 @@ fn path_status<'p>(
             Some(issuer) => {
                 let spki = issuer.subject_public_key_info();
                 let Some((spki, _)) = expect(spki.as_ref(), SEQUENCE) else {
-                    return (Status::Missing.worst(worst), None);
+                    return (Status::Missing.worst(worst), sent_without_crl);
                 };
-                if sent_without_crl.is_none() && !crls.has_crl(issuer.subject(), spki) {
-                    sent_without_crl = Some(issuer.subject());
+                if !crls.has_crl(issuer.subject(), spki) {
+                    sent_without_crl.push(issuer.subject());
                 }
                 crls.status(issuer.subject(), spki, serial, now)
             }
@@ -808,6 +838,7 @@ fn refused_names(reason: &'static str, names: &[&str]) -> Refused {
             .take(LOGGED_NAMES)
             .map(|n| n.chars().take(LOGGED_NAME_CHARS).collect())
             .collect(),
+        uncovered: Vec::new(),
     }
 }
 
