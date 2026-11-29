@@ -115,7 +115,7 @@ pub(crate) fn parse(obj: &Map<String, Value>, jwk: &Jwk) -> Result<Option<X5c>, 
 
 /// One member of an `x5c`: standard base64 of a DER certificate of at most
 /// [`MAX_X5C_CERT_BYTES`] bytes that rustls-webpki parses.
-fn certificate(item: &Value) -> Result<CertificateDer<'static>, &'static str> {
+pub(crate) fn certificate(item: &Value) -> Result<CertificateDer<'static>, &'static str> {
     let Some(text) = item.as_str() else {
         return Err("is not a string");
     };

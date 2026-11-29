@@ -168,6 +168,8 @@ tls_client_crl_paths = ["/etc/attenuo/agents-ca.crl"]
 tls_client_crl_issuer_pem_path = "/etc/attenuo/agents-intermediates.pem"
 tls_client_crl_stale = "refuse"
 tls_client_crl_missing = "allow"
+tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
 
 [[peps]]
 id = "pep"
@@ -185,6 +187,8 @@ tls_client_crl_paths = ["/etc/attenuo/agents-ca.crl"]
 tls_client_crl_issuer_pem_path = "/etc/attenuo/agents-intermediates.pem"
 tls_client_crl_stale = "refuse"
 tls_client_crl_missing = "allow"
+tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
 
 [[root_grants]]
 issuer = "https://idp.example"

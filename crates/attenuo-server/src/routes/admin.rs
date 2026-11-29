@@ -2161,6 +2161,8 @@ pub async fn reload_agents(
         return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
     }
     crate::client_crl::log_in_force(new.crl_sets());
+    // A SPIFFE bundle in force stays in force across the reload, with its age.
+    new.inherit_bundles(&current);
     let new = Arc::new(new);
     let old = state.clients.swap(Arc::clone(&new));
     let (agents, peps) = old.changes_to(&new);

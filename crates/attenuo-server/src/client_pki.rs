@@ -275,31 +275,56 @@ pub(crate) fn ca_file(pem: &[u8]) -> Result<CaFile, String> {
             sections.len()
         ));
     }
-    let mut anchors = Vec::with_capacity(sections.len());
-    let mut certs = Vec::with_capacity(sections.len());
-    for (i, (_, der)) in sections.into_iter().enumerate() {
+    let ders = sections
+        .into_iter()
+        .map(|(_, der)| CertificateDer::from(der))
+        .collect();
+    ca_roots(ders, hex::encode(Sha256::digest(pem)), "of the file")
+}
+
+/// The trust anchors of CA certificates `ders`, at most [`MAX_CA_CERTS`]: each one must
+/// parse as an X.509 certificate, have `basicConstraints` `CA:TRUE` and be usable as a trust
+/// anchor. `sha256` names the set (the file's digest, or a fetched bundle's); `place` says
+/// where a certificate is in a message ("of the file"). The message of a refusal names the
+/// certificate by its number, never its content.
+pub(crate) fn ca_roots(
+    ders: Vec<CertificateDer<'static>>,
+    sha256: String,
+    place: &str,
+) -> Result<CaFile, String> {
+    if ders.is_empty() {
+        return Err("no CA certificate".into());
+    }
+    if ders.len() > MAX_CA_CERTS {
+        return Err(format!(
+            "{} certificates; at most {MAX_CA_CERTS} are allowed",
+            ders.len()
+        ));
+    }
+    let mut anchors = Vec::with_capacity(ders.len());
+    let mut certs = Vec::with_capacity(ders.len());
+    for (i, der) in ders.into_iter().enumerate() {
         let n = i + 1;
-        let der = CertificateDer::from(der);
         if webpki::EndEntityCert::try_from(&der).is_err() {
             return Err(format!(
-                "certificate {n} of the file cannot be read as an X.509 certificate"
+                "certificate {n} {place} cannot be read as an X.509 certificate"
             ));
         }
         if !is_ca(der.as_ref()) {
             return Err(format!(
-                "certificate {n} of the file is not a CA certificate (basicConstraints CA:TRUE); \
+                "certificate {n} {place} is not a CA certificate (basicConstraints CA:TRUE); \
                  list the CA that issues the client certificates, not a client certificate"
             ));
         }
         let anchor = webpki::anchor_from_trusted_cert(&der)
-            .map_err(|_| format!("certificate {n} of the file cannot be used as a trust anchor"))?;
+            .map_err(|_| format!("certificate {n} {place} cannot be used as a trust anchor"))?;
         anchors.push(anchor.to_owned());
         certs.push(der);
     }
     Ok(CaFile {
         anchors,
         certs,
-        sha256: hex::encode(Sha256::digest(pem)),
+        sha256,
     })
 }
 
@@ -478,7 +503,7 @@ impl PerConnection {
     }
 
     #[cfg(test)]
-    fn cached_answers(&self) -> usize {
+    pub(crate) fn cached_answers(&self) -> usize {
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

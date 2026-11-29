@@ -3,7 +3,8 @@
 //! certificate files and TLS clients of the `[server.tls]` tests (`server_tls.rs`), and
 //! client certificates for the mTLS client authentication tests (`mtls.rs`): self-signed
 //! ones, and ones a CA or an intermediate CA issued, with their JWKs for the `x5c` tests
-//! (`client_jwks_x5c.rs`); and the CRLs of `client_crl.rs`.
+//! (`client_jwks_x5c.rs`); the CRLs of `client_crl.rs`; and a SPIFFE bundle endpoint
+//! (`spiffe_bundle.rs`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -588,6 +589,11 @@ impl TlsKeyServer {
 
     pub fn serve(&self, path: &str, doc: Value) {
         self.docs.lock().unwrap().insert(path.into(), doc);
+    }
+
+    /// Stop serving `path`: it answers 404 from now on.
+    pub fn unserve(&self, path: &str) {
+        self.docs.lock().unwrap().remove(path);
     }
 
     pub fn hits(&self, path: &str) -> usize {
