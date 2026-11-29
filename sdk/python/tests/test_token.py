@@ -92,3 +92,20 @@ def test_verify_key_selection() -> None:
         verify_token(s.mint(header={"kid": "zzz"}), s.jwks)
     with pytest.raises(VerificationError, match="no Ed25519"):
         verify_token(jwt, {"keys": []})
+
+
+def test_verify_a_token_bound_to_resources_adr0032() -> None:
+    """A bound token's ``aud`` is a list: the audience, then its resources, sorted and once
+    each. ``audience`` pins the first member; any other list is refused."""
+    s = Signer()
+    files, gh = "https://a.example/mcp/files", "https://a.example/mcp/github"
+    t = verify_token(s.mint(claims={"aud": ["attenuo", files, gh]}), s.jwks, audience="attenuo")
+    assert t.verified and t.resources == (files, gh)
+    assert verify_token(s.mint(), s.jwks).resources == ()
+    assert decode_token(s.mint(claims={"aud": ["attenuo", gh]})).resources == (gh,)
+    with pytest.raises(VerificationError, match="aud"):
+        verify_token(s.mint(claims={"aud": [gh, "attenuo"]}), s.jwks, audience="attenuo")
+    for bad in ([], ["attenuo", gh, files], ["attenuo", gh, gh], ["attenuo", "attenuo"],
+                ["attenuo", ""], ["attenuo", 3], 3):  # fmt: skip
+        with pytest.raises(VerificationError, match="aud"):
+            verify_token(s.mint(claims={"aud": bad}), s.jwks)

@@ -225,6 +225,33 @@ async def test_exchange_with_actor_token_and_may_act(make: Any) -> None:
         await call(client, "exchange", parent, "coder", "github:read_file", may_act="reviewer")
 
 
+async def test_exchange_with_resource_adr0032(make: Any) -> None:
+    """RFC 8707 ``resource``: none by default, a string is one, a list is sent in order."""
+    s = Signer()
+    parent = s.mint(("planner",))
+    child = s.mint(("planner", "coder"))
+    client, rec = make(lambda r: httpx.Response(200, json=token_response(child)))
+    gh = "https://attenuo.example/mcp/github"
+    files = "https://attenuo.example/mcp/files"
+    await call(client, "exchange", parent, "coder", "github:read_file", client_secret="cs")
+    assert "resource" not in rec.body()
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=gh)
+    assert rec.body()["resource"] == [gh]
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=[gh, files])
+    assert rec.body()["resource"] == [gh, files]
+    await call(client, "exchange", parent, "coder", "github:read_file", resource=[])
+    assert "resource" not in rec.body()
+    # At hop 0 too.
+    await call(
+        client, "exchange", "ID.TOKEN.JWT", "planner", "github:*",
+        client_id="planner", client_secret="sec", resource=gh,
+    )  # fmt: skip
+    assert rec.body()["resource"] == [gh]
+    for bad in ("", [gh, ""], [3]):
+        with pytest.raises(ValueError):
+            await call(client, "exchange", parent, "coder", "github:read_file", resource=bad)
+
+
 async def test_exchange_with_a_client_assertion(make: Any) -> None:
     s = Signer()
     parent = s.mint(("planner",))

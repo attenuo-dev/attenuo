@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import itertools
 import json
 import re
 import time
@@ -158,6 +159,16 @@ class Token:
         jkt = cnf.get("jkt") if isinstance(cnf, dict) else None
         return jkt if isinstance(jkt, str) else None
 
+    @property
+    def resources(self) -> tuple[str, ...]:
+        """The MCP endpoints (RFC 8707 resources) the token is bound to: the members of ``aud``
+        after the audience. Empty for a token bound to none, whose ``aud`` is a string; it is
+        accepted at every endpoint."""
+        aud = self.claims.get("aud")
+        if not isinstance(aud, list):
+            return ()
+        return tuple(r for r in aud[1:] if isinstance(r, str))
+
 
 def decode_token(jwt: str, lease: str | None = None) -> Token:
     """Decode a delegation token. **Nothing is verified**: this is whatever the sender wrote."""
@@ -237,6 +248,20 @@ def _check_ed25519_signature(jwt: str, header: dict[str, Any], jwks: dict[str, A
         raise VerificationError(f"bad JWKS key: {e}") from e
 
 
+def _audience(aud: Any) -> str:
+    """The audience of ``aud``: the string itself, or the first member of a list whose other
+    members are the token's resources (RFC 8707, sorted and once each, as the server writes
+    them). Raises :class:`VerificationError` for anything else."""
+    if isinstance(aud, str):
+        return aud
+    if not isinstance(aud, list) or not aud or not all(isinstance(a, str) and a for a in aud):
+        raise VerificationError("missing aud claim")
+    resources = aud[1:]
+    if aud[0] in resources or any(a >= b for a, b in itertools.pairwise(resources)):
+        raise VerificationError("aud resources are not sorted and unique")
+    return str(aud[0])
+
+
 def verify_token(
     jwt: str,
     jwks: dict[str, Any],
@@ -250,6 +275,8 @@ def verify_token(
     Checks: ``alg`` is ``EdDSA``, the Ed25519 signature (key chosen by ``kid`` when the header
     has one, else the first Ed25519 key), ``typ``, ``exp``, ``iss``/``aud`` (pinned when given,
     otherwise only required to be present), and that ``sub`` and ``act`` agree with ``chain``.
+    A token bound to MCP endpoints has a list ``aud``: the audience first, then its
+    :attr:`Token.resources`; ``audience`` pins the first member.
     The detached ``ou_sig`` over the user block is not checked here; the server checks it on
     every request. Needs the ``verify`` extra (``cryptography``).
     """
@@ -261,11 +288,13 @@ def verify_token(
         raise VerificationError(f"unexpected token type {c.get('typ')!r}")
     if int(c["exp"]) <= (time.time() if now is None else now):
         raise VerificationError("token expired")
-    for claim, want in (("iss", issuer), ("aud", audience)):
-        if not isinstance(c.get(claim), str):
-            raise VerificationError(f"missing {claim} claim")
-        if want is not None and c[claim] != want:
-            raise VerificationError(f"{claim} is {c[claim]!r}, expected {want!r}")
+    if not isinstance(c.get("iss"), str):
+        raise VerificationError("missing iss claim")
+    if issuer is not None and c["iss"] != issuer:
+        raise VerificationError(f"iss is {c['iss']!r}, expected {issuer!r}")
+    aud = _audience(c.get("aud"))
+    if audience is not None and aud != audience:
+        raise VerificationError(f"aud is {aud!r}, expected {audience!r}")
     if c.get("sub") != tok.chain.user.subject:
         raise VerificationError("sub does not match the chain's originating user")
     if _act_agents(c.get("act")) != list(tok.chain.agents):

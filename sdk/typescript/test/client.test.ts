@@ -171,6 +171,27 @@ describe("exchange", () => {
     ).rejects.toThrow(TypeError);
   });
 
+  it("sends RFC 8707 resource only when asked (ADR-0032)", async () => {
+    const { fetch, calls } = mockFetch(() => jsonResponse(tokenResponse(coderJwt)));
+    const ob = new AttenuoClient(URL_, { fetch });
+    const gh = "https://attenuo.example/mcp/github";
+    const files = "https://attenuo.example/mcp/files";
+    await ob.exchange(rootJwt, "coder", "github:read_file", { clientSecret: "s" });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: gh });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: [gh, files] });
+    await ob.exchange(rootJwt, "coder", "github:read_file", { resource: [] });
+    const bodies = calls.map((c) => c.body as Record<string, unknown>);
+    expect(bodies[0]).not.toHaveProperty("resource");
+    expect(bodies[1]!.resource).toEqual([gh]);
+    expect(bodies[2]!.resource).toEqual([gh, files]);
+    expect(bodies[3]).not.toHaveProperty("resource");
+    for (const bad of ["", [gh, ""]]) {
+      await expect(
+        ob.exchange(rootJwt, "coder", "github:read_file", { resource: bad }),
+      ).rejects.toThrow(TypeError);
+    }
+  });
+
   it("sends a client assertion instead of a secret", async () => {
     const { fetch, calls } = mockFetch(() => jsonResponse(tokenResponse(coderJwt)));
     const ob = new AttenuoClient(URL_, { fetch });

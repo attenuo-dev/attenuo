@@ -369,6 +369,20 @@ def json_body(resp: httpx.Response) -> Any:
         raise AttenuoError(f"server sent non-JSON ({resp.status_code}): {resp.text[:200]}") from e
 
 
+def resources_json(resource: str | Iterable[str] | None) -> list[str]:
+    """RFC 8707 ``resource`` as the list ``POST /token`` takes: ``None`` or an empty iterable is
+    none, a string is one. Each must be a non-empty string; the server checks that it is the
+    ``resource`` of an MCP endpoint's protected resource metadata (``<public_url>/mcp/<name>``,
+    exactly)."""
+    if resource is None:
+        return []
+    values = [resource] if isinstance(resource, str) else list(resource)
+    for v in values:
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"resource must be a non-empty string, got {v!r}")
+    return values
+
+
 def exchange_body(
     subject_token: Token | str,
     actor: str,
@@ -381,6 +395,7 @@ def exchange_body(
     may_act: Iterable[str] | None = None,
     client_assertion: str | None = None,
     client_cert: bool = False,
+    resource: str | Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """The ``POST /token`` body. ``client_cert`` is whether the client presents a TLS client
     certificate: then, with no secret, client assertion or actor token, ``client_id`` (the
@@ -389,6 +404,7 @@ def exchange_body(
     with a certificate on the connection it would make the certificate count too."""
     if actor_token is not None and not actor_token.strip():
         raise ValueError("actor_token is empty")
+    resources = resources_json(resource)
     if client_assertion is not None and not client_assertion.strip():
         raise ValueError("client_assertion is empty")
     if client_assertion is not None and client_secret:
@@ -448,6 +464,9 @@ def exchange_body(
         body["actor_token_type"] = TYPE_JWT
     if may_act is not None:
         body["may_act"] = may_act_json(may_act)
+    if resources:
+        # RFC 8707: the MCP endpoints the new token is for (ADR-0032).
+        body["resource"] = resources
     return body
 
 

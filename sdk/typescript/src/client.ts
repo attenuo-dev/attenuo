@@ -251,6 +251,7 @@ export class AttenuoClient {
    * workload-identity JWT (for example a SPIFFE JWT-SVID) from an `[[actor_trust]]` issuer. Each
    * actor token authenticates one request.
    * `mayAct` lists the agents allowed to exchange the new token next (RFC 8693 §4.4).
+   * `resource` (RFC 8707) binds the new token to those MCP endpoints; see `ExchangeOptions`.
    *
    * With a `dpopKey` on the client, the new token is bound to it. When `subjectToken` is bound to
    * another key, the parent's holder must sign off on this delegation (a child of a bound token is

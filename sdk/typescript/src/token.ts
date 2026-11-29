@@ -146,6 +146,17 @@ export class Token {
       ? cnf.jkt
       : undefined;
   }
+
+  /**
+   * The MCP endpoints (RFC 8707 resources) the token is bound to: the members of `aud` after the
+   * audience. Empty for a token bound to none, whose `aud` is a string; it is accepted at every
+   * endpoint.
+   */
+  get resources(): string[] {
+    const aud = this.claims.aud;
+    if (!Array.isArray(aud)) return [];
+    return aud.slice(1).filter((r): r is string => typeof r === "string");
+  }
 }
 
 /** The JWT of a `Token` or a string, trimmed. */
@@ -211,7 +222,9 @@ export interface VerifyOptions {
  * Checks: `alg` is `EdDSA`, the Ed25519 signature (key chosen by `kid` when the header has one,
  * else the first Ed25519 key), `typ`, `exp`, `iss`/`aud` (pinned when given, otherwise only
  * required to be present), and that `sub` and `act` agree with `chain`. The detached `ou_sig`
- * over the user block is not checked here; the server checks it on every request.
+ * over the user block is not checked here; the server checks it on every request. A token bound
+ * to MCP endpoints has an array `aud`: the audience first, then its `Token.resources`;
+ * `audience` pins the first member.
  */
 /**
  * Check that `alg` is `EdDSA` and the Ed25519 signature of `jwt` verifies under the JWKS key its
@@ -254,6 +267,24 @@ export async function checkEd25519Signature(
   if (!ok) throw new VerificationError("signature does not match the server's key");
 }
 
+/**
+ * The audience of `aud`: the string itself, or the first member of an array whose other members
+ * are the token's resources (RFC 8707, sorted and once each, as the server writes them; they are
+ * ASCII URLs, so code-unit order is byte order). Throws `VerificationError` for an array that is
+ * not that, and returns undefined for anything else.
+ */
+function audienceOf(aud: unknown): unknown {
+  if (!Array.isArray(aud)) return aud;
+  if (aud.length === 0 || !aud.every((a) => typeof a === "string" && a !== "")) {
+    throw new VerificationError("missing aud claim");
+  }
+  const [first, ...resources] = aud as string[];
+  if (resources.includes(first!) || resources.some((r, i) => i > 0 && resources[i - 1]! >= r)) {
+    throw new VerificationError("aud resources are not sorted and unique");
+  }
+  return first;
+}
+
 export async function verifyToken(
   jwt: string,
   jwks: Jwks,
@@ -268,11 +299,10 @@ export async function verifyToken(
   }
   if (Number(c.exp) <= (opts.now ?? Date.now() / 1000))
     throw new VerificationError("token expired");
-  for (const [claim, want] of [
-    ["iss", opts.issuer],
-    ["aud", opts.audience],
+  for (const [claim, got, want] of [
+    ["iss", c.iss, opts.issuer],
+    ["aud", audienceOf(c.aud), opts.audience],
   ] as const) {
-    const got = c[claim];
     if (typeof got !== "string") throw new VerificationError(`missing ${claim} claim`);
     if (want !== undefined && got !== want) {
       throw new VerificationError(

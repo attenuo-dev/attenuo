@@ -132,6 +132,7 @@ class Client:
         subject_dpop_key: DpopKey | dict[str, Any] | None = None,
         subject_token_dpop: str | None = None,
         client_assertion: str | None = None,
+        resource: str | Iterable[str] | None = None,
     ) -> Token:
         """RFC 8693 token exchange: trade ``subject_token`` for a narrower token held by ``actor``.
 
@@ -159,6 +160,11 @@ class Client:
         covers the waits (at most the server's ``client_assertion_max_lifetime_seconds``, 300 by
         default). Treat an assertion as spent after any other answer.
         ``may_act`` lists the agents allowed to exchange the new token next (RFC 8693 §4.4).
+        ``resource`` (a string or several, RFC 8707) binds the new token to those MCP endpoints:
+        each is the ``resource`` of an endpoint's protected resource metadata,
+        ``<public_url>/mcp/<server>`` exactly, and the token is then refused at any other
+        endpoint. Without it a hop-0 token is bound to none, and a child keeps its parent's.
+        A child may name fewer of its parent's resources, never another one.
 
         With a ``dpop_key`` on the client, the new token is bound to it. When ``subject_token`` is
         bound to another key, the parent's holder must sign off on this delegation (a child of a
@@ -182,6 +188,7 @@ class Client:
             may_act=may_act,
             client_assertion=client_assertion,
             client_cert=self._client_cert,
+            resource=resource,
         )
         resp = self._post(
             "/token",
@@ -683,6 +690,7 @@ class AsyncClient:
         subject_dpop_key: DpopKey | dict[str, Any] | None = None,
         subject_token_dpop: str | None = None,
         client_assertion: str | None = None,
+        resource: str | Iterable[str] | None = None,
     ) -> Token:
         body = w.exchange_body(
             subject_token,
@@ -696,6 +704,7 @@ class AsyncClient:
             may_act=may_act,
             client_assertion=client_assertion,
             client_cert=self._client_cert,
+            resource=resource,
         )
         resp = await self._post(
             "/token",

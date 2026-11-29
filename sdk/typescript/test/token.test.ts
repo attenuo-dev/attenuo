@@ -98,6 +98,34 @@ describe("verifyToken", () => {
     ).rejects.toThrow(/act/);
   });
 
+  it("reads an aud array: the audience, then the resources (ADR-0032)", async () => {
+    const files = "https://a.example/mcp/files";
+    const gh = "https://a.example/mcp/github";
+    const bound = await signer.mint({ claims: { aud: ["attenuo", files, gh] } });
+    const tok = await verifyToken(bound, signer.jwks, { audience: "attenuo" });
+    expect(tok.verified).toBe(true);
+    expect(tok.resources).toEqual([files, gh]);
+    expect((await verifyToken(await signer.mint(), signer.jwks)).resources).toEqual([]);
+    await expect(
+      verifyToken(await signer.mint({ claims: { aud: [gh, "attenuo"] } }), signer.jwks, {
+        audience: "attenuo",
+      }),
+    ).rejects.toThrow(/aud/);
+    for (const bad of [
+      [],
+      ["attenuo", gh, files],
+      ["attenuo", gh, gh],
+      ["attenuo", "attenuo"],
+      ["attenuo", ""],
+      ["attenuo", 3],
+      3,
+    ]) {
+      await expect(
+        verifyToken(await signer.mint({ claims: { aud: bad } }), signer.jwks),
+      ).rejects.toThrow(/aud/);
+    }
+  });
+
   it("uses an injected clock", async () => {
     const jwt = await signer.mint();
     const far = Date.now() / 1000 + 10_000;
