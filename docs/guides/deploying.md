@@ -9,7 +9,7 @@ attenuo is pre-alpha. Do not treat this guide as a statement that it is ready fo
 - **One node.** There is no clustering, no replication and no leader election. One server process owns one SQLite file, and the server enforces it: a second server on the same file refuses to start (see [One process per file](#one-process-per-file)).
 - **SQLite only.** The audit log and the lease registry live in the same SQLite file, in WAL mode. Store calls run on the blocking pool, and audit appends go through one writer thread that commits whatever is queued in one transaction (group commit). On a shared 4-core development container a file-backed server handled about 3,000 to 4,500 calls per second at one hop (memory: about 5,000 to 6,600); see [design/performance.md](../design/performance.md) for the method and the caveats.
 - **No high availability.** If the process is down, every call through the proxy fails. That is by design: attenuo fails closed. Do not start a second replica against the same file, or against a copy. Against a copy, each process keeps its own idea of which leases are revoked and how much of a run limit is spent. Against the same file, the lease registry and the counters are shared, but the state that makes a credential single use, the locks that serialise a run's budgeted decisions and a user's decisions under a per-user window, and the loaded policy set live in each process, so a credential can be redeemed once per replica and a reload reaches one replica only. Per-user windows (`context.usage.user_window`) are therefore a single-replica guarantee: against a copy each replica keeps its own windows, so a user gets the cap once per replica, and against the same file two replicas can each pass a call the window should have stopped. A window that guards money should also run at `[audit] durability = "full"`: at `"normal"` a power failure can drop the newest commits, and a lost window charge can be spent again in the same window (a call that also charges a `sum` limit already commits with a full sync). The inventory is in [multi-replica readiness](../design/multi-replica.md) (proposed).
-- **No TLS.** The server speaks plain HTTP. Terminate TLS in front of it.
+- **TLS on the main listener only, and off by default.** The server speaks plain HTTP unless you set `[server.tls]`. Most setups still end TLS in a reverse proxy in front of it. The admin, console and metrics listeners always speak plain HTTP. See [TLS in attenuo itself](#tls-in-attenuo-itself).
 - **Static admin tokens.** Each operator can have a token of its own with a role (`[[admin.operators]]`, [ADR-0016](../decisions/0016-admin-operators.md)): `viewer`, `operator` (also revokes and decides approvals) or `admin`. There is no login, no expiry and no rotation short of editing the config and restarting. Admin actions (lease revocations, policy reloads, refunds, development root mints, operator approvals) are recorded in the audit log under the operator, `urn:attenuo:admin:<name>`, or `urn:attenuo:admin` for the single `[admin] token`; the `urn:attenuo:` prefix is reserved, so no identity provider can issue such a subject.
 - **Metrics on a side listener only.** `GET /metrics` (Prometheus text) is served on its own loopback listener when you enable it, with no authentication. See [What to monitor](#what-to-monitor).
 - **Manual key rotation with no overlap.** See [Key rotation](#key-rotation).
@@ -26,7 +26,7 @@ Go through this before pointing anything real at the server.
 - [ ] Every agent that receives a token is an `[[agents]]` entry with its own secret or, to keep no shared secret on the server, its own public key (`jwks`, or `jwks_url` for keys the agent publishes itself, [`private_key_jwt`](identity-providers.md#a-key-instead-of-a-secret)): token exchanges authenticate as their `actor` (`[token] require_actor_auth`, on by default).
 - [ ] `[policy] unknown_tools` is `deny` (the default) or `sensitive`, not `allow`.
 - [ ] `/admin/*` is not reachable from the networks agents live on: `[admin] listen` gives it a port of its own. See [Network exposure](#network-exposure).
-- [ ] TLS terminates in front of attenuo, and agents reach it over HTTPS only. `[server] public_url` is the proxy's `https://` URL, and agents, the CLI and the SDKs are given that URL itself: they follow no redirect, so a URL that redirects is an error ([TLS and a reverse proxy](#tls-and-a-reverse-proxy)). A plain `http://` `public_url` on a host that is not loopback refuses to start unless `[server] allow_insecure_http = true`, which you should not need.
+- [ ] Agents reach attenuo over HTTPS only. TLS ends in a reverse proxy in front of it, or in attenuo itself with `[server.tls]` ([TLS in attenuo itself](#tls-in-attenuo-itself)). `[server] public_url` is the `https://` URL agents use, and agents, the CLI and the SDKs are given that URL itself: they follow no redirect, so a URL that redirects is an error ([TLS and a reverse proxy](#tls-and-a-reverse-proxy)). A plain `http://` `public_url` on a host that is not loopback refuses to start unless `[server] allow_insecure_http = true`, which you should not need.
 - [ ] Every `[[idps]]`, `[[actor_trust]]`, `[[agents]]` and `[[peps]]` key URL (`jwks_url`, `spiffe_bundle_url`, or the IdP `issuer` used for discovery) is the final `https://` URL. Plain `http://` is accepted only on loopback, and redirects are not followed, so a key URL that redirects fails every ID or actor token it should verify. Its certificate chains to a root built into attenuo (the web PKI) or, for a private CA, to a CA in that entry's `ca_pem_path` ([private CAs for key URLs](identity-providers.md#private-cas-for-key-urls)).
 - [ ] `[issuer] private_key_pem_path` is set, the file is mode 0600, owned by the service user, and backed up somewhere safe. Without the setting the server makes a new key at every start and every token dies on restart.
 - [ ] `[audit] sqlite_path` is a real path on durable storage. The default is `:memory:`, which loses the audit log and every lease on exit. The server logs a warning when it is in memory.
@@ -40,7 +40,7 @@ Go through this before pointing anything real at the server.
 
 ## Network exposure
 
-The default bind is `127.0.0.1:8080`. Keep it that way and put a reverse proxy in front, unless you have a reason not to.
+The default bind is `127.0.0.1:8080`. Keep it that way and put a reverse proxy in front, unless you have a reason not to. Without a proxy, set `[server.tls]` before you bind off loopback ([TLS in attenuo itself](#tls-in-attenuo-itself)).
 
 The routes fall into three groups:
 
@@ -98,13 +98,265 @@ For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy
 
 attenuo builds the AuthZEN discovery document from `[server] public_url`, which is required whenever `listen` is not a loopback address, so a forged `Host` header cannot put another host's URLs into a document a shared cache might keep. Only on a loopback listener without `public_url` does it fall back to `Host`, and then it accepts only `localhost`, `127.0.0.1` or `[::1]` (with an optional port) and answers 400 `invalid_host` to anything else. It does not use `X-Forwarded-*` headers.
 
+### TLS in attenuo itself
+
+A reverse proxy is still the usual setup. If you have none, the main listener (`[server] listen`) can speak TLS itself:
+
+```toml
+[server]
+listen = "0.0.0.0:8443"
+public_url = "https://attenuo.example.com:8443"
+
+[admin]
+# Off loopback the admin API needs a listener of its own (see above). It stays plain HTTP.
+listen = "127.0.0.1:9102"
+
+[server.tls]
+# The server certificate first, then any intermediate certificates.
+cert_pem_path = "/etc/attenuo/tls/server.crt"
+# One private key: PKCS#8, SEC1 or PKCS#1, not encrypted. ECDSA P-256 is the cheapest to
+# serve. Mode 0600 owned by the server's user, or 0640 owned by root with the server's group.
+key_pem_path = "/etc/attenuo/tls/server.key"
+```
+
+What it does:
+
+- It speaks TLS 1.3 only. A client that only speaks TLS 1.2 cannot connect.
+- It offers HTTP/1.1 only (ALPN `http/1.1`). There is no HTTP/2.
+- It keeps no sessions. Every connection makes a full handshake.
+- It asks for no client certificate, unless you set `client_certificates = "optional"` (below).
+- The handshake must finish within `[limits] header_read_timeout_seconds`. A peer that connects and sends nothing is dropped then. The request headers get the same timeout again after the handshake.
+- A plain-HTTP request to this port fails its handshake, and the server goes on. Each failed handshake is counted in `tls_handshake_failures_total{reason}`. The server logs one at debug at most every 10 seconds, with the number it did not log.
+- The startup line `attenuo server listening` says `tls=true`.
+
+What it needs:
+
+- `[server] public_url` must be set and must start with `https://`. `[server] allow_insecure_http` is refused.
+- The key must belong to the first certificate in `cert_pem_path`.
+- Keep the private key out of `cert_pem_path`, unless both keys name the same file. An encrypted key is refused in either file.
+- The key file must be owned by the server's user or by root. It must give others no access, and its group at most read, and that only when root owns it. See [The key file's mode](#the-key-files-mode).
+
+The server reads both files at start. At start it does not check the certificate's dates: an expired certificate is served until clients refuse it. Watch `tls_certificate_not_after_timestamp_seconds` ([what to monitor](#what-to-monitor)).
+
+#### Renewing the certificate
+
+A renewed certificate needs no restart:
+
+1. Write the new certificate chain and key over the files `cert_pem_path` and `key_pem_path` name. Write each one to a temporary file in the same directory, then rename it into place, so a reload never reads half a file. Keep the key file's owner and mode.
+2. Run `attenuo admin tls reload` (`POST /admin/tls/reload`, role `admin`). It prints the SHA-256 of the certificate before and after, and the new dates.
+3. If it is refused, the old certificate is still in force. The error says what is wrong (`tls_key_mismatch`, `tls_certificate_expired`, ...). Fix the files and run it again.
+
+New connections get the new certificate. Open connections keep the old one until they close. A reload reads the same paths: to use other paths, change the config and restart. A reload makes the startup checks, and also refuses a certificate that has expired, is not valid yet or is a CA, and a chain of more than 10 certificates or 64 KiB. Startup logs a warning for a CA certificate or an over-long chain, and starts. It changes no other TLS setting, and it does not touch client certificates or tokens bound to them. With several replicas, run it against each one. A renewal tool can run step 2 from its hook (certbot `--deploy-hook`, for example). See [TLS certificate reload](../reference/http-api.md#tls-certificate-reload).
+
+#### Client certificates
+
+With `client_certificates = "optional"` in `[server.tls]`, agents and PEPs can authenticate with a TLS client certificate instead of a secret or a key: a self-signed one pinned by its thumbprint (RFC 8705 `self_signed_tls_client_auth`), or one a CA issued, such as a SPIFFE X.509-SVID (`tls_client_auth`). [Identity providers](identity-providers.md#tls-client-certificates) shows how to set up both.
+
+- "Optional" means the server asks every client for a certificate and never requires one. A client without a certificate connects as before.
+- The handshake only proves that the client holds the certificate's private key. It does not check a chain, an issuer or the dates. Each request then decides, against the lists in force, whether the certificate authenticates the client its `client_id` (or `pep_id`) names. So `attenuo admin agent reload` also applies to connections that are already open.
+- The default is `"off"`: the server asks for nothing. A `tls_client_cert_sha256` or `tls_client_ca_pem_path` on an entry refuses to start unless the listener asks for certificates.
+- With a CA, attenuo reads the CA file at start and at every `attenuo admin agent reload`. When SPIRE (or your CA) rotates its CA certificates, write the new bundle to the file and reload.
+- **A proxy that ends TLS hides the certificate.** On this listener attenuo never reads `Client-Cert`, `X-Forwarded-Client-Cert` or any other header for it. Clients must reach attenuo's own TLS listener: directly, or through a load balancer or ingress that passes TCP through (layer 4, TLS pass-through). Or let the proxy forward the certificate to a listener of its own: see [forwarded client certificates](#forwarded-client-certificates).
+- There is no OCSP check. An entry with a CA can list CRL files, read at start and at every reload ([CRL files](../reference/config.md#crl-files)). Tokens are bound to the certificate only with `[token] tls_client_certificate_bound_access_tokens`.
+- A certificate on the connection makes a `client_id` (or `pep_id`) a client credential. So under `[token] actor_auth = "actor_token"`, a request that sends `client_id` over a connection with any certificate is refused with `client_auth_not_accepted`. Under `"either"`, a request that sends an actor token and `client_id` is refused with `client_authentication_failed` when the certificate is not pinned for that id. A client that uses an actor token should leave `client_id` out, or not present a certificate.
+
+Only the main listener speaks TLS. `[admin] listen`, `[admin_ui]` and `[metrics]` stay plain HTTP. Keep them on loopback or a private network, and reach them over an SSH tunnel.
+
+No `[server.tls]` key can be set from an environment variable, also when the file has the section. Every TLS setting, `client_certificates` included, is in the config file. See [ADR-0018](../decisions/0018-native-tls-listener.md) for the decision and what is not done yet.
+
+Embedders: `attenuo_server::run` and `serve` speak TLS. `attenuo_server::serve_until` never does. A router built from a config with `[server.tls]` answers `500` to every request that did not come over TLS, so it is not served in cleartext by mistake.
+
+#### Health checks, the image and the CLI
+
+With `[server.tls]` the main listener answers no plain HTTP, so every check of it must change.
+
+- **Probes and health checks** must use `https://`. A checker that verifies the certificate must use a name that is in the certificate, and must trust its CA. Kubernetes `httpGet` probes with `scheme: HTTPS` do not verify the certificate, so they work with any certificate.
+- **The image's built-in `HEALTHCHECK` fails.** It runs `attenuo --server http://127.0.0.1:8080 health`, which is plain HTTP. Turn it off or replace it. With `docker run`, pass `--no-healthcheck`, or `--health-cmd` with your own check. In a compose file, set `healthcheck: { disable: true }`, or your own `test`. A replacement inside the container can only use the CLI (the image has no `curl`). See the next point for the command.
+- **The `attenuo` CLI needs the CA for a private certificate.** By default it trusts the public web PKI roots built into it, so with a certificate from a public CA, give it the `https://` name in the certificate and nothing else. With a certificate from a private CA, give it that CA's certificate with `--tls-ca-cert` or `ATTENUO_TLS_CA_CERT`. It then trusts only that file for `--server`, `--admin-server` and a `--jwks` URL, not the public roots. For a JWKS on a host with a public certificate, save it to a file and pass `approval verify --jwks <file>`. The name in `--server` must still be one of the certificate's names. For a check inside the container, put `127.0.0.1` in the certificate's names, or map the certificate's name to `127.0.0.1` with `--add-host` (compose: `extra_hosts`).
+
+  A self-signed server certificate also works as its own `--tls-ca-cert`, but only if it is not a CA certificate. A plain `openssl req -x509` makes a CA certificate (`CA:TRUE`), and the CLI refuses it as a server certificate (`CaUsedAsEndEntity`). Add the `basicConstraints` line, and the names the CLI will use:
+
+  ```sh
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout server.key -out server.crt -days 90 -subj "/CN=attenuo" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "subjectAltName=DNS:attenuo.example.com,IP:127.0.0.1"
+  chmod 600 server.key
+  attenuo --server https://127.0.0.1:8443 --tls-ca-cert server.crt health
+  ```
+
+  A health check override for the `[server.tls]` example above (port 8443), with the CA mounted next to the server's own files and the same timeout as the image's own check:
+
+  ```sh
+  docker run --health-cmd \
+    'attenuo --server https://127.0.0.1:8443 --tls-ca-cert /etc/attenuo/tls/ca.pem health --timeout 3' ...
+  ```
+
+  In a compose file: `healthcheck: { test: ["CMD", "attenuo", "--server", "https://127.0.0.1:8443", "--tls-ca-cert", "/etc/attenuo/tls/ca.pem", "health", "--timeout", "3"] }`. The CA file holds no secret: it is the public certificate of the CA. Admin commands also work when the server has `[admin] listen`: the CLI sends every `/admin/*` request to `--admin-server` (`ATTENUO_ADMIN_SERVER`), and that listener stays plain HTTP. An agent pinned by a client certificate passes it with `--tls-client-cert` and `--tls-client-key` ([TLS client certificates](identity-providers.md#tls-client-certificates)). If the CLI goes through an `https://` proxy (`HTTPS_PROXY=https://...`), the proxy's own certificate must also chain to `--tls-ca-cert`. The Python and TypeScript SDKs take the CA as `tls_ca_cert` and `tlsCaCert`, and trust only it for the attenuo server. Unlike the CLI, Python reaches an `https://` proxy with httpx's default roots and without the client certificate, and the TypeScript options use no proxy.
+- **The Helm chart does not support `[server.tls]`.** Its startup, liveness and readiness probes use plain HTTP on the `http` port, so the pod fails its startup probe and is restarted. Use TLS at an ingress or gateway with the chart, as it documents.
+
+#### The key file's mode
+
+On Unix the server checks the key file's owner and mode, as read from the open file. It follows PostgreSQL's rule for `ssl_key_file`:
+
+- The file must be owned by the user the server runs as (its effective uid) or by root. Any other owner is refused.
+- Others may never have any access.
+- The group may never write or execute.
+- If root owns the file, the group may read it: mode `0640` or `0440` at most.
+- If the server's user owns it, the group gets nothing: mode `0600` or `0400` at most.
+
+The server refuses any other file and says which rule failed. The image runs as uid `10001`.
+
+- **A file on the host**: `chown 10001 server.key && chmod 600 server.key`. Or let root own it with the server's group: `chown root:attenuo server.key && chmod 640 server.key`. A bind mount keeps that mode and owner.
+- **Docker Swarm secrets**: set `mode: 0400` and `uid: "10001"` in the service's `secrets` entry. A Compose file outside Swarm mounts the host file as it is, so set the mode on the host.
+- **Kubernetes Secrets**: set `defaultMode: 0440` on the volume (or `mode` on the item) and `fsGroup` to the server's group in the pod's `securityContext` (the image's group is `10001`). Kubernetes normally makes the Secret's files owned by root with the `fsGroup` group, so the server reads the key through its group, and the rule above accepts it. This was not tested here. Do not use `defaultMode: 0400` without `fsGroup` for a non-root server: the root-owned file is then unreadable.
+
+#### What TLS costs
+
+- Each new connection costs the server CPU: a key exchange and a signature. RSA keys cost much more than ECDSA. Use an ECDSA P-256 key.
+- There is no session resumption, so every new connection pays the full handshake. Clients that keep connections alive pay it once.
+- There is no cap on concurrent connections or handshakes, as on the plain listener. The `[limits]` in-flight cap counts requests, not connections, so it does not bound handshakes.
+- A connection can be held for up to twice `header_read_timeout_seconds` before it sends a request: once for the handshake, once for the headers.
+- With `client_certificates = "optional"`, a client can send up to 64 KiB of certificate data in its handshake (the largest handshake message rustls takes). The server keeps it for as long as the connection is open, whether or not the certificate authenticates anyone.
+
+So a flood of new connections can still use up CPU and file descriptors. A front proxy or a connection limit at the network level is still the defence against that.
+
+### Forwarded client certificates
+
+When TLS ends at a reverse proxy, attenuo never sees the client's certificate. `[server.forwarded_client_cert]` lets the proxy pass it on in the RFC 9440 headers `Client-Cert` (the client's certificate) and `Client-Cert-Chain` (its intermediates), to a listener that does nothing else.
+
+**Read this first.** attenuo cannot check these headers. Whoever can send `Client-Cert` to the forwarding listener can claim any certificate, and so be any agent or PEP that authenticates with one. attenuo does not see the handshake either: it trusts the proxy to have checked that the client holds the certificate's key. Use the native listener (`[server.tls] client_certificates = "optional"`, above) when clients can reach attenuo directly or through a TCP pass-through. Use forwarding only when TLS must end at the proxy.
+
+```toml
+[server]
+listen = "127.0.0.1:8080"
+public_url = "https://attenuo.example.com"
+
+[server.forwarded_client_cert]
+# Plain HTTP. Bind it where only the proxy can reach it.
+listen = "127.0.0.1:8444"
+# The proxy's own addresses. Required. Nothing wider than /8 (IPv6: /32).
+trusted_peers = ["127.0.0.1/32"]
+```
+
+The fences:
+
+- **A listener of its own.** The headers are read on `listen` only. It serves only these routes: `POST /token`, `POST /token/renew`, `POST /access/v1/evaluation`, `POST /access/v1/evaluations`, `POST /access/v1/search/action`, `/mcp/{server}`, `/approvals/{id}`, `GET /.well-known/jwks.json`, `GET /.well-known/authzen-configuration`, `GET /healthz` and `GET /readyz`. Every other path, `/admin/*` and `/ext-authz/v1/mcp/{server}` included, answers there as an unknown path (`404`). The console and metrics are never there. Point the proxy's backend at it.
+- **Listed peers only.** A connection whose TCP peer address is not in `trusted_peers` gets `403 forwarded_peer_not_trusted` for every request, before routing, and is closed. `X-Forwarded-For` and similar headers are not read for this.
+- **Refused everywhere else.** While the section is set, a request with either header on the main, admin, console or metrics listener is refused with `400 client_cert_header_not_accepted` and logged at warn. A client that tries to claim a certificate there, or a proxy pointed at the wrong port, shows up at once. Without the section the headers are ignored, as before.
+- **One source per listener.** The forwarding listener never speaks TLS; the TLS listener never reads the headers. You may set both `[server.tls]` and this section: each request has one possible source.
+- **Strict headers.** One `Client-Cert` line with one `:base64:` item, an optional `Client-Cert-Chain` line with at most 4 items, standard base64, at most 16 KiB per certificate. Anything else is `400 client_cert_header_malformed`, an empty `Client-Cert:` too: a proxy must leave the header out for a client without a certificate, or every such request is refused.
+- **The same checks.** The certificate is checked exactly as one from attenuo's own handshake: `tls_client_cert_sha256` or `tls_client_ca_pem_path` on the entry, the same one answer for every refusal. Audit records say `"source": "forwarded"`.
+- **Not from the environment.** No key of the section can be set by an `ATTENUO__...` variable. `listen` and `trusted_peers` are read at start only; changing them needs a restart.
+
+**The proxy MUST** run in HTTP mode, remove every `Client-Cert` and `Client-Cert-Chain` header the client sent, and set them only from its own TLS handshake, only when the client presented a certificate. A proxy that passes on the client's copy lets anyone be anyone, and attenuo cannot tell. A proxy in TCP mode (layer 4) that ends TLS passes the client's bytes as they are, headers included: then **every client can claim any certificate**. The same is true when the lines that remove the headers are left out or do not run. attenuo cannot detect either mistake without a shared secret between the proxy and attenuo, which this design avoids: it would be one more secret to provision, rotate and leak, which is what certificates were meant to remove. A fixed marker header would not do, since a client of a TCP-mode proxy can send it too.
+
+**What a reachable forwarding listener means.** Every process that can open a connection from a listed address can claim any certificate. With `127.0.0.1/32` that is every process on the host, not only the proxy. So run attenuo and the proxy where nothing else runs, or bind the listener to an address only the proxy reaches (a private interface, or the pod network of a sidecar proxy), and list only the proxy's address. A compromised proxy is a compromise of every certificate client.
+
+Other things change behind a proxy:
+
+- **Rate limits.** On the forwarding listener every client has the proxy's address, and attenuo cannot tell them apart. There `[limits] token_unauthenticated_requests_per_minute` counts the `/token` requests that authenticate nobody in one bucket per proxy address, as when the proxy pointed at the main listener (apart from that address's bucket on the other listeners). Once the bucket is over its limit, every `/token` request is refused with `429` before any work, except one that carries a forwarded certificate and a client id and no other credential (no secret, no client assertion, no Basic credentials, no actor token): it runs, and gets `429` afterwards if the certificate authenticated nobody. So guessing secrets through the proxy is limited, with or without a made-up certificate; a made-up certificate earns nothing; and a flood of failing requests does not lock out agents that authenticate by certificate. The cost: agents that authenticate by secret behind the proxy share that one bucket, as before this listener existed, and over the limit each request with a certificate costs one client authentication (a pin compare, or a CA check, which the shared cache below answers again for a known certificate). **Still limit `/token` per client address at the proxy**; the recipe below does. On every other listener the limit is per peer address, whatever certificate a request carries.
+- **CA check cost.** The CA check for `tls_client_ca_pem_path` keeps its answers per certificate and intermediates, shared by the requests that forward exactly the same bytes (at most 256 certificates, the oldest dropped first), with the same rules as the native listener's per-connection cache.
+- `[server] public_url` must be the proxy's `https://` URL.
+- **ext_authz.** With the section set, a gateway that calls `/ext-authz/v1/mcp/{server}` on the main listener and copies the agent's `Client-Cert` header into its check request gets `400 client_cert_header_not_accepted`. Do not forward that header in the check (in agentgateway, leave it out of `includeRequestHeaders`). `/ext-authz/...` is not served on the forwarding listener.
+
+#### HAProxy
+
+The recipe is [`deploy/haproxy/forwarded-client-cert.cfg`](https://github.com/attenuo-dev/attenuo/blob/main/deploy/haproxy/forwarded-client-cert.cfg). Use it as it is and set its four environment variables. It is shown here in full; a test checks that this copy and the file are the same.
+
+```haproxy
+# HAProxy in front of attenuo's [server.forwarded_client_cert] listener: HAProxy ends TLS,
+# asks each client for a certificate, and forwards the one from its handshake in the RFC 9440
+# Client-Cert header. See docs/guides/deploying.md, "Forwarded client certificates".
+#
+# Use this file as it is and set these environment variables (HAProxy reads them in the
+# quoted strings below):
+#
+#   ATTENUO_PROXY_BIND   where clients connect, for example :443
+#   ATTENUO_PROXY_PEM    the proxy's own certificate and private key, in one PEM file
+#   ATTENUO_CLIENT_CA    a PEM file of CA certificates: HAProxy names them to clients when it
+#                        asks for a certificate. It accepts any certificate; attenuo decides
+#                        whether it authenticates anyone.
+#   ATTENUO_FORWARDING   attenuo's [server.forwarded_client_cert] listen address, for example
+#                        127.0.0.1:8444
+#
+# Check it before use:  haproxy -c -f forwarded-client-cert.cfg
+# A warning that "http-request" rules are ignored means the lines that remove the client's
+# own Client-Cert headers are not running: then every client can claim any certificate.
+
+global
+    log stderr format short local0 info
+    # No TLS session cache: a resumed session keeps the client certificate of the first
+    # handshake without a new proof of the key. attenuo's own listener does not resume
+    # sessions either. (no-tls-tickets on the bind line below turns off the other way.)
+    tune.ssl.cachesize 0
+
+defaults
+    # HTTP mode is required. In TCP mode HAProxy passes the client's bytes as they are,
+    # Client-Cert headers included, and ignores every http-request line below.
+    mode http
+    log global
+    option httplog
+    timeout connect 5s
+    timeout client 30s
+    timeout server 30s
+    timeout http-request 10s
+
+frontend attenuo_tls
+    mode http
+    # Ask for a client certificate and require none. The handshake proves that the client
+    # holds the certificate's key; attenuo checks the certificate itself.
+    bind "${ATTENUO_PROXY_BIND}" ssl crt "${ATTENUO_PROXY_PEM}" alpn h2,http/1.1 verify optional ca-file "${ATTENUO_CLIENT_CA}" ca-ignore-err all crt-ignore-err all no-tls-tickets
+    # Required: remove every copy of both headers the client sent itself.
+    http-request del-header Client-Cert
+    http-request del-header Client-Cert-Chain
+    # Set Client-Cert from this connection's handshake, only when the client sent a
+    # certificate. A client without one gets no Client-Cert at all: attenuo refuses an empty
+    # one (400). HAProxy cannot send the intermediates as an RFC 9440 list, so no
+    # Client-Cert-Chain is set: put the issuing CA itself in the agent's CA file.
+    http-request set-header Client-Cert :%[ssl_c_der,base64]: if { ssl_c_used } { ssl_c_der -m found }
+    # attenuo sees every client behind this proxy as one address, so limit /token per client
+    # address here: at most 300 requests a minute, then 429. An IPv6 client counts by its
+    # /64, as attenuo counts IPv6 peers. Raise it for many agents behind one NAT address.
+    stick-table type ipv6 size 100k expire 60s store http_req_rate(60s)
+    http-request track-sc0 src,ipmask(32,64) if { path /token }
+    http-request deny deny_status 429 if { path /token } { sc_http_req_rate(0) gt 300 }
+    default_backend attenuo_forwarding
+
+backend attenuo_forwarding
+    mode http
+    server attenuo "${ATTENUO_FORWARDING}"
+```
+
+Before you send traffic through it:
+
+1. Run `haproxy -c -f forwarded-client-cert.cfg` with the variables set. It must say `Configuration file is valid` with no warning that `'http-request' rules [are] ignored`. That warning means HAProxy is in TCP mode and the lines that remove the client's headers are not running: every client can then claim any certificate.
+2. **Required check.** From a client with no certificate, send a forged header through the proxy and expect `401` with `"code": "client_auth_missing"`, never a token:
+
+   ```sh
+   curl -s https://attenuo.example.com/token -H 'Content-Type: application/json' \
+     -H "Client-Cert: :$(openssl x509 -in coder.crt -outform DER | base64 -w0):" \
+     -d '{"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange","subject_token":"<a token>","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","actor":"coder","client_id":"coder"}'
+   ```
+
+Notes:
+
+- `verify optional` with `ca-ignore-err all crt-ignore-err all` passes on any certificate whose key the client proved, as attenuo's own listener does. attenuo then checks the pin, or the chain and name. To let only certificates from your CA through the proxy, use `verify optional ca-file <your CA>` without the two `ignore-err` options, and add `{ ssl_c_verify 0 }` to the condition; then pinned self-signed certificates do not pass. This variant was not run here.
+- **TLS session resumption.** HAProxy resumes TLS sessions by default (a session cache and TLS tickets), and a resumed session keeps the first handshake's client certificate without a new proof of the key, for as long as the session or ticket lives. attenuo's own listener does not resume sessions. The recipe turns resumption off, for the same behaviour: `tune.ssl.cachesize 0` in `global` and `no-tls-tickets` on the `bind` line (checked with HAProxy 2.8.30: with both, a second connection with the first one's session is a new handshake over TLS 1.2 and 1.3; without them, it is resumed and HAProxy forwards the first certificate).
+- **Per-address limit.** The recipe answers `/token` with `429` after 300 requests a minute from one client address (a stick table; an IPv6 client counts by its /64), since attenuo sees only the proxy's address. It counts every `/token` request, those of agents that authenticate too, and refused requests keep counting, so a client that keeps retrying stays refused until it slows down. Raise it for busy agents or many agents behind one address.
+- HAProxy cannot send the chain as an RFC 9440 list (`ssl_c_chain_der` is one blob), so it sends no `Client-Cert-Chain`. For a certificate from an intermediate CA, put the intermediate CA's certificate in the entry's `tls_client_ca_pem_path`. With only the root there, the check fails (`chain_invalid` in the debug log).
+- HAProxy's request buffer (`tune.bufsize`, 16 KiB by default) holds the whole request head, so it bounds the size of the client certificate it can forward. A certificate of a few KiB fits; raise `tune.bufsize` in `global` for larger ones.
+- **What was run.** `scripts/haproxy-forwarded-smoke.sh` (not part of CI) runs the file above as it is, with HAProxy 2.8.30 (Ubuntu 24.04) and `attenuo-server`, on 127.0.0.1, over HTTP/1.1 and over HTTP/2 to HAProxy. On 2026-11-24: `haproxy -c` valid with no warning; a pinned self-signed certificate and a certificate from an intermediate CA got tokens; a stranger's certificate with coder's id got `401 client_authentication_failed`; forged `Client-Cert` and `Client-Cert-Chain` headers from a client without a certificate got `401 client_auth_missing`, and from a client with the stranger's certificate `401 client_authentication_failed`; a forged, malformed `Client-Cert-Chain` next to a good certificate was removed (`200`); a direct request from `127.0.0.2` to the forwarding listener got `403`; the header on the main listener got `400`; no TLS 1.2 or 1.3 session was resumed; the 301st `/token` request of a minute from one address got HAProxy's `429`; the log named `client_cert_source="forwarded"`.
+
+nginx exposes the certificate as URL-encoded PEM (`$ssl_client_escaped_cert`), not as an RFC 9440 byte sequence, and cannot make one without a script module. Envoy's default header is its own `x-forwarded-client-cert`, which attenuo does not read. Neither was tested here. [ADR-0021](../decisions/0021-forwarded-client-certificates.md) has the decision.
+
 ## Load limits
 
 attenuo is an inline, fail-closed decision point: when it is down or swamped, every agent's calls fail. Denial of service is still outside the [threat model](../spec/threat-model.md), but `[limits]` ([reference](../reference/config.md#limits)) gives one process some basic protection, all of it in-process and per server (one replica):
 
 - **In-flight cap.** `max_in_flight` (default 1024) requests are handled at once on the main listener; the next gets `503` `overloaded` with `Retry-After: 1` at once instead of waiting in a queue. `/healthz` and `/readyz` are never refused, so a busy server is not restarted for being busy. A streamed MCP answer stops counting once its headers are sent. The admin listener (`[admin] listen`) is not counted, which keeps revocation reachable while the main listener sheds.
 - **Deadlines.** Headers must arrive within `header_read_timeout_seconds` (30), which also closes idle kept-alive connections; bodies within `request_body_timeout_seconds` (30, else `408`); every answer except `/mcp/{server}` and `/admin/*` within `request_timeout_seconds` (60, else `503`). The proxy keeps its own upstream deadlines (`[proxy] upstream_connect_timeout_seconds`, `upstream_response_timeout_seconds`), and its streams stay open for as long as their leases are live.
-- **Rate limits, off by default.** `mcp_requests_per_minute` per run, `authzen_search_requests_per_minute` (AuthZEN action search) per run, `token_requests_per_minute` per authenticated agent and `token_unauthenticated_requests_per_minute` per peer address. Over the limit: `429` with `Retry-After`. Start at a few times the busiest legitimate rate, watch `requests_rate_limited_total`, and keep the per-peer limit off behind a reverse proxy, where every caller shares the proxy's address.
+- **Rate limits, off by default.** `mcp_requests_per_minute` per run, `authzen_search_requests_per_minute` (AuthZEN action search) per run, `token_requests_per_minute` per authenticated agent and `token_unauthenticated_requests_per_minute` per peer address. Over the limit: `429` with `Retry-After`. Start at a few times the busiest legitimate rate, watch `requests_rate_limited_total`, and keep the per-peer limit off behind a reverse proxy, where every caller shares the proxy's address (the [forwarding listener](#forwarded-client-certificates) has its own rule for this).
 - **Set `authzen_search_requests_per_minute` when agents can reach `/access/v1/search/action`.** The caller of a search chooses the arguments, so without a limit a run can try argument values against your policy as fast as the server answers. Each search writes one `search` audit record, so you can see it happen, but nothing stops it ([action search](../reference/authzen.md#action-search), SR-117). The limit counts per run (also for a PEP sending an unsigned chain), after authentication; evaluations are not counted by it. Set it, as the others, at a few times the busiest legitimate run's search rate; a run that meets it shows in `requests_rate_limited_total{limit="authzen_search"}`.
 
 Your reverse proxy or load balancer is still the place for connection limits per client address and for limits across replicas; attenuo does not read `X-Forwarded-For`.
@@ -299,7 +551,17 @@ By default no row of the audit log is ever deleted. To keep the file bounded, pr
 2. **Plan.** `attenuo audit prune --before 2026-08-01T00:00:00Z --dry-run` prints the boundary the server would use (the newest checkpoint older than that time that no live run points into and that the sink has delivered), how many entries it removes, and which guard limited it. It changes nothing.
 3. **Prune.** `attenuo audit prune --before 2026-08-01T00:00:00Z --archive /mnt/archive/attenuo-0001.jsonl` exports the entries to the archive (mode 0600 on Unix), verifies it with the issuer's keys (pass `--jwks <file>` to use keys you hold yourself rather than the server's), and only then asks the server to prune, with the archive's SHA-256 signed into the anchor. Nothing on the server changes before that last request, so a failure or crash before it leaves the log as it was. If the request itself fails, the archive is kept, and `attenuo audit prune --archive /mnt/archive/attenuo-0001.jsonl --reuse-archive` sends it again. The rows are then deleted in the background, in batches of `batch_rows`; reads start after the boundary at once.
 4. **Keep the archive off the host.** After the prune, the archive is the only copy of those entries. Copy it to storage that whoever holds this host cannot change (an Object Lock bucket, a separate machine), and keep every archive: the next prune's archive starts where this one ends. `attenuo audit verify --file attenuo-0001.jsonl --file attenuo-0002.jsonl --file retained.jsonl --checkpoints shipped.jsonl` checks them, with an export taken now, as one log, and prints `from genesis` when the first file starts at seq 1. Each pair must link by hash; the later file's header anchor, if present, must name the earlier file's end. Use the JWKS you saved yourself (`--jwks`): keys fetched from the server only show that the files are consistent with what the server publishes now.
-5. **The file does not shrink.** SQLite keeps the freed pages and reuses them for new entries, so after a prune the file stays the same size and stops growing until the freed space is used up. `audit_db_free_bytes` shows how much is free. The server never runs `VACUUM`; to give the space back to the disk, stop the server and run `sqlite3 attenuo.sqlite VACUUM` yourself (it rewrites the whole file and needs about as much free space again; not tested here).
+5. **The file does not shrink by itself.** SQLite keeps the freed pages and reuses them for new entries, so after a prune the file stays the same size and stops growing until the freed space is used up. `audit_db_free_bytes` shows how much is free. The server never shrinks the file. To give the space back to the disk, compact it offline:
+   1. Stop the server.
+   2. Back up the file: copy `attenuo.sqlite` and its `-wal` and `-shm` files, if there are any, while nothing runs.
+   3. Run `attenuo audit compact --db /var/lib/attenuo/attenuo.sqlite --dry-run`. It runs the checks and prints how much would be freed and how much free space it needs. Then run it again without `--dry-run`. Use the same attenuo version as the server.
+   4. Start the server, and run `attenuo audit verify`.
+
+   [`audit compact`](../reference/cli.md#audit-compact---db-path) runs SQLite's `VACUUM` on the file and then empties the WAL, so the file gets smaller. It refuses (exit 2) when the file is in use, when it is not in WAL mode, when `PRAGMA integrity_check` is not `ok`, when the schema version is not the one this attenuo reads, when the hash chain does not verify, or when there is not enough free space. After `VACUUM` it checks that the schema version, the entry count, the chain head, the prune marker, the newest anchor and every row of every table are what they were. If anything differs, or a step after `VACUUM` fails so the file cannot be checked, it exits 3: do not start the server on that file, restore the backup. A refusal or a dry run leaves the database and its WAL byte for byte as they were; it may create `attenuo.sqlite.lock` and write its pid there, as the server does. It writes no audit entry, since it changes no row.
+
+   Free space: `VACUUM` writes a copy of the live data (the file less its free pages) into SQLite's temporary directory (`SQLITE_TMPDIR`, else `TMPDIR`, else `/var/tmp`, `/usr/tmp` or `/tmp`) and once more into the WAL next to the file. The command asks for that much on each filesystem, plus 2% and 16 MiB, and twice that when both are on one filesystem.
+
+   "In use" means one of two locks. The server holds `attenuo.sqlite.lock` for as long as it runs, busy or idle. SQLite's own lock covers other programs: in WAL mode, which the server always leaves the file in, a connection that has read the file holds a shared lock until it closes, so a `sqlite3` shell or a backup tool with the file open is seen too. Not seen: a connection that was opened but has not read anything yet, and one opened with SQLite's `nolock=1` or `immutable=1`, which take no locks. The command always refuses a file on a network filesystem, where neither lock can be trusted, even when the server's config sets `allow_network_filesystem = true`. When it cannot tell the filesystem type, it goes ahead, as the server does.
 
 Never delete rows by hand: a log whose first entries are gone without a valid anchor fails `audit verify` at its first entry, as a truncated log does.
 
@@ -484,7 +746,7 @@ helm install attenuo deploy/helm/attenuo -n attenuo \
 
 What you give it:
 
-- `publicUrl` (required): the `https://` URL agents use. attenuo has no TLS of its own, so terminate TLS at an ingress or gateway (`ingress.enabled`, or your own). An `http://` URL is refused unless `allowInsecureHttp=true`.
+- `publicUrl` (required): the `https://` URL agents use. The chart does not turn on attenuo's own TLS (`[server.tls]`), so terminate TLS at an ingress or gateway (`ingress.enabled`, or your own). An `http://` URL is refused unless `allowInsecureHttp=true`.
 - `config` (required): your `attenuo.toml`, stored in a Secret. Leave out `[server] listen` and `public_url`, `[admin] listen`, `[policy] policies_path`, `[audit] sqlite_path` and `[issuer] private_key_pem_path`: the chart sets them through `ATTENUO__...` environment overrides, which win over the file. `existingConfigSecret` names a Secret you manage instead.
 - `policy` (required): your Cedar file, stored in a ConfigMap (`existingPolicyConfigMap` for your own).
 - `adminToken.existingSecret`: the Secret with the admin bearer. Do not put the token in `config`.
@@ -503,7 +765,7 @@ What the chart decides, and why:
 
 `metrics.enabled=true` opens the metrics listener on port 9100 in the pod and adds a ClusterIP Service of its own (`attenuo-metrics`) for a scraper inside the cluster. It is never added to the main Service, which may be a LoadBalancer. Metrics have no authentication, so restrict the port with a NetworkPolicy.
 
-Tested by `scripts/helm-smoke.sh` (the CI job `helm chart`): template checks for the defaults, every optional part and every value the chart refuses, then an install into a kind cluster with the published 0.1.0 image, where a token is minted and exchanged, one call is allowed and one denied through the proxy, the pod is deleted and the new pod still verifies the old token and the audit chain, and a changed config rolls the pod. The cluster test runs the published image, not a server built from the same commit. Not tested: a cloud provider's cluster, an ingress controller, and upgrades between chart versions.
+Tested by `scripts/helm-smoke.sh` (the CI job `helm chart`): template checks for the defaults, every optional part and every value the chart refuses, then an install into a kind cluster with the published image (the chart's `appVersion`), where a token is minted and exchanged, one call is allowed and one denied through the proxy, the pod is deleted and the new pod still verifies the old token and the audit chain, and a changed config rolls the pod. The cluster test runs the published image, not a server built from the same commit. Not tested: a cloud provider's cluster, an ingress controller, and upgrades between chart versions.
 
 ## Health and readiness
 
@@ -543,6 +805,7 @@ listen = "127.0.0.1:9100"
 | `audit_db_size_bytes`, `audit_db_free_bytes`, `audit_pruned_entries_total` | The database file's size and the part of it on SQLite's free list, as a trend, and the entries prunes of the log (`[audit.retention]`) have deleted. |
 | `audit_auto_prune_runs_total`, `audit_auto_prune_last_run_timestamp_seconds`, `audit_prune_last_timestamp_seconds` | With `prune = "auto"`: alert on any `outcome="failed"`, and on a last run or a last prune older than you expect (see [Pruning on a timer](#pruning-on-a-timer)). |
 | `approval_notify_dropped_total`, `approval_notify_outbox_rows` | `[approvals.notify]` notices given up, and notices stored but not yet delivered. The outbox count staying up means the receiver is down; the notices survive a restart. |
+| `tls_certificate_not_after_timestamp_seconds`, `tls_certificate_reloads_total{result}`, `tls_handshake_failures_total{reason}` | With `[server.tls]`: when the certificate in force expires (alert well before), reloads that were refused (`result="failed"`), and failed handshakes. A rise in `reason="peer_alert"` after a renewal means clients do not trust the new certificate. |
 | `lease_notify_dropped_total`, `lease_notify_outbox_rows` | The same for `[leases.notify]` revocation notices. A dropped one costs only time: the PEP still learns of the revocation when it next asks. |
 
 Alert on any increase of `audit_append_errors_total`, on a rising share of `reason="lease_expired"`, on `audit_sink_dropped_total` and on `readyz` returning 503. Example Prometheus rules for the newer series; tune the thresholds to your traffic:

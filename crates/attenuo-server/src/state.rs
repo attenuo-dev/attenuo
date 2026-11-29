@@ -101,6 +101,9 @@ pub struct AppState {
     pub require_actor_auth: bool,
     /// `[token] actor_auth`.
     pub actor_auth: ActorAuth,
+    /// `[token] tls_client_certificate_bound_access_tokens`: bind tokens issued to agents that
+    /// authenticated with a TLS client certificate to it (`crate::cert_binding`).
+    pub cert_bound_tokens: bool,
     /// Issuers of actor tokens (`[[actor_trust]]`).
     pub actor_trust: ActorTrustRegistry,
     /// `[authzen] allow_unsigned_chain`.
@@ -144,6 +147,14 @@ pub struct AppState {
     pub trace: Option<Arc<crate::telemetry::ServerTrace>>,
     /// `[limits]`: the in-flight cap, the deadlines and the rate limits ([`crate::limits`]).
     pub(crate) limits: Arc<crate::limits::Limits>,
+    /// `[server.tls]`: the TLS configuration of the main listener, read at startup and swapped
+    /// by `POST /admin/tls/reload` ([`crate::tls`]); `None` for plain HTTP. [`crate::run`]
+    /// serves `[server] listen` with it.
+    pub(crate) main_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
+    /// when the section is absent. [`crate::run`] serves its listener, and every router
+    /// refuses the `Client-Cert` headers anywhere else.
+    pub(crate) forwarded: Option<crate::forwarded::Settings>,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -184,7 +195,16 @@ impl AppState {
             tracing::warn!("{warning}");
         }
         config.server.check_public_url()?;
+        // Read once, here: a file that cannot be used stops the server before anything starts.
+        let main_tls = config
+            .server
+            .tls
+            .as_ref()
+            .map(crate::tls::ServerTls::load)
+            .transpose()?
+            .map(Arc::new);
         config.admin.check_listen(config.server.listen)?;
+        let forwarded = crate::forwarded::Settings::from_config(config)?;
         config
             .dev
             .check(config.admin.api_listen(config.server.listen))?;
@@ -208,6 +228,9 @@ impl AppState {
         config.check_retention()?;
         config.token.check_dpop()?;
         config.token.check_client_assertion()?;
+        config
+            .token
+            .check_certificate_binding(config.server.takes_client_certificates())?;
         config.approvals.check()?;
         if let Some(n) = &config.leases.notify {
             n.validate()?;
@@ -249,6 +272,9 @@ impl AppState {
         let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
 
         let metrics = Metrics::new();
+        if let Some(tls) = &main_tls {
+            metrics.tls_certificate_not_after(tls.current().not_after_unix());
+        }
         let metrics_for_limits = metrics.clone();
         let checkpoint_sink = match &config.audit.sink {
             Some(cfg) => {
@@ -351,7 +377,9 @@ impl AppState {
         }
         // `[[agents]]` and `[[peps]]`, with the check `POST /admin/agents/reload` makes too.
         let client_rules = ClientRules::from_config(config);
-        let (clients, warnings) = client_rules.check(&config.agents, &config.peps)?;
+        let (clients, warnings) =
+            client_rules.check(&config.agents, &config.peps, clock.now_utc())?;
+        crate::client_crl::log_in_force(clients.crl_sets());
         for warning in warnings {
             tracing::warn!("{warning}");
         }
@@ -420,6 +448,7 @@ impl AppState {
             authzen_diagnostics: config.authzen.diagnostics,
             require_actor_auth: config.token.require_actor_auth,
             actor_auth,
+            cert_bound_tokens: config.token.tls_client_certificate_bound_access_tokens,
             actor_trust,
             public_url: config.server.public_url.clone(),
             lease_interval: lease_interval(config)?,
@@ -439,6 +468,8 @@ impl AppState {
                 &config.limits,
                 metrics_for_limits,
             )),
+            main_tls,
+            forwarded,
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),

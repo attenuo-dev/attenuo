@@ -254,6 +254,14 @@ pub struct TokenSection {
     /// 60, the default `clock_skew_seconds` of `[[idps]]` and `[[actor_trust]]`; at most 600.
     #[serde(default = "default_clock_skew")]
     pub client_assertion_clock_skew_seconds: u64,
+    /// Certificate-bound access tokens (RFC 8705 §3): bind a token that `POST /token` issues to
+    /// an agent that authenticated with its TLS client certificate to that certificate
+    /// (`cnf.x5t#S256`). Default `false`. Needs `[server.tls] client_certificates =
+    /// "optional"` or `[server.forwarded_client_cert]`, and does not go with `dpop =
+    /// "required"`. Tokens already bound to a certificate need it whatever this says. See
+    /// `crate::cert_binding`.
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: bool,
 }
 
 /// Default for `[token] dpop_max_age_seconds`.
@@ -290,6 +298,7 @@ impl Default for TokenSection {
             dpop_nonce: DpopNonceMode::default(),
             client_assertion_max_lifetime_seconds: DEFAULT_CLIENT_ASSERTION_MAX_LIFETIME_SECONDS,
             client_assertion_clock_skew_seconds: default_clock_skew(),
+            tls_client_certificate_bound_access_tokens: false,
         }
     }
 }
@@ -323,6 +332,36 @@ impl TokenSection {
         }
         if self.dpop_replay_capacity == 0 {
             anyhow::bail!("[token] dpop_replay_capacity must be at least 1");
+        }
+        Ok(())
+    }
+
+    /// Startup check of `tls_client_certificate_bound_access_tokens` against the rest of the
+    /// config: `takes_client_certificates` is [`ServerSection::takes_client_certificates`].
+    ///
+    /// # Errors
+    ///
+    /// When it is on and no listener takes client certificates (the setting could never bind
+    /// a token), or when it is on with `dpop = "required"` (an agent that authenticates with
+    /// its certificate could then get no token: a DPoP proof would bind it a second time).
+    pub fn check_certificate_binding(&self, takes_client_certificates: bool) -> anyhow::Result<()> {
+        if !self.tls_client_certificate_bound_access_tokens {
+            return Ok(());
+        }
+        if !takes_client_certificates {
+            anyhow::bail!(
+                "[token] tls_client_certificate_bound_access_tokens = true needs a listener that \
+                 takes client certificates: [server.tls] client_certificates = \"optional\" or \
+                 [server.forwarded_client_cert]"
+            );
+        }
+        if self.dpop == DpopMode::Required {
+            anyhow::bail!(
+                "[token] tls_client_certificate_bound_access_tokens = true does not go with \
+                 dpop = \"required\": \"required\" means every token is bound to a DPoP key, \
+                 and a token holds one binding only, so a certificate-bound token would break \
+                 that rule"
+            );
         }
         Ok(())
     }
@@ -507,13 +546,98 @@ pub struct ServerSection {
     /// (with an optional port) is accepted.
     #[serde(default)]
     pub public_url: Option<String>,
-    /// Accept an `http://` `public_url` whose host is not a loopback name. Default `false`: the
-    /// server has no TLS of its own, so such a URL means tokens and admin bearers cross the
-    /// network in cleartext, and the server refuses to start (S-9). Terminate TLS at a reverse
-    /// proxy and set an `https://` `public_url` instead. Set this only when the plain-HTTP hop
-    /// is on a network you trust; a warning is still logged at startup.
+    /// Accept an `http://` `public_url` whose host is not a loopback name. Default `false`:
+    /// such a URL means tokens and admin bearers cross the network in cleartext, and the server
+    /// refuses to start (S-9). Terminate TLS at a reverse proxy, or turn on `[server.tls]`, and
+    /// set an `https://` `public_url` instead. Set this only when the plain-HTTP hop is on a
+    /// network you trust; a warning is still logged at startup. Refused together with
+    /// `[server.tls]`, where the listener speaks no plain HTTP.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// `[server.tls]`: serve `listen` over TLS with this certificate and key. Unset by default:
+    /// the main listener speaks plain HTTP. The admin, admin console and metrics listeners
+    /// always speak plain HTTP.
+    #[serde(default)]
+    pub tls: Option<ServerTlsSection>,
+    /// `[server.forwarded_client_cert]`: a listener of its own that takes TLS client
+    /// certificates a trusted reverse proxy forwards in the RFC 9440 `Client-Cert` and
+    /// `Client-Cert-Chain` headers. Unset by default: the headers are never read.
+    #[serde(default)]
+    pub forwarded_client_cert: Option<ForwardedClientCertSection>,
+}
+
+/// `[server.forwarded_client_cert]`: where the forwarding listener binds and which proxies may
+/// connect to it ([ADR-0021](../../docs/decisions/0021-forwarded-client-certificates.md)).
+///
+/// The listener speaks plain HTTP (the proxy ended TLS) and serves the routes of the main
+/// listener except `/admin/*`. It reads `Client-Cert` and `Client-Cert-Chain` only from
+/// connections whose TCP peer is in `trusted_peers`; every other peer gets `403`. With this
+/// section set, any other listener refuses a request with either header (`400`). Read at
+/// startup only, never from environment overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardedClientCertSection {
+    /// Address to bind. Required. Not the address of `[server] listen`, `[admin] listen`, the
+    /// console or the metrics listener.
+    pub listen: SocketAddr,
+    /// The proxy's IP addresses or CIDRs (`127.0.0.1`, `10.0.3.0/24`, `fd00::/64`). Required,
+    /// not empty, at most 64 entries, none wider than `/8`, no unspecified address.
+    pub trusted_peers: Vec<String>,
+}
+
+/// `[server.tls]`: the certificate and private key of the main listener (`[server] listen`).
+///
+/// The files are read at startup, and again by `POST /admin/tls/reload` from the same paths
+/// (`tls.rs`); a path change takes a restart. The listener
+/// speaks TLS 1.3 only, offers ALPN `http/1.1` and keeps no sessions for resumption
+/// (`tls.rs`). It asks for a client certificate only with `client_certificates = "optional"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTlsSection {
+    /// PEM file with the server certificate first, then any intermediate certificates.
+    pub cert_pem_path: PathBuf,
+    /// PEM file with the one private key of the certificate (PKCS#8, SEC1 or PKCS#1, not
+    /// encrypted). On Unix, PostgreSQL's `ssl_key_file` rule: owned by the server's effective user or
+    /// root, no access for others, no group write or execute, and group read only when root
+    /// owns the file.
+    pub key_pem_path: PathBuf,
+    /// Whether the listener asks clients for a certificate, for RFC 8705
+    /// `self_signed_tls_client_auth` (`[[agents]]` and `[[peps]]` `tls_client_cert_sha256`)
+    /// and `tls_client_auth` (`tls_client_ca_pem_path`).
+    /// `"off"` (the default): no certificate is asked for. `"optional"`: one is asked for and
+    /// never required, so clients without one connect as before.
+    #[serde(default)]
+    pub client_certificates: ClientCertificates,
+}
+
+/// `[server.tls] client_certificates`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCertificates {
+    /// The listener asks for no client certificate.
+    #[default]
+    Off,
+    /// The listener asks for a client certificate and accepts a connection without one. A
+    /// certificate whose handshake signature verifies is taken to the request; whether it
+    /// authenticates anyone is decided there, against `tls_client_cert_sha256` or
+    /// `tls_client_ca_pem_path`.
+    Optional,
+}
+
+impl ServerSection {
+    /// Whether the main listener asks for client certificates: `[server.tls]` with
+    /// `client_certificates = "optional"`.
+    pub fn asks_for_client_certificates(&self) -> bool {
+        self.tls
+            .as_ref()
+            .is_some_and(|t| t.client_certificates == ClientCertificates::Optional)
+    }
+
+    /// Whether any listener takes client certificates: the main listener asks for them
+    /// ([`Self::asks_for_client_certificates`]), or `[server.forwarded_client_cert]` is set.
+    pub fn takes_client_certificates(&self) -> bool {
+        self.asks_for_client_certificates() || self.forwarded_client_cert.is_some()
+    }
 }
 
 impl ServerSection {
@@ -533,6 +657,9 @@ impl ServerSection {
     /// loopback and `allow_insecure_http` is not set; or when it is unset and `listen` is not a
     /// loopback address.
     pub fn check_public_url(&self) -> anyhow::Result<()> {
+        if self.tls.is_some() {
+            self.check_public_url_with_tls()?;
+        }
         match self.public_url.as_deref() {
             Some(url) => {
                 let rest = url
@@ -556,9 +683,9 @@ impl ServerSection {
                     if !self.allow_insecure_http {
                         anyhow::bail!(
                             "[server] public_url = {url:?} is plain http:// on a host that is not \
-                             loopback. The server has no TLS of its own, so tokens and the admin \
-                             bearer would cross the network in cleartext. Terminate TLS at a \
-                             reverse proxy and set an https:// public_url, or set \
+                             loopback, so tokens and the admin bearer would cross the network in \
+                             cleartext. Terminate TLS at a reverse proxy or turn on [server.tls], \
+                             and set an https:// public_url, or set \
                              [server] allow_insecure_http = true if this hop is on a network you \
                              trust."
                         );
@@ -578,6 +705,35 @@ impl ServerSection {
                  https://attenuo.example.com): without it the AuthZEN discovery document would \
                  be built from the request's Host header, which any client can choose.",
                 self.listen
+            ),
+        }
+    }
+}
+
+impl ServerSection {
+    /// The [`ServerSection::check_public_url`] rules of `[server.tls]`: the listener speaks
+    /// TLS only, so `public_url` must be set and `https://`, and `allow_insecure_http` (which
+    /// only ever lets an `http://` URL through) is refused as a contradiction. A `public_url`
+    /// left unset would make discovery and DPoP build `http://<Host>` URLs for a listener
+    /// that answers no plain HTTP.
+    fn check_public_url_with_tls(&self) -> anyhow::Result<()> {
+        if self.allow_insecure_http {
+            anyhow::bail!(
+                "[server] allow_insecure_http = true cannot be combined with [server.tls]: the \
+                 listener then speaks TLS only. Remove allow_insecure_http."
+            );
+        }
+        match self.public_url.as_deref() {
+            Some(url) if url.starts_with("https://") => Ok(()),
+            Some(url) => anyhow::bail!(
+                "[server] public_url = {url:?} must start with https:// when [server.tls] is \
+                 set: the listener speaks TLS only."
+            ),
+            None => anyhow::bail!(
+                "[server.tls] is set but [server] public_url is not. Set public_url to the \
+                 https:// URL clients use (for example https://localhost:{} on this machine): \
+                 without it discovery and DPoP would name http:// URLs.",
+                self.listen.port()
             ),
         }
     }
@@ -631,6 +787,8 @@ impl Default for ServerSection {
             listen: default_listen(),
             public_url: None,
             allow_insecure_http: false,
+            tls: None,
+            forwarded_client_cert: None,
         }
     }
 }
@@ -2966,6 +3124,69 @@ pub struct AgentConfig {
     /// agents reload; only with `jwks_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_pem_path: Option<PathBuf>,
+    /// RFC 8705 `self_signed_tls_client_auth`: the client certificates this entry accepts, as
+    /// the lowercase hex SHA-256 of each certificate's DER bytes (1 to 8 values, no
+    /// duplicates, none on another entry of the same list). The client presents the
+    /// certificate in the TLS handshake of `[server.tls]` with `client_certificates =
+    /// "optional"`, and names itself with `client_id` (`pep_id`). Refused without that
+    /// setting. Two values let a client rotate its certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert_sha256: Option<Vec<String>>,
+    /// RFC 8705 `tls_client_auth`: a PEM file of the CA certificates that issue this client's
+    /// TLS certificate (at most 16, each with `basicConstraints` `CA:TRUE`, nothing else in
+    /// the file). The client presents its certificate, and any intermediates, in the TLS
+    /// handshake of `[server.tls]` with `client_certificates = "optional"`, and names itself
+    /// with `client_id` (`pep_id`). The certificate must chain to one of these CAs and carry
+    /// the name of `tls_client_auth_san_uri` or `tls_client_auth_san_dns` (exactly one of
+    /// them). Read at start and by an agents reload. Not with `tls_client_cert_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_ca_pem_path: Option<PathBuf>,
+    /// With `tls_client_ca_pem_path`: the URI the certificate must carry as a subject
+    /// alternative name, compared exactly (case-sensitive). A `spiffe://` value must be a
+    /// valid SPIFFE ID, and the certificate must then carry exactly one URI name (an
+    /// X.509-SVID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_san_uri: Option<String>,
+    /// With `tls_client_ca_pem_path`: the DNS name the certificate must carry as a subject
+    /// alternative name, compared without regard to ASCII case. No wildcard here, and a
+    /// wildcard name in the certificate never matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_san_dns: Option<String>,
+    /// With `tls_client_ca_pem_path`: certificate revocation lists (RFC 5280 §5) for the
+    /// client's certificate and the CA certificates in its path. 1 to 16 local files, each
+    /// holding one version 2 CRL, PEM (`-----BEGIN X509 CRL-----`) or DER, at most 4 MiB.
+    /// Each must be signed by a CA certificate of `tls_client_ca_pem_path` or of
+    /// `tls_client_crl_issuer_pem_path`, and at most one CRL per CA. Read at start and by an
+    /// agents reload; nothing is fetched. Delta, indirect and partitioned CRLs are refused.
+    /// Unset: no revocation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_paths: Option<Vec<PathBuf>>,
+    /// With `tls_client_crl_paths`: a PEM file of intermediate CA certificates (at most 16,
+    /// each `CA:TRUE`) whose CRLs are in `tls_client_crl_paths`. Each must be issued by a CA of
+    /// `tls_client_ca_pem_path` or by another certificate of this file. They are not trust
+    /// anchors: they only give the keys that sign those CRLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_issuer_pem_path: Option<PathBuf>,
+    /// With `tls_client_crl_paths`: what a CRL whose `nextUpdate` has passed does. `"refuse"`
+    /// (the default): every certificate whose path goes through that CRL's CA is refused, and
+    /// a start or reload with such a CRL is refused. `"allow"`: the CRL is still used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_stale: Option<ClientCrlRule>,
+    /// With `tls_client_crl_paths`: what a CA in a certificate's path without a CRL does.
+    /// `"allow"` (the default): that CA's certificates are not checked for revocation.
+    /// `"refuse"`: the certificate is refused, so every CA below the trust anchor needs a CRL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_missing: Option<ClientCrlRule>,
+}
+
+/// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCrlRule {
+    /// Accept the certificate.
+    Allow,
+    /// Refuse the certificate.
+    Refuse,
 }
 
 impl AgentConfig {
@@ -2978,6 +3199,14 @@ impl AgentConfig {
             jwks_url: None,
             jwks_ttl_seconds: None,
             ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         }
     }
 
@@ -2990,6 +3219,87 @@ impl AgentConfig {
             jwks_url: None,
             jwks_ttl_seconds: None,
             ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
+        }
+    }
+
+    /// An entry that authenticates with a client certificate issued by a CA only (RFC 8705
+    /// `tls_client_auth`): the CA file `ca_pem_path` and the URI the certificate must carry.
+    pub fn with_tls_client_auth_san_uri(
+        id: impl Into<String>,
+        ca_pem_path: impl Into<PathBuf>,
+        san_uri: impl Into<String>,
+    ) -> Self {
+        Self {
+            tls_client_ca_pem_path: Some(ca_pem_path.into()),
+            tls_client_auth_san_uri: Some(san_uri.into()),
+            ..Self::bare(id.into())
+        }
+    }
+
+    /// An entry that authenticates with a client certificate issued by a CA only (RFC 8705
+    /// `tls_client_auth`): the CA file `ca_pem_path` and the DNS name the certificate must
+    /// carry.
+    pub fn with_tls_client_auth_san_dns(
+        id: impl Into<String>,
+        ca_pem_path: impl Into<PathBuf>,
+        san_dns: impl Into<String>,
+    ) -> Self {
+        Self {
+            tls_client_ca_pem_path: Some(ca_pem_path.into()),
+            tls_client_auth_san_dns: Some(san_dns.into()),
+            ..Self::bare(id.into())
+        }
+    }
+
+    /// An entry with an id and no credential.
+    fn bare(id: String) -> Self {
+        Self {
+            id,
+            secret_sha256: None,
+            jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
+        }
+    }
+
+    /// An entry that authenticates with a client certificate only (RFC 8705
+    /// `self_signed_tls_client_auth`), with these SHA-256 thumbprints (lowercase hex).
+    pub fn with_tls_client_cert_sha256(
+        id: impl Into<String>,
+        thumbprints: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            secret_sha256: None,
+            jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: Some(thumbprints.into_iter().map(Into::into).collect()),
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         }
     }
 
@@ -3003,6 +3313,14 @@ impl AgentConfig {
             jwks_url: Some(jwks_url.into()),
             jwks_ttl_seconds: None,
             ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         }
     }
 }
@@ -4831,6 +5149,46 @@ mod tests {
         assert!(Config::from_toml("[[agents]]\nid = \"a\"\njwks = { keys = [] }\n").is_err());
     }
 
+    /// `tls_client_certificate_bound_access_tokens`: off by default; on, it needs a listener
+    /// that takes client certificates and does not go with `dpop = "required"`.
+    #[test]
+    fn certificate_binding_is_off_by_default_and_checked_at_start() {
+        let d = TokenSection::default();
+        assert!(!d.tls_client_certificate_bound_access_tokens);
+        d.check_certificate_binding(false).unwrap();
+        let cfg = Config::from_toml("[token]\n").unwrap();
+        assert!(!cfg.token.tls_client_certificate_bound_access_tokens);
+
+        let on = Config::from_toml("[token]\ntls_client_certificate_bound_access_tokens = true\n")
+            .unwrap();
+        assert!(on.token.tls_client_certificate_bound_access_tokens);
+        on.token.check_certificate_binding(true).unwrap();
+        let e = on.token.check_certificate_binding(false).unwrap_err();
+        assert!(e.to_string().contains("client certificates"), "{e}");
+
+        for dpop in ["off", "optional"] {
+            let cfg = Config::from_toml(&format!(
+                "[token]\ntls_client_certificate_bound_access_tokens = true\ndpop = \"{dpop}\"\n"
+            ))
+            .unwrap();
+            cfg.token.check_certificate_binding(true).unwrap();
+        }
+        let cfg = Config::from_toml(
+            "[token]\ntls_client_certificate_bound_access_tokens = true\ndpop = \"required\"\n",
+        )
+        .unwrap();
+        let e = cfg.token.check_certificate_binding(true).unwrap_err();
+        assert!(e.to_string().contains("dpop = \"required\""), "{e}");
+        // Off, nothing is checked.
+        let cfg = Config::from_toml("[token]\ndpop = \"required\"\n").unwrap();
+        cfg.token.check_certificate_binding(false).unwrap();
+        // Not a boolean: refused when parsing.
+        assert!(Config::from_toml(
+            "[token]\ntls_client_certificate_bound_access_tokens = \"yes\"\n"
+        )
+        .is_err());
+    }
+
     /// `dpop_future_skew_seconds`: default 10, or the max age when that is smaller; set, from
     /// 0 up to `dpop_max_age_seconds`.
     #[test]
@@ -5303,6 +5661,8 @@ mod tests {
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_url: Some(url.into()),
             allow_insecure_http: insecure,
+            tls: None,
+            forwarded_client_cert: None,
         };
         for ok in [
             "https://attenuo.example.com",
@@ -5338,6 +5698,119 @@ mod tests {
         assert!(toml.server.allow_insecure_http);
         toml.server.check_public_url().unwrap();
         assert!(!Config::default().server.allow_insecure_http);
+    }
+
+    /// `[server.tls]` parses with its two keys, refuses unknown and missing keys, and is unset
+    /// by default.
+    #[test]
+    fn server_tls_section_parses_strictly() {
+        assert_eq!(Config::default().server.tls, None);
+        assert_eq!(Config::from_toml("[server]\n").unwrap().server.tls, None);
+        let cfg = Config::from_toml(
+            "[server]\npublic_url = \"https://localhost:8443\"\n[server.tls]\n\
+             cert_pem_path = \"tls/server.crt\"\nkey_pem_path = \"tls/server.key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.server.tls,
+            Some(ServerTlsSection {
+                cert_pem_path: "tls/server.crt".into(),
+                key_pem_path: "tls/server.key".into(),
+                client_certificates: ClientCertificates::Off,
+            })
+        );
+        cfg.server.check_public_url().unwrap();
+        assert!(!cfg.server.asks_for_client_certificates());
+        let unknown = Config::from_toml(
+            "[server.tls]\ncert_pem_path = \"a\"\nkey_pem_path = \"b\"\n\
+             client_ca_pem_path = \"ca.pem\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{unknown:#}").contains("client_ca_pem_path"),
+            "{unknown:#}"
+        );
+        // `client_certificates`: "off" (the default) or "optional", nothing else.
+        let with = |v: &str| {
+            Config::from_toml(&format!(
+                "[server.tls]\ncert_pem_path = \"a\"\nkey_pem_path = \"b\"\n\
+                 client_certificates = {v}\n"
+            ))
+        };
+        let optional = with("\"optional\"").unwrap();
+        assert_eq!(
+            optional.server.tls.as_ref().unwrap().client_certificates,
+            ClientCertificates::Optional
+        );
+        assert!(optional.server.asks_for_client_certificates());
+        assert_eq!(
+            with("\"off\"")
+                .unwrap()
+                .server
+                .tls
+                .unwrap()
+                .client_certificates,
+            ClientCertificates::Off
+        );
+        for bad in ["\"required\"", "\"on\"", "true", "\"Optional\""] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        for missing in ["cert_pem_path = \"a\"\n", "key_pem_path = \"b\"\n", ""] {
+            let toml = format!("[server.tls]\n{missing}");
+            assert!(Config::from_toml(&toml).is_err(), "{toml}");
+        }
+    }
+
+    /// With `[server.tls]` the public URL must be set and `https://`, and
+    /// `allow_insecure_http` is refused; without it nothing changes.
+    #[test]
+    fn server_tls_needs_an_https_public_url() {
+        let tls = Some(ServerTlsSection {
+            cert_pem_path: "c".into(),
+            key_pem_path: "k".into(),
+            client_certificates: ClientCertificates::default(),
+        });
+        let at = |listen: &str, url: Option<&str>, insecure: bool| ServerSection {
+            listen: listen.parse().unwrap(),
+            public_url: url.map(Into::into),
+            allow_insecure_http: insecure,
+            tls: tls.clone(),
+            forwarded_client_cert: None,
+        };
+        at("0.0.0.0:8443", Some("https://attenuo.example.com"), false)
+            .check_public_url()
+            .unwrap();
+        at("127.0.0.1:8443", Some("https://localhost:8443"), false)
+            .check_public_url()
+            .unwrap();
+        for url in [
+            "http://attenuo.example.com",
+            "http://127.0.0.1:8443",
+            "http://localhost",
+        ] {
+            for listen in ["0.0.0.0:8443", "127.0.0.1:8443"] {
+                let err = at(listen, Some(url), false)
+                    .check_public_url()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("[server.tls]"), "{url}: {err}");
+                assert!(err.contains("https://"), "{url}: {err}");
+            }
+        }
+        let err = at("127.0.0.1:8443", None, false)
+            .check_public_url()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("public_url is not"), "{err}");
+        let err = at("0.0.0.0:8443", Some("https://attenuo.example.com"), true)
+            .check_public_url()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_insecure_http"), "{err}");
+        // The https check does not replace the others.
+        assert!(at("0.0.0.0:8443", Some("https://"), false)
+            .check_public_url()
+            .is_err());
     }
 
     #[test]
