@@ -45,7 +45,7 @@
 //! certificate (a rotation) does not carry the binding over: the agent gets new tokens.
 
 use attenuo_proxy::AuthError;
-use attenuo_token::Confirmation;
+use attenuo_token::{Confirmation, TokenError};
 use axum::http::{HeaderMap, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -369,27 +369,48 @@ pub(crate) fn bind_root(
     Ok(dpop.bind_new(header, "POST", url, now)?)
 }
 
-/// The latest expiry a new token with `cnf` may have: for a token bound to a certificate, the
-/// `notAfter` of `cert`, the certificate it is bound to (the one that authenticated the agent,
-/// or the one an exchange request showed for its certificate-bound subject token); `None` for
-/// any other token. The caller passes it as [`attenuo_token::IssueOptions::not_after`], so a
-/// certificate-bound token never outlives its certificate, whether or not the entry has CRLs,
-/// and a certificate that leaves under a second is refused as
-/// [`attenuo_token::TokenError::NoLifetimeLeft`] (`no_lifetime_left`).
+/// The latest expiry a new token with `cnf` may have at `now`: for a token bound to a
+/// certificate, the `notAfter` of `cert`, the certificate it is bound to (the one that
+/// authenticated the agent, or the one an exchange request showed for its certificate-bound
+/// subject token); `None` for any other token. The caller passes it as
+/// [`attenuo_token::IssueOptions::not_after`], so a certificate-bound token never outlives its
+/// certificate, whether or not the entry has CRLs.
 ///
-/// Fails closed: when `cert` is not the bound certificate or its `notAfter` cannot be read
-/// (neither happens, since the binding was taken from `cert` or checked against it), the
-/// answer is the Unix epoch, which leaves no lifetime.
+/// # Errors
+///
+/// [`TokenError::NoLifetimeLeft`] (`no_lifetime_left`), with a detail that names the
+/// certificate, when the certificate's `notAfter` is less than a second after `now`. Also,
+/// failing closed, when `cert` is not the bound certificate or its `notAfter` cannot be read
+/// (neither happens, since the binding was taken from `cert` or checked against it).
 pub(crate) fn bound_not_after(
     cnf: Option<&Confirmation>,
     cert: Option<&ClientCertificate>,
-) -> Option<OffsetDateTime> {
-    let bound = cnf?.cert_thumbprint()?;
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, TokenError> {
+    let Some(bound) = cnf.and_then(Confirmation::cert_thumbprint) else {
+        return Ok(None);
+    };
     let not_after = cert
         .filter(|c| check_cert(bound, Some(c.sha256())).is_ok())
         .and_then(|c| crate::client_pki::not_after(c.der().as_ref()))
-        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
-    Some(not_after.unwrap_or(OffsetDateTime::UNIX_EPOCH))
+        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+        .ok_or_else(|| {
+            TokenError::NoLifetimeLeft(
+                "the expiry (notAfter) of the TLS client certificate the token is bound to \
+                 cannot be read"
+                    .into(),
+            )
+        })?;
+    if not_after - now < time::Duration::seconds(1) {
+        let at = not_after
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        return Err(TokenError::NoLifetimeLeft(format!(
+            "the TLS client certificate the token is bound to expires at {at} (notAfter); \
+             renew the certificate"
+        )));
+    }
+    Ok(Some(not_after))
 }
 
 /// The earlier of two optional caps on a token's expiry.
@@ -567,27 +588,46 @@ mod tests {
         params.not_after = at(2_000_000);
         let real = ClientCertificate::new(params.self_signed(&key).unwrap().der().clone());
         let bound = Confirmation::x5t_s256(real.x5t_s256());
+        let now = at(1_500_000);
         assert_eq!(
-            bound_not_after(Some(&bound), Some(&real)),
-            Some(at(2_000_000))
+            bound_not_after(Some(&bound), Some(&real), now).ok(),
+            Some(Some(at(2_000_000)))
         );
-        let unreadable = cert(b"a");
-        for (cnf, cert, want) in [
-            (None, Some(&real), None),
-            (Some(Confirmation::jkt("x")), Some(&real), None),
-            (Some(bound.clone()), None, Some(OffsetDateTime::UNIX_EPOCH)),
-            (
-                Some(bound.clone()),
-                Some(&unreadable),
-                Some(OffsetDateTime::UNIX_EPOCH),
-            ),
-            (
-                Some(Confirmation::x5t_s256(unreadable.x5t_s256())),
-                Some(&unreadable),
-                Some(OffsetDateTime::UNIX_EPOCH),
-            ),
+        // Under a second left, or past it: refused, and the detail names the certificate.
+        for late in [
+            at(1_999_999) + time::Duration::milliseconds(1),
+            at(2_000_000),
+            at(2_000_100),
         ] {
-            assert_eq!(bound_not_after(cnf.as_ref(), cert), want, "{cnf:?}");
+            let e = bound_not_after(Some(&bound), Some(&real), late).unwrap_err();
+            assert!(matches!(e, TokenError::NoLifetimeLeft(_)), "{e}");
+            let shown = e.to_string();
+            assert!(shown.contains("TLS client certificate"), "{shown}");
+            assert!(shown.contains("1970-01-24T03:33:20Z"), "{shown}");
+        }
+        assert!(bound_not_after(Some(&bound), Some(&real), at(1_999_999)).is_ok());
+        for (cnf, cert) in [
+            (None, Some(&real)),
+            (Some(Confirmation::jkt("x")), Some(&real)),
+        ] {
+            assert_eq!(
+                bound_not_after(cnf.as_ref(), cert, now).ok(),
+                Some(None),
+                "{cnf:?}"
+            );
+        }
+        // Fails closed, without a made-up date.
+        let unreadable = cert(b"a");
+        let readable_bound = Confirmation::x5t_s256(unreadable.x5t_s256());
+        for (cnf, cert) in [
+            (&bound, None),
+            (&bound, Some(&unreadable)),
+            (&readable_bound, Some(&unreadable)),
+        ] {
+            let e = bound_not_after(Some(cnf), cert, now).unwrap_err();
+            assert!(matches!(e, TokenError::NoLifetimeLeft(_)), "{e}");
+            assert!(e.to_string().contains("cannot be read"), "{e}");
+            assert!(!e.to_string().contains("1970"), "{e}");
         }
         assert_eq!(earliest(None, None), None);
         assert_eq!(earliest(Some(at(5)), None), Some(at(5)));

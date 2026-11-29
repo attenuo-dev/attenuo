@@ -523,7 +523,7 @@ fn exchange_sync(
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();
     // A certificate-bound child never outlives its certificate, which this request showed.
-    let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), cert);
+    let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), cert, now);
     let verified = Verified {
         keys: &issuer_keys,
         parent: &parent,
@@ -572,9 +572,9 @@ struct Verified<'a> {
     /// TLS client certificate.
     client_cert: Option<Value>,
     cnf: Option<attenuo_token::Confirmation>,
-    /// The `notAfter` of the certificate `cnf` binds the child to
-    /// ([`crate::cert_binding::bound_not_after`]).
-    cert_not_after: Option<OffsetDateTime>,
+    /// The `notAfter` of the certificate `cnf` binds the child to, or why it leaves no
+    /// lifetime ([`crate::cert_binding::bound_not_after`]).
+    cert_not_after: Result<Option<OffsetDateTime>, attenuo_token::TokenError>,
 }
 
 /// The exchange once the subject token (and its DPoP proof) verified: every refusal the
@@ -665,6 +665,8 @@ fn exchange_verified(
         None => None,
     };
     // Nor the certificate it is bound to: `no_lifetime_left` when that leaves under a second.
+    let cert_not_after = cert_not_after
+        .map_err(|e| Failure::Refused(REASON_EXCHANGE_NO_LIFETIME_LEFT, mint_refusal(e)))?;
     let not_after = crate::cert_binding::earliest(not_after, cert_not_after);
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();

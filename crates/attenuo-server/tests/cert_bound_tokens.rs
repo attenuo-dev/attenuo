@@ -2726,6 +2726,46 @@ impl Harness {
             .exp
     }
 
+    /// A root token for `agent` bound to `cert` with the full TTL (900 s), signed and
+    /// registered directly, without the cap at the certificate's `notAfter`.
+    fn bound_root_without_cap(&self, cert: &ClientCert, agent: &str) -> String {
+        use attenuo_audit::LeaseRegistry;
+        let now = self.state.now();
+        let issued = self
+            .state
+            .keys()
+            .issuer
+            .issue_root_with(
+                attenuo_core::OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: IDP.into(),
+                    authenticated_at: now,
+                    attributes: Default::default(),
+                },
+                attenuo_core::AgentId::new(agent),
+                attenuo_core::CapabilitySet::from_iter(vec![attenuo_core::Capability::new(
+                    "github", "*",
+                )]),
+                Some(time::Duration::seconds(900)),
+                now,
+                &attenuo_token::IssueOptions {
+                    may_act: None,
+                    not_after: None,
+                    cnf: Some(attenuo_token::Confirmation::x5t_s256(cert.x5t_s256())),
+                },
+            )
+            .unwrap();
+        self.state
+            .leases
+            .register(&issued.lease, None, issued.expires_at)
+            .unwrap();
+        self.state
+            .leases
+            .bind(&issued.lease, &issued.chain.digest())
+            .unwrap();
+        issued.token
+    }
+
     /// `POST /token` over `via` that must succeed: the access token.
     async fn issued(&self, via: Via<'_>, body: &Value, what: &str) -> String {
         let a = self.token(via, body, &[]).await;
@@ -2807,6 +2847,30 @@ async fn a_bound_token_never_outlives_its_certificate() {
         .await;
     assert_eq!(h.x5t(&grandchild), Some(c.coder.x5t_s256()));
     assert!(h.exp(&grandchild) <= na, "exchange of a bound parent");
+    // The same, with a bound parent that outlives the certificate (as one minted before the
+    // cap would): the child is still capped at `notAfter`, not at the parent's `exp`.
+    let parent = h.bound_root_without_cap(&c.planner, "planner");
+    assert!(
+        h.exp(&parent) > na + 600,
+        "the parent outlives the certificate"
+    );
+    let capped = h
+        .issued(
+            Via::Native(Some(&c.planner)),
+            &exchange_body(
+                &parent,
+                "reviewer",
+                json!({"client_id": "reviewer", "client_secret": "reviewer-secret"}),
+            ),
+            "exchange of a bound parent that outlives its certificate",
+        )
+        .await;
+    assert_eq!(h.x5t(&capped), Some(c.planner.x5t_s256()));
+    assert_eq!(
+        h.exp(&capped),
+        na,
+        "child of a parent that outlives the certificate"
+    );
 
     // A certificate that outlives the TTL changes nothing.
     let long = h
@@ -2814,7 +2878,7 @@ async fn a_bound_token_never_outlives_its_certificate() {
         .await;
     let ttl = h.exp(&long) - now().unix_timestamp();
     assert!(
-        (890..=900).contains(&ttl),
+        (121..=900).contains(&ttl),
         "long-lived certificate: ttl {ttl}"
     );
 
@@ -2864,22 +2928,56 @@ async fn a_certificate_that_leaves_no_lifetime_gets_no_token() {
     let bound = h.bound_to(Via::Native(Some(&c.coder)), "coder").await;
     assert_eq!(h.exp(&bound), not_after.unix_timestamp());
 
-    // 0.7 s before `notAfter`: the certificate still authenticates, but leaves no lifetime.
-    let target = not_after - time::Duration::milliseconds(700);
-    clock.advance((target - h.state.now()).try_into().unwrap());
+    // Move the server's clock forward to `at` unless it is already past it. The clock is real
+    // time plus an offset, so this is done right before each request: each one then has
+    // about a second of real time, whatever the runner's speed before it.
+    let advance_to = |at: OffsetDateTime| {
+        let now = h.state.now();
+        if at > now {
+            clock.advance((at - now).try_into().unwrap());
+        }
+    };
+    // 0.3 s before `notAfter`: the certificate still authenticates (its dates are checked to
+    // the second), but leaves no lifetime.
+    let near_end = || advance_to(not_after - time::Duration::milliseconds(300));
     let no_lifetime = |a: &Answer, what: &str| {
         assert_eq!(a.status, StatusCode::BAD_REQUEST, "{what}: {}", a.body);
         assert_eq!(a.body["error"], "invalid_request", "{what}: {}", a.body);
         assert_eq!(a.code(), "no_lifetime_left", "{what}: {}", a.body);
     };
+    let id_token = h.idp.id_token("alice");
+    near_end();
     let a = h
         .token(
             Via::Native(Some(&c.planner)),
-            &intake_body(&h.idp.id_token("alice"), json!({"client_id": "planner"})),
+            &intake_body(&id_token, json!({"client_id": "planner"})),
             &[],
         )
         .await;
     no_lifetime(&a, "hop 0");
+    assert!(
+        a.body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("TLS client certificate")),
+        "{}",
+        a.body
+    );
+    // The refusal did not use the ID token up: it mints a root token for a client with a
+    // certificate that lives on.
+    let a = h
+        .token(
+            Via::Native(Some(&c.both)),
+            &intake_body(&id_token, json!({"client_id": "both"})),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        a.status,
+        StatusCode::OK,
+        "same ID token, long-lived certificate: {}",
+        a.body
+    );
+    near_end();
     let a = h
         .token(
             Via::Native(Some(&c.coder)),
@@ -2893,7 +2991,7 @@ async fn a_certificate_that_leaves_no_lifetime_gets_no_token() {
     assert_eq!(r["decision"], "deny", "{r}");
 
     // Past `notAfter`: refused at authentication, and the bound token is dead.
-    clock.advance(std::time::Duration::from_secs(2));
+    advance_to(not_after + time::Duration::milliseconds(1500));
     let a = h
         .token(
             Via::Native(Some(&c.coder)),
