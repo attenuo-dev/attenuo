@@ -52,7 +52,11 @@
 //! `http://` only to a loopback host), no redirects, [`MAX_BUNDLE_BYTES`], a
 //! [`FETCH_TIMEOUT`]. The endpoint's certificate is checked against the CA certificates of
 //! `tls_client_spiffe_bundle_ca_pem_path` only, when it is set (the bundle is the trust roots,
-//! so no web PKI CA can vouch for it then), and against the built-in web PKI roots otherwise.
+//! so no web PKI CA can vouch for it then), and against the built-in web PKI roots otherwise:
+//! the `https_web` profile. With `tls_client_spiffe_bundle_profile = "https_spiffe"` the
+//! endpoint presents an X.509-SVID instead, checked against the bundle the source holds
+//! ([`crate::client_spiffe_endpoint`], ADR-0034): the bundle in force becomes that trust at
+//! once, and is written to a state file after the fetch ([`persist`]).
 //! One source per URL, shared by every entry of both lists that names it. Nothing is fetched at start: the first request that needs the
 //! bundle fetches it, and until a fetch succeeds the entry authenticates no one.
 //!
@@ -295,6 +299,11 @@ impl Roots {
         })
     }
 
+    /// Every root of the bundle, in its dates or not, in the bundle's order.
+    pub(crate) fn ders(&self) -> Vec<CertificateDer<'static>> {
+        self.roots.iter().map(|r| r.der.clone()).collect()
+    }
+
     /// [`roots_sha256`] of every root of the bundle.
     pub(crate) fn sha256(&self) -> &str {
         &self.sha256
@@ -460,7 +469,10 @@ pub(crate) struct Inner {
     /// `tls_client_spiffe_bundle_ca_pem_path` as written, and the SHA-256 of its bytes.
     pub(crate) ca_pem_path: Option<PathBuf>,
     pub(crate) ca_pem_sha256: Option<String>,
-    client: reqwest::Client,
+    /// The `https_spiffe` profile's settings and endpoint trust (ADR-0034); `None` for
+    /// `https_web`.
+    pub(crate) endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
+    pub(crate) client: reqwest::Client,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     state: Mutex<State>,
@@ -522,6 +534,7 @@ impl BundleSource {
         trust_domain: String,
         ca_pem_path: Option<PathBuf>,
         ca_pem_sha256: Option<String>,
+        endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
         client: reqwest::Client,
         clock: Arc<dyn attenuo_core::Clock>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
@@ -532,6 +545,7 @@ impl BundleSource {
             trust_domain,
             ca_pem_path,
             ca_pem_sha256,
+            endpoint,
             client,
             clock,
             metrics: metrics.clone(),
@@ -580,6 +594,13 @@ impl BundleSource {
         };
         let mut st = self.inner.lock();
         if st.bundle.is_none() && st.started == 0 {
+            // The endpoint trust of `https_spiffe` is the bundle in force once there is one.
+            if let (Some(b), Some(ep)) = (&bundle, &self.inner.endpoint) {
+                ep.trust.set(
+                    b.roots.clone(),
+                    crate::client_spiffe_endpoint::TrustFrom::Fetched,
+                );
+            }
             st.bundle = bundle;
             st.next_refresh = next_refresh;
             st.last_forced = last_forced;
@@ -685,6 +706,7 @@ impl BundleSource {
                 };
                 let outcome = fetch(&inner).await;
                 guard.finish(outcome);
+                persist(&inner).await;
             })
         });
         // Without a runtime the guard was dropped with the closure: the fetch ended as failed.
@@ -814,6 +836,13 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                 } else {
                     tracing::debug!(trust_domain = %inner.trust_domain, "SPIFFE bundle fetched");
                 }
+                // https_spiffe: the next fetch is checked against this bundle (ADR-0034).
+                if let Some(ep) = &inner.endpoint {
+                    ep.trust.set(
+                        bundle.roots.clone(),
+                        crate::client_spiffe_endpoint::TrustFrom::Fetched,
+                    );
+                }
                 st.bundle = Some(Arc::new(bundle));
                 st.failures = 0;
                 st.retry_at = None;
@@ -829,15 +858,30 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                 // A TLS failure on SPIRE's default profile is the usual first mistake. The
                 // hint is on every unavailable result, worded for that case, so that no
                 // decision is made on the error's text.
-                let hint = (result == FetchResult::Unavailable).then_some(
-                    "if the cause is the bundle endpoint's TLS certificate: use SPIRE's https_web \
-                     profile (https_spiffe is not supported), with a certificate from a CA of \
-                     tls_client_spiffe_bundle_ca_pem_path when it is set, or from a web PKI CA \
-                     when it is not",
-                );
+                let hint = (result == FetchResult::Unavailable).then_some(match &inner.endpoint {
+                    None => {
+                        "if the cause is the bundle endpoint's TLS certificate: with the https_web \
+                         profile it needs a certificate for its host from a CA of \
+                         tls_client_spiffe_bundle_ca_pem_path when that is set, or from a web PKI \
+                         CA when it is not; for SPIRE's https_spiffe profile set \
+                         tls_client_spiffe_bundle_profile = \"https_spiffe\""
+                    }
+                    Some(_) => {
+                        "if the cause is the bundle endpoint's TLS certificate: with the \
+                         https_spiffe profile its X.509-SVID must carry \
+                         tls_client_spiffe_bundle_endpoint_spiffe_id and chain to a root, within \
+                         its dates, of the bundle held (the last fetch, else the state file, else \
+                         the bootstrap file). If every root of that bundle was rotated away, put \
+                         the trust domain's current bundle in \
+                         tls_client_spiffe_bundle_bootstrap_path, remove the state file, and \
+                         reload"
+                    }
+                });
                 // The detail names the URL and the cause: logged, never answered (SR-17).
                 tracing::warn!(
                     trust_domain = %inner.trust_domain,
+                    profile = if inner.endpoint.is_some() { "https_spiffe" } else { "https_web" },
+                    endpoint_trust = inner.endpoint.as_ref().map(|e| e.trust.get().1.label()),
                     result = result.label(),
                     detail = ?detail,
                     hint,
@@ -861,6 +905,76 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
     if let Some(m) = &inner.metrics {
         m.spiffe_bundle_fetch(result);
     }
+}
+
+/// For an `https_spiffe` source: write the bundle in force to the state file when its roots
+/// or its sequence are not what the file holds, so that a restart checks the endpoint against
+/// it (ADR-0034). One writer at a time per source; the bundle written is the one in force when
+/// the writer runs, so a later fetch is never overwritten by an earlier one. A failure is
+/// logged and leaves the bundle in force as it is.
+async fn persist(inner: &Arc<Inner>) {
+    let Some(ep) = &inner.endpoint else {
+        return;
+    };
+    let mut held = ep.persisted.lock().await;
+    let Some(bundle) = inner.lock().bundle.clone() else {
+        return;
+    };
+    let mark = (bundle.roots.sha256().to_owned(), bundle.sequence);
+    if held.as_ref() == Some(&mark) {
+        return;
+    }
+    let doc = crate::client_spiffe_endpoint::state_document(
+        &inner.key,
+        &inner.trust_domain,
+        &ep.id,
+        bundle.fetched_at,
+        &bundle.roots.ders(),
+        bundle.sequence,
+    );
+    let path = ep.state_path.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        crate::client_spiffe_endpoint::write_state(&path, &doc)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {
+            tracing::info!(
+                trust_domain = %inner.trust_domain,
+                roots_sha256 = %mark.0,
+                sequence = ?mark.1,
+                state_path = %ep.state_path.display(),
+                "SPIFFE bundle written to the state file; the https_spiffe bundle endpoint is \
+                 checked against it after a restart"
+            );
+            *held = Some(mark);
+        }
+        Ok(Err(e)) => tracing::warn!(
+            trust_domain = %inner.trust_domain,
+            state_path = %ep.state_path.display(),
+            error = %e,
+            "SPIFFE bundle could not be written to the state file; the bundle stays in force, \
+             but a restart checks the bundle endpoint against the older state file or the \
+             bootstrap file"
+        ),
+        Err(e) => tracing::warn!(
+            trust_domain = %inner.trust_domain,
+            error = %e,
+            "SPIFFE bundle state file write stopped"
+        ),
+    }
+}
+
+/// How a source checks its bundle endpoint's TLS certificate: the SPIFFE Federation profile
+/// and its settings.
+#[derive(Clone, Copy)]
+pub(crate) enum Profile<'a> {
+    /// `https_web` (ADR-0028): the web PKI roots, or the CAs of this file only.
+    Web {
+        ca_pem_path: Option<&'a std::path::Path>,
+    },
+    /// `https_spiffe` (ADR-0034).
+    Spiffe(&'a crate::client_spiffe_endpoint::Settings<'a>),
 }
 
 /// The sources of one start or reload, by normalised URL, shared by the agents and the PEPs,
@@ -891,15 +1005,15 @@ impl Sources {
         }
     }
 
-    /// The source of `url` for `trust_domain`, with the endpoint CA file `ca_pem_path`: the
+    /// The source of `url` for `trust_domain`, whose endpoint is checked by `profile`: the
     /// one already made for the URL, or a new one. One URL serves one trust domain, with one
-    /// CA file; anything else is refused with a message (without the entry's name, which the
-    /// caller adds).
+    /// profile and the same settings of it; two URLs never share a state file; anything else
+    /// is refused with a message (without the entry's name, which the caller adds).
     pub(crate) fn source(
         &mut self,
         url: &str,
         trust_domain: &str,
-        ca_pem_path: Option<&std::path::Path>,
+        profile: Profile<'_>,
     ) -> Result<BundleSource, String> {
         let key = crate::clientauth::normalised_url(url);
         if let Some((_, td)) = self
@@ -922,11 +1036,33 @@ impl Sources {
                     s.inner.trust_domain
                 ));
             }
-            if s.inner.ca_pem_path.as_deref() != ca_pem_path {
+            let same = match (profile, &s.inner.endpoint) {
+                (Profile::Web { ca_pem_path }, None) => {
+                    if s.inner.ca_pem_path.as_deref() != ca_pem_path {
+                        return Err(
+                            "tls_client_spiffe_bundle_url is also the bundle URL of an entry \
+                             with another tls_client_spiffe_bundle_ca_pem_path; entries that \
+                             share a bundle URL must name the same file, or none"
+                                .into(),
+                        );
+                    }
+                    true
+                }
+                (Profile::Spiffe(set), Some(ep)) => {
+                    set.id == ep.id
+                        && set.bootstrap_path == ep.bootstrap_path
+                        && set.state_path == ep.state_path
+                }
+                _ => false,
+            };
+            if !same {
                 return Err(
                     "tls_client_spiffe_bundle_url is also the bundle URL of an entry with \
-                     another tls_client_spiffe_bundle_ca_pem_path; entries that share a bundle \
-                     URL must name the same file, or none"
+                     another tls_client_spiffe_bundle_profile, \
+                     tls_client_spiffe_bundle_endpoint_spiffe_id, \
+                     tls_client_spiffe_bundle_bootstrap_path or \
+                     tls_client_spiffe_bundle_state_path; entries that share a bundle URL must \
+                     write the same ones"
                         .into(),
                 );
             }
@@ -940,15 +1076,17 @@ impl Sources {
                 crate::idp::jwks::error_chain(&e)
             )
         };
-        let (client, ca_pem_sha256) = match ca_pem_path {
-            None => {
+        let (client, ca_pem_path, ca_pem_sha256, endpoint) = match profile {
+            Profile::Web { ca_pem_path: None } => {
                 let shared = match &mut self.shared_client {
                     Some(c) => c,
                     None => self.shared_client.insert(web_pki_client().map_err(built)?),
                 };
-                (shared.clone(), None)
+                (shared.clone(), None, None, None)
             }
-            Some(path) => {
+            Profile::Web {
+                ca_pem_path: Some(path),
+            } => {
                 let fail = |e: String| {
                     format!(
                         "tls_client_spiffe_bundle_ca_pem_path {:?}: {e}",
@@ -959,15 +1097,67 @@ impl Sources {
                     crate::idp::jwks::read_ca_pem_ders_and_digest(path).map_err(fail)?;
                 let client =
                     crate::idp::jwks::fetch_client_only(FETCH_TIMEOUT, &roots).map_err(fail)?;
-                (client, Some(sha256))
+                (client, Some(path.to_path_buf()), Some(sha256), None)
+            }
+            Profile::Spiffe(set) => {
+                // No TLS is no profile: a plain http:// URL, even on loopback, is refused.
+                if !url
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                {
+                    return Err(format!(
+                        "tls_client_spiffe_bundle_url {url:?}: must be https:// with \
+                         tls_client_spiffe_bundle_profile = \"https_spiffe\" (the endpoint's \
+                         X.509-SVID is checked in the TLS handshake)"
+                    ));
+                }
+                let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or(p.to_path_buf());
+                if abs(set.state_path) == abs(set.bootstrap_path) {
+                    return Err("tls_client_spiffe_bundle_state_path must not be \
+                         tls_client_spiffe_bundle_bootstrap_path: the server writes the state \
+                         file, and the bootstrap file is the operator's"
+                        .into());
+                }
+                let taken = self.list.iter().any(|s| {
+                    s.inner
+                        .endpoint
+                        .as_ref()
+                        .is_some_and(|e| abs(&e.state_path) == abs(set.state_path))
+                });
+                if taken {
+                    return Err(
+                        "tls_client_spiffe_bundle_state_path is also the state file of another \
+                         bundle URL; each bundle URL needs a state file of its own"
+                            .into(),
+                    );
+                }
+                crate::client_spiffe_endpoint::check_state_dir(set.state_path).map_err(|e| {
+                    format!(
+                        "tls_client_spiffe_bundle_state_path {:?}: {e}",
+                        set.state_path.display().to_string()
+                    )
+                })?;
+                let ep = crate::client_spiffe_endpoint::Endpoint::load(
+                    set,
+                    &key,
+                    trust_domain,
+                    self.clock.now_utc().unix_timestamp(),
+                )?;
+                let client = crate::client_spiffe_endpoint::client(
+                    set.id,
+                    ep.trust.clone(),
+                    self.clock.clone(),
+                )?;
+                (client, None, None, Some(ep))
             }
         };
         let s = BundleSource::new(
             url.to_owned(),
             key,
             trust_domain.to_owned(),
-            ca_pem_path.map(std::path::Path::to_path_buf),
+            ca_pem_path,
             ca_pem_sha256,
+            endpoint,
             client,
             self.clock.clone(),
             self.metrics.clone(),
@@ -1148,6 +1338,7 @@ mod tests {
             "https://spire.test/".into(),
             "https://spire.test/".into(),
             "example.org".into(),
+            None,
             None,
             None,
             reqwest::Client::new(),
@@ -1507,6 +1698,7 @@ mod tests {
             "example.org".into(),
             None,
             None,
+            None,
             reqwest::Client::new(),
             clock.clone(),
             None,
@@ -1656,6 +1848,7 @@ mod tests {
                 "example.org".into(),
                 None,
                 None,
+                None,
                 client.clone(),
                 clock.clone(),
                 None,
@@ -1718,7 +1911,9 @@ mod tests {
         let mut sources = Sources::new(attenuo_core::ManualClock::new(), None, Vec::new());
         let mut client = |port: u16, file: Option<&std::path::Path>| {
             let url = format!("https://127.0.0.1:{port}/{}", file.is_some());
-            let s = sources.source(&url, "example.org", file).unwrap();
+            let s = sources
+                .source(&url, "example.org", Profile::Web { ca_pem_path: file })
+                .unwrap();
             (s.inner.client.clone(), s.inner.url.clone())
         };
         let get = |(client, url): (reqwest::Client, String)| async move {

@@ -2273,10 +2273,31 @@ fn client_spiffe_settings(
 ) -> anyhow::Result<Option<Spiffe>> {
     let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
     let Some(url) = &a.tls_client_spiffe_bundle_url else {
-        if a.tls_client_spiffe_bundle_ca_pem_path.is_some() {
-            return Err(fail(
-                "tls_client_spiffe_bundle_ca_pem_path needs tls_client_spiffe_bundle_url".into(),
-            ));
+        for (set, key) in [
+            (
+                a.tls_client_spiffe_bundle_ca_pem_path.is_some(),
+                "tls_client_spiffe_bundle_ca_pem_path",
+            ),
+            (
+                a.tls_client_spiffe_bundle_profile.is_some(),
+                "tls_client_spiffe_bundle_profile",
+            ),
+            (
+                a.tls_client_spiffe_bundle_endpoint_spiffe_id.is_some(),
+                "tls_client_spiffe_bundle_endpoint_spiffe_id",
+            ),
+            (
+                a.tls_client_spiffe_bundle_bootstrap_path.is_some(),
+                "tls_client_spiffe_bundle_bootstrap_path",
+            ),
+            (
+                a.tls_client_spiffe_bundle_state_path.is_some(),
+                "tls_client_spiffe_bundle_state_path",
+            ),
+        ] {
+            if set {
+                return Err(fail(format!("{key} needs tls_client_spiffe_bundle_url")));
+            }
         }
         return Ok(None);
     };
@@ -2330,13 +2351,87 @@ fn client_spiffe_settings(
                     .into(),
             )),
         };
-    let source = sources
-        .source(
-            url,
-            &trust_domain,
-            a.tls_client_spiffe_bundle_ca_pem_path.as_deref(),
-        )
-        .map_err(fail)?;
+    let spiffe_keys = [
+        a.tls_client_spiffe_bundle_endpoint_spiffe_id.is_some(),
+        a.tls_client_spiffe_bundle_bootstrap_path.is_some(),
+        a.tls_client_spiffe_bundle_state_path.is_some(),
+    ];
+    let source = match a.tls_client_spiffe_bundle_profile.unwrap_or_default() {
+        crate::config::SpiffeBundleProfile::HttpsWeb => {
+            if spiffe_keys.contains(&true) {
+                return Err(fail(
+                    "tls_client_spiffe_bundle_endpoint_spiffe_id, \
+                     tls_client_spiffe_bundle_bootstrap_path and \
+                     tls_client_spiffe_bundle_state_path are for \
+                     tls_client_spiffe_bundle_profile = \"https_spiffe\"; the profile is \
+                     https_web when it is not set"
+                        .into(),
+                ));
+            }
+            let profile = crate::client_spiffe::Profile::Web {
+                ca_pem_path: a.tls_client_spiffe_bundle_ca_pem_path.as_deref(),
+            };
+            sources.source(url, &trust_domain, profile).map_err(fail)?
+        }
+        crate::config::SpiffeBundleProfile::HttpsSpiffe => {
+            if a.tls_client_spiffe_bundle_ca_pem_path.is_some() {
+                return Err(fail(
+                    "tls_client_spiffe_bundle_ca_pem_path is for the https_web profile; with \
+                     tls_client_spiffe_bundle_profile = \"https_spiffe\" the endpoint's \
+                     X.509-SVID is checked against the SPIFFE bundle held, and never against \
+                     other CAs"
+                        .into(),
+                ));
+            }
+            let (Some(id), Some(bootstrap_path), Some(state_path)) = (
+                &a.tls_client_spiffe_bundle_endpoint_spiffe_id,
+                &a.tls_client_spiffe_bundle_bootstrap_path,
+                &a.tls_client_spiffe_bundle_state_path,
+            ) else {
+                return Err(fail(
+                    "tls_client_spiffe_bundle_profile = \"https_spiffe\" needs \
+                     tls_client_spiffe_bundle_endpoint_spiffe_id (the SPIFFE ID of the bundle \
+                     endpoint's X.509-SVID), tls_client_spiffe_bundle_bootstrap_path (the \
+                     bundle that checks it first) and tls_client_spiffe_bundle_state_path \
+                     (where the server keeps the last bundle it fetched)"
+                        .into(),
+                ));
+            };
+            let endpoint_td =
+                match (
+                    crate::client_pki::san_uri(id),
+                    crate::actor::parse_spiffe_id(id),
+                ) {
+                    (Ok(crate::client_pki::SanName::Uri { spiffe: true, .. }), Some((td, _))) => td,
+                    _ => return Err(fail(
+                        "tls_client_spiffe_bundle_endpoint_spiffe_id is not a valid SPIFFE ID: \
+                         spiffe://<trust domain>/<path>, with a lowercase trust domain, a \
+                         non-empty path, and no port, query or fragment"
+                            .into(),
+                    )),
+                };
+            if endpoint_td != trust_domain {
+                return Err(fail(format!(
+                    "tls_client_spiffe_bundle_endpoint_spiffe_id is in trust domain \
+                     {endpoint_td:?}, but tls_client_auth_san_uri is in {trust_domain:?}: the \
+                     endpoint is checked against the bundle it serves, so it must be of the \
+                     same trust domain"
+                )));
+            }
+            let settings = crate::client_spiffe_endpoint::Settings {
+                id,
+                bootstrap_path,
+                state_path,
+            };
+            sources
+                .source(
+                    url,
+                    &trust_domain,
+                    crate::client_spiffe::Profile::Spiffe(&settings),
+                )
+                .map_err(fail)?
+        }
+    };
     Ok(Some(Spiffe { source, name }))
 }
 
@@ -2467,6 +2562,8 @@ impl ClientSets {
                 o.key == n.key
                     && o.trust_domain == n.trust_domain
                     && o.ca_pem_sha256 == n.ca_pem_sha256
+                    && o.endpoint.as_ref().map(|e| e.reload_key())
+                        == n.endpoint.as_ref().map(|e| e.reload_key())
             }) {
                 new.inherit(o);
             }
@@ -2973,11 +3070,14 @@ fn jwks_cert_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
 /// `{"tls_client_spiffe_bundle_url": <URL as written>, "tls_client_spiffe_bundle_ca_pem_path":
 /// <path as written, or null>, "tls_client_spiffe_bundle_ca_pem_sha256": <the lowercase hex
 /// SHA-256 of that file's bytes as built read them, or null>, "tls_client_auth_san_uri":
-/// <the SPIFFE ID as written>}`.
+/// <the SPIFFE ID as written>}`. With `tls_client_spiffe_bundle_profile = "https_spiffe"`
+/// (ADR-0034) it also has `tls_client_spiffe_bundle_profile`, the endpoint SPIFFE ID, the
+/// bootstrap path and the SHA-256 of its bytes, and the state path; an `https_web` entry has
+/// none of them, so its digest is the one it had before.
 fn spiffe_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
     let sp = built.find(&a.id)?.spiffe.as_ref()?;
     let s = &sp.source.inner;
-    Some(serde_json::json!({
+    let mut row = serde_json::json!({
         "tls_client_spiffe_bundle_url": a.tls_client_spiffe_bundle_url.clone(),
         "tls_client_spiffe_bundle_ca_pem_path": s
             .ca_pem_path
@@ -2985,7 +3085,18 @@ fn spiffe_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
             .map(|p| p.display().to_string()),
         "tls_client_spiffe_bundle_ca_pem_sha256": s.ca_pem_sha256.clone(),
         "tls_client_auth_san_uri": sp.name.value(),
-    }))
+    });
+    // https_spiffe only (ADR-0034): an https_web entry keeps its digest, whether or not it
+    // writes the profile.
+    if let Some(ep) = &s.endpoint {
+        row["tls_client_spiffe_bundle_profile"] = "https_spiffe".into();
+        row["tls_client_spiffe_bundle_endpoint_spiffe_id"] = ep.id.clone().into();
+        row["tls_client_spiffe_bundle_bootstrap_path"] =
+            ep.bootstrap_path.display().to_string().into();
+        row["tls_client_spiffe_bundle_bootstrap_sha256"] = ep.bootstrap_sha256.clone().into();
+        row["tls_client_spiffe_bundle_state_path"] = ep.state_path.display().to_string().into();
+    }
+    Some(row)
 }
 
 /// The RFC 7638 SHA-256 thumbprint (base64url) of a public JWK: the required members of its
@@ -4043,6 +4154,10 @@ mod tests {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         };
         let e = Clients::agents(&[neither], policy())
             .unwrap_err()
@@ -5865,6 +5980,10 @@ mod tests {
                     tls_client_cert_from_jwks: false,
                     tls_client_spiffe_bundle_url: None,
                     tls_client_spiffe_bundle_ca_pem_path: None,
+                    tls_client_spiffe_bundle_profile: None,
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+                    tls_client_spiffe_bundle_bootstrap_path: None,
+                    tls_client_spiffe_bundle_state_path: None,
                 },
             ],
             policy(),
@@ -6762,6 +6881,274 @@ mod tests {
             assert_eq!(changed((&list, &rotated), (&l, &built(&l))), ["coder"]);
             assert_ne!(list_sha256(&list, &rotated), list_sha256(&l, &built(&l)));
         }
+    }
+
+    // --- tls_client_spiffe_bundle_profile (ADR-0034) ----------------------------------------
+
+    const ENDPOINT_ID: &str = "spiffe://example.org/spire/server";
+
+    /// An `https_spiffe` entry for `coder`, with a bootstrap file of `root` in `dir`.
+    fn https_spiffe(dir: &std::path::Path, root: &TestCa) -> AgentConfig {
+        let bootstrap = dir.join("bootstrap.json");
+        std::fs::write(&bootstrap, bundle_doc(&[root], 1).to_string()).unwrap();
+        AgentConfig {
+            tls_client_spiffe_bundle_profile: Some(crate::config::SpiffeBundleProfile::HttpsSpiffe),
+            tls_client_spiffe_bundle_endpoint_spiffe_id: Some(ENDPOINT_ID.into()),
+            tls_client_spiffe_bundle_bootstrap_path: Some(bootstrap),
+            tls_client_spiffe_bundle_state_path: Some(dir.join("state.json")),
+            ..from_bundle("coder", BUNDLE_URL, CODER_ID)
+        }
+    }
+
+    #[test]
+    fn tls_client_spiffe_bundle_profile_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = TestCa::new("example.org root");
+        let ca_file = TestCa::new("endpoint CA").write(dir.path(), "ca.pem");
+        let refused =
+            |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap_err().to_string();
+        let entry = https_spiffe(dir.path(), &root);
+        let c = Clients::agents(std::slice::from_ref(&entry), policy()).unwrap();
+        let ep = c.find("coder").unwrap().spiffe.as_ref().unwrap();
+        let ep = ep.source.inner.endpoint.as_ref().unwrap();
+        assert_eq!(ep.id, ENDPOINT_ID);
+        // `https_web` written out is the default, with no endpoint trust.
+        let web = AgentConfig {
+            tls_client_spiffe_bundle_profile: Some(crate::config::SpiffeBundleProfile::HttpsWeb),
+            ..from_bundle("coder", BUNDLE_URL, CODER_ID)
+        };
+        let c = Clients::agents(std::slice::from_ref(&web), policy()).unwrap();
+        let src = &c.find("coder").unwrap().spiffe.as_ref().unwrap().source;
+        assert!(src.inner.endpoint.is_none());
+
+        let spiffe_only = "are for tls_client_spiffe_bundle_profile = \"https_spiffe\"";
+        let needs = "tls_client_spiffe_bundle_profile = \"https_spiffe\" needs";
+        for (bad, want) in [
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_ca_pem_path: Some(ca_file.clone()),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_ca_pem_path is for the https_web profile",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+                    ..entry.clone()
+                },
+                needs,
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_bootstrap_path: None,
+                    ..entry.clone()
+                },
+                needs,
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_state_path: None,
+                    ..entry.clone()
+                },
+                needs,
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: Some(
+                        "https://spire.example.org/".into(),
+                    ),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_endpoint_spiffe_id is not a valid SPIFFE ID",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: Some(
+                        "spiffe://example.org".into(),
+                    ),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_endpoint_spiffe_id is not a valid SPIFFE ID",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: Some(
+                        "spiffe://other.org/spire/server".into(),
+                    ),
+                    ..entry.clone()
+                },
+                "is in trust domain \"other.org\", but tls_client_auth_san_uri is in \
+                 \"example.org\"",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_bootstrap_path: Some(dir.path().join("missing")),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_bootstrap_path",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_url: Some("http://127.0.0.1:8443/".into()),
+                    ..entry.clone()
+                },
+                "must be https:// with tls_client_spiffe_bundle_profile = \"https_spiffe\"",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_profile: None,
+                    ..entry.clone()
+                },
+                spiffe_only,
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_endpoint_spiffe_id: Some(ENDPOINT_ID.into()),
+                    ..web.clone()
+                },
+                spiffe_only,
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_state_path: Some(dir.path().join("s.json")),
+                    ..web.clone()
+                },
+                spiffe_only,
+            ),
+        ] {
+            let e = refused(&[bad]);
+            assert!(e.starts_with("[[agents]] `coder`: "), "{e}");
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        for key in [
+            "tls_client_spiffe_bundle_profile",
+            "tls_client_spiffe_bundle_endpoint_spiffe_id",
+            "tls_client_spiffe_bundle_bootstrap_path",
+            "tls_client_spiffe_bundle_state_path",
+        ] {
+            let mut bare = AgentConfig::with_secret_sha256("coder", sha("c"));
+            match key {
+                "tls_client_spiffe_bundle_profile" => {
+                    bare.tls_client_spiffe_bundle_profile = entry.tls_client_spiffe_bundle_profile
+                }
+                "tls_client_spiffe_bundle_endpoint_spiffe_id" => {
+                    bare.tls_client_spiffe_bundle_endpoint_spiffe_id =
+                        entry.tls_client_spiffe_bundle_endpoint_spiffe_id.clone()
+                }
+                "tls_client_spiffe_bundle_bootstrap_path" => {
+                    bare.tls_client_spiffe_bundle_bootstrap_path =
+                        entry.tls_client_spiffe_bundle_bootstrap_path.clone()
+                }
+                _ => {
+                    bare.tls_client_spiffe_bundle_state_path =
+                        entry.tls_client_spiffe_bundle_state_path.clone()
+                }
+            }
+            let e = refused(&[bare]);
+            assert!(
+                e.contains(&format!("{key} needs tls_client_spiffe_bundle_url")),
+                "{e}"
+            );
+        }
+        // Two entries of one URL agree on the profile and its settings; an agent and a PEP
+        // likewise.
+        let reviewer = AgentConfig {
+            id: "reviewer".into(),
+            tls_client_auth_san_uri: Some(REVIEWER_ID.into()),
+            ..entry.clone()
+        };
+        let c = Clients::agents(&[entry.clone(), reviewer.clone()], policy()).unwrap();
+        let (a, b) = (
+            &c.find("coder").unwrap().spiffe.as_ref().unwrap().source,
+            &c.find("reviewer").unwrap().spiffe.as_ref().unwrap().source,
+        );
+        assert!(a.is(b));
+        let web_reviewer = AgentConfig {
+            id: "reviewer".into(),
+            tls_client_auth_san_uri: Some(REVIEWER_ID.into()),
+            ..web.clone()
+        };
+        let e = refused(&[entry.clone(), web_reviewer]);
+        assert!(e.contains("entries that share a bundle URL"), "{e}");
+        let rules = ClientRules::from_config(&tls_config());
+        let pep = AgentConfig {
+            id: "gateway".into(),
+            tls_client_auth_san_uri: Some("spiffe://example.org/gateway".into()),
+            tls_client_spiffe_bundle_endpoint_spiffe_id: Some(
+                "spiffe://example.org/another/server".into(),
+            ),
+            ..entry.clone()
+        };
+        let e = rules
+            .check(std::slice::from_ref(&entry), &[pep], now())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("[[peps]] `gateway`: "), "{e}");
+        assert!(e.contains("entries that share a bundle URL"), "{e}");
+    }
+
+    #[test]
+    fn the_list_digest_covers_the_https_spiffe_settings_only_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = TestCa::new("example.org root");
+        let built = |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap();
+        let unset = [from_bundle("coder", BUNDLE_URL, CODER_ID)];
+        let web = [AgentConfig {
+            tls_client_spiffe_bundle_profile: Some(crate::config::SpiffeBundleProfile::HttpsWeb),
+            ..from_bundle("coder", BUNDLE_URL, CODER_ID)
+        }];
+        // `https_web` written out is no change of the entry and no change of the digest.
+        assert_eq!(
+            list_sha256(&unset, &built(&unset)),
+            list_sha256(&web, &built(&web))
+        );
+        assert!(
+            entry_changes((&unset, &built(&unset)), (&web, &built(&web)))
+                .changed
+                .is_empty()
+        );
+        let spiffe = [https_spiffe(dir.path(), &root)];
+        let first = built(&spiffe);
+        let bootstrap = spiffe[0]
+            .tls_client_spiffe_bundle_bootstrap_path
+            .clone()
+            .unwrap();
+        let digest = |rows: Value| hex::encode(Sha256::digest(rows.to_string().as_bytes()));
+        assert_eq!(
+            list_sha256(&spiffe, &first),
+            digest(json!([
+                ["coder", null, [], {
+                    "tls_client_spiffe_bundle_url": BUNDLE_URL,
+                    "tls_client_spiffe_bundle_ca_pem_path": null,
+                    "tls_client_spiffe_bundle_ca_pem_sha256": null,
+                    "tls_client_auth_san_uri": CODER_ID,
+                    "tls_client_spiffe_bundle_profile": "https_spiffe",
+                    "tls_client_spiffe_bundle_endpoint_spiffe_id": ENDPOINT_ID,
+                    "tls_client_spiffe_bundle_bootstrap_path": bootstrap.display().to_string(),
+                    "tls_client_spiffe_bundle_bootstrap_sha256":
+                        hex::encode(Sha256::digest(std::fs::read(&bootstrap).unwrap())),
+                    "tls_client_spiffe_bundle_state_path":
+                        dir.path().join("state.json").display().to_string(),
+                }],
+            ]))
+        );
+        assert_eq!(
+            entry_changes((&unset, &built(&unset)), (&spiffe, &first)).changed,
+            ["coder"]
+        );
+        // A new bootstrap content is a change of the entry, and a reload does not keep the
+        // old source's bundle for it.
+        std::fs::write(
+            &bootstrap,
+            bundle_doc(&[&TestCa::new("new root")], 2).to_string(),
+        )
+        .unwrap();
+        let second = built(&spiffe);
+        assert_eq!(
+            entry_changes((&spiffe, &first), (&spiffe, &second)).changed,
+            ["coder"]
+        );
     }
 
     /// The bundle roots decide, with every rule of `tls_client_auth`, and the one answer.

@@ -316,7 +316,7 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # tls_client_crl_issuer_pem_path = "/etc/attenuo/agents-int.pem"
 # tls_client_crl_stale = "refuse"     # the default; "allow" keeps using a CRL past nextUpdate
 # tls_client_crl_missing = "refuse"   # the default; "allow" accepts a CA's certificates unchecked
-# Or the CAs of an X.509-SVID from a SPIFFE bundle endpoint (SPIRE's, https_web profile):
+# Or the CAs of an X.509-SVID from a SPIFFE bundle endpoint (SPIRE's):
 # the x509-svid roots of the bundle, fetched on first use and refreshed (every
 # spiffe_refresh_hint seconds, kept between 30 and 300), so a CA rotation needs no reload.
 # tls_client_auth_san_uri must then be a SPIFFE ID, whose trust domain is the bundle's. Not
@@ -326,6 +326,16 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # is the trust roots); without it, any web PKI CA vouches for the endpoint.
 # tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
 # tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
+# That is the endpoint's https_web profile (the default). For SPIRE's https_spiffe profile,
+# where the endpoint presents its own X.509-SVID, set the profile instead of the CA file: the
+# SVID must carry the endpoint SPIFFE ID and chain to the bundle attenuo holds, first the
+# bootstrap file (a SPIFFE bundle, `spire-server bundle show -format spiffe`), then the last
+# bundle it fetched, which it keeps in the state file (written by the server, mode 0600; its
+# directory must exist). No web PKI root and no host name check then (ADR-0034).
+# tls_client_spiffe_bundle_profile = "https_spiffe"
+# tls_client_spiffe_bundle_endpoint_spiffe_id = "spiffe://example.org/spire/server"
+# tls_client_spiffe_bundle_bootstrap_path = "/etc/attenuo/example.org.bundle.json"
+# tls_client_spiffe_bundle_state_path = "/var/lib/attenuo/example.org.bundle.json"
 
 # Agents also authenticate on every token exchange (hop n to n+1) as the `actor` they name.
 [[agents]]

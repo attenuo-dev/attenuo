@@ -11,7 +11,9 @@
 //! fetch (until the maximum age, then refused); a root rotation with no reload (the new root at
 //! once, the removed root within the refresh time); the fetch bounds under hostile anonymous
 //! traffic; certificate-bound tokens; an agents reload on an open connection; a PEP; the metrics;
-//! and the start refusals.
+//! and the start refusals. With the `https_spiffe` endpoint profile (ADR-0034): an endpoint that
+//! presents an X.509-SVID checked against the bootstrap bundle, the state file, a rotation
+//! with no reload, an endpoint with another SPIFFE ID, and the start refusals.
 
 // Configs are built field by field, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -54,6 +56,8 @@ const CODER: &str = "spiffe://example.org/ns/agents/sa/coder";
 const REVIEWER: &str = "spiffe://example.org/ns/agents/sa/reviewer";
 const STRANGER: &str = "spiffe://other.org/ns/agents/sa/stranger";
 const GATEWAY: &str = "spiffe://example.org/ns/peps/sa/gateway";
+/// The SPIFFE ID of the bundle endpoint's X.509-SVID in the `https_spiffe` tests.
+const ENDPOINT: &str = "spiffe://example.org/spire/server";
 
 const POLICY: &str = r#"
 @id("allow")
@@ -138,6 +142,12 @@ struct Opts {
     coder_id: Option<&'static str>,
     /// More sections, as TOML.
     extra: String,
+    /// The `https_spiffe` profile (ADR-0034) for `coder`, `reviewer` and `gateway`: the
+    /// endpoint presents an X.509-SVID of [`ENDPOINT`] from the example.org root, checked
+    /// against `bootstrap.json` first; `stranger` is left out.
+    https_spiffe: bool,
+    /// The endpoint SPIFFE ID the entries name with `https_spiffe` (default [`ENDPOINT`]).
+    endpoint_id: Option<&'static str>,
 }
 
 /// The server's files and helpers that outlive one config.
@@ -170,6 +180,28 @@ fn lists(dir: &Path, spire: &TlsKeyServer, opts: &Opts) -> String {
              tls_client_auth_san_uri = \"{san}\"\n\n"
         )
     };
+    if opts.https_spiffe {
+        let entry = |kind: &str, id: &str, san: &str| {
+            format!(
+                "[[{kind}]]\nid = \"{id}\"\ntls_client_spiffe_bundle_url = \"{url}\"\n\
+                 tls_client_spiffe_bundle_profile = \"https_spiffe\"\n\
+                 tls_client_spiffe_bundle_endpoint_spiffe_id = \"{}\"\n\
+                 tls_client_spiffe_bundle_bootstrap_path = \"{}\"\n\
+                 tls_client_spiffe_bundle_state_path = \"{}\"\n\
+                 tls_client_auth_san_uri = \"{san}\"\n\n",
+                opts.endpoint_id.unwrap_or(ENDPOINT),
+                dir.join("bootstrap.json").display(),
+                dir.join("state/bundle.json").display(),
+            )
+        };
+        return format!(
+            "[[agents]]\nid = \"planner\"\nsecret_sha256 = \"{}\"\n\n{}{}{}",
+            sha256_hex("planner-secret"),
+            entry("agents", "coder", opts.coder_id.unwrap_or(CODER)),
+            entry("agents", "reviewer", REVIEWER),
+            entry("peps", "gateway", GATEWAY),
+        );
+    }
     format!(
         "[[agents]]\nid = \"planner\"\nsecret_sha256 = \"{}\"\n\n{}{}{}{}",
         sha256_hex("planner-secret"),
@@ -244,8 +276,23 @@ impl Harness {
         let ca = Ca::new("spiffe test server CA");
         let spire_ca = Ca::new("spiffe test bundle endpoint CA");
         spire_ca.write(dir.path(), "spire-ca.pem");
-        let spire = TlsKeyServer::start(&spire_ca).await;
         let root = Ca::new("example.org SPIRE root");
+        let spire = if opts.https_spiffe {
+            // SPIRE's own server SVID, from the trust domain's root.
+            let (cert, key) = root.leaf_with(&[], |p| {
+                p.subject_alt_names = vec![rcgen::SanType::URI(ENDPOINT.try_into().unwrap())];
+                p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            });
+            std::fs::create_dir(dir.path().join("state")).unwrap();
+            std::fs::write(
+                dir.path().join("bootstrap.json"),
+                bundle(&[&root], json!({"spiffe_sequence": 1})).to_string(),
+            )
+            .unwrap();
+            TlsKeyServer::start_with_identity(vec![cert], key).await
+        } else {
+            TlsKeyServer::start(&spire_ca).await
+        };
         let other = Ca::new("other.org SPIRE root");
         spire.serve("/bundle", bundle(&[&root], json!({"spiffe_sequence": 1})));
         spire.serve("/other", bundle(&[&other], json!({})));
@@ -1062,5 +1109,179 @@ async fn the_start_refusals() {
         let cfg = load(dir.path(), &upstream).unwrap();
         let e = attenuo_server::build(&cfg).err().unwrap();
         assert!(format!("{e:#}").contains(want), "{want}: {e:#}");
+    }
+}
+
+// --- the https_spiffe endpoint profile (ADR-0034) ------------------------------------------
+
+/// The bundle endpoint presents SPIRE's server X.509-SVID, checked against the bootstrap
+/// bundle: the agent authenticates as with `https_web`, the record is the same, and the
+/// bundle is written to the state file (mode 0600). A rotation published at the endpoint
+/// is followed with no reload, and the state file follows it.
+#[tokio::test]
+async fn an_https_spiffe_endpoint_serves_the_bundle() {
+    let h = Harness::start(Opts {
+        https_spiffe: true,
+        ..Opts::default()
+    })
+    .await;
+    let coder = svid(&h.root, &[CODER]);
+    h.intake(Via::Native(Some(&coder))).await.ok("hop 0");
+    h.exchange(Via::Fwd(Some(&coder)), "coder")
+        .await
+        .ok("exchange");
+    assert_eq!(h.last("token.exchange").await["agents"][1], "coder");
+    h.exchange(Via::Native(Some(&svid(&h.root, &[REVIEWER]))), "reviewer")
+        .await
+        .ok("reviewer");
+    assert_eq!(h.spire.hits("/bundle"), 1, "one fetch for the shared URL");
+    assert_eq!(h.metric("spiffe_bundle_fetches_total{result=\"ok\"}"), "1");
+    let state = h.dir.path().join("state/bundle.json");
+    let read_state =
+        || -> Option<Value> { serde_json::from_slice(&std::fs::read(&state).ok()?).ok() };
+    let wait_for = |want: String| async move {
+        for _ in 0..250 {
+            if read_state().is_some_and(|s| {
+                let ders: Vec<Vec<u8>> = s["bundle"]["keys"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|k| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(k["x5c"][0].as_str().unwrap())
+                            .unwrap()
+                    })
+                    .collect();
+                let mut sorted: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
+                sorted.sort_unstable();
+                use sha2::Digest;
+                let mut d = sha2::Sha256::new();
+                for der in sorted {
+                    d.update((der.len() as u64).to_be_bytes());
+                    d.update(der);
+                }
+                hex::encode(d.finalize()) == want
+            }) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    };
+    assert!(wait_for(roots_sha256(&[&h.root])).await);
+    let s = read_state().unwrap();
+    assert_eq!(s["trust_domain"], "example.org");
+    assert_eq!(s["endpoint_spiffe_id"], ENDPOINT);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A new root published at the endpoint: in force at the next refresh, with no reload,
+    // over a connection the bundle held vouches for.
+    let next = Ca::new("example.org SPIRE root 2");
+    h.spire.serve(
+        "/bundle",
+        bundle(&[&h.root, &next], json!({"spiffe_sequence": 2})),
+    );
+    h.advance(300);
+    h.exchange(Via::Native(Some(&svid(&next, &[CODER]))), "coder")
+        .await
+        .ok("an SVID of the new root");
+    assert!(wait_for(roots_sha256(&[&h.root, &next])).await);
+    h.stop().await;
+}
+
+/// An endpoint whose X.509-SVID does not carry the configured endpoint SPIFFE ID gives no
+/// bundle: no client is authenticated, with the one answer, and the fetch counts as
+/// unavailable. No state file is written.
+#[tokio::test]
+async fn an_https_spiffe_endpoint_with_another_id_gives_no_bundle() {
+    let h = Harness::start(Opts {
+        https_spiffe: true,
+        endpoint_id: Some("spiffe://example.org/spire/other-server"),
+        ..Opts::default()
+    })
+    .await;
+    let coder = svid(&h.root, &[CODER]);
+    for via in [Via::Native(Some(&coder)), Via::Fwd(Some(&coder))] {
+        let a = h.exchange(via, "coder").await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{a:?}");
+        assert_eq!(a.code(), FAILED);
+        h.advance(60);
+    }
+    assert_eq!(h.spire.hits("/bundle"), 0, "refused in the handshake");
+    assert_eq!(
+        h.metric("spiffe_bundle_fetches_total{result=\"unavailable\"}"),
+        "2"
+    );
+    assert!(!h.dir.path().join("state/bundle.json").exists());
+    h.stop().await;
+}
+
+/// The `https_spiffe` start refusals, with the entry's name.
+#[tokio::test]
+async fn the_https_spiffe_start_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::new("server");
+    let server_files = ca.write_server_files(dir.path(), &["127.0.0.1"]);
+    let idp = Idp::start().await;
+    let upstream = FakeMcpServer::new(&["read_file"]).spawn().await.unwrap();
+    let root = Ca::new("example.org SPIRE root");
+    let bootstrap = dir.path().join("bootstrap.json");
+    std::fs::write(&bootstrap, bundle(&[&root], json!({})).to_string()).unwrap();
+    let base = format!(
+        "tls_client_spiffe_bundle_url = \"https://spire.example.org/\"\n\
+         tls_client_auth_san_uri = \"spiffe://example.org/a\"\n\
+         tls_client_spiffe_bundle_bootstrap_path = \"{}\"\n",
+        bootstrap.display()
+    );
+    let state = format!(
+        "tls_client_spiffe_bundle_state_path = \"{}\"\n",
+        dir.path().join("state.json").display()
+    );
+    for (entry, want) in [
+        (
+            format!("{base}tls_client_spiffe_bundle_profile = \"https_spiffe\"\n{state}"),
+            "needs tls_client_spiffe_bundle_endpoint_spiffe_id",
+        ),
+        (
+            format!(
+                "{base}tls_client_spiffe_bundle_profile = \"https_spiffe\"\n{state}\
+                 tls_client_spiffe_bundle_endpoint_spiffe_id = \"spiffe://other.org/spire\"\n"
+            ),
+            "is in trust domain \"other.org\"",
+        ),
+        (
+            format!("{base}{state}tls_client_spiffe_bundle_endpoint_spiffe_id = \"{ENDPOINT}\"\n"),
+            "are for tls_client_spiffe_bundle_profile = \"https_spiffe\"",
+        ),
+        (
+            format!(
+                "{base}tls_client_spiffe_bundle_profile = \"https_spiffe\"\n{state}\
+                 tls_client_spiffe_bundle_endpoint_spiffe_id = \"{ENDPOINT}\"\n\
+                 tls_client_spiffe_bundle_ca_pem_path = \"{}\"\n",
+                bootstrap.display()
+            ),
+            "tls_client_spiffe_bundle_ca_pem_path is for the https_web profile",
+        ),
+        (
+            format!("{base}tls_client_spiffe_bundle_profile = \"https_mtls\"\n"),
+            "unknown variant",
+        ),
+    ] {
+        let lists = format!("[[agents]]\nid = \"coder\"\n{entry}\n");
+        write_config(
+            (dir.path(), &server_files, &idp, free_port()),
+            &Opts::default(),
+            &lists,
+        );
+        let e = match load(dir.path(), &upstream) {
+            Err(e) => e,
+            Ok(cfg) => attenuo_server::build(&cfg).err().unwrap(),
+        };
+        let e = format!("{e:#}");
+        assert!(e.contains(want), "{want}: {e}");
     }
 }
