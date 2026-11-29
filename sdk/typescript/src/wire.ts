@@ -3,6 +3,7 @@
 import { capabilitiesToJson, type CapabilityLike } from "./capability.js";
 import {
   ApiError,
+  ApprovalDeclinedError,
   ApprovalNotGrantedError,
   ApprovalRequiredError,
   AttenuoError,
@@ -160,6 +161,10 @@ export function approvalReady(a: Approval): boolean {
  * pending approvals as it keeps (32), and a PEP that gets diagnostics sees
  * `"too many pending approvals for this run"` in `diagnostics`. The call is then simply denied
  * until an approval of the run is decided or lapses.
+ *
+ * On `reason === "approval_declined"` (the server sets `[approvals]
+ * decline_blocks_retry_seconds`), `approvalId` is the declined approval and `blockedUntil` is
+ * when asking again for the call makes sense.
  */
 export interface AuthzenDecision {
   decision: boolean;
@@ -170,6 +175,7 @@ export interface AuthzenDecision {
   approvalId?: string;
   callHash?: string;
   expiresAt?: Date;
+  blockedUntil?: Date;
   /** Set on a batch entry the server could not decide (it counts as a deny). */
   error?: AuthzenEntryError;
 }
@@ -644,6 +650,8 @@ export function authzenFromResponse(body: unknown): AuthzenDecision {
   if (typeof ctx.call_hash === "string" && ctx.call_hash !== "") d.callHash = ctx.call_hash;
   const expiresAt = optTime(ctx.expires_at);
   if (expiresAt !== undefined) d.expiresAt = expiresAt;
+  const blockedUntil = optTime(ctx.blocked_until);
+  if (blockedUntil !== undefined) d.blockedUntil = blockedUntil;
   const error = entryError(ctx.error);
   if (error !== undefined) d.error = error;
   return d;
@@ -858,7 +866,8 @@ function proxyDecisionId(headerValue: string | undefined, data: Json): string | 
 /**
  * The `result` of a JSON-RPC response, or the right error. Denials (`-32003` that the proxy
  * vouches for with `X-Attenuo-Decision-Id`) throw `DeniedError`; a `-32003` without that proof
- * is an upstream's own error and throws `RpcError`. A `-32008` with the same proof throws
+ * is an upstream's own error and throws `RpcError`; one with reason `approval_declined` throws
+ * `ApprovalDeclinedError`. A `-32008` with the same proof throws
  * `ApprovalRequiredError`. `-32001` or HTTP 401 throws `UnauthorizedError` with the error's
  * `data.reason` as `reason` and, when the header vouches for it, its `data.decision_id`. HTTP 503
  * with `-32006` throws `UnavailableError` and HTTP 429 with `-32007` `RateLimitedError`, when the
@@ -892,6 +901,19 @@ export function rpcMessageResult(
     if (e.code === CODE_DENIED) {
       const id = proxyDecisionId(headerId, data);
       if (id !== undefined) {
+        if (data.reason === "approval_declined") {
+          const approvalId =
+            typeof data.approval_id === "string" && data.approval_id !== ""
+              ? data.approval_id
+              : undefined;
+          throw new ApprovalDeclinedError(
+            id,
+            approvalId,
+            optTime(data.blocked_until),
+            message,
+            data,
+          );
+        }
         throw new DeniedError(String(data.reason ?? "unknown"), id, message, data);
       }
     }

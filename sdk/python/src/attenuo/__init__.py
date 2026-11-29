@@ -129,6 +129,7 @@ from .dpop import (
 )
 from .errors import (
     ApiError,
+    ApprovalDeclined,
     ApprovalNotGranted,
     ApprovalRequired,
     AttenuoError,
@@ -178,6 +179,7 @@ __all__ = [
     "ApiError",
     "Approval",
     "ApprovalClaims",
+    "ApprovalDeclined",
     "ApprovalNotGranted",
     "ApprovalPage",
     "ApprovalRequired",

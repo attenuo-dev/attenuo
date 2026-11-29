@@ -148,7 +148,6 @@ fn constants(text: &str, names: &[&str]) -> Vec<(String, String)> {
 /// http-api.md`, "Refused exchanges are audited").
 const NOT_ERROR_CODES: &[&str] = &[
     "admin_action",
-    "approval_declined",
     "approval_granted",
     "approval_requested",
     "capability_allow",

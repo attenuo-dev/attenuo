@@ -941,3 +941,56 @@ fn file_store_positions_survive_delete_vacuum_and_reopen() {
     let (pos, _) = positions(&store)[0].clone();
     assert!(pos > highest, "{pos} is not above the deleted {highest}");
 }
+
+/// ADR-0029: `Holder::is_holder_of` is exact. Unlike `satisfies`, an approval asked for with
+/// no binding is not matched by a request that proved one, and a binding never matches the
+/// other kind.
+#[test]
+fn is_holder_of_is_exact_where_satisfies_is_not() {
+    use attenuo_audit::Holder;
+    let unbound = pending(1, "h", Duration::seconds(60));
+    let mut by_key = unbound.clone();
+    by_key.jkt = Some("k1".into());
+    let mut by_cert = unbound.clone();
+    by_cert.x5t_s256 = Some("c1".into());
+    let none = Holder::NONE;
+    let k1 = Holder {
+        jkt: Some("k1"),
+        x5t_s256: None,
+    };
+    let k2 = Holder {
+        jkt: Some("k2"),
+        x5t_s256: None,
+    };
+    let c1 = Holder {
+        jkt: None,
+        x5t_s256: Some("c1"),
+    };
+    // (holder, approval, satisfies, is_holder_of)
+    for (h, a, sat, own) in [
+        (none, &unbound, true, true),
+        (k1, &unbound, true, false),
+        (c1, &unbound, true, false),
+        (k1, &by_key, true, true),
+        (k2, &by_key, false, false),
+        (none, &by_key, false, false),
+        (c1, &by_key, false, false),
+        (c1, &by_cert, true, true),
+        (k1, &by_cert, false, false),
+    ] {
+        assert_eq!(
+            h.satisfies(a),
+            sat,
+            "{h:?} satisfies {:?}/{:?}",
+            a.jkt,
+            a.x5t_s256
+        );
+        assert_eq!(
+            h.is_holder_of(a),
+            own,
+            "{h:?} holds {:?}/{:?}",
+            a.jkt,
+            a.x5t_s256
+        );
+    }
+}

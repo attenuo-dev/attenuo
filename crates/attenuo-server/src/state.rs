@@ -342,6 +342,7 @@ impl AppState {
         let mut pipeline = Pipeline::new(policy, leases.clone(), audit.clone())
             .with_metrics(metrics.clone())
             .with_approval_ttl(config.approvals.ttl())
+            .with_decline_block(config.approvals.decline_block())
             .with_approval_verifier(keys.clone());
         let trace_settings = config.telemetry.resolve()?;
         let trace = trace_settings

@@ -15,6 +15,7 @@ import httpx
 from .capability import capabilities_to_json
 from .errors import (
     ApiError,
+    ApprovalDeclined,
     ApprovalNotGranted,
     ApprovalRequired,
     AttenuoError,
@@ -123,6 +124,10 @@ class AuthzenDecision:
     has as many pending approvals as it keeps (32), and a PEP that gets diagnostics sees
     ``"too many pending approvals for this run"`` in ``diagnostics``. The call is then simply
     denied until an approval of the run is decided or lapses.
+
+    On ``reason == "approval_declined"`` (the server sets ``[approvals]
+    decline_blocks_retry_seconds``), ``approval_id`` is the declined approval and
+    ``blocked_until`` is when asking again for the call makes sense.
     """
 
     decision: bool
@@ -134,6 +139,7 @@ class AuthzenDecision:
     call_hash: str | None = None
     expires_at: datetime | None = None
     error: AuthzenEntryError | None = None
+    blocked_until: datetime | None = None
 
     def __bool__(self) -> bool:
         return self.decision
@@ -648,6 +654,7 @@ def authzen_from_response(body: Any) -> AuthzenDecision:
         call_hash=_opt_str(ctx.get("call_hash")),
         expires_at=_opt_time(ctx.get("expires_at")),
         error=_entry_error(ctx.get("error")),
+        blocked_until=_opt_time(ctx.get("blocked_until")),
     )
 
 
@@ -823,7 +830,8 @@ def rpc_result(
     (``-32003`` that the proxy vouches for with ``X-Attenuo-Decision-Id``, see
     :func:`_proxy_decision_id`) raise
     :class:`Denied`; a ``-32003`` without that proof is an upstream's own error and raises
-    :class:`RpcError`. A ``-32008`` with the same proof raises :class:`ApprovalRequired`.
+    :class:`RpcError`; one with reason ``approval_declined`` raises :class:`ApprovalDeclined`.
+    A ``-32008`` with the same proof raises :class:`ApprovalRequired`.
     ``-32001`` or HTTP 401 raises :class:`Unauthorized` with the error's ``data.reason`` as
     ``reason`` and, when the header vouches for it, its ``data.decision_id``. HTTP 503 with
     ``-32006`` raises :class:`Unavailable` and HTTP 429 with ``-32007`` :class:`RateLimited`,
@@ -847,6 +855,14 @@ def rpc_result(
         if code == CODE_DENIED:
             proven = _proxy_decision_id(resp, data)
             if proven is not None:
+                if data.get("reason") == "approval_declined":
+                    raise ApprovalDeclined(
+                        proven,
+                        _opt_str(data.get("approval_id")),
+                        _opt_time(data.get("blocked_until")),
+                        message,
+                        data,
+                    )
                 raise Denied(str(data.get("reason", "unknown")), proven, message, data)
         if code == CODE_APPROVAL_REQUIRED:
             proven = _proxy_decision_id(resp, data)

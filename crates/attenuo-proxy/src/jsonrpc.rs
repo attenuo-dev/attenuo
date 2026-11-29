@@ -190,6 +190,28 @@ pub fn with_usage(mut response: Value, usage: Option<&Value>) -> Value {
     response
 }
 
+/// Add the declined approval of an `approval_declined` denial (ADR-0029) to the `data` of a
+/// `-32003` error response as `approval_id` and `blocked_until` (RFC 3339): the client may not
+/// ask for this call again before `blocked_until`. Unchanged when `declined` is `None` or the
+/// response has no error data.
+pub fn with_declined(mut response: Value, declined: Option<&crate::DeclinedApproval>) -> Value {
+    if let (Some(d), Some(data)) = (
+        declined,
+        response
+            .get_mut("error")
+            .and_then(|e| e.get_mut("data"))
+            .and_then(Value::as_object_mut),
+    ) {
+        data.insert("approval_id".into(), json!(d.approval_id));
+        let until = d
+            .blocked_until
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        data.insert("blocked_until".into(), Value::String(until));
+    }
+    response
+}
+
 /// The `method` of a request or notification, if it has one.
 pub fn method_of(msg: &Value) -> Option<&str> {
     msg.get("method").and_then(Value::as_str)

@@ -263,6 +263,10 @@ pub struct Metrics {
     approvals_decided: [[AtomicU64; 2]; 2],
     approvals_consumed: [AtomicU64; 2],
     approvals_expired: AtomicU64,
+    /// Gated calls refused `approval_declined` (ADR-0029).
+    approvals_reask_refused: AtomicU64,
+    /// Reads of the declined approvals that failed, so the call was asked as before (ADR-0029).
+    approvals_decline_lookup_errors: AtomicU64,
     /// Output labelling (ADR-0009): results recorded, by label (trusted, untrusted), and
     /// decisions on calls whose arguments matched the run's span index (calls the server
     /// matches: destructive ones, or every call when a policy reads argument taint), by
@@ -363,6 +367,8 @@ impl Default for Metrics {
             approvals_decided: Default::default(),
             approvals_consumed: Default::default(),
             approvals_expired: AtomicU64::default(),
+            approvals_reask_refused: AtomicU64::default(),
+            approvals_decline_lookup_errors: AtomicU64::default(),
             results_recorded: Default::default(),
             taint_matches: Default::default(),
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
@@ -741,6 +747,19 @@ impl Metrics {
         if let Some(i) = approver_index(by) {
             self.approvals_consumed[i].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Count one gated call refused `approval_declined`: its holder asked again for a call
+    /// declined less than `[approvals] decline_blocks_retry_seconds` ago (ADR-0029).
+    pub fn approval_reask_refused(&self) {
+        self.approvals_reask_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed read of a call's declined approvals: the decline block could not be
+    /// checked, so the call was asked for as before (ADR-0029).
+    pub fn approval_decline_lookup_error(&self) {
+        self.approvals_decline_lookup_errors
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one attempt to decide or use an approval that had expired (expiry is not a
@@ -1307,6 +1326,20 @@ impl Metrics {
             "approvals_expired_total",
             "Attempts to grant, decline or present an approval that had expired.",
             &self.approvals_expired,
+        );
+        simple_counter(
+            out,
+            "approvals_reask_refused_total",
+            "Gated calls refused approval_declined: the same holder asked again for a call \
+             declined less than [approvals] decline_blocks_retry_seconds ago.",
+            &self.approvals_reask_refused,
+        );
+        simple_counter(
+            out,
+            "approvals_decline_lookup_errors_total",
+            "Gated calls whose declined approvals could not be read, so the decline block was \
+             not checked and the call was asked for as before.",
+            &self.approvals_decline_lookup_errors,
         );
         header_lines(
             out,

@@ -862,6 +862,7 @@ impl Authorizer for StaticAuthorizer {
             limit: None,
             untrusted_args: None,
             usage: None,
+            declined: None,
         }
     }
 

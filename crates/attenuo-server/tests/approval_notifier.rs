@@ -474,6 +474,47 @@ async fn an_approval_nobody_decides_gets_an_expired_notice() {
     assert_eq!(expired_ids, [id.as_str(), id3.as_str()]);
 }
 
+/// ADR-0029: a re-ask refused `approval_declined` opens no approval, so nobody is notified.
+/// "Nothing else arrives" is checked against the pending notice of a later call, which the
+/// same queue delivers after any notice the refused re-asks would have caused.
+#[tokio::test]
+async fn a_blocked_reask_notifies_nobody_adr0029() {
+    let (r, hook) = receiver(0).await;
+    let h = Harness::start(&hook.url("/hook"), "ATTENUO_TEST_NOTIFY_SECRET_9", |c| {
+        c.approvals.decline_blocks_retry_seconds = 60;
+    })
+    .await;
+    let token = h.root().await;
+    let id = h.gated(&token, "alice/site").await;
+    r.wait_for("approval.pending").await;
+    h.admin_decide(&id, "decline").await;
+    r.wait_for("approval.decided").await;
+    for _ in 0..3 {
+        let v = h.call(&token, "delete_repo", "alice/site").await;
+        assert_eq!(v["error"]["data"]["reason"], "approval_declined", "{v}");
+    }
+    let later = h.gated(&token, "alice/other").await;
+    r.wait_for_approval("approval.pending", &later).await;
+    let kinds: Vec<(String, String)> = r
+        .delivered()
+        .iter()
+        .map(|v| {
+            (
+                v["type"].as_str().unwrap().to_string(),
+                v["approval_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("approval.pending".to_string(), id.clone()),
+            ("approval.decided".to_string(), id),
+            ("approval.pending".to_string(), later),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_receiver_answering_500_is_retried_with_the_same_event() {
     let (r, hook) = receiver(2).await;

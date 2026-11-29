@@ -264,6 +264,23 @@ impl Holder<'_> {
         let cert = one(approval.x5t_s256.as_deref(), self.x5t_s256);
         key && cert
     }
+
+    /// Did a request that proved `self` prove exactly the bindings `approval` was asked for
+    /// with, no more and no fewer? Unlike [`Holder::satisfies`], an approval asked for without
+    /// a binding matches only a request that proved none. A declined approval blocks asking
+    /// again only for its own holder (ADR-0029), so a request without a binding, for example
+    /// a PEP's unsigned chain, cannot block the calls of the hop's DPoP key or certificate,
+    /// nor the other way round. Thumbprints are compared in constant time.
+    pub fn is_holder_of(&self, approval: &Approval) -> bool {
+        let one = |wanted: Option<&str>, proved: Option<&str>| match (wanted, proved) {
+            (None, None) => true,
+            (Some(w), Some(p)) => attenuo_token::constant_time_eq(w.as_bytes(), p.as_bytes()),
+            _ => false,
+        };
+        let key = one(approval.jkt.as_deref(), self.jkt);
+        let cert = one(approval.x5t_s256.as_deref(), self.x5t_s256);
+        key && cert
+    }
 }
 
 /// What taking an approval for a call found ([`crate::ApprovalStore::take_approval`],

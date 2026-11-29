@@ -394,6 +394,7 @@ impl Authorizer for ServerAuthorizer {
             reason: d.reason,
             decision_id: d.decision_id,
             approval: d.approval,
+            declined: d.declined,
             limit: d.limit.as_ref().map(LimitHit::to_json),
             untrusted_args: (!d.untrusted_args.is_empty())
                 .then(|| untrusted_args_json(&d.untrusted_args)),

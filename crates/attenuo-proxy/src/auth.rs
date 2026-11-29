@@ -41,6 +41,10 @@ pub struct AuthDecision {
     /// `{calls, amount, destination_seen}` (run-limits design section 3.5), which the `-32008`
     /// and `-32003` error data carry as `usage`. `None` for any other tool.
     pub usage: Option<serde_json::Value>,
+    /// For an `approval_declined` decision: the declined approval that blocks asking again,
+    /// and when the block ends (ADR-0029), which the `-32003` error data carries as
+    /// `approval_id` and `blocked_until`. `None` otherwise.
+    pub declined: Option<DeclinedApproval>,
 }
 
 /// The `params._meta` key that carries a signed approval token (output labelling, ADR-0009).
@@ -72,6 +76,16 @@ pub struct ApprovalTicket {
     pub expires_at: OffsetDateTime,
 }
 
+/// The declined approval behind an `approval_declined` decision (ADR-0029).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclinedApproval {
+    /// The approval that was declined.
+    pub approval_id: Uuid,
+    /// When the same holder may ask for the call again: the decline plus `[approvals]
+    /// decline_blocks_retry_seconds`.
+    pub blocked_until: OffsetDateTime,
+}
+
 impl AuthDecision {
     /// An allow decision with this reason, recorded as `decision_id`.
     pub fn allow(reason: impl Into<String>, decision_id: Uuid) -> Self {
@@ -83,6 +97,7 @@ impl AuthDecision {
             limit: None,
             untrusted_args: None,
             usage: None,
+            declined: None,
         }
     }
 
@@ -96,12 +111,19 @@ impl AuthDecision {
             limit: None,
             untrusted_args: None,
             usage: None,
+            declined: None,
         }
     }
 
     /// Attach the pending approval of an `approval_required` decision.
     pub fn with_approval(mut self, approval: Option<ApprovalTicket>) -> Self {
         self.approval = approval;
+        self
+    }
+
+    /// Attach the declined approval of an `approval_declined` decision.
+    pub fn with_declined(mut self, declined: Option<DeclinedApproval>) -> Self {
+        self.declined = declined;
         self
     }
 

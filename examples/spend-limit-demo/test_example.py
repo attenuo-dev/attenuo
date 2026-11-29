@@ -166,6 +166,21 @@ def test_agent_reports_an_approval_request() -> None:
     assert "approval a-1" in proc.stdout
 
 
+def test_agent_reports_a_blocked_reask() -> None:
+    data = {
+        "reason": "approval_declined",
+        "decision_id": "d-4",
+        "approval_id": "a-1",
+        "blocked_until": "2026-11-29T12:10:00Z",
+    }
+    proc = _run_agent({"error": {"code": -32003, "message": "denied", "data": data}})
+    assert proc.returncode == 2
+    assert "DENIED  approval_declined" in proc.stdout
+    assert "approval a-1" in proc.stdout
+    assert "blocked  until 2026-11-29T12:10:00Z" in proc.stdout
+    assert "APPROVAL REQUIRED" not in proc.stdout
+
+
 def test_agent_reports_a_budget_refusal() -> None:
     limit = {"hop": 0, "kind": "sum", "arg": "amount", "max": 10000, "used": 10000}
     data = {"reason": "budget_exhausted", "decision_id": "d-3", "limit": limit}
@@ -204,3 +219,6 @@ def test_run_sh_end_to_end() -> None:
     assert "refused by  hop 0 cap 0  sum amount: 10000 of 10000 used, the call asked for 3000" in (
         proc.stdout
     )
+    # Asking again for the declined purchase is refused without a new approval (ADR-0029).
+    assert "DENIED  approval_declined" in proc.stdout
+    assert "asking again for this call is blocked until" in proc.stdout

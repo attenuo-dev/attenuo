@@ -398,6 +398,14 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
         out.push_str("certificate bound\n");
     }
     out.push_str(&fmt_record_budget(&r["budget"]));
+    if let Some(until) = r["approval"]["blocked_until"].as_str() {
+        // ADR-0029: an `approval_declined` decision names the declined approval.
+        out.push_str(&format!(
+            "declined    approval {}: asking again for this call is blocked until {}\n",
+            escape_controls(s(&r["approval"], "id")),
+            escape_controls(until)
+        ));
+    }
     out.push_str(&format!("hash        {}\n", s(e, "entry_hash")));
     out.push_str(&format!("prev hash   {}\n", s(e, "prev_hash")));
     let leases = v["lease_states"].as_array().cloned().unwrap_or_default();
@@ -1712,6 +1720,32 @@ would revoke 1 lease(s) if revoked now
             !text.contains("\nchain "),
             "admin records have no chain: {text}"
         );
+    }
+
+    #[test]
+    fn entry_view_names_the_declined_approval_and_the_end_of_the_block() {
+        let text = render_entry_view(&json!({
+            "entry": {"seq": 9, "entry_hash": "h9", "prev_hash": "h8",
+                      "record": {"kind": "decision", "decision": "deny", "agents": ["a"],
+                                 "reason": "approval_declined",
+                                 "approval": {"id": "ap1",
+                                              "blocked_until": "2026-10-24T10:05:00Z"}}},
+            "lease_states": [], "covered_by_checkpoint": null,
+        }));
+        assert!(
+            text.contains(
+                "declined    approval ap1: asking again for this call is blocked until \
+                 2026-10-24T10:05:00Z\n"
+            ),
+            "{text}"
+        );
+        let text = render_entry_view(&json!({
+            "entry": {"seq": 9, "entry_hash": "h9", "prev_hash": "h8",
+                      "record": {"kind": "decision", "decision": "allow", "agents": ["a"],
+                                 "approval": {"id": "ap1", "by": "user"}}},
+            "lease_states": [], "covered_by_checkpoint": null,
+        }));
+        assert!(!text.contains("declined"), "{text}");
     }
 
     #[test]

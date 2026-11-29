@@ -350,6 +350,10 @@ dpop_nonce = "off"
 # an operator at POST /admin/approvals/{id}; the agent then retries the identical call once.
 # Seconds a pending or granted approval stays usable (also capped by the calling hop's lease).
 ttl_seconds = 120
+# Seconds a declined approval blocks asking again for the same call by the same hop and
+# holder (ADR-0029). Such a call is denied approval_declined with blocked_until, and no new
+# approval is opened. 0 (the default) is off; at most 86400.
+# decline_blocks_retry_seconds = 0
 # The `aud` an approval ID token must carry. Default: the client id hop-0 intake expects for
 # the run's root agent. Prefer a client the agent does not control, such as your approval page.
 # client_id = "attenuo-approvals"

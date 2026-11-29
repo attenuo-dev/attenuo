@@ -514,11 +514,24 @@ async def test_authzen_approval_required_with_and_without_an_approval(make: Any)
     assert d.approval_id is None and d.expires_at is None and d.call_hash == "ab" * 32
     assert d.diagnostics == ["too many pending approvals for this run"]
 
+    # A blocked re-ask after a decline (ADR-0029) names the approval and the end of the block.
+    blocked = {
+        "reason": "approval_declined",
+        "decision_id": "d6",
+        "approval_id": ctx["approval_id"],
+        "blocked_until": "2026-11-06T10:07:00Z",
+    }
+    client, _ = make(lambda r: httpx.Response(200, json={"decision": False, "context": blocked}))
+    d = await call(client, "authzen_evaluate", "TOK", "github", "create_issue")
+    assert not d and d.reason == "approval_declined" and d.approval_id == ctx["approval_id"]
+    assert d.blocked_until is not None and d.blocked_until.minute == 7
+
     # Other answers leave the approval fields unset.
     allow = {"decision": True, "context": {"reason": "policy_allow", "decision_id": "d5"}}
     client, _ = make(lambda r: httpx.Response(200, json=allow))
     d = await call(client, "authzen_evaluate", "TOK", "github", "read_file")
     assert (d.approval_id, d.call_hash, d.expires_at) == (None, None, None)
+    assert d.blocked_until is None
 
 
 async def test_inspect_without_and_with_verify(make: Any) -> None:

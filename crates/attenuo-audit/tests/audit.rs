@@ -696,6 +696,23 @@ fn approval_records_keep_existing_hashes_and_pin_their_own() {
         "9d589abce954cbd4f96e3ea55404706600ef9992c6a300832326a9ca18d25d58"
     );
 
+    // ADR-0029: a decision refused because its holder's approval for the call was declined
+    // names that approval and when the block ends; the records above keep their hashes.
+    let mut blocked = base.clone();
+    blocked["decision"] = "deny".into();
+    blocked["reason"] = "approval_declined".into();
+    blocked["approval"] = serde_json::json!({
+        "id": "00000000-0000-4000-8000-0000000000aa", "blocked_until": "2026-10-23T12:05:00Z"
+    });
+    let blocked: attenuo_core::DecisionRecord = serde_json::from_value(blocked).unwrap();
+    assert!(attenuo_audit::canonical_record_json(&blocked).contains(
+        r#""approval":{"blocked_until":"2026-10-23T12:05:00Z","id":"00000000-0000-4000-8000-0000000000aa"}"#
+    ));
+    assert_eq!(
+        compute_entry_hash(8, &"11".repeat(32), &blocked),
+        "745c0e46cfa59747636a42fa5cac60c70406472cdb384c56f859863cf5f46d04"
+    );
+
     let mut grant = base;
     grant["kind"] = "approval_grant".into();
     grant["reason"] = "approval_granted".into();
