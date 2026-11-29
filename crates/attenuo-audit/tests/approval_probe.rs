@@ -61,6 +61,7 @@ fn pending(n: usize, call_hash: &str, ttl: Duration) -> Approval {
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
     }
 }
 
@@ -84,8 +85,16 @@ fn granted(store: &dyn LeaseStore, n: usize, call_hash: &str) -> Approval {
 
 fn take(store: &dyn LeaseStore, hash: &str, decision: &str, now: OffsetDateTime) -> bool {
     store
-        .take_approval(&id("l1"), &id("l2"), hash, decision, now)
+        .take_approval(
+            &id("l1"),
+            &id("l2"),
+            hash,
+            attenuo_audit::Holder::NONE,
+            decision,
+            now,
+        )
         .unwrap()
+        .consumed()
         .is_some()
 }
 

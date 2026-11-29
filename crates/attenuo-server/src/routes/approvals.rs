@@ -22,7 +22,8 @@
 //! `typ: attenuo-approval+jwt`, signed with the issuer key that signs delegation tokens (same
 //! `kid`, same JWKS), whose claims (`iss`, `aud`, `sub` = the approver, `by`, `chain_id`,
 //! `lease`, `ch` = the call hash, `iat` = when it was granted, `exp` = `expires_at`, `jti` =
-//! the approval id, and `cnf.jkt` when the calling hop's token is DPoP-bound) all come from
+//! the approval id, and `cnf.jkt` or `cnf.x5t#S256` when the request that asked for it proved
+//! the calling hop's DPoP key or TLS client certificate, ADR-0027) all come from
 //! the stored approval, so every answer carries the same token
 //! ([`attenuo_token::approval`]). The agent may retry with it in
 //! `params._meta["dev.attenuo/approval"]` (AuthZEN: `context.approval_token`) instead of
@@ -118,6 +119,7 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
         "agents": a.chain.hops.iter().map(|h| h.agent.0.as_str()).collect::<Vec<_>>(),
         "created_at": fmt(a.created_at),
         "expires_at": fmt(a.expires_at),
+        "binding": binding_json(a),
     });
     if let Some(p) = &a.approver {
         v["approver"] = json!({
@@ -137,6 +139,82 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
         v["untrusted_args"] = crate::authz::untrusted_args_json(&a.untrusted_args);
     }
     v
+}
+
+/// The holder binding of the request that asked for `a` (ADR-0027): `{"kind": "none"}`,
+/// `{"kind": "dpop", "thumbprint": <jkt>}` or `{"kind": "certificate", "thumbprint":
+/// <x5t#S256>}`. Only a request that proves that key or certificate consumes it, so an
+/// approver can tell an approval asked for by the hop from one asked for without its binding
+/// (a PEP's unsigned chain).
+pub fn binding_json(a: &Approval) -> Value {
+    match (a.jkt.as_deref(), a.x5t_s256.as_deref()) {
+        (Some(t), _) => json!({"kind": "dpop", "thumbprint": t}),
+        (None, Some(t)) => json!({"kind": "certificate", "thumbprint": t}),
+        (None, None) => json!({"kind": "none"}),
+    }
+}
+
+/// The ids of the other live approvals (pending or granted, unexpired) of the same hop and
+/// call whose holder binding differs from `a`'s, oldest first. Two such approvals look alike
+/// but are consumed by different requests: granting the wrong one lets the other holder
+/// through (ADR-0027). Only a live `a` is looked at, so a finished row costs nothing;
+/// `lookup` reads one state of the run's approvals for the call
+/// ([`ApprovalStore::approvals_for_call`], an index lookup in SQLite).
+fn same_call_waiting(
+    a: &Approval,
+    now: OffsetDateTime,
+    mut lookup: impl FnMut(ApprovalState) -> Result<Vec<Approval>, AuditError>,
+) -> Result<Vec<String>, AuditError> {
+    let live = matches!(a.state, ApprovalState::Pending | ApprovalState::Granted);
+    if !live || a.is_expired(now) {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for st in [ApprovalState::Pending, ApprovalState::Granted] {
+        for o in lookup(st)? {
+            if o.id != a.id
+                && o.lease == a.lease
+                && o.call_hash == a.call_hash
+                && (o.jkt != a.jkt || o.x5t_s256 != a.x5t_s256)
+                && !o.is_expired(now)
+            {
+                ids.push((o.created_at, o.id));
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids.into_iter().map(|(_, id)| id).collect())
+}
+
+/// `v` (an approval's JSON) plus `same_call_waiting` when [`same_call_waiting`] finds any:
+/// for the admin routes and for the originating user's ID token, never for a delegation
+/// token (a sub-agent must not learn of other holders' approvals).
+fn with_twins(
+    state: &AppState,
+    mut v: Value,
+    a: &Approval,
+    now: OffsetDateTime,
+) -> Result<Value, AuditError> {
+    let twins = same_call_waiting(a, now, |st| {
+        state
+            .leases
+            .approvals_for_call(&a.chain_id, &a.call_hash, st)
+    })?;
+    if !twins.is_empty() {
+        v["same_call_waiting"] = json!(twins);
+    }
+    Ok(v)
+}
+
+/// [`approval_body`] with [`with_twins`], read off the async runtime.
+async fn user_body(
+    state: &Arc<AppState>,
+    a: Approval,
+    now: OffsetDateTime,
+) -> Result<Value, ApiError> {
+    state
+        .blocking(move |s| Ok(with_twins(s, approval_body(s, &a, now), &a, now)?))
+        .await
 }
 
 /// The approval token for `a` (see the module docs), or `None` unless `a` is granted and
@@ -160,6 +238,7 @@ pub fn approval_token(
         granted_at: a.decided_at.unwrap_or(a.created_at),
         expires_at: a.expires_at,
         jkt: a.jkt.as_deref(),
+        x5t_s256: a.x5t_s256.as_deref(),
     };
     match issuer.issue_approval(&grant) {
         Ok(t) => Some(t),
@@ -356,7 +435,8 @@ pub async fn user_decide(
             decide(s, &id, grant, approver, now)
         })
         .await?;
-    Ok(Json(approval_body(&state, &a, now)))
+    // Only an ID token decides here, so the user sees a twin of another holder.
+    Ok(Json(user_body(&state, a, now).await?))
 }
 
 /// `GET /approvals/{id}`: the approval, for its originating user (ID token, not used up) or
@@ -423,10 +503,12 @@ pub async fn user_get(
         if !live {
             return Err(unknown_approval(&id));
         }
-    } else {
-        verify_user(&state, &a, &token, now).await?;
+        // A delegation token: never `same_call_waiting`, so a hop learns nothing of
+        // approvals other holders asked for.
+        return Ok(Json(approval_body(&state, &a, now)));
     }
-    Ok(Json(approval_body(&state, &a, now)))
+    verify_user(&state, &a, &token, now).await?;
+    Ok(Json(user_body(&state, a, now).await?))
 }
 
 /// `POST /admin/approvals/{id}` with `{"decision": "grant" | "decline"}`: an operator decides
@@ -456,7 +538,7 @@ pub async fn admin_decide(
                 method: ApprovalMethod::AdminToken,
             };
             let a = decide(s, &id, grant, approver, now)?;
-            Ok(Json(approval_body(s, &a, now)))
+            Ok(Json(with_twins(s, approval_body(s, &a, now), &a, now)?))
         })
         .await
 }
@@ -472,7 +554,10 @@ pub async fn admin_get(
 ) -> Result<Json<Value>, ApiError> {
     let now = state.now();
     state
-        .blocking(move |s| Ok(Json(approval_body(s, &load(s, &id)?, now))))
+        .blocking(move |s| {
+            let a = load(s, &id)?;
+            Ok(Json(with_twins(s, approval_body(s, &a, now), &a, now)?))
+        })
         .await
 }
 
@@ -512,11 +597,95 @@ pub async fn admin_list(
                 .approvals(chain.as_ref(), want, before, limit + 1)?;
             let next = (listed.len() > limit).then(|| listed[limit - 1].0);
             listed.truncate(limit);
-            let approvals: Vec<Value> = listed.iter().map(|(_, a)| approval_json(a, now)).collect();
+            let approvals = listed
+                .iter()
+                .map(|(_, a)| with_twins(s, approval_json(a, now), a, now))
+                .collect::<Result<Vec<Value>, AuditError>>()?;
             Ok(Json(json!({
                 "approvals": approvals,
                 "next_cursor": next.map(|p| page::encode(page::List::Approvals, dir, p)),
             })))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use attenuo_core::{AgentId, CapabilitySet, DelegationChain, Hop, OriginatingUser};
+    use std::cell::Cell;
+
+    fn approval(id: &str, state: ApprovalState, jkt: Option<&str>) -> Approval {
+        let t = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let hop = Hop {
+            agent: AgentId::new("coder"),
+            capabilities: CapabilitySet::default(),
+            issued_at: t,
+            expires_at: t + time::Duration::hours(1),
+            lease: LeaseId::new("l1"),
+        };
+        Approval {
+            id: id.into(),
+            chain_id: LeaseId::new("l1"),
+            lease: LeaseId::new("l1"),
+            call_hash: "h".into(),
+            server: "github".into(),
+            tool: "delete_repo".into(),
+            arguments: json!({}),
+            labels: Vec::new(),
+            untrusted_args: Vec::new(),
+            decision_id: "d".into(),
+            chain: DelegationChain {
+                originating_user: OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: "https://idp.example".into(),
+                    authenticated_at: t,
+                    attributes: Default::default(),
+                },
+                hops: vec![hop],
+            },
+            created_at: t,
+            expires_at: t + time::Duration::seconds(120),
+            state,
+            approver: None,
+            decided_at: None,
+            consumed_by: None,
+            jkt: jkt.map(str::to_owned),
+            x5t_s256: None,
+        }
+    }
+
+    /// A finished approval (consumed, declined, or expired) looks nothing up, so a page of
+    /// them costs no store reads; a live one reads the two live states of its call once each.
+    #[test]
+    fn only_a_live_approval_looks_for_twins() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let lookups = Cell::new(0);
+        let twin = approval("b", ApprovalState::Pending, Some("k"));
+        let lookup = |st: ApprovalState| {
+            lookups.set(lookups.get() + 1);
+            Ok(if st == ApprovalState::Pending {
+                vec![twin.clone()]
+            } else {
+                Vec::new()
+            })
+        };
+        for state in [ApprovalState::Consumed, ApprovalState::Declined] {
+            let a = approval("a", state, None);
+            assert!(same_call_waiting(&a, now, lookup).unwrap().is_empty());
+        }
+        let expired = approval("a", ApprovalState::Pending, None);
+        let late = now + time::Duration::seconds(121);
+        assert!(same_call_waiting(&expired, late, lookup)
+            .unwrap()
+            .is_empty());
+        assert_eq!(lookups.get(), 0, "no lookup for a finished row");
+
+        let live = approval("a", ApprovalState::Granted, None);
+        assert_eq!(same_call_waiting(&live, now, lookup).unwrap(), ["b"]);
+        assert_eq!(lookups.get(), 2);
+        // The same binding is not a twin.
+        let same = approval("a", ApprovalState::Pending, Some("k"));
+        assert!(same_call_waiting(&same, now, lookup).unwrap().is_empty());
+    }
 }

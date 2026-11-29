@@ -125,8 +125,16 @@ fn main() {
             for i in 0..calls {
                 let t = Instant::now();
                 let taken = leases
-                    .take_approval(&chain_id, &lease, &hash, &format!("d{i}"), now)
-                    .unwrap();
+                    .take_approval(
+                        &chain_id,
+                        &lease,
+                        &hash,
+                        attenuo_audit::Holder::NONE,
+                        &format!("d{i}"),
+                        now,
+                    )
+                    .unwrap()
+                    .consumed();
                 times.push(t.elapsed());
                 assert!(taken.is_none());
             }

@@ -12,10 +12,10 @@ use crate::error::AuditError;
 pub(super) const APPROVAL_COLUMNS: &str =
     "id, chain_id, lease, call_hash, server, tool, arguments, labels, \
      decision_id, chain, created_at, expires_at, state, approver_subject, approver_method, \
-     decided_at, consumed_by, jkt, untrusted_args";
+     decided_at, consumed_by, jkt, untrusted_args, x5t_s256";
 
 /// How many columns [`APPROVAL_COLUMNS`] names: the index of a column selected after them.
-pub(super) const APPROVAL_COLUMN_COUNT: usize = 19;
+pub(super) const APPROVAL_COLUMN_COUNT: usize = 20;
 
 pub(super) fn approval_from_row(r: &Row<'_>) -> Result<Approval, AuditError> {
     let text = |i: usize| -> Result<String, AuditError> { Ok(r.get::<_, String>(i)?) };
@@ -50,6 +50,7 @@ pub(super) fn approval_from_row(r: &Row<'_>) -> Result<Approval, AuditError> {
             Some(json) => serde_json::from_str(&json)?,
             None => Vec::new(),
         },
+        x5t_s256: opt(19)?,
     })
 }
 

@@ -290,6 +290,41 @@ def test_call_hash_matches_the_server() -> None:
     assert call_hash("mail", "send") == call_hash("mail", "send", {})
 
 
+def test_verify_approval_token_checks_a_certificate_binding() -> None:
+    """ADR-0027: a certificate-bound hop's token carries ``cnf.x5t#S256``; ``x5t_s256`` checks
+    its exact kind and value with the rules of ``jkt``, and the two cannot be combined."""
+    signer = Signer()
+    x5t = "BimEMugGayniIjvMI6qVBLVq5Qj6vzQ1UIhpucMZDiI"
+    token = approval_token(signer, cnf={"x5t#S256": x5t})
+    claims = verify_approval_token(token, signer.jwks, x5t_s256=x5t)
+    assert claims.x5t_s256 == x5t
+    assert claims.jkt is None
+    assert verify_approval_token(token, signer.jwks).x5t_s256 == x5t
+    for kw in ({"x5t_s256": "other"}, {"x5t_s256": None}, {"jkt": x5t}, {"jkt": None}):
+        with pytest.raises(VerificationError):
+            verify_approval_token(token, signer.jwks, **kw)
+    # A key-bound token is not a certificate-bound one, and a bearer token is neither.
+    keyed = approval_token(signer, cnf={"jkt": JKT})
+    with pytest.raises(VerificationError):
+        verify_approval_token(keyed, signer.jwks, x5t_s256=JKT)
+    bearer = approval_token(signer)
+    assert verify_approval_token(bearer, signer.jwks, x5t_s256=None).x5t_s256 is None
+    with pytest.raises(VerificationError):
+        verify_approval_token(bearer, signer.jwks, x5t_s256=x5t)
+    # One member exactly.
+    several: tuple[dict[str, object], ...] = (
+        {"jkt": JKT, "x5t#S256": x5t},
+        {},
+        {"jwk": {}},
+        {"x5t#S256": 1},
+    )
+    for cnf in several:
+        with pytest.raises(VerificationError, match="exactly one"):
+            verify_approval_token(approval_token(signer, cnf=cnf), signer.jwks)
+    with pytest.raises(ValueError):
+        verify_approval_token(token, signer.jwks, jkt=None, x5t_s256=x5t)
+
+
 def test_verify_approval_token_checks_signature_type_expiry_and_binding() -> None:
     signer = Signer()
     token = approval_token(signer, cnf={"jkt": JKT})

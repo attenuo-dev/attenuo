@@ -143,8 +143,10 @@ pub(crate) struct ApprovalBinding<'a> {
     pub chain_id: Option<&'a str>,
     pub lease: Option<&'a str>,
     pub call_hash: Option<&'a str>,
-    /// `Some(None)`: the hop is a bearer hop, so the token must carry no `cnf`.
+    /// `Some(None)`: the hop proved no binding, so the token must carry no `cnf`.
     pub jkt: Option<Option<&'a str>>,
+    /// The same for a certificate binding (`cnf.x5t#S256`, ADR-0027).
+    pub x5t_s256: Option<Option<&'a str>>,
 }
 
 /// Header and claims of an approval token, decoded without checking anything.
@@ -194,20 +196,28 @@ pub(crate) fn verify_approval_with_jwks(
     differs(binding.chain_id, &c.chain_id, "chain_id")?;
     differs(binding.lease, &c.lease, "lease")?;
     differs(binding.call_hash, &c.ch, "ch")?;
-    if let Some(want) = binding.jkt {
-        // The verifier refuses an approval bound to anything but a key.
-        let got = c
-            .cnf
-            .as_ref()
-            .and_then(attenuo_token::Confirmation::key_thumbprint);
-        if got != want {
+    let check = |want: Option<Option<&str>>, member: &str| -> Result<()> {
+        let Some(want) = want else { return Ok(()) };
+        let got = c.cnf.as_ref();
+        let ok = match (want, got) {
+            (None, None) => true,
+            (Some(w), Some(g)) => g.member() == member && g.value() == w,
+            _ => false,
+        };
+        if !ok {
+            let shown = got.map_or_else(
+                || "absent".to_string(),
+                |g| format!("`{}` {}", g.member(), g.value()),
+            );
             bail!(
-                "`cnf.jkt` is {}, expected {}",
-                got.unwrap_or("absent"),
-                want.unwrap_or("absent")
+                "`cnf` is {shown}, expected {}",
+                want.map_or_else(|| "absent".to_string(), |w| format!("`{member}` {w}"))
             );
         }
-    }
+        Ok(())
+    };
+    check(binding.jkt, "jkt")?;
+    check(binding.x5t_s256, "x5t#S256")?;
     Ok(c)
 }
 
@@ -254,6 +264,62 @@ mod tests {
             )
             .unwrap()
             .token
+    }
+
+    /// `approval verify --jkt` / `--x5t-s256` (ADR-0027): each checks its own `cnf` member,
+    /// and `none` requires no `cnf` at all.
+    #[test]
+    fn approval_binding_checks_the_cnf_member() {
+        let issuer = issuer();
+        let jwks = jwks_for(&issuer);
+        let now = OffsetDateTime::now_utc();
+        let x5t = "BimEMugGayniIjvMI6qVBLVq5Qj6vzQ1UIhpucMZDiI";
+        let mint = |jkt: Option<&str>, x5t_s256: Option<&str>| {
+            issuer
+                .issue_approval(&attenuo_token::ApprovalGrant {
+                    approval_id: "a",
+                    approver: "op",
+                    by: "operator",
+                    chain_id: "c",
+                    lease: "l",
+                    call_hash: "h",
+                    granted_at: now,
+                    expires_at: now + Duration::minutes(1),
+                    jkt,
+                    x5t_s256,
+                })
+                .unwrap()
+        };
+        let check = |token: &str, jkt: Option<Option<&str>>, x5t_s256: Option<Option<&str>>| {
+            let binding = ApprovalBinding {
+                jkt,
+                x5t_s256,
+                ..Default::default()
+            };
+            verify_approval_with_jwks(token, &jwks, None, None, &binding, now)
+        };
+        let cert = mint(None, Some(x5t));
+        check(&cert, None, Some(Some(x5t))).unwrap();
+        assert!(
+            check(&cert, None, None).is_ok(),
+            "nothing asked, nothing checked"
+        );
+        for (jkt, x5t_s256) in [
+            (Some(Some(x5t)), None),
+            (None, Some(Some("other"))),
+            (None, Some(None)),
+            (Some(None), None),
+        ] {
+            let err = check(&cert, jkt, x5t_s256).unwrap_err().to_string();
+            assert!(err.contains("`cnf` is `x5t#S256`"), "{err}");
+        }
+        let key = mint(Some(x5t), None);
+        assert!(check(&key, Some(Some(x5t)), None).is_ok());
+        assert!(check(&key, None, Some(Some(x5t))).is_err());
+        let unbound = mint(None, None);
+        assert!(check(&unbound, None, Some(None)).is_ok());
+        assert!(check(&unbound, Some(None), None).is_ok());
+        assert!(check(&unbound, None, Some(Some(x5t))).is_err());
     }
 
     #[test]

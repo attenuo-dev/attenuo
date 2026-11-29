@@ -303,6 +303,7 @@ fn approval_token_for<'a>(state: &'a AppState, chain: &Value) -> impl Fn(&str) -
                 granted_at: now,
                 expires_at: now + Duration::minutes(5),
                 jkt: None,
+                x5t_s256: None,
             })
             .unwrap_or_else(|_| id.to_string())
     }

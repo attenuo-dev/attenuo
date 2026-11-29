@@ -430,7 +430,7 @@ except ApprovalNotGranted as e:
 
 `approval_id` is `None` when the server could not open an approval; treat that as a plain denial. One case is a run that already holds 32 pending approvals (SR-92): the server keeps no more for one run, so the next gated call is answered `-32008` without an `approval_id`, `call_tool_with_approval` raises it at once without calling `on_approval`, and a PEP that gets AuthZEN diagnostics sees `"too many pending approvals for this run"`. Deciding one of the run's approvals, or letting it lapse, makes room. `authzen_evaluate` says the same: on `approval_required` its `AuthzenDecision` carries `call_hash`, and `approval_id` and `expires_at` when an approval was opened. A route that would have to open an approval past the cap answers HTTP 429 `too_many_pending_approvals`, raised as `ApiError`. Like `-32003`, a `-32008` counts only when the `X-Attenuo-Decision-Id` header names its `data.decision_id`; otherwise it is an upstream's own `RpcError`.
 
-A granted `Approval` carries `approval_token`, a JWT signed with the server's issuer key (`typ: attenuo-approval+jwt`) and bound to the run, the hop's lease, the call hash and, for a DPoP-bound agent, its key. `call_tool_with_approval` retries with it in `params._meta["dev.attenuo/approval"]`; a token the server refuses is a `Denied` with reason `approval_invalid`. An external enforcement point can check a token offline against the JWKS:
+A granted `Approval` carries `approval_token`, a JWT signed with the server's issuer key (`typ: attenuo-approval+jwt`) and bound to the run, the hop's lease, the call hash and, for a bound agent, its DPoP key (`cnf.jkt`) or TLS client certificate (`cnf.x5t#S256`). `call_tool_with_approval` retries with it in `params._meta["dev.attenuo/approval"]`; a token the server refuses is a `Denied` with reason `approval_invalid`. An external enforcement point can check a token offline against the JWKS:
 
 ```python
 from attenuo import call_hash, verify_approval_token
@@ -442,6 +442,7 @@ claims = verify_approval_token(
     lease=hop_lease,
     call_hash=call_hash("github", "delete_repo", {"repo": "alice/site"}),
     jkt=None,  # the hop's cnf.jkt, or None for a bearer hop
+    # or x5t_s256=...: the cnf.x5t#S256 of a certificate-bound hop (not with jkt)
 )
 print(claims.approval_id, claims.by, claims.expires_at)
 ```

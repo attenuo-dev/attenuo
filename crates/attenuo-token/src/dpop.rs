@@ -120,7 +120,7 @@ impl Confirmation {
     }
 
     /// The thumbprint, whichever kind it is.
-    fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         match self {
             Confirmation::Jkt(v) | Confirmation::X5tS256(v) => v,
         }
@@ -134,12 +134,32 @@ impl Confirmation {
         }
     }
 
+    /// The same binding: the same kind (`jkt` or `x5t#S256`) and the same thumbprint, the
+    /// thumbprints compared in constant time.
+    pub fn same_as(&self, other: &Confirmation) -> bool {
+        let same_kind = matches!(
+            (self, other),
+            (Confirmation::Jkt(_), Confirmation::Jkt(_))
+                | (Confirmation::X5tS256(_), Confirmation::X5tS256(_))
+        );
+        constant_time_eq(self.value().as_bytes(), other.value().as_bytes()) && same_kind
+    }
+
     /// Is the thumbprint a well-formed SHA-256 (43 base64url characters, no padding)?
     pub fn is_well_formed(&self) -> bool {
         URL_SAFE_NO_PAD
             .decode(self.value())
             .is_ok_and(|raw| raw.len() == 32)
     }
+}
+
+/// Byte equality whose time does not depend on where the inputs differ (only on their
+/// lengths, which for thumbprints are public).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Serialize for Confirmation {

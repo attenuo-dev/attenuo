@@ -14,6 +14,27 @@ import { untrustedArgs } from './view-entry.js';
 const PAGE = 100;
 const STATE_KIND = { pending: 'expired', granted: 'allow', declined: 'deny', consumed: 'active' };
 
+// Who can consume the approval (ADR-0027): the DPoP key or TLS client certificate of the
+// request that asked for it, or none (any request of the hop, a PEP's unsigned chain too).
+function holderText(a) {
+  const b = a.binding || {};
+  if (b.kind === 'dpop') return `DPoP key ${b.thumbprint}`;
+  if (b.kind === 'certificate') return `TLS client certificate ${b.thumbprint}`;
+  if (b.kind === 'none') return 'none: any request of the hop, a PEP\u2019s unsigned chain included';
+  return '-';
+}
+
+// Other live approvals of the same hop and call asked for by a different holder: granting
+// the wrong one lets the other holder through.
+function twinWarning(a) {
+  const ids = a.same_call_waiting || [];
+  if (!ids.length) return undefined;
+  return h('p', { class: 'callout bad', role: 'note' },
+    'Another approval for the same call is waiting, asked by a different holder: ',
+    ids.map((id, i) => h('span', null, i ? ', ' : '', link(['approval', id], mono(id)))),
+    '. Check the holder before granting.');
+}
+
 function statePill(a) {
   const label = a.expired && (a.state === 'pending' || a.state === 'granted')
     ? `${a.state}, expired` : a.state;
@@ -48,7 +69,7 @@ export async function approvalsView(root, params) {
   ]);
   // Pages of PAGE, newest first; "Older" follows the server's next_cursor with the same
   // filters, so every approval is reachable however many there are.
-  const t = table(['Approval', 'State', 'Call', 'User', 'Run', 'Expires'], []);
+  const t = table(['Approval', 'State', 'Call', 'Holder', 'User', 'Run', 'Expires'], []);
   const rows = t.querySelector('tbody');
   let cursor = null;
   const older = h('button', { type: 'button', on: { click: () => loadPage() } }, 'Older');
@@ -59,6 +80,8 @@ export async function approvalsView(root, params) {
       h('td', null, link(['approval', a.approval_id], mono(a.approval_id.slice(0, 8) + '…'), { title: a.approval_id })),
       h('td', null, statePill(a)),
       h('td', null, mono(`${a.call.server}/${a.call.tool}`)),
+      h('td', null, (a.binding || {}).kind || '-',
+        (a.same_call_waiting || []).length ? h('span', { class: 'muted', title: 'Another approval for the same call is waiting, asked by a different holder' }, ' (twin waiting)') : ''),
       h('td', null, a.subject),
       h('td', null, link(['lease', a.chain_id], mono(a.chain_id.slice(0, 10) + '…'), { title: a.chain_id })),
       h('td', null, time(a.expires_at)))));
@@ -125,6 +148,7 @@ function render(root, a) {
         h('h1', { id: 'approval-title' }, 'Approval ', mono(a.approval_id)),
         h('div', { class: 'row' }, buttons)),
       h('div', { class: 'row' }, statePill(a)),
+      twinWarning(a),
       err,
       kv([
         ['Call', mono(`${a.call.server}/${a.call.tool}`)],
@@ -133,6 +157,7 @@ function render(root, a) {
         ['Agents', a.agents.join(' > ')],
         ['Run', link(['lease', a.chain_id], mono(a.chain_id))],
         ['Calling hop lease', link(['lease', a.lease], mono(a.lease))],
+        ['Holder', mono(holderText(a))],
         ['Labels the run carried', labels],
         ['Arguments that matched an untrusted result', untrustedArgs(a.untrusted_args)],
         ['Gated decision', link(['record', a.decision_id], mono(a.decision_id))],

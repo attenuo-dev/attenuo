@@ -15,7 +15,11 @@ header ``typ`` ``attenuo-approval+jwt``, signed with the issuer key that signs d
 ``iat``, ``exp``, ``jti``
     when it was granted, the approval's expiry, the approval id
 ``cnf.jkt``
-    the calling hop's key thumbprint, when its token is DPoP-bound
+    the calling hop's key thumbprint, when the request that asked for the approval proved its
+    DPoP key
+``cnf.x5t#S256``
+    the calling hop's TLS client certificate thumbprint, when the request that asked for the
+    approval showed the certificate its token is bound to (ADR-0027); never with ``cnf.jkt``
 
 An agent retries the call with the token in ``params._meta["dev.attenuo/approval"]``
 (:data:`META_APPROVAL_KEY`); :meth:`attenuo.Client.call_tool_with_approval` does this. The
@@ -65,6 +69,8 @@ class ApprovalClaims:
     issuer: str
     audience: str
     raw: dict[str, Any] = field(repr=False)
+    x5t_s256: str | None = None
+    """``cnf.x5t#S256``, or ``None`` unless the hop's token is certificate-bound."""
 
 
 def call_hash(server: str, tool: str, arguments: dict[str, Any] | None = None) -> str:
@@ -99,6 +105,7 @@ def verify_approval_token(
     lease: str | None = None,
     call_hash: str | None = None,
     jkt: str | EllipsisType | None = ...,
+    x5t_s256: str | EllipsisType | None = ...,
     issuer: str | None = None,
     audience: str | None = None,
     now: float | None = None,
@@ -109,9 +116,14 @@ def verify_approval_token(
     (default: the clock), ``iss``/``aud`` when given, and each binding that is given:
     ``chain_id`` (the call's run), ``lease`` (the calling hop's lease), ``call_hash`` (see
     :func:`call_hash`) and ``jkt`` (the calling hop's key thumbprint; pass ``None`` for a bearer
-    hop, whose token must then carry no ``cnf``; leave it out to skip the check). Raises
-    :class:`~attenuo.VerificationError` on any failure. Needs the ``verify`` extra.
+    hop, whose token must then carry no ``cnf``; leave it out to skip the check), or instead
+    ``x5t_s256`` (the certificate thumbprint of a certificate-bound hop, with the same rules).
+    ``cnf`` must hold exactly one of ``jkt`` and ``x5t#S256``. Raises
+    :class:`~attenuo.VerificationError` on any failure, and :class:`ValueError` when both
+    ``jkt`` and ``x5t_s256`` are given. Needs the ``verify`` extra.
     """
+    if not isinstance(jkt, EllipsisType) and not isinstance(x5t_s256, EllipsisType):
+        raise ValueError("pass at most one of jkt and x5t_s256")
     parts = token.strip().split(".")
     if len(parts) != 3:
         raise VerificationError("not a JWT: expected three dot-separated parts")
@@ -134,9 +146,16 @@ def verify_approval_token(
             raise VerificationError(f"missing {claim} claim")
         strings[claim] = value
     cnf = claims.get("cnf")
-    token_jkt = cnf.get("jkt") if isinstance(cnf, dict) else None
-    if cnf is not None and not isinstance(token_jkt, str):
-        raise VerificationError("cnf has no jkt")
+    token_jkt: str | None = None
+    token_x5t: str | None = None
+    if cnf is not None:
+        members = list(cnf) if isinstance(cnf, dict) else []
+        if members == ["jkt"] and isinstance(cnf["jkt"], str):
+            token_jkt = cnf["jkt"]
+        elif members == ["x5t#S256"] and isinstance(cnf["x5t#S256"], str):
+            token_x5t = cnf["x5t#S256"]
+        else:
+            raise VerificationError("cnf must hold exactly one of jkt and x5t#S256")
     checks: list[tuple[str, str | None, str | None]] = [
         ("iss", issuer, strings["iss"]),
         ("aud", audience, strings["aud"]),
@@ -147,8 +166,15 @@ def verify_approval_token(
     for claim, want, got in checks:
         if want is not None and got != want:
             raise VerificationError(f"{claim} is {got!r}, expected {want!r}")
-    if not isinstance(jkt, EllipsisType) and token_jkt != jkt:
-        raise VerificationError(f"cnf.jkt is {token_jkt!r}, expected {jkt!r}")
+    # Exact kind and value: a None expects no cnf at all.
+    for name, wanted in (("jkt", jkt), ("x5t#S256", x5t_s256)):
+        if isinstance(wanted, EllipsisType):
+            continue
+        if wanted is None and cnf is not None:
+            raise VerificationError(f"cnf is {cnf!r}, expected none")
+        token_value = token_jkt if name == "jkt" else token_x5t
+        if wanted is not None and token_value != wanted:
+            raise VerificationError(f"cnf.{name} is {token_value!r}, expected {wanted!r}")
     return ApprovalClaims(
         approval_id=strings["jti"],
         approver=strings["sub"],
@@ -162,4 +188,5 @@ def verify_approval_token(
         issuer=strings["iss"],
         audience=strings["aud"],
         raw=claims,
+        x5t_s256=token_x5t,
     )

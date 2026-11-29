@@ -715,14 +715,16 @@ pub(crate) fn render_approvals(v: &Value, flags: &str) -> String {
             s(a, "state").to_string()
         };
         out.push_str(&format!(
-            "{}  {:<18} {}/{}  run {}  expires {}\n",
+            "{}  {:<18} {}/{}  run {}  expires {}  holder {}\n",
             s(a, "approval_id"),
             state,
             s(&a["call"], "server"),
             s(&a["call"], "tool"),
             s(a, "chain_id"),
             s(a, "expires_at"),
+            s(&a["binding"], "kind"),
         ));
+        out.push_str(&same_call_waiting(a, "  "));
     }
     if let Some(next) = v["next_cursor"].as_str() {
         out.push_str(&format!(
@@ -730,6 +732,34 @@ pub(crate) fn render_approvals(v: &Value, flags: &str) -> String {
         ));
     }
     out
+}
+
+/// Who can consume an approval (`binding`, ADR-0027): the holder binding of the request that
+/// asked for it.
+fn holder_text(a: &Value) -> String {
+    let b = &a["binding"];
+    match b["kind"].as_str() {
+        Some("none") => {
+            "any request of the hop (asked for without a DPoP key or certificate)".into()
+        }
+        Some("dpop") => format!("DPoP key {}", s(b, "thumbprint")),
+        Some("certificate") => format!("TLS client certificate {}", s(b, "thumbprint")),
+        _ => "-".into(),
+    }
+}
+
+/// The warning for `same_call_waiting`: other live approvals of the same hop and call, asked
+/// for by a different holder. Granting the wrong one lets the other holder through.
+fn same_call_waiting(a: &Value, indent: &str) -> String {
+    let ids = strs(&a["same_call_waiting"]);
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{indent}! another approval for the same call is waiting, asked by a different holder: \
+         {}\n{indent}  check `holder` before granting\n",
+        ids.join(", ")
+    )
 }
 
 /// `approval show` (and the answer to `grant` / `decline`): the exact call the approval is
@@ -757,6 +787,8 @@ pub(crate) fn render_approval(a: &Value) -> String {
         s(a, "chain_id"),
         s(a, "lease"),
     ));
+    out.push_str(&format!("holder     {}\n", holder_text(a)));
+    out.push_str(&same_call_waiting(a, ""));
     let labels = a["labels"].as_array().cloned().unwrap_or_default();
     if labels.is_empty() {
         out.push_str("labels     none\n");
@@ -1702,6 +1734,37 @@ would revoke 1 lease(s) if revoked now
         assert!(lines[0].starts_with("a-1  granted"), "{text}");
         assert!(lines[0].contains("github/delete_repo  run l1"), "{text}");
         assert!(lines[1].contains("pending (expired)"), "{text}");
+    }
+
+    /// ADR-0027: the holder an approval is for, and a warning for a twin of another holder.
+    #[test]
+    fn approval_views_show_the_holder_and_flag_a_twin() {
+        let mut a = approval();
+        a["binding"] = json!({"kind": "dpop", "thumbprint": "T1"});
+        let text = render_approval(&a);
+        assert!(text.contains("holder     DPoP key T1\n"), "{text}");
+        assert!(!text.contains("another approval"), "{text}");
+        a["binding"] = json!({"kind": "certificate", "thumbprint": "C1"});
+        assert!(render_approval(&a).contains("holder     TLS client certificate C1\n"));
+        a["binding"] = json!({"kind": "none"});
+        a["same_call_waiting"] = json!(["a-2"]);
+        let text = render_approval(&a);
+        assert!(text.contains("holder     any request of the hop"), "{text}");
+        assert!(
+            text.contains(
+                "! another approval for the same call is waiting, asked by a different holder: a-2\n"
+            ),
+            "{text}"
+        );
+        let text = render_approvals(&json!({"approvals": [a]}), "");
+        assert!(
+            text.lines().next().unwrap().ends_with("holder none"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  ! another approval for the same call"),
+            "{text}"
+        );
     }
 
     #[test]

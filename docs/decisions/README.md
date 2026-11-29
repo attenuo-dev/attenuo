@@ -66,5 +66,6 @@ Only the `status` and `date` fields and the More Information section of an accep
 | [0024](0024-client-certificate-crls.md) | CRL files for client certificates from a CA: read from disk at start and reload, signed by a CA the entry trusts, stale CRLs refuse by default, never an older CRL on reload, checked again for certificate-bound tokens | proposed (amended 2026-11-29) |
 | [0025](0025-id-jag-certificate-binding.md) | ID-JAG bound to a TLS client certificate (`cnf.x5t#S256`): accepted at hop 0 only from an agent that authenticated with that certificate and only when the root token is bound to it; a `cnf` read strictly, one binding only | proposed |
 | [0026](0026-x5c-in-client-jwks.md) | Self-signed TLS client certificates registered as `x5c` in a client's JWK Set (RFC 8705 §2.2.2): opt in per entry with `tls_client_cert_from_jwks`, `x5c` read strictly, the first certificate of a key, the pinned-certificate checks and the one answer, fetches bounded by the JWKS cache | proposed |
+| [0027](0027-approval-holder-binding.md) | An approval is bound to the holder that asked for it: the DPoP key or TLS client certificate of the gated request, checked on the identical retry and on the approval token (`cnf.x5t#S256` for a certificate-bound hop) | proposed |
 
 Add a row for each new ADR.
