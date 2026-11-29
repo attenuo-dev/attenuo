@@ -7,7 +7,7 @@ attenuo does not log users in. It trusts your identity provider (IdP) for that, 
 - The config keys, the claim mapping and the error codes below come from the code in `crates/attenuo-server/src/config.rs` and `crates/attenuo-server/src/idp/`. The server's own tests exercise them with locally signed tokens. Config shapes in this guide were parsed by the real server.
 - [examples/idp-exchange-demo](https://github.com/attenuo-dev/attenuo/blob/main/examples/idp-exchange-demo/README.md) runs hop 0 end to end, with the dev mint off: OIDC discovery, the JWKS fetch, an ES256 ID token exchanged at `POST /token`, the replay refusal, then a delegation and two proxied calls. Its identity provider is a local mock, for demonstration only, not a real provider.
 - **Keycloak is the one provider run for real**: Keycloak 26.8.2 in dev mode (`start-dev`: plain HTTP on 127.0.0.1 and the built-in dev database), on 2026-11-14, with [`scripts/live-keycloak-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-keycloak-smoke.sh). The [Keycloak section](#keycloak-tested-2682-dev-mode) says which of its statements that run checked. A production Keycloak (HTTPS, a real database, several nodes) and other Keycloak versions were not tried.
-- **SPIRE was run too**: SPIRE 1.16.0 (server, agent and OIDC Discovery Provider from the release tarball, `join_token` node attestor, `unix` workload attestor, 127.0.0.1 only), on 2026-11-14, with [`scripts/live-spire-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-smoke.sh). The [SPIRE section](#spire-tested-1160-join-token-attestor) says which of its statements that run checked. A production SPIRE (a real node attestor such as `k8s_psat` or `aws_iid`, the Kubernetes workload attestor, federation, several servers) was not tried.
+- **SPIRE was run too**: SPIRE 1.16.0 (server, agent and OIDC Discovery Provider from the release tarball, `join_token` node attestor, `unix` workload attestor, 127.0.0.1 only), on 2026-11-14, with [`scripts/live-spire-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-smoke.sh). The [SPIRE section](#spire-tested-1160-join-token-attestor) says which of its statements that run checked. X.509-SVIDs with the bundle from SPIRE's bundle endpoint were run on 2026-11-29 with [`scripts/live-spire-x509-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-x509-smoke.sh) ([that section](#x509-svids-with-the-bundle-from-spire)). A production SPIRE (a real node attestor such as `k8s_psat` or `aws_iid`, the Kubernetes workload attestor, federation, several servers) was not tried.
 - **No other provider-specific setup in this guide was run against a live provider.** The Auth0, Okta, Entra ID and Google sections and ID-JAG are marked **untested**. Their issuer formats, claim names and console steps come from the providers' public conventions and may be out of date or wrong for your tenant. Check each against your tenant before relying on it, using [Checking your setup](#checking-your-setup).
 
 ## How hop 0 works
@@ -366,7 +366,7 @@ curl --cert coder.crt --key coder.key --cacert server-ca.pem \
 
 The audit record says `actor_auth` = `tls_client_auth`. The same call with a certificate for `spiffe://example.org/ns/agents/sa/reviewer` gets `401 client_authentication_failed`, and the server's debug log says `reason="san_mismatch"` with the name it found.
 
-**4. Rotate.** A new certificate from the same CA with the same name works at once, with no change. A token bound to the old certificate does not move to the new one, even with the same name: get new tokens with the new certificate. When the CA itself changes (SPIRE rotates its bundle), write the new CA certificates to the file, old and new together during the change, and run `attenuo admin agent reload`. The file may hold up to 16 CA certificates.
+**4. Rotate.** A new certificate from the same CA with the same name works at once, with no change. A token bound to the old certificate does not move to the new one, even with the same name: get new tokens with the new certificate. When the CA itself changes (SPIRE rotates its bundle), write the new CA certificates to the file, old and new together during the change, and run `attenuo admin agent reload`. The file may hold up to 16 CA certificates. With SPIRE you can let attenuo fetch the CAs from SPIRE's bundle endpoint instead, so a rotation needs no step at all ([below](#x509-svids-with-the-bundle-from-spire)).
 
 Notes:
 
@@ -380,6 +380,66 @@ Notes:
 - A CA you list can make a certificate for any name. List a CA only on the entries it should vouch for.
 
 The full rules are in the [config reference](../reference/config.md#tls-client-certificates-from-a-ca).
+
+#### X.509-SVIDs with the bundle from SPIRE
+
+Instead of a CA file, an entry can take its CAs from the bundle that SPIRE serves at its bundle endpoint: the `x509-svid` keys of the bundle hold SPIRE's X.509 roots. attenuo fetches the bundle on first use and fetches it again every `spiffe_refresh_hint` seconds (SPIRE sends 300), so when SPIRE rotates its CA there is nothing to do. The design is [ADR-0028](../decisions/0028-spiffe-x509-bundles.md).
+
+**Tested: SPIRE 1.16.0.** Run on 2026-11-29 by [`scripts/live-spire-x509-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-x509-smoke.sh), with the release tarball of the section [below](#spire-tested-1160-join-token-attestor) (same SHA-256), the server and the agent as plain processes on 127.0.0.1, the `join_token` node attestor, the in-memory key manager, the `unix` workload attestor, and a bundle endpoint with the `https_web` profile and `serving_cert_file` holding a certificate from a CA made for the run. Each statement below says whether that run checked it. Not run: a production deployment, the Kubernetes workload attestor, an `UpstreamAuthority` (SVIDs with intermediates), SPIRE federation, ACME, the forwarding listener, a PEP, and other SPIRE versions.
+
+**1. The bundle endpoint.** In the `server` block of SPIRE's `server.conf`:
+
+```hcl
+federation {
+  bundle_endpoint {
+    address = "0.0.0.0"
+    port = 8443
+    profile "https_web" {
+      serving_cert_file {
+        cert_file_path = "/run/spire/bundle-endpoint/tls.crt"
+        key_file_path = "/run/spire/bundle-endpoint/tls.key"
+        file_sync_interval = "1h"
+      }
+    }
+  }
+}
+```
+
+Use `https_web`, with `acme` or with `serving_cert_file` (a certificate from a public CA, or from your own CA named in `tls_client_spiffe_bundle_ca_pem_path` below). With that file set, attenuo trusts only its CAs for the bundle endpoint, not the web PKI roots: the bundle is your trust roots, so no public CA should vouch for it. Without the file, any web PKI CA that issues a certificate for the endpoint's host does. SPIRE's default profile, `https_spiffe`, does not work: its certificate is an SVID that must be checked against a bundle, and attenuo does not do that. A fetch from it fails TLS verification: the WARN line `SPIFFE bundle fetch failed` names the TLS error and has a `hint` that says to use `https_web` or the CA file. Tested: SPIRE 1.16.0's bundle holds one `x509-svid` key with exactly one certificate in `x5c`, a `jwt-svid` key, `spiffe_sequence` 1 and `spiffe_refresh_hint` 300.
+
+**2. One entry per workload.** Register the workload in SPIRE as usual. Each agent (or PEP) gets an entry with its SPIFFE ID and the bundle URL:
+
+```toml
+[server.tls]
+cert_pem_path = "/etc/attenuo/tls/server.crt"
+key_pem_path = "/etc/attenuo/tls/server.key"
+client_certificates = "optional"
+
+[[agents]]
+id = "coder"
+tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"   # when your own CA issued the endpoint's certificate
+tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/coder"
+
+[[agents]]
+id = "reviewer"
+tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
+tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/reviewer"
+```
+
+The trust domain is the one of the SPIFFE ID; entries that share a URL must all be in it, and the URL is fetched once for all of them. If an `[[actor_trust]]` entry reads the same bundle for JWT-SVIDs, it must name the same trust domain. Tested: both entries authenticated after one fetch of the bundle.
+
+**3. Call with the SVID.** The workload gets its X.509-SVID and key from the SPIRE agent, for example with `spire-agent api fetch x509 -socketPath /run/spire/sockets/agent.sock -write /tmp/svid`, which writes `svid.0.pem` and `svid.0.key`. Then it calls as in step 3 above, with `--cert svid.0.pem --key svid.0.key` and `client_id=coder`. In production, use a SPIFFE library or the SPIRE agent's SDS or helper, which keep the SVID fresh. Tested: an exchange with the SVID SPIRE 1.16.0 issued (one certificate, `CA:FALSE`, `clientAuth` and `serverAuth`, the SPIFFE ID as its only URI) got a child token. reviewer's SVID for `client_id=coder`, and a self-signed certificate with coder's SPIFFE ID, both got `401 client_authentication_failed`; the debug log said `san_mismatch` and `chain_invalid`.
+
+**4. Rotation.** SPIRE adds the next CA to the bundle when it prepares it, long before it signs with it, and attenuo picks it up at its next fetch. An SVID from a CA that the fetched bundle does not hold yet makes attenuo fetch again at once, at most once per 30 seconds. Tested, with `spire-server localauthority x509 prepare` and `activate` run back to back: the bundle went to two `x509-svid` keys and `spiffe_sequence` 2, an SVID from the new CA was accepted on its first request after one refetch, and an SVID from the old CA still worked. Removing the old CA (`taint`, `revoke`) was not run; a removed CA stops working at attenuo's next fetch, at most 300 seconds later.
+
+Notes:
+
+- If you rebuild the SPIRE server and its bundle's `spiffe_sequence` starts again lower, attenuo refuses the new bundle (an old copy must not bring back a removed CA) until the bundle it holds is past its maximum age, 3600 seconds after its last good fetch; then it takes the new one. A restart of attenuo takes it at once; `attenuo admin agent reload` does not. The WARN line says when.
+- When the endpoint is down, the last good bundle is used for up to 3600 seconds after its fetch; after that no one authenticates with it until a fetch succeeds. A bundle that attenuo cannot read is refused whole, and the last good one stays. The WARN line `SPIFFE bundle fetch failed` says why; the metrics `spiffe_bundle_fetches_total`, `spiffe_bundle_age_seconds` and `spiffe_bundles_unusable` show it ([metrics](../reference/http-api.md#metrics)).
+- There are no CRLs for these entries. SVIDs are short-lived; to stop trusting a CA, remove it from the bundle.
+- The full rules are in the [config reference](../reference/config.md#tls-client-certificates-from-a-spiffe-bundle).
 
 #### Revoking certificates with a CRL
 

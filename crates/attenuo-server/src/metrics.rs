@@ -320,6 +320,11 @@ pub struct Metrics {
     /// Client certificates accepted through an intermediate CA the client sent that has no
     /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
     client_certificate_crl_unchecked: [AtomicU64; 2],
+    /// Fetches of SPIFFE bundles for client certificates (`tls_client_spiffe_bundle_url`), by
+    /// [`crate::client_spiffe::FetchResult`].
+    spiffe_bundle_fetches: [AtomicU64; 3],
+    /// The bundle sources of the lists, read at a render for the age and unusable gauges.
+    spiffe_bundle_sources: crate::client_spiffe::StatusList,
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -387,6 +392,8 @@ impl Default for Metrics {
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
             client_certificate_crl_unchecked: Default::default(),
+            spiffe_bundle_fetches: Default::default(),
+            spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
         }
     }
 }
@@ -576,6 +583,19 @@ impl Metrics {
     /// has no CRL in its entry: of a `[[peps]]` entry when `pep`, else of an `[[agents]]` one.
     pub fn client_certificate_crl_unchecked(&self, pep: bool) {
         self.client_certificate_crl_unchecked[usize::from(pep)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one fetch of a SPIFFE bundle for client certificates.
+    pub(crate) fn spiffe_bundle_fetch(&self, result: crate::client_spiffe::FetchResult) {
+        self.spiffe_bundle_fetches[result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read the SPIFFE bundle source `source` at every render, while it lives.
+    pub(crate) fn spiffe_bundle_source(
+        &self,
+        source: std::sync::Weak<dyn crate::client_spiffe::BundleStatus>,
+    ) {
+        self.spiffe_bundle_sources.push(source);
     }
 
     /// Record how long one authorization decision took.
@@ -1186,6 +1206,41 @@ impl Metrics {
                 c.load(Ordering::Relaxed)
             );
         }
+        header_lines(
+            out,
+            "spiffe_bundle_fetches_total",
+            "Fetches of the SPIFFE bundles that [[agents]] and [[peps]] entries take their \
+             client CA certificates from (tls_client_spiffe_bundle_url), by result: ok (a \
+             bundle was put in force), unavailable (the endpoint could not be read) or \
+             refused (the document breaks a rule; the last good bundle stays in force).",
+            "counter",
+        );
+        for result in crate::client_spiffe::FetchResult::ALL {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_spiffe_bundle_fetches_total{{result=\"{}\"}} {}",
+                result.label(),
+                self.spiffe_bundle_fetches[result as usize].load(Ordering::Relaxed)
+            );
+        }
+        let (oldest, unusable) = self.spiffe_bundle_sources.read();
+        header_lines(
+            out,
+            "spiffe_bundle_age_seconds",
+            "Age, in seconds since the fetch that got it, of the oldest SPIFFE bundle in force \
+             for client certificates; 0 when there is none. A bundle is used for at most 3600 \
+             seconds after its fetch.",
+            "gauge",
+        );
+        let _ = writeln!(out, "{PREFIX}_spiffe_bundle_age_seconds {oldest}");
+        header_lines(
+            out,
+            "spiffe_bundles_unusable",
+            "SPIFFE bundle endpoints of the lists in force whose entries authenticate no one \
+             now: no bundle fetched yet, or the last good one is older than 3600 seconds.",
+            "gauge",
+        );
+        let _ = writeln!(out, "{PREFIX}_spiffe_bundles_unusable {unusable}");
     }
 
     fn render_limits_approvals_labels(&self, out: &mut String) {

@@ -78,6 +78,71 @@ pub(crate) fn fetch_client(
         .build()
 }
 
+/// [`fetch_client`] that trusts `roots` and nothing else: not the built-in web PKI roots.
+/// For a fetch whose answer is itself a set of trust roots (a SPIFFE bundle), where a web
+/// PKI CA must not be able to vouch for the endpoint once the operator names its CA.
+///
+/// The TLS configuration is made here, with [`only_roots`] as its root store, and replaces
+/// the one of [`fetch_client_builder`] whole: so neither the built-in roots nor any root
+/// added to that builder is trusted.
+///
+/// # Errors
+///
+/// A message: a certificate of `roots` cannot be used as a trust anchor, or the TLS backend
+/// cannot be initialised.
+pub(crate) fn fetch_client_only(
+    timeout: Duration,
+    roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<reqwest::Client, String> {
+    let store = only_roots(roots)?;
+    let config = rustls::ClientConfig::builder_with_provider(crate::client_cert::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("the TLS configuration cannot be made ({e})"))?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    fetch_client_builder(timeout)
+        .use_preconfigured_tls(config)
+        .build()
+        .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
+}
+
+/// The root store of [`fetch_client_only`]: `roots`, and nothing else.
+///
+/// # Errors
+///
+/// A message when a certificate cannot be used as a trust anchor.
+pub(crate) fn only_roots(
+    roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, String> {
+    let mut store = rustls::RootCertStore::empty();
+    for c in roots {
+        store
+            .add(c.clone())
+            .map_err(|e| format!("a certificate cannot be used as a trust anchor ({e})"))?;
+    }
+    Ok(store)
+}
+
+/// The CA certificates of a CA file, read as [`read_ca_pem`] reads them, in DER, and the
+/// SHA-256 of the file's bytes as read (lowercase hex).
+///
+/// # Errors
+///
+/// As [`read_ca_pem`].
+pub(crate) fn read_ca_pem_ders_and_digest(
+    path: &std::path::Path,
+) -> Result<(Vec<rustls::pki_types::CertificateDer<'static>>, String), String> {
+    use rustls::pki_types::pem::PemObject as _;
+    use sha2::{Digest, Sha256};
+    let pem = read_ca_file(path)?;
+    // The same checks and messages as for a `ca_pem_path`.
+    ca_pem_certs(&pem)?;
+    let ders = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("not a PEM certificate file ({e})"))?;
+    Ok((ders, hex::encode(Sha256::digest(&pem))))
+}
+
 /// The CA certificates of an `[[idps]]` or `[[actor_trust]]` `ca_pem_path`: every
 /// `CERTIFICATE` block of a PEM file. Other blocks (a private key, say) are ignored.
 ///
@@ -182,17 +247,36 @@ pub(crate) fn entry_client_and_ca_digest(
     Ok((client, Some(hex::encode(Sha256::digest(&pem)))))
 }
 
-/// [`fetch_client`]'s builder, for a test that swaps the resolver underneath the pin.
+#[cfg(test)]
+thread_local! {
+    /// For a test on this thread: CA certificates that [`fetch_client_builder`] trusts as it
+    /// trusts the built-in web PKI roots, to stand in for a public CA (a real one cannot sign
+    /// a certificate for a test).
+    pub(crate) static STAND_IN_WEB_ROOTS: std::cell::RefCell<Vec<reqwest::Certificate>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The builder every key-fetch client starts from, with the built-in web PKI roots; for a
+/// test that swaps the resolver underneath the pin. In a test, the stand-in web roots
+/// ([`STAND_IN_WEB_ROOTS`]) are added here, so a client that must not trust the web PKI is
+/// shown not to trust them either.
 fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     // The port is ignored: reqwest connects to the URL's port.
     let loopback = [
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
     ];
-    reqwest::Client::builder()
+    let b = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs("localhost", &loopback)
+        .resolve_to_addrs("localhost", &loopback);
+    #[cfg(test)]
+    let b = STAND_IN_WEB_ROOTS.with(|r| {
+        r.borrow()
+            .iter()
+            .fold(b, |b, c| b.add_root_certificate(c.clone()))
+    });
+    b
 }
 
 /// Is `url` acceptable for a key fetch (S-8)? `https://` with a host, or `http://` with a
@@ -245,7 +329,7 @@ pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 
 /// `url` as the fetch error names it: a password in its user info is replaced by `***`, so
 /// a `https://user:secret@host/jwks` cannot put the secret in the log.
-fn url_for_log(url: &str) -> String {
+pub(crate) fn url_for_log(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) if u.password().is_some() => {
             let _ = u.set_password(Some("***"));
@@ -661,49 +745,77 @@ impl<K> Inner<K> {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, JwksError> {
-        let shown = url_for_log(url);
-        let fail = |e: String| JwksError::Unavailable(format!("{shown}: {e}"));
-        // The transport error with its causes (the TLS error under "error sending request"),
-        // without reqwest's copy of the URL, which `fail` already names.
-        let transport = |e: reqwest::Error| fail(error_chain(&e.without_url()));
-        check_fetch_url(url).map_err(fail)?;
-        let mut resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+        fetch_json(&self.client, url, MAX_JWKS_BYTES)
             .await
-            .map_err(transport)?;
-        if resp.status().is_redirection() {
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("(no Location)");
-            return Err(fail(format!(
-                "answered with a redirect (HTTP {} to {location:?}); redirects are not \
-                 followed for key fetches, configure the final https:// URL",
-                resp.status()
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(fail(format!("HTTP {}", resp.status())));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|n| n > MAX_JWKS_BYTES as u64)
-        {
+            .map_err(JwksError::Unavailable)
+    }
+}
+
+/// `GET url` with `client` (a [`fetch_client`]) under the key-fetch rules (S-8): the URL must
+/// pass [`check_fetch_url`], a redirect fails the fetch, any status but 2xx fails it, and a
+/// body over `max_bytes` (by `Content-Length` or as it arrives) fails it before it is read
+/// whole. The body must be JSON. The timeout is the client's. Also the fetch of the SPIFFE
+/// bundles of `[[agents]]` and `[[peps]]` entries ([`crate::client_spiffe`]).
+///
+/// # Errors
+///
+/// A message for the log that names the URL (a password in it replaced by `***`) and the
+/// cause. Never an HTTP answer (SR-17).
+pub(crate) async fn fetch_json(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let shown = url_for_log(url);
+    let fail = |e: String| format!("{shown}: {e}");
+    // The transport error with its causes (the TLS error under "error sending request"),
+    // without reqwest's copy of the URL, which `fail` already names.
+    let transport = |e: reqwest::Error| fail(error_chain(&e.without_url()));
+    check_fetch_url(url).map_err(fail)?;
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(transport)?;
+    if resp.status().is_redirection() {
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map_or("(no Location)", |l| truncated(l, MAX_LOCATION_SHOWN));
+        return Err(fail(format!(
+            "answered with a redirect (HTTP {} to {location:?}); redirects are not \
+             followed for key fetches, configure the final https:// URL",
+            resp.status()
+        )));
+    }
+    if !resp.status().is_success() {
+        return Err(fail(format!("HTTP {}", resp.status())));
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(fail("document too large".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > max_bytes {
             return Err(fail("document too large".into()));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-            if body.len() + chunk.len() > MAX_JWKS_BYTES {
-                return Err(fail("document too large".into()));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))
+        body.extend_from_slice(&chunk);
     }
+    serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))
+}
+
+/// The most bytes of a redirect's `Location` a fetch error shows.
+const MAX_LOCATION_SHOWN: usize = 200;
+
+/// `s` cut to at most `max` bytes, at a character boundary.
+fn truncated(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Keep the usable signature keys of a JWKS document.
@@ -851,6 +963,15 @@ mod tests {
                 get(|| async { Redirect::permanent("http://keys.example/jwks") }),
             )
             .route(
+                "/far",
+                get(|| async {
+                    Redirect::temporary(&format!(
+                        "http://keys.example/{}\"tail",
+                        "a\"b".repeat(100)
+                    ))
+                }),
+            )
+            .route(
                 "/.well-known/openid-configuration",
                 get(move || {
                     let issuer = issuer.clone();
@@ -931,6 +1052,24 @@ mod tests {
             assert!(msg.contains("redirect"), "{path}: {msg}");
             assert!(msg.contains("not followed"), "{path}: {msg}");
         }
+    }
+
+    /// A long `Location` is shown cut to its first [`MAX_LOCATION_SHOWN`] bytes, escaped.
+    #[tokio::test]
+    async fn a_long_redirect_location_is_cut_in_the_message() {
+        let base = key_server().await;
+        let client = fetch_client(Duration::from_secs(5), &[]).unwrap();
+        let msg = fetch_json(&client, &format!("{base}/far"), MAX_JWKS_BYTES)
+            .await
+            .unwrap_err();
+        assert!(msg.contains("http://keys.example/a\\\"b"), "escaped: {msg}");
+        assert!(!msg.contains("tail"), "{msg}");
+        let shown = msg.split(" to ").nth(1).unwrap();
+        // The escapes add to the bytes shown, at most one per byte.
+        assert!(shown.len() < 2 * MAX_LOCATION_SHOWN + 20, "{msg}");
+        assert!(msg.len() < 600, "{msg}");
+        assert_eq!(truncated("aé", 2), "a");
+        assert_eq!(truncated("ab", 200), "ab");
     }
 
     /// Off loopback, http is refused before anything is sent: no network is needed.
