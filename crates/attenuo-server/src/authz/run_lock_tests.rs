@@ -38,6 +38,8 @@ struct Rendezvous {
     no_windows: std::sync::atomic::AtomicBool,
     /// Approvals cannot be looked up by call (ADR-0029's declined lookup fails).
     no_declined: std::sync::atomic::AtomicBool,
+    /// The token bindings of leases cannot be read (ADR-0033).
+    no_cnf: std::sync::atomic::AtomicBool,
 }
 
 impl LeaseRegistry for Rendezvous {
@@ -76,6 +78,21 @@ impl LeaseRegistry for Rendezvous {
 
     fn resources(&self, l: &LeaseId) -> Result<Vec<String>, AuditError> {
         self.inner.resources(l)
+    }
+
+    fn record_cnf(
+        &self,
+        l: &LeaseId,
+        c: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError> {
+        self.inner.record_cnf(l, c)
+    }
+
+    fn lease_cnf(&self, l: &LeaseId) -> Result<attenuo_audit::LeaseCnf, AuditError> {
+        if self.no_cnf.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AuditError::Storage("lease_cnf unreadable".into()));
+        }
+        self.inner.lease_cnf(l)
     }
 
     fn record_subject(&self, l: &LeaseId, s: &str) -> Result<(), AuditError> {
@@ -377,11 +394,14 @@ fn runs_with_audit(
         stale: stale.into(),
         no_windows: no_windows.into(),
         no_declined: false.into(),
+        no_cnf: false.into(),
     });
     for l in ["l1", "l2"] {
         leases
             .register(&LeaseId::new(l), None, now + Duration::hours(1))
             .unwrap();
+        // Bearer tokens issued by this build (ADR-0033): gated calls open approvals.
+        leases.record_cnf(&LeaseId::new(l), None).unwrap();
     }
     let attrs = ToolAttrs::new()
         .with_input("amount", ArgType::Long)
@@ -724,6 +744,7 @@ fn declining_run_with_policy(
         stale: false.into(),
         no_windows: false.into(),
         no_declined: false.into(),
+        no_cnf: false.into(),
     });
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
@@ -749,9 +770,11 @@ fn declining_run_with_policy(
     (pipeline, chain, now, leases, audit, policy)
 }
 
+/// A request that presented the hop's token and proved `jkt` (or nothing).
 fn holder(jkt: Option<&str>) -> CallContext {
     CallContext {
         jkt: jkt.map(str::to_string),
+        token_presented: true,
         ..CallContext::default()
     }
 }
@@ -962,4 +985,127 @@ fn off_or_unreadable_the_call_is_asked_as_before_adr0029() {
         .metrics()
         .render()
         .contains("attenuo_approvals_decline_lookup_errors_total 2\n"));
+}
+
+/// ADR-0033: a call the policy gates opens (or joins) an approval only for a request that
+/// proves exactly the binding the lease store recorded for the hop's token. Each row: what is
+/// recorded, whether the chain came without its token, what the request proved, and whether
+/// an approval opens. Refused, the decision is `approval_holder_required`, the record says so,
+/// no approval is stored, and the diagnostics say why.
+#[test]
+fn a_gated_call_opens_an_approval_only_for_the_tokens_holder_adr0033() {
+    use attenuo_core::REASON_APPROVAL_HOLDER_REQUIRED;
+    use base64::Engine as _;
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+    let other = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([8u8; 32]);
+    let jkt = attenuo_token::Confirmation::Jkt(key.clone());
+    let x5t = attenuo_token::Confirmation::X5tS256(key.clone());
+    let ctx = |token_presented: bool, jkt: Option<&str>, x5t: Option<&str>| CallContext {
+        jkt: jkt.map(str::to_string),
+        x5t_s256: x5t.map(str::to_string),
+        token_presented,
+        ..CallContext::default()
+    };
+    let cases: Vec<(
+        Option<Option<&attenuo_token::Confirmation>>,
+        CallContext,
+        bool,
+    )> = vec![
+        // Recorded as bound to a key: only a request proving that key opens one.
+        (Some(Some(&jkt)), ctx(false, None, None), false),
+        (Some(Some(&jkt)), ctx(true, Some(&key), None), true),
+        (Some(Some(&jkt)), ctx(true, Some(&other), None), false),
+        (Some(Some(&jkt)), ctx(true, None, Some(&key)), false),
+        // Recorded as bound to a certificate.
+        (Some(Some(&x5t)), ctx(false, None, None), false),
+        (Some(Some(&x5t)), ctx(true, None, Some(&key)), true),
+        (Some(Some(&x5t)), ctx(true, Some(&key), None), false),
+        // Recorded as a bearer token: a request that proves nothing, the PEP's too.
+        (Some(None), ctx(false, None, None), true),
+        (Some(None), ctx(true, None, None), true),
+        (Some(None), ctx(true, Some(&key), None), false),
+        // Not recorded (issued before the upgrade): refused only for a chain without its
+        // token, whose holder says nothing about the token.
+        (None, ctx(false, None, None), false),
+        (None, ctx(true, None, None), true),
+        (None, ctx(true, Some(&key), None), true),
+        // The default context is a chain without its token (fail closed), so `decide`, which
+        // passes it, opens no approval for a lease with no record.
+        (None, CallContext::default(), false),
+        (Some(Some(&jkt)), CallContext::default(), false),
+        (Some(None), CallContext::default(), true),
+    ];
+    for (i, (recorded, ctx, opens)) in cases.into_iter().enumerate() {
+        let (p, chain, now, leases, audit, _) = declining_run_with_policy(Duration::ZERO);
+        let lease = LeaseId::new("l1");
+        if let Some(cnf) = recorded {
+            leases.record_cnf(&lease, cnf).unwrap();
+        }
+        let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+        let d = p.decide_with(&chain, &call, &ctx, now);
+        assert!(!d.is_allow(), "{i}");
+        let record = audit.snapshot().unwrap().last().unwrap().record.clone();
+        let stored = leases
+            .approvals_for_call(
+                &lease,
+                &call.call_hash(),
+                attenuo_audit::ApprovalState::Pending,
+            )
+            .unwrap();
+        if opens {
+            assert_eq!(
+                d.reason,
+                attenuo_policy::REASON_APPROVAL_REQUIRED,
+                "{i}: {d:#?}"
+            );
+            assert!(d.approval.is_some(), "{i}");
+            assert_eq!(stored.len(), 1, "{i}");
+        } else {
+            assert_eq!(d.reason, REASON_APPROVAL_HOLDER_REQUIRED, "{i}: {d:#?}");
+            assert!(d.approval.is_none() && d.declined.is_none(), "{i}");
+            assert!(stored.is_empty(), "{i}");
+            assert_eq!(record.reason, REASON_APPROVAL_HOLDER_REQUIRED, "{i}");
+            assert_eq!(record.decision, attenuo_core::Decision::Deny, "{i}");
+            assert!(record.approval.is_none(), "{i}");
+            assert!(
+                d.diagnostics
+                    .iter()
+                    .any(|m| m.contains("no approval is opened")),
+                "{i}: {:?}",
+                d.diagnostics
+            );
+        }
+    }
+}
+
+/// ADR-0033: when the hop's token binding cannot be read, a chain without its token is
+/// refused an approval (fail closed), and a request with the hop's token, which proved what
+/// the token has, is asked as before.
+#[test]
+fn an_unreadable_token_binding_refuses_only_an_unsigned_chain_adr0033() {
+    let (p, chain, now, leases, _audit, _) = declining_run_with_policy(Duration::ZERO);
+    leases
+        .no_cnf
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    // The default context: a chain without its token.
+    let d = p.decide_with(&chain, &call, &CallContext::default(), now);
+    assert_eq!(
+        d.reason,
+        attenuo_core::REASON_APPROVAL_HOLDER_REQUIRED,
+        "{d:#?}"
+    );
+    assert!(d.approval.is_none());
+    assert!(
+        d.diagnostics.iter().any(|m| m.contains("unreadable")),
+        "{:?}",
+        d.diagnostics
+    );
+    let presented = CallContext {
+        token_presented: true,
+        ..CallContext::default()
+    };
+    let d = p.decide_with(&chain, &call, &presented, now);
+    assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED, "{d:#?}");
+    assert!(d.approval.is_some());
 }

@@ -4,8 +4,8 @@
 mod common;
 
 use attenuo_audit::{
-    AuditError, AuditSink, LeaseNode, LeasePrune, LeaseRegistry, LeaseSelector, LeaseStatus,
-    LeaseStore, LeaseSubtree, MemoryLeaseStore, RunState, SessionBinding, SqliteAudit,
+    AuditError, AuditSink, Holder, LeaseCnf, LeaseNode, LeasePrune, LeaseRegistry, LeaseSelector,
+    LeaseStatus, LeaseStore, LeaseSubtree, MemoryLeaseStore, RunState, SessionBinding, SqliteAudit,
     SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
@@ -643,6 +643,205 @@ fn lease_resources_are_write_once_and_only_for_known_leases() {
     }
 }
 
+/// A SHA-256 thumbprint built at run time: 43 base64url characters.
+fn thumbprint(seed: u8) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([seed; 32])
+}
+
+/// `record_cnf` keeps the binding of a lease's token (ADR-0033), write-once on both stores:
+/// nothing recorded is `Unrecorded` (never "bound to nothing"), a bearer token's `None` is
+/// recorded too, the same value again is a no-op, another value (also `None` after a binding)
+/// is a conflict, an unknown lease and a value that is not a SHA-256 thumbprint are refused,
+/// and the row goes with the lease when it is pruned.
+#[test]
+fn lease_cnf_is_write_once_and_only_for_known_leases() {
+    let jkt = attenuo_token::Confirmation::Jkt(thumbprint(1));
+    let x5t = attenuo_token::Confirmation::X5tS256(thumbprint(2));
+    for (name, store) in stores() {
+        tree(store.as_ref());
+        assert_eq!(
+            store.lease_cnf(&id("a")).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{name}"
+        );
+        assert_eq!(
+            store.lease_cnf(&id("ghost")).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{name}"
+        );
+        store.record_cnf(&id("a"), Some(&jkt)).unwrap();
+        store.record_cnf(&id("a"), Some(&jkt)).unwrap();
+        assert_eq!(
+            store.lease_cnf(&id("a")).unwrap(),
+            LeaseCnf::Recorded(Some(jkt.clone())),
+            "{name}"
+        );
+        let other_key = attenuo_token::Confirmation::Jkt(thumbprint(3));
+        let same_value_other_member = attenuo_token::Confirmation::X5tS256(thumbprint(1));
+        for other in [
+            None,
+            Some(&x5t),
+            Some(&other_key),
+            Some(&same_value_other_member),
+        ] {
+            assert!(
+                matches!(
+                    store.record_cnf(&id("a"), other),
+                    Err(AuditError::BindingConflict(_))
+                ),
+                "{name} {other:?}"
+            );
+        }
+        // A bearer token is recorded as such, and cannot gain a binding later.
+        store.record_cnf(&id("b"), None).unwrap();
+        store.record_cnf(&id("b"), None).unwrap();
+        assert_eq!(
+            store.lease_cnf(&id("b")).unwrap(),
+            LeaseCnf::Recorded(None),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                store.record_cnf(&id("b"), Some(&jkt)),
+                Err(AuditError::BindingConflict(_))
+            ),
+            "{name}"
+        );
+        store.record_cnf(&id("a1"), Some(&x5t)).unwrap();
+        assert_eq!(
+            store.lease_cnf(&id("a1")).unwrap(),
+            LeaseCnf::Recorded(Some(x5t.clone())),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                store.record_cnf(&id("ghost"), Some(&jkt)),
+                Err(AuditError::UnknownLease(_))
+            ),
+            "{name}"
+        );
+        // Only a thumbprint is kept: anything else (a key, a certificate, a short value) is
+        // refused, and nothing is recorded.
+        let pem_like = format!("{}{}", "-----BEGIN ", "CERTIFICATE-----");
+        for bad in [
+            String::new(),
+            "short".to_string(),
+            pem_like,
+            thumbprint(4) + "A",
+        ] {
+            let c = attenuo_token::Confirmation::X5tS256(bad.clone());
+            assert!(
+                matches!(
+                    store.record_cnf(&id("a2"), Some(&c)),
+                    Err(AuditError::Storage(_))
+                ),
+                "{name} {bad:?}"
+            );
+        }
+        assert_eq!(
+            store.lease_cnf(&id("a2")).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{name}"
+        );
+        // Pruning takes the row with the lease: the same id registered again has none.
+        let later = t0() + Duration::hours(2) + RETAIN;
+        assert_eq!(prune_leases_all(store.as_ref(), later, 100), 6, "{name}");
+        assert_eq!(
+            store.lease_cnf(&id("a")).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{name}"
+        );
+        store
+            .register(&id("a"), None, later + Duration::hours(1))
+            .unwrap();
+        assert_eq!(
+            store.lease_cnf(&id("a")).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{name}"
+        );
+        store.record_cnf(&id("a"), None).unwrap();
+    }
+}
+
+/// `Holder::proves` (ADR-0033): a request proves a token's binding only with exactly that
+/// member and thumbprint; a bearer token's `None` only by a request that proved nothing.
+#[test]
+fn a_holder_proves_exactly_its_tokens_cnf() {
+    let (k, t) = (thumbprint(1), thumbprint(2));
+    let jkt = attenuo_token::Confirmation::Jkt(k.clone());
+    let x5t = attenuo_token::Confirmation::X5tS256(t.clone());
+    let by_key = Holder {
+        jkt: Some(&k),
+        x5t_s256: None,
+    };
+    let by_cert = Holder {
+        jkt: None,
+        x5t_s256: Some(&t),
+    };
+    let crossed = Holder {
+        jkt: None,
+        x5t_s256: Some(&k),
+    };
+    assert!(Holder::NONE.proves(None));
+    assert!(!Holder::NONE.proves(Some(&jkt)));
+    assert!(!Holder::NONE.proves(Some(&x5t)));
+    assert!(by_key.proves(Some(&jkt)));
+    assert!(!by_key.proves(None));
+    assert!(!by_key.proves(Some(&x5t)));
+    assert!(by_cert.proves(Some(&x5t)));
+    assert!(!by_cert.proves(Some(&jkt)));
+    assert!(
+        !crossed.proves(Some(&jkt)),
+        "the member counts, not only the value"
+    );
+    let both = Holder {
+        jkt: Some(&k),
+        x5t_s256: Some(&t),
+    };
+    assert!(!both.proves(Some(&jkt)) && !both.proves(Some(&x5t)) && !both.proves(None));
+}
+
+/// A `lease_cnf` row that does not read back as a value `record_cnf` writes is a store fault,
+/// never "bound to nothing": reading it as unbound would let a PEP's unsigned chain open an
+/// unbound approval for a bound hop (ADR-0033).
+#[test]
+fn an_unreadable_lease_cnf_row_is_a_store_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leases.sqlite");
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    tree(&store);
+    store
+        .record_cnf(
+            &id("a"),
+            Some(&attenuo_token::Confirmation::Jkt(thumbprint(1))),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let good = thumbprint(1);
+    for (member, value) in [
+        ("jwk", good.as_str()),
+        ("jkt", "short"),
+        ("x5t", good.as_str()),
+        ("", good.as_str()),
+    ] {
+        conn.execute(
+            "UPDATE lease_cnf SET member = ?1, thumbprint = ?2 WHERE id = 'a'",
+            [member, value],
+        )
+        .unwrap();
+        assert!(
+            matches!(store.lease_cnf(&id("a")), Err(AuditError::Storage(_))),
+            "{member} {value}: {:?}",
+            store.lease_cnf(&id("a"))
+        );
+    }
+    // The table refuses a member without a thumbprint.
+    assert!(conn
+        .execute("UPDATE lease_cnf SET thumbprint = NULL WHERE id = 'a'", [])
+        .is_err());
+}
+
 /// A `lease_resources` row that does not read back as a non-empty list of strings is a store
 /// fault, never "bound to no resource": reading it as unbound would let a PEP's chain of a
 /// bound token be decided for any server (ADR-0032).
@@ -936,10 +1135,12 @@ fn sqlite_store_from_before_subjects_gains_the_table_at_open() {
         tree(&s);
         s.with_connection(|c| {
             // An older server's file: no table, no replay table (schema version 3), no anchor
-            // table (version 5), no resources table (version 7), and no schema version.
+            // table (version 5), no resources table (version 7), no cnf table (version 8), and
+            // no schema version.
             c.execute_batch(
                 "DROP TABLE lease_subjects; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; PRAGMA user_version = 0;",
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; \
+                 PRAGMA user_version = 0;",
             )?;
             Ok(())
         })
@@ -1113,10 +1314,11 @@ fn sqlite_store_from_before_sessions_gains_the_table_at_open() {
         s.with_connection(|c| {
             // An older server's file: no table, no replay table (schema version 3), no
             // subject issuer (version 4), no anchor table (version 5), no resources table
-            // (version 7), and no schema version.
+            // (version 7), no cnf table (version 8), and no schema version.
             c.execute_batch(
                 "DROP TABLE lease_sessions; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; \
+                 ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?;
             Ok(())
         })

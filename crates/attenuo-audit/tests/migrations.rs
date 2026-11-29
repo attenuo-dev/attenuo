@@ -13,12 +13,12 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, AuditError, AuditSink, CheckpointKeys, LeaseRegistry,
-    NewNotice, ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore,
+    Approval, ApprovalState, ApprovalStore, AuditError, AuditSink, CheckpointKeys, LeaseCnf,
+    LeaseRegistry, NewNotice, ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore,
     ENTRY_HASH_VERSION, SCHEMA_VERSION,
 };
 use attenuo_core::LeaseId;
-use attenuo_token::{Issuer, IssuerConfig};
+use attenuo_token::{Confirmation, Issuer, IssuerConfig};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use common::{chain, record, t0};
@@ -522,8 +522,8 @@ const APPROVAL_COLUMNS: &str = "id, chain_id, lease, call_hash, server, tool, ar
 /// Write `path` as a file at schema version 1 with the content of the current-version file
 /// `source`: every table and index as `source` has it (from its own `CREATE` statements),
 /// except `approvals`, which has version 1's shape and gets each approval's position as its
-/// rowid, `used_credentials` (version 3), `audit_anchors` (version 5) and `lease_resources`
-/// (version 7), which are left out,
+/// rowid, `used_credentials` (version 3), `audit_anchors` (version 5), `lease_resources`
+/// (version 7) and `lease_cnf` (version 8), which are left out,
 /// and `lease_subjects`, without the `issuer` of version 4; every row of every other table;
 /// and `user_version` 1. No
 /// `sqlite_sequence`, as in a real version 1 file.
@@ -535,7 +535,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources') \
+                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf') \
                  ORDER BY type DESC, name",
             )
             .unwrap();
@@ -552,7 +552,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources')",
+                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf')",
             )
             .unwrap();
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
@@ -740,11 +740,11 @@ fn a_version_2_file_gains_the_replay_table() {
     {
         // Version 2 is the current schema without migration 3's table and index, without
         // migration 4's column, without migration 5's table, without migration 6's column and
-        // without migration 7's table.
+        // without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE used_credentials; DROP TABLE audit_anchors; \
-             DROP TABLE lease_resources; PRAGMA user_version = 2;",
+             DROP TABLE lease_resources; DROP TABLE lease_cnf; PRAGMA user_version = 2;",
         )
         .unwrap();
         without_subject_issuer(&conn);
@@ -825,12 +825,14 @@ fn a_version_3_file_gains_the_subject_issuer() {
     }
     {
         // Version 3 is the current schema without migration 4's column, migration 5's
-        // table, migration 6's column and migration 7's table.
+        // table, migration 6's column and the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         without_subject_issuer(&conn);
         without_approval_certificate(&conn);
-        conn.execute_batch("DROP TABLE audit_anchors; DROP TABLE lease_resources;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
     }
     let rows = dump(&path);
@@ -919,10 +921,11 @@ fn a_version_4_file_gains_the_anchor_table() {
     }
     {
         // Version 4 is the current schema without migration 5's table, migration 6's column
-        // and migration 7's table.
+        // and the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE audit_anchors; DROP TABLE lease_resources; PRAGMA user_version = 4;",
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; \
+             PRAGMA user_version = 4;",
         )
         .unwrap();
         without_approval_certificate(&conn);
@@ -988,11 +991,12 @@ fn a_version_5_file_gains_the_approval_certificate() {
             .unwrap();
     }
     {
-        // Version 5 is the current schema without migration 6's column and migration 7's
-        // table.
+        // Version 5 is the current schema without migration 6's column and the tables of
+        // migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         without_approval_certificate(&conn);
-        conn.execute_batch("DROP TABLE lease_resources;").unwrap();
+        conn.execute_batch("DROP TABLE lease_resources; DROP TABLE lease_cnf;")
+            .unwrap();
         conn.pragma_update(None, "user_version", 5).unwrap();
     }
     let rows = dump(&path);
@@ -1113,10 +1117,12 @@ fn a_version_6_file_gains_the_lease_resources() {
         write_leases(&store);
     }
     {
-        // Version 6 is the current schema without migration 7's table.
+        // Version 6 is the current schema without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE lease_resources; PRAGMA user_version = 6;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; PRAGMA user_version = 6;",
+        )
+        .unwrap();
     }
     assert!(!objects(&path).iter().any(|o| o == "lease_resources"));
     let rows = dump(&path);
@@ -1162,6 +1168,97 @@ fn a_version_6_file_gains_the_lease_resources() {
         store.record_resources(&id("l3"), &["https://attenuo.test/mcp/files".to_string()]),
         Err(AuditError::BindingConflict(_))
     ));
+}
+
+/// Migration 8 on a version 7 file with a log, checkpoints, leases, resources, an approval and
+/// an outbox notice: every row is kept, the file gains an empty `lease_cnf` table (the schema
+/// of a new file), a lease from before reads as `Unrecorded` (never as bound to nothing), and a
+/// `cnf` recorded for a lease after it survives a reopen and cannot be changed (ADR-0033).
+#[test]
+fn a_version_7_file_gains_the_lease_cnf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v7.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 12);
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+        store
+            .record_resources(&id("l2"), &["https://attenuo.test/mcp/github".to_string()])
+            .unwrap();
+    }
+    {
+        // Version 7 is the current schema without migration 8's table.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE lease_cnf; PRAGMA user_version = 7;")
+            .unwrap();
+    }
+    assert!(!objects(&path).iter().any(|o| o == "lease_cnf"));
+    let rows = dump(&path);
+    let head_before = head(&path);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
+    assert_eq!(store.schema().migrated_from, Some(7));
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, None);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+    assert_eq!(objects(&path), current_objects());
+
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    for (table, content) in &rows {
+        assert_eq!(
+            &kept_columns(&after[table], content),
+            content,
+            "{table} is untouched"
+        );
+    }
+    assert_eq!(after["lease_cnf"].1, Vec::<String>::new());
+    assert_eq!(head(&path), head_before);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+
+    // A lease from before the upgrade: its token's binding is unknown, not "none".
+    for lease in ["l1", "l2"] {
+        assert_eq!(
+            store.lease_cnf(&id(lease)).unwrap(),
+            LeaseCnf::Unrecorded,
+            "{lease}"
+        );
+    }
+    // A lease issued after it keeps its token's binding, across a reopen.
+    let jkt = Confirmation::Jkt(thumbprint(7));
+    store
+        .register(&id("l3"), Some(&id("l2")), t0() + Duration::hours(1))
+        .unwrap();
+    store.record_cnf(&id("l3"), Some(&jkt)).unwrap();
+    store
+        .register(&id("l4"), Some(&id("l2")), t0() + Duration::hours(1))
+        .unwrap();
+    store.record_cnf(&id("l4"), None).unwrap();
+    drop((log, store));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, None);
+    assert_eq!(
+        store.lease_cnf(&id("l3")).unwrap(),
+        LeaseCnf::Recorded(Some(jkt.clone()))
+    );
+    assert_eq!(
+        store.lease_cnf(&id("l4")).unwrap(),
+        LeaseCnf::Recorded(None)
+    );
+    // The same value again is accepted; another one is a conflict.
+    store.record_cnf(&id("l3"), Some(&jkt)).unwrap();
+    assert!(matches!(
+        store.record_cnf(&id("l3"), None),
+        Err(AuditError::BindingConflict(_))
+    ));
+}
+
+/// A SHA-256 thumbprint built at run time: 43 base64url characters.
+fn thumbprint(seed: u8) -> String {
+    URL_SAFE_NO_PAD.encode([seed; 32])
 }
 
 /// The tables as of commit 3593549 (`kind` and `chain_id` on records, before the record-id

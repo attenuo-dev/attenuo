@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChargeOutcome, Holder,
-    LeaseStore, RunLabel,
+    LeaseCnf, LeaseStore, RunLabel,
 };
 use attenuo_core::fingerprint::{fingerprints, pinned_arguments, Fingerprint};
 use attenuo_core::limits::{
@@ -15,8 +15,8 @@ use attenuo_core::limits::{
 use attenuo_core::{
     chain_id_of, ApprovalInfo, BudgetCharge, Charge, Decision, DecisionRecord, DelegationChain,
     LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultInfo, ToolCall,
-    UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED, REASON_APPROVAL_INVALID,
-    REASON_APPROVAL_REQUESTED,
+    UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED, REASON_APPROVAL_HOLDER_REQUIRED,
+    REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
 };
 use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
@@ -400,7 +400,10 @@ impl Pipeline {
         self.policy.snapshot()
     }
 
-    /// Decide `call` for the agent at the end of `chain`, and record the decision.
+    /// Decide `call` for the agent at the end of `chain`, and record the decision, with the
+    /// default [`CallContext`]: no approval token, no binding proved, and a chain that is not
+    /// known to be a presented token's own (`token_presented` false). So a call the policy
+    /// gates opens an approval only for a lease recorded as bound to nothing (ADR-0033).
     pub fn decide(
         &self,
         chain: &DelegationChain,
@@ -723,6 +726,14 @@ impl Pipeline {
             if let Some(a) = taken.take() {
                 self.give_back(&a, decision_id);
             }
+        }
+        // ADR-0033: the policy gates the call, and the request did not prove the binding of
+        // the hop's token (a PEP's unsigned chain for a bound hop). No approval is opened or
+        // joined, so the hop's own approval has no unbound twin.
+        if reason == attenuo_policy::REASON_APPROVAL_REQUIRED
+            && self.holder_refusal(chain, ctx, &mut diagnostics)
+        {
+            (decision, reason) = (Decision::Deny, REASON_APPROVAL_HOLDER_REQUIRED.to_string());
         }
         // ADR-0029: the policy gates the call, and its holder had the same call declined less
         // than `decline_block` ago. No new approval is opened; the call is refused as such.
@@ -1194,6 +1205,64 @@ impl Pipeline {
             // The approval stays spent: the user approves again. Fails closed.
             tracing::error!(error = %e, approval = %approval.id, "could not give an approval back");
         }
+    }
+
+    /// Whether a call the policy gates must not open or join an approval for the last hop of
+    /// `chain`, because the request did not prove the binding (`cnf`) of that hop's token
+    /// (ADR-0033). The lease store records the binding of every lease issued since schema
+    /// version 8 (`LeaseRegistry::record_cnf`):
+    ///
+    /// - recorded: the request must prove exactly it, member and thumbprint, or prove nothing
+    ///   for a bearer token. A request with the hop's token always does; a PEP's unsigned
+    ///   chain proves nothing, so it is refused for a bound hop;
+    /// - not recorded (a lease issued before the upgrade): refused unless the chain is that
+    ///   of a presented token (`ctx.token_presented`), whose request proved what the token
+    ///   has. The default is "not presented", so a caller that does not say is refused (fail
+    ///   safe);
+    /// - a store error: refused unless `ctx.token_presented`, asked as before then.
+    ///
+    /// `true` adds the reason to `diagnostics`. One store read, only for a gated call.
+    fn holder_refusal(
+        &self,
+        chain: &DelegationChain,
+        ctx: &CallContext,
+        diagnostics: &mut Vec<String>,
+    ) -> bool {
+        // A chain with no hops opens no approval (`request_approval`).
+        let Some(hop) = chain.hops.last() else {
+            return false;
+        };
+        let holder = holder_of(ctx);
+        let detail = match self.leases.lease_cnf(&hop.lease) {
+            Ok(LeaseCnf::Recorded(cnf)) if holder.proves(cnf.as_ref()) => return false,
+            Ok(LeaseCnf::Recorded(Some(c))) => format!(
+                "the hop's token is bound to a {}, which this request did not prove; no \
+                 approval is opened for it: the hop asks with its own token",
+                match c {
+                    attenuo_token::Confirmation::Jkt(_) => "DPoP key",
+                    attenuo_token::Confirmation::X5tS256(_) => "TLS client certificate",
+                }
+            ),
+            Ok(LeaseCnf::Recorded(None)) => "the hop's token is bound to nothing, and this \
+                 request proved a binding; no approval is opened"
+                .to_string(),
+            Ok(LeaseCnf::Unrecorded) if !ctx.token_presented => "the hop's lease was issued \
+                 before this server recorded token bindings, so a chain without its token \
+                 cannot tell whether it is bound; no approval is opened: the hop asks with \
+                 its own token"
+                .to_string(),
+            Ok(LeaseCnf::Unrecorded) => return false,
+            Err(e) if !ctx.token_presented => {
+                tracing::error!(error = %e, "token binding of the hop unreadable; no approval for an unsigned chain");
+                format!("the hop's token binding is unreadable ({e}); no approval is opened")
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "token binding of the hop unreadable; the request proved its own");
+                return false;
+            }
+        };
+        diagnostics.push(detail);
+        true
     }
 
     /// The block a declined approval puts on asking again for `call` (ADR-0029), when

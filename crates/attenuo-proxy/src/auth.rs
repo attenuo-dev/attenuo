@@ -65,6 +65,14 @@ pub struct CallContext {
     /// certificate ([`Authenticated::x5t_s256`]). With `jkt`, the holder binding a pending
     /// approval is stored with and a granted one must be consumed with (ADR-0027).
     pub x5t_s256: Option<String>,
+    /// The chain is the chain of a token this request presented, so `jkt` and `x5t_s256` are
+    /// what that token's binding proved (the MCP proxy, the gateway route, AuthZEN with a
+    /// bearer). `false`, the default, is a chain without its token, such as an AuthZEN body
+    /// chain a `[[peps]]` entry sent under `[authzen] allow_unsigned_chain`: the holder then
+    /// says nothing of the hop's token, so a call the policy gates opens an approval only when
+    /// the lease store records the hop's token as bound to nothing (ADR-0033). Fail closed: a
+    /// caller that does not set it is treated as an unsigned chain.
+    pub token_presented: bool,
 }
 
 /// The pending approval behind an `approval_required` decision.
