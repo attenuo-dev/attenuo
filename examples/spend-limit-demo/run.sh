@@ -150,6 +150,7 @@ expect "APPROVAL REQUIRED"
 APPROVAL="$(field approval)"
 [ -n "$APPROVAL" ] || { echo "!! expected an approval id" >&2; exit 1; }
 note "Nothing reached the payments server. The person sees the exact call, then approves it."
+note "(labels: receipts are untrusted output by default, output labelling; this policy ignores it.)"
 step 0 'attenuo approval show "$APPROVAL"'
 expect '"amount":4000'
 step 0 'attenuo approval grant "$APPROVAL"'

@@ -17,15 +17,16 @@ default_ttl_seconds = 900
 policies_path = "examples/spend-limit-demo/policy.cedar"
 
 # The one tool of the fake payments server. `amount` is in cents: run limits and Cedar
-# comparisons count whole numbers, so it is a `long`, never a decimal. Every action a policy
+# comparisons count whole numbers, so it is a `long`, not a `decimal`. A whole-valued number such
+# as 12.0 or 1e3 still counts as a `long`: it is charged as 12 or 1000 and forwarded to the
+# upstream as written. A fraction (12.5) is refused with `limit_arg_invalid`. Every action a policy
 # names must be in the catalog, with the argument types it tests. A tool that is not readonly is
 # destructive by default.
 #
-# `output = "trusted"`: the receipts here are the fake server's own echo of the call, and this
-# policy reads no run labels, so they are not marked untrusted (output labelling, ADR-0009). With
-# a real payments API, whose receipts can carry text a merchant wrote, keep the default.
+# The tool's output keeps the default label, `untrusted` (output labelling, ADR-0009): the audit
+# log marks each receipt `label=untrusted`. This policy reads no run labels, so it changes nothing
+# here.
 [policy.catalog.payments.purchase]
-output = "trusted"
 inputs = { merchant = "string", item = "string", amount = "long", currency = "string" }
 
 [audit]

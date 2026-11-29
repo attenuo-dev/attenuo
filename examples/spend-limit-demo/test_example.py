@@ -175,6 +175,24 @@ def test_agent_reports_a_budget_refusal() -> None:
     assert "sum amount: used 10000 of 10000" in proc.stdout
 
 
+def test_agent_prints_negative_amounts_correctly() -> None:
+    agent = _load("spend_demo_agent", "agent.py")
+    assert agent.euros(1205, "EUR") == "12.05 EUR"
+    assert agent.euros(-150, "EUR") == "-1.50 EUR"
+
+
+def test_fake_server_refuses_a_negative_content_length(fake_payments: str) -> None:
+    import http.client
+
+    host, port = fake_payments.removeprefix("http://").split(":")
+    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn.putrequest("POST", "/mcp")
+    conn.putheader("Content-Length", "-1")
+    conn.endheaders()
+    assert conn.getresponse().status == 400
+    conn.close()
+
+
 @integration
 def test_run_sh_end_to_end() -> None:
     proc = subprocess.run(

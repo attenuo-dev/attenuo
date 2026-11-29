@@ -89,7 +89,9 @@ class Mcp:
 
 
 def euros(cents: int, currency: str) -> str:
-    return f"{cents // 100}.{cents % 100:02d} {currency}"
+    sign = "-" if cents < 0 else ""
+    cents = abs(cents)
+    return f"{sign}{cents // 100}.{cents % 100:02d} {currency}"
 
 
 def buy(args: argparse.Namespace) -> int:

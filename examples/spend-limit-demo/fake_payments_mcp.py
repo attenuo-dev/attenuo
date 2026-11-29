@@ -113,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             return self.send_empty(411)
+        if length < 0:
+            return self.send_empty(400)
         if length > MAX_BODY:
             return self.send_empty(413)
         try:

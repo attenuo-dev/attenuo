@@ -4,6 +4,9 @@
 #
 # The run's budget (the `sum` limit in config.toml's [[root_grants]]) is not tested here: offline,
 # the harness keeps no counters and does not enforce limits. run.sh shows it on the live server.
+# For the same reason, the live server refuses the missing-amount and the "12.00" cases below
+# earlier than shown here, at the limit stage, with `limit_arg_invalid`: the `sum` limit needs a
+# non-negative integer `amount`. Offline they reach the policy and type checks instead.
 policies: ./policy.cedar
 catalog: ./config.toml
 
@@ -59,6 +62,7 @@ cases:
     reason: policy_allow
 
   - name: a purchase without an amount is denied
+    # live: limit_arg_invalid, before policy (see the header)
     chain: [shopper]
     call:
       server: payments
@@ -78,6 +82,7 @@ cases:
     reason: policy_deny
 
   - name: an amount sent as text is refused before policy
+    # live: limit_arg_invalid, before the type check (see the header)
     chain: [shopper]
     call:
       server: payments
