@@ -405,7 +405,11 @@ federation {
 }
 ```
 
-Use `https_web`, with `acme` or with `serving_cert_file` (a certificate from a public CA, or from your own CA named in `tls_client_spiffe_bundle_ca_pem_path` below). With that file set, attenuo trusts only its CAs for the bundle endpoint, not the web PKI roots: the bundle is your trust roots, so no public CA should vouch for it. Without the file, any web PKI CA that issues a certificate for the endpoint's host does. SPIRE's default profile, `https_spiffe`, does not work: its certificate is an SVID that must be checked against a bundle, and attenuo does not do that. A fetch from it fails TLS verification: the WARN line `SPIFFE bundle fetch failed` names the TLS error and has a `hint` that says to use `https_web` or the CA file. Tested: SPIRE 1.16.0's bundle holds one `x509-svid` key with exactly one certificate in `x5c`, a `jwt-svid` key, `spiffe_sequence` 1 and `spiffe_refresh_hint` 300.
+With `https_web`, use `acme` or `serving_cert_file` (a certificate from a public CA, or from your own CA named in `tls_client_spiffe_bundle_ca_pem_path` below). With that file set, attenuo trusts only its CAs for the bundle endpoint, not the web PKI roots: the bundle is your trust roots, so no public CA should vouch for it. Without the file, any web PKI CA that issues a certificate for the endpoint's host does. Tested: SPIRE 1.16.0's bundle holds one `x509-svid` key with exactly one certificate in `x5c`, a `jwt-svid` key, `spiffe_sequence` 1 and `spiffe_refresh_hint` 300.
+
+SPIRE's default profile, `https_spiffe` (`profile "https_spiffe" {}`), works too, with the settings of step 2b below. The endpoint then presents the SPIRE server's own X.509-SVID, and attenuo checks it against the trust domain's bundle it already holds. No certificate to manage for the endpoint, and no web PKI CA can vouch for it. Not run against a live SPIRE server yet: the tests make the SVIDs and bundles themselves (see [ADR-0034](../decisions/0034-https-spiffe-bundle-endpoint.md)).
+
+A fetch that fails TLS verification is logged at WARN level, `SPIFFE bundle fetch failed`, with the TLS error and a `hint` for the profile the entry uses.
 
 **2. One entry per workload.** Register the workload in SPIRE as usual. Each agent (or PEP) gets an entry with its SPIFFE ID and the bundle URL:
 
@@ -429,6 +433,27 @@ tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/reviewer"
 ```
 
 The trust domain is the one of the SPIFFE ID; entries that share a URL must all be in it, and the URL is fetched once for all of them. If an `[[actor_trust]]` entry reads the same bundle for JWT-SVIDs, it must name the same trust domain. Tested: both entries authenticated after one fetch of the bundle.
+
+**2b. With the `https_spiffe` profile.** Get the trust domain's bundle once, over a channel you trust, and give it to attenuo as the bootstrap bundle:
+
+```sh
+spire-server bundle show -format spiffe > /etc/attenuo/example.org.bundle.json
+```
+
+Then name the profile, the SPIFFE ID of the SPIRE server (SPIRE gives its server `spiffe://<trust domain>/spire/server`), the bootstrap file, and a state file in a directory the server can write:
+
+```toml
+[[agents]]
+id = "coder"
+tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+tls_client_spiffe_bundle_profile = "https_spiffe"
+tls_client_spiffe_bundle_endpoint_spiffe_id = "spiffe://example.org/spire/server"
+tls_client_spiffe_bundle_bootstrap_path = "/etc/attenuo/example.org.bundle.json"
+tls_client_spiffe_bundle_state_path = "/var/lib/attenuo/example.org.bundle.json"
+tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/coder"
+```
+
+The first fetch is checked against the bootstrap bundle. Every bundle attenuo puts in force then checks the next fetch, and is written to the state file, so a restart goes on from the last bundle and not from the bootstrap file. The bootstrap file goes stale as SPIRE rotates its CA; that does not matter while the state file is kept. Keep the state file's directory on storage that survives a restart (a persistent volume in Kubernetes). If attenuo was down longer than SPIRE's CA lifetime (`ca_ttl`, 24 hours by default), or the state file was lost and the bootstrap file is old, no fetch can succeed: write the current bundle to the bootstrap file again, remove the state file, and run `attenuo admin agent reload`.
 
 **3. Call with the SVID.** The workload gets its X.509-SVID and key from the SPIRE agent, for example with `spire-agent api fetch x509 -socketPath /run/spire/sockets/agent.sock -write /tmp/svid`, which writes `svid.0.pem` and `svid.0.key`. Then it calls as in step 3 above, with `--cert svid.0.pem --key svid.0.key` and `client_id=coder`. In production, use a SPIFFE library or the SPIRE agent's SDS or helper, which keep the SVID fresh. Tested: an exchange with the SVID SPIRE 1.16.0 issued (one certificate, `CA:FALSE`, `clientAuth` and `serverAuth`, the SPIFFE ID as its only URI) got a child token. reviewer's SVID for `client_id=coder`, and a self-signed certificate with coder's SPIFFE ID, both got `401 client_authentication_failed`; the debug log said `san_mismatch` and `chain_invalid`.
 

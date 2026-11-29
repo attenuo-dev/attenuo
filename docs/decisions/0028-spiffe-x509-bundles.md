@@ -156,6 +156,7 @@ With `tls_client_spiffe_bundle_ca_pem_path`, the endpoint's certificate is check
 Not done here:
 
 - The `https_spiffe` endpoint profile. Options: (a) an endpoint SPIFFE ID and a bootstrap bundle file per URL, then trust the last fetched bundle for the next fetch; (b) an endpoint SPIFFE ID checked against the bundle of another source; (c) stay with `https_web` only. (a) is what the specification describes, but it adds state that must survive restarts, or a bootstrap file that goes stale. This ADR does (c).
+  - Amended 2026-11-29: [ADR-0034](0034-https-spiffe-bundle-endpoint.md) (proposed) takes option (a), with a state file for the last fetched bundle, as an opt-in `tls_client_spiffe_bundle_profile = "https_spiffe"`. `https_web` stays the default and is unchanged. The text above describes this ADR as it was decided.
 - CRLs and OCSP for these entries; a re-check of bound tokens against the bundle; the leaf's `keyUsage`.
 - SPIFFE federation as a feature. An entry can name the bundle endpoint of any trust domain, so an entry for a federated trust domain works, but attenuo does not read SPIRE's federation relationships.
 - A fetch at start. The first request pays for it, and `spiffe_bundles_unusable` counts sources not fetched yet.
