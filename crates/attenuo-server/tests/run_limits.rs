@@ -301,13 +301,62 @@ async fn call_is_charged_to_every_ancestor_hop_and_redelegation_does_not_reset_b
     assert!(allowed(
         &h.call(&root.token, "get_balance", json!({})).await
     ));
-    // The denials are recorded without a budget member.
+    // Each denial's record names the limit that refused it and what the call asked for, and
+    // carries no charges.
     let records = h.decisions().await;
-    assert!(records
+    let refused: Vec<&Value> = records
         .iter()
         .filter(|r| r["reason"] == "budget_exhausted")
-        .all(|r| r.get("budget").is_none()));
+        .collect();
+    assert_eq!(refused.len(), 4);
+    for r in &refused {
+        let budget = &r["budget"];
+        assert!(budget.get("charged").is_none(), "{r}");
+        let hit = &budget["refused"];
+        assert_eq!(hit["kind"], "calls", "{r}");
+        assert_eq!(hit["requested"], 1, "{r}");
+        assert_eq!(hit["used"], hit["max"], "{r}");
+        assert!(hit.get("arg").is_none(), "{r}");
+    }
+    // The root's own call is refused by its own hop, at its send_money capability.
+    assert_eq!(
+        refused[0]["budget"]["refused"],
+        json!({"hop": 0, "cap": 1, "kind": "calls", "max": 2, "used": 2, "requested": 1})
+    );
     assert!(!late.lease.is_empty());
+}
+
+/// A `budget_exhausted` record from a delegated hop's `sum` limit names that hop, the argument,
+/// and the amount asked for, so an operator can tell which limit refused and by how much.
+#[tokio::test]
+async fn budget_exhausted_record_names_the_refusing_delegated_sum_limit() {
+    let h = Harness::start().await;
+    let root = h
+        .mint_root(send_money(json!({"sum": {"arg": "amount", "max": 100}})))
+        .await;
+    let child = h
+        .exchange(
+            &root.token,
+            "helper",
+            json!([{"server": "bank", "tool": "send_money",
+                    "limits": {"sum": {"arg": "amount", "max": 10}}}]),
+        )
+        .await;
+    assert!(allowed(&h.pay(&child.token, 4).await));
+    let (reason, limit) = denial(&h.pay(&child.token, 20).await);
+    assert_eq!(reason, "budget_exhausted");
+    assert_eq!(limit["hop"], 1, "{limit}");
+    let records = h.decisions().await;
+    let last = records.last().unwrap();
+    assert_eq!(last["reason"], "budget_exhausted", "{last}");
+    assert_eq!(
+        last["budget"],
+        json!({"refused": {"hop": 1, "cap": 0, "kind": "sum", "arg": "amount",
+                           "max": 10, "used": 4, "requested": 20}}),
+        "{last}"
+    );
+    // The root alone could have paid it: the refusal is the child's, not the run's.
+    assert!(allowed(&h.pay(&root.token, 20).await));
 }
 
 #[tokio::test]
@@ -497,6 +546,15 @@ async fn authzen_charges_and_reports_the_budget() {
     assert_eq!(v["decision"], false);
     assert_eq!(v["context"]["reason"], "budget_exhausted");
     assert_eq!(v["context"]["limit"]["max"], 1);
+    // The AuthZEN denial's record names the same limit.
+    let records = h.decisions().await;
+    let last = records.last().unwrap();
+    assert_eq!(last["reason"], "budget_exhausted", "{last}");
+    assert_eq!(
+        last["budget"]["refused"],
+        json!({"hop": 0, "cap": 1, "kind": "calls", "max": 1, "used": 1, "requested": 1}),
+        "{last}"
+    );
     // An unlimited call reports no budget.
     let v = h.authzen(&root.token, "get_balance", json!({})).await;
     assert_eq!(v["decision"], true);

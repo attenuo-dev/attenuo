@@ -50,8 +50,17 @@ pub enum ChargeOutcome {
     Exhausted {
         /// Position in `charges` of the first charge that did not fit.
         index: usize,
-        /// What that charge's counter holds, unchanged by the refused charge.
+        /// What that charge's counter holds, unchanged by the refused charge. For a `distinct`
+        /// charge, this counts the values new to the limit earlier in the same call.
         used: u64,
+        /// What the counter held before the call: `used` without anything earlier charges of
+        /// the same call added. It differs from `used` only for a `distinct` limit counting
+        /// a list, whose values share one count.
+        before: u64,
+        /// What the call would have added to that counter: the amounts of its charges on it,
+        /// or for a `distinct` limit the number of the call's values (all of them, not only
+        /// those up to `index`) that the limit has not seen.
+        requested: u64,
     },
 }
 
@@ -235,6 +244,14 @@ pub(crate) struct Planned {
 /// whose value was already seen leaves the counters as they are and logs a zero-amount row
 /// for the value; a new value adds its row and 1 to the limit's count, which must stay within
 /// `max`.
+/// Whether the `distinct_value` row `value_key` belongs to the limit whose count row is
+/// `count_key`.
+fn same_count(value_key: &CounterKey, count_key: &CounterKey) -> bool {
+    value_key.lease == count_key.lease
+        && value_key.cap == count_key.cap
+        && value_key.arg == count_key.arg
+}
+
 pub(crate) fn plan(
     keys: &[CounterKey],
     charges: &[Charge],
@@ -290,7 +307,28 @@ pub(crate) fn plan(
                     });
                     after.push(next);
                 }
-                _ => return Ok(Err(ChargeOutcome::Exhausted { index, used: count })),
+                _ => {
+                    // The record's figures: the count before the call, and how many of the
+                    // call's values for this limit are new to it. Nothing was written, so the
+                    // store still holds what it held before the call.
+                    let before = used(&count_key)?;
+                    let mut new: Vec<&CounterKey> = Vec::new();
+                    for k in keys
+                        .iter()
+                        .filter(|k| k.kind == DISTINCT_VALUE_KIND && same_count(k, &count_key))
+                    {
+                        if !new.contains(&k) && used(k)? == 0 {
+                            new.push(k);
+                        }
+                    }
+                    let requested = u64::try_from(new.len()).unwrap_or(u64::MAX);
+                    return Ok(Err(ChargeOutcome::Exhausted {
+                        index,
+                        used: count,
+                        before,
+                        requested,
+                    }));
+                }
             }
             continue;
         }
@@ -314,7 +352,14 @@ pub(crate) fn plan(
                 return Ok(Err(ChargeOutcome::Exhausted {
                     index,
                     used: current,
-                }))
+                    before: used(key)?,
+                    // Every charge of the call on this counter (one, from `charges_for`).
+                    requested: keys
+                        .iter()
+                        .zip(charges)
+                        .filter(|(k, _)| *k == key)
+                        .fold(0u64, |n, (_, c)| n.saturating_add(c.amount)),
+                }));
             }
         }
     }

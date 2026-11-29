@@ -333,6 +333,50 @@ fn fmt_lease_state(l: &Value) -> String {
     }
 }
 
+/// A decision record's `budget` (ADR-0010) for `audit show`: the limits an allowed call was
+/// charged against, with what each counter held afterwards, and for a `budget_exhausted` denial
+/// the limit that refused it and what the call asked for. Empty when the record has neither.
+/// Argument names come from tokens, so control characters are escaped.
+fn fmt_record_budget(b: &Value) -> String {
+    let n = |v: &Value, key: &str| v[key].as_u64().map_or("-".to_string(), |n| n.to_string());
+    let limit = |v: &Value| {
+        let arg = v["arg"]
+            .as_str()
+            .map_or(String::new(), |a| format!(" {}", escape_controls(a)));
+        format!(
+            "hop {} cap {}  {}{}",
+            n(v, "hop"),
+            n(v, "cap"),
+            escape_controls(s(v, "kind")),
+            arg
+        )
+    };
+    let mut out = String::new();
+    let charged = b["charged"].as_array().cloned().unwrap_or_default();
+    if !charged.is_empty() {
+        out.push_str("charged     (every limit the call drew on, and what it held afterwards)\n");
+        for c in &charged {
+            out.push_str(&format!(
+                "  {}: {} of {}\n",
+                limit(c),
+                n(c, "used_after"),
+                n(c, "max")
+            ));
+        }
+    }
+    let refused = &b["refused"];
+    if refused.is_object() {
+        out.push_str(&format!(
+            "refused by  {}: {} of {} used, the call asked for {}\n",
+            limit(refused),
+            n(refused, "used"),
+            n(refused, "max"),
+            n(refused, "requested")
+        ));
+    }
+    out
+}
+
 /// `audit show`: the entry line, then the record's details and its context
 /// (`{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`).
 pub(crate) fn render_entry_view(v: &Value) -> String {
@@ -353,6 +397,7 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
     if r["cert_bound"] == true {
         out.push_str("certificate bound\n");
     }
+    out.push_str(&fmt_record_budget(&r["budget"]));
     out.push_str(&format!("hash        {}\n", s(e, "entry_hash")));
     out.push_str(&format!("prev hash   {}\n", s(e, "prev_hash")));
     let leases = v["lease_states"].as_array().cloned().unwrap_or_default();
@@ -1666,6 +1711,41 @@ would revoke 1 lease(s) if revoked now
         assert!(
             !text.contains("\nchain "),
             "admin records have no chain: {text}"
+        );
+    }
+
+    #[test]
+    fn entry_view_shows_charged_and_refused_limits() {
+        let view = |budget: Value| {
+            render_entry_view(&json!({
+                "entry": {"seq": 7, "entry_hash": "h7", "prev_hash": "h6",
+                          "record": {"kind": "decision", "decision": "allow", "agents": ["a"],
+                                     "budget": budget}},
+                "lease_states": [], "covered_by_checkpoint": null,
+            }))
+        };
+        let text = view(json!({"charged": [
+            {"hop": 0, "cap": 1, "kind": "calls", "used_after": 1, "max": 2},
+            {"hop": 1, "cap": 0, "kind": "sum", "arg": "amount", "used_after": 30, "max": 100}]}));
+        assert!(
+            text.contains("  hop 0 cap 1  calls: 1 of 2\n  hop 1 cap 0  sum amount: 30 of 100\n"),
+            "{text}"
+        );
+        assert!(!text.contains("refused"), "{text}");
+        let text = view(json!({"refused": {"hop": 1, "cap": 0, "kind": "sum",
+                                           "arg": "am\u{1b}ount", "max": 10, "used": 4,
+                                           "requested": 20}}));
+        assert!(
+            text.contains(
+                "refused by  hop 1 cap 0  sum am\\u{1b}ount: 4 of 10 used, the call asked for 20\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("charged"), "{text}");
+        let text = view(Value::Null);
+        assert!(
+            !text.contains("charged") && !text.contains("refused"),
+            "{text}"
         );
     }
 

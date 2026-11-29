@@ -152,7 +152,16 @@ fn charges_allowed_calls_and_records_what_was_left() {
         (LimitKind::Sum, 50, 40, 0)
     );
     assert_eq!(hit.to_json()["arg"], "amount");
-    assert!(audit.snapshot().unwrap()[1].record.budget.is_none());
+    assert_eq!(hit.requested, 20);
+    // The record names the limit that refused the call, and charges nothing.
+    let refused = audit.snapshot().unwrap()[1].record.budget.clone().unwrap();
+    assert!(refused.charged.is_empty());
+    assert_eq!(refused.refused, Some(hit.to_record()));
+    assert_eq!(
+        serde_json::to_value(&refused).unwrap(),
+        json!({"refused": {"hop": 0, "cap": 0, "kind": "sum", "arg": "amount",
+                           "max": 50, "used": 40, "requested": 20}})
+    );
     // 10 still fits.
     assert!(p.decide(&c, &send(json!(10)), now).is_allow());
 }
