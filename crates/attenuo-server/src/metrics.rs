@@ -1757,9 +1757,10 @@ impl Metrics {
             out,
             "proxy_upstream_credential_echoes_total",
             "Upstream answers the proxy withheld because they held, byte for byte, the \
-             credential it sends to that upstream ([upstreams.credential], ADR-0030): a JSON \
-             body it buffered (answered 502) or an SSE event (the stream ends there). Best \
-             effort: an encoded copy is not found, and other bodies are not searched.",
+             credential it sends to that upstream ([upstreams.credential], ADR-0030): a \
+             forwarded header or a body it does not stream (answered 502), or an SSE event \
+             (the stream ends there). Best effort: a copy in another encoding, or one split \
+             across SSE events, is not found.",
             "counter",
         );
         let n = self.upstream_credential_echoes.load(Ordering::Relaxed);

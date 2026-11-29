@@ -147,7 +147,22 @@ fn undecided_messages() -> Vec<Value> {
     ]
 }
 
-fn assert_capability_denied(status: StatusCode, v: &Value, resp_id: Option<&str>) {
+/// A `403` `capability_denied` with a decision id in the body and the header, and no
+/// `WWW-Authenticate` challenge: it is not a `401`.
+async fn assert_capability_denied(resp: reqwest::Response) {
+    let status = resp.status();
+    assert!(
+        resp.headers().get("www-authenticate").is_none(),
+        "{:?}",
+        resp.headers()
+    );
+    let id = resp
+        .headers()
+        .get("x-attenuo-decision-id")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let resp_id = id.as_deref();
+    let v: Value = resp.json().await.unwrap();
+    let v = &v;
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["error"]["code"], -32003, "{v}");
     assert_eq!(v["error"]["data"]["reason"], "capability_denied", "{v}");
@@ -165,30 +180,29 @@ async fn a_token_without_a_capability_for_the_server_sends_nothing_there() {
         .with_required_header("authorization", &format!("Bearer {SECRET}"));
     let up = fake.spawn().await.unwrap();
     let auth = authorizer();
-    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    // Challenges configured, so a 403 that carried one would show it.
+    let config = bearer_config(&up.url("/mcp"))
+        .with_challenges(
+            [(
+                SERVER.to_owned(),
+                "https://as.example/.well-known/x".to_owned(),
+            )]
+            .into(),
+            true,
+        )
+        .unwrap();
+    let proxy = spawn(config, auth.clone()).await;
 
     let mut tools = Vec::new();
     for token in [JIRA, CHILD_JIRA] {
         for msg in undecided_messages() {
             let resp = send(&proxy, reqwest::Method::POST, Some(token), None, Some(msg)).await;
-            let status = resp.status();
-            let id = resp
-                .headers()
-                .get("x-attenuo-decision-id")
-                .map(|v| v.to_str().unwrap().to_owned());
-            let v: Value = resp.json().await.unwrap();
-            assert_capability_denied(status, &v, id.as_deref());
+            assert_capability_denied(resp).await;
             tools.push("http.POST");
         }
         for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
             let resp = send(&proxy, method.clone(), Some(token), Some("sess-1"), None).await;
-            let status = resp.status();
-            let id = resp
-                .headers()
-                .get("x-attenuo-decision-id")
-                .map(|v| v.to_str().unwrap().to_owned());
-            let v: Value = resp.json().await.unwrap();
-            assert_capability_denied(status, &v, id.as_deref());
+            assert_capability_denied(resp).await;
             tools.push(if method == reqwest::Method::GET {
                 "http.GET"
             } else {
@@ -458,4 +472,173 @@ async fn an_answer_without_the_secret_is_untouched() {
         assert_eq!(v["result"]["content"][0]["text"], "nothing to see", "{v}");
         assert_eq!(auth.credential_echoes(), 0);
     }
+}
+
+/// A configurable upstream: `tools/call` answers with `body` as `content_type`, adding
+/// `extra_header` to the response; any other request is answered `{"result":{}}` as JSON,
+/// or with `later` when set (a body that also answers an earlier call, SR-85).
+async fn scripted_upstream(
+    content_type: &'static str,
+    body: String,
+    extra_header: Option<(&'static str, String)>,
+    later: Option<String>,
+) -> Spawned {
+    let app = Router::new().route(
+        "/mcp",
+        route_post(move |req: String| {
+            let body = body.clone();
+            let extra = extra_header.clone();
+            let later = later.clone();
+            async move {
+                let msg: Value = serde_json::from_str(&req).unwrap();
+                if msg["method"] == "tools/call" {
+                    let mut resp = ([("content-type", content_type)], body).into_response();
+                    if let Some((n, v)) = extra {
+                        resp.headers_mut()
+                            .insert(n, axum::http::HeaderValue::from_str(&v).unwrap());
+                    }
+                    return resp;
+                }
+                let answer = later.unwrap_or_else(|| {
+                    json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}}).to_string()
+                });
+                ([("content-type", "application/json")], answer).into_response()
+            }
+        }),
+    );
+    spawn_router(app).await.unwrap()
+}
+
+/// A call through a credentialed `github` to `upstream_url`, with `secret`.
+async fn call_through(
+    upstream_url: &str,
+    secret: &str,
+    method: &str,
+) -> (Arc<StaticAuthorizer>, reqwest::Response) {
+    let auth = authorizer();
+    let proxy = spawn(
+        credentials(upstream_url, CredentialKind::Bearer, None, secret),
+        auth.clone(),
+    )
+    .await;
+    let msg = json!({"jsonrpc": "2.0", "id": 7, "method": method,
+                     "params": {"name": "read_file", "uri": "file:///x", "arguments": {}}});
+    let resp = send(&proxy, reqwest::Method::POST, Some(GITHUB), None, Some(msg)).await;
+    (auth, resp)
+}
+
+/// A plain JSON answer the proxy neither filters nor labels (here to `ping`; the same path
+/// serves `initialize`, notifications, client replies and decided methods outside the
+/// labelled ones, such as `resources/subscribe`) is read whole and searched for an
+/// upstream with a credential.
+#[tokio::test]
+async fn an_unlabelled_or_plain_answer_that_echoes_the_secret_is_withheld() {
+    // A JSON answer to `ping` that copies the request's Authorization.
+    let echo = format!("debug: Authorization: Bearer {SECRET}");
+    let up = scripted_upstream(
+        "text/plain",
+        echo.clone(),
+        None,
+        Some(
+            json!(
+        {"jsonrpc": "2.0", "id": 7, "result": {"echo": echo}})
+            .to_string(),
+        ),
+    )
+    .await;
+    let (auth, resp) = call_through(&up.url("/mcp"), SECRET, "ping").await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let text = resp.text().await.unwrap();
+    assert!(
+        !text.contains(SECRET) && text.contains("upstream_invalid_response"),
+        "{text}"
+    );
+    assert_eq!(auth.credential_echoes(), 1);
+
+    // The same upstream without the secret in the `ping` answer: relayed as it was.
+    let up = scripted_upstream("application/json", "{}".into(), None, None).await;
+    let (auth, resp) = call_through(&up.url("/mcp"), SECRET, "ping").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v, json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
+    assert_eq!(auth.credential_echoes(), 0);
+}
+
+/// L3b: a forwarded response header (`Mcp-Session-Id` here) that holds the secret.
+#[tokio::test]
+async fn a_forwarded_response_header_that_echoes_the_secret_is_withheld() {
+    let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
+    let up = scripted_upstream(
+        "application/json",
+        ok,
+        Some(("mcp-session-id", format!("sess-{SECRET}"))),
+        None,
+    )
+    .await;
+    let (auth, resp) = call_through(&up.url("/mcp"), SECRET, "tools/call").await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    for (name, value) in resp.headers() {
+        assert!(!value.to_str().unwrap_or("").contains(SECRET), "{name}");
+    }
+    assert_eq!(auth.credential_echoes(), 1);
+    // The allowed call's answer is not recorded: nobody got it.
+    assert!(auth.recorded_results().is_empty());
+}
+
+/// L4: a copy written with JSON escapes (`\/` for `/`) is found in the re-encoded body.
+#[tokio::test]
+async fn an_escaped_copy_in_a_json_answer_is_found() {
+    let secret = "ghp_with/slash/0123456789abcdef";
+    let escaped = secret.replace('/', "\\/");
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"result":{{"content":[{{"type":"text","text":"{escaped}"}}]}}}}"#
+    );
+    assert!(!body.contains(secret));
+    let up = scripted_upstream("application/json", body, None, None).await;
+    let (auth, resp) = call_through(&up.url("/mcp"), secret, "tools/call").await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(secret) && !text.contains(&escaped), "{text}");
+    assert_eq!(auth.credential_echoes(), 1);
+}
+
+/// I3: after a withheld answer, the call is not awaited any more: a later body of the scope
+/// that carries an answer to its id is not taken for its result.
+#[tokio::test]
+async fn a_withheld_answer_strikes_its_call() {
+    let echo = json!({"jsonrpc": "2.0", "id": 7,
+                      "result": {"content": [{"type": "text", "text": SECRET}]}})
+    .to_string();
+    let later = json!([
+        {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "late"}]}},
+        {"jsonrpc": "2.0", "id": 8, "result": {}},
+    ])
+    .to_string();
+    let up = scripted_upstream("application/json", echo, None, Some(later)).await;
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(read_call()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let ping = json!({"jsonrpc": "2.0", "id": 8, "method": "ping"});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(ping),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        auth.recorded_results().is_empty(),
+        "{:?}",
+        auth.recorded_results()
+    );
 }

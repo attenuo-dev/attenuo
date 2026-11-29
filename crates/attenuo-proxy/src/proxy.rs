@@ -175,6 +175,82 @@ impl Upstream {
     fn echoes_secret(&self, body: &[u8]) -> bool {
         self.credential.as_ref().is_some_and(|c| c.appears_in(body))
     }
+
+    /// [`Upstream::echoes_secret`] for a parsed JSON answer, re-encoded: a copy the upstream
+    /// wrote with JSON escapes (`\/`, `\u0041`) is found here though not in the raw bytes.
+    fn echoes_secret_in_value(&self, value: &Value) -> bool {
+        self.credential.is_some()
+            && serde_json::to_vec(value).is_ok_and(|bytes| self.echoes_secret(&bytes))
+    }
+
+    /// [`Upstream::echoes_secret`] for a body read whole: its raw bytes, and when it is JSON,
+    /// its re-encoding too ([`Upstream::echoes_secret_in_value`]).
+    fn echoes_secret_in_body(&self, body: &[u8]) -> bool {
+        self.credential.is_some()
+            && (self.echoes_secret(body)
+                || serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|v| self.echoes_secret_in_value(&v)))
+    }
+
+    /// Does a response header the proxy forwards ([`FORWARD_RESPONSE_HEADERS`]) hold this
+    /// upstream's secret?
+    fn echoes_secret_in_headers(&self, headers: &HeaderMap) -> bool {
+        self.credential.is_some()
+            && FORWARD_RESPONSE_HEADERS.iter().any(|name| {
+                headers
+                    .get_all(*name)
+                    .iter()
+                    .any(|v| self.echoes_secret(v.as_bytes()))
+            })
+    }
+}
+
+/// The answer that replaces an upstream response holding its own secret
+/// ([`secret_echo_error`], HTTP 502), logged and counted ([`report_secret_echo`]).
+fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
+    report_secret_echo(server, authorizer);
+    json_response(StatusCode::BAD_GATEWAY, &secret_echo_error())
+}
+
+/// Read a body the proxy would otherwise relay unread from an upstream with a credential
+/// (ADR-0030), at most `max_upstream_body_bytes` by `deadline`, and relay it after `prelude`
+/// unless it holds the secret ([`Upstream::echoes_secret_in_body`]); then the `502` of
+/// [`secret_echo_response`], with the request's own calls struck from the awaited ones
+/// ([`Labeller::strike_own`]).
+async fn buffer_scanned(
+    state: &AppState,
+    upstream: &Upstream,
+    server: &str,
+    resp: reqwest::Response,
+    prelude: Option<Bytes>,
+    labeller: Option<&Labeller>,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
+        Ok(b) => b,
+        Err(UpstreamBodyError::TooLarge) => {
+            return upstream_body_too_large(state.max_upstream_body)
+        }
+        Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
+    };
+    if upstream.echoes_secret_in_body(&bytes) {
+        if let Some(l) = labeller {
+            l.strike_own();
+        }
+        return secret_echo_response(server, state.authorizer.as_ref());
+    }
+    let body = match prelude {
+        Some(p) => {
+            let mut out = Vec::with_capacity(p.len() + bytes.len());
+            out.extend_from_slice(&p);
+            out.extend_from_slice(&bytes);
+            Bytes::from(out)
+        }
+        None => bytes,
+    };
+    build_response(status, &headers, Body::from(body))
 }
 
 struct AppState {
@@ -224,6 +300,7 @@ impl AppState {
             credential,
             server: server.to_owned(),
             authorizer: self.authorizer.clone(),
+            strike: None,
         })
     }
 
@@ -1050,14 +1127,7 @@ async fn credential_gate(
         return Ok(());
     }
     let chain = &who.chain;
-    // Every hop narrows its parent, so the last decides; all are read so a chain that did not
-    // narrow cannot pass on its last hop alone.
-    let named = !chain.hops.is_empty()
-        && chain
-            .hops
-            .iter()
-            .all(|h| h.capabilities.names_server(server));
-    if named {
+    if chain_names_server(chain, server) {
         return Ok(());
     }
     let mut call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
@@ -1080,6 +1150,17 @@ async fn credential_gate(
     let mut resp = json_response(StatusCode::FORBIDDEN, &body);
     add_decision_header(&mut resp, &[id]);
     Err(resp)
+}
+
+/// Does every hop of `chain` hold a capability for `server` ([`CapabilitySet::names_server`])?
+/// Every hop narrows its parent, so the last decides; all are read so a chain that did not
+/// narrow cannot pass on its last hop alone. `false` for a chain without hops.
+fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
+    !chain.hops.is_empty()
+        && chain
+            .hops
+            .iter()
+            .all(|h| h.capabilities.names_server(server))
 }
 
 /// Bind the session id a successful upstream response assigns to the caller. A session id
@@ -1469,6 +1550,13 @@ async fn passthrough_request(
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
         let mut response = match send_upstream(up, req, deadline).await {
+            Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
+                return secret_echo_response(&server, state.authorizer.as_ref());
+            }
+            // A body of an upstream with a credential is read whole and searched (ADR-0030).
+            Ok(resp) if is_delete && upstream.credential.is_some() => {
+                buffer_scanned(&state, &upstream, &server, resp, None, None, deadline).await
+            }
             Ok(resp) if is_delete => stream_response(resp, None, None, limit, None),
             // The listen stream lives as long as the client keeps it open: re-check it
             // (SR-28), count its end, and bound its `stream.end` records per chain and
@@ -1509,6 +1597,9 @@ async fn passthrough_request(
             // Any other success answer to a `GET` is a protocol violation, and the one body
             // that would pass the list filter by: refused. `405` and errors are relayed.
             Ok(resp) if resp.status().is_success() => return upstream_not_event_stream(&resp),
+            Ok(resp) if upstream.credential.is_some() => {
+                buffer_scanned(&state, &upstream, &server, resp, None, None, deadline).await
+            }
             Ok(resp) => stream_response(
                 resp,
                 None,
@@ -1926,6 +2017,14 @@ async fn handle_post_inner(
         Ok(r) => r,
         Err(f) => return upstream_error(f),
     };
+    if upstream.echoes_secret_in_headers(resp.headers()) {
+        // Withheld: the allowed calls of this request are not awaited any more.
+        let now = Instant::now();
+        for p in &screened.results {
+            let _ = state.awaited.take(&scope, &p.id, now);
+        }
+        return secret_echo_response(server, state.authorizer.as_ref());
+    }
     let headers_in = Instant::now();
     timing.upstream = Some(headers_in - sent);
     timing.upstream_done = Some(headers_in);
@@ -2068,6 +2167,19 @@ async fn handle_post_inner(
                 None,
             );
             json_response(StatusCode::BAD_GATEWAY, &body)
+        } else if upstream.credential.is_some() && !is_sse {
+            // A body of an upstream with a credential is read whole and searched (ADR-0030).
+            let prelude = sse_prelude(&screened.replies);
+            buffer_scanned(
+                state,
+                upstream,
+                server,
+                resp,
+                prelude,
+                labeller.as_ref(),
+                deadline,
+            )
+            .await
         } else {
             let prelude = sse_prelude(&screened.replies);
             stream_response(
@@ -2455,9 +2567,15 @@ async fn buffer_and_rewrite(
         }
         Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
     };
+    let withheld = || {
+        // The request's own calls are answered by this body, which nobody gets.
+        if let Some(l) = labeller {
+            l.strike_own();
+        }
+        secret_echo_response(server, state.authorizer.as_ref())
+    };
     if upstream.echoes_secret(&bytes) {
-        report_secret_echo(server, state.authorizer.as_ref());
-        return json_response(StatusCode::BAD_GATEWAY, &secret_echo_error());
+        return withheld();
     }
     let mut value: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -2503,6 +2621,9 @@ async fn buffer_and_rewrite(
             return build_response(status, &headers, Body::from(bytes));
         }
     };
+    if upstream.echoes_secret_in_value(&value) {
+        return withheld();
+    }
 
     // A chain with no hops has no capabilities: list nothing.
     let no_caps = CapabilitySet::new();
@@ -2708,6 +2829,10 @@ where
         ))),
     };
     // Before the screen and the labeller: an event that holds the secret is never relayed.
+    let echo = echo.map(|e| EchoCheck {
+        strike: labeller.clone(),
+        ..e
+    });
     let events = scan_events(events, echo);
     let events: Events = match screen {
         Some(s) => Box::pin(screen_stream(events, s)),
@@ -2734,6 +2859,8 @@ struct EchoCheck {
     credential: UpstreamCredential,
     server: String,
     authorizer: Arc<dyn Authorizer>,
+    /// The labeller of the stream, whose own calls are struck when an event is withheld.
+    strike: Option<Labeller>,
 }
 
 /// `events` with [`EchoCheck`] applied: the first chunk that holds the secret is replaced by
@@ -2750,6 +2877,9 @@ fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
         let out = match item {
             Ok(chunk) if echo.credential.appears_in(&chunk) => {
                 *cut = true;
+                if let Some(l) = &echo.strike {
+                    l.strike_own();
+                }
                 report_secret_echo(&echo.server, echo.authorizer.as_ref());
                 Ok(Bytes::from(crate::sse::message_event(&secret_echo_error())))
             }
@@ -2817,7 +2947,8 @@ mod tests {
         let upstream = |kind, header: Option<&str>| Upstream {
             url: "https://u.example/mcp".into(),
             credential: Some(
-                UpstreamCredential::new(kind, header, "s3cr3t", "https://u.example/mcp").unwrap(),
+                UpstreamCredential::new(kind, header, "s3cr3t-0123456789", "https://u.example/mcp")
+                    .unwrap(),
             ),
             client: reqwest::Client::new(),
         };
@@ -2832,14 +2963,17 @@ mod tests {
 
         let out = upstream(CredentialKind::Bearer, None).headers(before.clone());
         let auth: Vec<&HeaderValue> = out.get_all(header::AUTHORIZATION).iter().collect();
-        assert_eq!(auth, [&HeaderValue::from_static("Bearer s3cr3t")]);
+        assert_eq!(
+            auth,
+            [&HeaderValue::from_static("Bearer s3cr3t-0123456789")]
+        );
         assert!(auth[0].is_sensitive());
         assert_eq!(out["x-api-key"], "agent-key");
         assert_eq!(out[header::ACCEPT], "application/json");
 
         let out = upstream(CredentialKind::Header, Some("x-API-key")).headers(before.clone());
         let keys: Vec<&HeaderValue> = out.get_all("x-api-key").iter().collect();
-        assert_eq!(keys, [&HeaderValue::from_static("s3cr3t")]);
+        assert_eq!(keys, [&HeaderValue::from_static("s3cr3t-0123456789")]);
         assert_eq!(out.get_all(header::AUTHORIZATION).iter().count(), 2);
 
         let none = Upstream {
@@ -2884,6 +3018,47 @@ mod tests {
             .expect("reached on loopback");
         assert_eq!(resp.text().await.unwrap(), "here");
         assert_eq!(asked.load(Ordering::SeqCst), 0, "the resolver was asked");
+    }
+
+    /// The gate reads every hop: a forged chain whose root names only `jira` and whose last
+    /// hop names `github` (one that never narrowed, which chain verification refuses) does
+    /// not pass for `github` on its last hop alone.
+    #[test]
+    fn the_gate_needs_the_server_in_every_hop() {
+        use attenuo_core::{AgentId, Capability, CapabilitySet, LeaseId};
+        let root =
+            crate::testing::test_chain("user:a", "agent:root", [Capability::new("jira", "*")]);
+        let mut forged = root.clone();
+        let mut hop = root.hops[0].clone();
+        hop.agent = AgentId::new("agent:child");
+        hop.lease = LeaseId::new("lease-child");
+        hop.capabilities = CapabilitySet::from_iter([Capability::new("github", "*")]);
+        forged.hops.push(hop);
+        assert!(forged
+            .effective_capabilities()
+            .unwrap()
+            .names_server("github"));
+        assert!(!chain_names_server(&forged, "github"));
+        assert!(!chain_names_server(&forged, "jira"));
+        assert!(chain_names_server(&root, "jira"));
+        assert!(!chain_names_server(&root, "github"));
+        let mut empty = root.clone();
+        empty.hops.clear();
+        assert!(!chain_names_server(&empty, "jira"));
+        // A narrowing chain passes where every hop names the server.
+        let both = crate::testing::test_chain(
+            "user:a",
+            "agent:root",
+            [Capability::new("jira", "*"), Capability::new("git*", "*")],
+        );
+        let mut child = both.clone();
+        let mut hop = both.hops[0].clone();
+        hop.agent = AgentId::new("agent:child");
+        hop.lease = LeaseId::new("lease-child");
+        hop.capabilities = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+        child.hops.push(hop);
+        assert!(chain_names_server(&child, "github"));
+        assert!(!chain_names_server(&child, "jira"));
     }
 
     #[test]

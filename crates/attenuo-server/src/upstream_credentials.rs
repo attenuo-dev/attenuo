@@ -123,8 +123,10 @@ fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> 
 const MAX_ENV_NAME: usize = 64;
 
 /// Is `name` an environment variable name `secret_env` accepts: `[A-Za-z_][A-Za-z0-9_]*`, at
-/// most [`MAX_ENV_NAME`] characters? A token (`ghp_...` with a `-`, or longer) is not, so a
-/// secret written in place of the name is refused without being printed.
+/// most [`MAX_ENV_NAME`] characters? This catches some secrets written in place of the name
+/// (one with `-` or `.`, or a long one), not all: a classic `ghp_` token, an `sk_live_` key
+/// or 32 hex digits starting with a letter pass. So no message, log line, `Debug` or
+/// serialization prints the value of `secret_env`, whether it passes or not.
 fn env_name_ok(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= MAX_ENV_NAME
@@ -144,7 +146,8 @@ fn env_name_ok(name: &str) -> bool {
 /// regular file, is larger than the limit, is open to others or to its group (Unix), or is
 /// not UTF-8; or when the secret is empty, longer than [`MAX_SECRET_BYTES`] or holds a byte
 /// that is not printable ASCII (one trailing newline is dropped first). The message names the
-/// upstream and the variable or file, never the secret.
+/// upstream and the file, or says that the variable is the one `secret_env` names; never the
+/// secret, and never the value of `secret_env`.
 pub fn resolve(
     config: &Config,
     env: impl Fn(&str) -> Option<OsString>,
@@ -158,7 +161,8 @@ pub fn resolve(
                 if !env_name_ok(var) {
                     anyhow::bail!("{at}: secret_env is not an environment variable name");
                 }
-                let source = format!("secret_env {var}");
+                // The name is never printed: it may be the secret itself.
+                let source = "the variable named by secret_env".to_owned();
                 let value = env(var).ok_or_else(|| anyhow::anyhow!("{at}: {source} is not set"))?;
                 let value = value
                     .into_string()
@@ -295,6 +299,36 @@ mod tests {
         }
     }
 
+    /// Token shapes that pass the name check are still never printed: not when the variable
+    /// is unset, nor in `Debug` or the serialized config.
+    #[test]
+    fn a_token_shaped_secret_env_that_passes_is_never_printed() {
+        let url = "https://mcp.example/mcp";
+        let ghp = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF2hJ5");
+        assert_eq!(ghp.len(), 40);
+        // Put together here so that no key-shaped literal sits in the source.
+        let sk = format!("sk_{}_{}", "live", "notARealKeyOnlyTheShape0000");
+        for value in [
+            ghp.as_str(),
+            sk.as_str(),
+            "a3f9c2e1b7d4f8a6c5e3b2d1f0a9e8c7",
+        ] {
+            assert!(env_name_ok(value), "{value}");
+            let cfg = config_with(url, bearer_env(value));
+            cfg.check_upstream_credentials().unwrap();
+            let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
+            assert!(err.contains("is not set"), "{err}");
+            for text in [
+                err,
+                format!("{cfg:?}"),
+                serde_json::to_string(&cfg).unwrap(),
+                format!("{:?}", cfg.section_digests().unwrap()),
+            ] {
+                assert!(!text.contains(value), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn plain_http_is_for_loopback_unless_allowed() {
         for url in [
@@ -353,13 +387,18 @@ mod tests {
         assert_eq!(c.url(), url);
 
         let err = format!("{:#}", resolve(&cfg, no_env).unwrap_err());
-        assert!(err.contains("UPSTREAM_TOKEN is not set"), "{err}");
+        assert!(
+            err.contains("the variable named by secret_env is not set"),
+            "{err}"
+        );
+        assert!(!err.contains("UPSTREAM_TOKEN"), "{err}");
         for (value, why) in [
             (String::new(), "empty"),
             ("\n".to_owned(), "empty"),
             ("x".repeat(MAX_SECRET_BYTES + 1), "longer than 4096"),
             (format!("{SECRET}\nsecond-line"), "not printable ASCII"),
             (format!("{SECRET} with space"), "space"),
+            ("short-secret".to_owned(), "shorter than 16 bytes"),
         ] {
             let err = format!(
                 "{:#}",
@@ -367,7 +406,11 @@ mod tests {
             );
             assert!(err.contains(why), "{why}: {err}");
             assert!(
-                err.contains("`github`") && err.contains("UPSTREAM_TOKEN"),
+                err.contains("`github`") && err.contains("secret_env"),
+                "{err}"
+            );
+            assert!(
+                !err.contains("UPSTREAM_TOKEN") && !err.contains("short-secret"),
                 "{err}"
             );
             assert!(!err.contains(SECRET) && !err.contains("xxxx"), "{err}");
@@ -436,7 +479,11 @@ mod tests {
     fn the_config_holds_only_where_the_secret_is() {
         let cfg = config_with("https://mcp.example/mcp", bearer_env("UPSTREAM_TOKEN"));
         let text = format!("{cfg:?}");
-        assert!(text.contains("UPSTREAM_TOKEN"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains("UPSTREAM_TOKEN"), "{text}");
+        assert!(!serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("UPSTREAM_TOKEN"));
         let got = resolve(&cfg, |_| Some(SECRET.into())).unwrap();
         assert!(!format!("{got:?}").contains(SECRET));
     }

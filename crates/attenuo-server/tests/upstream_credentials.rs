@@ -310,7 +310,7 @@ async fn a_secret_that_cannot_be_used_stops_the_server_without_echoing_it() {
                 "kind = \"bearer\"\nsecret_env = \"ATTENUO_TEST_UNSET_VAR_7c1\"",
                 up,
             ),
-            "secret_env ATTENUO_TEST_UNSET_VAR_7c1 is not set",
+            "the variable named by secret_env is not set",
         ),
         (
             upstream(&format!("kind = \"bearer\"\nsecret_path = {empty:?}"), up),
@@ -347,6 +347,7 @@ async fn a_secret_that_cannot_be_used_stops_the_server_without_echoing_it() {
     for (text, why) in cases {
         let err = refusal(text);
         assert!(err.contains(why), "{why}: {err}");
+        assert!(!err.contains("ATTENUO_TEST_UNSET_VAR_7c1"), "{err}");
         assert!(!err.contains(SECRET) && !err.contains("kkkkkkkk"), "{err}");
     }
     // The empty variable is refused as empty, naming the variable.
@@ -355,10 +356,8 @@ async fn a_secret_that_cannot_be_used_stops_the_server_without_echoing_it() {
         "kind = \"bearer\"\nsecret_env = \"ATTENUO_TEST_UPSTREAM_EMPTY\"",
         up,
     ));
-    assert!(
-        err.contains("ATTENUO_TEST_UPSTREAM_EMPTY") && err.contains("empty"),
-        "{err}"
-    );
+    assert!(err.contains("secret_env") && err.contains("empty"), "{err}");
+    assert!(!err.contains("ATTENUO_TEST_UPSTREAM_EMPTY"), "{err}");
     // A file open to others, as for the TLS private key.
     #[cfg(unix)]
     {
@@ -379,7 +378,7 @@ async fn a_secret_that_cannot_be_used_stops_the_server_without_echoing_it() {
 #[tokio::test]
 async fn http_off_loopback_needs_the_opt_in() {
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("ATTENUO_TEST_UPSTREAM_HTTP", "abc");
+    std::env::set_var("ATTENUO_TEST_UPSTREAM_HTTP", "abc-0123456789abcdef");
     let text = |extra: &str| {
         config_text(
             dir.path(),

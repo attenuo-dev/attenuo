@@ -32,6 +32,11 @@ use serde::{Deserialize, Serialize};
 /// file cannot become a megabyte header.
 pub const MAX_SECRET_BYTES: usize = 4096;
 
+/// The shortest secret accepted, in bytes. A shorter one is too weak to stand for an
+/// upstream's access, and would make the echo check ([`UpstreamCredential::appears_in`])
+/// withhold ordinary answers that happen to hold its few bytes.
+pub const MIN_SECRET_BYTES: usize = 16;
+
 /// Header names a credential may not use (compared in lowercase): the ones the proxy sets or
 /// forwards itself and MCP's own (`Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Session-Id`,
 /// `Mcp-Protocol-Version`, `traceparent`, `tracestate`), the ones HTTP itself owns
@@ -95,7 +100,13 @@ impl std::fmt::Display for CredentialKind {
 /// secret, so it can be serialized, compared and printed like the rest of the configuration.
 /// Exactly one of `secret_env` and `secret_path` must be set; the server checks the rest at
 /// start (`Config::check_upstream_credentials`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `secret_env` should be a variable's name, but an operator may write the secret there by
+/// mistake, and a token can look like a name (`ghp_` and 36 letters and digits). So it is
+/// never shown: `Debug` prints `[redacted]` for it, and serialization writes
+/// `sha256:<hex>` of it, which still changes when the name does (the reload routes compare
+/// sections by their serialized digests) but does not hold it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
     /// `bearer` or `header`.
@@ -103,8 +114,12 @@ pub struct CredentialConfig {
     /// For `kind = "header"`: the header name. Not for `bearer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
-    /// The environment variable that holds the secret.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The name of the environment variable that holds the secret. Never shown (see above).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_digest"
+    )]
     pub secret_env: Option<String>,
     /// The file that holds the secret (one trailing newline is dropped). On Unix it must not
     /// be open to others, as the TLS private key file.
@@ -115,6 +130,36 @@ pub struct CredentialConfig {
     /// in cleartext.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_http: bool,
+}
+
+/// `sha256:<hex>` of `name`, for [`CredentialConfig::secret_env`].
+fn serialize_digest<S: serde::Serializer>(
+    name: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use sha2::Digest as _;
+    match name {
+        Some(n) => serializer.serialize_some(&format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(n.as_bytes()))
+        )),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl std::fmt::Debug for CredentialConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialConfig")
+            .field("kind", &self.kind)
+            .field("header", &self.header)
+            .field(
+                "secret_env",
+                &self.secret_env.as_ref().map(|_| "[redacted]"),
+            )
+            .field("secret_path", &self.secret_path)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .finish()
+    }
 }
 
 impl CredentialConfig {
@@ -158,6 +203,9 @@ pub enum CredentialError {
     /// The secret is longer than [`MAX_SECRET_BYTES`].
     #[error("the secret is longer than {MAX_SECRET_BYTES} bytes")]
     TooLong,
+    /// The secret is shorter than [`MIN_SECRET_BYTES`].
+    #[error("the secret is shorter than {MIN_SECRET_BYTES} bytes")]
+    TooShort,
     /// The secret holds a byte that cannot be sent in a header value as it is.
     #[error(
         "the secret holds a byte that is not printable ASCII (a control character, a second \
@@ -207,7 +255,7 @@ impl UpstreamCredential {
     /// A credential of `kind` holding `secret`, for the upstream at `url`. `header` is the
     /// header for [`CredentialKind::Header`]; a bearer goes in `Authorization` whatever it is.
     ///
-    /// The secret must be 1 to [`MAX_SECRET_BYTES`] bytes of printable ASCII (space to `~`),
+    /// The secret must be [`MIN_SECRET_BYTES`] to [`MAX_SECRET_BYTES`] bytes of printable ASCII (space to `~`),
     /// with no space at either end, and no space at all for a bearer. The header value is
     /// marked sensitive, so HTTP/2 never puts it in a compression table and `Debug` of the
     /// value hides it.
@@ -356,6 +404,9 @@ fn check_secret(kind: CredentialKind, secret: &str) -> Result<(), CredentialErro
     if bytes.len() > MAX_SECRET_BYTES {
         return Err(CredentialError::TooLong);
     }
+    if bytes.len() < MIN_SECRET_BYTES {
+        return Err(CredentialError::TooShort);
+    }
     if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err(CredentialError::InvalidByte);
     }
@@ -398,11 +449,11 @@ mod tests {
         let c = UpstreamCredential::new(
             CredentialKind::Header,
             Some("Authorization"),
-            "token abc",
+            "token abc0123456789",
             "https://u/mcp",
         )
         .unwrap();
-        assert_eq!(c.value().as_bytes(), b"token abc");
+        assert_eq!(c.value().as_bytes(), b"token abc0123456789");
     }
 
     #[test]
@@ -458,13 +509,26 @@ mod tests {
         let long = "a".repeat(MAX_SECRET_BYTES + 1);
         assert_eq!(bad(&long, Header), CredentialError::TooLong);
         UpstreamCredential::new(Header, Some("x-k"), &long[1..], "https://u").unwrap();
-        for s in ["a\nb", "a\rb", "a\tb", "caf\u{e9}", "a\u{7f}"] {
+        for s in ["qz", "0123456789abcde", "q z x"] {
             let err = bad(s, Header);
-            assert_eq!(err, CredentialError::InvalidByte, "{s:?}");
+            assert_eq!(err, CredentialError::TooShort, "{s:?}");
+            assert!(err.to_string().contains("16 bytes"));
             assert!(!err.to_string().contains(s));
         }
-        for (s, kind) in [(" a", Header), ("a ", Header), ("a b", Bearer)] {
-            assert_eq!(bad(s, kind), CredentialError::Space, "{s:?}");
+        UpstreamCredential::new(Header, Some("x-k"), "0123456789abcdef", "https://u").unwrap();
+        let pad = "0123456789abcdef";
+        for s in ["a\nb", "a\rb", "a\tb", "caf\u{e9}", "a\u{7f}"] {
+            let s = format!("{s}{pad}");
+            let err = bad(&s, Header);
+            assert_eq!(err, CredentialError::InvalidByte, "{s:?}");
+            assert!(!err.to_string().contains(&s));
+        }
+        for (s, kind) in [
+            (format!(" {pad}"), Header),
+            (format!("{pad} "), Header),
+            (format!("a {pad}"), Bearer),
+        ] {
+            assert_eq!(bad(&s, kind), CredentialError::Space, "{s:?}");
         }
     }
 
@@ -502,11 +566,23 @@ mod tests {
     fn the_config_holds_no_secret_and_serializes_without_empty_members() {
         let c = CredentialConfig::new(CredentialKind::Bearer).with_secret_env("GITHUB_TOKEN");
         let json = serde_json::to_value(&c).unwrap();
+        // The name is never written out, only a digest of it.
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"GITHUB_TOKEN"))
+        );
         assert_eq!(
             json,
-            serde_json::json!({"kind": "bearer", "secret_env": "GITHUB_TOKEN"})
+            serde_json::json!({"kind": "bearer", "secret_env": digest})
         );
-        let back: CredentialConfig = serde_json::from_value(json).unwrap();
+        assert!(!format!("{c:?}").contains("GITHUB_TOKEN"));
+        assert!(format!("{c:?}").contains("[redacted]"));
+        let other = CredentialConfig::new(CredentialKind::Bearer).with_secret_env("OTHER");
+        assert_ne!(serde_json::to_value(&other).unwrap(), json);
+        let back: CredentialConfig = serde_json::from_value(
+            serde_json::json!({"kind": "bearer", "secret_env": "GITHUB_TOKEN"}),
+        )
+        .unwrap();
         assert_eq!(back, c);
         let unknown = serde_json::json!({"kind": "bearer", "secret": "x"});
         assert!(serde_json::from_value::<CredentialConfig>(unknown).is_err());

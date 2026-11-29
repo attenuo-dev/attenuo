@@ -384,8 +384,10 @@ fn the_configs_debug_never_shows_the_secret() {
     let text = format!("{config:?} {config:#?}");
     assert!(!text.contains(SECRET) && !text.contains("s3cr3t"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
-    // Serialized, the config names the source, not the secret.
+    // Serialized, the config holds a digest of what secret_env names, never the
+    // name itself (it may be a mistyped secret) and never the secret.
     let json = serde_json::to_string(&config).unwrap();
     assert!(!json.contains(SECRET), "{json}");
-    assert!(json.contains("UNUSED_IN_THE_PROXY"), "{json}");
+    assert!(!json.contains("UNUSED_IN_THE_PROXY"), "{json}");
+    assert!(json.contains("\"secret_env\":\"sha256:"), "{json}");
 }
