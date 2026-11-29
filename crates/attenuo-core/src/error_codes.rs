@@ -313,6 +313,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("unsupported_media_type", &[r(415, "unsupported_media_type")], NO_RPC, "The console listener requires `Content-Type: application/json`."),
     e("unsupported_token_type", BAD_REQUEST, NO_RPC, "The `subject_token_type` is not supported (neither the JWT URN of an exchange nor a hop-0 credential type)."),
     e("untrusted_issuer", CREDENTIAL, NO_RPC, "The credential's issuer is not an `[[idps]]` entry."),
+    e("upstream_auth_refused", NONE, &[j(UPSTREAM, 502)], "The upstream answered `401`, or `407` as an answer (from the upstream, a reverse proxy in front of it, or a forward proxy before a plain `http://` upstream without a credential): it refused attenuo's own credentials for it, not the agent's token. Its body is not relayed."),
     e("upstream_body_too_large", NONE, &[j(UPSTREAM, 502)], "An upstream body the proxy buffers is over `[proxy] max_upstream_body_bytes`."),
     e("upstream_invalid_response", NONE, &[j(UPSTREAM, 502)], "The upstream's answer is not one the proxy can filter or label."),
     e("upstream_not_event_stream", NONE, &[j(UPSTREAM, 502)], "The upstream answered a `GET` with something other than an event stream."),
