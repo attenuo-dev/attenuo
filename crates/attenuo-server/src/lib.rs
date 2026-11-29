@@ -272,7 +272,8 @@ pub mod fuzzing {
     }
 
     /// What a fetched SPIFFE bundle document goes through before it is put in force:
-    /// `client_spiffe::parse` and the roots as trust anchors (`client_spiffe::Roots::new`).
+    /// `client_spiffe::parse`, the roots as trust anchors (`client_spiffe::Roots::new`), and
+    /// at least one root within its dates by the wall clock.
     /// The SHA-256 of each root in the order kept, `client_spiffe::roots_sha256` of them,
     /// `spiffe_sequence` and `spiffe_refresh_hint`; or the refusal. A text that is not JSON is
     /// refused as the fetch refuses it.
@@ -283,9 +284,12 @@ pub mod fuzzing {
         use sha2::Digest as _;
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "not JSON".to_owned())?;
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let parsed = crate::client_spiffe::parse(&doc, now)?;
-        crate::client_spiffe::Roots::new(parsed.roots.clone())?;
+        let parsed = crate::client_spiffe::parse(&doc)?;
+        let roots = crate::client_spiffe::Roots::new(parsed.roots.clone())?;
+        // As the fetch: a bundle with no root within its dates now is refused.
+        if roots.in_date_count(time::OffsetDateTime::now_utc().unix_timestamp()) == 0 {
+            return Err("every x509-svid certificate of the bundle is outside its dates".into());
+        }
         let shas = parsed
             .roots
             .iter()

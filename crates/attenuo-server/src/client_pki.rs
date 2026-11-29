@@ -503,7 +503,7 @@ impl PerConnection {
     }
 
     #[cfg(test)]
-    fn cached_answers(&self) -> usize {
+    pub(crate) fn cached_answers(&self) -> usize {
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

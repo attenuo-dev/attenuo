@@ -1271,7 +1271,7 @@ impl Clients {
                         .is_some_and(|(nb, na)| nb <= t && t <= na);
                     let found = sp
                         .source
-                        .bundle(t, |b| !dated || b.roots.knows_issuer(cert))
+                        .bundle(t, |b| !dated || b.roots.knows_issuer(cert, t))
                         .await;
                     (found, true)
                 };
@@ -1772,9 +1772,10 @@ impl Clients {
     /// bundle `fetched` holds for the entry ([`Clients::fetch_certificate`]) as its CAs, after
     /// one more name rule: the certificate's one URI name, when it is a SPIFFE ID, is in the
     /// bundle's trust domain. Without a bundle that may be used (none fetched yet, the last
-    /// good one past its maximum age, or no lookup made) the certificate is refused. Every
-    /// refusal is the one answer; the reason (`spiffe_bundle_unavailable`,
-    /// `spiffe_bundle_expired`, `spiffe_bundle_not_fetched`, `spiffe_trust_domain_mismatch`,
+    /// good one past its maximum age, or no lookup made) the certificate is refused, and so it
+    /// is when no root of the bundle is within its dates. Every refusal is the one answer; the
+    /// reason (`spiffe_bundle_unavailable`, `spiffe_bundle_expired`,
+    /// `spiffe_bundle_roots_expired`, `spiffe_bundle_not_fetched`, `spiffe_trust_domain_mismatch`,
     /// and those of `authenticate_pki`) goes to the debug log only.
     fn authenticate_spiffe(
         &self,
@@ -1823,14 +1824,28 @@ impl Clients {
                 return Err(invalid_client("client_authentication_failed", CERT_REFUSED));
             }
         };
+        // The roots within their dates now: rustls-webpki does not check a trust anchor's
+        // dates. A new set is a new `Arc`, so no answer cached for the old one is used.
+        let Some(ca) = bundle.roots.in_date(now.unix_timestamp()) else {
+            tracing::debug!(
+                reason = crate::client_spiffe::ROOTS_OUT_OF_DATE,
+                client = ?c.id,
+                list = self.kind.section(),
+                trust_domain = %td,
+                x5t_s256 = %cert.x5t_s256(),
+                source = cert.source().as_str(),
+                "TLS client certificate refused"
+            );
+            return Err(invalid_client("client_authentication_failed", CERT_REFUSED));
+        };
         let pki = Pki {
             ca_path: std::path::PathBuf::from(format!("spiffe bundle of {td}")),
-            ca: bundle.roots.ca.clone(),
+            ca,
             name: sp.name.clone(),
             crls: None,
         };
         let mut ok = self.authenticate_pki(c, &pki, cert, now)?;
-        ok.spiffe_bundle = Some((bundle.roots.ca.sha256().to_owned(), bundle.sequence));
+        ok.spiffe_bundle = Some((bundle.roots.sha256().to_owned(), bundle.sequence));
         Ok(ok)
     }
 
@@ -4516,14 +4531,22 @@ mod tests {
 
     impl TestCa {
         fn new(name: &str) -> Self {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            // Valid at [`now`] too, where the SPIFFE bundle tests read it as a root.
+            params.not_before = now() - time::Duration::days(1);
+            Self::with_dates(name, params.not_before, params.not_after)
+        }
+
+        /// A CA valid from `not_before` to `not_after`.
+        fn with_dates(name: &str, not_before: OffsetDateTime, not_after: OffsetDateTime) -> Self {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
             params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
-            // Valid at [`now`] too, where the SPIFFE bundle tests read it as a root.
-            params.not_before = now() - time::Duration::days(1);
+            params.not_before = not_before;
+            params.not_after = not_after;
             let cert = params.self_signed(&key).unwrap();
             let (pem, der) = (cert.pem(), cert.der().to_vec());
             Self {
@@ -7038,5 +7061,60 @@ mod tests {
         // Within its dates: the one refetch.
         fetch(rogue.client(vec![uri(CODER_ID)])).await;
         assert_eq!(calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_root_that_expires_stops_a_cached_answer_at_once() {
+        let secs = time::Duration::seconds;
+        let short = TestCa::with_dates("short-lived root", now() - secs(86_400), now() + secs(400));
+        let other = TestCa::new("other root");
+        let (sets, _) = bundle_rules()
+            .check(&[from_bundle("coder", BUNDLE_URL, CODER_ID)], &[], now())
+            .unwrap();
+        let c = sets.agents;
+        fake_bundle(&c, "coder", bundle_doc(&[&short, &other], 1));
+        let h = HeaderMap::new();
+        let check = |cert: &ClientCertificate, t: OffsetDateTime| {
+            let (c, h, cert) = (&c, &h, cert.clone());
+            async move {
+                let mut f = FetchedKey::none();
+                c.fetch_certificate(&mut f, &["coder"], Some(&cert), t)
+                    .await;
+                c.authenticate_with(h, Some("coder"), None, None, &f, Some(&cert), t)
+            }
+        };
+        // A leaf of the short-lived root whose own dates run on, and one of the other root;
+        // each one connection, so the second request is answered from its cache.
+        let leaf = short.client_dated(vec![uri(CODER_ID)], now() - secs(60), now() + secs(86_400));
+        let steady = other.client(vec![uri(CODER_ID)]);
+        for t in [now(), now() + secs(1), now() + secs(400)] {
+            assert!(check(&leaf, t).await.is_ok(), "at {t}");
+            assert!(check(&steady, t).await.is_ok(), "at {t}");
+        }
+        assert!(leaf.pki_state().cached_answers() > 0);
+        // Right after the root's notAfter: refused, though the answer cached for the old set
+        // of roots would still hold for the leaf's dates.
+        let e = check(&leaf, now() + secs(401)).await.unwrap_err();
+        assert_eq!(e.stable_code(), "client_authentication_failed");
+        assert!(check(&steady, now() + secs(401)).await.is_ok());
+        assert!(check(&leaf, now() + secs(402)).await.is_err());
+        // With no root within its dates, no one is authenticated.
+        let (alone, _) = bundle_rules()
+            .check(&[from_bundle("coder", BUNDLE_URL, CODER_ID)], &[], now())
+            .unwrap();
+        fake_bundle(&alone.agents, "coder", bundle_doc(&[&short], 1));
+        let (c2, f2) = (&alone.agents, &mut FetchedKey::none());
+        c2.fetch_certificate(f2, &["coder"], Some(&leaf), now())
+            .await;
+        assert!(c2
+            .authenticate_with(&h, Some("coder"), None, None, f2, Some(&leaf), now())
+            .is_ok());
+        let late = now() + secs(401);
+        let f3 = &mut FetchedKey::none();
+        c2.fetch_certificate(f3, &["coder"], Some(&leaf), late)
+            .await;
+        assert!(c2
+            .authenticate_with(&h, Some("coder"), None, None, f3, Some(&leaf), late)
+            .is_err());
     }
 }
