@@ -685,6 +685,7 @@ pub struct StaticAuthorizer {
     rejection_attempts: Arc<std::sync::atomic::AtomicUsize>,
     hidden: std::collections::HashSet<String>,
     screens: Arc<Mutex<Vec<Vec<String>>>>,
+    credential_echoes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A session reported through [`Authorizer::record_session`] to a [`StaticAuthorizer`]:
@@ -774,6 +775,13 @@ impl StaticAuthorizer {
     /// as `(tool, reason)`, in order.
     pub fn suppressed_records(&self) -> Vec<(String, crate::guard::StreamEndCause)> {
         self.suppressed.lock().expect("suppressed mutex").clone()
+    }
+
+    /// How many upstream answers the proxy withheld for holding the upstream's credential
+    /// ([`Authorizer::observe_upstream_credential_echo`]).
+    pub fn credential_echoes(&self) -> usize {
+        self.credential_echoes
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Every decision recorded so far, in order.
@@ -1066,6 +1074,11 @@ impl Authorizer for StaticAuthorizer {
             .lock()
             .expect("suppressed mutex")
             .push((tool.to_owned(), reason));
+    }
+
+    fn observe_upstream_credential_echo(&self) {
+        self.credential_echoes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

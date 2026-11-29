@@ -161,7 +161,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("batch_too_large", &[r(400, "batch_too_large")], NO_RPC, "An AuthZEN batch has more entries than `[authzen] max_batch`."),
     d("budget_error", NONE, DENY, "The run-limit counters could not be read or written (fail closed)."),
     d("budget_exhausted", NONE, DENY, "The call would exceed a run limit of the token."),
-    d("capability_denied", NONE, DENY, "The token's capabilities do not permit the call."),
+    d("capability_denied", NONE, &[j(DENIED, 200), j(DENIED, 403)], "The token's capabilities do not permit the call; with HTTP 403, they name no capability for an upstream that has `[upstreams.credential]`, so nothing is sent there."),
     e("chain_mismatch", &[r(400, "chain_mismatch")], NO_RPC, "The chain in the body is not the bearer token's chain."),
     e("chain_not_issued", &[r(403, "chain_not_issued")], NO_RPC, "A PEP's unsigned body chain was not issued by this server."),
     e("chain_too_deep", &[r(400, "invalid_scope")], NO_RPC, "An exchange's chain would be deeper than `[issuer] max_depth`."),

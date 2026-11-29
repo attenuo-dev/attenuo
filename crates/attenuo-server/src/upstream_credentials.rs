@@ -57,6 +57,13 @@ fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> 
         (Some(env), None) if env.is_empty() => {
             anyhow::bail!("{at}: secret_env must name an environment variable")
         }
+        // Not quoted: a value that fails the check may be the secret itself, written there.
+        (Some(env), None) if !env_name_ok(env) => anyhow::bail!(
+            "{at}: secret_env holds the NAME of an environment variable (letters, digits and \
+             `_`, not starting with a digit, at most {MAX_ENV_NAME} characters), and this \
+             value is not one; if it is the secret itself, move it into a variable or a file \
+             and treat it as exposed"
+        ),
         (None, Some(path)) if path.as_os_str().is_empty() => {
             anyhow::bail!("{at}: secret_path must name a file")
         }
@@ -112,6 +119,21 @@ fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The longest `secret_env` name accepted.
+const MAX_ENV_NAME: usize = 64;
+
+/// Is `name` an environment variable name `secret_env` accepts: `[A-Za-z_][A-Za-z0-9_]*`, at
+/// most [`MAX_ENV_NAME`] characters? A token (`ghp_...` with a `-`, or longer) is not, so a
+/// secret written in place of the name is refused without being printed.
+fn env_name_ok(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= MAX_ENV_NAME
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Read the secret of every `[upstreams.credential]` of `config`, with `env` as the
 /// environment ([`std::env::var_os`] at start). Call after
 /// [`Config::check_upstream_credentials`].
@@ -133,6 +155,9 @@ pub fn resolve(
         let at = format!("[[upstreams]] `{}` credential", u.name);
         let (source, secret): (String, Zeroizing<String>) = match (&c.secret_env, &c.secret_path) {
             (Some(var), _) => {
+                if !env_name_ok(var) {
+                    anyhow::bail!("{at}: secret_env is not an environment variable name");
+                }
                 let source = format!("secret_env {var}");
                 let value = env(var).ok_or_else(|| anyhow::anyhow!("{at}: {source} is not set"))?;
                 let value = value
@@ -233,6 +258,41 @@ mod tests {
             .with_secret_env("A")
             .with_header("X-Api-Key");
         config_with(url, ok).check_upstream_credentials().unwrap();
+    }
+
+    #[test]
+    fn secret_env_must_be_a_variable_name_and_a_bad_one_is_not_echoed() {
+        let url = "https://mcp.example/mcp";
+        for good in [
+            "A",
+            "_X",
+            "GITHUB_MCP_TOKEN",
+            "a1_b2",
+            &"V".repeat(MAX_ENV_NAME),
+        ] {
+            config_with(url, bearer_env(good))
+                .check_upstream_credentials()
+                .unwrap();
+        }
+        let long = "V".repeat(MAX_ENV_NAME + 1);
+        for bad in [
+            "ghp_real-token-value",
+            "1ABC",
+            "A B",
+            "A=B",
+            "caf\u{e9}",
+            "sk-live-0123",
+            long.as_str(),
+        ] {
+            let err = check_err(url, bearer_env(bad));
+            assert!(err.contains("NAME of an environment variable"), "{err}");
+            assert!(!err.contains(bad), "{err}");
+            let err = format!(
+                "{:#}",
+                resolve(&config_with(url, bearer_env(bad)), no_env).unwrap_err()
+            );
+            assert!(!err.contains(bad), "{err}");
+        }
     }
 
     #[test]

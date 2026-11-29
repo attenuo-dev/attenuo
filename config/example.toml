@@ -191,15 +191,18 @@ name = "github"
 url = "http://127.0.0.1:3001/mcp"
 
 # The upstream's own credential, which the proxy adds to every request it sends there
-# (ADR-0030). The agent holds only its attenuo token; its Authorization header is never
-# forwarded. The secret is never written here: name an environment variable (secret_env) or a
+# (ADR-0030): tool calls once allowed, and initialize, lists, notifications, GET and DELETE
+# only for a token that holds a capability for this server (others get 403
+# capability_denied). The agent holds only its attenuo token; its Authorization header is
+# never forwarded. The secret is never written here: name an environment variable (secret_env) or a
 # file (secret_path, mode 0600, one trailing newline dropped). Read once at start; a new secret
 # takes a restart. kind = "bearer" sends Authorization: Bearer <secret>; kind = "header" sends
 # <header>: <secret>. The upstream URL must be https://, or http:// to a loopback host;
 # plain http:// elsewhere needs allow_insecure_http = true. See docs/reference/config.md.
 # [upstreams.credential]
 # kind = "bearer"
-# secret_path = "/run/secrets/github-mcp-token"   # or secret_env = "GITHUB_MCP_TOKEN"
+# secret_path = "/etc/attenuo/github-mcp-token"   # mode 0600; or secret_env = "GITHUB_MCP_TOKEN"
+# (a variable NAME). A Docker or Kubernetes secret needs mode 0440 and the server's group.
 # # kind = "header"
 # # header = "X-Api-Key"
 

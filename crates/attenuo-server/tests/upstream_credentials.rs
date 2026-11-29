@@ -82,13 +82,17 @@ impl Harness {
     }
 
     async fn token(&self) -> String {
+        self.token_for(&["github:*", "slack:*"]).await
+    }
+
+    async fn token_for(&self, capabilities: &[&str]) -> String {
         let resp = self
             .client
             .post(self.server.url("/admin/root-token"))
             .bearer_auth(ADMIN)
             .json(&json!({
                 "subject": "user:alice", "issuer": "https://idp.example", "agent": "planner",
-                "capabilities": ["github:*", "slack:*"],
+                "capabilities": capabilities,
             }))
             .send()
             .await
@@ -197,6 +201,85 @@ async fn file_and_env_secrets_reach_their_own_upstream_on_allowed_calls() {
     assert_eq!(values(&got, "x-api-key"), [ENV_SECRET]);
     assert!(values(&got, "authorization").is_empty());
     assert_no_token(&got, &token);
+}
+
+/// The review's repro through the server: a token for `jira` only sends `initialize`,
+/// `tools/list`, `ping` and a notification to the credentialed `github`, and opens a `GET`
+/// stream. Each is `403` `capability_denied` with an audit record, and the upstream gets none.
+#[tokio::test]
+async fn a_token_for_another_server_never_has_the_credential_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let github = FakeMcpServer::new(&["read_file"])
+        .with_listen_stream(true)
+        .with_required_header("authorization", &format!("Bearer {SECRET}"));
+    let github_up = github.spawn().await.unwrap();
+    let path = secret_file(dir.path(), "github.token", SECRET);
+    let text = config_text(
+        dir.path(),
+        &format!(
+            "[[upstreams]]\nname = \"github\"\nurl = {:?}\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = {path:?}\n",
+            github_up.url("/mcp"),
+        ),
+    );
+    let h = Harness::start(&text).await;
+    let jira = h.token_for(&["jira:read_*"]).await;
+    let url = h.server.url("/mcp/github");
+    let mut ids = Vec::new();
+    for msg in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+    ] {
+        let resp = h
+            .client
+            .post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(&jira)
+            .json(&msg)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{msg}");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["reason"], "capability_denied", "{v}");
+        ids.push(
+            v["error"]["data"]["decision_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let resp = h
+        .client
+        .get(&url)
+        .header("accept", "text/event-stream")
+        .bearer_auth(&jira)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(github.recorded_requests().is_empty());
+
+    for id in &ids {
+        let record: Value = h
+            .client
+            .get(h.server.url(&format!("/admin/audit/records/{id}")))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r = &record["entry"]["record"];
+        assert_eq!(r["decision"], "deny", "{record}");
+        assert_eq!(r["reason"], "capability_denied", "{record}");
+        assert_eq!(r["tool"], "http.POST", "{record}");
+        assert_eq!(r["server"], "github", "{record}");
+        assert!(r.get("upstream_credential").is_none(), "{record}");
+    }
 }
 
 /// Each refusal at start names the upstream and the source, and never the secret.

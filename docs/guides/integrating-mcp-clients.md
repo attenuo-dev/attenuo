@@ -37,7 +37,7 @@ Every response to a request that was decided carries the header `X-Attenuo-Decis
 
 ## Giving the upstream its own credential
 
-Most real MCP servers want a credential of their own: a GitHub token, a Slack token, an API key. Do not give it to the agent. Give it to attenuo, and the proxy adds it to every request it sends to that upstream, after the policy has allowed the call. The agent holds only its attenuo token, so it cannot call the upstream around attenuo. Keys and rules: [`[upstreams.credential]`](../reference/config.md#upstreamscredential); the design: [ADR-0030](../decisions/0030-upstream-credentials.md).
+Most real MCP servers want a credential of their own: a GitHub token, a Slack token, an API key. Do not give it to the agent. Give it to attenuo, and the proxy adds it to every request it sends to that upstream: a tool call once the policy has allowed it, and the requests that carry no decision (`initialize`, `tools/list`, `ping`, notifications, the `GET` stream, `DELETE`) only for a token that holds a capability for that server. The agent holds only its attenuo token, so it cannot call the upstream around attenuo. Keys and rules: [`[upstreams.credential]`](../reference/config.md#upstreamscredential); the design: [ADR-0030](../decisions/0030-upstream-credentials.md).
 
 ```toml
 [[upstreams]]
@@ -46,10 +46,10 @@ url = "http://127.0.0.1:3901/mcp"
 
 [upstreams.credential]
 kind = "bearer"                  # Authorization: Bearer <secret>
-secret_env = "GITHUB_MCP_TOKEN"  # or secret_path = "/run/secrets/github-mcp-token"
+secret_env = "GITHUB_MCP_TOKEN"  # the variable's name; or secret_path = "/path/to/a/0600/file"
 ```
 
-The secret is never written in the config file. It is read once, when the server starts, so a new one takes a restart. The upstream URL must be `https://`, or `http://` on the same machine (as here). Use `kind = "header"` with `header = "X-Api-Key"` for an API key header.
+The secret is never written in the config file, and `secret_env` takes the variable's name, not its value. It is read once, when the server starts, so a new one takes a restart. A file given with `secret_path` must not be readable by others: a Docker or Kubernetes secret is mounted world-readable by default and refuses to start until it is given mode `0440` and the server's group (Docker swarm's `mode` and `gid`, Kubernetes `defaultMode: 0440` with `fsGroup`; details in [the reference](../reference/config.md#upstreamscredential)). The upstream URL must be `https://`, or `http://` on the same machine (as here). Use `kind = "header"` with `header = "X-Api-Key"` for an API key header.
 
 To try it on one machine, start the example upstream so that it answers `401` unless it gets the right `Authorization` header, then start the server with the variable set:
 
@@ -79,7 +79,9 @@ curl -s -X POST http://127.0.0.1:8899/mcp/github \
 
 The same request sent straight to the upstream with the agent's token gets `401`: the agent's token is not the upstream's. The run above used a config with `[server] listen = "127.0.0.1:8899"`, `[dev] allow_root_mint = true`, an admin token and a policy that permits `github/read_file`; afterwards the secret appeared in neither the server's log nor the audit database. It was run on 2026-11-29 on Linux, against the fake upstream only, not a real MCP server.
 
-What the agent sends: the proxy forwards `Accept`, `Content-Type`, `Last-Event-ID` and the checked `Mcp-Session-Id`, nothing else. The agent's `Authorization` header never reaches the upstream, with or without a credential, and a header the agent sends with the credential's name is dropped like any other. A denied call sends nothing to the upstream. Redirects are not followed, so the credential goes to `url` only. An allowed call's audit record says `"upstream_credential": "bearer"` (or `"header"`), never the value.
+What the agent sends: the proxy forwards `Accept`, `Content-Type`, `Last-Event-ID` and the checked `Mcp-Session-Id`, nothing else. The agent's `Authorization` header never reaches the upstream, with or without a credential, and a header the agent sends with the credential's name is dropped like any other. A denied call sends nothing to the upstream. A token with no capability for `github` (say one for `jira:*` only) gets `403` `capability_denied` for anything it sends to `/mcp/github`, `initialize` included, and nothing reaches the upstream. Redirects are not followed, so the credential goes to `url` only, and a plain `http://` or loopback upstream is called directly, never through a proxy set in `HTTP_PROXY` or `ALL_PROXY`. An allowed call's audit record says `"upstream_credential": "bearer"` (or `"header"`), never the value; the undecided requests that carry the credential have no record.
+
+An upstream that copies its request headers into an answer hands the credential to the agent, which can then call the upstream directly. attenuo withholds an answer that holds the secret byte for byte, where it reads the answer (tool and list answers, SSE events): the agent gets `-32005` `upstream_invalid_response` instead. That is best effort: an encoded copy, or one in an answer attenuo passes through unread (a plain `initialize` answer, say), gets through. Do not give a credential to an upstream that reflects headers.
 
 What this does not do: the credential is the same for every user (no per-user upstream tokens), and attenuo does not get or refresh it with OAuth. Whoever can read the server's files, environment or memory can read it ([threat model](../spec/threat-model.md#what-attenuo-does-not-prevent)).
 

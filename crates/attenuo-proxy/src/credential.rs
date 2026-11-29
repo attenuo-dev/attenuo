@@ -35,15 +35,18 @@ pub const MAX_SECRET_BYTES: usize = 4096;
 /// Header names a credential may not use (compared in lowercase): the ones the proxy sets or
 /// forwards itself and MCP's own (`Accept`, `Content-Type`, `Last-Event-ID`, `Mcp-Session-Id`,
 /// `Mcp-Protocol-Version`, `traceparent`, `tracestate`), the ones HTTP itself owns
-/// (`Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers), `DPoP` (a proof
+/// (`Host`, `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Expect`, `Range`, `Via`,
+/// the hop-by-hop headers), `DPoP` (a proof
 /// is made per request, a static one is no proof) and `Proxy-Authorization`, which is for a
 /// forward proxy, not the upstream. Every `X-Attenuo-*` name is refused too.
 pub const RESERVED_HEADERS: &[&str] = &[
     "accept",
     "connection",
+    "content-encoding",
     "content-length",
     "content-type",
     "dpop",
+    "expect",
     "host",
     "keep-alive",
     "last-event-id",
@@ -51,12 +54,14 @@ pub const RESERVED_HEADERS: &[&str] = &[
     "mcp-session-id",
     "proxy-authorization",
     "proxy-connection",
+    "range",
     "te",
     "trailer",
     "traceparent",
     "tracestate",
     "transfer-encoding",
     "upgrade",
+    "via",
 ];
 
 /// How the secret is sent.
@@ -225,8 +230,10 @@ impl UpstreamCredential {
         let mut value = match kind {
             CredentialKind::Bearer => {
                 // A copy of the secret, zeroed when it is dropped here.
-                let mut text = zeroize::Zeroizing::new(String::with_capacity(7 + secret.len()));
-                text.push_str("Bearer ");
+                let mut text = zeroize::Zeroizing::new(String::with_capacity(
+                    BEARER_PREFIX.len() + secret.len(),
+                ));
+                text.push_str(BEARER_PREFIX);
                 text.push_str(secret);
                 HeaderValue::from_str(&text)
             }
@@ -261,7 +268,31 @@ impl UpstreamCredential {
     pub(crate) fn value(&self) -> &HeaderValue {
         &self.value
     }
+
+    /// The secret itself: the value, without `Bearer ` for a bearer.
+    fn secret(&self) -> &[u8] {
+        let value = self.value.as_bytes();
+        match self.kind {
+            CredentialKind::Bearer => value.get(BEARER_PREFIX.len()..).unwrap_or_default(),
+            CredentialKind::Header => value,
+        }
+    }
+
+    /// Does `body` hold the secret byte for byte? The best-effort echo check of ADR-0030: an
+    /// upstream that echoes its request headers would hand the agent the secret. A copy in
+    /// another encoding (escaped, base64, split across events) passes. The secret is printable
+    /// ASCII, so it can only appear inside the valid UTF-8 runs of `body`; each run is
+    /// searched once, in linear time (`str::contains`).
+    pub fn appears_in(&self, body: &[u8]) -> bool {
+        let Ok(needle) = std::str::from_utf8(self.secret()) else {
+            return false;
+        };
+        !needle.is_empty() && body.utf8_chunks().any(|c| c.valid().contains(needle))
+    }
 }
+
+/// What a bearer's value starts with.
+const BEARER_PREFIX: &str = "Bearer ";
 
 impl std::fmt::Debug for UpstreamCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -372,6 +403,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.value().as_bytes(), b"token abc");
+    }
+
+    #[test]
+    fn the_echo_check_finds_the_secret_itself_and_nothing_else() {
+        let bearer =
+            UpstreamCredential::new(CredentialKind::Bearer, None, SECRET, "https://u/mcp").unwrap();
+        let header =
+            UpstreamCredential::new(CredentialKind::Header, Some("x-k"), SECRET, "https://u/mcp")
+                .unwrap();
+        for c in [&bearer, &header] {
+            assert!(c.appears_in(format!("{{\"h\":\"{SECRET}\"}}").as_bytes()));
+            assert!(c.appears_in(SECRET.as_bytes()));
+            // Next to bytes that are not UTF-8.
+            let mut raw = vec![0xff, 0xfe];
+            raw.extend_from_slice(SECRET.as_bytes());
+            raw.push(0xc3);
+            assert!(c.appears_in(&raw));
+            assert!(!c.appears_in(b""));
+            assert!(!c.appears_in(br#"{"result":{"content":[]}}"#));
+            assert!(!c.appears_in(&SECRET.as_bytes()[..SECRET.len() - 1]));
+            // Split by an escape: not the bytes that were sent, so not found (best effort).
+            assert!(!c.appears_in(SECRET.replace('-', "\\u002d").as_bytes()));
+        }
+        // "Bearer " alone is not the secret.
+        assert!(!bearer.appears_in(b"Bearer x"));
     }
 
     #[test]

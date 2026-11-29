@@ -595,7 +595,14 @@ pub(crate) fn read_file(path: &Path, max: u64, secret: bool) -> Result<Vec<u8>, 
     if meta.len() > max {
         return Err(too_big());
     }
-    let mut bytes = Vec::new();
+    // A secret is read into room for all of it at once, so no growing of the buffer leaves a
+    // copy of its first bytes behind in freed memory (a caller that zeroes the result then
+    // zeroes the only copy). Other files grow as they are read.
+    let mut bytes = if secret {
+        Vec::with_capacity(usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1))
+    } else {
+        Vec::new()
+    };
     file.take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;

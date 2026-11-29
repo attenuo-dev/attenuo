@@ -544,4 +544,10 @@ pub trait Authorizer: Send + Sync {
     fn observe_record_suppressed(&self, tool: &'static str, reason: StreamEndCause) {
         let _ = (tool, reason);
     }
+
+    /// Count one upstream answer the proxy withheld because it held the secret the proxy
+    /// sends to that upstream (ADR-0030; the server's
+    /// `proxy_upstream_credential_echoes_total`). Called on the response path, so it must be
+    /// cheap. The default discards it.
+    fn observe_upstream_credential_echo(&self) {}
 }

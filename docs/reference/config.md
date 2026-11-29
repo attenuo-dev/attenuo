@@ -330,25 +330,28 @@ The proxy forwards only `Accept`, `Content-Type`, `Last-Event-ID` and the checke
 
 ### `[upstreams.credential]`
 
-A static credential that the proxy adds to every request it sends to this upstream ([ADR-0030](../decisions/0030-upstream-credentials.md)). The agent holds only its attenuo token; the proxy holds the upstream's token. Optional: without it the proxy adds nothing.
+A static credential that the proxy adds to every request it sends to this upstream ([ADR-0030](../decisions/0030-upstream-credentials.md)). The agent holds only its attenuo token; the proxy holds the upstream's token. Optional: without it the proxy adds nothing, and the upstream gets what it got before.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `kind` | required | `"bearer"`: sent as `Authorization: Bearer <secret>`. `"header"`: sent as `<header>: <secret>`, for an API key header or an `Authorization` value in another scheme (`token ...`, `Basic ...`). |
-| `header` | unset | For `kind = "header"` only: the header name, for example `"X-Api-Key"`. Refused: names the proxy or HTTP sets (`Host`, `Content-Type`, `Content-Length`, `Accept`, `Last-Event-ID`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `traceparent`, `tracestate`, `DPoP`, `Proxy-Authorization`, the hop-by-hop headers) and every `X-Attenuo-*` name. |
-| `secret_env` | unset | The environment variable that holds the secret. |
-| `secret_path` | unset | The file that holds the secret. One trailing newline is dropped. On Unix the file follows the rule of the TLS private key: owned by the server's user with mode `0600` or `0400`, or owned by root with mode at most `0640`. A file open to others, or to its group when the server's user owns it, refuses to start. |
+| `header` | unset | For `kind = "header"` only: the header name, for example `"X-Api-Key"`. Refused: names the proxy or HTTP sets (`Host`, `Content-Type`, `Content-Length`, `Content-Encoding`, `Accept`, `Last-Event-ID`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `traceparent`, `tracestate`, `DPoP`, `Proxy-Authorization`, `Expect`, `Range`, `Via`, the hop-by-hop headers) and every `X-Attenuo-*` name. |
+| `secret_env` | unset | The NAME of the environment variable that holds the secret, not the secret: letters, digits and `_`, not starting with a digit, at most 64 characters. Any other value refuses to start, and the error does not print it. |
+| `secret_path` | unset | The file that holds the secret. One trailing newline is dropped. On Unix the file follows the rule of the TLS private key: owned by the server's user with mode `0600` or `0400`, or owned by root with mode `0640` or `0440` (group read, no group write, nothing for others). A file open to others, writable by its group, or readable by its group when the server's user owns it, refuses to start. See below for Docker and Kubernetes secrets. |
 | `allow_insecure_http` | `false` | Send the secret to a plain `http://` upstream whose host is not loopback. Without it such an upstream refuses to start, because the secret would cross the network in cleartext. Set on an `https://` or loopback URL, it refuses to start, since it would do nothing. |
 
 Set exactly one of `secret_env` and `secret_path`. There is no key for the secret itself: it is never written in the config file. The secret must be 1 to 4096 bytes of printable ASCII, with no space at either end (and none at all for a bearer).
 
-What the proxy does with it:
+When the credential is sent: on every request the proxy forwards to this upstream for a token that holds a capability for this server (a capability whose `server` pattern matches its `name`, in every hop of a delegated chain). That includes `initialize`, `ping`, `logging/setLevel`, the list requests, notifications, replies to the server's requests, the `GET` listen stream and the session `DELETE`, which carry no decision, and the `DELETE` the proxy sends itself for a session it refused. A tool call (and the other decided methods) is sent only after the policy allowed it. A token with no capability for this server gets HTTP 403, `-32003`, `capability_denied`, for any request to this upstream, with a `deny` record of tool `http.POST`, `http.GET` or `http.DELETE`, and nothing is sent. A request without a valid token is a `401` and sends nothing.
 
-- It sets the header on every request to this upstream: `initialize`, list requests, allowed calls, notifications, the `GET` listen stream, the session `DELETE`, and the `DELETE` it sends itself for a session it refused. It sets it last, so no header of the same name can be there next to it.
+What else the proxy does with it:
+
+- It sets the header last, so no header of the same name can be there next to it.
 - A call the policy denies is answered by the proxy. Nothing is sent to the upstream.
-- It sends it only to `url`. Redirects are never followed: a `3xx` is returned to the agent without its `Location`.
-- An allowed decision record says that a credential was added and of which kind (`"upstream_credential": "bearer"` or `"header"`), never the value or the header name ([audit log](../concepts/audit-log.md#what-a-record-holds)).
+- It sends it only to `url`. Redirects are never followed: a `3xx` is returned to the agent without its `Location`. For an `http://` URL, or a loopback host whatever the scheme, the request goes straight to the upstream, never through a forward proxy named in `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, and `localhost` is connected to `127.0.0.1` or `[::1]` without asking the system resolver. An `https://` upstream off loopback uses the environment's proxy when one is set; that proxy sees only the host and port.
+- Only decided calls are marked in the audit log: an allowed decision record says that a credential was added and of which kind (`"upstream_credential": "bearer"` or `"header"`), never the value or the header name ([audit log](../concepts/audit-log.md#what-a-record-holds)). The undecided requests that carry it write no record.
 - The secret is in no log line, error message, trace, metric, audit record or admin answer.
+- An upstream that echoes its request headers into an answer would hand the secret to the agent. As a best-effort guard, a JSON answer the proxy reads whole (answers to tool calls and list requests) that holds the secret byte for byte is replaced by HTTP 502, `-32005`, `upstream_invalid_response`, and in an SSE stream the event that holds it is replaced by that error and the stream ends; each is logged, naming the upstream, and counted in `proxy_upstream_credential_echoes_total`. A copy in another encoding passes, and answers the proxy relays without reading (a plain JSON answer to `initialize` or `ping`, a non-SSE error body, a `DELETE` body) are not searched. Do not give a credential to an upstream that reflects request headers.
 
 The secret is read once, at start. A start-up refusal names the upstream and the variable or file, never the secret: a variable that is unset, empty or not UTF-8; a file that cannot be read, is not a regular file, is larger than the limit, is open to others, or is not UTF-8; a secret that is empty, too long or holds a byte that is not printable ASCII (a second line, say). No reload route reads `[[upstreams]]`: a new secret, a changed file or a changed key takes a restart. `attenuo admin agent reload` and `attenuo admin key reload` list `[[upstreams]]` under `restart_needed` when the file's section changed; a changed secret file or variable does not show there, as the file only names it.
 
@@ -370,6 +373,13 @@ kind = "header"
 header = "X-Api-Key"
 secret_env = "SEARCH_MCP_API_KEY"
 ```
+
+A Docker swarm secret (`/run/secrets/...`, owned by root with mode `0444` by default) and a Kubernetes Secret volume (owned by root, mode `0644` by default) give others read access, so they refuse to start as they come. They pass the rule when the file is root's with mode `0440` and the server's group, as the rule accepts group read on a file root owns:
+
+- Docker swarm: the long form, `secrets: [{source: github-mcp-token, mode: 0440, gid: "<the server's gid>"}]`. Docker Compose without swarm bind-mounts a file secret with the owner and mode of the file on the host, so set those there (`chown <server's uid> file; chmod 600 file`, or root with `0440` and the server's group).
+- Kubernetes: `defaultMode: 0440` (or `items[].mode`) on the secret volume, and `securityContext.fsGroup` set to the server's group, which becomes the files' group.
+
+A server that runs as root can use mode `0400`. Or use `secret_env` and pass the secret as a variable.
 
 `[upstreams.credential]` keys cannot be set from `ATTENUO__...` variables, like every key of an array of tables ([Environment overrides](#environment-overrides)). The secret itself comes from the variable that `secret_env` names, which is read as it is, not as an override.
 

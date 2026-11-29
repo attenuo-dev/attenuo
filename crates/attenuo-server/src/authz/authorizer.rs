@@ -539,4 +539,8 @@ impl Authorizer for ServerAuthorizer {
     fn observe_record_suppressed(&self, tool: &'static str, reason: attenuo_proxy::StreamEndCause) {
         self.pipeline.metrics().record_suppressed(tool, reason);
     }
+
+    fn observe_upstream_credential_echo(&self) {
+        self.pipeline.metrics().upstream_credential_echo();
+    }
 }
