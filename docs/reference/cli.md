@@ -1,6 +1,6 @@
 # CLI commands
 
-The `attenuo` binary comes from the `attenuo-cli` crate. It talks to a running attenuo server over HTTP, except for `key gen` (`--dpop` and `--client`), `admin operator new` and `admin operator hash`, `policy lint`, `policy test` with `--via local` (the default), `token inspect` without `--verify`, `audit verify --file` with `--jwks`, and `approval verify` with a `--jwks` file, which run offline, and `stdio-bridge`, which serves a local STDIO MCP server over HTTP and talks to no attenuo server.
+The `attenuo` binary comes from the `attenuo-cli` crate. It talks to a running attenuo server over HTTP, except for `key gen` (`--dpop` and `--client`), `admin operator new` and `admin operator hash`, `policy lint`, `policy test` with `--via local` (the default), `token inspect` without `--verify`, `audit verify --file` with `--jwks`, and `approval verify` with a `--jwks` file, which run offline, `stdio-bridge`, which serves a local STDIO MCP server over HTTP and talks to no attenuo server, and `init`, which writes a starter configuration and talks only to the MCP server it is for. `connect` talks to the attenuo server, but over STDIO on its own side: it is started by a desktop MCP client, not typed.
 
 ```
 attenuo [--server URL] [--json] <command>
@@ -11,11 +11,16 @@ attenuo [--server URL] [--json] <command>
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `--server`, `--url` | `ATTENUO_SERVER` | `http://127.0.0.1:8080` | Base URL of the attenuo server. Goes before the subcommand. Every request goes here, except requests to `/admin/*` when `--admin-server` is set. Give the final URL: the CLI follows no redirect (SR-112), and a 3xx answer is an error (exit 1) naming the URL, the status and the `Location`, for example `error: http://attenuo.internal:8080/token answered 308 Permanent Redirect (Location https://attenuo.internal/token); attenuo does not follow redirects, so --server must be the final URL, the one that answers without a redirect`. The same holds for `--admin-server` and for an `approval verify --jwks` URL. |
-| `--admin-server URL` | `ATTENUO_ADMIN_SERVER` | `--server` | Base URL of the admin API, for a server with `[admin] listen` ([network exposure](../guides/deploying.md#network-exposure)): the main listener answers `/admin/*` as an unknown path. Every request to `/admin/*` goes here. Those are the requests of `token root`, `lease`, `audit` other than `audit verify --file`, `approval list`, `show`, `grant` and `decline`, `budget refund`, `policy reload`, `show`, `check` and `evaluate`, `policy test --via admin-evaluate`, and `admin operator reload`. Everything else, including `health` and the JWKS that `token inspect --verify`, `approval verify` and `audit verify --file` fetch, still goes to `--server`, so one invocation can use both. Unset or empty, `/admin/*` goes to `--server` as well, and a `404` without an error code from it (the main listener's answer to a path it does not serve) gets a second line, `hint: the server may serve its admin API on a separate listener ([admin] listen); pass --admin-server URL (or set ATTENUO_ADMIN_SERVER)`. A JSON `404` `not_found` (an unknown lease, approval or audit record) gets no hint. Goes before or after the subcommand. |
+| `--admin-server URL` | `ATTENUO_ADMIN_SERVER` | `--server` | Base URL of the admin API, for a server with `[admin] listen` ([network exposure](../guides/deploying.md#network-exposure)): the main listener answers `/admin/*` as an unknown path. Every request to `/admin/*` goes here. Those are the requests of `token root`, `lease`, `audit` other than `audit verify --file`, `approval list`, `show`, `grant` and `decline`, `budget refund`, `policy reload`, `show`, `check` and `evaluate`, `policy test --via admin-evaluate`, `admin operator reload`, `admin agent reload`, `admin key reload` and `admin tls reload`. Everything else, including `health` and the JWKS that `token inspect --verify`, `approval verify` and `audit verify --file` fetch, still goes to `--server`, so one invocation can use both. Unset or empty, `/admin/*` goes to `--server` as well, and a `404` without an error code from it (the main listener's answer to a path it does not serve) gets a second line, `hint: the server may serve its admin API on a separate listener ([admin] listen); pass --admin-server URL (or set ATTENUO_ADMIN_SERVER)`. A JSON `404` `not_found` (an unknown lease, approval or audit record) gets no hint. Goes before or after the subcommand. |
+| `--tls-ca-cert PATH` | `ATTENUO_TLS_CA_CERT` | the built-in roots | A PEM file with the CA certificates to trust for the server's TLS certificate, for a server whose certificate comes from a private CA ([TLS in attenuo itself](../guides/deploying.md#tls-in-attenuo-itself)). A self-signed server certificate works too, but only one made with `basicConstraints=critical,CA:FALSE`: a plain `openssl req -x509` certificate is a CA certificate, which the CLI refuses as a server certificate ([how to make one](../guides/deploying.md#health-checks-the-image-and-the-cli)). When it is set, the CLI trusts only these certificates for `--server`, `--admin-server` and an `approval verify --jwks` URL: the public web PKI roots built into the CLI are not trusted next to them. For a JWKS on a host with a public certificate, save it to a file and pass `--jwks <file>`, which `approval verify` reads without a connection. Unset, the CLI trusts the built-in roots, as before. With neither `--server` nor `--admin-server` an `https://` URL, it has no use, and the CLI prints a warning to stderr. Goes before or after the subcommand. |
+| `--tls-client-cert PATH` | `ATTENUO_TLS_CLIENT_CERT` | none | A PEM file with a TLS client certificate to present to `--server`, for an agent whose `[[agents]]` entry pins it with `tls_client_cert_sha256` ([TLS client certificates](../guides/identity-providers.md#tls-client-certificates)). Needs `--tls-client-key`, and an `https://` `--server`: with an `http://` one, a command that talks to the server stops with an error before it sends anything. Commands that send nothing to the server (`key gen`, `admin operator new`, `token inspect` without `--verify`, `policy lint`) do not check this, and print no warning about `--tls-ca-cert` either. The certificate goes only to the origin (scheme, host and port) of `--server`: never to an `--admin-server` or a `--jwks` URL on another origin, whatever path either URL has. The CLI follows no redirect, so it cannot be sent to a host named in a `Location` either. One exception: with an `https://` proxy (`HTTPS_PROXY=https://...`), the TLS connection to the proxy uses the same settings, so the proxy's certificate must chain to `--tls-ca-cert`, and the client certificate is offered to the proxy if it asks for one. With it, `token exchange` without a secret, `--client-key` or an actor token sends `client_id` (the `--client-id`, else `--actor`) and no secret, so the certificate authenticates the agent. |
+| `--tls-client-key PATH` | `ATTENUO_TLS_CLIENT_KEY` | none | The certificate's private key, as an unencrypted PEM file (`PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY`), and nothing else. Needs `--tls-client-cert`. |
 | `--admin-token-stdin` | | off | Read the admin token from the first line of standard input. The three admin token options go before or after the subcommand. |
 | `--admin-token-file PATH` | | none | Read the admin token from the first line of a file. |
 | `--admin-token TOKEN` | `ATTENUO_ADMIN_TOKEN` | none | Bearer for `/admin/*`. Prefer the environment variable, stdin or a file: an argument is readable by other local users (`ps`, `/proc/<pid>/cmdline`) and lands in shell history, so the CLI prints a warning to stderr when it is used. |
 | `--json` | | off | Print machine-readable JSON instead of text. Works after any subcommand. |
+
+The CLI reads the files of `--tls-ca-cert`, `--tls-client-cert` and `--tls-client-key` once, before it sends anything, whatever the command. It stops with exit 1 when `--tls-client-cert` comes without `--tls-client-key` (or the other way round), or when a file cannot be read, is empty, or does not hold what its option needs (for example a key that is not the certificate's). The error names the option and the path, and never quotes the file; for a path from an environment variable it names the variable instead, for example `error: cannot read ATTENUO_TLS_CA_CERT /etc/attenuo/ca.pem: No such file or directory (os error 2)`. An empty environment variable counts as unset; an empty value on the command line (`--tls-ca-cert ""`) is a usage error. A path that is not a regular file (a FIFO, a directory) is refused before it is read. The key may not be encrypted: an `ENCRYPTED PRIVATE KEY` file is refused with a message that says so. A `--tls-ca-cert` or `--tls-client-cert` file that holds a private key of any kind is refused. A connection that fails the certificate check is an error with exit 1, for example `error: could not reach the server at https://127.0.0.1:8443: error sending request for url (https://127.0.0.1:8443/healthz): client error (Connect): invalid peer certificate: UnknownIssuer`.
 
 The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy evaluate`, `audit tail`) is its `--upstream`, for example `github`. Those subcommands still accept the old spelling `--server <name>` after the subcommand, which is deprecated: it works as before, is hidden from `--help`, and prints a one-line warning to stderr. Giving both is an error.
 
@@ -23,12 +28,12 @@ The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes. |
+| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks. |
 | 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. |
-| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, an invalid approval token; for `budget refund`, nothing to refund. |
-| 3, 4 | `budget refund` only: already refunded, charge pruned (see [`budget refund`](#budget-refund-id---reason-text)). |
+| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed). |
+| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). |
 
-A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout.
+A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The exceptions are `audit prune` and `audit compact`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune) and [`audit compact`](#audit-compact---db-path)).
 
 ## Secrets
 
@@ -58,6 +63,45 @@ printf '%s\n' "$CODER" | attenuo call --token - --upstream github --tool read_fi
 
 ## Commands
 
+### `init --upstream NAME=URL`
+
+Write a working starter configuration for one MCP server. It is the quickest way from an installed binary to a proxied call, and it is for trying attenuo on one machine: the configuration listens on loopback and turns on the development root mint.
+
+```text
+attenuo init --upstream github=http://127.0.0.1:3001/mcp --dir ~/attenuo-try
+```
+
+It asks the MCP server for its tools (`initialize`, then every page of `tools/list`; no tool is called) and writes three files into `--dir` (default: the current directory; created when missing), plus an empty `data/` directory (mode 0700) for the issuer key and the audit log:
+
+| File | Mode | What it holds |
+| --- | --- | --- |
+| `attenuo.toml` | 0600 | The server configuration: the upstream, a fresh admin token, the agent `coder` (the SHA-256 of its client secret), a root grant for the agent `planner` over `NAME:*`, and every tool in `[policy.catalog]`. |
+| `policy.cedar` | 0644 | A starter policy: tools marked `readonly` in the catalog are permitted, chains deeper than 3 are forbidden, and each other tool has a commented-out permit to fill in. As written, no tool is marked `readonly`, so every call is denied until you allow it. |
+| `attenuo.env` | 0600 | `ATTENUO_SERVER`, `ATTENUO_ADMIN_TOKEN` and `ATTENUO_CLIENT_SECRET` as `export` lines, to load with `. ./attenuo.env`. |
+
+No secret is printed. The command ends with the next commands to run: start `attenuo-server`, mint a root token, exchange it for `coder`, list the tools and call one.
+
+What it takes from the MCP server, which is the thing being guarded and so is not trusted further than this:
+
+- A tool whose name breaks the naming rules (`[A-Za-z0-9_.-]`) cannot be called through the proxy. It is left out and named in the output.
+- `annotations.readOnlyHint == true` is only reported: the output lists the tools the server says only read, and nothing is permitted because of it. It is the server's own claim, and a server that lies about it would otherwise get its tools allowed. With `--trust-readonly-hints` you accept the claim: those tools are marked `readonly` in the catalog, and the starter policy permits them. A tool that claims to be both read-only and destructive is never marked read-only.
+- `annotations.destructiveHint == true` marks the tool `sensitive`.
+- Arguments of type `string`, `integer` and `boolean` in the tool's `inputSchema` become catalog `inputs` (`string`, `long`, `bool`) so a policy can test them; other types and names that are not plain identifiers are left out (at most 64 per tool).
+- Descriptions and every other text from the server are written nowhere.
+
+Options:
+
+- `--upstream NAME=URL` (required): the name the MCP server gets in attenuo and its Streamable HTTP URL (`http://` or `https://`, no user name, password or fragment).
+- `--dir DIR`: where the files go.
+- `--listen ADDR`: the address the attenuo server will listen on, `127.0.0.1:8080` by default. Must be loopback, because the server refuses the development root mint elsewhere, and must name a port (not 0).
+- `--no-discover`: do not contact the MCP server. The catalog is left empty with an example entry in a comment, so every call is denied (`tool_not_in_catalog`) until you list the tools. Use it for a server that needs credentials (discovery sends none) or is not running.
+- `--trust-readonly-hints`: see above. Cannot be combined with `--no-discover`.
+- `--force`: replace the three files when they exist, with new secrets. Without it the command refuses, before it contacts the MCP server, when any of the three exists, and changes nothing.
+
+Each file is written in full under a temporary name and then moved into place, so a failure part-way leaves no half-written file. A symbolic link at one of the three names counts as an existing file: without `--force` it is refused, and with `--force` the link itself is replaced and the file it points to is not touched. A `data/` directory that is already there is left as it is, its mode too. The upstream name `attenuo` is refused, because the server's own audit records use it.
+
+Limits: at most 2,000 tools over at most 200 pages, each answer at most 16 MB and all of them together at most 48 MB, a 30 s timeout per request, and no redirect is followed. Exit status 1 with a message when the MCP server cannot be reached, answers with an HTTP or JSON-RPC error, or does not answer as an MCP server; nothing is written then. Tested in `crates/attenuo-cli/tests/init.rs`, where a real attenuo server loads the files as written and proxies the calls: all denied by default, and one allowed and two denied with `--trust-readonly-hints`.
+
 ### `health`
 
 Check that the server is up: `GET /healthz`, or with `--ready`, `GET /readyz` ([health and readiness](../guides/deploying.md#health-and-readiness)). Needs no token. Prints `ok (attenuo-server <version>)` or `ready {...checks...}` and exits 0; exits 1 with `error: ...` on stderr when the server cannot be reached within the timeout, answers another status (for `/readyz`, the message names the failing check), or answers 200 with a body that is not attenuo's (another service on the port). It never exits 2, because Docker reserves that status for health checks. The release image's `HEALTHCHECK` is `attenuo --server http://127.0.0.1:8080 health`. Point it at the main listener: the admin listener (`[admin] listen`) has no `/healthz`.
@@ -70,6 +114,8 @@ Check that the server is up: `GET /healthz`, or with `--ready`, `GET /readyz` ([
 ```sh
 attenuo --server http://127.0.0.1:8080 health            # liveness
 attenuo --server http://127.0.0.1:8080 health --ready    # readiness, for a load balancer or readinessProbe
+# A server with [server.tls] and a certificate from a private CA:
+attenuo --server https://127.0.0.1:8443 --tls-ca-cert /etc/attenuo/tls/ca.pem health
 ```
 
 ### `token root`
@@ -103,7 +149,7 @@ RFC 8693 exchange: delegate a subset of a token's capabilities to a sub-agent. W
 | `--client-secret-file PATH` | Read it from the first line of a file. |
 | `--client-secret` (`ATTENUO_CLIENT_SECRET`) | The agent's client secret, required when the server has `require_actor_auth` (the default). Prefer the environment variable, stdin or a file; the flag prints a warning. |
 | `--client-id` | Client id to authenticate with. Defaults to `--actor`. |
-| `--client-key PATH` | Authenticate with `private_key_jwt` (RFC 7523) instead of a secret, for an agent whose `[[agents]]` entry has `jwks`: sign a client assertion with this private JWK (Ed25519 or P-256, as `key gen --client` writes). The assertion's `iss` and `sub` are the client id, its `kid` the file's, its `jti` fresh, and it lives one minute. Cannot be combined with the `--client-secret` forms; `ATTENUO_CLIENT_SECRET` is then ignored. |
+| `--client-key PATH` | Authenticate with `private_key_jwt` (RFC 7523) instead of a secret, for an agent whose `[[agents]]` entry has `jwks` or `jwks_url`: sign a client assertion with this private JWK (Ed25519 or P-256, as `key gen --client` writes). The assertion's `iss` and `sub` are the client id, its `kid` the file's, its `jti` fresh, and it lives one minute. Cannot be combined with the `--client-secret` forms; `ATTENUO_CLIENT_SECRET` is then ignored. |
 | `--client-assertion-audience ISSUER` | The assertion's `aud`, which must be the server's `[issuer] issuer`. Defaults to the subject token's `iss`; required at hop 0, where the subject token's `iss` is the IdP's. Needs `--client-key`. |
 | `--cap` | Capability to hand over. Required, repeatable. Must be covered by the parent; at hop 0, by the `[[root_grants]]` entry, and two `--cap` under one limited capability of the entry are refused (`invalid_scope` / `limit_split_at_root`): ask for one capability with a `one_of` instead. |
 | `--ttl-seconds` | Requested lifetime, clamped to the parent's expiry; at hop 0, to the credential's. |
@@ -120,6 +166,16 @@ RFC 8693 exchange: delegate a subset of a token's capabilities to a sub-agent. W
 ATTENUO_TOKEN="$PARENT" attenuo token exchange --actor coder \
   --cap github:read_file --actor-token-file /run/spiffe/coder.jwt --may-act reviewer
 ```
+
+An agent pinned by its TLS client certificate passes the global `--tls-client-cert` and `--tls-client-key` and no secret. The CLI then sends `client_id` with no secret, and the certificate authenticates it ([TLS client certificates](../guides/identity-providers.md#tls-client-certificates)):
+
+```sh
+ATTENUO_TOKEN="$PARENT" attenuo --server https://attenuo.example.com:8443 \
+  --tls-ca-cert server-ca.pem --tls-client-cert coder-client.crt --tls-client-key coder-client.key \
+  token exchange --actor coder --cap github:read_file
+```
+
+With an actor token, the CLI sends no `client_id` (the certificate would then count too; see the guide).
 
 #### Hop 0 from an ID token
 
@@ -140,7 +196,7 @@ decision 6c65098c-383f-4119-8c0f-95ce3a384bdc
 
 ### `token sign-off`
 
-Made by the holder of a bound parent token, to consent to one exchange that binds the child to another key. Prints a proof by `--dpop-key` (the parent's key) for `POST` to the server's `/token`, with `ath` of the parent token and the claims `child_jkt` and `child_actor`; with `--json`, `{"subject_token_dpop": ...}`. The server accepts it only for an exchange whose `DPoP` key and `actor` are the ones it names, within `[token] dpop_max_age_seconds`, once. Hand it to the sub-agent, which passes it with `token exchange --subject-token-dpop-file`; the parent's key stays with the parent.
+Made by the holder of a bound parent token, to consent to one exchange that binds the child to another key. Prints a proof by `--dpop-key` (the parent's key) for `POST` to the server's `/token`, with `ath` of the parent token and the claims `child_jkt` and `child_actor`; with `--json`, `{"subject_token_dpop": ...}`. The server accepts it only for an exchange whose `DPoP` key and `actor` are the ones it names, within `[token] dpop_max_age_seconds`, once. A sign-off made before a server restart is refused after it (`invalid_dpop_proof`, the restart fence of [binding tokens to keys](../guides/binding-tokens-to-keys.md#limits)): make a new one. Hand it to the sub-agent, which passes it with `token exchange --subject-token-dpop-file`; the parent's key stays with the parent.
 
 | Option | Meaning |
 | --- | --- |
@@ -166,7 +222,7 @@ jkt  4MMDxQj9pafXPrWH6dxBeoSk2DpHFpEZvXvsmr6JibU
 
 ### `key gen --client <PATH> [--kid KID]`
 
-Write a new Ed25519 client key for `private_key_jwt` (RFC 7523) to `PATH` as a private JWK, mode 0600, and print the `jwks` line, with only its public half, to paste into the agent's `[[agents]]` entry (or a PEP's `[[peps]]` entry). The `kid` is `--kid`, or the key's RFC 7638 thumbprint. An existing file is never overwritten (exit code 1). Pass the file to `token exchange --client-key`; the SDKs read the same format. With `--json`: `{path, kid, alg, jwk}`. To rotate, generate a key with a new `kid`, add it to the entry's `jwks` next to the old one, restart, move the agent over, then remove the old key ([config](config.md#agents)).
+Write a new Ed25519 client key for `private_key_jwt` (RFC 7523) to `PATH` as a private JWK, mode 0600, and print the `jwks` line, with only its public half, to paste into the agent's `[[agents]]` entry (or a PEP's `[[peps]]` entry). The `kid` is `--kid`, or the key's RFC 7638 thumbprint. An existing file is never overwritten (exit code 1). Pass the file to `token exchange --client-key`; the SDKs read the same format. With `--json`: `{path, kid, alg, jwk}`. To rotate, generate a key with a new `kid`, add it to the entry's `jwks` next to the old one, run [`admin agent reload`](#admin-agent-reload) (or restart), move the agent over, then remove the old key and reload again ([config](config.md#agents)).
 
 ```console
 $ attenuo key gen --client coder-client.jwk --kid coder-2026-11
@@ -224,6 +280,65 @@ reloaded operators: 1 added, 1 removed, 1 changed
 ```
 
 A refusal exits 1 with the server's code, and the operators in force stay as they were: `operators_invalid` (the file is not TOML, or an entry breaks a [startup rule](config.md#adminoperators)), `operators_no_admin` (the new list would leave no unexpired credential with role `admin`, and there is no `[admin] token`), `reload_unavailable` (the server was not started from a config file), `config_unreadable` (the file cannot be read), or `admin_role_insufficient` (the token's role is below `admin`).
+
+### `admin agent reload`
+
+Ask the server to re-read `[[agents]]` and `[[peps]]` from the config file it was started with and put them in force without a restart (`POST /admin/agents/reload`, role `admin`). Prints, for each list, how many entries are in force and the ids added, removed and changed (secret or keys), then the other sections of the file that differ from the running config and need a restart; `--json` prints the server's answer. Use it to add an agent or a PEP, to rotate a secret or a key, or to remove a credential.
+
+| Option | Meaning |
+| --- | --- |
+| `--allow-empty` | Accept a file that leaves `[[agents]]` or `[[peps]]` empty while the server has entries in force. Without it the reload is refused (`agents_reload_empties`): an empty or cut-off file reads that way. |
+| `--allow-mismatch` | Accept a file whose `[issuer]` (its key files aside) or `[audit]` differs from the running config. Without it the reload is refused (`config_file_mismatch`): such a file may be another server's. Only the lists are applied either way. |
+
+```console
+$ attenuo admin agent reload
+agents: 3 in force, 1 added, 1 removed, 1 changed
+peps: 1 in force, 0 added, 0 removed, 0 changed
+  added    agent tester
+  removed  agent coder
+  changed  agent reviewer
+```
+
+Warnings go to stderr, one `warning:` line each, in text and `--json` mode alike, and the exit status stays 0: the startup warnings the new lists raise, a removed agent that can still get new tokens another way (see below), and the lists that the file's own settings would refuse after a restart.
+
+Removing an agent stops it authenticating with its secret or key. It does not always stop new tokens: with `[token] require_actor_auth = false` an exchange can still name it as the actor, and an `[[actor_trust]]` entry that maps a workload to its id still lets it in with an actor token (removing that takes a restart). The reload warns about both. Tokens already issued are not revoked either: revoke them with [`lease revoke`](#lease-revoke-id---reason-text). To contain a compromised agent, remove it, reload, and revoke its leases.
+
+A refusal exits 1 with the server's code, and the lists in force stay as they were: `agents_invalid` (the file does not parse, or a list breaks a [startup rule](config.md#agents)), `agents_reload_empties` and `config_file_mismatch` (above), `reload_unavailable` (the server was not started from a config file), `config_unreadable` (the file cannot be read), or `admin_role_insufficient` (the token's role is below `admin`).
+
+### `admin key reload`
+
+Ask the server to rotate its token signing key without a restart (`POST /admin/keys/reload`, role `admin`). The server re-reads its config file, takes from it only `[issuer] private_key_pem_path` and `previous_key_paths`, reads those key files, and puts the new signing key and verifying keys in force at once. Prints the signing key id before and after, the key ids added to and removed from the verifying set, the key that now signs audit checkpoints, and the sections of the file that differ from the running config and need a restart; `--json` prints the server's answer. Only key ids are printed, never a key. The steps of a rotation are in [Deploying](../guides/deploying.md#key-rotation).
+
+| Option | Meaning |
+| --- | --- |
+| `--allow-drop-current` | Accept a new signing key while the current one is not in `previous_key_paths`. Every token the current key signed stops verifying at once. Without it the reload is refused (`keys_reload_drops_current`). Use it after a key compromise. It always needs `--allow-drop-audit-key` too, since the current key is the one that signs the audit log. |
+| `--allow-drop-audit-key` | Accept verifying keys that leave out a key that signed audit checkpoints or anchors the log still holds, or the key that signs them now. `attenuo audit verify` then reports those as signed by an unknown key. Without it the reload is refused (`keys_reload_drops_audit_key`). |
+| `--allow-mismatch` | Accept a file whose `[issuer]` (its key files aside) or `[audit]` differs from the running config. Without it the reload is refused (`config_file_mismatch`): such a file may be another server's. Only the keys are applied either way. |
+
+```console
+$ attenuo admin key reload
+signing key: 9gqQK0TiSahsP4OxT1Gk2g -> mQ3lMQcsS6m-yZ-a9pD1yQ
+verifying keys: 2 in force, 1 added, 0 removed
+  added    mQ3lMQcsS6m-yZ-a9pD1yQ
+audit checkpoints signed by: mQ3lMQcsS6m-yZ-a9pD1yQ
+```
+
+Warnings go to stderr, one `warning:` line each, with `--json` too, and the exit status stays 0. A line `warning: still keyed by the startup key (restart to re-key)` names the DPoP nonces and the subject digests, when they are on: they keep the key the server started with until a restart.
+
+A refusal exits 1 with the server's code, and the keys in force stay as they were: `keys_config_invalid` (the file does not parse, or sets no `private_key_pem_path`), `key_file_unreadable`, `key_file_invalid` (not a regular file, over 64 KiB, or not an Ed25519 key of the kind wanted), `key_duplicate` (a key in two files), `keys_reload_drops_current`, `keys_reload_drops_audit_key` and `config_file_mismatch` (above), `reload_unavailable` (the server was not started from a config file), `config_unreadable` (the file cannot be read), or `admin_role_insufficient` (the token's role is below `admin`).
+
+### `admin tls reload`
+
+Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
+
+```console
+$ attenuo admin tls reload
+certificate (sha256): 5f1c...e2a0 -> 9b07...41cd
+valid from 2026-11-25T00:00:00Z until 2027-02-23T00:00:00Z
+chain: 2 certificate(s); new connections use it, open ones keep the old one
+```
+
+A refusal exits 1 with the server's code, and the certificate in force keeps serving: `tls_file_unreadable`, `tls_file_invalid`, `tls_key_mismatch`, `tls_certificate_expired` or `tls_certificate_not_yet_valid` ([TLS certificate reload](http-api.md#tls-certificate-reload)), `reload_unavailable` (the server has no `[server.tls]`), or `admin_role_insufficient` (the token's role is below `admin`).
 
 ### `token inspect <JWT>`
 
@@ -374,7 +489,7 @@ Show the most recent audit entries, oldest of them first. Filters keep only matc
 | `--before SEQ` | the head | Show the `-n` matching entries just below `SEQ` instead of the newest (the range `to=SEQ-1` of `GET /admin/audit`). To page back, pass the oldest `seq` shown. Not with `--follow`. |
 | `-f`, `--follow` | off | Keep polling for new matching entries. |
 | `--interval-ms` | 1000 | Polling interval with `--follow`. |
-| `--kind` | all | Record kind: `decision`, `tool_result`, `approval_request`, `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke` or `admin`. Repeatable, or comma-separated; any of them matches. |
+| `--kind` | all | Record kind: `decision`, `tool_result`, `approval_request`, `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin` or `search`. Repeatable, or comma-separated; any of them matches. |
 | `--decision` | all | `allow` or `deny`. It matches every kind whose record carries that decision: the `tool_result` record of an allowed call is `allow` too, so add `--kind decision` to get only decision records (for example to find the `id=` for `budget refund`). |
 | `--reason` | all | The record's `reason` (`policy_deny`, `lease_revoked`, ...). |
 | `--subject` | all | The originating user. |
@@ -404,11 +519,13 @@ Every line starts with the sequence number and the time. Decisions, token issuan
 #5    2026-10-24T08:45:18Z  DENY  github/create_issue  assistant for alice  reason=approval_required  id=b9ad...
 #6    2026-10-24T08:45:18Z  approval_request  github/create_issue  assistant for alice  decision=b9ad...  approval=1388... expires=2026-10-24T08:47:18Z  id=7a41...
 #7    2026-10-24T08:45:18Z  approval_grant  github/create_issue  assistant for alice  decision=b9ad...  approval=1388... outcome=grant by=operator  id=e966...
+#8    2026-10-24T08:45:19Z  search  github/authzen.search  assistant for alice  evaluated=4 permitted=3  id=c2e1...
 ```
 
 - `tool_result`: `decision=` is the call it answers, `label=` is `untrusted` or `trusted`, `size=` the bytes of the canonical result; ` error` follows when the upstream answered with a JSON-RPC error. The content is not stored.
 - `approval_request`: `decision=` is the gated decision, `expires=` when the approval stops being usable.
 - `approval_grant`: `outcome=` is `grant` or `decline`, `by=` is `user` or `operator`.
+- `search`: one AuthZEN action search. `evaluated=` is how many candidate tools it evaluated, `permitted=` how many it returned. It is not a decision.
 - `exchange`, `root_token`, `lease_renew`, `lease_revoke` and `admin` records already name themselves in `server/tool` (`attenuo/token.exchange`, `attenuo/admin.lease.revoke`, ...) and print as before. `audit show` prints the same first line.
 
 ### `audit show <SEQ>` / `audit show --id <UUID>`
@@ -425,12 +542,16 @@ Walk the whole hash chain and verify the signed checkpoints against the server's
 
 With `--file` it verifies an export offline instead and needs no admin token. The check is strict: it exits 2 unless every entry in the file is inside the range its header declares, the file covers that whole range, and every entry is covered by a valid checkpoint in the file.
 
+Give `--file` more than once, oldest file first, to check the archives of earlier prunes and the retained export as one log: `attenuo audit verify --file archive-1.jsonl --file archive-2.jsonl --file retained.jsonl`. Each file is verified strictly on its own, then each pair of neighbours must link: the seqs are contiguous, the later file's first `prev_hash` is the earlier file's last entry hash, the earlier file ends at a checkpoint at its last seq that signs that hash, and an anchor in the later file's header, if present, names the earlier file's end (the hash link is what binds the files; the anchor is checked when it is there). A pair that does not link is printed as `files do NOT link: <earlier> then <later>: <reason>`, and a changed entry in any file is reported at its seq in that file's block. The command exits 0 only when every file verifies and every pair links.
+
+The set is not required to start at genesis. When every file verifies and every pair links, the command prints where the set starts: `files link: N files hold seq F..L as one log, from genesis` (the first file starts at seq 1), `..., starting right after the prune through seq X (the archives before it are not among the files)` (the first file starts at its header's anchor), or `..., starting at seq F, not at genesis: entries before it are not covered` (a partial `audit export` with no anchor). To check the whole log, the first file must be the first archive and the line must say `from genesis`. With `--json` a single file prints its report as before; several print `{ok, from_genesis, from_anchor, first_seq, last_seq, files, links}`, where each item of `files` is that file's report with its `file` path, and `links` lists each pair that does not link (`earlier`, `later`, `reason`).
+
 | Option | Meaning |
 | --- | --- |
-| `--file <PATH>` | An export from `audit export` (JSON Lines, or the object of `audit export --format json`, format `attenuo-audit-export-v2`; older `v1` exports are refused). Re-hashes every entry, checks the links, verifies each checkpoint signature and its head hash. Fails a file that is shorter than the range in its header, one that holds entries outside it, and one with entries after its last valid checkpoint. A filtered export (`audit export --kind`, `--chain-id`, `--tool` or `--decision`) is refused with an error: its chain has gaps, so nothing shows it is complete. |
-| `--jwks <PATH>` | JWKS file with the issuer keys (what `/.well-known/jwks.json` returns). Without it, the JWKS is fetched from `--server`. Only with `--file`. |
-| `--checkpoints <PATH>` | Checkpoints shipped off the host by `[audit.sink]`: the file sink's JSON Lines, webhook bodies one per line, or bare checkpoint lines. Each one inside the export's range must equal the export's checkpoint at that `seq` and match the entry hash there; a checkpoint signed again after it was shipped, or deleted, is a mismatch (exit 2). Two different shipped checkpoints for one `seq` and shipped copies that do not verify against the JWKS are reported too. The Python SDK (`attenuo.audit.cross_check`) and the TypeScript SDK (`crossCheck`) report the same findings. With `--json` the report gains a `shipped` object (`in_range`, `matched`, `beyond_range`, `mismatches`) and the top-level `ok` covers both checks. Only with `--file`. |
-| `--allow-unsigned-tail` | Accept entries after the file's last valid checkpoint, which only the hash chain covers: an export taken while the log was ahead of its newest checkpoint. They are still reported (`unsigned_tail`). Entries outside the header's range fail either way. Only with `--file`. |
+| `--file <PATH>` | Repeatable. An export from `audit export` or an archive from `audit prune` (JSON Lines, or the object of `audit export --format json`, format `attenuo-audit-export-v2`; older `v1` exports are refused). Re-hashes every entry, checks the links, verifies each checkpoint signature and its head hash. Fails a file that is shorter than the range in its header, one that holds entries outside it, and one with entries after its last valid checkpoint. A filtered export (`audit export --kind`, `--chain-id`, `--tool` or `--decision`) is refused with an error: its chain has gaps, so nothing shows it is complete. |
+| `--jwks <PATH>` | JWKS file with the issuer keys (what `/.well-known/jwks.json` returns). Without it, the JWKS is fetched from `--server`, and the check then only shows that the files are consistent with the keys the server publishes: someone who holds the host and its key can sign a rewritten log. Pass keys you saved yourself (a copy of the JWKS taken when the server was set up) for a stronger check, and use `--checkpoints`. Without `--jwks` and with no server to reach, the command fails with an error that names the server and says to pass `--jwks`. Only with `--file`. |
+| `--checkpoints <PATH>` | Checkpoints shipped off the host by `[audit.sink]`: the file sink's JSON Lines, webhook bodies one per line, or bare checkpoint lines. Each one inside the export's range must equal the export's checkpoint at that `seq` and match the entry hash there; a checkpoint signed again after it was shipped, or deleted, is a mismatch (exit 2). Two different shipped checkpoints for one `seq` and shipped copies that do not verify against the JWKS are reported too. The Python SDK (`attenuo.audit.cross_check`) and the TypeScript SDK (`crossCheck`) report the same findings, for the shipped anchors below too. Shipped checkpoints below the export's range (pruned, or in an earlier archive) are counted as `below_range` and not compared. The lines of a prune's anchor (`format` `attenuo-shipped-anchor-v1`, shipped by the same sink, `[audit.retention]`) are checked as well: each must verify against the JWKS and agree with its envelope; the anchor of the boundary right before the export's first entry must equal the anchor in the export's header (an export whose header anchor is not in the shipped file fails); and an anchor whose prune record is inside the export but whose boundary is at or past the export's start means the log was rewound to before that prune (a restored backup), reported as `REWOUND`. Anchors whose prune record lies past the export's end (an archive taken before that prune) are counted and not checked, unless their boundary lies inside the export's range: an export that holds entries a later shipped prune removed, without that prune's record, was taken before that prune or comes from a log rewound to before it, and fails with a line naming the shipped prune (check an export taken now). Shipped checkpoints above the export's end are counted and printed as `note: N shipped checkpoints are newer than this export`: for the retained export or the last file of a set, that note means the file is cut short or the log is shorter than what was shipped. An older CLI or SDK fails on a shipped file that holds an anchor line, so upgrade them before the first prune. With `--json` the report gains a `shipped` object (`in_range`, `matched`, `beyond_range`, `below_range`, `mismatches`) and a `shipped_anchors` object (`shipped`, `checked`, `matched`, `beyond_range`, `mismatches`), and the top-level `ok` covers all three checks. With several files each one is checked against the shipped file. Only with `--file`. |
+| `--allow-unsigned-tail` | Accept entries after the file's last valid checkpoint, which only the hash chain covers: an export taken while the log was ahead of its newest checkpoint. They are still reported (`unsigned_tail`). Entries outside the header's range fail either way. With several files it applies to the last one only. Only with `--file`. |
 
 To get an export that passes without the flag, sign the head first (`GET /admin/audit/checkpoint`) and export up to it, or export up to an existing checkpoint with `audit export --to`.
 
@@ -440,16 +561,97 @@ Write entries and the checkpoints inside the range. Needs the admin token.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--from` | 1 | First sequence number. |
+| `--from` | the first entry | First sequence number: 1, or after a prune (`[audit.retention]`) one above its boundary, and the export then carries the signed anchor in its header. A `--from` or `--to` at or below the boundary is refused (410 `audit_pruned`). |
 | `--to` | the head | Last sequence number, inclusive. |
 | `--format` | `jsonl` | `jsonl` streams one object per line (header, entries, checkpoints). `json` writes one object `{header, entries, checkpoints}`. |
-| `--out` | stdout | Write to this file. |
-| `--kind` | all | Keep only records of this kind: `decision`, `tool_result`, `approval_request`, `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke` or `admin`. |
+| `--out` | stdout | Write to this file. A new file or an existing regular file is written to a temporary file next to it (`.<name>.partial-<pid>-<random>`), flushed to disk, and renamed to `--out` only when the server's body ended cleanly; an export the server cut short (a prune that committed while it streamed) exits 1 and leaves the old file as it was. A replaced file keeps its mode, but its owner becomes the user running the command. When `--out` is a symlink, a FIFO, a device or any other file that is not regular, or its directory is under `/dev` or `/proc` (`/dev/stdout`, `/dev/fd/N`, process substitution), the export is written to it directly, as before; a cut-short export then exits 1 with the partial text already written. |
+| `--kind` | all | Keep only records of this kind: `decision`, `tool_result`, `approval_request`, `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin` or `search`. |
 | `--chain-id` | all | Keep only records of this delegation chain (the `chain_id` field: the lease id of the chain's first hop). |
 | `--tool` | all | Keep only records for this tool, as on `audit tail`: an MCP tool name, or one of attenuo's own (`token.root`, `token.exchange`, `lease.renew`, `admin.*`). Exact match. |
 | `--decision` | all | Keep only records with this decision: `allow` or `deny`. |
 
 The filters combine, and apply inside `--from`/`--to`. A refused exchange or renewal is kind `decision`, not `exchange` or `lease_renew`, so `--kind` alone mixes it with every tool-call decision; `audit export --tool token.exchange --decision deny` (or `--tool lease.renew`) exports just those. A filtered export has a `filter` member in its header naming the filters it was taken with (`{"decision":"deny","tool":"token.exchange"}`) and cannot be verified with `audit verify --file` (its hash chain has gaps by construction): verify an unfiltered export, then filter. The same filters are `?kind=`, `?chain_id=`, `?tool=` and `?decision=` on `GET /admin/audit/export`; an unknown kind or decision, more than one kind, or an empty value is a 400.
+
+### `audit prune`
+
+Prune the start of the audit log through a checkpoint, after archiving it. The server must set `[audit.retention] prune = "manual"` or `"auto"` (otherwise the plan is refused with `prune_disabled`). Needs the admin token.
+
+```sh
+attenuo audit prune --before 2026-08-01T00:00:00Z --archive /mnt/archive/attenuo-0001.jsonl
+attenuo audit prune --through 1000000 --archive ./a.jsonl --jwks jwks.json
+attenuo audit prune --before 2026-08-01T00:00:00Z --dry-run
+```
+
+The command runs these steps, and stops at the first that fails:
+
+1. Plan: `GET /admin/audit/prune/plan?before=` (or `?through=`). The server answers the largest boundary its guards allow at or below the request. With `--dry-run` the plan is printed and the command stops. With `prune = "auto"` the printed plan also names the automatic prune's settings (and its `archive_dir`, if any) and its last run. When nothing can be pruned, the plan and the guard that limited it are printed and the command exits 2.
+2. Export `from..=through` to a temporary file next to `--archive` (`.<name>.partial-<pid>-<random>`), created with mode 0600 on Unix and flushed to disk. An `--archive` that exists is refused before anything is exported. The plan must name the checkpoint's hash; a plan without it is an error.
+3. Verify the file strictly with the issuer keys (`--jwks`, else `/.well-known/jwks.json` from `--server`), as `audit verify --file` does, and check that it is the plan's range, that it starts where the log now starts, that its last entry is the one the plan's checkpoint signs, and, when it does not start at seq 1, that its header anchor is the server's newest anchor. A file that does not pass is removed, and the command exits 2.
+4. Move the file to `--archive` (with a hard link, so a file that appeared meanwhile is never overwritten; where hard links are not supported, with `renameat2(RENAME_NOREPLACE)` on Linux or `renameatx_np(RENAME_EXCL)` on macOS, and on other systems the command stops with an error and keeps the verified temporary file), sync the directory (a directory that cannot be synced stops the command before the request), and take the SHA-256 of its bytes. The archive keeps mode 0600.
+5. `POST /admin/audit/prune {"through": B, "archive_sha256": "<digest>", "from": F, "through_hash": "<hash>"}`, with the archive's first seq and its last entry hash. The server refuses (`prune_archive_mismatch`) unless `from` is the first retained seq and `through_hash` is the entry hash at `B`, so a prune can never remove entries that are not in the archive. It signs the digest into the prune anchor.
+6. Check the anchor the server answers against the archive: its signature against the keys, `through_seq` and `through_hash` against the archive's last entry, `archive_sha256` against the digest, and `previous_through_seq` against the archive's header anchor (or null for an archive from seq 1). A mismatch prints `PRUNE COMMITTED, BUT THE ANCHOR DOES NOT MATCH THE ARCHIVE` with each problem and exits 2: the prune was committed, so keep the archive and the server's answer and check the log.
+7. Print the prune record's seq, the anchor (boundary and hash, prune record hash, previous boundary, digest, time and key), the checkpoints before and after, whether the sink has delivered the anchor, and that the rows are being deleted in the background.
+
+Nothing on the server changes before step 5, so a failure or a crash at any earlier step leaves the log as it was (at most a `.partial-` file is left behind, which you can delete). If step 5 fails or is refused, the archive is kept and the command says how to repeat: `attenuo audit prune --archive <PATH> --reuse-archive` verifies the file again and sends the same request (after `prune_conflict`, `prune_archive_mismatch` or `audit_pruned` it says the same request would be refused again instead). Before sending, `--reuse-archive` reads the server's newest anchor (`GET /admin/audit/anchors?limit=1`) and applies the checks of step 3 to it: the archive must start right after that anchor (or at seq 1 when there is none), and its header anchor must be that anchor. An archive the log has already been pruned past is refused with nothing sent. When the newest anchor is the archive's own prune (a repeat after a success the command did not see), its `through_hash` and `archive_sha256` must be the archive's, and the request is sent again: the server answers the same anchor with `already pruned` and writes nothing.
+
+| Option | Meaning |
+| --- | --- |
+| `--before <TIME>` | Prune entries older than this RFC 3339 time, up to the newest checkpoint that is. Not with `--through`. |
+| `--through <SEQ>` | Prune at most through this seq; the boundary is the newest checkpoint the guards allow at or below it. With `--reuse-archive`, it must equal the archive's last seq. |
+| `--archive <PATH>` | Where to write the archive, with mode 0600 on Unix. Refused if the file exists. Required unless `--dry-run`. Keep it off the host: after the prune it is the only copy of those entries. |
+| `--jwks <PATH>` | JWKS file with the issuer keys to verify the archive with. Without it, the JWKS is fetched from `--server`, which only shows that the archive is consistent with the keys the server publishes. |
+| `--dry-run` | Print the plan and stop. Exports and changes nothing. |
+| `--reuse-archive` | `--archive` already exists from an earlier run whose request failed: verify it again, check that it starts where the log now starts, take its digest and send the prune for its last seq. Skips the plan. Not with `--before` or `--dry-run`. |
+
+A refusal prints `prune refused: <code>: <detail>` and exits 2. The codes are `prune_disabled`, `prune_not_at_checkpoint`, `prune_too_recent`, `prune_live_run`, `sink_behind`, `prune_in_progress`, `prune_conflict` (the same boundary was pruned with another digest), `prune_archive_mismatch` (the archive does not start at the log's first retained entry, or does not end at the entry hash at the boundary) and `audit_pruned` (the boundary is below the log's start). Any other failure exits 1, as text on stderr.
+
+With `--json` every answer is one object on stdout with `ok`:
+
+- success: `{ok: true, plan, archive: {path, sha256, entries, from, through}, prune}`, where `prune` is the server's answer `{prune_seq, pruned_through, anchor, checkpoint_before, checkpoint_after, deleting, shipped, already}` (`plan` is null with `--reuse-archive`);
+- `--dry-run`: `{ok: true, plan}`; nothing can be pruned: `{ok: false, plan}`;
+- a refusal: `{ok: false, refused: {code, detail}}`;
+- an archive that does not verify or does not fit: `{ok: false, archive_problems: [...]}` (with `plan` when there was one);
+- a committed prune whose anchor does not match: `{ok: false, committed: true, anchor_problems: [...], archive, prune}`.
+
+The database file does not shrink after a prune: SQLite reuses the freed pages for new entries. To make it smaller, stop the server and run [`audit compact`](#audit-compact---db-path). See [Bounding the audit log](../guides/deploying.md#bounding-the-audit-log).
+
+### `audit compact --db <PATH>`
+
+```sh
+attenuo audit compact --db /var/lib/attenuo/attenuo.sqlite --dry-run
+attenuo audit compact --db /var/lib/attenuo/attenuo.sqlite
+```
+
+Shrink the server's SQLite file after a prune. Offline: stop the server first and take a backup. It works on the file named by `--db` (the server's `[audit] sqlite_path`), talks to no server and needs no token. Use the same attenuo version as the server.
+
+The steps:
+
+1. Refuse a file on a network filesystem. It always refuses one, even when the server's config sets `[audit] allow_network_filesystem = true`. When the filesystem type cannot be read (the probe fails, or the platform is not Linux, Android, macOS or iOS), it goes ahead, as the server does.
+2. Take the server's lock file (`<PATH>.lock`) and SQLite's exclusive lock on the file, waiting at most 2 seconds. Either one held elsewhere is a refusal: `the database is in use; stop the server first`. A running server holds the lock file even when idle. In WAL mode any other connection that has read the file holds a SQLite lock until it closes, so a `sqlite3` shell with the file open is seen too. Not seen: a connection that was opened but has read nothing yet, and a connection opened with SQLite's `nolock=1` or `immutable=1`, which take no locks at all.
+3. Refuse a file that is not in WAL mode. The server always leaves its file in WAL mode, and the lock check of step 2 relies on it.
+4. Check the file: `PRAGMA integrity_check` must answer `ok`, the schema version must be the one this attenuo reads (nothing is migrated here), the hash chain must verify (walked from the newest anchor without keys, as the server's unsigned verify does), and no table may be one whose rowids `VACUUM` could change or that hides every name of its rowid. Record the size, the free pages, `application_id`, `auto_vacuum`, `encoding`, `journal_mode`, the page size, the entry count, the chain head, the prune marker, the newest anchor and a SHA-256 of every row of every table (with its rowid) and of the schema.
+5. Check the free space. `VACUUM` writes a copy of the live data (the file less its free pages) in SQLite's temporary directory (`SQLITE_TMPDIR`, else `TMPDIR`, else `/var/tmp`, `/usr/tmp` or `/tmp`) and again into the WAL next to the file. Each needs that much plus 2% and 16 MiB, twice that when both are on one filesystem.
+6. With `--dry-run`, print what would be freed and stop.
+7. Run `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`, which must copy every WAL frame into the file, so the size on disk drops.
+8. Check again: everything recorded in step 4, except the size and the free pages, must be the same.
+
+| Flag | Meaning |
+|---|---|
+| `--db <PATH>` | Required. The database file. It is never created. |
+| `--dry-run` | Steps 1 to 6 only. |
+
+"Changes nothing" (a dry run, a refusal) is about the database file and its `-wal` file: they keep every byte. The lock file `<PATH>.lock` may be created, and this command's pid written into it, as the server does when it starts.
+
+It prints the size before and after, the bytes given back, the entry count and the head seq, and the free space it asked for. A dry run prints `would return: at least N bytes (the free pages)`, plus the size of the `-wal` file, which a real run also empties. With `--json`: `{ok: true, dry_run, path, size_before, size_after, wal_bytes_before, bytes_returned, free_bytes_before, free_bytes_after, entries, head_seq, head_hash, pruned_through, schema_version, space}`, sizes in bytes (`size_before` and `size_after` count the database file and its `-wal`), `free_bytes_after` null for a dry run.
+
+Exit status:
+
+- 0 on success.
+- 2 on a refusal, printed as `compact refused: <code>: <detail>` on stderr (with `--json`, `{ok: false, refused: {code, detail}}` on stdout). The database and its WAL were not changed. The codes are `in_use`, `network_filesystem`, `not_wal`, `integrity`, `schema_version`, `not_attenuo`, `rowid_unsafe`, `chain_broken` and `disk_space`.
+- 3 when `VACUUM` rewrote the file and then the check failed: either something differs, printed as `COMPACTED, BUT THE CHECK AFTER VACUUM FAILED:` and the differences (`{ok: false, post_check_failed: [...]}`), or a step after `VACUUM` failed, so the file could not be checked, printed as `COMPACTED, BUT THE FILE COULD NOT BE CHECKED: ...` (`{ok: false, unverified: "..."}`). Do not start the server on the file; restore the backup.
+- 1 on any other error, such as a missing file. These happen before `VACUUM` commits; if `VACUUM` itself fails, SQLite rolls it back.
+
+It writes no audit entry: it changes no row, and the server is not running to write one. The archive, the checkpoints and the anchors are not affected.
 
 ### `policy reload`
 
@@ -549,7 +751,7 @@ Ask the decision endpoint whether the token's chain may make a call, without mak
 
 ### `authzen search`
 
-List the tools of one MCP upstream that the token's chain may call with these arguments, without calling them: AuthZEN action search, `POST /access/v1/search/action` ([AuthZEN conformance](authzen.md#action-search)). The candidates are the tools the server's `[policy] catalog` lists for the upstream that the token's capabilities name. A search writes no audit record, charges no run limit and takes no approval, so an approval-gated tool is never listed.
+List the tools of one MCP upstream that the token's chain may call with these arguments, without calling them: AuthZEN action search, `POST /access/v1/search/action` ([AuthZEN conformance](authzen.md#action-search)). The candidates are the tools the server's `[policy] catalog` lists for the upstream that the token's capabilities name. A search writes one `search` audit record, charges no run limit and takes no approval, so an approval-gated tool is never listed.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -589,8 +791,62 @@ What the bridge does with each message:
 - `initialize` is sent to the child once. A later `initialize` gets the child's first answer, with its own id, and is not sent on. Only the first `notifications/initialized` reaches the child.
 - The child's notifications (progress, log messages) are dropped. Its requests (sampling, elicitation, roots, ping) are answered at once with JSON-RPC `-32601`. A line that is not a JSON-RPC message is dropped. On exit the bridge prints how many of each it dropped.
 
-The child's arguments and environment are never printed; error messages name only the program. Exit status: 0 after SIGINT or SIGTERM; 1 when the child cannot be started, or exits or closes its stdout (the bridge does not restart it), or `--listen` is refused or in use. On the way out the bridge closes the child's stdin, waits up to 2 seconds for it to exit, then kills it. Processes the child started are not killed: one that does not exit when its stdin closes outlives the bridge (SR-135).
+The child's arguments and environment are never printed; error messages name only the program. Exit status: 0 after SIGINT, SIGTERM, SIGHUP or SIGQUIT; 1 when the child cannot be started, or exits or closes its stdout (the bridge does not restart it), or `--listen` is refused or in use. On the way out the bridge closes the child's stdin, waits up to 2 seconds for it to exit, then kills it. Then the processes the child started are stopped too: the child runs in a process group of its own, and what is left of the group gets SIGTERM, up to 2 seconds, then SIGKILL (SR-135). A process that left the group is not reached. Stopping can so take up to about 4 seconds. The child is not in the terminal's foreground group, so it cannot read from the terminal. On Windows only the child is killed.
 
 ```sh
 attenuo stdio-bridge --listen 127.0.0.1:3001 -- npx -y @modelcontextprotocol/server-filesystem /srv/docs
 ```
+
+### `connect --upstream NAME`
+
+A STDIO front for desktop MCP clients (Claude Desktop, Claude Code, Cursor), which start a local MCP server as a command and talk to it over STDIO. The client starts `attenuo connect` in place of the MCP server. It reads MCP messages from stdin, one JSON-RPC message per line, sends each one to the proxy at `<--server>/mcp/<NAME>` as a Streamable HTTP `POST` with a fresh delegation token as the bearer, and writes what comes back to stdout, one message per line. It decides nothing and adds no authority: it sends the token it was given, and only to `--server`. The guide, with the configuration for each client, is [Desktop clients](../guides/integrating-mcp-clients.md#desktop-clients-claude-desktop-claude-code-cursor).
+
+```sh
+attenuo --server http://127.0.0.1:8080 connect --upstream github --token-command '/usr/local/bin/get-attenuo-token alice'
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--upstream NAME` | | The upstream name, as mounted at `/mcp/NAME`. Required. |
+| `--token-command CMD` | | A program and its arguments, as one string, that prints a delegation token on the first line of its stdout. See below. |
+| `--token-file PATH` | | Read the token from the first line of this file, and read it again whenever a new token is needed. Something else keeps the file fresh. |
+| `--token-command-timeout SECS` | `60` | How long the token command may run (1 to 600). Past it, it is killed and counts as failed. Only with `--token-command`. |
+| `--timeout SECS` | `300` | How long one request may take, its answer included, also a streamed one (1 to 86400). Past it the client gets a JSON-RPC error with the request's id. |
+| `--max-message-bytes BYTES` | `16777216` (16 MiB) | Largest single message: a line from stdin, a JSON answer, or one event of a streamed answer. |
+| `--max-stream-bytes BYTES` | `67108864` (64 MiB) | Most bytes read from the streamed (SSE) answer to one request, all its events together. |
+| `--max-in-flight N` | `64` | Most requests waiting for an answer at once (1 to 4096). A request over the limit gets a JSON-RPC error at once and is not sent. |
+
+**The token.** It comes from exactly one place: `--token-command`, `--token-file`, or, with neither, the `ATTENUO_TOKEN` environment variable. `--token-command` and `--token-file` cannot be given together.
+
+- `--token-command` is split into words the way a shell splits a command line: spaces separate words, `'...'` keeps its text as it is, `"..."` keeps its text except that `\"`, `\\`, `\$` and a backslash before a backtick stand for the character, and a backslash outside quotes keeps the next character. No shell runs it, so there are no variables, globs, pipes or redirections. For those, give a script, or `sh -c '...'`. A first word of the form `NAME=value` (a shell habit) is refused, since no shell would read it: use `env NAME=value CMD ...`, a wrapper script, or the client's `env` setting. On Windows, the backslash is an escape here too, so write paths with forward slashes (`C:/Tools/get-token.exe`) or put them in single quotes. The command runs at start and again whenever a new token is needed. It gets this process's environment, an empty stdin (stdin carries MCP), and its stderr goes to this process's stderr. Exit status other than 0, a timeout, or an empty first line is a failure. On Unix it runs in a process group of its own, and on a timeout the whole group is killed, so a process it started does not stay behind.
+- `ATTENUO_TOKEN` is used as it is and never replaced. When it expires, the connector says so once on stderr and answers every request with a JSON-RPC error without sending it.
+- A token that has already expired at start, or expires within 5 seconds, is refused (exit 1), from every source.
+- A token must be visible ASCII and at most 16 KiB. A token bound to a DPoP key (`cnf.jkt`) gets a warning: the connector sends no DPoP proofs, so the proxy refuses it.
+
+**Keeping the token fresh.** The connector reads the token's `exp` without checking the signature. It gets a new token when two thirds of the token's lifetime have passed (and never sooner than a second after the last one), and at once when the proxy answers 401. The request that got the 401 is then sent once more with the new token, and only once; a second 401 is passed to the client. A token whose `exp` cannot be read (not an attenuo token) is replaced only on a 401. Only one fetch runs at a time. A fetch fails when the command or the file fails, and also when it gives the same token again, or a token that has expired or expires within 5 seconds. After a failure the next fetch waits 1, 2, 4, ... seconds, at most 30, and the count starts again only after a fetch that works. Requests that need a new token while a fetch runs wait for it and use its token. When it failed, or the pause after the last failure has not passed, they get that failure without a new fetch, so an interactive helper is not started once per request.
+
+**Renewing the lease.** In the background, `POST /token/renew` with the current token: once when a token is new, then at a third of the `expires_in` the answer gives, at most once a second. The server's renewal repairs the token's own lease when it has lapsed, so `lease_expired` comes only from an ancestor's lease, and `lease_unknown` from a lease the server does not know. Either one, or a 401, gets a new token (with a new lease) from `--token-command` or `--token-file`, after 1, 2, 4, ... seconds. With `ATTENUO_TOKEN`, renewal stops instead. Any other failure is tried again after 1, 2, 4, ... seconds, at most 30. A new token does not reset that pause; a renewal that works does.
+
+**A revoked lease.** `lease_revoked` is final, wherever it is seen: the answer to a renewal, a 401 or a JSON-RPC error to a request (`error.data.reason`), or the listen stream. The connector fetches no new token from then on, not even on a 401, and sends nothing more. The request that saw it gets the proxy's answer. Every other request in flight gets a JSON-RPC error `-32603` with `error.data.reason` `lease_revoked`. stderr says so in one line, and the connector exits with status 3, so that the client shows the server as stopped instead of one that fails every call. Restart it with a new token to start again.
+
+What happens to each line from stdin:
+
+- A request is sent with `Accept: application/json, text/event-stream`, `Content-Type: application/json`, the bearer, and, after `initialize`, the `Mcp-Session-Id` the proxy returned and the negotiated `Mcp-Protocol-Version`. Requests may be in flight together. `initialize` and notifications are sent in the order they are read, and the next line is read when they are done.
+- A JSON answer is written as one line. An SSE answer is written one message per line, in order, the upstream's notifications and requests in it too, up to the answer to the request. `202` with no body writes nothing for a notification.
+- A notification or a response from the client is never answered on stdout. When the proxy refuses one (a bad token, a lost session, a `4xx` with a JSON-RPC error), stderr says so and nothing is written. Requests and notifications from the server in the same answer are still written.
+- `notifications/cancelled` stops the local work for the request it names and frees its place under `--max-in-flight`. That request gets no answer. The notification is sent to the proxy too.
+- A request whose id is the id of a request still in flight gets `-32600`.
+- The proxy's own JSON-RPC errors (a denial, `-32003`, or `-32001` on a bad token) are passed on as they came. When one has `"id": null`, because the proxy refused the request before it read it, the request's id is put in, so that the client can match it.
+- A request that cannot be answered gets a JSON-RPC error `-32603` with its id, a message that starts with `attenuo connect:`, and `error.data.reason`: `unreachable`, `timeout` or `transport` (the network), `http_status` (an HTTP error without a JSON-RPC body), `redirect`, `not_jsonrpc`, `no_answer` (`202` for a request), `too_large`, `no_token`, `too_many_in_flight`, or `session_ended`. A notification or response that cannot be delivered is only logged.
+- A line that is not JSON gets `-32700` with `"id": null`. A JSON array (a batch) gets `-32600` with `"id": null`: MCP 2025-06-18 removed batching. A line over `--max-message-bytes` gets `-32600` with `"id": null`. An empty line is skipped.
+- A `404` to a request that carried the session id means the proxy no longer knows the session (it ended, or the proxy restarted). A desktop client does not send `initialize` again to a process that is still running, so the connector does it: it keeps the client's `initialize` and `notifications/initialized`, sends them again once to open a new session (the answer is not written to stdout), sends the request once more, and opens the listen stream again on the new session. stderr says so in one line. When the new session cannot be opened, that request gets `-32603` with `session_ended`, and the next request tries again; there is no loop. When the request gets a `404` on the new session too, the client gets the proxy's error.
+- No redirect is followed. A `3xx` answer is a JSON-RPC error, and nothing is sent to its `Location`.
+- `--tls-ca-cert`, `--tls-client-cert` and `--tls-client-key` ([global options](#global-options)) apply to every request it sends to `--server`. A desktop client that starts it passes them in its arguments or its `env` setting.
+
+**The listen stream.** After `notifications/initialized` is accepted, the connector opens `GET` on the endpoint for messages from the server. Its headers must come within 30 seconds; the stream itself may then stay quiet for as long as it likes. A `405` (the upstream has none) ends it quietly. A `404` ends it until the next request opens a new session. The requests and notifications it carries are written to stdout; responses on it (the proxy's end-of-stream error) are not, since they answer nothing the client sent. When it ends it is opened again after 1, 2, 4, ... seconds (at most 30), with `Last-Event-ID` when the stream gave event ids.
+
+**The end.** At end of stdin, or on SIGINT, SIGTERM, SIGHUP or SIGQUIT, the connector stops reading, gives the requests in flight 5 seconds to finish, sends `DELETE` with the session id, and exits 0. A signal is seen even while a line is being handled (an `initialize` that waits, a write to stdout that waits). When the last lines cannot be written within a second, because the client does not read stdout, the connector exits without them. Exit status 3 after `lease_revoked` (see above). Exit status 1 when no token can be had at start (the token command fails, the file is missing or empty, `ATTENUO_TOKEN` is unset, the token has expired), or `--server`, `--upstream` or `--token-command` is not valid. That happens before stdin is read and nothing is written to stdout. `--server` must be an `http://` or `https://` URL without a user name, password, query or fragment. With `http://` to a host that is not loopback, stderr gets a warning at start: the token then travels in cleartext for as long as the connector runs. `--admin-token-stdin` cannot be used with `connect`, since stdin carries MCP.
+
+**What is logged.** stdout carries MCP messages only. On stderr: where it forwards to, each new token's source and how long it lives, failures of renewals and of token fetches, requests that got no answer (by method), notifications and responses that could not be delivered, a lost session and the new one, a revoked lease, and how many requests were dropped at the end. The token, the token command's arguments and the content of messages are never logged; the token command is named by its program only. Strings from the server's error bodies are logged with control characters escaped.
+
+Tested in `crates/attenuo-cli/tests/connect.rs`, which runs the binary in front of a real attenuo server (configured by `attenuo init`) and a fake MCP server, in front of a canned HTTP server for answers the proxy rarely gives, and in front of a fake upstream that forgets its sessions. The tests cover the handshake, allowed and denied calls, concurrent requests, JSON and SSE answers, the listen stream's first opening and a `405`, a refused token replaced from `--token-command` and from `--token-file`, a token command that fails at start, one that times out (its child is gone too) and one that starts with `NAME=value`, an expired token at start from each source, a command that keeps giving expired tokens (tried after 1, 2, 4 s, not in a loop), an unchanged token file with a `lease_unknown` renewal (no loop), five refused requests sharing one failing fetch, renewal (counted in the audit log), a revoked lease seen by the renewal, by a request and with another request in flight (exit 3, no new token), a lost session opened again (and the listen stream with it), a new session that cannot be opened, a cancelled request, notifications and responses that the proxy refuses (nothing on stdout), the `http_status`, `redirect`, `no_answer`, `too_large` and `too_many_in_flight` errors, the cleartext warning, and the end at end of stdin, on SIGTERM, and on SIGTERM while stdout is not read. Not run by the tests: SIGINT, the `unreachable`, `timeout`, `transport` and `not_jsonrpc` errors, `lease_revoked` on the listen stream, and Windows. The token schedule, the checks on a fetched token, the sorting of renewal answers and the arithmetic on an unverified `exp` are unit tests in `src/connect.rs`.

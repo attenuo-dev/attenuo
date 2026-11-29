@@ -225,10 +225,16 @@ pub struct TokenSection {
     /// this says.
     #[serde(default)]
     pub dpop: DpopMode,
-    /// How far a DPoP proof's `iat` may be from the server's clock, either way, in seconds.
-    /// Default 300.
+    /// How far a DPoP proof's `iat` may be behind the server's clock, in seconds. Default 300.
     #[serde(default = "default_dpop_max_age")]
     pub dpop_max_age_seconds: u64,
+    /// How far a DPoP proof's `iat` may be ahead of the server's clock (a client clock that
+    /// runs fast), in seconds: 0 to `dpop_max_age_seconds`. Unset: 10, or
+    /// `dpop_max_age_seconds` when that is smaller ([`TokenSection::dpop_future_skew`]). Also
+    /// sets how long proofs are refused after a quick restart ([`crate::dpop`], "Restart
+    /// fence").
+    #[serde(default)]
+    pub dpop_future_skew_seconds: Option<u64>,
     /// Most DPoP proofs remembered for replay detection (each until its `iat` plus
     /// `dpop_max_age_seconds`). When full of live proofs, new ones get 503. Default 1000000.
     #[serde(default = "default_dpop_replay_capacity")]
@@ -248,10 +254,20 @@ pub struct TokenSection {
     /// 60, the default `clock_skew_seconds` of `[[idps]]` and `[[actor_trust]]`; at most 600.
     #[serde(default = "default_clock_skew")]
     pub client_assertion_clock_skew_seconds: u64,
+    /// Certificate-bound access tokens (RFC 8705 §3): bind a token that `POST /token` issues to
+    /// an agent that authenticated with its TLS client certificate to that certificate
+    /// (`cnf.x5t#S256`). Default `false`. Needs `[server.tls] client_certificates =
+    /// "optional"` or `[server.forwarded_client_cert]`, and does not go with `dpop =
+    /// "required"`. Tokens already bound to a certificate need it whatever this says. See
+    /// `crate::cert_binding`.
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: bool,
 }
 
 /// Default for `[token] dpop_max_age_seconds`.
 pub const DEFAULT_DPOP_MAX_AGE_SECONDS: u64 = 300;
+/// Default for `[token] dpop_future_skew_seconds`.
+pub const DEFAULT_DPOP_FUTURE_SKEW_SECONDS: u64 = 10;
 /// Default for `[token] dpop_replay_capacity`.
 pub const DEFAULT_DPOP_REPLAY_CAPACITY: usize = 1_000_000;
 
@@ -277,26 +293,75 @@ impl Default for TokenSection {
             actor_auth: ActorAuth::default(),
             dpop: DpopMode::default(),
             dpop_max_age_seconds: DEFAULT_DPOP_MAX_AGE_SECONDS,
+            dpop_future_skew_seconds: None,
             dpop_replay_capacity: DEFAULT_DPOP_REPLAY_CAPACITY,
             dpop_nonce: DpopNonceMode::default(),
             client_assertion_max_lifetime_seconds: DEFAULT_CLIENT_ASSERTION_MAX_LIFETIME_SECONDS,
             client_assertion_clock_skew_seconds: default_clock_skew(),
+            tls_client_certificate_bound_access_tokens: false,
         }
     }
 }
 
 impl TokenSection {
+    /// `dpop_future_skew_seconds` as applied: the value set, else 10 or
+    /// `dpop_max_age_seconds` when that is smaller.
+    pub fn dpop_future_skew(&self) -> u64 {
+        self.dpop_future_skew_seconds
+            .unwrap_or_else(|| DEFAULT_DPOP_FUTURE_SKEW_SECONDS.min(self.dpop_max_age_seconds))
+    }
+
     /// Startup check of the DPoP settings.
     ///
     /// # Errors
     ///
-    /// When `dpop_max_age_seconds` is outside 1..=3600 or `dpop_replay_capacity` is 0.
+    /// When `dpop_max_age_seconds` is outside 1..=3600, `dpop_future_skew_seconds` is above
+    /// `dpop_max_age_seconds`, or `dpop_replay_capacity` is 0.
     pub fn check_dpop(&self) -> anyhow::Result<()> {
         if !(1..=3600).contains(&self.dpop_max_age_seconds) {
             anyhow::bail!("[token] dpop_max_age_seconds must be between 1 and 3600");
         }
+        if self
+            .dpop_future_skew_seconds
+            .is_some_and(|f| f > self.dpop_max_age_seconds)
+        {
+            anyhow::bail!(
+                "[token] dpop_future_skew_seconds must be between 0 and dpop_max_age_seconds ({})",
+                self.dpop_max_age_seconds
+            );
+        }
         if self.dpop_replay_capacity == 0 {
             anyhow::bail!("[token] dpop_replay_capacity must be at least 1");
+        }
+        Ok(())
+    }
+
+    /// Startup check of `tls_client_certificate_bound_access_tokens` against the rest of the
+    /// config: `takes_client_certificates` is [`ServerSection::takes_client_certificates`].
+    ///
+    /// # Errors
+    ///
+    /// When it is on and no listener takes client certificates (the setting could never bind
+    /// a token), or when it is on with `dpop = "required"` (an agent that authenticates with
+    /// its certificate could then get no token: a DPoP proof would bind it a second time).
+    pub fn check_certificate_binding(&self, takes_client_certificates: bool) -> anyhow::Result<()> {
+        if !self.tls_client_certificate_bound_access_tokens {
+            return Ok(());
+        }
+        if !takes_client_certificates {
+            anyhow::bail!(
+                "[token] tls_client_certificate_bound_access_tokens = true needs a listener that \
+                 takes client certificates: [server.tls] client_certificates = \"optional\" or \
+                 [server.forwarded_client_cert]"
+            );
+        }
+        if self.dpop == DpopMode::Required {
+            anyhow::bail!(
+                "[token] tls_client_certificate_bound_access_tokens = true does not go with \
+                 dpop = \"required\": \"required\" means every token is bound to a DPoP key, \
+                 and a token holds one binding only, so a certificate-bound token would break \
+                 that rule"
+            );
         }
         Ok(())
     }
@@ -481,13 +546,98 @@ pub struct ServerSection {
     /// (with an optional port) is accepted.
     #[serde(default)]
     pub public_url: Option<String>,
-    /// Accept an `http://` `public_url` whose host is not a loopback name. Default `false`: the
-    /// server has no TLS of its own, so such a URL means tokens and admin bearers cross the
-    /// network in cleartext, and the server refuses to start (S-9). Terminate TLS at a reverse
-    /// proxy and set an `https://` `public_url` instead. Set this only when the plain-HTTP hop
-    /// is on a network you trust; a warning is still logged at startup.
+    /// Accept an `http://` `public_url` whose host is not a loopback name. Default `false`:
+    /// such a URL means tokens and admin bearers cross the network in cleartext, and the server
+    /// refuses to start (S-9). Terminate TLS at a reverse proxy, or turn on `[server.tls]`, and
+    /// set an `https://` `public_url` instead. Set this only when the plain-HTTP hop is on a
+    /// network you trust; a warning is still logged at startup. Refused together with
+    /// `[server.tls]`, where the listener speaks no plain HTTP.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// `[server.tls]`: serve `listen` over TLS with this certificate and key. Unset by default:
+    /// the main listener speaks plain HTTP. The admin, admin console and metrics listeners
+    /// always speak plain HTTP.
+    #[serde(default)]
+    pub tls: Option<ServerTlsSection>,
+    /// `[server.forwarded_client_cert]`: a listener of its own that takes TLS client
+    /// certificates a trusted reverse proxy forwards in the RFC 9440 `Client-Cert` and
+    /// `Client-Cert-Chain` headers. Unset by default: the headers are never read.
+    #[serde(default)]
+    pub forwarded_client_cert: Option<ForwardedClientCertSection>,
+}
+
+/// `[server.forwarded_client_cert]`: where the forwarding listener binds and which proxies may
+/// connect to it ([ADR-0021](../../docs/decisions/0021-forwarded-client-certificates.md)).
+///
+/// The listener speaks plain HTTP (the proxy ended TLS) and serves the routes of the main
+/// listener except `/admin/*`. It reads `Client-Cert` and `Client-Cert-Chain` only from
+/// connections whose TCP peer is in `trusted_peers`; every other peer gets `403`. With this
+/// section set, any other listener refuses a request with either header (`400`). Read at
+/// startup only, never from environment overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardedClientCertSection {
+    /// Address to bind. Required. Not the address of `[server] listen`, `[admin] listen`, the
+    /// console or the metrics listener.
+    pub listen: SocketAddr,
+    /// The proxy's IP addresses or CIDRs (`127.0.0.1`, `10.0.3.0/24`, `fd00::/64`). Required,
+    /// not empty, at most 64 entries, none wider than `/8`, no unspecified address.
+    pub trusted_peers: Vec<String>,
+}
+
+/// `[server.tls]`: the certificate and private key of the main listener (`[server] listen`).
+///
+/// The files are read at startup, and again by `POST /admin/tls/reload` from the same paths
+/// (`tls.rs`); a path change takes a restart. The listener
+/// speaks TLS 1.3 only, offers ALPN `http/1.1` and keeps no sessions for resumption
+/// (`tls.rs`). It asks for a client certificate only with `client_certificates = "optional"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTlsSection {
+    /// PEM file with the server certificate first, then any intermediate certificates.
+    pub cert_pem_path: PathBuf,
+    /// PEM file with the one private key of the certificate (PKCS#8, SEC1 or PKCS#1, not
+    /// encrypted). On Unix, PostgreSQL's `ssl_key_file` rule: owned by the server's effective user or
+    /// root, no access for others, no group write or execute, and group read only when root
+    /// owns the file.
+    pub key_pem_path: PathBuf,
+    /// Whether the listener asks clients for a certificate, for RFC 8705
+    /// `self_signed_tls_client_auth` (`[[agents]]` and `[[peps]]` `tls_client_cert_sha256`)
+    /// and `tls_client_auth` (`tls_client_ca_pem_path`).
+    /// `"off"` (the default): no certificate is asked for. `"optional"`: one is asked for and
+    /// never required, so clients without one connect as before.
+    #[serde(default)]
+    pub client_certificates: ClientCertificates,
+}
+
+/// `[server.tls] client_certificates`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCertificates {
+    /// The listener asks for no client certificate.
+    #[default]
+    Off,
+    /// The listener asks for a client certificate and accepts a connection without one. A
+    /// certificate whose handshake signature verifies is taken to the request; whether it
+    /// authenticates anyone is decided there, against `tls_client_cert_sha256` or
+    /// `tls_client_ca_pem_path`.
+    Optional,
+}
+
+impl ServerSection {
+    /// Whether the main listener asks for client certificates: `[server.tls]` with
+    /// `client_certificates = "optional"`.
+    pub fn asks_for_client_certificates(&self) -> bool {
+        self.tls
+            .as_ref()
+            .is_some_and(|t| t.client_certificates == ClientCertificates::Optional)
+    }
+
+    /// Whether any listener takes client certificates: the main listener asks for them
+    /// ([`Self::asks_for_client_certificates`]), or `[server.forwarded_client_cert]` is set.
+    pub fn takes_client_certificates(&self) -> bool {
+        self.asks_for_client_certificates() || self.forwarded_client_cert.is_some()
+    }
 }
 
 impl ServerSection {
@@ -507,6 +657,9 @@ impl ServerSection {
     /// loopback and `allow_insecure_http` is not set; or when it is unset and `listen` is not a
     /// loopback address.
     pub fn check_public_url(&self) -> anyhow::Result<()> {
+        if self.tls.is_some() {
+            self.check_public_url_with_tls()?;
+        }
         match self.public_url.as_deref() {
             Some(url) => {
                 let rest = url
@@ -530,9 +683,9 @@ impl ServerSection {
                     if !self.allow_insecure_http {
                         anyhow::bail!(
                             "[server] public_url = {url:?} is plain http:// on a host that is not \
-                             loopback. The server has no TLS of its own, so tokens and the admin \
-                             bearer would cross the network in cleartext. Terminate TLS at a \
-                             reverse proxy and set an https:// public_url, or set \
+                             loopback, so tokens and the admin bearer would cross the network in \
+                             cleartext. Terminate TLS at a reverse proxy or turn on [server.tls], \
+                             and set an https:// public_url, or set \
                              [server] allow_insecure_http = true if this hop is on a network you \
                              trust."
                         );
@@ -552,6 +705,35 @@ impl ServerSection {
                  https://attenuo.example.com): without it the AuthZEN discovery document would \
                  be built from the request's Host header, which any client can choose.",
                 self.listen
+            ),
+        }
+    }
+}
+
+impl ServerSection {
+    /// The [`ServerSection::check_public_url`] rules of `[server.tls]`: the listener speaks
+    /// TLS only, so `public_url` must be set and `https://`, and `allow_insecure_http` (which
+    /// only ever lets an `http://` URL through) is refused as a contradiction. A `public_url`
+    /// left unset would make discovery and DPoP build `http://<Host>` URLs for a listener
+    /// that answers no plain HTTP.
+    fn check_public_url_with_tls(&self) -> anyhow::Result<()> {
+        if self.allow_insecure_http {
+            anyhow::bail!(
+                "[server] allow_insecure_http = true cannot be combined with [server.tls]: the \
+                 listener then speaks TLS only. Remove allow_insecure_http."
+            );
+        }
+        match self.public_url.as_deref() {
+            Some(url) if url.starts_with("https://") => Ok(()),
+            Some(url) => anyhow::bail!(
+                "[server] public_url = {url:?} must start with https:// when [server.tls] is \
+                 set: the listener speaks TLS only."
+            ),
+            None => anyhow::bail!(
+                "[server.tls] is set but [server] public_url is not. Set public_url to the \
+                 https:// URL clients use (for example https://localhost:{} on this machine): \
+                 without it discovery and DPoP would name http:// URLs.",
+                self.listen.port()
             ),
         }
     }
@@ -605,6 +787,8 @@ impl Default for ServerSection {
             listen: default_listen(),
             public_url: None,
             allow_insecure_http: false,
+            tls: None,
+            forwarded_client_cert: None,
         }
     }
 }
@@ -815,6 +999,170 @@ pub struct AuditSection {
     /// Unset by default.
     #[serde(default)]
     pub sink: Option<SinkSection>,
+    /// `[audit.retention]`: whether and how the admin may prune the oldest part of the log
+    /// behind a signed anchor (ADR-0015). Off by default: the log is never pruned.
+    #[serde(default)]
+    pub retention: RetentionSection,
+}
+
+/// `[audit.retention] prune`: who may prune the audit log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PruneMode {
+    /// Never pruned (the default). The prune routes answer 409 `prune_disabled`.
+    #[default]
+    Off,
+    /// Pruned only when the admin asks (`POST /admin/audit/prune`).
+    Manual,
+    /// Pruned by the server on a timer (`interval_seconds`), of what is older than
+    /// `keep_seconds` and already delivered by `[audit.sink]`. The admin may still prune by
+    /// hand, as with `"manual"`.
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for PruneMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        match s.as_str() {
+            "off" => Ok(Self::Off),
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            other => Err(serde::de::Error::custom(format!(
+                "[audit.retention] prune must be \"off\", \"manual\" or \"auto\", not {other:?}"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for PruneMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        })
+    }
+}
+
+/// Default `[audit.retention] min_age_seconds`: 90 days.
+pub const DEFAULT_PRUNE_MIN_AGE_SECONDS: u64 = 7_776_000;
+/// Default `[audit.retention] batch_rows`, from a measurement: one batch of 10000 rows took
+/// about 0.35 s on a 200000-row file, far below `[audit] append_timeout_seconds`.
+pub const DEFAULT_PRUNE_BATCH_ROWS: u64 = 10_000;
+/// Largest `[audit.retention] batch_rows`.
+pub const MAX_PRUNE_BATCH_ROWS: u64 = 1_000_000;
+/// Largest `[audit.retention] min_age_seconds`: 100 years (of 365 days).
+pub const MAX_PRUNE_MIN_AGE_SECONDS: u64 = 3_153_600_000;
+/// Smallest `[audit.retention] keep_seconds`: a day, whatever `min_age_seconds` allows, so
+/// that a value meant in days (`keep_seconds = 90`) does not start.
+pub const MIN_AUTO_KEEP_SECONDS: u64 = 86_400;
+/// Default `[audit.retention] interval_seconds`: an hour.
+pub const DEFAULT_AUTO_INTERVAL_SECONDS: u64 = 3_600;
+/// Largest `[audit.retention] interval_seconds`: a day.
+pub const MAX_AUTO_INTERVAL_SECONDS: u64 = 86_400;
+/// Default `[audit.retention] max_entries_per_run`: a million entries, so that the first
+/// automatic prune of a large old log is split into several smaller ones.
+pub const DEFAULT_AUTO_MAX_ENTRIES_PER_RUN: u64 = 1_000_000;
+
+/// `[audit.retention]`: pruning the oldest entries of the audit log (ADR-0015). A prune
+/// writes a signed anchor naming the last pruned seq and its hash, so the retained log still
+/// verifies; the pruned rows are then deleted in batches by the maintenance task. See
+/// `docs/design/audit-retention.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionSection {
+    /// `"off"` (default), `"manual"` or `"auto"`.
+    #[serde(default)]
+    pub prune: PruneMode,
+    /// Nothing younger than this, in seconds, is pruned: the entry at the boundary must be
+    /// older. Default 7776000 (90 days), at most 3153600000 (100 years). May not be below the
+    /// run-state retentions of `[leases]`.
+    #[serde(default = "default_prune_min_age_seconds")]
+    pub min_age_seconds: u64,
+    /// Rows deleted per transaction once a prune is committed. Default 10000, between 1 and
+    /// 1000000.
+    #[serde(default = "default_prune_batch_rows")]
+    pub batch_rows: u64,
+    /// With `prune = "auto"` only, and required there: the server prunes what is older than
+    /// this, in seconds. At least `min_age_seconds` and a day, at most 100 years.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_seconds: Option<u64>,
+    /// With `prune = "auto"` only: seconds between two checks for something to prune.
+    /// Default 3600, between 1 and 86400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+    /// With `prune = "auto"` only: a directory where each automatic prune first writes the
+    /// entries it removes, as an export file. It must exist and be writable. Unset: the
+    /// entries are deleted and no copy is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_dir: Option<std::path::PathBuf>,
+    /// With `prune = "auto"` only: at most this many entries per automatic prune (more when
+    /// no checkpoint falls inside the limit). Default 1000000, at least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries_per_run: Option<u64>,
+}
+
+fn default_prune_min_age_seconds() -> u64 {
+    DEFAULT_PRUNE_MIN_AGE_SECONDS
+}
+fn default_prune_batch_rows() -> u64 {
+    DEFAULT_PRUNE_BATCH_ROWS
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        Self {
+            prune: PruneMode::Off,
+            min_age_seconds: DEFAULT_PRUNE_MIN_AGE_SECONDS,
+            batch_rows: DEFAULT_PRUNE_BATCH_ROWS,
+            keep_seconds: None,
+            interval_seconds: None,
+            archive_dir: None,
+            max_entries_per_run: None,
+        }
+    }
+}
+
+impl RetentionSection {
+    /// The prune routes answer (`"manual"` and `"auto"`).
+    pub fn allows_prune(&self) -> bool {
+        self.prune != PruneMode::Off
+    }
+
+    /// `keep_seconds` as a duration, with `prune = "auto"`; `None` otherwise (start-up
+    /// refuses `"auto"` without it).
+    pub fn keep(&self) -> Option<time::Duration> {
+        if self.prune != PruneMode::Auto {
+            return None;
+        }
+        let secs = self.keep_seconds?.min(MAX_PRUNE_MIN_AGE_SECONDS);
+        Some(time::Duration::seconds(
+            i64::try_from(secs).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// `interval_seconds` (default an hour) as a duration.
+    pub fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.interval_seconds
+                .unwrap_or(DEFAULT_AUTO_INTERVAL_SECONDS)
+                .clamp(1, MAX_AUTO_INTERVAL_SECONDS),
+        )
+    }
+
+    /// `max_entries_per_run` (default [`DEFAULT_AUTO_MAX_ENTRIES_PER_RUN`]), at least 1.
+    pub fn max_entries_per_run(&self) -> u64 {
+        self.max_entries_per_run
+            .unwrap_or(DEFAULT_AUTO_MAX_ENTRIES_PER_RUN)
+            .max(1)
+    }
+
+    /// `min_age_seconds` as a duration, at most [`MAX_PRUNE_MIN_AGE_SECONDS`] (start-up
+    /// refuses more).
+    pub fn min_age(&self) -> time::Duration {
+        let secs = self.min_age_seconds.min(MAX_PRUNE_MIN_AGE_SECONDS);
+        time::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX))
+    }
 }
 
 /// Where `[audit.sink]` ships checkpoints.
@@ -1080,6 +1428,7 @@ impl Default for AuditSection {
             append_timeout_seconds: default_append_timeout_seconds(),
             allow_network_filesystem: false,
             sink: None,
+            retention: RetentionSection::default(),
         }
     }
 }
@@ -1183,20 +1532,75 @@ pub struct ApprovalsSection {
 /// Environment variable `[approvals.notify] secret_env` names by default.
 pub const NOTIFY_SECRET_ENV: &str = "ATTENUO_APPROVAL_NOTIFY_SECRET";
 
-/// Fewest bytes the `[approvals.notify]` signing secret may have.
+/// Environment variable `[leases.notify] secret_env` names by default.
+pub const LEASE_NOTIFY_SECRET_ENV: &str = "ATTENUO_LEASE_NOTIFY_SECRET";
+
+/// Fewest bytes the signing secret of `[approvals.notify]` or `[leases.notify]` may have.
 pub const NOTIFY_SECRET_MIN_LEN: usize = 32;
 
-/// `[approvals.notify]`: the approval notifier. Every approval that becomes pending, and
-/// again when it is decided or expires, is queued (bounded, never blocking a decision) and
-/// `POST`ed to `url` by a background thread with jittered retries, on the `[audit.sink]`
-/// queue ([`crate::sink::Queue`]). The body is signed with HMAC-SHA-256 under the secret in
-/// the environment variable `secret_env` (header `X-Attenuo-Signature`). Each notice is
-/// stored in the lease store's `notice_outbox` table first, so a restart delivers what was
-/// left undelivered ([`crate::notify`]). Best effort: a notification that fails `max_attempts`
+/// Which notifier a [`NotifySection`] configures: the section's name in messages and the
+/// default of its `secret_env`. Everything else the two sections share.
+pub trait NotifyTarget:
+    std::fmt::Debug + Clone + Copy + PartialEq + Eq + Default + Send + Sync + 'static
+{
+    /// The section, as messages name it (`[approvals.notify]`).
+    const SECTION: &'static str;
+    /// The default of `secret_env`.
+    const SECRET_ENV: &'static str;
+}
+
+/// [`NotifySection`] of `[approvals.notify]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForApprovals;
+
+impl NotifyTarget for ForApprovals {
+    const SECTION: &'static str = "[approvals.notify]";
+    const SECRET_ENV: &'static str = NOTIFY_SECRET_ENV;
+}
+
+/// [`NotifySection`] of `[leases.notify]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForLeases;
+
+impl NotifyTarget for ForLeases {
+    const SECTION: &'static str = "[leases.notify]";
+    const SECRET_ENV: &'static str = LEASE_NOTIFY_SECRET_ENV;
+}
+
+/// `[leases.notify]`: the revocation notifier's section, the same keys as
+/// `[approvals.notify]` with its own `secret_env` default ([`LEASE_NOTIFY_SECRET_ENV`]).
+pub type LeaseNotifySection = NotifySection<ForLeases>;
+
+/// The startup warning when `[approvals.notify]` and `[leases.notify]` read their signing
+/// secret from the same variable; `None` when they do not. Not an error: it works, but then a
+/// receiver of one kind of notice can sign notices of the other. Names the variable, never
+/// its value.
+pub fn shared_notify_secret(
+    approvals: &NotifySection<ForApprovals>,
+    leases: &LeaseNotifySection,
+) -> Option<String> {
+    (approvals.secret_env == leases.secret_env).then(|| {
+        format!(
+            "[approvals.notify] and [leases.notify] both sign with ${}: a receiver of one kind \
+             of notice can then sign the other; give [leases.notify] a secret_env of its own",
+            leases.secret_env
+        )
+    })
+}
+
+/// `[approvals.notify]`, and with `K` = [`ForLeases`] `[leases.notify]`: a notifier. For
+/// `[approvals.notify]`, every approval that becomes pending, and again when it is decided or
+/// expires; for `[leases.notify]`, every revocation request that revoked at least one lease.
+/// Each notice is queued (bounded, never blocking a decision or a revocation) and `POST`ed to
+/// `url` by a background thread with jittered retries, on the `[audit.sink]` queue
+/// ([`crate::sink::Queue`]). The body is signed with HMAC-SHA-256 under the secret in the
+/// environment variable `secret_env` (header `X-Attenuo-Signature`). Each notice is stored in
+/// the lease store's `notice_outbox` table first, so a restart delivers what was left
+/// undelivered ([`crate::notify`]). Best effort: a notification that fails `max_attempts`
 /// times is dropped and counted. See `docs/design/server.md` ("Approvals").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NotifySection {
+pub struct NotifySection<K: NotifyTarget = ForApprovals> {
     /// The URL to `POST` to (`https://` or `http://`, with a host and no user info or
     /// fragment). Any 2xx is success; redirects are not followed.
     pub url: String,
@@ -1207,14 +1611,16 @@ pub struct NotifySection {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// The environment variable holding the HMAC signing secret, at least
-    /// [`NOTIFY_SECRET_MIN_LEN`] bytes. Required at startup. Default [`NOTIFY_SECRET_ENV`].
-    #[serde(default = "default_notify_secret_env")]
+    /// [`NOTIFY_SECRET_MIN_LEN`] bytes. Required at startup. Default [`NOTIFY_SECRET_ENV`]
+    /// (`[approvals.notify]`) or [`LEASE_NOTIFY_SECRET_ENV`] (`[leases.notify]`).
+    #[serde(default = "default_notify_secret_env::<K>")]
     pub secret_env: String,
     /// Per-request timeout in seconds. Default 5.
     #[serde(default = "default_notify_timeout_seconds")]
     pub timeout_seconds: u64,
     /// Notifications waiting to be delivered, at most; when full, the oldest queued one is
-    /// dropped and `attenuo_approval_notify_dropped_total` counts it. Default 256.
+    /// dropped and `attenuo_approval_notify_dropped_total` (or
+    /// `attenuo_lease_notify_dropped_total`) counts it. Default 256.
     #[serde(default = "default_notify_queue_capacity")]
     pub queue_capacity: usize,
     /// Attempts per notification before it is dropped (and counted). Default 5.
@@ -1236,13 +1642,16 @@ pub struct NotifySection {
     /// get no `approval.expired` notice on start. Default 604800 (7 days).
     #[serde(default = "default_notify_outbox_retention_seconds")]
     pub outbox_retention_seconds: u64,
+    /// Which section this is; not a key.
+    #[serde(skip)]
+    pub target: std::marker::PhantomData<K>,
 }
 
 fn default_notify_outbox_retention_seconds() -> u64 {
     7 * 24 * 3600
 }
-fn default_notify_secret_env() -> String {
-    NOTIFY_SECRET_ENV.into()
+fn default_notify_secret_env<K: NotifyTarget>() -> String {
+    K::SECRET_ENV.into()
 }
 fn default_notify_timeout_seconds() -> u64 {
     5
@@ -1257,7 +1666,7 @@ fn default_notify_max_backoff_seconds() -> u64 {
     30
 }
 
-/// Request headers `[approvals.notify] headers` may not set.
+/// Request headers `[approvals.notify] headers` and `[leases.notify] headers` may not set.
 const NOTIFY_RESERVED_HEADERS: [&str; 4] = [
     "content-type",
     "content-length",
@@ -1266,12 +1675,20 @@ const NOTIFY_RESERVED_HEADERS: [&str; 4] = [
 ];
 
 impl NotifySection {
-    /// A section for `url` with every other field at its default.
+    /// An `[approvals.notify]` section for `url` with every other field at its default.
     pub fn new(url: impl Into<String>) -> Self {
+        Self::with_url(url)
+    }
+}
+
+impl<K: NotifyTarget> NotifySection<K> {
+    /// A section for `url` with every other field at its default (`secret_env` is the
+    /// section's own default).
+    pub fn with_url(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             headers: BTreeMap::new(),
-            secret_env: default_notify_secret_env(),
+            secret_env: default_notify_secret_env::<K>(),
             timeout_seconds: default_notify_timeout_seconds(),
             queue_capacity: default_notify_queue_capacity(),
             max_attempts: default_notify_max_attempts(),
@@ -1279,7 +1696,13 @@ impl NotifySection {
             max_backoff_seconds: default_notify_max_backoff_seconds(),
             max_lag_seconds: default_sink_max_lag_seconds(),
             outbox_retention_seconds: default_notify_outbox_retention_seconds(),
+            target: std::marker::PhantomData,
         }
+    }
+
+    /// The section's name, as messages give it (`[approvals.notify]`, `[leases.notify]`).
+    pub fn section(&self) -> &'static str {
+        K::SECTION
     }
 
     /// Startup check of the file's values (the environment is read when the notifier
@@ -1292,45 +1715,46 @@ impl NotifySection {
     /// When `url` is not an `http(s)://` URL with a host, or carries user info or a fragment; when
     /// a header name is invalid, is one the server sets, or names no environment variable; when
     /// `secret_env` is empty; or when `queue_capacity`, `max_attempts`, a timeout, backoff, lag or
-    /// retention is 0.
+    /// retention is 0. The message starts with the section's name.
     pub fn validate(&self) -> anyhow::Result<()> {
+        let section = K::SECTION;
         let url = reqwest::Url::parse(&self.url)
-            .map_err(|e| anyhow::anyhow!("[approvals.notify] url is not a URL: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{section} url is not a URL: {e}"))?;
         if !matches!(url.scheme(), "https" | "http") {
-            anyhow::bail!("[approvals.notify] url must start with https:// or http://");
+            anyhow::bail!("{section} url must start with https:// or http://");
         }
         if url.host_str().is_none_or(str::is_empty) {
-            anyhow::bail!("[approvals.notify] url needs a host");
+            anyhow::bail!("{section} url needs a host");
         }
         if !url.username().is_empty() || url.password().is_some() {
             anyhow::bail!(
-                "[approvals.notify] url must not carry user info; send credentials in `headers` \
+                "{section} url must not carry user info; send credentials in `headers` \
                  from an environment variable"
             );
         }
         if url.fragment().is_some() {
-            anyhow::bail!("[approvals.notify] url must not have a fragment");
+            anyhow::bail!("{section} url must not have a fragment");
         }
         for (name, env) in &self.headers {
             let lower = name.to_ascii_lowercase();
             if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
-                anyhow::bail!("[approvals.notify] headers: {name:?} is not a header name");
+                anyhow::bail!("{section} headers: {name:?} is not a header name");
             }
             if NOTIFY_RESERVED_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-attenuo-")
             {
-                anyhow::bail!("[approvals.notify] headers: {name:?} is set by the server");
+                anyhow::bail!("{section} headers: {name:?} is set by the server");
             }
             if env.is_empty() {
                 anyhow::bail!(
-                    "[approvals.notify] headers: {name:?} needs the name of an environment variable"
+                    "{section} headers: {name:?} needs the name of an environment variable"
                 );
             }
         }
         if self.secret_env.is_empty() {
-            anyhow::bail!("[approvals.notify] secret_env must name an environment variable");
+            anyhow::bail!("{section} secret_env must name an environment variable");
         }
         if self.queue_capacity == 0 || self.max_attempts == 0 {
-            anyhow::bail!("[approvals.notify] queue_capacity and max_attempts must be at least 1");
+            anyhow::bail!("{section} queue_capacity and max_attempts must be at least 1");
         }
         if self.timeout_seconds == 0
             || self.initial_backoff_ms == 0
@@ -1339,7 +1763,7 @@ impl NotifySection {
             || self.outbox_retention_seconds == 0
         {
             anyhow::bail!(
-                "[approvals.notify] timeout_seconds, initial_backoff_ms, max_backoff_seconds, \
+                "{section} timeout_seconds, initial_backoff_ms, max_backoff_seconds, \
                  max_lag_seconds and outbox_retention_seconds must be positive"
             );
         }
@@ -1481,6 +1905,12 @@ pub struct LeasesSection {
     /// the next run. Default 100, between 1 and 10000.
     #[serde(default = "default_maintenance_max_passes")]
     pub maintenance_max_passes: u64,
+    /// `[leases.notify]`: `POST` a signed `lease.revoked` notice to a webhook after each
+    /// revocation request that revoked at least one lease, so that an enforcement point
+    /// outside the server learns of it without asking. Unset by default. A hint, not
+    /// enforcement ([`crate::notify`]).
+    #[serde(default)]
+    pub notify: Option<LeaseNotifySection>,
 }
 
 /// How the lease maintenance task runs: `[leases] maintenance_interval_seconds`,
@@ -1578,6 +2008,7 @@ impl Default for LeasesSection {
             maintenance_interval_seconds: default_maintenance_interval_seconds(),
             maintenance_batch_rows: default_maintenance_batch_rows(),
             maintenance_max_passes: default_maintenance_max_passes(),
+            notify: None,
         }
     }
 }
@@ -2658,9 +3089,10 @@ fn default_clock_skew() -> u64 {
 ///
 /// `id` is the `client_id` and becomes the root hop's agent id. The client authenticates with
 /// a secret (`secret_sha256`, the lowercase hex SHA-256 of the client secret:
-/// `printf %s "$SECRET" | sha256sum`), with a JWT signed by one of its keys (`jwks`,
-/// `private_key_jwt`, RFC 7523 §2.2; see `crate::clientauth`), or with either when both are
-/// set. At least one of the two is required.
+/// `printf %s "$SECRET" | sha256sum`), with a JWT signed by one of its keys (`private_key_jwt`,
+/// RFC 7523 §2.2; see `crate::clientauth`), or with either when both are set. The keys are
+/// inline (`jwks`) or fetched from a URL the client publishes them at (`jwks_url`), never
+/// both. At least one of a secret and keys is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -2676,6 +3108,85 @@ pub struct AgentConfig {
     /// assertion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks: Option<String>,
+    /// Where the client publishes its public keys for `private_key_jwt`, instead of `jwks`:
+    /// an `https://` URL (plain `http://` only to a loopback host, as for `[[idps]]
+    /// jwks_url`) serving a JWK Set that `jwks` would accept. Fetched on first use, cached for
+    /// `jwks_ttl_seconds`, and fetched again on an unknown `kid`, so the client can rotate its
+    /// keys with no change here. Not with `jwks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// How long keys fetched from `jwks_url` are used before they are fetched again. Default
+    /// 300; only with `jwks_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_ttl_seconds: Option<u64>,
+    /// PEM file of CA certificates trusted, for this entry's `jwks_url` only, in addition to
+    /// the built-in web PKI roots, as [`IdpConfig::ca_pem_path`]. Read at start and by an
+    /// agents reload; only with `jwks_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_path: Option<PathBuf>,
+    /// RFC 8705 `self_signed_tls_client_auth`: the client certificates this entry accepts, as
+    /// the lowercase hex SHA-256 of each certificate's DER bytes (1 to 8 values, no
+    /// duplicates, none on another entry of the same list). The client presents the
+    /// certificate in the TLS handshake of `[server.tls]` with `client_certificates =
+    /// "optional"`, and names itself with `client_id` (`pep_id`). Refused without that
+    /// setting. Two values let a client rotate its certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert_sha256: Option<Vec<String>>,
+    /// RFC 8705 `tls_client_auth`: a PEM file of the CA certificates that issue this client's
+    /// TLS certificate (at most 16, each with `basicConstraints` `CA:TRUE`, nothing else in
+    /// the file). The client presents its certificate, and any intermediates, in the TLS
+    /// handshake of `[server.tls]` with `client_certificates = "optional"`, and names itself
+    /// with `client_id` (`pep_id`). The certificate must chain to one of these CAs and carry
+    /// the name of `tls_client_auth_san_uri` or `tls_client_auth_san_dns` (exactly one of
+    /// them). Read at start and by an agents reload. Not with `tls_client_cert_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_ca_pem_path: Option<PathBuf>,
+    /// With `tls_client_ca_pem_path`: the URI the certificate must carry as a subject
+    /// alternative name, compared exactly (case-sensitive). A `spiffe://` value must be a
+    /// valid SPIFFE ID, and the certificate must then carry exactly one URI name (an
+    /// X.509-SVID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_san_uri: Option<String>,
+    /// With `tls_client_ca_pem_path`: the DNS name the certificate must carry as a subject
+    /// alternative name, compared without regard to ASCII case. No wildcard here, and a
+    /// wildcard name in the certificate never matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_san_dns: Option<String>,
+    /// With `tls_client_ca_pem_path`: certificate revocation lists (RFC 5280 §5) for the
+    /// client's certificate and the CA certificates in its path. 1 to 16 local files, each
+    /// holding one version 2 CRL, PEM (`-----BEGIN X509 CRL-----`) or DER, at most 4 MiB.
+    /// Each must be signed by a CA certificate of `tls_client_ca_pem_path` or of
+    /// `tls_client_crl_issuer_pem_path`, and at most one CRL per CA. Read at start and by an
+    /// agents reload; nothing is fetched. Delta, indirect and partitioned CRLs are refused.
+    /// Unset: no revocation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_paths: Option<Vec<PathBuf>>,
+    /// With `tls_client_crl_paths`: a PEM file of intermediate CA certificates (at most 16,
+    /// each `CA:TRUE`) whose CRLs are in `tls_client_crl_paths`. Each must be issued by a CA of
+    /// `tls_client_ca_pem_path` or by another certificate of this file. They are not trust
+    /// anchors: they only give the keys that sign those CRLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_issuer_pem_path: Option<PathBuf>,
+    /// With `tls_client_crl_paths`: what a CRL whose `nextUpdate` has passed does. `"refuse"`
+    /// (the default): every certificate whose path goes through that CRL's CA is refused, and
+    /// a start or reload with such a CRL is refused. `"allow"`: the CRL is still used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_stale: Option<ClientCrlRule>,
+    /// With `tls_client_crl_paths`: what a CA in a certificate's path without a CRL does.
+    /// `"allow"` (the default): that CA's certificates are not checked for revocation.
+    /// `"refuse"`: the certificate is refused, so every CA below the trust anchor needs a CRL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_crl_missing: Option<ClientCrlRule>,
+}
+
+/// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCrlRule {
+    /// Accept the certificate.
+    Allow,
+    /// Refuse the certificate.
+    Refuse,
 }
 
 impl AgentConfig {
@@ -2685,6 +3196,17 @@ impl AgentConfig {
             id: id.into(),
             secret_sha256: Some(secret_sha256.into()),
             jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         }
     }
 
@@ -2694,6 +3216,111 @@ impl AgentConfig {
             id: id.into(),
             secret_sha256: None,
             jwks: Some(jwks.into()),
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
+        }
+    }
+
+    /// An entry that authenticates with a client certificate issued by a CA only (RFC 8705
+    /// `tls_client_auth`): the CA file `ca_pem_path` and the URI the certificate must carry.
+    pub fn with_tls_client_auth_san_uri(
+        id: impl Into<String>,
+        ca_pem_path: impl Into<PathBuf>,
+        san_uri: impl Into<String>,
+    ) -> Self {
+        Self {
+            tls_client_ca_pem_path: Some(ca_pem_path.into()),
+            tls_client_auth_san_uri: Some(san_uri.into()),
+            ..Self::bare(id.into())
+        }
+    }
+
+    /// An entry that authenticates with a client certificate issued by a CA only (RFC 8705
+    /// `tls_client_auth`): the CA file `ca_pem_path` and the DNS name the certificate must
+    /// carry.
+    pub fn with_tls_client_auth_san_dns(
+        id: impl Into<String>,
+        ca_pem_path: impl Into<PathBuf>,
+        san_dns: impl Into<String>,
+    ) -> Self {
+        Self {
+            tls_client_ca_pem_path: Some(ca_pem_path.into()),
+            tls_client_auth_san_dns: Some(san_dns.into()),
+            ..Self::bare(id.into())
+        }
+    }
+
+    /// An entry with an id and no credential.
+    fn bare(id: String) -> Self {
+        Self {
+            id,
+            secret_sha256: None,
+            jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
+        }
+    }
+
+    /// An entry that authenticates with a client certificate only (RFC 8705
+    /// `self_signed_tls_client_auth`), with these SHA-256 thumbprints (lowercase hex).
+    pub fn with_tls_client_cert_sha256(
+        id: impl Into<String>,
+        thumbprints: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            secret_sha256: None,
+            jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: Some(thumbprints.into_iter().map(Into::into).collect()),
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
+        }
+    }
+
+    /// An entry that authenticates with `private_key_jwt` only, with the keys published at
+    /// `jwks_url`.
+    pub fn with_jwks_url(id: impl Into<String>, jwks_url: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            secret_sha256: None,
+            jwks: None,
+            jwks_url: Some(jwks_url.into()),
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         }
     }
 }
@@ -2943,7 +3570,237 @@ pub fn check_server_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse the agent id `attenuo` in `section` (SR-34): an agent of that name would put its own
+/// name next to the server's in audit records (`agents` beside `server = "attenuo"`).
+fn reserved_agent_id(section: &str, id: &str) -> anyhow::Result<()> {
+    if id == crate::routes::AUDIT_SERVER {
+        anyhow::bail!("{section}: agent id `{id}` is reserved for the server's own records");
+    }
+    Ok(())
+}
+
+/// Refuse the reserved agent id `attenuo` in `[[agents]]` and `[[peps]]`. Part of
+/// [`Config::check_server_names`], and of the check startup and `POST /admin/agents/reload`
+/// share.
+///
+/// # Errors
+///
+/// When an entry's id is `attenuo`; the message names the section.
+pub fn check_reserved_client_ids(agents: &[AgentConfig], peps: &[PepConfig]) -> anyhow::Result<()> {
+    for a in agents {
+        reserved_agent_id("[[agents]]", &a.id)?;
+    }
+    for p in peps {
+        reserved_agent_id("[[peps]]", &p.id)?;
+    }
+    Ok(())
+}
+
+/// The message of a TOML error in `text`, with its line and, when the line names one, its key
+/// and table, and without any value of the file. The default rendering quotes the line, and a
+/// deserializer's message may repeat the value it refused (`invalid type: string "...",
+/// expected u64`, `unknown variant `...``); either can be `[admin] token = "..."` or another
+/// secret. So the line is never quoted, every double-quoted string in the message is replaced
+/// by `"…"`, and so is every other occurrence of the refused value (the text the error points
+/// at). What the reloads answer (`POST /admin/operators/reload`, `POST /admin/agents/reload`).
+pub(crate) fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
+    let span = e.span();
+    let start = span.as_ref().map(|s| s.start).filter(|&s| s <= text.len());
+    let line = start
+        .and_then(|s| text.get(..s))
+        .map_or(0, |before| before.matches('\n').count() + 1);
+    let mut message = e.message().to_string();
+    // The refused value as written, without its quotes: every backquoted or bare copy of it
+    // in the message goes.
+    if let Some(value) = span
+        .as_ref()
+        .and_then(|s| text.get(s.clone()))
+        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|v| !v.is_empty())
+    {
+        message = message.replace(&format!("`{value}`"), "`…`");
+        message = message.replace(&format!("'{value}'"), "'…'");
+    }
+    let message = redact_quoted(&message);
+    let place = start.map(|s| toml_place(text, s)).unwrap_or_default();
+    format!("the config file is not valid TOML (line {line}{place}): {message}")
+}
+
+/// `message` with the content of each double-quoted string (escapes included) replaced by
+/// `…`. A deserializer's message quotes values that way, never a type or a key.
+fn redact_quoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' {
+            continue;
+        }
+        out.push('…');
+        let mut escaped = false;
+        for c in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                out.push('"');
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `, key `k` in [table]` for the error at byte `at` of `text`: the bare key before `=` on its
+/// line and the last table header above it, each only when it is made of the characters a bare
+/// key or a header holds (nothing that could be a value). Empty when neither is found.
+fn toml_place(text: &str, at: usize) -> String {
+    let bare = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c) || extra.contains(&c))
+    };
+    let before = text.get(..at).unwrap_or_default();
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = text.get(line_start..).unwrap_or_default();
+    let line = line.split('\n').next().unwrap_or_default();
+    let key = line
+        .split_once('=')
+        .map(|(k, _)| k.trim())
+        .filter(|k| bare(k, &[]));
+    let table = before
+        .get(..line_start)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['))
+        .filter(|h| bare(h, &['[', ']']));
+    match (key, table) {
+        (Some(k), Some(t)) => format!(", key `{k}` in {t}"),
+        (Some(k), None) => format!(", key `{k}`"),
+        (None, Some(t)) => format!(", in {t}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
+/// `[[admin.operators]]` and the key files of `[issuer]` (`private_key_pem_path`,
+/// `previous_key_paths`), which have reloads of their own: what `POST /admin/agents/reload`
+/// and `POST /admin/keys/reload` compare the file with, to say which sections differ from the
+/// ones in force and so need a restart. Only digests are kept, no value of the config.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
+
+impl std::fmt::Debug for SectionDigests {
+    /// The section names only: a digest of a section with few possible values (one that holds
+    /// a short token, say) could be guessed from it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+impl SectionDigests {
+    /// The sections (`[server]`, `[[upstreams]]`) whose digest differs between `self` and
+    /// `other`, or that only one of them has, in name order.
+    pub fn differing(&self, other: &Self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .0
+            .iter()
+            .filter(|(k, v)| other.0.get(*k) != Some(*v))
+            .map(|(k, _)| k.clone())
+            .chain(other.0.keys().filter(|k| !self.0.contains_key(*k)).cloned())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 impl Config {
+    /// The [`SectionDigests`] of this config: each top-level key of its serialization, but
+    /// `agents`, `peps`, `admin.operators` and the key files of `issuer`, as `[name]` for a table and `[[name]]` for an
+    /// array of tables, with the SHA-256 of its JSON form. Defaults are serialized too, so a
+    /// section left out of the file and one written with its default values compare equal.
+    ///
+    /// # Errors
+    ///
+    /// When the config cannot be serialized to JSON, which the types do not allow in practice.
+    pub fn section_digests(&self) -> anyhow::Result<SectionDigests> {
+        use anyhow::Context as _;
+        use sha2::Digest as _;
+        let value = serde_json::to_value(self).context("serializing the config")?;
+        let serde_json::Value::Object(map) = value else {
+            anyhow::bail!("the config does not serialize to an object");
+        };
+        let mut out = BTreeMap::new();
+        for (key, mut v) in map {
+            if key == "agents" || key == "peps" {
+                continue;
+            }
+            if key == "admin" {
+                if let Some(admin) = v.as_object_mut() {
+                    admin.remove("operators");
+                }
+            }
+            // The key files, which `POST /admin/keys/reload` reads.
+            if key == "issuer" {
+                if let Some(issuer) = v.as_object_mut() {
+                    issuer.remove("private_key_pem_path");
+                    issuer.remove("previous_key_paths");
+                }
+            }
+            let name = if v.is_array() {
+                format!("[[{key}]]")
+            } else {
+                format!("[{key}]")
+            };
+            let bytes = serde_json::to_vec(&v).context("serializing the config")?;
+            out.insert(name, sha2::Sha256::digest(&bytes).into());
+        }
+        Ok(SectionDigests(out))
+    }
+
+    /// Parse the text of the config file as the server does at startup (the file, then the
+    /// `ATTENUO__<SECTION>__<KEY>` overrides in `env`, then [`apply_env`](Self::apply_env)),
+    /// for a reload: a TOML error names its line and never quotes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_toml_with_env`](Self::from_toml_with_env).
+    pub fn reparse<I, K, V>(text: &str, env: I) -> anyhow::Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<std::ffi::OsString>,
+        V: Into<std::ffi::OsString>,
+    {
+        Ok(Self::reparse_with_overrides(text, env)?.0)
+    }
+
+    /// As [`reparse`](Self::reparse), and the keys an environment variable set (a value there
+    /// wins over the file's, at a reload as at startup).
+    ///
+    /// # Errors
+    ///
+    /// As [`reparse`](Self::reparse).
+    pub fn reparse_with_overrides<I, K, V>(
+        text: &str,
+        env: I,
+    ) -> anyhow::Result<(Self, Vec<EnvOverride>)>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<std::ffi::OsString>,
+        V: Into<std::ffi::OsString>,
+    {
+        let quiet = |e: toml::de::Error| anyhow::anyhow!(toml_error_text(text, &e));
+        let base: Self = toml::from_str(text).map_err(quiet)?;
+        let file: toml::Table = text.parse().map_err(quiet)?;
+        let (mut config, set) = overrides::apply(file, base, env)?;
+        config.apply_env();
+        Ok((config, set))
+    }
+
     /// Check `[[ext_authz]]`: each `server` a valid server name ([`check_server_name`]) named
     /// once, each `secret_sha256` 64 hex digits, and each `dpop_url` an absolute `http` or
     /// `https` URL with a host and no query or fragment.
@@ -3010,22 +3867,7 @@ impl Config {
         catalog
             .validate()
             .map_err(|e| anyhow::anyhow!("[policy] catalog: {e}"))?;
-        // An agent called `attenuo` would put its own name next to the server's in audit
-        // records (`agents` beside `server = "attenuo"`); refuse it with the server names.
-        let reserved_agent = |section: &str, id: &str| {
-            if id == crate::routes::AUDIT_SERVER {
-                anyhow::bail!(
-                    "{section}: agent id `{id}` is reserved for the server's own records"
-                );
-            }
-            Ok(())
-        };
-        for a in &self.agents {
-            reserved_agent("[[agents]]", &a.id)?;
-        }
-        for p in &self.peps {
-            reserved_agent("[[peps]]", &p.id)?;
-        }
+        check_reserved_client_ids(&self.agents, &self.peps)?;
         for (index, g) in self.root_grants.iter().enumerate() {
             // Every refusal names the entry: its index from 0 in file order, issuer, agent
             // and subject, since several entries may share an agent or an issuer.
@@ -3033,7 +3875,7 @@ impl Config {
                 "[[root_grants]] entry {index} ({})",
                 g.describe(self.logging.redact_subjects)
             );
-            reserved_agent(&entry, &g.agent)?;
+            reserved_agent_id(&entry, &g.agent)?;
             let caps =
                 capability_set(&g.capabilities).map_err(|e| anyhow::anyhow!("{entry}: {e}"))?;
             // A request is attenuated against the grant at a cost of the product (SR-123).
@@ -3153,6 +3995,137 @@ impl Config {
         )
     }
 
+    /// Startup check of `[audit.retention]`, which needs the other sections: with `prune`
+    /// other than `"off"`, refuse `sqlite_path = ":memory:"`, a log without `[audit.sink]`
+    /// (the anchor must leave the host, ADR-0015), and a `min_age_seconds` below the run-state
+    /// retentions (`[leases] retention_seconds + run_state_retention_seconds`, each term only
+    /// when not 0, and `user_window_retention_seconds`), so that a record is never pruned
+    /// before the run state that might need it. `batch_rows` is checked whatever `prune` is.
+    /// The keys of `"auto"` (`keep_seconds`, `interval_seconds`, `archive_dir`,
+    /// `max_entries_per_run`) are refused with another mode. With `"auto"`, `archive_dir` must
+    /// be an existing directory a file can be written in (a probe file is created and
+    /// removed); without it, a warning says the records are deleted without a copy.
+    ///
+    /// # Errors
+    ///
+    /// The message names the setting and the bound.
+    pub fn check_retention(&self) -> anyhow::Result<()> {
+        let r = &self.audit.retention;
+        if !(1..=MAX_PRUNE_BATCH_ROWS).contains(&r.batch_rows) {
+            anyhow::bail!(
+                "[audit.retention] batch_rows must be between 1 and {MAX_PRUNE_BATCH_ROWS}, not {}",
+                r.batch_rows
+            );
+        }
+        if r.min_age_seconds > MAX_PRUNE_MIN_AGE_SECONDS {
+            anyhow::bail!(
+                "[audit.retention] min_age_seconds must be at most {MAX_PRUNE_MIN_AGE_SECONDS} \
+                 (100 years), not {}",
+                r.min_age_seconds
+            );
+        }
+        if r.prune != PruneMode::Auto {
+            for (key, set) in [
+                ("keep_seconds", r.keep_seconds.is_some()),
+                ("interval_seconds", r.interval_seconds.is_some()),
+                ("archive_dir", r.archive_dir.is_some()),
+                ("max_entries_per_run", r.max_entries_per_run.is_some()),
+            ] {
+                if set {
+                    anyhow::bail!(
+                        "[audit.retention] {key} is only for prune = \"auto\", and prune is \"{}\": \
+                         remove it, or set prune = \"auto\"",
+                        r.prune
+                    );
+                }
+            }
+        }
+        if r.prune == PruneMode::Off {
+            return Ok(());
+        }
+        if self.leases.retention_seconds == 0 {
+            tracing::warn!(
+                "[audit.retention] prune = \"{}\" with [leases] retention_seconds = 0: every \
+                 lease tree stays in the registry, so the prune_live_run guard refuses any \
+                 boundary at or above the first record of a chain that was ever issued; set \
+                 retention_seconds to let old trees go",
+                r.prune
+            );
+        }
+        if self.audit.sqlite_path == ":memory:" {
+            anyhow::bail!(
+                "[audit.retention] prune = \"{}\" needs a file: [audit] sqlite_path is \
+                 \":memory:\", which keeps nothing to prune",
+                r.prune
+            );
+        }
+        if self.audit.sink.is_none() {
+            anyhow::bail!(
+                "[audit.retention] prune = \"{}\" needs [audit.sink]: the signed anchor of a \
+                 prune must be shipped off the host with the checkpoints",
+                r.prune
+            );
+        }
+        let runs = self
+            .leases
+            .retention_seconds
+            .saturating_add(self.leases.run_state_retention_seconds);
+        let floor = runs.max(self.leases.user_window_retention_seconds);
+        if r.min_age_seconds < floor {
+            anyhow::bail!(
+                "[audit.retention] min_age_seconds = {} is below the run-state retention of \
+                 [leases] ({floor}: retention_seconds + run_state_retention_seconds = {runs}, \
+                 user_window_retention_seconds = {}): a record could be pruned while run state \
+                 still points to it. Use at least {floor}",
+                r.min_age_seconds,
+                self.leases.user_window_retention_seconds
+            );
+        }
+        if r.prune == PruneMode::Auto {
+            let Some(keep) = r.keep_seconds else {
+                anyhow::bail!(
+                    "[audit.retention] prune = \"auto\" needs keep_seconds: how old, in seconds, \
+                     an entry must be before the server prunes it (for example 7776000, 90 days)"
+                );
+            };
+            let least = r.min_age_seconds.max(MIN_AUTO_KEEP_SECONDS);
+            if keep < least {
+                anyhow::bail!(
+                    "[audit.retention] keep_seconds = {keep} is below {least}: it must be at least \
+                     min_age_seconds ({}) and at least a day ({MIN_AUTO_KEEP_SECONDS})",
+                    r.min_age_seconds
+                );
+            }
+            if keep > MAX_PRUNE_MIN_AGE_SECONDS {
+                anyhow::bail!(
+                    "[audit.retention] keep_seconds must be at most {MAX_PRUNE_MIN_AGE_SECONDS} \
+                     (100 years), not {keep}"
+                );
+            }
+            if let Some(i) = r.interval_seconds {
+                if !(1..=MAX_AUTO_INTERVAL_SECONDS).contains(&i) {
+                    anyhow::bail!(
+                        "[audit.retention] interval_seconds must be between 1 and \
+                         {MAX_AUTO_INTERVAL_SECONDS} (a day), not {i}"
+                    );
+                }
+            }
+            if r.max_entries_per_run == Some(0) {
+                anyhow::bail!("[audit.retention] max_entries_per_run must be at least 1");
+            }
+            match &r.archive_dir {
+                Some(dir) => check_archive_dir(dir)?,
+                None => tracing::warn!(
+                    "[audit.retention] prune = \"auto\" without archive_dir: automatic pruning \
+                     deletes audit records without keeping a copy of them. The shipped anchors \
+                     prove what was pruned, not what it said. Set archive_dir to keep each \
+                     pruned prefix as an export file"
+                ),
+            }
+        }
+        Ok(())
+    }
+
     /// Apply environment overrides: [`ADMIN_TOKEN_ENV`] replaces `[admin] token`.
     pub fn apply_env(&mut self) {
         if let Some(t) = std::env::var(ADMIN_TOKEN_ENV)
@@ -3240,6 +4213,49 @@ impl Config {
         config.source_path = Some(path.to_path_buf());
         Ok((config, applied))
     }
+}
+
+/// Start-up check of `[audit.retention] archive_dir`: it exists, is a directory, and a file
+/// can be created, written, flushed and removed in it.
+fn check_archive_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let shown = dir.display();
+    let meta = std::fs::metadata(dir).map_err(|e| {
+        anyhow::anyhow!("[audit.retention] archive_dir {shown} cannot be used: {e}")
+    })?;
+    if !meta.is_dir() {
+        anyhow::bail!("[audit.retention] archive_dir {shown} is not a directory");
+    }
+    let probe = dir.join(format!(".attenuo-archive-probe-{}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut f| {
+            f.write_all(b"probe\n")?;
+            f.sync_all()
+        });
+    let _ = std::fs::remove_file(&probe);
+    written.map_err(|e| {
+        anyhow::anyhow!(
+            "[audit.retention] archive_dir {shown} is not writable: {e}; the automatic prune \
+             writes each pruned prefix there before it prunes"
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            tracing::warn!(
+                "[audit.retention] archive_dir {shown} is writable by its group or by everyone \
+                 (mode {:o}): another account could put files there or remove the archives. \
+                 Make it writable by the server's account only",
+                meta.permissions().mode() & 0o7777
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3611,6 +4627,238 @@ mod tests {
     use super::*;
 
     /// The `[limits]` defaults: a cap, the three deadlines, and every rate limit off.
+    /// `prune = "auto"`: what it needs (everything `"manual"` needs, and `keep_seconds`), the
+    /// bounds of its two keys, and that the two keys refuse to start with another mode.
+    #[test]
+    fn audit_retention_auto_startup_checks() {
+        let auto = |extra: &str| {
+            Config::from_toml(&format!(
+                "[audit]\nsqlite_path = \"/var/lib/attenuo/a.sqlite\"\n\
+                 [audit.sink]\nkind = \"file\"\npath = \"/mnt/s/c.jsonl\"\n\
+                 [audit.retention]\nprune = \"auto\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let refused = |c: Config, needle: &str| {
+            let e = c.check_retention().unwrap_err().to_string();
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        let c = auto("keep_seconds = 7776000\n");
+        c.check_retention().unwrap();
+        let r = &c.audit.retention;
+        assert_eq!(r.prune, PruneMode::Auto);
+        assert!(r.allows_prune());
+        assert_eq!(r.keep(), Some(time::Duration::days(90)));
+        assert_eq!(r.interval(), std::time::Duration::from_secs(3600));
+        // keep_seconds is required.
+        refused(auto(""), "needs keep_seconds");
+        // At least min_age_seconds, and at least a day.
+        refused(auto("keep_seconds = 7775999\n"), "at least min_age_seconds");
+        let mut c = auto("keep_seconds = 86399\n");
+        c.audit.retention.min_age_seconds = 1;
+        c.leases.retention_seconds = 1;
+        c.leases.run_state_retention_seconds = 0;
+        c.leases.user_window_retention_seconds = 0;
+        refused(c.clone(), "at least a day");
+        c.audit.retention.keep_seconds = Some(86_400);
+        c.check_retention().unwrap();
+        refused(
+            auto("keep_seconds = 3153600001\nmin_age_seconds = 7776000\n"),
+            "at most 3153600000",
+        );
+        // The interval: 1 to a day.
+        auto("keep_seconds = 7776000\ninterval_seconds = 1\n")
+            .check_retention()
+            .unwrap();
+        refused(
+            auto("keep_seconds = 7776000\ninterval_seconds = 0\n"),
+            "interval_seconds must be between 1 and 86400",
+        );
+        refused(
+            auto("keep_seconds = 7776000\ninterval_seconds = 86401\n"),
+            "interval_seconds must be between 1 and 86400",
+        );
+        // Everything "manual" refuses, "auto" refuses too.
+        let mut c = auto("keep_seconds = 7776000\n");
+        c.audit.sink = None;
+        refused(c, "needs [audit.sink]");
+        let mut c = auto("keep_seconds = 7776000\n");
+        c.audit.sqlite_path = ":memory:".into();
+        refused(c, ":memory:");
+        // The two keys with another mode refuse to start, so a typo in `prune` is not a
+        // silent "never pruned".
+        for mode in ["off", "manual"] {
+            for key in [
+                "keep_seconds = 7776000",
+                "interval_seconds = 60",
+                "archive_dir = \"/tmp\"",
+                "max_entries_per_run = 10",
+            ] {
+                let c = Config::from_toml(&format!(
+                    "[audit]\nsqlite_path = \"/var/lib/attenuo/a.sqlite\"\n\
+                     [audit.sink]\nkind = \"file\"\npath = \"/mnt/s/c.jsonl\"\n\
+                     [audit.retention]\nprune = \"{mode}\"\n{key}\n"
+                ))
+                .unwrap();
+                refused(c, "is only for prune = \"auto\"");
+            }
+        }
+        // Not "auto": no keep window.
+        assert_eq!(RetentionSection::default().keep(), None);
+        // max_entries_per_run: at least 1, default a million.
+        assert_eq!(
+            auto("keep_seconds = 7776000\n")
+                .audit
+                .retention
+                .max_entries_per_run(),
+            DEFAULT_AUTO_MAX_ENTRIES_PER_RUN
+        );
+        refused(
+            auto("keep_seconds = 7776000\nmax_entries_per_run = 0\n"),
+            "max_entries_per_run must be at least 1",
+        );
+        // archive_dir: an existing, writable directory; the probe file is gone after.
+        let dir = tempfile::tempdir().unwrap();
+        let with_dir = |p: &std::path::Path| {
+            let mut c = auto("keep_seconds = 7776000\n");
+            c.audit.retention.archive_dir = Some(p.to_path_buf());
+            c
+        };
+        with_dir(dir.path()).check_retention().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        refused(with_dir(&dir.path().join("missing")), "cannot be used");
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        refused(with_dir(&file), "is not a directory");
+    }
+
+    /// `prune = "auto"` without `archive_dir` starts, with a warning that the records are
+    /// deleted without a copy; with `archive_dir` it does not warn so.
+    #[test]
+    fn audit_retention_auto_without_archive_dir_warns() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = |c: &Config| {
+            let buf = Buf::default();
+            let w = buf.clone();
+            let sub = tracing_subscriber::fmt()
+                .with_writer(move || w.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::with_default(sub, || c.check_retention().unwrap());
+            let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            text
+        };
+        let mut c = Config::from_toml(
+            "[audit]\nsqlite_path = \"/var/lib/attenuo/a.sqlite\"\n\
+             [audit.sink]\nkind = \"file\"\npath = \"/mnt/s/c.jsonl\"\n\
+             [audit.retention]\nprune = \"auto\"\nkeep_seconds = 7776000\n",
+        )
+        .unwrap();
+        let text = logged(&c);
+        assert!(text.contains("WARN"), "{text}");
+        assert!(
+            text.contains("deletes audit records without keeping a copy"),
+            "{text}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        c.audit.retention.archive_dir = Some(dir.path().to_path_buf());
+        let text = logged(&c);
+        assert!(!text.contains("without keeping a copy"), "{text}");
+    }
+
+    /// `[audit.retention]`: off by default, an unknown mode refused, and the start-up
+    /// refusals of a prune setting that cannot work (ADR-0015).
+    #[test]
+    fn audit_retention_defaults_and_startup_refusals() {
+        let cfg = Config::from_toml("").unwrap();
+        let r = &cfg.audit.retention;
+        assert_eq!(
+            (r.prune, r.min_age_seconds, r.batch_rows),
+            (PruneMode::Off, 7_776_000, 10_000)
+        );
+        cfg.check_retention().unwrap();
+        let e = Config::from_toml("[audit.retention]\nprune = \"daily\"\n").unwrap_err();
+        assert!(
+            e.to_string().contains("\"off\", \"manual\" or \"auto\""),
+            "{e}"
+        );
+        // archive_dir is a key of "auto" only.
+        let e = Config::from_toml("[audit.retention]\narchive_dir = \"/a\"\n")
+            .unwrap()
+            .check_retention()
+            .unwrap_err();
+        assert!(e.to_string().contains("only for prune = \"auto\""), "{e}");
+        assert!(Config::from_toml("[audit.retention]\narchive = \"/a\"\n").is_err());
+
+        let manual = |extra: &str| {
+            Config::from_toml(&format!(
+                "[audit]\nsqlite_path = \"/var/lib/attenuo/a.sqlite\"\n\
+                 [audit.sink]\nkind = \"file\"\npath = \"/mnt/s/c.jsonl\"\n\
+                 [audit.retention]\nprune = \"manual\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        manual("").check_retention().unwrap();
+        // In memory: nothing to prune.
+        let mut c = manual("");
+        c.audit.sqlite_path = ":memory:".into();
+        let e = c.check_retention().unwrap_err().to_string();
+        assert!(e.contains(":memory:"), "{e}");
+        // No sink: the anchor would never leave the host.
+        let mut c = manual("");
+        c.audit.sink = None;
+        let e = c.check_retention().unwrap_err().to_string();
+        assert!(e.contains("[audit.sink]"), "{e}");
+        // Below the run-state retention: a week of leases plus 30 days of run state.
+        let e = manual("min_age_seconds = 3196799\n")
+            .check_retention()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("3196800"), "{e}");
+        manual("min_age_seconds = 3196800\n")
+            .check_retention()
+            .unwrap();
+        // The per-user window retention counts too, and a retention of 0 drops its term.
+        let mut c = manual("min_age_seconds = 3196800\n");
+        c.leases.user_window_retention_seconds = 4_000_000;
+        assert!(c.check_retention().is_err());
+        let mut c = manual("min_age_seconds = 3024000\n");
+        c.leases.retention_seconds = 0;
+        c.check_retention().unwrap();
+        // batch_rows is checked whatever prune is.
+        let e = Config::from_toml("[audit.retention]\nbatch_rows = 0\n")
+            .unwrap()
+            .check_retention()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("batch_rows"), "{e}");
+        // So is a min_age_seconds that would not fit below the clock.
+        let e = Config::from_toml("[audit.retention]\nmin_age_seconds = 9223372036854775807\n")
+            .unwrap()
+            .check_retention()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at most 3153600000"), "{e}");
+        let huge = RetentionSection {
+            min_age_seconds: u64::MAX,
+            ..RetentionSection::default()
+        };
+        assert_eq!(
+            huge.min_age(),
+            time::Duration::seconds(i64::try_from(MAX_PRUNE_MIN_AGE_SECONDS).unwrap())
+        );
+    }
+
     #[test]
     fn limits_defaults() {
         let l = Config::from_toml("").unwrap().limits;
@@ -3643,6 +4891,114 @@ mod tests {
         )
         .unwrap();
         edges.limits.check().unwrap();
+    }
+
+    /// The section digests an agents reload compares: the example (every section in use)
+    /// serializes; a config compares equal to itself; a change in a section names that section
+    /// only; the lists that have reloads of their own are left out; a section the file leaves
+    /// out compares equal to one written with its defaults.
+    #[test]
+    fn section_digests_name_the_sections_that_differ() {
+        let text = include_str!("../../../config/example.toml");
+        let cfg = Config::from_toml(text).unwrap();
+        let base = cfg.section_digests().unwrap();
+        assert!(base
+            .differing(&cfg.clone().section_digests().unwrap())
+            .is_empty());
+        let mut other = cfg.clone();
+        other
+            .agents
+            .push(AgentConfig::with_secret_sha256("x", "0".repeat(64)));
+        other.peps.clear();
+        other.admin.operators.clear();
+        other.issuer.private_key_pem_path = Some("/elsewhere/issuer.pem".into());
+        other.issuer.previous_key_paths = vec!["/elsewhere/old.pem".into()];
+        assert!(base.differing(&other.section_digests().unwrap()).is_empty());
+        other.server.public_url = Some("https://other.example".into());
+        other.root_grants.clear();
+        other.admin.token = Some("another".into());
+        assert_eq!(
+            base.differing(&other.section_digests().unwrap()),
+            ["[[root_grants]]", "[admin]", "[server]"]
+        );
+        let empty = Config::from_toml("").unwrap().section_digests().unwrap();
+        let spelled = Config::from_toml("[limits]\n[leases]\n").unwrap();
+        assert!(empty
+            .differing(&spelled.section_digests().unwrap())
+            .is_empty());
+    }
+
+    /// A reload's parse names the line of a TOML error and never quotes it.
+    #[test]
+    fn reparse_does_not_quote_the_file() {
+        let text = "[admin]\ntoken = \"a-secret-token-0123456789abcdef\"\n[[agents]\n";
+        let err = format!(
+            "{:#}",
+            Config::reparse(text, std::iter::empty::<(String, String)>()).unwrap_err()
+        );
+        assert!(err.contains("line 3"), "{err}");
+        assert!(!err.contains("a-secret-token"), "{err}");
+        let shape = "[admin]\ntoken = \"a-secret-token-0123456789abcdef\"\n[[agents]]\nid = 1\n";
+        let err = format!(
+            "{:#}",
+            Config::reparse(shape, std::iter::empty::<(String, String)>()).unwrap_err()
+        );
+        assert!(err.contains("line 4"), "{err}");
+        assert!(!err.contains("a-secret-token"), "{err}");
+    }
+
+    /// A value the deserializer refused is never repeated: not a string of the wrong type, not
+    /// an unknown variant, not a string inside a list. The key, the table and the expected type
+    /// stay.
+    #[test]
+    fn toml_error_text_never_repeats_a_value() {
+        let parse = |text: &str| {
+            format!(
+                "{:#}",
+                Config::reparse(text, std::iter::empty::<(String, String)>()).unwrap_err()
+            )
+        };
+        for (text, want) in [
+            (
+                "[limits]\nmax_in_flight = \"s3cret-hunter2-wrong-type\"\n",
+                "(line 2, key `max_in_flight` in [limits]): invalid type: string \"…\", expected",
+            ),
+            (
+                "[token]\nactor_auth = \"s3cret-hunter2-variant\"\n",
+                "(line 2, key `actor_auth` in [token]): unknown variant `…`, expected one of",
+            ),
+            (
+                "[server]\nlisten = [\"s3cret-hunter2-in-a-list\"]\n",
+                "(line 2, key `listen` in [server]): invalid type: sequence",
+            ),
+            (
+                "[server]\nlisten = 's3cret-hunter2-literal'\n",
+                "(line 2, key `listen` in [server]):",
+            ),
+        ] {
+            let err = parse(text);
+            assert!(err.contains(want), "{want}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn redact_quoted_blanks_each_string() {
+        assert_eq!(
+            redact_quoted(r#"invalid type: string "a\"b", expected "c" or `d`"#),
+            r#"invalid type: string "…", expected "…" or `d`"#
+        );
+        assert_eq!(redact_quoted("no quotes"), "no quotes");
+        assert_eq!(redact_quoted("open \"never closed"), "open \"…");
+    }
+
+    /// `SectionDigests` prints its section names, never a digest.
+    #[test]
+    fn section_digests_debug_names_only() {
+        let cfg = Config::from_toml("[admin]\ntoken = \"t-0123456789abcdef0123456789\"\n").unwrap();
+        let shown = format!("{:?}", cfg.section_digests().unwrap());
+        assert!(shown.contains("admin"), "{shown}");
+        assert!(!shown.chars().any(|c| c.is_ascii_digit()), "{shown}");
     }
 
     #[test]
@@ -3791,6 +5147,81 @@ mod tests {
         }
         // A jwks given as a table instead of JSON text is refused when parsing.
         assert!(Config::from_toml("[[agents]]\nid = \"a\"\njwks = { keys = [] }\n").is_err());
+    }
+
+    /// `tls_client_certificate_bound_access_tokens`: off by default; on, it needs a listener
+    /// that takes client certificates and does not go with `dpop = "required"`.
+    #[test]
+    fn certificate_binding_is_off_by_default_and_checked_at_start() {
+        let d = TokenSection::default();
+        assert!(!d.tls_client_certificate_bound_access_tokens);
+        d.check_certificate_binding(false).unwrap();
+        let cfg = Config::from_toml("[token]\n").unwrap();
+        assert!(!cfg.token.tls_client_certificate_bound_access_tokens);
+
+        let on = Config::from_toml("[token]\ntls_client_certificate_bound_access_tokens = true\n")
+            .unwrap();
+        assert!(on.token.tls_client_certificate_bound_access_tokens);
+        on.token.check_certificate_binding(true).unwrap();
+        let e = on.token.check_certificate_binding(false).unwrap_err();
+        assert!(e.to_string().contains("client certificates"), "{e}");
+
+        for dpop in ["off", "optional"] {
+            let cfg = Config::from_toml(&format!(
+                "[token]\ntls_client_certificate_bound_access_tokens = true\ndpop = \"{dpop}\"\n"
+            ))
+            .unwrap();
+            cfg.token.check_certificate_binding(true).unwrap();
+        }
+        let cfg = Config::from_toml(
+            "[token]\ntls_client_certificate_bound_access_tokens = true\ndpop = \"required\"\n",
+        )
+        .unwrap();
+        let e = cfg.token.check_certificate_binding(true).unwrap_err();
+        assert!(e.to_string().contains("dpop = \"required\""), "{e}");
+        // Off, nothing is checked.
+        let cfg = Config::from_toml("[token]\ndpop = \"required\"\n").unwrap();
+        cfg.token.check_certificate_binding(false).unwrap();
+        // Not a boolean: refused when parsing.
+        assert!(Config::from_toml(
+            "[token]\ntls_client_certificate_bound_access_tokens = \"yes\"\n"
+        )
+        .is_err());
+    }
+
+    /// `dpop_future_skew_seconds`: default 10, or the max age when that is smaller; set, from
+    /// 0 up to `dpop_max_age_seconds`.
+    #[test]
+    fn dpop_future_skew_is_bounded_by_the_max_age() {
+        let d = TokenSection::default();
+        assert_eq!(d.dpop_future_skew(), DEFAULT_DPOP_FUTURE_SKEW_SECONDS);
+        d.check_dpop().unwrap();
+        // A short max age with no skew set starts, with the skew at the max age.
+        let short = Config::from_toml("[token]\ndpop_max_age_seconds = 5\n")
+            .unwrap()
+            .token;
+        short.check_dpop().unwrap();
+        assert_eq!(short.dpop_future_skew(), 5);
+        let set = Config::from_toml("[token]\ndpop_future_skew_seconds = 0\n")
+            .unwrap()
+            .token;
+        assert_eq!(set.dpop_future_skew(), 0);
+        for good in [
+            "[token]\ndpop_future_skew_seconds = 0\n",
+            "[token]\ndpop_max_age_seconds = 60\ndpop_future_skew_seconds = 60\n",
+        ] {
+            Config::from_toml(good).unwrap().token.check_dpop().unwrap();
+        }
+        let bad = "[token]\ndpop_max_age_seconds = 60\ndpop_future_skew_seconds = 61\n";
+        let err = Config::from_toml(bad)
+            .unwrap()
+            .token
+            .check_dpop()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dpop_future_skew_seconds"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -4230,6 +5661,8 @@ mod tests {
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_url: Some(url.into()),
             allow_insecure_http: insecure,
+            tls: None,
+            forwarded_client_cert: None,
         };
         for ok in [
             "https://attenuo.example.com",
@@ -4265,6 +5698,119 @@ mod tests {
         assert!(toml.server.allow_insecure_http);
         toml.server.check_public_url().unwrap();
         assert!(!Config::default().server.allow_insecure_http);
+    }
+
+    /// `[server.tls]` parses with its two keys, refuses unknown and missing keys, and is unset
+    /// by default.
+    #[test]
+    fn server_tls_section_parses_strictly() {
+        assert_eq!(Config::default().server.tls, None);
+        assert_eq!(Config::from_toml("[server]\n").unwrap().server.tls, None);
+        let cfg = Config::from_toml(
+            "[server]\npublic_url = \"https://localhost:8443\"\n[server.tls]\n\
+             cert_pem_path = \"tls/server.crt\"\nkey_pem_path = \"tls/server.key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.server.tls,
+            Some(ServerTlsSection {
+                cert_pem_path: "tls/server.crt".into(),
+                key_pem_path: "tls/server.key".into(),
+                client_certificates: ClientCertificates::Off,
+            })
+        );
+        cfg.server.check_public_url().unwrap();
+        assert!(!cfg.server.asks_for_client_certificates());
+        let unknown = Config::from_toml(
+            "[server.tls]\ncert_pem_path = \"a\"\nkey_pem_path = \"b\"\n\
+             client_ca_pem_path = \"ca.pem\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{unknown:#}").contains("client_ca_pem_path"),
+            "{unknown:#}"
+        );
+        // `client_certificates`: "off" (the default) or "optional", nothing else.
+        let with = |v: &str| {
+            Config::from_toml(&format!(
+                "[server.tls]\ncert_pem_path = \"a\"\nkey_pem_path = \"b\"\n\
+                 client_certificates = {v}\n"
+            ))
+        };
+        let optional = with("\"optional\"").unwrap();
+        assert_eq!(
+            optional.server.tls.as_ref().unwrap().client_certificates,
+            ClientCertificates::Optional
+        );
+        assert!(optional.server.asks_for_client_certificates());
+        assert_eq!(
+            with("\"off\"")
+                .unwrap()
+                .server
+                .tls
+                .unwrap()
+                .client_certificates,
+            ClientCertificates::Off
+        );
+        for bad in ["\"required\"", "\"on\"", "true", "\"Optional\""] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        for missing in ["cert_pem_path = \"a\"\n", "key_pem_path = \"b\"\n", ""] {
+            let toml = format!("[server.tls]\n{missing}");
+            assert!(Config::from_toml(&toml).is_err(), "{toml}");
+        }
+    }
+
+    /// With `[server.tls]` the public URL must be set and `https://`, and
+    /// `allow_insecure_http` is refused; without it nothing changes.
+    #[test]
+    fn server_tls_needs_an_https_public_url() {
+        let tls = Some(ServerTlsSection {
+            cert_pem_path: "c".into(),
+            key_pem_path: "k".into(),
+            client_certificates: ClientCertificates::default(),
+        });
+        let at = |listen: &str, url: Option<&str>, insecure: bool| ServerSection {
+            listen: listen.parse().unwrap(),
+            public_url: url.map(Into::into),
+            allow_insecure_http: insecure,
+            tls: tls.clone(),
+            forwarded_client_cert: None,
+        };
+        at("0.0.0.0:8443", Some("https://attenuo.example.com"), false)
+            .check_public_url()
+            .unwrap();
+        at("127.0.0.1:8443", Some("https://localhost:8443"), false)
+            .check_public_url()
+            .unwrap();
+        for url in [
+            "http://attenuo.example.com",
+            "http://127.0.0.1:8443",
+            "http://localhost",
+        ] {
+            for listen in ["0.0.0.0:8443", "127.0.0.1:8443"] {
+                let err = at(listen, Some(url), false)
+                    .check_public_url()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("[server.tls]"), "{url}: {err}");
+                assert!(err.contains("https://"), "{url}: {err}");
+            }
+        }
+        let err = at("127.0.0.1:8443", None, false)
+            .check_public_url()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("public_url is not"), "{err}");
+        let err = at("0.0.0.0:8443", Some("https://attenuo.example.com"), true)
+            .check_public_url()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_insecure_http"), "{err}");
+        // The https check does not replace the others.
+        assert!(at("0.0.0.0:8443", Some("https://"), false)
+            .check_public_url()
+            .is_err());
     }
 
     #[test]

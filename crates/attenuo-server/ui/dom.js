@@ -73,6 +73,38 @@ export function link(segments, text, attrs = {}) {
   return h('a', { ...attrs, href }, text);
 }
 
+/**
+ * Open a modal dialog on <body>, labelled by the element with id `labelledBy`, holding
+ * `content`. Escape removes it, and so does leaving the page (the router removes every
+ * dialog, so a dialog never acts for a page that is gone). While `opts.busy()` is true (a
+ * request of the dialog is in flight), Escape does not close it: the `cancel` event is
+ * cancelled, and should the browser close it anyway (it may, for a repeated Escape), it is
+ * shown again. Returns {dialog, close}.
+ */
+export function modal(labelledBy, content, opts = {}) {
+  const busy = typeof opts.busy === 'function' ? opts.busy : () => false;
+  const dialog = h('dialog', { 'aria-labelledby': labelledBy }, content);
+  let closing = false;
+  const close = () => {
+    closing = true;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  };
+  dialog.addEventListener('cancel', (ev) => {
+    if (busy()) {
+      ev.preventDefault();
+      return;
+    }
+    dialog.remove();
+  });
+  dialog.addEventListener('close', () => {
+    if (!closing && busy() && dialog.isConnected) dialog.showModal();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  return { dialog, close };
+}
+
 /** A monospace span, for ids, hashes and seqs. */
 export function mono(text, attrs = {}) {
   return h('span', { ...attrs, class: `mono ${attrs.class || ''}`.trim() }, text ?? '');
@@ -104,6 +136,18 @@ export function pill(text, kind = '', big = false) {
 
 export function decisionPill(decision, big = false) {
   return pill(decision || '?', decision === 'allow' ? 'allow' : decision === 'deny' ? 'deny' : '', big);
+}
+
+// Records that always carry `allow` without deciding anything. Approval records
+// stay pills: a request is a deny, and a grant is an allow or a deny.
+const NOT_DECISIONS = new Set(['tool_result', 'search']);
+
+/** The decision cell of an audit row: a pill for a decision, a dash for a record that is none. */
+export function recordPill(record, big = false) {
+  if (NOT_DECISIONS.has(record.kind)) {
+    return h('span', { class: 'muted', title: `A ${record.kind} record is not a decision` }, '—');
+  }
+  return decisionPill(record.decision, big);
 }
 
 /** Lease state from a registry row or tree node: active, revoked or expired. */
@@ -184,6 +228,7 @@ export const REASONS = {
   token_issued: 'A token was issued (root mint or exchange).',
   lease_renewed: 'A lease was renewed.',
   admin_action: 'An action taken with the admin token.',
+  search_answered: 'An AuthZEN action search was answered. Not a decision: nothing was allowed, charged or approved.',
   policy_invalid: 'A policy reload was refused because the file did not load.',
   // Approvals (ADR-0009).
   approval_required: 'A policy gated the call on an approval; the agent got JSON-RPC -32008.',

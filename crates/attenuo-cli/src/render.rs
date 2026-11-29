@@ -220,9 +220,16 @@ fn strs(v: &Value) -> Vec<&str> {
 /// Decisions, token issuance, lease and admin records print `ALLOW`/`DENY` and the reason as
 /// they always did (the latter three name themselves in `server/tool`, e.g.
 /// `attenuo/token.exchange`). The records that are not decisions but would read like one,
-/// `tool_result`, `approval_request` and `approval_grant`, print their kind in place of
-/// `ALLOW`/`DENY` and the details that matter for that kind.
+/// `tool_result`, `approval_request`, `approval_grant` and `search`, print their kind in place
+/// of `ALLOW`/`DENY` and the details that matter for that kind.
+///
+/// Control characters are escaped: `server`, `tool` and the names in a record are the
+/// caller's, and a terminal would act on them (SR-59).
 pub(crate) fn fmt_audit_entry(e: &Value) -> String {
+    escape_controls(&audit_entry_line(e))
+}
+
+fn audit_entry_line(e: &Value) -> String {
     let r = &e["record"];
     let agents = strs(&r["agents"]);
     // Admin actions have no delegation chain, so no agents.
@@ -267,6 +274,14 @@ pub(crate) fn fmt_audit_entry(e: &Value) -> String {
                 s(a, "outcome"),
                 s(a, "by")
             )
+        }
+        "search" => {
+            let n = |key: &str| {
+                r["search"][key]
+                    .as_u64()
+                    .map_or("-".to_string(), |n| n.to_string())
+            };
+            format!("evaluated={} permitted={}", n("evaluated"), n("permitted"))
         }
         _ => String::new(),
     };
@@ -334,6 +349,9 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
     }
     if r["dpop_bound"] == true {
         out.push_str("dpop        bound\n");
+    }
+    if r["cert_bound"] == true {
+        out.push_str("certificate bound\n");
     }
     out.push_str(&format!("hash        {}\n", s(e, "entry_hash")));
     out.push_str(&format!("prev hash   {}\n", s(e, "prev_hash")));
@@ -867,6 +885,170 @@ pub(crate) fn render_evaluation(v: &Value) -> String {
     out
 }
 
+/// The answer of `POST /admin/agents/reload` (`attenuo admin agent reload`): a summary line
+/// per list, each id added, removed or changed, and the sections that need a restart. The
+/// warnings go to stderr ([`agents_reload_warnings`]).
+pub(crate) fn render_agents_reload(v: &Value) -> String {
+    let ids = |list: &Value, key: &str| -> Vec<String> {
+        list[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(escape_controls))
+            .collect()
+    };
+    let mut out = String::new();
+    let mut lines = String::new();
+    for (key, what) in [("agents", "agent"), ("peps", "pep")] {
+        let list = &v[key];
+        let (added, removed, changed) = (
+            ids(list, "added"),
+            ids(list, "removed"),
+            ids(list, "changed"),
+        );
+        out.push_str(&format!(
+            "{key}: {} in force, {} added, {} removed, {} changed\n",
+            list["count"].as_u64().unwrap_or_default(),
+            added.len(),
+            removed.len(),
+            changed.len()
+        ));
+        for (verb, list) in [
+            ("added", &added),
+            ("removed", &removed),
+            ("changed", &changed),
+        ] {
+            for id in list {
+                lines.push_str(&format!("  {verb:<8} {what:<5} {id}\n"));
+            }
+        }
+    }
+    out.push_str(&lines);
+    let restart: Vec<String> = v["restart_needed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(escape_controls))
+        .collect();
+    if !restart.is_empty() {
+        out.push_str(&format!(
+            "not reloaded, differ from the running config (restart to apply): {}\n",
+            restart.join(", ")
+        ));
+    }
+    out
+}
+
+/// The answer of `POST /admin/keys/reload` (`attenuo admin key reload`): the signing key id
+/// before and after, the verifying key ids, each id added or removed, and the sections that
+/// need a restart. Key ids only: the answer holds no key. What stays keyed by the startup key
+/// and the warnings go to stderr ([`keys_reload_warnings`]).
+pub(crate) fn render_keys_reload(v: &Value) -> String {
+    let strs = |key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(escape_controls))
+            .collect()
+    };
+    let one = |key: &str| escape_controls(v[key].as_str().unwrap_or("-"));
+    let (signing, before) = (one("signing_kid"), one("previous_signing_kid"));
+    let mut out = if v["changed"].as_bool() == Some(false) {
+        format!("signing key: {signing} (unchanged)\n")
+    } else if signing == before {
+        format!("signing key: {signing} (kept)\n")
+    } else {
+        format!("signing key: {before} -> {signing}\n")
+    };
+    let (kids, added, removed) = (strs("verifying_kids"), strs("added"), strs("removed"));
+    out.push_str(&format!(
+        "verifying keys: {} in force, {} added, {} removed\n",
+        kids.len(),
+        added.len(),
+        removed.len()
+    ));
+    for (verb, list) in [("added", &added), ("removed", &removed)] {
+        for kid in list {
+            out.push_str(&format!("  {verb:<8} {kid}\n"));
+        }
+    }
+    out.push_str(&format!(
+        "audit checkpoints signed by: {}\n",
+        one("audit_signing_kid")
+    ));
+    let restart = strs("restart_needed");
+    if !restart.is_empty() {
+        out.push_str(&format!(
+            "not reloaded, differ from the running config (restart to apply): {}\n",
+            restart.join(", ")
+        ));
+    }
+    out
+}
+
+/// The answer of `POST /admin/tls/reload` (`attenuo admin tls reload`): the SHA-256 of the
+/// certificate before and after, its validity dates and the length of its chain.
+pub(crate) fn render_tls_reload(v: &Value) -> String {
+    let one = |key: &str| escape_controls(v[key].as_str().unwrap_or("-"));
+    let (now, before) = (
+        one("certificate_sha256"),
+        one("previous_certificate_sha256"),
+    );
+    let mut out = if v["changed"].as_bool() == Some(false) {
+        format!("certificate (sha256): {now} (unchanged)\n")
+    } else {
+        format!("certificate (sha256): {before} -> {now}\n")
+    };
+    out.push_str(&format!(
+        "valid from {} until {}\n",
+        one("not_before"),
+        one("not_after")
+    ));
+    out.push_str(&format!(
+        "chain: {} certificate(s); new connections use it, open ones keep the old one\n",
+        v["chain_length"].as_u64().unwrap_or_default()
+    ));
+    out
+}
+
+/// The warnings of an agents or keys reload, one `warning:` line each, for stderr: those about
+/// what is now in force (`warnings`), then those about the file's own settings, which a restart
+/// would apply (`restart_warnings`). Empty when there are none.
+/// The stderr lines of `attenuo admin key reload`, in both modes: one `warning:` line for
+/// what stays keyed by the startup key (`kept_until_restart`), then the answer's `warnings`.
+pub(crate) fn keys_reload_warnings(v: &Value) -> String {
+    let kept: Vec<String> = v["kept_until_restart"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(escape_controls))
+        .collect();
+    let mut out = String::new();
+    if !kept.is_empty() {
+        out.push_str(&format!(
+            "warning: still keyed by the startup key (restart to re-key): {}\n",
+            kept.join(", ")
+        ));
+    }
+    out.push_str(&agents_reload_warnings(v));
+    out
+}
+
+pub(crate) fn agents_reload_warnings(v: &Value) -> String {
+    let mut out = String::new();
+    for w in ["warnings", "restart_warnings"]
+        .iter()
+        .flat_map(|k| v[*k].as_array().into_iter().flatten())
+    {
+        out.push_str(&format!(
+            "warning: {}\n",
+            escape_controls(w.as_str().unwrap_or_default())
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     /// An entry as `GET /admin/audit` returns it, with `extra` merged into the record.
@@ -938,6 +1120,34 @@ mod tests {
         declined["record"]["approval"]["outcome"] = json!("decline");
         declined["record"]["approval"]["by"] = json!("user");
         assert!(fmt_audit_entry(&declined).contains("outcome=decline by=user"));
+    }
+
+    #[test]
+    fn search_line_names_its_kind_and_counts() {
+        let e = entry(
+            8,
+            "search",
+            json!({"reason": "search_answered", "tool": "authzen.search",
+                   "search": {"evaluated": 4, "permitted": 3}}),
+        );
+        assert_eq!(
+            fmt_audit_entry(&e),
+            "#8    2026-10-24T10:00:00Z  search  github/authzen.search  planner > coder for alice  evaluated=4 permitted=3  id=rec1"
+        );
+    }
+
+    #[test]
+    fn a_line_escapes_the_callers_control_characters() {
+        let mut e = entry(
+            9,
+            "search",
+            json!({"reason": "search_answered", "tool": "authzen.search",
+                   "search": {"evaluated": 0, "permitted": 0}}),
+        );
+        e["record"]["server"] = json!("x\u{1b}[2J\ny");
+        let line = fmt_audit_entry(&e);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("x\\u{1b}[2J\\ny/authzen.search"), "{line:?}");
     }
 
     #[test]
@@ -1521,5 +1731,90 @@ would revoke 1 lease(s) if revoked now
             r" --x 'it'\''s a b'"
         );
         assert_eq!(repeat_flags(&[("--x", Some(String::new()))]), " --x ''");
+    }
+
+    #[test]
+    fn keys_reload_lists_the_kids_and_the_restart_notes() {
+        let out = super::render_keys_reload(&json!({
+            "signing_kid": "new", "previous_signing_kid": "old", "changed": true,
+            "verifying_kids": ["new", "old"], "added": ["new"], "removed": ["older"],
+            "audit_signing_kid": "new", "kept_until_restart": ["[token] dpop_nonce"],
+            "restart_needed": ["[server]"], "warnings": [], "audit_id": "x",
+        }));
+        assert_eq!(
+            out,
+            "signing key: old -> new\n\
+             verifying keys: 2 in force, 1 added, 1 removed\n\
+             \x20 added    new\n\
+             \x20 removed  older\n\
+             audit checkpoints signed by: new\n\
+             not reloaded, differ from the running config (restart to apply): [server]\n"
+        );
+        let same = super::render_keys_reload(&json!({
+            "signing_kid": "k", "previous_signing_kid": "k", "changed": false,
+            "verifying_kids": ["k"], "added": [], "removed": [], "audit_signing_kid": "k",
+            "kept_until_restart": [], "restart_needed": [],
+        }));
+        assert_eq!(
+            same,
+            "signing key: k (unchanged)\n\
+             verifying keys: 1 in force, 0 added, 0 removed\n\
+             audit checkpoints signed by: k\n"
+        );
+        let kept = super::render_keys_reload(&json!({
+            "signing_kid": "k", "previous_signing_kid": "k", "changed": true,
+            "verifying_kids": ["k", "a"], "added": ["a"], "removed": [], "audit_signing_kid": "k",
+        }));
+        assert!(kept.starts_with("signing key: k (kept)\n"), "{kept}");
+        assert_eq!(
+            super::keys_reload_warnings(&json!({
+                "kept_until_restart": ["[token] dpop_nonce"], "warnings": ["w1"],
+            })),
+            "warning: still keyed by the startup key (restart to re-key): [token] dpop_nonce\n\
+             warning: w1\n"
+        );
+        assert_eq!(
+            super::keys_reload_warnings(&json!({"kept_until_restart": []})),
+            ""
+        );
+    }
+
+    #[test]
+    fn agents_reload_lists_the_ids_and_the_restart_note() {
+        let out = super::render_agents_reload(&json!({
+            "agents": {"count": 2, "added": ["coder"], "removed": ["old"], "changed": ["planner"]},
+            "peps": {"count": 1, "added": [], "removed": [], "changed": ["gw"]},
+            "restart_needed": ["[[root_grants]]", "[server]"],
+            "warnings": ["w1"],
+            "audit_id": "x",
+        }));
+        assert_eq!(
+            out,
+            "agents: 2 in force, 1 added, 1 removed, 1 changed\n\
+             peps: 1 in force, 0 added, 0 removed, 1 changed\n\
+             \x20 added    agent coder\n\
+             \x20 removed  agent old\n\
+             \x20 changed  agent planner\n\
+             \x20 changed  pep   gw\n\
+             not reloaded, differ from the running config (restart to apply): \
+             [[root_grants]], [server]\n"
+        );
+        assert_eq!(
+            super::agents_reload_warnings(&json!({
+                "warnings": ["w1", "id `a\nb`"], "restart_warnings": ["r1"],
+            })),
+            "warning: w1\nwarning: id `a\\nb`\nwarning: r1\n"
+        );
+        assert_eq!(super::agents_reload_warnings(&json!({"warnings": []})), "");
+        let quiet = super::render_agents_reload(&json!({
+            "agents": {"count": 0, "added": [], "removed": [], "changed": []},
+            "peps": {"count": 0, "added": [], "removed": [], "changed": []},
+            "restart_needed": [], "warnings": [],
+        }));
+        assert_eq!(
+            quiet,
+            "agents: 0 in force, 0 added, 0 removed, 0 changed\n\
+             peps: 0 in force, 0 added, 0 removed, 0 changed\n"
+        );
     }
 }

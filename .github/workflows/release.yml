@@ -1,5 +1,7 @@
-# Release workflow. First run: tag v0.1.0 (2026-11-19). The builds and the image succeeded;
-# the draft-release job failed on the SBOM file name, fixed since and not yet re-run.
+# Release workflow. First full run: tag v0.2.1 (tagged 2026-11-24). It built the four binary
+# archives with their checksums, pushed and signed the multi-arch (amd64, arm64) image, and
+# created the draft release. Earlier runs did not get this far: at v0.1.0 the draft-release
+# job failed on the SBOM file name, and at v0.2.0 the image job failed, so nothing was released.
 #
 # Trigger: pushing a tag `vX.Y.Z[-suffix]` (see "Releases" in CONTRIBUTING.md).
 #
@@ -112,7 +114,10 @@ jobs:
   image:
     name: Container image (GHCR, cosign, SBOM)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The arm64 half builds under QEMU and is slow: 59 minutes at v0.1.0, and over the old
+    # 60 minute limit at v0.2.0, which cancelled the job and so the draft release. Building
+    # arm64 on a native arm runner would be faster; until then the limit leaves room.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -121,7 +126,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -209,7 +214,7 @@ jobs:
         env:
           OUTPUT: RELEASE_NOTES.md
       - name: Create draft release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}

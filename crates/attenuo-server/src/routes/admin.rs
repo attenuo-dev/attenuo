@@ -28,6 +28,7 @@ use super::page;
 use super::{audit_admin, bearer_of, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
+use crate::notify::LeaseRevocation;
 use crate::operators::{required_role, AdminIdentity, AuthFailure};
 use crate::state::AppState;
 use attenuo_core::Decision;
@@ -197,6 +198,18 @@ pub async fn revoke_lease(
             )
             .inspect_err(|e| tracing::error!(error = ?e.detail, "admin revoke was not audited"))
             .ok();
+            let named = std::slice::from_ref(&lease);
+            notify_revoked(
+                state,
+                &who,
+                named,
+                &[],
+                None,
+                revoked,
+                &reason,
+                now,
+                audit_id,
+            );
             Ok(Json(json!({
                 "lease_id": lease,
                 "revoked": revoked,
@@ -205,6 +218,48 @@ pub async fn revoke_lease(
             })))
         })
         .await
+}
+
+/// `[leases.notify]`: after a revocation that changed at least one lease, and its audit
+/// record (`audit_id`, `None` when it could not be written), store and queue one
+/// `lease.revoked` notice naming the top leases of what was revoked
+/// ([`LeaseRevocation::tops`] over `matched` and `revoked`; for a revocation by id `matched`
+/// is the lease and `revoked` is left empty) and their chains. Local reads and one outbox
+/// insert, never the network: a receiver that is slow or down cannot delay or fail the
+/// revocation. Nothing is sent when `revoked` is 0 or the notifier is unset.
+#[allow(clippy::too_many_arguments)]
+fn notify_revoked(
+    state: &AppState,
+    who: &AdminIdentity,
+    matched: &[LeaseId],
+    revoked_ids: &[LeaseId],
+    selector: Option<Value>,
+    revoked: u64,
+    reason: &str,
+    now: OffsetDateTime,
+    audit_id: Option<uuid::Uuid>,
+) {
+    let Some(n) = &state.lease_notifier else {
+        return;
+    };
+    if revoked == 0 {
+        return;
+    }
+    let (lease_ids, chain_ids, truncated) =
+        LeaseRevocation::tops(&state.leases, matched, revoked_ids);
+    n.revoked(&LeaseRevocation {
+        lease_ids,
+        chain_ids,
+        truncated,
+        selector,
+        revoked,
+        reason: reason.to_string(),
+        revoked_at: now,
+        audit_record_id: audit_id,
+        by: who.name.clone(),
+        by_subject: who.subject(),
+        nonce: uuid::Uuid::new_v4(),
+    });
 }
 
 /// Most lease ids `POST /admin/leases/revoke` lists in its response, per list (`matched`,
@@ -433,6 +488,17 @@ pub async fn revoke_by_selector(
             )
             .inspect_err(|e| tracing::error!(error = ?e.detail, "admin revoke was not audited"))
             .ok();
+            notify_revoked(
+                state,
+                &who,
+                &out.matched,
+                &out.revoked,
+                Some(shown.clone()),
+                revoked,
+                &reason,
+                now,
+                audit_id,
+            );
             Ok(selector_response(shown, &out, Some(&reason), audit_id))
         })
         .await
@@ -455,7 +521,8 @@ pub struct RefundBody {
 /// `admin` record (tool `admin.budget.refund`) naming the decision. For an allowed call whose
 /// effect an operator knows did not happen; neither the agent nor the upstream can refund.
 /// When the charge log has nothing for the decision, the audit log (append-only, every
-/// decision kept) tells why (`no_charge_refusal`): 410 `charge_pruned` when its record shows
+/// decision kept unless the log was pruned past it, `[audit.retention]`) tells why
+/// (`no_charge_refusal`): 410 `charge_pruned` when its record shows
 /// a run-limit charge (the charge-log entry was pruned, `[leases] run_state_retention_seconds`,
 /// only once the run's leases are gone), 404 `not_found` naming "charged nothing" or "unknown
 /// decision" otherwise. 409 when it was already refunded. The run usage the
@@ -528,7 +595,8 @@ pub async fn refund_budget(
 ///   when its run's root lease is revoked as well as when it is pruned: 404 `not_found` saying
 ///   so (the two cannot be told apart from the record);
 /// - any other record charged nothing: 404 `not_found`, "charged nothing";
-/// - no record with that id (or not a UUID): 404 `not_found`, "unknown decision".
+/// - no record with that id (or not a UUID): 404 `not_found`, "unknown decision", naming the
+///   prune boundary when the audit log was pruned (`[audit.retention]`).
 ///
 /// Reads only; nothing is audited for the refusal. A failed audit read is a 500.
 fn no_charge_refusal(state: &AppState, decision_id: &str) -> ApiError {
@@ -541,9 +609,18 @@ fn no_charge_refusal(state: &AppState, decision_id: &str) -> ApiError {
         Err(_) => None,
     };
     let Some(record) = record else {
-        return ApiError::not_found(format!(
-            "unknown decision `{decision_id}`: no audit record has this id; nothing to refund"
-        ));
+        return match state.audit.newest_anchor() {
+            Ok(Some(a)) => ApiError::not_found(format!(
+                "unknown decision `{decision_id}`: no audit record has this id; nothing to \
+                 refund. The audit log was pruned through seq {} at {}: a record written \
+                 before then is not in the log and may be in the prune's archive",
+                a.anchor.through_seq, a.anchor.at
+            )),
+            Ok(None) => ApiError::not_found(format!(
+                "unknown decision `{decision_id}`: no audit record has this id; nothing to refund"
+            )),
+            Err(e) => ApiError::internal(e),
+        };
     };
     let decided = record.kind == RecordKind::Decision && record.decision.is_allow();
     if decided && record.budget.is_some() {
@@ -1041,7 +1118,9 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 ///
 /// The cursor's position is a seq, so entries appended while a client pages never shift the
 /// ones it has not read: each is returned once. `head` is the newest seq (0 for an empty log);
-/// reading it signs nothing, unlike `/admin/audit/checkpoint`.
+/// reading it signs nothing, unlike `/admin/audit/checkpoint`. `first` is the first retained
+/// seq: 1, or one above the boundary of a prune (`[audit.retention]`). A range or a cursor
+/// below it is not refused: oldest first it starts at `first`, newest first it ends there.
 ///
 /// # Errors
 ///
@@ -1086,11 +1165,15 @@ pub async fn audit_range(
     } else {
         MAX_AUDIT_SCAN - 1
     };
-    let (entries, next, head) = state
+    let (entries, next, head, first) = state
         .blocking(move |s| {
             // Read before the entries: entries appended after it are outside this page.
             let head = s.audit.head()?.map_or(0, |h| h.seq);
             let end = hi.min(head);
+            // Nothing below the first retained seq is read: a range or cursor below a prune
+            // boundary starts there (ascending) or ends there (descending).
+            let first = s.audit.first_retained_seq()?;
+            let lo = lo.max(first);
             // One more than the page, to tell whether anything follows it.
             let fetch = limit + 1;
             let (mut entries, next) = match order {
@@ -1130,13 +1213,14 @@ pub async fn audit_range(
                 }
             };
             entries.truncate(limit);
-            Ok::<_, attenuo_audit::AuditError>((entries, next, head))
+            Ok::<_, attenuo_audit::AuditError>((entries, next, head, first))
         })
         .await?;
     Ok(Json(json!({
         "entries": entries,
         "next_cursor": next.map(|p| page::encode(page::List::Audit, dir, p)),
         "head": head,
+        "first": first,
     })))
 }
 
@@ -1169,11 +1253,21 @@ fn seq_range(from: Option<u64>, to: Option<u64>) -> Result<(u64, u64), ApiError>
 pub async fn audit_verify(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SignedVerifyReport>, ApiError> {
-    Ok(Json(
-        state
-            .blocking(|s| s.audit.verify_chain_signed(&s.checkpoint_keys))
-            .await?,
-    ))
+    let report = state
+        .blocking(|s| {
+            let keys = s.keys();
+            let report = s.audit.verify_chain_signed(&keys.checkpoint_keys)?;
+            // A key reload between taking the keys and reading the log can leave a checkpoint
+            // signed by a key the snapshot does not hold yet: check once more with the keys
+            // in force.
+            let now = s.keys();
+            if report.ok || now.generation() == keys.generation() {
+                return Ok(report);
+            }
+            s.audit.verify_chain_signed(&now.checkpoint_keys)
+        })
+        .await?;
+    Ok(Json(report))
 }
 
 /// `GET /admin/audit/checkpoint`: the signed checkpoint of the current head,
@@ -1260,18 +1354,30 @@ fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
 ///
 /// # Errors
 ///
-/// 404 `not_found` when there is no entry at `seq`, and 500 `server_error` when the audit log or
-/// the lease store fails.
+/// 404 `not_found` when there is no entry at `seq`, 410 `audit_pruned` when `seq` is at or
+/// below the boundary of a prune (the body adds `pruned_through`, `prune_seq` and `first`),
+/// and 500 `server_error` when the audit log or the lease store fails.
 pub async fn audit_entry(
     State(state): State<Arc<AppState>>,
     Path(seq): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
     state
         .blocking(move |s| {
-            let entry = s
-                .audit
-                .entry_at(seq)?
-                .ok_or_else(|| ApiError::not_found(format!("no audit entry at seq {seq}")))?;
+            let Some(entry) = s.audit.entry_at(seq)? else {
+                return Err(match s.audit.newest_anchor()? {
+                    Some(a) if seq <= a.anchor.through_seq => ApiError::audit_pruned(
+                        format!(
+                            "the audit entry at seq {seq} was pruned: the log starts at seq {} \
+                             (pruned through {} by the record at seq {})",
+                            a.anchor.through_seq + 1,
+                            a.anchor.through_seq,
+                            a.anchor.prune_seq
+                        ),
+                        &a.anchor,
+                    ),
+                    _ => ApiError::not_found(format!("no audit entry at seq {seq}")),
+                });
+            };
             entry_view(s, entry).map(Json)
         })
         .await
@@ -1283,8 +1389,9 @@ pub async fn audit_entry(
 ///
 /// # Errors
 ///
-/// 400 `invalid_request` when `id` is not a UUID, 404 `not_found` when no record has it, and 500
-/// `server_error` when the audit log or the lease store fails.
+/// 400 `invalid_request` when `id` is not a UUID, 404 `not_found` when no record has it (the
+/// message names the prune boundary when the log was pruned: ids carry no time, so a pruned
+/// id is not told apart), and 500 `server_error` when the audit log or the lease store fails.
 pub async fn audit_record(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1294,10 +1401,18 @@ pub async fn audit_record(
     state
         .blocking(move |s| {
             // Records store the hyphenated lower-case form.
-            let entry = s
-                .audit
-                .entry_by_record_id(&id.to_string())?
-                .ok_or_else(|| ApiError::not_found(format!("no audit record with id {id}")))?;
+            let Some(entry) = s.audit.entry_by_record_id(&id.to_string())? else {
+                // A record id carries no time, so a pruned id cannot be told from an unknown one.
+                return Err(match s.audit.newest_anchor()? {
+                    Some(a) => ApiError::not_found(format!(
+                        "no audit record with id {id}; the log was pruned through seq {} at {}: \
+                         a record written before then is not in the log and may be in the \
+                         prune's archive",
+                        a.anchor.through_seq, a.anchor.at
+                    )),
+                    None => ApiError::not_found(format!("no audit record with id {id}")),
+                });
+            };
             entry_view(s, entry).map(Json)
         })
         .await
@@ -1375,7 +1490,7 @@ const EXPORT_PAGE: usize = 500;
 /// Query of `GET /admin/audit/export`: the range and the optional filters.
 #[derive(Debug, Deserialize)]
 pub struct ExportQuery {
-    /// First sequence number (default 1).
+    /// First sequence number (default 1, or one above the boundary of a prune).
     pub from: Option<u64>,
     /// Last sequence number, inclusive (default: the head when the export starts).
     pub to: Option<u64>,
@@ -1402,6 +1517,10 @@ enum ExportPhase {
 /// `attenuo_audit::export`), streamed a page at a time so a large range never sits in memory.
 /// Verify the result offline with `attenuo audit verify --file`.
 ///
+/// After a prune (`[audit.retention]`) `from` defaults to the first retained seq, and an export
+/// from there carries the signed anchor in its header (`anchor`), so that `attenuo audit verify
+/// --file` checks the file continues the pruned prefix (`from_anchor`).
+///
 /// `kind`, `chain_id`, `tool` and `decision` keep only the matching entries. The header then
 /// carries a `filter` member and the file cannot be verified (its chain has gaps); verify an
 /// unfiltered export.
@@ -1409,7 +1528,8 @@ enum ExportPhase {
 /// # Errors
 ///
 /// 400 `invalid_request` when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
-/// for `GET /admin/audit`) or `kind` names more than one kind, and 500 `server_error` when the head
+/// for `GET /admin/audit`) or `kind` names more than one kind; 410 `audit_pruned` when `from` or
+/// `to` is at or below the boundary of a prune; and 500 `server_error` when the head
 /// cannot be read. A read failure once the stream has started ends the stream with an error
 /// instead.
 pub async fn audit_export(
@@ -1418,17 +1538,36 @@ pub async fn audit_export(
 ) -> Result<Response, ApiError> {
     use futures_util::stream;
 
-    let from = q.from.unwrap_or(1);
-    if from == 0 {
+    if q.from == Some(0) {
         return Err(ApiError::bad_request(
             "invalid_request",
             "`from` must be at least 1",
         ));
     }
-    let head = state
-        .blocking(|s| s.audit.head())
-        .await?
-        .map_or(0, |h| h.seq);
+    let (head, anchor) = state
+        .blocking(|s| Ok::<_, AuditError>((s.audit.head()?, s.audit.newest_anchor()?)))
+        .await?;
+    let head = head.map_or(0, |h| h.seq);
+    let anchor = anchor.map(|a| a.anchor);
+    let first = anchor.as_ref().map_or(1, |a| a.through_seq + 1);
+    let header_anchor_floor = anchor.as_ref().map(|a| a.through_seq);
+    let from = q.from.unwrap_or(first);
+    // An export never claims a range it cannot hold.
+    if let Some(a) = anchor.as_ref() {
+        for (name, v) in [("from", q.from), ("to", q.to)] {
+            if let Some(v) = v.filter(|v| *v <= a.through_seq) {
+                return Err(ApiError::audit_pruned(
+                    format!(
+                        "`{name}` = {v} is pruned: the log was pruned through seq {} and starts \
+                         at seq {first}; export from {first}, and find older entries in the \
+                         prune's archive",
+                        a.through_seq
+                    ),
+                    a,
+                ));
+            }
+        }
+    }
     let to = q.to.map_or(head, |t| t.min(head));
     if q.to.is_some_and(|t| t < from) {
         return Err(ApiError::bad_request(
@@ -1457,10 +1596,15 @@ pub async fn audit_export(
         decision: parsed.decision,
     };
     let exported_at = state.now().format(&Rfc3339).map_err(ApiError::internal)?;
+    // From the first retained seq, the header carries the anchor that seq continues from.
+    let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
     let header = attenuo_audit::header_line(
-        &attenuo_audit::ExportHeader::new(from, to, exported_at).with_filter(filter.clone()),
+        &attenuo_audit::ExportHeader::new(from, to, exported_at)
+            .with_filter(filter.clone())
+            .with_anchor(header_anchor),
     );
 
+    let floor = header_anchor_floor;
     let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) });
     let rest = stream::unfold(
         (state, ExportPhase::Entries { next: from }),
@@ -1478,13 +1622,32 @@ pub async fn audit_export(
                             .min(EXPORT_PAGE);
                         let f = filter.clone();
                         let page = state
-                            .blocking(move |s| s.audit.range_filtered(next, to, &f, want))
+                            .blocking(move |s| {
+                                let entries = s.audit.range_filtered(next, to, &f, want)?;
+                                Ok::<_, AuditError>((entries, s.audit.pruned_through()?))
+                            })
                             .await;
+                        // A prune that commits during the export hides the rows it covers
+                        // from the pages still to come: end the body with an error rather
+                        // than ship a file with a gap.
+                        let page = page
+                            .map_err(|e| e.to_string())
+                            .and_then(|(entries, pruned)| match pruned {
+                                Some(b) if b >= next && Some(b) != floor => {
+                                    let why = format!(
+                                        "the log was pruned through seq {b} during the export; \
+                                         export again from seq {}",
+                                        b + 1
+                                    );
+                                    tracing::warn!("audit export ended early: {why}");
+                                    Err(why)
+                                }
+                                _ => Ok(entries),
+                            });
                         match page {
-                            Err(e) => Some((
-                                Err(std::io::Error::other(e.to_string())),
-                                (state, ExportPhase::Done),
-                            )),
+                            Err(e) => {
+                                Some((Err(std::io::Error::other(e)), (state, ExportPhase::Done)))
+                            }
                             Ok(entries) if entries.is_empty() => {
                                 Some((Ok(Bytes::new()), (state, ExportPhase::Checkpoints)))
                             }
@@ -1642,27 +1805,43 @@ pub async fn reload_policies(
     })))
 }
 
-/// Audit a refused operators reload as a `deny` whose reason is the refusal's code, then
-/// hand the refusal back. A failure to audit is logged; the refusal is answered either way.
-async fn audited_refusal(
+/// Audit a refused reload (`tool` is `admin.operators.reload`, `admin.agents.reload` or
+/// `admin.keys.reload`) as a `deny` whose reason is the refusal's code, then hand the refusal
+/// back. A failure to audit is logged; the refusal is answered either way.
+pub(super) async fn audited_refusal(
     state: &Arc<AppState>,
     who: AdminIdentity,
+    tool: &'static str,
     path: &std::path::Path,
     refusal: ApiError,
     now: OffsetDateTime,
 ) -> ApiError {
-    let p = path.to_path_buf();
+    audited_refusal_with(state, who, tool, path, json!({}), refusal, now).await
+}
+
+/// [`audited_refusal`], with `args` (an object of names, ids and paths, never a secret or a
+/// file's content) added to the record's arguments beside `path`.
+pub(super) async fn audited_refusal_with(
+    state: &Arc<AppState>,
+    who: AdminIdentity,
+    tool: &'static str,
+    path: &std::path::Path,
+    mut args: Value,
+    refusal: ApiError,
+    now: OffsetDateTime,
+) -> ApiError {
+    args["path"] = json!(path);
     let reason = refusal.stable_code().to_string();
     let _ = state
         .blocking(move |state| {
             audit_admin(
                 state,
                 &who,
-                "admin.operators.reload",
+                tool,
                 Decision::Deny,
                 &reason,
                 Vec::new(),
-                json!({ "path": p }),
+                args,
                 now,
             )
         })
@@ -1719,7 +1898,15 @@ pub async fn reload_operators(
                 "operators_invalid",
                 format!("{e:#}; the operators in force are unchanged"),
             );
-            return Err(audited_refusal(&state, who, &path, refusal, now).await);
+            return Err(audited_refusal(
+                &state,
+                who,
+                "admin.operators.reload",
+                &path,
+                refusal,
+                now,
+            )
+            .await);
         }
     };
     if !new.has_live_admin(now) {
@@ -1729,7 +1916,9 @@ pub async fn reload_operators(
             "the reloaded list leaves no unexpired credential with role `admin` (no [admin] \
              token and no such operator); the operators in force are unchanged",
         );
-        return Err(audited_refusal(&state, who, &path, refusal, now).await);
+        return Err(
+            audited_refusal(&state, who, "admin.operators.reload", &path, refusal, now).await,
+        );
     }
     let changes = current.changes_to(&new);
     new.warn_expired(now, "by the reload");
@@ -1766,6 +1955,268 @@ pub async fn reload_operators(
         "added": changes.added,
         "removed": changes.removed,
         "changed": changes.changed,
+        "audit_id": audit_id,
+    })))
+}
+
+/// One list's part of the answer and of the audit record of an agents reload: how many
+/// entries are in force now, the SHA-256 of the list's canonical form
+/// ([`crate::clientauth::list_sha256`]), and the ids added, removed and changed.
+fn client_changes_json(count: usize, sha256: &str, c: &crate::clientauth::ClientChanges) -> Value {
+    json!({
+        "count": count,
+        "sha256": sha256,
+        "added": c.added,
+        "removed": c.removed,
+        "changed": c.changed,
+    })
+}
+
+/// The body of `POST /admin/agents/reload`: empty, or overrides of two refusals.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsReloadBody {
+    /// Accept a file that leaves `[[agents]]` or `[[peps]]` empty when the list in force is
+    /// not: without it that is refused (`agents_reload_empties`), since an empty or cut-off
+    /// file parses with no entries.
+    #[serde(default)]
+    pub allow_empty: bool,
+    /// Accept a file whose `[issuer]` or `[audit]` differs from the config in force: without
+    /// it that is refused (`config_file_mismatch`), since it is most likely another server's
+    /// file.
+    #[serde(default)]
+    pub allow_mismatch: bool,
+}
+
+/// The two sections whose difference makes a file look like another server's.
+pub(super) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
+
+/// `POST /admin/agents/reload`: re-read `[[agents]]` and `[[peps]]` from the config file the
+/// server was started with, check them as startup does (the same function, against the other
+/// settings in force, which are not reloaded) and swap both lists in one step. Answers, for
+/// each list, the number of entries now in force, the SHA-256 of its canonical form and the
+/// ids `added`, `removed` and `changed` (`secret_sha256` or `jwks`), never a secret digest or a
+/// key; `restart_needed`, the other sections of the file that differ from the ones in force
+/// (applied only by a restart); the startup `warnings` the new lists raise, and those for a
+/// removed agent that can still get tokens another way, and one when the file's key files
+/// differ from the ones in force (a keys reload applies them); `restart_warnings`, what the file's
+/// own settings would refuse after a restart; and the id of the audit record.
+///
+/// Each HTTP request authenticates against one snapshot: it sees both old lists or both new
+/// ones. A removed agent, or an old secret or key, is refused from the next request on.
+/// Tokens and leases already issued are not touched: revoking them is
+/// `POST /admin/leases/{id}/revoke` or `/admin/leases/revoke`.
+///
+/// # Errors
+///
+/// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
+/// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
+/// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
+/// `agents_invalid` when the file does not parse as the server's config or the lists break a
+/// startup rule, with the message startup would give (a TOML error names its line and never
+/// quotes a value); 422 `config_file_mismatch` when the file's `[issuer]` or `[audit]` differs
+/// from the running config, without `allow_mismatch`; 422 `agents_reload_empties` when the
+/// file leaves a list empty that is not empty now, without `allow_empty`; 500 `server_error`
+/// when the file cannot be compared with the config in force (not expected). The 422s are
+/// audited as a `deny`; the 400, 409 and 500s are not.
+pub async fn reload_agents(
+    State(state): State<Arc<AppState>>,
+    Extension(who): Extension<AdminIdentity>,
+    Body(body): Body,
+) -> Result<Json<Value>, ApiError> {
+    const TOOL: &str = "admin.agents.reload";
+    let opts: AgentsReloadBody = if body.is_empty() {
+        AgentsReloadBody::default()
+    } else {
+        super::parse_json(&body)?
+    };
+    let path = state.config_path.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "reload_unavailable",
+            "the server was not started from a config file; there is nothing to reload",
+        )
+    })?;
+    // One reload at a time, from reading the file to the swap.
+    let _reloading = state.agents_reload.lock().await;
+    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
+        ApiError::internal(format!("reading {}: {e}", path.display()))
+            .with_code("config_unreadable")
+    })?;
+    let now = state.now();
+    let unchanged = "the agents and peps in force are unchanged";
+    let file = match crate::config::Config::reparse(&text, std::env::vars_os()) {
+        Ok(file) => file,
+        Err(e) => {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "agents_invalid",
+                format!("{e:#}; {unchanged}"),
+            );
+            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        }
+    };
+    // An empty or cut-off file parses, with no entries: refuse emptying a list unasked.
+    let current = state.clients.snapshot();
+    if !opts.allow_empty {
+        let emptied: Vec<&str> = [
+            (
+                "[[agents]]",
+                current.agents.is_empty(),
+                file.agents.is_empty(),
+            ),
+            ("[[peps]]", current.peps.is_empty(), file.peps.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, was_empty, now_empty)| !was_empty && *now_empty)
+        .map(|(name, _, _)| name)
+        .collect();
+        if !emptied.is_empty() {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "agents_reload_empties",
+                format!(
+                    "the file has no {} entries, and the server has some in force: an empty or \
+                     cut-off file reads that way. Send {{\"allow_empty\": true}} (attenuo admin \
+                     agent reload --allow-empty) to empty them; {unchanged}",
+                    emptied.join(" and no ")
+                ),
+            );
+            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        }
+    }
+    // Not expected to fail: the config serialized at startup. Without the comparison the
+    // mismatch check cannot be made, so nothing is applied.
+    let sections = file.section_digests().map_err(|e| {
+        ApiError::internal(format!(
+            "the file could not be compared with the config in force ({e:#}); {unchanged}"
+        ))
+    })?;
+    let restart_needed = state.config_sections.differing(&sections);
+    let foreign: Vec<&str> = IDENTITY_SECTIONS
+        .into_iter()
+        .filter(|s| restart_needed.iter().any(|r| r == s))
+        .collect();
+    if !foreign.is_empty() && !opts.allow_mismatch {
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "config_file_mismatch",
+            format!(
+                "the file's {} differs from the running config: it may be another server's \
+                 file. Send {{\"allow_mismatch\": true}} (attenuo admin agent reload \
+                 --allow-mismatch) to reload its lists anyway; {unchanged}",
+                foreign.join(" and ")
+            ),
+        );
+        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+    }
+    // The file's lists under its own settings: would they be accepted after a restart? Both
+    // checks read each `ca_pem_path` file, so they run off the async workers.
+    let own_rules = crate::clientauth::ClientRules::from_config(&file);
+    let (agents_in, peps_in) = (file.agents.clone(), file.peps.clone());
+    let (own_check, checked) = state
+        .blocking(move |s| {
+            let now = s.now();
+            let own_check = (own_rules != s.client_rules)
+                .then(|| own_rules.check(&agents_in, &peps_in, now).map(|_| ()));
+            (own_check, s.client_rules.check(&agents_in, &peps_in, now))
+        })
+        .await;
+    let (new, mut warnings) = match checked {
+        Ok(checked) => checked,
+        Err(e) => {
+            // A rule in force that the file changes: say so, as only a restart applies it.
+            let note = if matches!(own_check, Some(Ok(()))) {
+                " (a rule in force; the file changes it, which needs a restart)"
+            } else {
+                ""
+            };
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "agents_invalid",
+                format!("{e:#}{note}; {unchanged}"),
+            );
+            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        }
+    };
+    let restart_warnings: Vec<String> = match own_check {
+        Some(Err(e)) => vec![format!(
+            "after a restart with this file, its settings would refuse these lists: {e:#}"
+        )],
+        _ => Vec::new(),
+    };
+    // A CRL never goes back: the reload is refused when it would put an older CRL of a CA
+    // in force than the one in force now (`crate::client_crl::check_not_older`).
+    if let Err(e) = crate::client_crl::check_not_older(current.crl_sets(), new.crl_sets()) {
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "client_crl_older",
+            format!("{e}; {unchanged}"),
+        );
+        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+    }
+    crate::client_crl::log_in_force(new.crl_sets());
+    let new = Arc::new(new);
+    let old = state.clients.swap(Arc::clone(&new));
+    let (agents, peps) = old.changes_to(&new);
+    warnings.extend(state.client_rules.removed_agent_warnings(&agents.removed));
+    // `restart_needed` leaves the key files out, as a keys reload applies them.
+    if crate::issuer_keys::KeyPaths::of(&file.issuer) != *state.keys().paths() {
+        warnings.push(
+            "the file's [issuer] private_key_pem_path or previous_key_paths differ from the \
+             key files in force: run a keys reload (POST /admin/keys/reload, attenuo admin \
+             key reload) to apply them"
+                .to_string(),
+        );
+    }
+    for w in warnings.iter().chain(&restart_warnings) {
+        tracing::warn!(warning = ?w, "agents reload");
+    }
+    let (agents_sha256, peps_sha256) = new.sha256();
+    tracing::info!(
+        agents = new.agents.iter().count(),
+        peps = new.peps.iter().count(),
+        agents_added = ?agents.added,
+        agents_removed = ?agents.removed,
+        agents_changed = ?agents.changed,
+        peps_added = ?peps.added,
+        peps_removed = ?peps.removed,
+        peps_changed = ?peps.changed,
+        agents_sha256,
+        peps_sha256,
+        restart_needed = ?restart_needed,
+        "agents and peps reloaded"
+    );
+    let agents = client_changes_json(new.agents.iter().count(), agents_sha256, &agents);
+    let peps = client_changes_json(new.peps.iter().count(), peps_sha256, &peps);
+    let args = json!({
+        "path": path,
+        "agents": agents,
+        "peps": peps,
+        "restart_needed": restart_needed,
+    });
+    let audit_id = state
+        .blocking(move |state| {
+            audit_admin(
+                state,
+                &who,
+                TOOL,
+                Decision::Allow,
+                REASON_ADMIN_ACTION,
+                Vec::new(),
+                args,
+                now,
+            )
+        })
+        .await
+        .inspect_err(|e| tracing::error!(error = ?e.detail, "agents reload was not audited"))
+        .ok();
+    Ok(Json(json!({
+        "agents": agents,
+        "peps": peps,
+        "restart_needed": restart_needed,
+        "warnings": warnings,
+        "restart_warnings": restart_warnings,
         "audit_id": audit_id,
     })))
 }

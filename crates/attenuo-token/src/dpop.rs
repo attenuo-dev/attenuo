@@ -12,7 +12,8 @@
 //! - [`verify_proof`]: check a proof's header (`typ` = `dpop+jwt`, an `alg` from
 //!   [`DPOP_ALGS`], a public `jwk` that matches `alg`), signature, `htm`, `htu` (compared with
 //!   [`normalize_htu`]: scheme, host, port and path, without query or fragment), `iat` within
-//!   a window, and `ath` when the request presents a bound token. Replay of `jti` is the
+//!   a window (up to [`ProofCheck::max_age`] in the past and [`ProofCheck::future_skew`] in
+//!   the future), and `ath` when the request presents a bound token. Replay of `jti` is the
 //!   caller's business (it needs a cache shared by requests); [`VerifiedProof::replay_key`]
 //!   gives the key to use.
 //! - [`jwk_thumbprint`] and [`access_token_hash`]: the two hashes the scheme is built on.
@@ -68,24 +69,128 @@ pub const SIGN_OFF_CHILD_JKT: &str = "child_jkt";
 /// (SR-40).
 pub const SIGN_OFF_CHILD_ACTOR: &str = "child_actor";
 
-/// The `cnf` (confirmation) claim of a sender-constrained token (RFC 7800, RFC 9449 §6.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Confirmation {
+/// Member of `cnf` naming the SHA-256 thumbprint of a DPoP key (RFC 9449 §6.1).
+pub const CNF_JKT: &str = "jkt";
+
+/// Member of `cnf` naming the SHA-256 thumbprint of a TLS client certificate (RFC 8705 §3.1).
+pub const CNF_X5T_S256: &str = "x5t#S256";
+
+/// The `cnf` (confirmation) claim of a sender-constrained token (RFC 7800).
+///
+/// A token is bound in exactly one way: to a DPoP key (`{"jkt": ...}`, RFC 9449 §6.1) or to a
+/// TLS client certificate (`{"x5t#S256": ...}`, RFC 8705 §3.1). Reading a `cnf` that has both
+/// members, neither, or any other member fails, so a token whose binding this crate does not
+/// understand is never taken as one it does. A `cnf` is written with its one member only, so a
+/// key-bound token is the same bytes as before certificate binding existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirmation {
     /// RFC 7638 SHA-256 thumbprint of the holder's public key, base64url without padding.
-    pub jkt: String,
+    Jkt(String),
+    /// SHA-256 of the DER bytes of the holder's TLS client certificate, base64url without
+    /// padding (RFC 8705 §3.1).
+    X5tS256(String),
 }
 
 impl Confirmation {
     /// Bind to the key with this thumbprint.
     pub fn jkt(jkt: impl Into<String>) -> Self {
-        Self { jkt: jkt.into() }
+        Confirmation::Jkt(jkt.into())
     }
 
-    /// Is `jkt` a well-formed SHA-256 thumbprint (43 base64url characters)?
+    /// Bind to the TLS client certificate with this thumbprint.
+    pub fn x5t_s256(thumbprint: impl Into<String>) -> Self {
+        Confirmation::X5tS256(thumbprint.into())
+    }
+
+    /// The key thumbprint (`jkt`) of a token bound to a DPoP key; `None` for any other binding.
+    pub fn key_thumbprint(&self) -> Option<&str> {
+        match self {
+            Confirmation::Jkt(jkt) => Some(jkt),
+            Confirmation::X5tS256(_) => None,
+        }
+    }
+
+    /// The certificate thumbprint (`x5t#S256`) of a token bound to a TLS client certificate;
+    /// `None` for any other binding.
+    pub fn cert_thumbprint(&self) -> Option<&str> {
+        match self {
+            Confirmation::X5tS256(t) => Some(t),
+            Confirmation::Jkt(_) => None,
+        }
+    }
+
+    /// The thumbprint, whichever kind it is.
+    fn value(&self) -> &str {
+        match self {
+            Confirmation::Jkt(v) | Confirmation::X5tS256(v) => v,
+        }
+    }
+
+    /// The name of the one member: [`CNF_JKT`] or [`CNF_X5T_S256`].
+    pub fn member(&self) -> &'static str {
+        match self {
+            Confirmation::Jkt(_) => CNF_JKT,
+            Confirmation::X5tS256(_) => CNF_X5T_S256,
+        }
+    }
+
+    /// Is the thumbprint a well-formed SHA-256 (43 base64url characters, no padding)?
     pub fn is_well_formed(&self) -> bool {
         URL_SAFE_NO_PAD
-            .decode(&self.jkt)
+            .decode(self.value())
             .is_ok_and(|raw| raw.len() == 32)
+    }
+}
+
+impl Serialize for Confirmation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(self.member(), self.value())?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Confirmation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ConfirmationVisitor)
+    }
+}
+
+/// Reads a `cnf` object: exactly one of [`CNF_JKT`] and [`CNF_X5T_S256`], each a string,
+/// once, and no other member. Only a JSON object is accepted (not an array, as a derived
+/// `Deserialize` would).
+struct ConfirmationVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ConfirmationVisitor {
+    type Value = Confirmation;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a cnf object with one member, `jkt` or `x5t#S256`")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Confirmation, A::Error> {
+        use serde::de::Error as _;
+        let mut found: Option<Confirmation> = None;
+        while let Some(name) = map.next_key::<String>()? {
+            let make: fn(String) -> Confirmation = match name.as_str() {
+                CNF_JKT => Confirmation::Jkt,
+                CNF_X5T_S256 => Confirmation::X5tS256,
+                _ => {
+                    return Err(A::Error::custom(format!(
+                        "cnf member `{name}` is not supported; use `jkt` or `x5t#S256`"
+                    )))
+                }
+            };
+            let value: String = map.next_value()?;
+            if found.is_some() {
+                return Err(A::Error::custom(
+                    "cnf must hold one binding: `jkt` or `x5t#S256`, once",
+                ));
+            }
+            found = Some(make(value));
+        }
+        found.ok_or_else(|| A::Error::custom("cnf must hold one binding: `jkt` or `x5t#S256`"))
     }
 }
 
@@ -117,6 +222,11 @@ pub enum DpopError {
     /// `iat` is outside the accepted window around the server's clock.
     #[error("DPoP proof iat is outside the accepted window")]
     Stale,
+    /// `iat` is from before the server's restart fence: the previous server process on the
+    /// same database could have accepted this proof, so this one does not. Not raised by
+    /// [`verify_proof`]; the server checks it, since it needs server state.
+    #[error("DPoP proof iat is from before this server started; make a new proof")]
+    BeforeRestart,
     /// The request presents a bound token and the proof has no `ath`, or a wrong one.
     #[error("DPoP proof ath does not match the presented token")]
     AthMismatch,
@@ -147,8 +257,11 @@ pub struct ProofCheck<'a> {
     pub access_token: Option<&'a str>,
     /// The server's clock.
     pub now: OffsetDateTime,
-    /// How far `iat` may be from `now`, either way.
+    /// How far `iat` may be before `now`.
     pub max_age: Duration,
+    /// How far `iat` may be after `now` (a client clock that runs ahead). A proof is accepted
+    /// when `iat - future_skew <= now <= iat + max_age`, both ends included.
+    pub future_skew: Duration,
 }
 
 /// A proof that verified.
@@ -327,7 +440,7 @@ fn decode_part(part: &str, what: &str) -> Result<Map<String, Value>, DpopError> 
 /// [`DpopError::BadKey`] for the header `jwk`, [`DpopError::UnsupportedAlg`] for an `alg`
 /// that is not `EdDSA` or `ES256` or does not match the key, [`DpopError::BadSignature`],
 /// [`DpopError::MethodMismatch`], [`DpopError::UrlMismatch`], [`DpopError::Stale`] when
-/// `iat` is more than `max_age` from `now`, and [`DpopError::AthMismatch`] when
+/// `iat` is more than `max_age` before `now` or more than `future_skew` after it, and [`DpopError::AthMismatch`] when
 /// `check.access_token` is set and `ath` is missing or wrong.
 pub fn verify_proof(proof: &str, check: &ProofCheck<'_>) -> Result<VerifiedProof, DpopError> {
     if proof.len() > MAX_PROOF_BYTES {
@@ -394,12 +507,15 @@ pub fn verify_proof(proof: &str, check: &ProofCheck<'_>) -> Result<VerifiedProof
         .get("iat")
         .and_then(Value::as_i64)
         .ok_or_else(|| DpopError::Malformed("`iat` is missing or not an integer".into()))?;
-    // `iat` is the caller's: `now - iat` can overflow (and `abs` of `i64::MIN` too), which
-    // panics in a debug build and, wrapped in a release build, made a proof with
-    // `iat = now - 2^63` look fresh. `abs_diff` is exact for every pair of `i64`s.
+    // Accepted iff `iat - future_skew <= now <= iat + max_age`. `iat` is the caller's:
+    // `now - iat` can overflow in `i64`, which panics in a debug build and, wrapped in a
+    // release build, made a proof with `iat = now - 2^63` look fresh. The difference of two
+    // `i64`s is exact in `i128`.
     let now = check.now.unix_timestamp();
-    let max_age = u64::try_from(check.max_age.whole_seconds()).unwrap_or(0);
-    if now.abs_diff(iat) > max_age {
+    let age = i128::from(now) - i128::from(iat);
+    let max_age = i128::from(check.max_age.whole_seconds().max(0));
+    let future_skew = i128::from(check.future_skew.whole_seconds().max(0));
+    if age > max_age || -age > future_skew {
         return Err(DpopError::Stale);
     }
     let opt_str = |k: &str| claims.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -662,6 +778,7 @@ mod tests {
             access_token: token,
             now,
             max_age: Duration::seconds(300),
+            future_skew: Duration::seconds(10),
         }
     }
 
@@ -683,6 +800,55 @@ mod tests {
             jwk_thumbprint(&rfc).unwrap(),
             "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
         );
+    }
+
+    /// `cnf` holds one binding. A key binding is written exactly as before certificate binding
+    /// existed; a `cnf` with both members, neither, or another member does not parse.
+    #[test]
+    fn cnf_holds_exactly_one_binding() {
+        let t = "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0";
+        let jkt = Confirmation::jkt(t);
+        assert_eq!(
+            serde_json::to_string(&jkt).unwrap(),
+            format!(r#"{{"jkt":"{t}"}}"#)
+        );
+        let x5t = Confirmation::x5t_s256(t);
+        assert_eq!(
+            serde_json::to_string(&x5t).unwrap(),
+            format!(r#"{{"x5t#S256":"{t}"}}"#)
+        );
+        for c in [&jkt, &x5t] {
+            let back: Confirmation =
+                serde_json::from_str(&serde_json::to_string(c).unwrap()).unwrap();
+            assert_eq!(&back, c);
+            assert!(c.is_well_formed());
+        }
+        assert_eq!(jkt.key_thumbprint(), Some(t));
+        assert_eq!(jkt.cert_thumbprint(), None);
+        assert_eq!(x5t.cert_thumbprint(), Some(t));
+        assert_eq!(x5t.key_thumbprint(), None);
+        assert!(!Confirmation::x5t_s256("short").is_well_formed());
+        for bad in [
+            json!({"jkt": t, "x5t#S256": t}),
+            json!({}),
+            json!({"jkt": null}),
+            json!({"x5t#S256": null}),
+            json!({"jkt": t, "jwk": {}}),
+            json!({"x5t#S256": t, "kid": "k"}),
+            json!({"x5t": t}),
+            json!({"X5T#S256": t}),
+            json!({"x5t#S256": 7}),
+            json!([t]),
+            json!(t),
+        ] {
+            assert!(
+                serde_json::from_value::<Confirmation>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        // A repeated member is refused too.
+        let twice = format!(r#"{{"x5t#S256":"{t}","x5t#S256":"{t}"}}"#);
+        assert!(serde_json::from_str::<Confirmation>(&twice).is_err());
     }
 
     #[test]
@@ -760,7 +926,7 @@ mod tests {
             Err(DpopError::Stale)
         );
         assert_eq!(
-            ok(&k.proof("POST", URL, Some("tok"), t + Duration::seconds(301))),
+            ok(&k.proof("POST", URL, Some("tok"), t + Duration::seconds(11))),
             Err(DpopError::Stale)
         );
         // `iat` at the i64 edges is stale, not an overflow (found by the `dpop_proof` fuzz
@@ -790,6 +956,38 @@ mod tests {
             &check(None, t),
         )
         .unwrap();
+    }
+
+    /// The window is asymmetric: `iat` up to `max_age` (300) in the past and up to
+    /// `future_skew` (10) in the future, both ends included.
+    #[test]
+    fn iat_window_edges_past_and_future() {
+        let k = DpopKey::generate().unwrap();
+        let t = now();
+        let at = |offset: i64| {
+            verify_proof(
+                &k.proof("POST", URL, None, t + Duration::seconds(offset)),
+                &check(None, t),
+            )
+        };
+        assert!(at(-300).is_ok());
+        assert_eq!(at(-301), Err(DpopError::Stale));
+        assert!(at(0).is_ok());
+        assert!(at(10).is_ok());
+        assert_eq!(at(11), Err(DpopError::Stale));
+        // No future allowance at all: only `iat <= now`.
+        let strict = ProofCheck {
+            future_skew: Duration::ZERO,
+            ..check(None, t)
+        };
+        assert!(verify_proof(&k.proof("POST", URL, None, t), &strict).is_ok());
+        assert_eq!(
+            verify_proof(
+                &k.proof("POST", URL, None, t + Duration::seconds(1)),
+                &strict
+            ),
+            Err(DpopError::Stale)
+        );
     }
 
     #[test]

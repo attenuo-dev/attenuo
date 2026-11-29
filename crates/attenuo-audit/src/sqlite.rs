@@ -11,8 +11,8 @@
 //!
 //! The code is split by store: [`SqliteAudit`] is in `log.rs` (with the WAL checkpointer in
 //! `wal.rs`), [`SqliteLeaseStore`] in `leases.rs` (with run limits in `budgets.rs`, approvals
-//! in `approvals.rs`, the notice outbox in `outbox.rs` and the credential replay markers in
-//! `replay.rs`). Both open their connections
+//! in `approvals.rs`, the notice outbox in `outbox.rs`, the credential replay markers in
+//! `replay.rs` and the server's liveness marker in `liveness.rs`). Both open their connections
 //! through `connection.rs`, share the schema in `schema.rs` and bring a file to the current
 //! schema version with the one list of migrations in `migrations.rs`.
 
@@ -23,20 +23,27 @@ use crate::error::AuditError;
 
 mod approvals;
 mod budgets;
+mod compact;
 mod connection;
 mod fence;
 pub mod filesystem;
 mod leases;
+mod liveness;
 mod log;
 mod migrations;
 mod outbox;
 mod replay;
+mod retention;
 mod schema;
 #[cfg(test)]
 mod tests;
 mod wal;
 
 use approvals::{approval_from_row, APPROVAL_COLUMNS};
+pub use compact::{
+    compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
+    TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
+};
 pub use connection::Durability;
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
@@ -44,6 +51,10 @@ pub use leases::SqliteLeaseStore;
 pub use log::{AppendStats, SqliteAudit, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, MAX_BATCH};
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
+pub use retention::{
+    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
+};
 pub use wal::{
     WalCheckpoint, WalStats, CHECKPOINT_PRESYNC_LEAD, DEFAULT_WAL_CHECKPOINT_INTERVAL,
     WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,

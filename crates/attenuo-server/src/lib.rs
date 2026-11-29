@@ -12,7 +12,7 @@
 //! | `POST /token/renew` | delegation token (bearer; with a `DPoP` proof when bound, [`dpop`]) | extend the last hop's lease |
 //! | `POST /access/v1/evaluation` | delegation token (bearer); or `[[peps]]` credentials with `[authzen] allow_unsigned_chain` | AuthZEN evaluation |
 //! | `POST /access/v1/evaluations` | same as above | AuthZEN batch evaluation, at most `[authzen] max_batch` entries |
-//! | `POST /access/v1/search/action` | same as above | AuthZEN action search: the catalog tools of one server the pipeline would allow, at most `[authzen] max_batch` evaluated per page; no audit record, charge or approval |
+//! | `POST /access/v1/search/action` | same as above | AuthZEN action search: the catalog tools of one server the pipeline would allow, at most `[authzen] max_batch` evaluated per page; one `search` audit record, no charge or approval |
 //! | `GET /.well-known/authzen-configuration` | none | AuthZEN metadata |
 //! | `GET /.well-known/jwks.json` | none | issuer public key |
 //! | `GET /healthz` | none | liveness |
@@ -28,8 +28,13 @@
 //! | `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` | admin | audit |
 //! | `GET /admin/audit/entries/{seq}`, `/admin/audit/records/{id}`, `/admin/audit/checkpoints` | admin | one entry with its context; stored checkpoints (read-only) |
 //! | `GET /admin/audit/export?from&to` | admin | stream a verifiable slice of the log as JSON Lines |
+//! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
+//! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
+//! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
+//! | `POST /admin/keys/reload` | admin | re-read the `[issuer]` key files named in the config file and swap in the new signing key and verifying keys at once; refuses to drop the current key or a key that signed the audit log unless asked ([`routes::keys::reload_keys`]) |
+//! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]` certificate and key files (the paths read at startup) and put them in force for new connections; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
 //! | `GET /admin/policies` | admin | the policy set in force: ids, text, file digest, load time ([`routes::policies`]) |
 //! | `GET /admin/policies/check` | admin | lint the policy file on disk against the running schema; swaps nothing |
 //! | `POST /admin/policies/evaluate` | admin | dry run: what the loaded policies say about one call, optionally with a stated run-limit state (`budget`); no lease check, no charge, no audit |
@@ -56,6 +61,11 @@
 //! answers those paths as it answers any unknown path. Without it they are on the main
 //! listener, which the server accepts off loopback only with `[admin] serve_on_main_listener =
 //! true` (S-1). `/healthz`, `/readyz` and everything else stay on the main listener.
+//!
+//! **Forwarding listener.** With `[server.forwarded_client_cert]` a listener of its own serves
+//! the main router to the reverse proxies in `trusted_peers`, which forward the client's TLS
+//! certificate in the RFC 9440 `Client-Cert` headers (the `forwarded` module). The `/admin/*` routes
+//! answer there as unknown paths. Every other listener refuses those headers with 400.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -70,8 +80,15 @@
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
+// Used by the integration tests.
+pub mod auto_prune;
 // Used by the benches (`result_digest`).
 pub mod authz;
+pub(crate) mod cert_binding;
+pub(crate) mod client_cert;
+pub(crate) mod client_cert_verifier;
+pub(crate) mod client_crl;
+pub(crate) mod client_pki;
 pub(crate) mod clientauth;
 pub mod config;
 // Used by the fuzz targets.
@@ -79,8 +96,9 @@ pub mod dpop;
 pub(crate) mod early_close;
 // Used by the integration tests.
 pub mod error;
+pub(crate) mod forwarded;
 pub(crate) mod idp;
-pub(crate) mod issuer_keys;
+pub mod issuer_keys;
 pub(crate) mod limits;
 pub(crate) mod listen;
 // Used by `main` and the integration tests.
@@ -98,14 +116,21 @@ pub mod routes;
 pub mod sink;
 pub(crate) mod state;
 pub mod telemetry;
+pub(crate) mod tls;
 
-/// Thin wrappers over the crate-private `[idps.id_jag_ceiling]` code, for the cargo-fuzz target
-/// `idjag_ceiling` (`fuzz/`). **Not a public API**: behind the `fuzzing` feature, which only
-/// `fuzz/Cargo.toml` enables, hidden from the docs, and free to change or go with any release.
+/// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
+/// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client
+/// certificate check (`client_pki`) for `client_pki_der`, the CRL file reads (`client_crl`)
+/// for `client_crl_der`, and the RFC 9440 header reads (`forwarded`) for
+/// `forwarded_client_cert`. **Not a public API**: behind the
+/// `fuzzing` feature, which only `fuzz/Cargo.toml` enables, hidden from the docs, and free to
+/// change or go with any release.
 /// Each wrapper calls the server's own function; none holds logic of its own.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
+    use std::sync::Arc;
+
     use attenuo_core::CapabilitySet;
     use serde_json::{Map, Value};
 
@@ -174,6 +199,220 @@ pub mod fuzzing {
         )
         .map(|n| n.capabilities)
     }
+
+    /// `client_pki::is_ca`: whether a certificate's `basicConstraints` says `CA:TRUE`, in DER.
+    pub fn pki_is_ca(cert: &[u8]) -> bool {
+        crate::client_pki::is_ca(cert)
+    }
+
+    /// `client_pki::uri_name_count`: the URI names of a certificate's `subjectAltName`.
+    pub fn pki_uri_name_count(cert: &[u8]) -> Option<usize> {
+        crate::client_pki::uri_name_count(cert)
+    }
+
+    /// The contents of a certificate's issuer and subject names (`client_pki::tbs`).
+    pub fn pki_issuer_subject(cert: &[u8]) -> Option<(&[u8], &[u8])> {
+        crate::client_pki::tbs(cert).map(|t| (t.issuer, t.subject))
+    }
+
+    /// `client_pki::not_after`: a certificate's `notAfter`, in Unix seconds.
+    pub fn pki_not_after(cert: &[u8]) -> Option<i64> {
+        crate::client_pki::not_after(cert)
+    }
+
+    /// `forwarded::parse_values`: the DER of the leaf and of the chain from the
+    /// `Client-Cert` and `Client-Cert-Chain` values (`None`: absent), or why they are refused.
+    #[allow(clippy::type_complexity)]
+    pub fn forwarded_parse_values(
+        leaf: Option<&[u8]>,
+        chain: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Vec<Vec<u8>>)>, &'static str> {
+        crate::forwarded::parse_values(leaf, chain)
+    }
+
+    /// `forwarded::parse` over a header map holding these lines: whether a certificate was
+    /// taken (`Ok(true)`), the headers were absent (`Ok(false)`), or why they are refused.
+    pub fn forwarded_parse_headers(lines: &[(bool, &[u8])]) -> Result<bool, &'static str> {
+        let mut headers = axum::http::HeaderMap::new();
+        for (chain, value) in lines {
+            let Ok(value) = axum::http::HeaderValue::from_bytes(value) else {
+                continue;
+            };
+            let name = if *chain {
+                crate::forwarded::CLIENT_CERT_CHAIN
+            } else {
+                crate::forwarded::CLIENT_CERT
+            };
+            headers.append(name, value);
+        }
+        crate::forwarded::parse(&headers, &crate::client_pki::SharedStates::new())
+            .map(|c| c.is_some())
+    }
+
+    /// What `client_crl::parse` reads from a CRL file's bytes (PEM or DER), up to its
+    /// signature: (issuer name contents, `thisUpdate`, `nextUpdate`, `cRLNumber` without
+    /// leading zero bytes, the number of listed certificates), or why it is refused.
+    #[allow(clippy::type_complexity)]
+    pub fn crl_parse(bytes: &[u8]) -> Result<(Vec<u8>, i64, i64, Option<Vec<u8>>, usize), String> {
+        crate::client_crl::parse(std::path::Path::new("fuzz.crl"), bytes).map(|(c, _)| c.summary())
+    }
+
+    /// `client_crl::facts`: (issuer name contents, `thisUpdate`, `nextUpdate`, `cRLNumber`
+    /// contents, whether there is an `issuingDistributionPoint`).
+    #[allow(clippy::type_complexity)]
+    pub fn crl_facts(der: &[u8]) -> Option<(&[u8], i64, i64, Option<&[u8]>, bool)> {
+        crate::client_crl::facts(der).map(|f| {
+            (
+                f.issuer,
+                f.this_update,
+                f.next_update,
+                f.number,
+                f.distribution_point,
+            )
+        })
+    }
+
+    /// `client_crl::signed_data`: the to-be-signed element, the signature algorithm contents
+    /// and the signature of a signed X.509 object.
+    pub fn crl_signed_data(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+        crate::client_crl::signed_data(der).map(|s| (s.tbs, s.alg, s.signature))
+    }
+
+    /// `client_crl::may_sign_crls`: whether a certificate's `keyUsage`, if any, allows
+    /// `cRLSign`.
+    pub fn crl_may_sign(cert: &[u8]) -> bool {
+        crate::client_crl::may_sign_crls(cert)
+    }
+
+    /// `client_crl::verify_signature` of the signed object `der` (certificate or CRL) with
+    /// the key whose `subjectPublicKeyInfo` contents are `spki`; false when `der` does not
+    /// split into its signed parts.
+    pub fn crl_verify_signature(spki: &[u8], der: &[u8]) -> bool {
+        crate::client_crl::signed_data(der)
+            .is_some_and(|s| crate::client_crl::verify_signature(spki, &s))
+    }
+
+    /// An entry's CA file, issuer file and CRL files, as their bytes, for [`crl_check`].
+    #[derive(Debug, Clone, Copy)]
+    pub struct CrlEntry<'a> {
+        /// `tls_client_ca_pem_path`'s bytes.
+        pub ca_pem: &'a [u8],
+        /// `tls_client_crl_issuer_pem_path`'s bytes, when set.
+        pub issuer_pem: Option<&'a [u8]>,
+        /// The bytes of each file of `tls_client_crl_paths`.
+        pub crls: &'a [Vec<u8>],
+        /// `tls_client_crl_stale = "refuse"`.
+        pub stale_refuse: bool,
+        /// `tls_client_crl_missing = "refuse"`.
+        pub missing_refuse: bool,
+        /// The server clock, in Unix seconds.
+        pub now: i64,
+    }
+
+    /// What [`crl_check`] answers: the reason (`not_refused`, `crl_missing`, `crl_stale`,
+    /// `crl_ignored`, `certificate_revoked`) of each query, of each trust anchor of the CA
+    /// file in order, and the outcome of the whole check of the client certificate chain.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CrlAnswers {
+        /// `CrlSet::status` of each query.
+        pub statuses: Vec<&'static str>,
+        /// `CrlSet::anchor_status` of each trust anchor.
+        pub anchors: Vec<&'static str>,
+        /// `client_pki::verify` of the chain (`path_status` on each path rustls-webpki
+        /// builds), or why it was refused.
+        pub verify: Result<(), &'static str>,
+    }
+
+    /// `client_crl::load` of `entry` (`signers`, the signature, date and issuer-file checks,
+    /// the trust anchors' issuers), then `CrlSet::status` of each (issuer name contents,
+    /// `subjectPublicKeyInfo` contents, serial number) of `queries`, `CrlSet::anchor_status`
+    /// of each anchor, and `client_pki::verify` of `chain` (leaf first) for an entry whose
+    /// `tls_client_auth_san_uri` is `name`. `Err` when the files are refused, as at a start.
+    pub fn crl_check(
+        entry: &CrlEntry<'_>,
+        queries: &[(&[u8], &[u8], &[u8])],
+        chain: &[Vec<u8>],
+        name: &str,
+    ) -> Result<CrlAnswers, String> {
+        use crate::client_crl::{Loading, Settings};
+        use crate::config::ClientCrlRule;
+        use std::path::{Path, PathBuf};
+        let now =
+            time::OffsetDateTime::from_unix_timestamp(entry.now).map_err(|e| e.to_string())?;
+        let rule = |refuse| {
+            if refuse {
+                ClientCrlRule::Refuse
+            } else {
+                ClientCrlRule::Allow
+            }
+        };
+        let ca = crate::client_pki::ca_file(entry.ca_pem)?;
+        let mut loading = Loading::new(now);
+        let issuers = Path::new("fuzz-issuers.pem");
+        if let Some(pem) = entry.issuer_pem {
+            loading.add_issuer_file(issuers, crate::client_pki::ca_file(pem)?);
+        }
+        let paths: Vec<PathBuf> = (0..entry.crls.len())
+            .map(|i| PathBuf::from(format!("fuzz-{i}.crl")))
+            .collect();
+        for (path, bytes) in paths.iter().zip(entry.crls) {
+            loading.add(path, bytes)?;
+        }
+        let settings = Settings {
+            paths: &paths,
+            issuers: entry.issuer_pem.map(|_| issuers),
+            stale: Some(rule(entry.stale_refuse)),
+            missing: Some(rule(entry.missing_refuse)),
+        };
+        let set = crate::client_crl::load(&settings, &ca, &mut loading)?;
+        let statuses = queries
+            .iter()
+            .map(|(issuer, spki, serial)| set.status(issuer, spki, serial, entry.now).reason())
+            .collect();
+        let anchors = ca
+            .anchors()
+            .map(|(a, _)| {
+                set.anchor_status(
+                    a.subject.as_ref(),
+                    a.subject_public_key_info.as_ref(),
+                    entry.now,
+                )
+                .reason()
+            })
+            .collect();
+        let pki = crate::client_pki::Pki {
+            ca_path: "fuzz-ca.pem".into(),
+            ca: Arc::new(ca),
+            name: crate::client_pki::san_uri(name)?,
+            crls: Some(Arc::new(set)),
+        };
+        let ders: Vec<rustls::pki_types::CertificateDer<'_>> = chain
+            .iter()
+            .map(|c| rustls::pki_types::CertificateDer::from(c.as_slice()))
+            .collect();
+        let verify = match crate::client_cert::ClientCertificate::from_handshake(&ders) {
+            None => Err("no_certificate"),
+            Some(cert) => crate::client_pki::verify(&pki, &cert, now).map_err(|r| r.reason),
+        };
+        Ok(CrlAnswers {
+            statuses,
+            anchors,
+            verify,
+        })
+    }
+
+    /// `client_pki::useful_intermediates`: the intermediates of `sent` kept for path building
+    /// for the client certificate `leaf`.
+    pub fn pki_useful_intermediates(leaf: &[u8], sent: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|c| rustls::pki_types::CertificateDer::from(c.as_slice()))
+            .collect();
+        crate::client_pki::useful_intermediates(leaf, &sent)
+            .into_iter()
+            .map(|c| c.as_ref().to_vec())
+            .collect()
+    }
 }
 
 use std::sync::Arc;
@@ -184,6 +423,7 @@ use axum::Router;
 use tower_http::trace::TraceLayer;
 
 pub use authz::{Pipeline, PipelineDecision, ServerAuthorizer, SharedPolicy};
+pub use auto_prune::auto_prune_once;
 pub use config::Config;
 pub use state::AppState;
 
@@ -257,6 +497,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         )
         .merge(authzen_routes);
     if config.admin.on_main_listener() {
+        // Never on the forwarding listener (`forwarded::only_served_routes` below).
         api = api.merge(admin_routes(&state));
     }
     let api = api
@@ -265,10 +506,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
 
     let authorizer = Arc::new(
-        ServerAuthorizer::new(state.verifier.clone(), state.pipeline.clone())
+        ServerAuthorizer::new(state.keys.clone(), state.pipeline.clone())
             .with_dpop(state.dpop.clone())
             .with_trace(state.trace.clone())
-            .with_limits(state.limits.clone()),
+            .with_limits(state.limits.clone())
+            .with_clients(state.clone()),
     );
     let proxy = attenuo_proxy::router_with_clock(
         // Validated in `AppState::from_config`.
@@ -278,7 +520,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             .with_ext_authz(config.ext_authz.clone()),
         authorizer,
         state.clock.clone(),
-    );
+    )
+    // The proxy sees the request's client certificate as its thumbprint only, for tokens
+    // bound to a certificate (`crate::cert_binding`).
+    .layer(axum::middleware::from_fn(cert_binding::expose_to_proxy));
     // `[limits]`: the deadlines inside the in-flight cap, both inside the metrics layer so
     // that their refusals are counted by route like any answer. Main listener only.
     let app = api
@@ -291,7 +536,21 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             state.limits.clone(),
             limits::shed,
         ));
-    outer_layers(app, &state)
+    let app = outer_layers(app, &state);
+    // `[server.tls]`: so nothing runs for a request that did not come over TLS (or from a
+    // trusted peer of the forwarding listener, whose proxy ended TLS).
+    let app = if state.main_tls.is_some() {
+        app.layer(axum::middleware::from_fn(listen::require_tls))
+    } else {
+        app
+    };
+    // `[server.forwarded_client_cert]`: outermost, so on the forwarding listener a route that
+    // is not listed answers as an unknown path before anything else runs.
+    if state.forwarded.is_some() {
+        app.layer(axum::middleware::from_fn(forwarded::only_served_routes))
+    } else {
+        app
+    }
 }
 
 /// The router of the `[admin] listen` listener (S-1): the admin routes of the table above
@@ -310,7 +569,7 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
 /// Every `/admin/*` route of the table above, behind [`routes::admin::require_admin`]. Mounted
 /// on the main listener ([`router`]) or on its own ([`admin_router`]), never on both.
 fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    use routes::{admin, approvals, dev_root, policies};
+    use routes::{admin, approvals, dev_root, keys, policies, retention, tls_reload};
 
     let mut admin_routes = Router::new()
         .route("/admin/whoami", get(admin::whoami))
@@ -326,6 +585,9 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/audit/checkpoints", get(admin::audit_checkpoints))
         .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))
         .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/audit/prune/plan", get(retention::prune_plan))
+        .route("/admin/audit/prune", post(retention::prune))
+        .route("/admin/audit/anchors", get(retention::anchors))
         .route("/admin/policies", get(policies::get_policies))
         .route("/admin/policies/check", get(policies::check_policies))
         .route(
@@ -334,6 +596,9 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/admin/policies/reload", post(admin::reload_policies))
         .route("/admin/operators/reload", post(admin::reload_operators))
+        .route("/admin/agents/reload", post(admin::reload_agents))
+        .route("/admin/keys/reload", post(keys::reload_keys))
+        .route("/admin/tls/reload", post(tls_reload::reload_tls))
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",
@@ -352,17 +617,32 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 }
 
 /// The layers around everything the main and the admin listener serve, unknown paths included.
+/// With `[server.forwarded_client_cert]`, [`forwarded::headers`] is one of them: it reads the
+/// `Client-Cert` headers on the forwarding listener and refuses them anywhere else.
 fn outer_layers(app: Router, state: &Arc<AppState>) -> Router {
-    app.layer(axum::middleware::from_fn_with_state(
+    let app = app.layer(axum::middleware::from_fn_with_state(
         state.dpop.clone(),
         dpop::nonce_header,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
-        state.metrics.clone(),
-        metrics::track_http,
-    ))
-    // Outermost, so it sees every answer, the early refusals of the layers above included.
-    .layer(axum::middleware::from_fn(early_close::mark_early_refusal))
+    ));
+    with_forwarded_headers(app, state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track_http,
+        ))
+        // Outermost, so it sees every answer, the early refusals of the layers above included.
+        .layer(axum::middleware::from_fn(early_close::mark_early_refusal))
+}
+
+/// `app` with [`forwarded::headers`] when `[server.forwarded_client_cert]` is set; `app` as it
+/// is otherwise, so a server without the section treats the headers exactly as before.
+pub(crate) fn with_forwarded_headers(app: Router, state: &AppState) -> Router {
+    match &state.forwarded {
+        Some(f) => app.layer(axum::middleware::from_fn_with_state(
+            f.pki.clone(),
+            forwarded::headers,
+        )),
+        None => app,
+    }
 }
 
 /// Start the `[audit] checkpoint_interval_seconds` timer: every `period`, sign the head if
@@ -571,10 +851,52 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
     .await
 }
 
+/// One run of the deletes of a committed prune of the audit log (`[audit.retention]`,
+/// ADR-0015): transactions of `[audit.retention] batch_rows` rows each, at most `[leases]
+/// maintenance_max_passes` of them, yielding between them so appends take the write gate in
+/// between. The state is in the file, so a restart resumes where the last batch stopped; the
+/// last batch sets the anchor `done`. Counts what it deleted in `audit_pruned_entries_total`
+/// and returns it; 0 when no prune is deleting.
+pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
+    let batch = usize::try_from(state.retention.batch_rows).unwrap_or(usize::MAX);
+    let mut total = 0;
+    let mut through = None;
+    for _ in 0..state.lease_maintenance.max_passes {
+        match state.blocking(move |s| s.audit.prune_step(batch)).await {
+            Ok(step) => {
+                total += step.deleted;
+                state.metrics.audit_pruned_entries(step.deleted);
+                through = step.through_seq.or(through);
+                if step.done {
+                    if let Some(b) = step.through_seq {
+                        tracing::info!(
+                            through = b,
+                            "audit prune done: every pruned row is deleted"
+                        );
+                    }
+                    break;
+                }
+                if step.through_seq.is_none() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "deleting pruned audit rows failed");
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    if total > 0 {
+        tracing::info!(deleted = total, through = ?through, "deleted pruned audit rows");
+    }
+    total
+}
+
 /// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
 /// [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
-/// [`prune_user_windows`] (each
-/// does nothing when its retention is 0). Sessions go first, so a binding whose chain is about
+/// [`prune_user_windows`], then [`prune_audit_log`] (each
+/// does nothing when its retention is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose chain is about
 /// to be pruned is counted as a session; run state goes last, since it is only pruned once
 /// its leases are gone. Dropping the handle does not stop it; abort it to stop. [`run`] stops
 /// its own ticker between runs instead.
@@ -598,10 +920,13 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
         prune_lease_registry(&state).await;
         prune_run_state(&state).await;
         prune_user_windows(&state).await;
+        prune_audit_log(&state).await;
     }
 }
 
-/// How long `[audit.sink]` keeps delivering queued checkpoints after a shutdown signal.
+/// How long `[audit.sink]`, `[approvals.notify]` and `[leases.notify]` keep delivering what
+/// they have queued after a shutdown signal. The three share this one grace: [`run`] stops
+/// them side by side, by the same deadline.
 pub const SINK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long in-flight requests get to finish after a shutdown signal.
@@ -647,19 +972,25 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 /// next to it (the checkpoint timer, lease maintenance, the `[metrics]`, `[admin] listen` and
 /// `[admin_ui]` listeners) until `shutdown` resolves; then drain every listener for [`DRAIN_TIMEOUT`] and
 /// stop. This is [`serve`] without the binding of `[server] listen` and the signal handling,
-/// for an embedder that runs the server in its own process and stops it itself.
+/// for an embedder that runs the server in its own process and stops it itself. With
+/// `[server.tls]`, `listener` speaks TLS with the certificate and key `state` read at
+/// startup; the other listeners always speak plain HTTP. With
+/// `[server.forwarded_client_cert]`, `app` is served on that listener too, to its trusted
+/// peers only (the `forwarded` module); it should be the router [`build`] made over `state`, whose
+/// layers read the `Client-Cert` headers there and refuse them on `listener`.
 ///
 /// When it returns, everything it started has finished and been dropped: the listeners are
 /// closed, their connections drained (or, past the drain timeout, abandoned), the timers stopped
-/// between ticks and awaited, `[audit.sink]` and `[approvals.notify]` stopped after their grace,
-/// and the WAL checkpointed. `run` drops its own reference to `state` last, so once the caller
+/// between ticks and awaited, `[audit.sink]`, `[approvals.notify]` and `[leases.notify]` stopped
+/// side by side within one shared grace ([`SINK_SHUTDOWN_GRACE`]), and the WAL checkpointed. `run` drops its own reference to `state` last, so once the caller
 /// drops its references too the state goes, its stores close and the single-writer fence is
 /// released; [`AppState::released`] resolves at that point.
 ///
 /// # Errors
 ///
-/// When the metrics, admin or admin UI listener cannot be bound (nothing has started then), or
-/// when serving fails with an I/O error. A failed final WAL checkpoint is logged, not returned.
+/// When the metrics, admin, admin UI or forwarding listener cannot be bound (nothing has
+/// started then), or when serving fails with an I/O error. A failed final WAL checkpoint is
+/// logged, not returned.
 pub async fn run(
     config: &Config,
     state: Arc<AppState>,
@@ -667,7 +998,16 @@ pub async fn run(
     listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    tracing::info!(addr = %listener.local_addr()?, upstreams = config.upstreams.len(), "attenuo server listening");
+    let main = match state.main_tls.clone() {
+        Some(tls) => listen::Transport::Tls(tls, state.metrics.clone()),
+        None => listen::Transport::Plain,
+    };
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        tls = main.is_tls(),
+        upstreams = config.upstreams.len(),
+        "attenuo server listening"
+    );
     let metrics_listener = if config.metrics.enabled {
         let l = tokio::net::TcpListener::bind(config.metrics.listen).await?;
         tracing::info!(addr = %l.local_addr()?, "metrics listening (unauthenticated)");
@@ -683,6 +1023,19 @@ pub async fn run(
                 "admin API listening (/admin/*, not on the main listener)"
             );
             Some(l)
+        }
+        None => None,
+    };
+    let forwarding_listener = match &state.forwarded {
+        Some(f) => {
+            let l = tokio::net::TcpListener::bind(f.listen).await?;
+            tracing::info!(
+                addr = %l.local_addr()?,
+                trusted_peers = f.peers.len(),
+                "forwarding listener for proxied client certificates (plain HTTP, \
+                 Client-Cert headers from trusted_peers only)"
+            );
+            Some((l, f.peers.clone()))
         }
         None => None,
     };
@@ -718,10 +1071,19 @@ pub async fn run(
             }),
         ));
     }
+    // A prune's deletes resume after a restart even if `prune` was turned off since.
+    let prune_deleting = state
+        .audit
+        .newest_anchor()
+        .ok()
+        .flatten()
+        .is_some_and(|a| a.state == attenuo_audit::AnchorState::Deleting);
     if state.session_retention.is_some()
         || state.lease_retention.is_some()
         || state.run_state_retention.is_some()
         || state.user_window_retention.is_some()
+        || state.retention.prune != config::PruneMode::Off
+        || prune_deleting
     {
         let ticks = maintenance_ticks(state.clone(), stopped());
         tasks.push((
@@ -732,24 +1094,50 @@ pub async fn run(
             }),
         ));
     }
+    if state.retention.prune == config::PruneMode::Auto {
+        let ticks = auto_prune::auto_prune_ticks(state.clone(), stopped());
+        tasks.push((
+            "automatic audit prune",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    use listen::Transport::Plain;
     if let Some(l) = metrics_listener {
-        let app = metrics::router(state.metrics.clone());
-        let until = serve_and_release(l, app, stopped(), DRAIN_TIMEOUT, header_read_timeout);
+        let app = with_forwarded_headers(metrics::router(state.metrics.clone()), &state);
+        let until = serve_and_release(l, app, Plain, stopped(), DRAIN_TIMEOUT, header_read_timeout);
         tasks.push(("metrics listener", tokio::spawn(until)));
     }
     if let Some(l) = admin_listener {
         let app = admin_router(state.clone());
-        let until = serve_and_release(l, app, stopped(), DRAIN_TIMEOUT, header_read_timeout);
+        let until = serve_and_release(l, app, Plain, stopped(), DRAIN_TIMEOUT, header_read_timeout);
         tasks.push(("admin listener", tokio::spawn(until)));
     }
     if let Some(l) = console_listener {
         let app = admin_ui::router(state.clone(), config);
-        let until = serve_and_release(l, app, stopped(), DRAIN_TIMEOUT, header_read_timeout);
+        let until = serve_and_release(l, app, Plain, stopped(), DRAIN_TIMEOUT, header_read_timeout);
         tasks.push(("admin console listener", tokio::spawn(until)));
+    }
+    if let Some((l, peers)) = forwarding_listener {
+        // The main router itself: one set of routes, proxy sessions and limits for both
+        // listeners. Its admin routes answer as unknown paths here, and only this listener's
+        // requests carry `listen::ServedForwarded`.
+        let until = serve_and_release(
+            l,
+            app.clone(),
+            listen::Transport::Forwarded(peers),
+            stopped(),
+            DRAIN_TIMEOUT,
+            header_read_timeout,
+        );
+        tasks.push(("forwarding listener", tokio::spawn(until)));
     }
     let res = serve_and_release(
         listener,
         app,
+        main,
         async move {
             shutdown.await;
             let _ = stop_tx.send(true);
@@ -767,25 +1155,38 @@ pub async fn run(
             Err(e) => tracing::warn!(error = %e, "{what} panicked"),
         }
     }
-    // Give checkpoints still queued for `[audit.sink]` a moment to leave the host.
+    // Give checkpoints still queued for `[audit.sink]`, and approval and revocation notices
+    // still queued, one shared moment to leave the host: the three queues stop side by side,
+    // each by the same deadline, so the wait is one grace (plus at most one request already
+    // in flight, cut by its own timeout), not one per queue.
+    let deadline = std::time::Instant::now() + SINK_SHUTDOWN_GRACE;
+    let mut stopping = Vec::new();
     if state.checkpoint_sink.is_some() {
         let s = state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        stopping.push(tokio::task::spawn_blocking(move || {
             if let Some(sink) = &s.checkpoint_sink {
-                sink.shutdown(SINK_SHUTDOWN_GRACE);
+                sink.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
             }
-        })
-        .await;
+        }));
     }
-    // Give approval notifications still queued a moment to go out.
     if state.approval_notifier.is_some() {
         let s = state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        stopping.push(tokio::task::spawn_blocking(move || {
             if let Some(n) = &s.approval_notifier {
-                n.shutdown(SINK_SHUTDOWN_GRACE);
+                n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
             }
-        })
-        .await;
+        }));
+    }
+    if state.lease_notifier.is_some() {
+        let s = state.clone();
+        stopping.push(tokio::task::spawn_blocking(move || {
+            if let Some(n) = &s.lease_notifier {
+                n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }));
+    }
+    for task in stopping {
+        let _ = task.await;
     }
     // Requests have drained: fold the WAL into the database file before exiting.
     match state.blocking(|s| s.audit.checkpoint_wal()).await {
@@ -803,6 +1204,11 @@ pub async fn run(
 /// default `[limits] header_read_timeout_seconds`
 /// ([`config::DEFAULT_HEADER_READ_TIMEOUT_SECONDS`]).
 ///
+/// It never speaks TLS: every connection is plain HTTP, whatever the config says. [`run`] and
+/// [`serve`] serve `[server.tls]`. A router that [`router`] or [`build`] made over a state with
+/// `[server.tls]` answers every request served here with `500` (empty body, an error logged),
+/// so it is never served in cleartext while discovery names `https://` URLs.
+///
 /// # Errors
 ///
 /// When the server task fails with an I/O error or panics, before or during the drain. A drain
@@ -816,22 +1222,30 @@ pub async fn serve_until(
 ) -> anyhow::Result<()> {
     let header_read_timeout =
         std::time::Duration::from_secs(config::DEFAULT_HEADER_READ_TIMEOUT_SECONDS);
-    serve_until_drained(listener, app, shutdown, drain, header_read_timeout)
-        .await
-        .map(drop)
+    serve_until_drained(
+        listener,
+        app,
+        listen::Transport::Plain,
+        shutdown,
+        drain,
+        header_read_timeout,
+    )
+    .await
+    .map(drop)
 }
 
 /// [`serve_until`], saying whether every connection was drained (`false`: the drain timed out).
-/// Each connection gets `header_read_timeout` ([`listen`]).
+/// Each connection gets `header_read_timeout` ([`listen`]), and speaks as `transport` says.
 async fn serve_until_drained(
     listener: tokio::net::TcpListener,
     app: Router,
+    transport: listen::Transport,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     drain: std::time::Duration,
     header_read_timeout: std::time::Duration,
 ) -> anyhow::Result<bool> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = listen::serve(listener, app, header_read_timeout, async move {
+    let server = listen::serve(listener, app, transport, header_read_timeout, async move {
         let _ = rx.await;
     });
     let mut server = tokio::spawn(server);
@@ -877,13 +1291,23 @@ struct RouterCopy {
 async fn serve_and_release(
     listener: tokio::net::TcpListener,
     app: Router,
+    transport: listen::Transport,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     drain: std::time::Duration,
     header_read_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     let (copy, mut copies) = tokio::sync::mpsc::channel::<()>(1);
     let app = app.layer(axum::Extension(RouterCopy { _held: copy }));
-    if serve_until_drained(listener, app, shutdown, drain, header_read_timeout).await? {
+    if serve_until_drained(
+        listener,
+        app,
+        transport,
+        shutdown,
+        drain,
+        header_read_timeout,
+    )
+    .await?
+    {
         // Nothing is sent: `recv` answers `None` once the last sender, so the last copy, is gone.
         if tokio::time::timeout(drain, copies.recv()).await.is_err() {
             tracing::warn!("a copy of the router outlived the drain");
@@ -995,11 +1419,33 @@ mod shutdown_tests {
     }
 
     /// A free loopback port, for a listener `run` binds itself (`[admin] listen`).
+    ///
+    /// The port is released before `run` binds it, so it must be one no other test can be given
+    /// in between. A `127.0.0.1:0` bind takes its port from the system's ephemeral range, and
+    /// the tests in this binary run in parallel and bind that way all the time: one of them
+    /// could get the port just released, and the request meant for this server would reach
+    /// that one. So the port comes from below the ephemeral range, and a counter keeps two
+    /// calls in this process apart.
     fn free_port() -> std::net::SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const FIRST: u16 = 20_000;
+        const COUNT: u16 = 12_000;
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        // Start at a different place in each process, so two test binaries do not walk the same ports.
+        // The odd factor spreads neighbouring process ids apart.
+        let start =
+            u16::try_from(u64::from(std::process::id()) * 7919 % u64::from(COUNT)).unwrap_or(0);
+        for _ in 0..COUNT {
+            let step = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+            let port = FIRST + (start + step) % COUNT;
+            if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return l.local_addr().unwrap();
+            }
+        }
+        panic!(
+            "no free loopback port between {FIRST} and {}",
+            FIRST + COUNT - 1
+        );
     }
 
     /// Stop a server through `run` and start the next one on the same file at once, again and
@@ -1058,12 +1504,19 @@ mod shutdown_tests {
                     "round {round}: {}",
                     resp.status()
                 );
+                // Ready, except for the DPoP restart fence: a restart this quick fences
+                // proofs for some seconds, and `/readyz` says so (`crate::dpop`).
                 let resp = client.get(&ready).send().await.unwrap();
+                let status = resp.status();
+                let body: serde_json::Value = resp.json().await.unwrap();
+                let fenced = round > 0 && body["checks"]["dpop_restart_fence"] == "fenced";
                 assert!(
-                    resp.status().is_success(),
-                    "round {round}: {}",
-                    resp.status()
+                    status.is_success() || fenced,
+                    "round {round}: {status} {body}"
                 );
+                for check in ["audit", "audit_append", "leases"] {
+                    assert_eq!(body["checks"][check], "ok", "round {round}: {body}");
+                }
                 stop.send(()).unwrap();
             };
             let (res, ()) = tokio::join!(serving, using);

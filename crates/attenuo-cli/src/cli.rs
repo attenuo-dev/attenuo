@@ -26,6 +26,26 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "ATTENUO_ADMIN_SERVER", value_name = "URL")]
     pub admin_server: Option<String>,
 
+    /// PEM file of the CA certificates to trust for the server's TLS certificate, for a server
+    /// whose certificate comes from a private CA. When set, only these are trusted for
+    /// `--server`, `--admin-server` and `--jwks` URLs, not the public roots built into the
+    /// CLI. Without the flag, `ATTENUO_TLS_CA_CERT` is used (empty counts as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_ca_cert: Option<std::path::PathBuf>,
+
+    /// PEM file of a TLS client certificate to present to the origin of an `https://`
+    /// `--server` (never to an `--admin-server` on another origin), for an agent pinned with
+    /// `tls_client_cert_sha256`. Needs `--tls-client-key`. Without the flag,
+    /// `ATTENUO_TLS_CLIENT_CERT` is used (empty counts as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_client_cert: Option<std::path::PathBuf>,
+
+    /// PEM file of the private key of `--tls-client-cert` (unencrypted). Needs
+    /// `--tls-client-cert`. Without the flag, `ATTENUO_TLS_CLIENT_KEY` is used (empty counts
+    /// as unset).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub tls_client_key: Option<std::path::PathBuf>,
+
     /// Bearer token for `/admin/*` (token root, lease, audit, policy). Without this flag,
     /// `--admin-token-stdin` or `--admin-token-file`, the `ATTENUO_ADMIN_TOKEN` environment
     /// variable is used.
@@ -185,6 +205,106 @@ pub(crate) enum Command {
     /// Runs until SIGINT or SIGTERM (exit 0) or until the child exits (exit 1); the child is
     /// stopped with it.
     StdioBridge(StdioBridgeArgs),
+    /// Write a working starter configuration for one MCP server into a directory:
+    /// `attenuo.toml`, `policy.cedar` and `attenuo.env`. Asks the MCP server for its tools
+    /// and lists each in the catalog; the starter policy denies every call until a permit is
+    /// written (or, with `--trust-readonly-hints`, permits the tools the server marks
+    /// read-only). For trying attenuo on one machine: the configuration
+    /// listens on loopback with the development root mint on. Talks to no attenuo server.
+    Init(InitArgs),
+    /// Speak MCP over STDIO for a desktop MCP client (Claude Desktop, Claude Code, Cursor)
+    /// and forward every message to the proxy at `<--server>/mcp/<--upstream>` over
+    /// Streamable HTTP, with a fresh delegation token as the bearer. The client starts it as
+    /// a command. It gets a new token from `--token-command` or `--token-file` before the old
+    /// one runs out, renews the lease, and writes only MCP messages on stdout; everything it
+    /// logs goes to stderr. Runs until stdin ends or a stop signal (exit 0); exits 1
+    /// before reading stdin when no token can be had.
+    Connect(ConnectArgs),
+}
+
+/// `attenuo connect`. Its `Debug` leaves out the token command, which may hold a secret.
+#[derive(Args)]
+pub(crate) struct ConnectArgs {
+    /// MCP upstream name, as mounted at `/mcp/<name>`.
+    #[arg(long, value_name = "NAME")]
+    pub upstream: String,
+    /// A program and its arguments, as one string, that prints a delegation token on the
+    /// first line of its stdout. It is split into words the way a shell would (spaces,
+    /// `'...'`, `"..."`, `\`), but no shell runs it: no variables, globs or pipes. It runs at
+    /// start and whenever a new token is needed, with this process's environment, no stdin,
+    /// and its stderr on ours. Its arguments are never logged.
+    #[arg(long, value_name = "CMD", conflicts_with = "token_file")]
+    pub token_command: Option<String>,
+    /// Read the delegation token from the first line of this file, again whenever a new
+    /// token is needed (something else keeps the file fresh).
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<std::path::PathBuf>,
+    /// How long `--token-command` may run, in seconds, before it is killed and counts as
+    /// failed.
+    #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600), requires = "token_command")]
+    pub token_command_timeout: u64,
+    /// How long one request may take, answer included (a streamed answer too), in seconds.
+    /// Past it the client gets a JSON-RPC error with the request's id.
+    #[arg(long, value_name = "SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub timeout: u64,
+    /// Largest single message, in bytes: a line from stdin, a JSON answer, or one event of a
+    /// streamed answer.
+    #[arg(long, value_name = "BYTES", default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1024..=(1 << 30)))]
+    pub max_message_bytes: u64,
+    /// Most bytes read from the streamed (SSE) answer to one request, all events together.
+    #[arg(long, value_name = "BYTES", default_value_t = 64 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1024..=(1 << 34)))]
+    pub max_stream_bytes: u64,
+    /// Most requests waiting for an answer at once. A request over the limit gets a JSON-RPC
+    /// error at once and is not sent.
+    #[arg(long, value_name = "N", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=4096))]
+    pub max_in_flight: u64,
+}
+
+impl std::fmt::Debug for ConnectArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectArgs")
+            .field("upstream", &self.upstream)
+            .field(
+                "token_command",
+                &self.token_command.as_ref().map(|_| "<redacted>"),
+            )
+            .field("token_file", &self.token_file)
+            .field("token_command_timeout", &self.token_command_timeout)
+            .field("timeout", &self.timeout)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("max_stream_bytes", &self.max_stream_bytes)
+            .field("max_in_flight", &self.max_in_flight)
+            .finish()
+    }
+}
+
+/// `attenuo init`.
+#[derive(Debug, Args)]
+pub(crate) struct InitArgs {
+    /// The MCP server to protect, as `NAME=URL`: the name it gets in attenuo (the server
+    /// part of capabilities such as `github:read_file`) and its Streamable HTTP URL
+    /// (`github=http://127.0.0.1:3001/mcp`).
+    #[arg(long, value_name = "NAME=URL")]
+    pub upstream: String,
+    /// The directory the files are written into; created when it does not exist.
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    pub dir: std::path::PathBuf,
+    /// The address the attenuo server will listen on. Must be loopback.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8080")]
+    pub listen: std::net::SocketAddr,
+    /// Do not ask the MCP server for its tools. The catalog is left empty, so every call is
+    /// denied until the tools are listed by hand. For a server that needs credentials or is
+    /// not running.
+    #[arg(long)]
+    pub no_discover: bool,
+    /// Believe the MCP server's `readOnlyHint` annotations: a tool that carries one is marked
+    /// read-only, and the starter policy permits read-only tools. Without this flag the hint
+    /// is only reported and nothing is permitted, because it is the server's own claim.
+    #[arg(long, conflicts_with = "no_discover")]
+    pub trust_readonly_hints: bool,
+    /// Overwrite the three files when they exist. New secrets are generated.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// `attenuo stdio-bridge`.
@@ -238,6 +358,73 @@ pub(crate) enum AdminCmd {
     /// Named admin operators (`[[admin.operators]]`).
     #[command(subcommand)]
     Operator(OperatorCmd),
+    /// The agents and PEPs of the server's config (`[[agents]]`, `[[peps]]`).
+    #[command(subcommand)]
+    Agent(AgentCmd),
+    /// The server's token signing key and the retired keys that still verify (`[issuer]`).
+    #[command(subcommand)]
+    Key(AdminKeyCmd),
+    /// The main listener's TLS certificate (`[server.tls]`).
+    #[command(subcommand)]
+    Tls(AdminTlsCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AdminTlsCmd {
+    /// Ask the server to re-read the certificate and key files of `[server.tls]` (the paths it
+    /// was started with) and use them for new connections without a restart
+    /// (`POST /admin/tls/reload`, role `admin`). Open connections keep the old certificate.
+    /// Prints the SHA-256 of the certificate before and after, and its validity dates. On a
+    /// refusal (a file that cannot be read or used, a key that does not match, a certificate
+    /// that has expired or is not valid yet) the certificate in force is unchanged.
+    Reload,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AdminKeyCmd {
+    /// Ask the server to re-read the key files named by `[issuer] private_key_pem_path` and
+    /// `previous_key_paths` in its config file and put them in force without a restart
+    /// (`POST /admin/keys/reload`, role `admin`). Prints the signing key id before and after,
+    /// the key ids added to and removed from the verifying set, and the sections of the file
+    /// that differ from the ones in force and need a restart; warnings go to stderr, and the
+    /// exit status stays 0. On a refusal (a key file that cannot be read or is not an Ed25519
+    /// key, a key listed twice, a reload that drops the current key or a key that signed the
+    /// audit log) the keys in force are unchanged. Only key ids are shown, never a key.
+    Reload {
+        /// Accept a new signing key while the current one is not in `previous_key_paths`:
+        /// every token it signed stops verifying at once (key compromise).
+        #[arg(long)]
+        allow_drop_current: bool,
+        /// Accept verifying keys that leave out a key that signed audit checkpoints or anchors
+        /// the log holds: `attenuo audit verify` then reports them as signed by an unknown key.
+        #[arg(long)]
+        allow_drop_audit_key: bool,
+        /// Accept a file whose `[issuer]` (its key files aside) or `[audit]` differs from the
+        /// running config. Refused without it, as such a file may be another server's.
+        #[arg(long)]
+        allow_mismatch: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AgentCmd {
+    /// Ask the server to re-read `[[agents]]` and `[[peps]]` from its config file and put them
+    /// in force without a restart (`POST /admin/agents/reload`, role `admin`). Prints the
+    /// agents and PEPs added, removed and changed, and the other sections of the file that
+    /// differ from the ones in force and need a restart; warnings go to stderr, and the exit
+    /// status stays 0. On a refusal (a file that does not parse, lists that break a startup
+    /// rule, a file that empties a list or looks like another server's) the lists in force are
+    /// unchanged. Tokens already issued are not revoked: use `attenuo lease revoke` for that.
+    Reload {
+        /// Accept a file that leaves `[[agents]]` or `[[peps]]` empty while the server has
+        /// entries in force. Refused without it, as an empty or cut-off file reads that way.
+        #[arg(long)]
+        allow_empty: bool,
+        /// Accept a file whose `[issuer]` or `[audit]` differs from the running config.
+        /// Refused without it, as such a file may be another server's.
+        #[arg(long)]
+        allow_mismatch: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -995,45 +1182,133 @@ pub(crate) enum AuditCmd {
     /// instead (it needs only the issuer's JWKS, no admin token); that check is strict: it
     /// also fails if the file holds entries outside the range its header declares, or entries
     /// after its last valid checkpoint (unless `--allow-unsigned-tail`). Add `--checkpoints`
-    /// to cross-check the export against checkpoints shipped off the host.
+    /// to cross-check the export against checkpoints and prune anchors shipped off the host.
+    /// Give `--file` several times, oldest first, to check archives and the retained export
+    /// as one log: each file must verify, and each must link to the next (contiguous seqs,
+    /// the next file's first `prev_hash` is this file's last entry hash, this file ends at a
+    /// checkpoint, and a header anchor in the next file, if present, names this file's end).
+    /// It reports where the set starts: from genesis, right after a prune, or at a later seq
+    /// whose earlier entries are not covered.
     Verify {
-        /// An export made with `audit export` (JSON Lines, or the `--format json` object).
+        /// An export made with `audit export` or `audit prune` (JSON Lines, or the `--format
+        /// json` object). Repeat it, oldest file first, to verify several files as one log.
         #[arg(long)]
-        file: Option<std::path::PathBuf>,
+        file: Vec<std::path::PathBuf>,
         /// JWKS file holding the issuer keys; with `--file` and without this, the JWKS is
-        /// fetched from `<server>/.well-known/jwks.json`.
+        /// fetched from `<server>/.well-known/jwks.json`, and the check then only shows that
+        /// the file is consistent with the keys the server publishes. Pass keys you saved
+        /// yourself for a stronger check.
         #[arg(long, requires = "file")]
         jwks: Option<std::path::PathBuf>,
         /// With `--file`: accept entries after the export's last valid checkpoint, which only
         /// the hash chain covers (an export taken while the log was ahead of its newest
-        /// checkpoint). They are still reported as `unsigned_tail`.
+        /// checkpoint). They are still reported as `unsigned_tail`. With several files it
+        /// applies to the last one only; every earlier file must end at a checkpoint.
         #[arg(long, requires = "file")]
         allow_unsigned_tail: bool,
         /// With `--file`: checkpoints shipped off the host by `[audit.sink]` (the file sink's
         /// JSON Lines, webhook bodies one per line, or bare checkpoint lines). Every shipped
         /// checkpoint inside the export's range must match the export's checkpoint at that
         /// seq exactly, and the export's entry there must hash to its `head_hash`; one that
-        /// differs was signed again after it was shipped (SR-21). Exits 2 on any mismatch.
+        /// differs was signed again after it was shipped (SR-21). Shipped prune anchors are
+        /// checked too: the anchor of the boundary right before the export's start must be the
+        /// export header's anchor, and an anchor that says entries the export holds were
+        /// pruned means the log was rewound. Exits 2 on any mismatch. With several files,
+        /// each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
+    },
+    /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
+    /// `[audit.retention] prune = "manual"` on the server.
+    ///
+    /// The steps: ask the server for the plan (the largest boundary its guards allow at or
+    /// below `--through`, or for entries older than `--before`); export `from..=through` to a
+    /// temporary file next to `--archive` (mode 0600 on Unix), flushed to disk; verify it
+    /// strictly with the JWKS (`--jwks`, else the server's `/.well-known/jwks.json`) and check
+    /// it is the plan's range; move it to `--archive` (never over an existing file); take the
+    /// SHA-256 of its bytes; and `POST /admin/audit/prune` with the archive's first seq and
+    /// last entry hash, which the server checks before it signs that digest into the prune
+    /// anchor. Nothing on the server changes before that last request, so a failure or a
+    /// crash at any earlier step leaves the log as it was (a temporary `.<name>.partial-*`
+    /// file may be left). The anchor the server answers is checked against the archive.
+    ///
+    /// If the request fails after the archive was written, the archive is kept: repeat with
+    /// `--reuse-archive`, which verifies the file again, checks that it starts where the log
+    /// now starts, and sends the same digest. A request that already succeeded answers with
+    /// the same anchor. Exits 2 when the server refuses (a guard, printed with its code),
+    /// nothing can be pruned, the archive does not fit, or the answered anchor does not match
+    /// the archive (the prune was committed); 1 on an error.
+    Prune {
+        /// Prune entries older than this RFC 3339 time (up to the newest checkpoint that is).
+        #[arg(long, value_parser = parse_rfc3339, required_unless_present_any = ["through", "reuse_archive"], conflicts_with = "through")]
+        before: Option<String>,
+        /// Prune at most through this seq; the boundary is the newest checkpoint the guards
+        /// allow at or below it.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        through: Option<u64>,
+        /// Where to write the archive, the export of the pruned entries (mode 0600 on Unix).
+        /// Refused if the file exists. Keep it off the host: it is the only copy of those
+        /// entries.
+        #[arg(long, value_name = "PATH", required_unless_present = "dry_run")]
+        archive: Option<std::path::PathBuf>,
+        /// JWKS file holding the issuer keys to verify the archive with; without it the JWKS
+        /// is fetched from `<server>/.well-known/jwks.json`, which only shows that the archive
+        /// is consistent with the keys the server publishes.
+        #[arg(long)]
+        jwks: Option<std::path::PathBuf>,
+        /// Print the plan and stop. Changes nothing.
+        #[arg(long, conflicts_with = "reuse_archive")]
+        dry_run: bool,
+        /// The archive already exists from an earlier run whose request failed: verify it
+        /// again, take its digest and send the prune for its last seq (which `--through`, if
+        /// given, must equal).
+        #[arg(long, conflicts_with = "before", requires = "archive")]
+        reuse_archive: bool,
+    },
+    /// Shrink the server's SQLite file after a prune, offline, with the server stopped. Talks
+    /// to no server and needs no token. Take a backup first.
+    ///
+    /// A prune frees pages inside the file but the file does not get smaller. This runs
+    /// SQLite's `VACUUM` on the file in place and truncates its write-ahead log, between
+    /// checks. It refuses, and changes nothing, when the file is in use (the server's
+    /// `<db>.lock` is held, or SQLite's exclusive lock cannot be taken within 2 seconds),
+    /// when it is not in WAL mode or is on a network filesystem, when `PRAGMA
+    /// integrity_check` is not `ok`, when the schema version is not the one this
+    /// attenuo reads, when the hash chain does not verify, or when there is not enough free
+    /// space for `VACUUM`'s copy. After `VACUUM` it checks that the integrity check, the schema
+    /// version, the entry count, the chain head, the prune marker, the newest anchor and every
+    /// row of every table are as before. It writes no audit entry. Exits 2 on a refusal, 3
+    /// when the check after `VACUUM` fails or cannot run (restore the backup), 1 on an
+    /// error.
+    Compact {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// Run the checks before `VACUUM` and print what would be freed. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.
     Export {
-        /// First sequence number.
-        #[arg(long, default_value_t = 1)]
-        from: u64,
+        /// First sequence number. Default: the first entry of the log (1, or one above the
+        /// boundary of a prune, whose export then carries the signed anchor).
+        #[arg(long)]
+        from: Option<u64>,
         /// Last sequence number. Default: the head of the log.
         #[arg(long)]
         to: Option<u64>,
         /// `jsonl` streams one object per line; `json` writes a single object.
         #[arg(long, value_enum, default_value_t = ExportFormat::Jsonl)]
         format: ExportFormat,
-        /// Write here instead of stdout.
+        /// Write here instead of stdout. A regular file (or a new one) is written through a
+        /// temporary file and replaced only when the export ended cleanly, keeping the old
+        /// file's mode; a symlink, FIFO, device or path under /dev or /proc is written
+        /// directly.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
-        /// Keep only records of this kind: decision, tool_result, exchange, root_token,
-        /// lease_renew, lease_revoke or admin. A refused exchange or renewal is a `decision`,
+        /// Keep only records of this kind: decision, tool_result, approval_request,
+        /// approval_grant, exchange, root_token, lease_renew, lease_revoke, admin or search. A refused exchange or renewal is a `decision`,
         /// not an `exchange` or `lease_renew`; `--tool token.exchange --decision deny` exports
         /// those. A filtered export has gaps in its hash chain, so `audit verify --file`
         /// refuses it; verify an unfiltered export, then filter.
@@ -1078,8 +1353,9 @@ impl From<DecisionArg> for attenuo_core::Decision {
 /// the server would check them, so a typo fails before any request.
 #[derive(Debug, Default, Args)]
 pub(crate) struct AuditFilter {
-    /// Record kind: decision, tool_result, exchange, root_token, lease_renew, lease_revoke or
-    /// admin. Repeatable, or comma-separated; any of them matches.
+    /// Record kind: decision, tool_result, approval_request, approval_grant, exchange,
+    /// root_token, lease_renew, lease_revoke, admin or search. Repeatable, or comma-separated;
+    /// any of them matches.
     #[arg(long, value_parser = parse_record_kind, value_delimiter = ',')]
     pub kind: Vec<attenuo_core::RecordKind>,
     /// `allow` or `deny`.
@@ -1322,7 +1598,8 @@ pub(crate) enum AuthzenCmd {
         args: Vec<(String, Value)>,
     },
     /// List the catalogued tools of an upstream that the token's chain may call with these
-    /// arguments (AuthZEN action search), without calling or auditing anything.
+    /// arguments (AuthZEN action search). Nothing is called or charged; the server writes one
+    /// `search` audit record.
     Search {
         /// The delegation token, sent as the bearer.
         #[command(flatten)]

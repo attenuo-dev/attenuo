@@ -125,6 +125,49 @@ pub enum TimeoutKind {
     Handler = 1,
 }
 
+/// Why a TLS handshake of the main listener failed (the `reason` label of
+/// `tls_handshake_failures_total`). A fixed set: the reason is read from the kind of the
+/// error, never from anything the peer sent (see `tls::handshake_failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// The client sent a certificate that cannot be parsed, or whose handshake signature
+    /// does not verify.
+    BadClientCertificate = 0,
+    /// The peer does not speak TLS 1.3 with `http/1.1` as this listener does: another TLS
+    /// version, no common cipher suite, group or ALPN protocol, a message out of order, or
+    /// bytes that are not TLS (a plain-HTTP request).
+    Protocol = 1,
+    /// The peer ended the handshake with a TLS alert, for example because it does not trust
+    /// the server's certificate.
+    PeerAlert = 2,
+    /// The handshake was not done within `[limits] header_read_timeout_seconds`.
+    Timeout = 3,
+    /// Anything else: the connection closed or broke during the handshake.
+    Other = 4,
+}
+
+impl HandshakeFailure {
+    /// Every reason, in index order.
+    pub const ALL: [HandshakeFailure; 5] = [
+        HandshakeFailure::BadClientCertificate,
+        HandshakeFailure::Protocol,
+        HandshakeFailure::PeerAlert,
+        HandshakeFailure::Timeout,
+        HandshakeFailure::Other,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            HandshakeFailure::BadClientCertificate => "bad_client_certificate",
+            HandshakeFailure::Protocol => "protocol",
+            HandshakeFailure::PeerAlert => "peer_alert",
+            HandshakeFailure::Timeout => "timeout",
+            HandshakeFailure::Other => "other",
+        }
+    }
+}
+
 /// Who returned a run-limit charge (the `source` label of `budget_refunds_total`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefundSource {
@@ -149,6 +192,15 @@ struct AppendSource(Box<dyn Fn() -> Option<AppendStats> + Send + Sync>);
 impl std::fmt::Debug for AppendSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AppendSource")
+    }
+}
+
+/// Reads the audit database's size at render time (see [`Metrics::set_db_size_source`]).
+struct DbSizeSource(Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>);
+
+impl std::fmt::Debug for DbSizeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DbSizeSource")
     }
 }
 
@@ -187,12 +239,10 @@ pub struct Metrics {
     audit_sink_oldest_unix: AtomicU64,
     /// `[approvals.notify]`: notifications delivered, delivery attempts that failed,
     /// notifications dropped (queue full, every attempt failed, or too many approvals waiting
-    /// for their expiry), and the queue depth.
-    approval_notify_delivered: AtomicU64,
-    approval_notify_failures: AtomicU64,
-    approval_notify_dropped: AtomicU64,
-    approval_notify_queue_depth: AtomicU64,
-    approval_notify_outbox_rows: AtomicU64,
+    /// for their expiry), the queue depth and the open outbox rows.
+    approval_notify: NotifyCounters,
+    /// `[leases.notify]`: the same, for `lease.revoked` notices.
+    lease_notify: NotifyCounters,
     /// Time to decide one tool call.
     authorize: Histogram,
     /// Time for one audit append, lock wait and commit included.
@@ -226,6 +276,21 @@ pub struct Metrics {
     wal: OnceLock<WalSource>,
     /// The audit store's shed appends ([`attenuo_audit::SqliteAudit::append_stats`]).
     append: OnceLock<AppendSource>,
+    /// The audit database's size, read at render time when the store is free.
+    db_size: OnceLock<DbSizeSource>,
+    /// The last size read: `page_count * page_size` and `freelist_count * page_size`.
+    audit_db_size_bytes: AtomicU64,
+    audit_db_free_bytes: AtomicU64,
+    /// Audit entries deleted by prunes of the log (`[audit.retention]`).
+    audit_pruned_entries: AtomicU64,
+    /// Unix time of the newest prune of the audit log (its anchor's `at`), read from the
+    /// file at start and set by every prune since; 0 for a log never pruned.
+    audit_prune_last_unix: AtomicU64,
+    /// Runs of the automatic prune (`[audit.retention] prune = "auto"`), by (outcome,
+    /// reason). Outcomes and reasons come from a fixed set ([`crate::auto_prune`]).
+    audit_auto_prune_runs: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    /// Unix time the automatic prune last ran, whatever its outcome; 0 before the first run.
+    audit_auto_prune_last_run_unix: AtomicU64,
     /// `GET` listen streams ended, by [`StreamEndCause::index`].
     streams_ended: [AtomicU64; StreamEndCause::ALL.len()],
     /// `stream.end` records not written, by [`StreamEndCause::index`] of the reason (only the
@@ -242,6 +307,12 @@ pub struct Metrics {
     requests_shed: AtomicU64,
     rate_limited: [[AtomicU64; 2]; 4],
     request_timeouts: [AtomicU64; 2],
+    /// `[server.tls]`: failed handshakes of the main listener, by [`HandshakeFailure`]; the
+    /// first certificate's `notAfter` (Unix seconds, 0 without `[server.tls]`); and
+    /// `POST /admin/tls/reload` calls that reached the files, by result (ok, failed).
+    tls_handshake_failures: [AtomicU64; HandshakeFailure::ALL.len()],
+    tls_certificate_not_after_unix: AtomicU64,
+    tls_reloads: [AtomicU64; 2],
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -271,11 +342,8 @@ impl Default for Metrics {
             audit_sink_dropped: AtomicU64::default(),
             audit_sink_queue_depth: AtomicU64::default(),
             audit_sink_oldest_unix: AtomicU64::default(),
-            approval_notify_delivered: AtomicU64::default(),
-            approval_notify_failures: AtomicU64::default(),
-            approval_notify_dropped: AtomicU64::default(),
-            approval_notify_queue_depth: AtomicU64::default(),
-            approval_notify_outbox_rows: AtomicU64::default(),
+            approval_notify: NotifyCounters::default(),
+            lease_notify: NotifyCounters::default(),
             authorize: Histogram::new(&BUCKETS),
             audit_append: Histogram::new(&BUCKETS),
             stages: std::array::from_fn(|_| Histogram::new(&STAGE_BUCKETS)),
@@ -292,6 +360,13 @@ impl Default for Metrics {
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
             wal: OnceLock::new(),
             append: OnceLock::new(),
+            db_size: OnceLock::new(),
+            audit_db_size_bytes: AtomicU64::default(),
+            audit_db_free_bytes: AtomicU64::default(),
+            audit_pruned_entries: AtomicU64::default(),
+            audit_prune_last_unix: AtomicU64::default(),
+            audit_auto_prune_runs: Mutex::default(),
+            audit_auto_prune_last_run_unix: AtomicU64::default(),
             streams_ended: Default::default(),
             stream_end_suppressed: Default::default(),
             lease_refusal_suppressed: Mutex::default(),
@@ -299,6 +374,9 @@ impl Default for Metrics {
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
+            tls_handshake_failures: Default::default(),
+            tls_certificate_not_after_unix: AtomicU64::default(),
+            tls_reloads: Default::default(),
         }
     }
 }
@@ -468,6 +546,22 @@ impl Metrics {
         self.request_timeouts[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one failed TLS handshake of the main listener.
+    pub fn tls_handshake_failed(&self, reason: HandshakeFailure) {
+        self.tls_handshake_failures[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set the `notAfter` (Unix seconds) of the server certificate in force.
+    pub fn tls_certificate_not_after(&self, unix: u64) {
+        self.tls_certificate_not_after_unix
+            .store(unix, Ordering::Relaxed);
+    }
+
+    /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
+    pub fn tls_reload(&self, ok: bool) {
+        self.tls_reloads[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record how long one authorization decision took.
     pub fn observe_authorize(&self, d: Duration) {
         self.authorize.observe(d);
@@ -537,6 +631,40 @@ impl Metrics {
     /// series are then left out.
     pub fn set_wal_source(&self, source: impl Fn() -> Option<WalStats> + Send + Sync + 'static) {
         let _ = self.wal.set(WalSource(Box::new(source)));
+    }
+
+    /// Read the audit database's size, `(page_count * page_size, freelist_count *
+    /// page_size)`, through `source` at every render (`audit_db_size_bytes`,
+    /// `audit_db_free_bytes`). Set once; later calls are ignored. When `source` returns
+    /// `None` (the store is busy) the last size read is shown; 0 until the first.
+    pub fn set_db_size_source(
+        &self,
+        source: impl Fn() -> Option<(u64, u64)> + Send + Sync + 'static,
+    ) {
+        let _ = self.db_size.set(DbSizeSource(Box::new(source)));
+    }
+
+    /// Count `n` audit entries deleted by a prune of the log (`audit_pruned_entries_total`).
+    pub fn audit_pruned_entries(&self, n: u64) {
+        self.audit_pruned_entries.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The newest prune of the audit log was made at `unix` seconds (its anchor's `at`); an
+    /// older time than the one held changes nothing (`audit_prune_last_timestamp_seconds`).
+    pub fn audit_pruned_at(&self, unix: u64) {
+        self.audit_prune_last_unix
+            .fetch_max(unix, Ordering::Relaxed);
+    }
+
+    /// Count one run of the automatic prune, by `outcome` (`pruned`, `skipped` or `failed`)
+    /// and `reason`, and note that it ran at `at_unix` (`audit_auto_prune_runs_total`,
+    /// `audit_auto_prune_last_run_timestamp_seconds`).
+    pub fn audit_auto_prune_run(&self, outcome: &'static str, reason: &'static str, at_unix: u64) {
+        if let Ok(mut m) = self.audit_auto_prune_runs.lock() {
+            *m.entry((outcome, reason)).or_default() += 1;
+        }
+        self.audit_auto_prune_last_run_unix
+            .store(at_unix, Ordering::Relaxed);
     }
 
     /// Read the audit store's shed appends through `source` at every render
@@ -631,53 +759,14 @@ impl Metrics {
             .store(oldest.map_or(0, unix_secs), Ordering::Relaxed);
     }
 
-    /// Count one approval notification delivered by `[approvals.notify]`.
-    pub fn approval_notify_delivered(&self) {
-        self.approval_notify_delivered
-            .fetch_add(1, Ordering::Relaxed);
+    /// The counters of `[approvals.notify]` (`attenuo_approval_notify_*`).
+    pub fn approval_notify(&self) -> &NotifyCounters {
+        &self.approval_notify
     }
 
-    /// Count one failed notification delivery attempt.
-    pub fn approval_notify_failure(&self) {
-        self.approval_notify_failures
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Count one approval notification that will not be delivered.
-    pub fn approval_notify_dropped(&self) {
-        self.approval_notify_dropped.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Set the notification queue depth gauge.
-    pub fn approval_notify_queue(&self, depth: u64) {
-        self.approval_notify_queue_depth
-            .store(depth, Ordering::Relaxed);
-    }
-
-    /// Set the open outbox rows gauge (at start, from the table).
-    pub fn approval_notify_outbox_rows(&self, rows: u64) {
-        self.approval_notify_outbox_rows
-            .store(rows, Ordering::Relaxed);
-    }
-
-    /// One notice stored in the outbox.
-    pub fn approval_notify_outbox_opened(&self) {
-        self.approval_notify_outbox_rows
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One outbox row marked delivered or given up.
-    pub fn approval_notify_outbox_closed(&self) {
-        // A compare-and-swap loop that stops at zero (`fetch_update` is deprecated on newer
-        // toolchains, `try_update` is too new for the MSRV).
-        let rows = &self.approval_notify_outbox_rows;
-        let mut n = rows.load(Ordering::Relaxed);
-        while n > 0 {
-            match rows.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(now) => n = now,
-            }
-        }
+    /// The counters of `[leases.notify]` (`attenuo_lease_notify_*`).
+    pub fn lease_notify(&self) -> &NotifyCounters {
+        &self.lease_notify
     }
 
     /// Prometheus text exposition format (version 0.0.4).
@@ -808,6 +897,60 @@ impl Metrics {
         if let Some(stats) = self.wal.get().and_then(|w| (w.0)()) {
             render_wal(&mut out, &stats);
         }
+        if let Some((size, free)) = self.db_size.get().and_then(|d| (d.0)()) {
+            self.audit_db_size_bytes.store(size, Ordering::Relaxed);
+            self.audit_db_free_bytes.store(free, Ordering::Relaxed);
+        }
+        simple_gauge(
+            &mut out,
+            "audit_db_size_bytes",
+            "Size of the SQLite database file of the audit log and lease registry, in bytes \
+             (page_count * page_size), WAL not included.",
+            &self.audit_db_size_bytes,
+        );
+        simple_gauge(
+            &mut out,
+            "audit_db_free_bytes",
+            "Bytes of that file on SQLite's free list (freelist_count * page_size): freed by \
+             deletes and reused by new rows. The server never shrinks the file; `attenuo \
+             audit compact` does, with the server stopped.",
+            &self.audit_db_free_bytes,
+        );
+        simple_counter(
+            &mut out,
+            "audit_pruned_entries_total",
+            "Audit entries deleted by prunes of the log ([audit.retention]).",
+            &self.audit_pruned_entries,
+        );
+        simple_gauge(
+            &mut out,
+            "audit_prune_last_timestamp_seconds",
+            "Unix time of the newest prune of the audit log, manual or automatic (its anchor's \
+             time); 0 for a log never pruned.",
+            &self.audit_prune_last_unix,
+        );
+        header_lines(
+            &mut out,
+            "audit_auto_prune_runs_total",
+            "Runs of the automatic prune of the audit log ([audit.retention] prune = \"auto\"), \
+             by outcome (pruned, skipped, failed) and reason. A series appears once counted.",
+            "counter",
+        );
+        if let Ok(m) = self.audit_auto_prune_runs.lock() {
+            for ((outcome, reason), n) in m.iter() {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_audit_auto_prune_runs_total{{outcome=\"{outcome}\",reason=\"{reason}\"}} {n}"
+                );
+            }
+        }
+        simple_gauge(
+            &mut out,
+            "audit_auto_prune_last_run_timestamp_seconds",
+            "Unix time the automatic prune of the audit log last ran, whatever its outcome; 0 \
+             before the first run.",
+            &self.audit_auto_prune_last_run_unix,
+        );
         simple_counter(
             &mut out,
             "audit_sink_delivered_total",
@@ -838,36 +981,28 @@ impl Metrics {
             "Unix time the oldest undelivered checkpoint was queued; 0 when none.",
             &self.audit_sink_oldest_unix,
         );
-        simple_counter(
+        self.approval_notify.render(
             &mut out,
-            "approval_notify_delivered_total",
-            "Approval notifications delivered by [approvals.notify].",
-            &self.approval_notify_delivered,
+            "approval_notify",
+            [
+                "Approval notifications delivered by [approvals.notify].",
+                "Approval notification deliveries that failed (retried until max_attempts).",
+                "Approval notifications not delivered: queue full, every attempt failed, or too \
+                 many approvals waiting for their expiry.",
+                "Approval notifications waiting in the [approvals.notify] queue.",
+                "Approval notifications stored in the outbox and not yet delivered or given up.",
+            ],
         );
-        simple_counter(
+        self.lease_notify.render(
             &mut out,
-            "approval_notify_failures_total",
-            "Approval notification deliveries that failed (retried until max_attempts).",
-            &self.approval_notify_failures,
-        );
-        simple_counter(
-            &mut out,
-            "approval_notify_dropped_total",
-            "Approval notifications not delivered: queue full, every attempt failed, or too \
-             many approvals waiting for their expiry.",
-            &self.approval_notify_dropped,
-        );
-        simple_gauge(
-            &mut out,
-            "approval_notify_queue_depth",
-            "Approval notifications waiting in the [approvals.notify] queue.",
-            &self.approval_notify_queue_depth,
-        );
-        simple_gauge(
-            &mut out,
-            "approval_notify_outbox_rows",
-            "Approval notifications stored in the outbox and not yet delivered or given up.",
-            &self.approval_notify_outbox_rows,
+            "lease_notify",
+            [
+                "Revocation notices delivered by [leases.notify].",
+                "Revocation notice deliveries that failed (retried until max_attempts).",
+                "Revocation notices not delivered: queue full, or every attempt failed.",
+                "Revocation notices waiting in the [leases.notify] queue.",
+                "Revocation notices stored in the outbox and not yet delivered or given up.",
+            ],
         );
         header_lines(
             &mut out,
@@ -927,6 +1062,7 @@ impl Metrics {
                 c.load(Ordering::Relaxed)
             );
         }
+        self.render_tls(&mut out);
         self.authorize.render(
             &mut out,
             "authorize_duration_seconds",
@@ -963,6 +1099,46 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         out
+    }
+
+    fn render_tls(&self, out: &mut String) {
+        header_lines(
+            out,
+            "tls_handshake_failures_total",
+            "Failed TLS handshakes of the main listener ([server.tls]), by reason \
+             (bad_client_certificate, protocol, peer_alert, timeout, other). Always 0 without \
+             [server.tls].",
+            "counter",
+        );
+        for reason in HandshakeFailure::ALL {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_tls_handshake_failures_total{{reason=\"{}\"}} {}",
+                reason.label(),
+                self.tls_handshake_failures[reason as usize].load(Ordering::Relaxed)
+            );
+        }
+        simple_gauge(
+            out,
+            "tls_certificate_not_after_timestamp_seconds",
+            "Unix time the main listener's certificate in force expires (notAfter of the first \
+             certificate of [server.tls] cert_pem_path); 0 without [server.tls].",
+            &self.tls_certificate_not_after_unix,
+        );
+        header_lines(
+            out,
+            "tls_certificate_reloads_total",
+            "POST /admin/tls/reload calls that read the files, by result: ok (the new \
+             certificate is in force) or failed (refused; the old one stays in force).",
+            "counter",
+        );
+        for (result, c) in ["ok", "failed"].iter().zip(&self.tls_reloads) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_tls_certificate_reloads_total{{result=\"{result}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
     }
 
     fn render_limits_approvals_labels(&self, out: &mut String) {
@@ -1160,6 +1336,84 @@ fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
 /// The `kind` label values of `run_state_pruned_total`, in [`Metrics::run_state_pruned`]'s
 /// argument order, then `user_window` ([`Metrics::user_windows_pruned`]).
 pub const RUN_STATE_KINDS: [&str; 4] = ["counters", "charges", "approvals", "user_window"];
+
+/// The metrics of one notifier (`[approvals.notify]` or `[leases.notify]`): notices
+/// delivered, failed attempts, notices dropped, the queue depth, and the outbox rows still
+/// open.
+#[derive(Debug, Default)]
+pub struct NotifyCounters {
+    delivered: AtomicU64,
+    failures: AtomicU64,
+    dropped: AtomicU64,
+    queue_depth: AtomicU64,
+    outbox_rows: AtomicU64,
+}
+
+impl NotifyCounters {
+    /// Count one notice delivered.
+    pub fn delivered(&self) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed delivery attempt.
+    pub fn failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one notice that will not be delivered.
+    pub fn dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set the queue depth gauge.
+    pub fn queue(&self, depth: u64) {
+        self.queue_depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// Set the open outbox rows gauge (at start, from the table).
+    pub fn outbox_rows(&self, rows: u64) {
+        self.outbox_rows.store(rows, Ordering::Relaxed);
+    }
+
+    /// One notice stored in the outbox.
+    pub fn outbox_opened(&self) {
+        self.outbox_rows.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One outbox row marked delivered or given up.
+    pub fn outbox_closed(&self) {
+        // A compare-and-swap loop that stops at zero (`fetch_update` is deprecated on newer
+        // toolchains, `try_update` is too new for the MSRV).
+        let rows = &self.outbox_rows;
+        let mut n = rows.load(Ordering::Relaxed);
+        while n > 0 {
+            match rows.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+    }
+
+    /// `<name>_delivered_total`, `_failures_total`, `_dropped_total`, `_queue_depth` and
+    /// `_outbox_rows`, with these help lines in that order.
+    fn render(&self, out: &mut String, name: &str, help: [&str; 5]) {
+        let series = [
+            ("delivered_total", &self.delivered),
+            ("failures_total", &self.failures),
+            ("dropped_total", &self.dropped),
+            ("queue_depth", &self.queue_depth),
+            ("outbox_rows", &self.outbox_rows),
+        ];
+        for (i, ((suffix, value), help)) in series.into_iter().zip(help).enumerate() {
+            let full = format!("{name}_{suffix}");
+            if i < 3 {
+                simple_counter(out, &full, help, value);
+            } else {
+                simple_gauge(out, &full, help, value);
+            }
+        }
+    }
+}
 
 fn simple_counter(out: &mut String, name: &str, help: &str, c: &AtomicU64) {
     header_lines(out, name, help, "counter");
@@ -1601,6 +1855,45 @@ mod tests {
             assert!(text.contains(&format!("{line}\n")), "{line}\n{text}");
         }
         assert!(!text.contains("attenuo_audit_checkpoint_last_timestamp_seconds 0\n"));
+    }
+
+    /// The TLS series are written at zero from the start, with a fixed label set.
+    #[test]
+    fn renders_tls_series_with_fixed_labels() {
+        let m = Metrics::new();
+        let text = m.render();
+        check_text_format(&text).unwrap();
+        for reason in HandshakeFailure::ALL {
+            assert!(
+                text.contains(&format!(
+                    "attenuo_tls_handshake_failures_total{{reason=\"{}\"}} 0\n",
+                    reason.label()
+                )),
+                "{text}"
+            );
+        }
+        assert!(text.contains("attenuo_tls_certificate_not_after_timestamp_seconds 0\n"));
+        assert!(text.contains("attenuo_tls_certificate_reloads_total{result=\"ok\"} 0\n"));
+        assert!(text.contains("attenuo_tls_certificate_reloads_total{result=\"failed\"} 0\n"));
+        m.tls_handshake_failed(HandshakeFailure::Timeout);
+        m.tls_handshake_failed(HandshakeFailure::Timeout);
+        m.tls_handshake_failed(HandshakeFailure::PeerAlert);
+        m.tls_certificate_not_after(1_900_000_000);
+        m.tls_reload(true);
+        m.tls_reload(false);
+        m.tls_reload(false);
+        let text = m.render();
+        check_text_format(&text).unwrap();
+        for line in [
+            "attenuo_tls_handshake_failures_total{reason=\"timeout\"} 2",
+            "attenuo_tls_handshake_failures_total{reason=\"peer_alert\"} 1",
+            "attenuo_tls_handshake_failures_total{reason=\"protocol\"} 0",
+            "attenuo_tls_certificate_not_after_timestamp_seconds 1900000000",
+            "attenuo_tls_certificate_reloads_total{result=\"ok\"} 1",
+            "attenuo_tls_certificate_reloads_total{result=\"failed\"} 2",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
+        }
     }
 
     /// `audit_append_shed_total` reads zero until the store reports, then its counts.

@@ -118,7 +118,7 @@ fn mint_root_sync(
         &state.dpop.expected_url_for(headers, "/admin/root-token"),
         now,
     )?;
-    let dpop_bound = cnf.is_some();
+    let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let ttl = req
         .ttl_seconds
         .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)));
@@ -128,7 +128,9 @@ fn mint_root_sync(
         authenticated_at: now,
         attributes,
     };
-    let issued = state
+    // One snapshot of the issuer's keys to sign and register the token with.
+    let keys = state.keys();
+    let issued = keys
         .issuer
         .issue_root_with(
             user,
@@ -145,6 +147,7 @@ fn mint_root_sync(
         .map_err(crate::error::mint_refusal)?;
     register_issued(
         state,
+        &keys.verifier,
         &issued.token,
         &issued.lease,
         None,
@@ -158,8 +161,8 @@ fn mint_root_sync(
         "agent": req.agent,
         "lease": issued.lease,
     });
-    let recorded = audit_issuance(state, "token.root", &issued.chain, args, dpop_bound, now)
-        .and_then(|_| {
+    let recorded =
+        audit_issuance(state, "token.root", &issued.chain, args, binding, now).and_then(|_| {
             audit_admin(
                 state,
                 who,

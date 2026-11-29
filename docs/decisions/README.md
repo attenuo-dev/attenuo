@@ -54,8 +54,16 @@ Only the `status` and `date` fields and the More Information section of an accep
 | [0012](0012-opentelemetry-export.md) | OpenTelemetry export: allow-listed decision spans over OTLP/HTTP, off by default, linked not adopted, joined to the signed record by decision id | accepted |
 | [0013](0013-admin-api-listener.md) | Admin API listener: `/admin/*` on an opt-in listener of its own, and refused on a main listener off loopback unless the operator opts in | proposed |
 | [0014](0014-request-limits.md) | Request limits: an in-flight cap and deadlines on by default, per-run and per-agent rate limits in process and off by default | proposed |
-| [0015](0015-audit-retention.md) | Audit retention: archive a prefix of the log at a signed checkpoint, prune it in the server behind a signed anchor, off by default | proposed |
+| [0015](0015-audit-retention.md) | Audit retention: archive a prefix of the log at a signed checkpoint, prune it in the server behind a signed anchor, off by default | accepted |
 | [0016](0016-admin-operators.md) | Admin operators: named admin bearer tokens stored as SHA-256 digests, three fixed roles checked from one route table, and the operator recorded as the actor | proposed |
 | [0017](0017-private-key-jwt.md) | Client authentication with `private_key_jwt`: public keys inline in `[[agents]]` and `[[peps]]`, `aud` fixed to the issuer identifier, and every assertion used once | proposed |
+| [0018](0018-native-tls-listener.md) | Native TLS on the main listener: optional `[server.tls]`, TLS 1.3 only, read at start, no client certificates yet | proposed |
+| [0019](0019-self-signed-tls-client-auth.md) | Client certificates on the ADR-0018 TLS listener: `client_certificates = "optional"`, self-signed certificates for agents and PEPs pinned by SHA-256 thumbprint, the trust decision made per request | proposed |
+| [0020](0020-pki-tls-client-auth.md) | Client certificates from a CA (`tls_client_auth`): a CA file and exactly one SAN, URI (SPIFFE ID) or DNS, per entry; no subject DN, no revocation | proposed |
+| [0021](0021-forwarded-client-certificates.md) | Client certificates forwarded by a trusted reverse proxy in the RFC 9440 headers: a listener of its own, a required peer allowlist, the headers refused on every other listener, the same checks as the native path | proposed |
+| [0022](0022-certificate-bound-tokens.md) | Certificate-bound access tokens (RFC 8705 §3): off by default, one binding per token, bound to the certificate that authenticated at `/token`, checked on every route that takes a token, the same certificate for every child; no cross-holder delegation | proposed |
+| [0023](0023-server-certificate-reload.md) | Reload the server certificate through `POST /admin/tls/reload`: the paths and TLS settings read at start, the startup checks plus the certificate's dates, new connections only; failed handshakes counted by a fixed reason | proposed |
+| [0024](0024-client-certificate-crls.md) | CRL files for client certificates from a CA: read from disk at start and reload, signed by a CA the entry trusts, stale CRLs refuse by default, never an older CRL on reload, checked again for certificate-bound tokens | proposed |
+| [0025](0025-id-jag-certificate-binding.md) | ID-JAG bound to a TLS client certificate (`cnf.x5t#S256`): accepted at hop 0 only from an agent that authenticated with that certificate and only when the root token is bound to it; a `cnf` read strictly, one binding only | proposed |
 
 Add a row for each new ADR.

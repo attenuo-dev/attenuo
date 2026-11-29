@@ -173,7 +173,7 @@ pub fn approval_token(
 /// [`approval_json`] plus `approval_token` while the approval is granted and unexpired.
 fn approval_body(state: &AppState, a: &Approval, now: OffsetDateTime) -> Value {
     let mut v = approval_json(a, now);
-    if let Some(t) = approval_token(&state.issuer, a, now) {
+    if let Some(t) = approval_token(&state.keys().issuer, a, now) {
         v["approval_token"] = json!(t);
     }
     v
@@ -263,7 +263,8 @@ fn required_bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
 
 /// Is `token` one of this server's delegation tokens (by its unverified `iss`)?
 fn is_delegation_token(state: &AppState, token: &str) -> bool {
-    crate::idp::unverified_issuer(token).as_deref() == Some(state.issuer.config().issuer.as_str())
+    crate::idp::unverified_issuer(token).as_deref()
+        == Some(state.keys().issuer.config().issuer.as_str())
 }
 
 /// Check that `id_token` is an ID token of the originating user of `a`'s run. Returns the
@@ -360,7 +361,8 @@ pub async fn user_decide(
 
 /// `GET /approvals/{id}`: the approval, for its originating user (ID token, not used up) or
 /// for an agent of the same delegation run (its delegation token, with a DPoP proof when the
-/// token is bound). Anyone else gets 404, as for an unknown approval.
+/// token is bound to a key, or over a connection that shows the certificate it is bound to).
+/// Anyone else gets 404, as for an unknown approval.
 ///
 /// # Errors
 ///
@@ -373,6 +375,7 @@ pub async fn user_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Result<Json<Value>, ApiError> {
     let token = required_bearer(&headers)?.to_owned();
     let now = state.now();
@@ -380,22 +383,35 @@ pub async fn user_get(
     let a = state.blocking(move |s| load(s, &id2)).await?;
     if is_delegation_token(&state, &token) {
         let verified = state
+            .keys()
             .verifier
             .verify(&token, now)
             .map_err(|e| ApiError::bad_token(&e))?;
-        state.dpop.check_presented(
-            verified.claims.cnf.as_ref(),
-            &token,
-            crate::dpop::header_proof(&headers)?,
-            "GET",
-            &state
-                .dpop
-                .expected_url_for(&headers, &format!("/approvals/{id}")),
+        // A token bound to a TLS client certificate needs the request's certificate
+        // (`crate::cert_binding`).
+        let cert = extensions.get::<crate::client_cert::ClientCertificate>();
+        let binding = crate::cert_binding::check_presented(
+            &state.dpop,
+            &crate::cert_binding::Presented {
+                cnf: verified.claims.cnf.as_ref(),
+                token: &token,
+                proof: crate::dpop::header_proof(&headers)?,
+                dpop_scheme: crate::cert_binding::dpop_scheme(&headers),
+                cert: cert.map(crate::client_cert::ClientCertificate::sha256),
+                method: "GET",
+                url: &state
+                    .dpop
+                    .expected_url_for(&headers, &format!("/approvals/{id}")),
+            },
             now,
         )?;
         if attenuo_core::chain_id_of(&verified.chain).as_deref() != Some(a.chain_id.0.as_str()) {
             // Not this run's: do not confirm the approval exists.
             return Err(unknown_approval(&id));
+        }
+        // After the run check, so that another run's token learns nothing of the approval.
+        if binding.cert() {
+            crate::cert_binding::check_revocation(&state.clients, &verified.chain, cert, now)?;
         }
         // A token whose lease (or an ancestor's) was revoked or has expired speaks for no
         // agent any more, though its signature still verifies (SR-60): answer it as one of

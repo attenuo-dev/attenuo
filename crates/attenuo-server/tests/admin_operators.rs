@@ -150,8 +150,27 @@ async fn every_route_answers_each_role_as_the_table_says_console_listener() {
     let console = spawn_router(attenuo_server::admin_ui::router(state, &cfg))
         .await
         .unwrap();
-    // The console never mounts the root mint.
-    check_every_route(&console.url(""), |_, p| p != "/admin/root-token").await;
+    // The console never mounts the root mint, the prune itself or the anchors; of the audit
+    // retention routes it mounts the plan only (a read, role `admin`).
+    let on_console = |p: &str| {
+        p != "/admin/root-token" && p != "/admin/audit/prune" && p != "/admin/audit/anchors"
+    };
+    check_every_route(&console.url(""), |_, p| on_console(p)).await;
+    // The routes left out are not there at all, for any credential.
+    let client = reqwest::Client::new();
+    for (method, path) in [
+        ("POST", "/admin/audit/prune"),
+        ("GET", "/admin/audit/anchors"),
+    ] {
+        for token in [None, Some(LEGACY), Some("vera-token")] {
+            let (status, body) = send(&client, &console.url(""), method, path, token).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {path} on the console with {token:?}: {body}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -164,19 +183,31 @@ async fn whoami_names_the_credential() {
         .await
         .unwrap();
     let client = reqwest::Client::new();
-    for base in [server.url(""), console.url("")] {
+    // The console listener's answer adds its own settings ([admin_ui] allow_write is off here,
+    // and nothing is pruned); the main listener's has no such member.
+    let console_settings = json!({"allow_write": false, "audit_prune": "off"});
+    for (base, extra) in [
+        (server.url(""), None),
+        (console.url(""), Some(&console_settings)),
+    ] {
+        let with = |mut v: Value| {
+            if let Some(extra) = extra {
+                v["console"] = extra.clone();
+            }
+            v
+        };
         let (status, v) = send(&client, &base, "GET", "/admin/whoami", Some(LEGACY)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             v,
-            json!({"name": "admin", "role": "admin", "expires_at": null})
+            with(json!({"name": "admin", "role": "admin", "expires_at": null}))
         );
         for (name, token, role) in OPERATORS {
             let (status, v) = send(&client, &base, "GET", "/admin/whoami", Some(token)).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 v,
-                json!({"name": name, "role": role.as_str(), "expires_at": null})
+                with(json!({"name": name, "role": role.as_str(), "expires_at": null}))
             );
         }
     }
@@ -701,9 +732,20 @@ async fn an_invalid_file_leaves_the_operators_in_force() {
             good_rest.clone() + &entry("Eve", "eve-token", "viewer", None),
             "a-z",
         ),
+        // An unknown role and a value of the wrong type are named by key, never repeated.
         (
-            good_rest.clone() + &entry("eve", "eve-token", "root", None),
-            "root",
+            good_rest.clone() + &entry("eve", "eve-token", "hunter2-role-value", None),
+            "key `role` in [[admin.operators]]): unknown variant `…`, expected one of",
+        ),
+        (
+            good_rest.clone()
+                + "[[admin.operators]]\nname = \"eve\"\ntoken_sha256 = 7\nrole = \"viewer\"\n",
+            "key `token_sha256` in [[admin.operators]]): invalid type: integer",
+        ),
+        (
+            good_rest.clone()
+                + "[[admin.operators]]\nname = [\"hunter2-array-value\"]\ntoken_sha256 = \"x\"\nrole = \"viewer\"\n",
+            "key `name` in [[admin.operators]]): invalid type: sequence",
         ),
     ] {
         write_config(dir.path(), Some(LEGACY), &operators);
@@ -713,6 +755,7 @@ async fn an_invalid_file_leaves_the_operators_in_force() {
         let detail = v["detail"].as_str().unwrap();
         assert!(detail.contains(want), "{want}: {detail}");
         assert!(!detail.contains(LEGACY), "{detail}");
+        assert!(!detail.contains("hunter2"), "{detail}");
         assert_eq!(whoami(&client, &base, "bob-token").await.1["role"], "operator");
     }
     // A file that is gone: 500 with its own code, the path in the log only.

@@ -220,17 +220,20 @@ pub async fn evaluate_policies(
 
     let (chain, call, source, token_expired) = match token {
         Some(token) => {
-            let (v, expired) = verify_allowing_expiry(&state.verifier, &token, now)
+            let (v, expired) = verify_allowing_expiry(&state.keys().verifier, &token, now)
                 .map_err(|e| ApiError::bad_request("invalid_token", e.to_string()))?;
             super::authzen::attach_chain(&mut req, &v.chain)?;
             let (chain, call) = chain_and_call(&req)?;
-            let call = call.with_dpop_bound(v.claims.cnf.is_some());
+            // `dpop_bound` as before. `cert_bound` stays false: it says that the request showed
+            // the certificate, and a dry run shows none.
+            let call = call
+                .with_dpop_bound(crate::cert_binding::Binding::of(v.claims.cnf.as_ref()).dpop());
             (chain, call, CHAIN_SOURCE_TOKEN, expired)
         }
         None => {
             let (chain, call) = chain_and_call(&req)?;
             chain
-                .validate_at(now, state.verifier.max_depth())
+                .validate_at(now, state.keys().verifier.max_depth())
                 .map_err(|e| ApiError::bad_request("invalid_chain", e.to_string()))?;
             (chain, call, CHAIN_SOURCE_ADMIN, false)
         }

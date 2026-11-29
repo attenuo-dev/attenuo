@@ -11,6 +11,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -43,13 +44,18 @@ import {
   RpcError,
   type Token,
   TokenRefresher,
+  tlsFetch,
+  TransportError,
   UnauthorizedError,
   VerificationError,
   ExportError,
+  crossCheck,
   verifyExport,
+  verifyExports,
   withLimits,
 } from "../src/index.js";
 import { retryHooks } from "../src/retry.js";
+import { Ca, ClientCert, tempDir } from "./tlsutil.js";
 
 // [[agents]] secrets in the demo config: an exchange authenticates as its actor.
 const CODER_SECRET = "demo-coder-secret";
@@ -94,7 +100,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function startStack(
   tokenSection = "",
   fakeArgs: string[] = [],
-  opts: { policyExtra?: string; edits?: Record<string, string> } = {},
+  opts: {
+    policyExtra?: string;
+    edits?: Record<string, string>;
+    /** Serve the main listener over TLS (`[server.tls]`, client certificates optional). */
+    tls?: { cert: string; key: string; ca: string };
+  } = {},
 ): Promise<{ url: string; work: string; procs: ChildProcess[] }> {
   const work = mkdtempSync(join(tmpdir(), "attenuo-it-"));
   const procs: ChildProcess[] = [];
@@ -122,6 +133,14 @@ async function startStack(
     if (!config.includes(from)) throw new Error(`not in the demo config: ${from}`);
     config = config.replace(from, to);
   }
+  if (opts.tls) {
+    config = config.replace(
+      "[issuer]\n",
+      `public_url = "https://127.0.0.1:${obPort}"\n\n[server.tls]\n` +
+        `cert_pem_path = "${opts.tls.cert}"\nkey_pem_path = "${opts.tls.key}"\n` +
+        `client_certificates = "optional"\n\n[issuer]\n`,
+    );
+  }
   writeFileSync(join(work, "config.toml"), config.replaceAll("{work}", work));
 
   const fakeOut = join(work, "fake-mcp.out");
@@ -143,13 +162,14 @@ async function startStack(
       env: { ...process.env, RUST_LOG: "warn" },
     }),
   );
-  const url = `http://127.0.0.1:${obPort}`;
+  const url = `${opts.tls ? "https" : "http"}://127.0.0.1:${obPort}`;
+  const probe = opts.tls ? tlsFetch(url, { tlsCaCert: opts.tls.ca }) : fetch;
 
   const deadline = Date.now() + 20_000;
   for (;;) {
     let ready = false;
     try {
-      ready = (await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) })).ok;
+      ready = (await probe(`${url}/healthz`, { signal: AbortSignal.timeout(1000) })).ok;
     } catch {
       /* not up yet */
     }
@@ -1538,5 +1558,335 @@ describe.skipIf(!enabled)("a client assertion across the load retry", () => {
       clientAssertion: await clientKey.clientAssertion("signer", url),
     });
     expect(rec.sent.map((x) => x.status)).toEqual([429, 200]);
+  });
+});
+
+/** A new Ed25519 private key, PKCS #8 PEM, written to `path`. */
+function writeKey(path: string): void {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  writeFileSync(path, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+}
+
+describe.skipIf(!enabled)("agents and keys reload against the real server", () => {
+  // The issuer key is a file of the stack's own, and each test edits the config file.
+  let stack = { url: "", work: "", procs: [] as ChildProcess[] };
+
+  beforeAll(async () => {
+    stack = await startStack("", [], {
+      edits: { "[issuer]\n": '[issuer]\nprivate_key_pem_path = "{work}/issuer.pem"\n' },
+    });
+  });
+
+  afterAll(async () => {
+    await stopStack(stack.procs, stack.work);
+  });
+
+  it("adds an agent and refuses a file that empties the list", async () => {
+    const config = join(stack.work, "config.toml");
+    const text = readFileSync(config, "utf8");
+    const admin = new AdminClient(stack.url, ADMIN_TOKEN);
+    const same = await admin.agentsReload();
+    expect([same.agents.count, same.agents.added, same.agents.removed]).toEqual([2, [], []]);
+    expect([same.peps.count, same.restartNeeded]).toEqual([0, []]);
+    expect(same.auditId).toBeTruthy();
+    expect(same.agents.sha256).toHaveLength(64);
+
+    const digest = createHash("sha256").update("demo-auditor-secret").digest("hex");
+    writeFileSync(config, `${text}\n[[agents]]\nid = "auditor"\nsecret_sha256 = "${digest}"\n`);
+    const added = await admin.agentsReload();
+    expect([added.agents.count, added.agents.added]).toEqual([3, ["auditor"]]);
+    expect(added.agents.sha256).not.toBe(same.agents.sha256);
+
+    // A file cut short before its [[agents]]: refused, and nothing changes.
+    writeFileSync(config, text.split("[[agents]]")[0]!);
+    const err = await admin.agentsReload().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect([(err as ApiError).status, (err as ApiError).code]).toEqual([
+      422,
+      "agents_reload_empties",
+    ]);
+    writeFileSync(config, text);
+    const back = await admin.agentsReload();
+    expect([back.agents.removed, back.agents.count]).toEqual([["auditor"], 2]);
+  });
+
+  it("rotates the signing key, and refuses to drop the current one", async () => {
+    const config = join(stack.work, "config.toml");
+    const text = readFileSync(config, "utf8");
+    const oldPem = join(stack.work, "issuer.pem");
+    const newPem = join(stack.work, "issuer-2.pem");
+    writeKey(newPem);
+    const admin = new AdminClient(stack.url, ADMIN_TOKEN);
+    const same = await admin.keysReload();
+    expect([same.changed, same.signingKid]).toEqual([false, same.previousSigningKid]);
+    expect(same.verifyingKids).toEqual([same.signingKid]);
+    const oldKid = same.signingKid;
+
+    writeFileSync(config, text.replace(oldPem, newPem));
+    const err = await admin.keysReload().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect([(err as ApiError).status, (err as ApiError).code]).toEqual([
+      422,
+      "keys_reload_drops_current",
+    ]);
+
+    writeFileSync(
+      config,
+      text.replace(
+        `private_key_pem_path = "${oldPem}"`,
+        `private_key_pem_path = "${newPem}"\nprevious_key_paths = ["${oldPem}"]`,
+      ),
+    );
+    const rotated = await admin.keysReload();
+    expect([rotated.changed, rotated.previousSigningKid]).toEqual([true, oldKid]);
+    expect(rotated.signingKid).not.toBe(oldKid);
+    expect(rotated.added).toEqual([rotated.signingKid]);
+    expect(rotated.verifyingKids).toEqual([rotated.signingKid, oldKid]);
+    expect(rotated.auditSigningKid).toBe(rotated.signingKid);
+    const jwks = (await (await fetch(`${stack.url}/.well-known/jwks.json`)).json()) as {
+      keys: { kid: string }[];
+    };
+    expect(jwks.keys.map((k) => k.kid)).toEqual(rotated.verifyingKids);
+    expect((await admin.keysReload()).changed).toBe(false);
+  });
+});
+
+describe.skipIf(!enabled)("audit retention against the real server", () => {
+  // A file audit log with a checkpoint every 3 entries, the file checkpoint sink,
+  // `prune = "manual"` and `min_age_seconds = 5`. The run-state retentions are 0 (keep
+  // everything) so that the start-up floor on `min_age_seconds` is 0, and the test makes no
+  // lease, so no live run holds the boundary. The maintenance task, which deletes the pruned
+  // rows, runs every second.
+  let stack = { url: "", work: "", procs: [] as ChildProcess[] };
+
+  beforeAll(async () => {
+    stack = await startStack(
+      "[leases]\nretention_seconds = 0\nrun_state_retention_seconds = 0\n" +
+        "user_window_retention_seconds = 0\nmaintenance_interval_seconds = 1\n\n" +
+        '[audit.retention]\nprune = "manual"\nmin_age_seconds = 5\n\n' +
+        '[audit.sink]\nkind = "file"\npath = "{work}/shipped.jsonl"\n\n',
+      [],
+      {
+        edits: {
+          'sqlite_path = ":memory:"': 'sqlite_path = "{work}/audit.sqlite"\ncheckpoint_every = 3',
+        },
+      },
+    );
+  });
+
+  afterAll(async () => {
+    await stopStack(stack.procs, stack.work);
+  });
+
+  /** Write an export's lines to `path`; the SHA-256 of the file's bytes. */
+  async function writeExport(path: string, lines: AsyncIterable<object>): Promise<string> {
+    let text = "";
+    for await (const l of lines) text += JSON.stringify(l) + "\n";
+    writeFileSync(path, text);
+    return createHash("sha256").update(text).digest("hex");
+  }
+
+  const refusal = async (p: Promise<unknown>): Promise<[number, string | undefined]> => {
+    const err = await p.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    return [(err as ApiError).status, (err as ApiError).code];
+  };
+
+  it("plans, refuses, prunes and lists the anchor, which the SDK then cross-checks", async () => {
+    const admin = new AdminClient(stack.url, ADMIN_TOKEN);
+    const jwks = (await (await fetch(`${stack.url}/.well-known/jwks.json`)).json()) as {
+      keys: unknown[];
+    };
+    expect((await admin.auditAnchors()).anchors).toEqual([]);
+    // Admin records belong to no run, so the live-run guard does not hold them.
+    for (let i = 0; i < 6; i++) await admin.policyReload();
+    const early = await admin.auditPrunePlan();
+    expect([early.through, early.guards.limitedBy]).toEqual([undefined, "prune_too_recent"]);
+    // Until the entries are old enough: polled, not one fixed sleep, so a slow machine only
+    // waits longer.
+    const oldEnough = Date.now() + 60_000;
+    let plan = await admin.auditPrunePlan();
+    while (plan.guards.limitedBy === "prune_too_recent" && Date.now() < oldEnough) {
+      await sleep(250);
+      plan = await admin.auditPrunePlan();
+    }
+    expect([plan.from, plan.guards.limitedBy, plan.anchor]).toEqual([1, undefined, undefined]);
+    const through = plan.through!;
+    expect(plan.checkpoint?.seq).toBe(through);
+    expect(plan.entries).toBe(through);
+    const archive = join(stack.work, "archive.jsonl");
+    const digest = await writeExport(archive, admin.auditExport(1, through));
+
+    // A boundary that is not a checkpoint is refused, with the server's code.
+    expect(await refusal(admin.auditPrune(through - 1, { archiveSha256: digest }))).toEqual([
+      409,
+      "prune_not_at_checkpoint",
+    ]);
+    const done = await admin.auditPrune(through, { archiveSha256: digest, from: 1 });
+    expect([done.prunedThrough, done.already]).toEqual([through, false]);
+    expect([done.anchor.through_seq, done.anchor.archive_sha256]).toEqual([through, digest]);
+    expect(done.shipped).toBeDefined();
+    const again = await admin.auditPrune(through, { archiveSha256: digest });
+    expect([again.already, again.anchor.signature]).toEqual([true, done.anchor.signature]);
+    expect(await refusal(admin.auditPrune(through, { archiveSha256: "f".repeat(64) }))).toEqual([
+      409,
+      "prune_conflict",
+    ]);
+    expect(await refusal(admin.auditPrune(through - 3, { archiveSha256: digest }))).toEqual([
+      410,
+      "audit_pruned",
+    ]);
+
+    const page = await admin.auditAnchors({ limit: 10 });
+    expect(page.anchors.map((a) => a.through_seq)).toEqual([through]);
+    expect(page.nextCursor).toBeUndefined();
+    expect([page.anchors[0]!.signature, page.anchors[0]!.prune_seq]).toEqual([
+      done.anchor.signature,
+      done.pruneSeq,
+    ]);
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const a = (await admin.auditAnchors()).anchors[0]!;
+      if (a.state === "done" && typeof a.shipped_at === "string") break;
+      if (Date.now() > deadline) throw new Error(`the prune did not finish: ${JSON.stringify(a)}`);
+      await sleep(100);
+    }
+
+    // The retained export starts from the anchor; it and the archive verify as one log, and it
+    // cross-checks against what the sink shipped, anchor included.
+    const retained = join(stack.work, "retained.jsonl");
+    await writeExport(retained, admin.auditExport(through + 1));
+    const opts = { checkpointPublicKeys: jwks };
+    const r = await verifyExports([{ path: archive }, { path: retained }], opts);
+    expect(r.ok).toBe(true);
+    const c = await crossCheck(
+      { path: retained },
+      { path: join(stack.work, "shipped.jsonl") },
+      opts,
+    );
+    expect(c.ok).toBe(true);
+    expect([c.anchors.shipped, c.anchors.checked, c.anchors.matched]).toEqual([1, 1, 1]);
+  });
+});
+
+describe.skipIf(!enabled)("a TLS client certificate against the real server", () => {
+  let stack: { url: string; work: string; procs: ChildProcess[] } | undefined;
+  let tls: { dir: string; remove: () => void } | undefined;
+  let ca = "";
+  let coder: ClientCert;
+
+  beforeAll(async () => {
+    tls = tempDir();
+    const authority = new Ca(tls.dir, "it-ca");
+    const leaf = authority.leaf(["IP:127.0.0.1"], "server");
+    coder = new ClientCert(tls.dir, "coder");
+    ca = authority.certPath;
+    const coderSecretSha256 = createHash("sha256").update(CODER_SECRET).digest("hex");
+    stack = await startStack("", [], {
+      tls: { cert: leaf.certPath, key: leaf.keyPath, ca },
+      // The coder agent is pinned by its certificate, with no secret.
+      edits: {
+        [`secret_sha256 = "${coderSecretSha256}"`]: `tls_client_cert_sha256 = ["${coder.sha256}"]`,
+      },
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    if (stack) await stopStack(stack.procs, stack.work);
+    tls?.remove();
+  });
+
+  it("exchanges with the certificate alone, and is refused without it", async () => {
+    const url = stack!.url;
+    const admin = new AdminClient(url, ADMIN_TOKEN, { tlsCaCert: ca });
+    const root = await admin.mintRootDev("alice", "https://idp.example", "assistant", {
+      capabilities: ["github:*"],
+    });
+    const caps = [capability("github", "read_file")];
+    const ob = new AttenuoClient(url, {
+      tlsCaCert: ca,
+      tlsClientCert: coder.certPath,
+      tlsClientKey: coder.keyPath,
+    });
+    const token = await ob.exchange(root, "coder", caps);
+    expect(token.agent).toBe("coder");
+    const result = await ob.callTool(token, "github", "read_file", {
+      repo: "alice/public-docs",
+      path: "README.md",
+    });
+    expect(result.isError).toBe(false);
+
+    const noCert = new AttenuoClient(url, { tlsCaCert: ca });
+    const e = await noCert.exchange(root, "coder", caps).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(401);
+    // The server's certificate is checked: a client trusting another CA cannot connect.
+    const stranger = new Ca(tls!.dir, "stranger");
+    const refused = new AttenuoClient(url, { tlsCaCert: stranger.certPath });
+    await expect(refused.exchange(root, "coder", caps)).rejects.toBeInstanceOf(TransportError);
+  });
+});
+
+describe.skipIf(!enabled)("a CA-issued client certificate against the real server", () => {
+  const spiffeId = "spiffe://example.org/ns/agents/sa/coder";
+  let stack: { url: string; work: string; procs: ChildProcess[] } | undefined;
+  let tls: { dir: string; remove: () => void } | undefined;
+  let ca = "";
+  let chainPath = "";
+  let leafPath = "";
+  let keyPath = "";
+
+  beforeAll(async () => {
+    tls = tempDir();
+    const authority = new Ca(tls.dir, "it-ca");
+    const server = authority.leaf(["IP:127.0.0.1"], "server");
+    ca = authority.certPath;
+    // The agents' root CA, an intermediate under it, and coder's certificate from the
+    // intermediate: the server trusts the root only.
+    const root = new Ca(tls.dir, "agents-root");
+    const mid = new Ca(tls.dir, "agents-mid", root);
+    const leaf = mid.leaf([`URI:${spiffeId}`], "coder", "clientAuth");
+    leafPath = leaf.certPath;
+    keyPath = leaf.keyPath;
+    chainPath = join(tls.dir, "coder-chain.crt");
+    writeFileSync(chainPath, leaf.cert + mid.pem);
+    const coderSecretSha256 = createHash("sha256").update(CODER_SECRET).digest("hex");
+    stack = await startStack("", [], {
+      tls: { cert: server.certPath, key: server.keyPath, ca },
+      edits: {
+        [`secret_sha256 = "${coderSecretSha256}"`]:
+          `tls_client_ca_pem_path = "${root.certPath}"\n` +
+          `tls_client_auth_san_uri = "${spiffeId}"`,
+      },
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    if (stack) await stopStack(stack.procs, stack.work);
+    tls?.remove();
+  });
+
+  it("exchanges with the leaf and its intermediate, and is refused with the leaf alone", async () => {
+    const url = stack!.url;
+    const admin = new AdminClient(url, ADMIN_TOKEN, { tlsCaCert: ca });
+    const root = await admin.mintRootDev("alice", "https://idp.example", "assistant", {
+      capabilities: ["github:*"],
+    });
+    const caps = [capability("github", "read_file")];
+    const withChain = new AttenuoClient(url, {
+      tlsCaCert: ca,
+      tlsClientCert: chainPath,
+      tlsClientKey: keyPath,
+    });
+    expect((await withChain.exchange(root, "coder", caps)).agent).toBe("coder");
+
+    const leafOnly = new AttenuoClient(url, {
+      tlsCaCert: ca,
+      tlsClientCert: leafPath,
+      tlsClientKey: keyPath,
+    });
+    const e = await leafOnly.exchange(root, "coder", caps).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(401);
   });
 });

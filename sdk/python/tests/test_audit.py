@@ -16,13 +16,22 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from attenuo.audit import (
     EXPORT_FORMAT,
     GENESIS_HASH,
+    PRUNE_TOOL,
+    SHIPPED_ANCHOR_FORMAT,
     SHIPPED_FORMAT,
+    AnchorCheckReport,
     CrossCheckReport,
     ExportError,
+    ExportsReport,
+    LinkProblem,
+    ShippedAnchor,
+    ShippedMismatch,
     cross_check,
     entry_hash,
     parse_shipped,
+    parse_shipped_anchors,
     verify_export,
+    verify_exports,
 )
 
 from .helpers import b64
@@ -426,6 +435,33 @@ def test_an_envelope_that_disagrees_with_its_checkpoint_is_reported() -> None:
     assert "unsupported format `v0`" in cross(objs, [json.dumps(env)]).mismatches[0].reason
 
 
+ANCHOR_LINE = (
+    '{"anchor":{"archive_sha256":null,"at":"2026-10-24T00:00:00Z","kid":"k",'
+    '"previous_through_seq":null,"prune_entry_hash":"' + "ab" * 32 + '","prune_seq":7,'
+    '"signature":"s","through_hash":"' + "cd" * 32 + '","through_seq":3},'
+    '"anchor_sha256":"' + "ef" * 32 + '","format":"attenuo-shipped-anchor-v1","kid":"k",'
+    '"public_url":null,"signature":"s"}\n'
+)
+
+
+def test_a_prune_anchor_line_in_the_shipped_file_is_checked_as_an_anchor() -> None:
+    objs = make_export()
+    shipped = shipped_lines(checkpoints_of(objs))
+    with_anchor = [shipped[0], ANCHOR_LINE, shipped[1]]
+    parsed = parse_shipped(with_anchor)
+    # The anchor is not a checkpoint; the lines after it keep their own numbers.
+    assert [p.line for p in parsed] == [1, 3]
+    r = cross(objs, with_anchor)
+    assert r.mismatches == () and r.shipped == 2 and r.matched == 2
+    # The anchor itself is checked: this one is not signed by a key of the JWKS.
+    assert not r.ok and not r.anchors.ok and r.anchors.shipped == 1
+    assert r.anchors.mismatches == (
+        ShippedMismatch(
+            3, 2, "shipped envelope is inconsistent: `anchor_sha256` does not match the anchor"
+        ),
+    )
+
+
 def test_shipped_checkpoints_past_the_export_are_counted_not_checked() -> None:
     objs = make_export()
     log = make_export(n=9, cps=(3, 6, 9))
@@ -473,3 +509,599 @@ def test_cross_check_refuses_what_verify_export_refuses() -> None:
         cross(objs[1:], [])
     with pytest.raises(ExportError, match="32 bytes"):
         cross_check(lines(objs), [], checkpoint_public_keys={KID: "AAAA"})
+
+
+# ---- a pruned log: the header anchor and several files ------------------------------------
+
+ANCHOR_CONTEXT = b"attenuo-audit-anchor-v1"
+
+
+def _opt(v: int | None) -> bytes:
+    return b"null" if v is None else b"%d" % v
+
+
+def sign_anchor(a: dict[str, Any], key: Ed25519PrivateKey = KEY) -> str:
+    payload = b"[%d,%s,%d,%s,%s,%s,%s,%s]" % (
+        a["through_seq"],
+        rfc8785.dumps(a["through_hash"]),
+        a["prune_seq"],
+        rfc8785.dumps(a["prune_entry_hash"]),
+        _opt(a["previous_through_seq"]),
+        rfc8785.dumps(a["archive_sha256"]),
+        rfc8785.dumps(a["at"]),
+        rfc8785.dumps(a["kid"]),
+    )
+    ctx = ANCHOR_CONTEXT
+    return b64(key.sign(struct.pack(">I", len(ctx)) + ctx + payload))
+
+
+def prune_record(through_seq: int, through_hash: str, digest: str | None) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "through_seq": through_seq,
+        "through_hash": through_hash,
+        "previous_through_seq": None,
+        "archive_sha256": digest,
+    }
+    return {
+        **GOLDEN_RECORD,
+        "kind": "admin",
+        "server": "attenuo",
+        "tool": PRUNE_TOOL,
+        "decision": "allow",
+        "reason": "admin_action",
+        "arguments_digest": hashlib.sha256(rfc8785.dumps(args)).hexdigest(),
+    }
+
+
+def pruned_log(
+    digest: str | None = "ab" * 32,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """A log of 13 entries pruned through 10 by the record at 11: the archive (1..=10, ending
+    at a checkpoint), the retained export (11..=13, its header carrying the anchor), and the
+    anchor."""
+    entries: list[dict[str, Any]] = []
+    prev = GENESIS_HASH
+    for seq in range(1, 14):
+        rec = record(seq) if seq != 11 else prune_record(10, entries[9]["entry_hash"], digest)
+        h = entry_hash(seq, prev, rec)
+        entries.append(
+            {"type": "entry", "seq": seq, "prev_hash": prev, "record": rec, "entry_hash": h}
+        )
+        prev = h
+    by_seq = {e["seq"]: e["entry_hash"] for e in entries}
+    anchor: dict[str, Any] = {
+        "through_seq": 10,
+        "through_hash": by_seq[10],
+        "prune_seq": 11,
+        "prune_entry_hash": by_seq[11],
+        "previous_through_seq": None,
+        "archive_sha256": digest,
+        "at": "2026-10-24T00:00:00Z",
+        "kid": KID,
+    }
+    anchor["signature"] = sign_anchor(anchor)
+
+    def header(lo: int, hi: int, **extra: Any) -> dict[str, Any]:
+        return {
+            "type": "header",
+            "format": EXPORT_FORMAT,
+            "from": lo,
+            "to": hi,
+            "exported_at": "2026-10-24T00:00:00Z",
+            **extra,
+        }
+
+    def cps(*seqs: int) -> list[dict[str, Any]]:
+        return [{"type": "checkpoint", **sign(s, by_seq[s])} for s in seqs]
+
+    archive = [header(1, 10), *entries[:10], *cps(5, 10)]
+    retained = [header(11, 13, anchor=anchor), *entries[10:], *cps(11, 13)]
+    return archive, retained, anchor
+
+
+def with_anchor(objs: list[dict[str, Any]], **changes: Any) -> list[dict[str, Any]]:
+    """`objs` with the header's anchor changed (and signed again unless `signature` is given)."""
+    out: list[dict[str, Any]] = json.loads(json.dumps(objs))
+    a = out[0]["anchor"]
+    a.update({k: v for k, v in changes.items() if k != "signature"})
+    a["signature"] = changes.get("signature", sign_anchor(a))
+    return out
+
+
+def test_an_export_after_a_prune_starts_from_its_signed_anchor() -> None:
+    archive, retained, _ = pruned_log()
+    r = verify(retained)
+    assert r.ok, r
+    assert (r.from_anchor, r.from_genesis, r.pruned_through, r.anchors) == (True, False, 10, 1)
+    assert r.bad_anchors == ()
+    # Without an archive digest too.
+    assert verify(pruned_log(None)[1]).ok
+    # The archive is an ordinary export from genesis.
+    a = verify(archive)
+    assert a.ok and a.from_genesis and not a.from_anchor and a.anchors == 0
+
+
+def test_without_its_anchor_the_retained_export_is_a_window() -> None:
+    _, retained, _ = pruned_log()
+    bare = json.loads(json.dumps(retained))
+    del bare[0]["anchor"]
+    r = verify(bare)
+    assert r.ok and not r.from_anchor and r.pruned_through is None and r.anchors == 0
+
+
+def test_a_header_anchor_that_does_not_verify_or_fit_is_reported() -> None:
+    _, retained, _ = pruned_log()
+    other = Ed25519PrivateKey.generate()
+    forged = with_anchor(retained)
+    forged[0]["anchor"]["signature"] = sign_anchor(forged[0]["anchor"], other)
+    cases = [
+        (forged, "signature does not verify"),
+        (with_anchor(retained, kid="k9"), "unknown signing key `k9`"),
+        (with_anchor(retained, through_seq=9), "the header's anchor is through seq 9"),
+        (
+            with_anchor(retained, prune_entry_hash="00" * 32),
+            "does not hash to prune_entry_hash",
+        ),
+        (
+            with_anchor(retained, archive_sha256="cd" * 32),
+            "arguments digest does not match",
+        ),
+    ]
+    for objs, reason in cases:
+        r = verify(objs)
+        assert not r.ok and not r.from_anchor, (reason, r)
+        assert len(r.bad_anchors) == 1 and reason in r.bad_anchors[0].reason, (reason, r)
+
+
+def test_an_anchor_for_another_hash_is_bad_and_the_file_is_a_window() -> None:
+    _, retained, _ = pruned_log()
+    # Signed again, so the signature verifies; the prune record in the file names the real
+    # hash, so the anchor fails there and the walk falls back to a window, as in Rust.
+    r = verify(with_anchor(retained, through_hash="00" * 32))
+    assert not r.ok and not r.from_anchor and r.pruned_through is None
+    assert r.first_bad_seq is None
+    assert "arguments digest does not match" in r.bad_anchors[0].reason
+
+
+def test_a_malformed_header_anchor_raises() -> None:
+    _, retained, _ = pruned_log()
+    bad = json.loads(json.dumps(retained))
+    bad[0]["anchor"]["through_seq"] = "10"
+    with pytest.raises(ExportError, match="through_seq"):
+        verify(bad)
+    bad[0]["anchor"] = "anchor"
+    with pytest.raises(ExportError, match="anchor"):
+        verify(bad)
+
+
+def test_archives_and_the_retained_export_verify_as_one_log(tmp_path: Path) -> None:
+    archive, retained, _ = pruned_log()
+    a, b = tmp_path / "archive.jsonl", tmp_path / "retained.jsonl"
+    a.write_text("".join(lines(archive)))
+    b.write_text("".join(lines(retained)))
+    r = verify_exports([a, b], checkpoint_public_keys=JWKS)
+    assert isinstance(r, ExportsReport)
+    assert r.ok and r.links == () and r.files[1].from_anchor, r
+
+    # Out of order.
+    r = verify_exports([b, a], checkpoint_public_keys=JWKS)
+    assert not r.ok
+    assert r.links[0] == LinkProblem(
+        0,
+        1,
+        "the seqs are not contiguous: the earlier file ends at seq 13, "
+        "the later one starts at seq 1",
+    )
+    # An archive that does not end at a checkpoint.
+    short = [o for o in archive if not (o["type"] == "checkpoint" and o["seq"] == 10)]
+    r = verify_exports([lines(short), lines(retained)], checkpoint_public_keys=JWKS)
+    assert any("does not end at a checkpoint" in p.reason for p in r.links), r
+    # One changed byte in either file is reported at its seq in that file.
+    for which, seq in ((0, 4), (1, 12)):
+        files = [json.loads(json.dumps(archive)), json.loads(json.dumps(retained))]
+        e = next(o for o in files[which] if o.get("seq") == seq and o["type"] == "entry")
+        e["record"]["reason"] = e["record"]["reason"] + "x"
+        r = verify_exports([lines(f) for f in files], checkpoint_public_keys=JWKS)
+        assert not r.ok and r.files[which].first_bad_seq == seq, r
+    # The unsigned tail is accepted only in the last file.
+    open_tail = [*retained[:-1]]
+    r = verify_exports(
+        [lines(archive), lines(open_tail)], checkpoint_public_keys=JWKS, allow_unsigned_tail=True
+    )
+    assert r.ok, r
+    r = verify_exports(
+        [lines(open_tail), lines(archive)], checkpoint_public_keys=JWKS, allow_unsigned_tail=True
+    )
+    assert not r.files[0].ok and r.files[0].unsigned_tail_rejected
+
+
+def test_a_header_anchor_that_does_not_name_the_earlier_file_end_is_a_link_problem() -> None:
+    archive, retained, _ = pruned_log()
+    # A window export starting at 11 with an anchor for another boundary would fail on its
+    # own; here the archive is cut at 9 so its end is not the anchor's boundary.
+    cut = [o for o in archive if not (o["type"] in ("entry", "checkpoint") and o["seq"] == 10)]
+    cut[0] = {**cut[0], "to": 9}
+    r = verify_exports([lines(cut), lines(retained)], checkpoint_public_keys=JWKS)
+    reasons = [p.reason for p in r.links]
+    assert any(
+        "header anchor is through seq 10, not the earlier file's end at seq 9" in x for x in reasons
+    ), reasons
+
+
+GOLDEN = Path(__file__).resolve().parents[3] / "testdata" / "audit-retention"
+
+
+@pytest.mark.skipif(not GOLDEN.is_dir(), reason="the repository's testdata is not here")
+def test_the_golden_files_written_by_the_rust_code_verify() -> None:
+    # Written by `cargo test -p attenuo-audit --test retention write_golden_files -- --ignored`
+    # with a fixed key: the anchors here are signed by the server code, not by this test.
+    jwks = json.loads((GOLDEN / "jwks.json").read_text())
+    names = ["archive-1.jsonl", "archive-2.jsonl", "retained.jsonl"]
+    r = verify_exports([GOLDEN / n for n in names], checkpoint_public_keys=jwks)
+    assert r.ok and r.links == (), r
+    assert r.from_genesis and not r.from_anchor and r.pruned_through is None
+    assert [f.pruned_through for f in r.files] == [None, 5, 10]
+    assert not r.files[0].from_anchor and r.files[1].from_anchor and r.files[2].from_anchor
+    # Each anchor signs the digest of the archive that holds the entries it pruned.
+    for archive, later in (
+        ("archive-1.jsonl", "archive-2.jsonl"),
+        ("archive-2.jsonl", "retained.jsonl"),
+    ):
+        header = json.loads((GOLDEN / later).read_text().splitlines()[0])
+        digest = hashlib.sha256((GOLDEN / archive).read_bytes()).hexdigest()
+        assert header["anchor"]["archive_sha256"] == digest
+    # The retained file alone starts at its anchor.
+    r = verify_exports([GOLDEN / "retained.jsonl"], checkpoint_public_keys=jwks)
+    assert r.ok and r.from_anchor and r.pruned_through == 10 and not r.from_genesis
+    # The checkpoints shipped off the host agree with each file.
+    for n in names:
+        c = cross_check(GOLDEN / n, GOLDEN / "shipped.jsonl", checkpoint_public_keys=jwks)
+        assert isinstance(c, CrossCheckReport) and c.ok, (n, c)
+    # One changed byte of a signed anchor is caught.
+    text = (GOLDEN / "retained.jsonl").read_text().splitlines(keepends=True)
+    header = json.loads(text[0])
+    header["anchor"]["through_hash"] = "0" * 64
+    bad = [json.dumps(header) + "\n", *text[1:]]
+    r = verify_exports([GOLDEN / "archive-2.jsonl", bad], checkpoint_public_keys=jwks)
+    assert not r.ok and r.files[1].bad_anchors, r
+
+
+def test_verify_exports_needs_a_list_of_files() -> None:
+    with pytest.raises(ExportError, match="at least one file"):
+        verify_exports([], checkpoint_public_keys=JWKS)
+    for one in ("archive.jsonl", b"archive.jsonl", Path("archive.jsonl")):
+        with pytest.raises(ExportError, match="not one path"):
+            verify_exports(one, checkpoint_public_keys=JWKS)  # type: ignore[arg-type]
+
+
+# ---- the shipped prune anchors, against the golden files the Rust code writes --------------
+
+
+def golden(name: str) -> Path:
+    return GOLDEN / name
+
+
+def golden_jwks() -> dict[str, Any]:
+    keys: dict[str, Any] = json.loads(golden("jwks.json").read_text())
+    return keys
+
+
+def golden_cross(export: str | list[str], shipped: str | list[str]) -> CrossCheckReport:
+    e = golden(export) if isinstance(export, str) else export
+    s = golden(shipped) if isinstance(shipped, str) else shipped
+    return cross_check(e, s, checkpoint_public_keys=golden_jwks())
+
+
+def golden_checks() -> list[dict[str, Any]]:
+    if not GOLDEN.is_dir():
+        return []
+    checks: list[dict[str, Any]] = json.loads(golden("cross-checks.json").read_text())["checks"]
+    return checks
+
+
+def mismatch_json(ms: tuple[ShippedMismatch, ...]) -> list[dict[str, Any]]:
+    return [{"seq": m.seq, "line": m.line, "reason": m.reason} for m in ms]
+
+
+needs_golden = pytest.mark.skipif(
+    not GOLDEN.is_dir(), reason="the repository's testdata is not here"
+)
+
+
+@needs_golden
+@pytest.mark.parametrize("check", golden_checks(), ids=lambda c: f"{c['export']}+{c['shipped']}")
+def test_the_golden_cross_checks_give_the_rust_verdicts(check: dict[str, Any]) -> None:
+    # `cross-checks.json` is what the Rust `cross_check` and `cross_check_anchors` answer for
+    # each pair, written with the other golden files.
+    r = golden_cross(check["export"], check["shipped"])
+    cps, anchors = check["checkpoints"], check["anchors"]
+    assert {
+        "shipped": r.shipped,
+        "in_range": r.in_range,
+        "matched": r.matched,
+        "beyond_range": r.beyond_range,
+        "below_range": r.below_range,
+        "last_shipped_seq": r.last_shipped_seq,
+        "mismatches": mismatch_json(r.mismatches),
+        "ok": not r.mismatches,
+    } == cps
+    assert {
+        "shipped": r.anchors.shipped,
+        "checked": r.anchors.checked,
+        "matched": r.anchors.matched,
+        "beyond_range": r.anchors.beyond_range,
+        "mismatches": mismatch_json(r.anchors.mismatches),
+        "ok": r.anchors.ok,
+    } == anchors
+    assert r.ok == (cps["ok"] and anchors["ok"])
+
+
+@needs_golden
+def test_the_golden_archives_and_retained_export_account_for_both_shipped_anchors() -> None:
+    for n, counts in (
+        ("archive-1.jsonl", (0, 0, 2)),
+        ("archive-2.jsonl", (1, 1, 1)),
+        ("retained.jsonl", (2, 2, 0)),
+    ):
+        r = golden_cross(n, "shipped.jsonl")
+        assert r.ok and isinstance(r.anchors, AnchorCheckReport), (n, r)
+        assert (r.anchors.checked, r.anchors.matched, r.anchors.beyond_range) == counts
+    # The shipped checkpoint at the retained file's anchor boundary is checked against it.
+    assert golden_cross("retained.jsonl", "shipped.jsonl").below_range == 1
+
+
+@needs_golden
+def test_a_rewound_log_verifies_but_the_shipped_anchor_says_it_was_rewound() -> None:
+    jwks = golden_jwks()
+    assert verify_export(golden("rewound.jsonl"), checkpoint_public_keys=jwks).ok
+    r = golden_cross("rewound.jsonl", "shipped.jsonl")
+    assert not r.ok and r.mismatches == ()
+    [m] = r.anchors.mismatches
+    assert (m.seq, m.line) == (10, 6)
+    assert m.reason.startswith("REWOUND: the shipped anchor says the log was pruned through seq 10")
+
+
+@needs_golden
+def test_an_export_holding_the_boundary_of_a_later_shipped_prune_is_reported() -> None:
+    assert verify_export(golden("stale.jsonl"), checkpoint_public_keys=golden_jwks()).ok
+    [m] = golden_cross("stale.jsonl", "shipped.jsonl").anchors.mismatches
+    assert m.seq == 10 and "has its boundary inside this export" in m.reason
+
+
+@needs_golden
+def test_a_tampered_shipped_anchor_signature_is_reported() -> None:
+    r = golden_cross("retained.jsonl", "shipped-bad-signature.jsonl")
+    assert not r.ok and r.mismatches == ()
+    assert [(m.seq, m.line, m.reason) for m in r.anchors.mismatches] == [
+        (10, 6, "shipped anchor does not verify: signature does not verify"),
+        (
+            10,
+            0,
+            "the export's header anchor is not in the shipped file (it was not shipped, or the "
+            "file is incomplete)",
+        ),
+    ]
+
+
+@needs_golden
+def test_another_shipped_anchor_for_the_header_boundary_is_reported() -> None:
+    r = golden_cross("archive-2.jsonl", "shipped-other-anchor.jsonl")
+    [m] = r.anchors.mismatches
+    assert (m.seq, m.line) == (5, 5)
+    assert m.reason == (
+        "the export's header carries another anchor for this boundary than the one shipped"
+    )
+
+
+@needs_golden
+def test_a_header_anchor_that_was_not_shipped_is_reported() -> None:
+    text = golden("shipped.jsonl").read_text().splitlines(keepends=True)
+    no_first = [t for t in text if '"through_seq":5}' not in t]
+    assert len(no_first) == len(text) - 1
+    [m] = golden_cross("archive-2.jsonl", no_first).anchors.mismatches
+    assert (m.seq, m.line) == (5, 0) and "not in the shipped file" in m.reason
+    # No anchor line at all, and no anchor in the header: nothing to check.
+    only_cps = [t for t in text if '"anchor"' not in t]
+    r = golden_cross("archive-1.jsonl", only_cps)
+    assert r.ok and r.anchors == AnchorCheckReport()
+
+
+@needs_golden
+def test_s3_objects_joined_without_newlines_parse() -> None:
+    text = golden("shipped.jsonl").read_text()
+    joined = text.replace("\n", "")
+    assert len(joined.splitlines()) == 1
+    assert len(parse_shipped([joined])) == len(parse_shipped(golden("shipped.jsonl")))
+    anchors = parse_shipped_anchors([joined])
+    assert [(a.line, a.anchor["through_seq"]) for a in anchors] == [(1, 5), (1, 10)]
+    for n in ("archive-1.jsonl", "archive-2.jsonl", "retained.jsonl"):
+        assert golden_cross(n, [joined]).ok, n
+
+
+@needs_golden
+def test_parse_shipped_anchors_reads_the_envelopes() -> None:
+    anchors = parse_shipped_anchors(golden("shipped.jsonl"))
+    assert [type(a) for a in anchors] == [ShippedAnchor, ShippedAnchor]
+    first = anchors[0]
+    assert first.format == SHIPPED_ANCHOR_FORMAT and first.public_url is None
+    assert (first.kid, first.signature) == (first.anchor["kid"], first.anchor["signature"])
+    assert set(first.anchor) == {
+        "through_seq",
+        "through_hash",
+        "prune_seq",
+        "prune_entry_hash",
+        "previous_through_seq",
+        "archive_sha256",
+        "at",
+        "kid",
+        "signature",
+    }
+    # Other lines, and a line that is not JSON, are not anchors.
+    assert parse_shipped_anchors(["not json\n", '{"seq":1}\n']) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"kid": 1}, "shipped anchors, line 1: `kid` must be a string"),
+        ({"anchor_sha256": None}, "`anchor_sha256` must be a string"),
+        ({"public_url": 3}, "`public_url` must be a string"),
+        ({"anchor": 1}, "shipped anchors, line 1: anchor: must be an object"),
+        ({"anchor": {"through_seq": -1}}, "`through_seq` must be a non-negative integer"),
+    ],
+)
+def test_a_value_with_an_anchor_member_that_is_not_a_shipped_anchor_raises(
+    change: dict[str, Any], match: str
+) -> None:
+    env = {**json.loads(ANCHOR_LINE), **change}
+    with pytest.raises(ExportError, match=match):
+        parse_shipped_anchors([json.dumps(env)])
+
+
+@needs_golden
+def test_inconsistent_anchor_envelopes_and_a_retried_delivery() -> None:
+    text = golden("shipped.jsonl").read_text().splitlines(keepends=True)
+    cps, first, second = text[:-2], json.loads(text[-2]), json.loads(text[-1])
+
+    def anchors_of(*envs: dict[str, Any]) -> AnchorCheckReport:
+        return golden_cross("retained.jsonl", [*cps, *(json.dumps(e) for e in envs)]).anchors
+
+    # A retry: the same anchor twice is counted once and passes.
+    r = anchors_of(first, first, second)
+    assert r.ok and (r.shipped, r.checked, r.matched) == (3, 2, 2)
+    for change, reason in (
+        ({"anchor_sha256": "0" * 64}, "`anchor_sha256` does not match the anchor"),
+        ({"kid": "other"}, "`kid` or `signature` differs from the anchor's own"),
+    ):
+        r = anchors_of({**first, **change}, second)
+        assert r.mismatches[0] == ShippedMismatch(
+            5, len(cps) + 1, f"shipped envelope is inconsistent: {reason}"
+        ), r
+    # Another format with an `anchor` member is neither an anchor nor a checkpoint, as for the
+    # CLI: the file does not parse.
+    other = json.dumps({**first, "format": "v0"})
+    assert parse_shipped_anchors([other])[0].format == "v0"
+    with pytest.raises(ExportError, match="shipped checkpoints, line 1"):
+        golden_cross("retained.jsonl", [other])
+
+
+def anchor_envelope(a: dict[str, Any]) -> str:
+    """What the sink ships for the anchor ``a`` (signed by this test's key)."""
+    return rfc8785.dumps(
+        {
+            "anchor": a,
+            "anchor_sha256": hashlib.sha256(rfc8785.dumps(a)).hexdigest(),
+            "format": SHIPPED_ANCHOR_FORMAT,
+            "kid": a["kid"],
+            "public_url": None,
+            "signature": a["signature"],
+        }
+    ).decode()
+
+
+def test_the_shipped_checkpoint_at_the_anchor_boundary_must_name_its_hash() -> None:
+    _, retained, anchor = pruned_log()
+    good = sign(10, anchor["through_hash"])
+    other = sign(10, "ee" * 32)
+    shipped = [anchor_envelope(anchor), rfc8785.dumps(envelope(good)).decode()]
+    r = cross(retained, shipped)
+    assert r.ok and r.below_range == 1 and r.anchors.matched == 1
+    r = cross(retained, [anchor_envelope(anchor), rfc8785.dumps(envelope(other)).decode()])
+    assert r.mismatches == (
+        ShippedMismatch(
+            10,
+            2,
+            "the shipped checkpoint at the anchor's through_seq names another hash than the "
+            "anchor (history rewritten before the prune)",
+        ),
+    )
+    # Two different valid anchors for one boundary.
+    twin = {**anchor, "archive_sha256": "ff" * 32}
+    twin["signature"] = sign_anchor(twin)
+    r = cross(retained, [anchor_envelope(anchor), anchor_envelope(twin)])
+    assert [m.reason for m in r.anchors.mismatches] == [
+        "the sink holds two different anchors for this boundary (lines 1 and 2): the log was "
+        "pruned through this seq twice"
+    ]
+    # An export that starts right after a shipped anchor's boundary but carries none.
+    bare = [{k: v for k, v in retained[0].items() if k != "anchor"}, *retained[1:]]
+    r = cross(bare, [anchor_envelope(anchor)])
+    assert [m.reason for m in r.anchors.mismatches] == [
+        "the export starts right after this shipped anchor's boundary, but its header carries "
+        "no anchor"
+    ]
+
+
+# ---- what the readers skip, as the Rust readers do ----------------------------------------
+
+
+@needs_golden
+def test_a_checkpoint_envelope_relabelled_as_an_anchor_is_reported() -> None:
+    # The golden file has the last checkpoint again, its head_hash zeroed and its format the
+    # anchor format, with no `anchor` member. Rust reads it as a checkpoint envelope with an
+    # unsupported format, so it is not skipped.
+    r = golden_cross("retained.jsonl", "shipped-relabelled.jsonl")
+    assert not r.ok and r.anchors.ok
+    assert r.mismatches == (
+        ShippedMismatch(
+            14,
+            5,
+            "shipped envelope is inconsistent: unsupported format `attenuo-shipped-anchor-v1`",
+        ),
+    )
+    lines = parse_shipped(golden("shipped-relabelled.jsonl"))
+    assert [(p.line, p.checkpoint["seq"]) for p in lines][-1] == (5, 14)
+
+
+@needs_golden
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"format":"attenuo-shipped-anchor-v1"}',
+        '{"format":"attenuo-shipped-anchor-v1","kid":"k"}',
+    ],
+)
+def test_a_line_with_the_anchor_format_and_no_anchor_is_not_skipped(line: str) -> None:
+    text = golden("shipped.jsonl").read_text() + line + "\n"
+    with pytest.raises(ExportError, match="shipped checkpoints, line 7"):
+        parse_shipped([text])
+    with pytest.raises(ExportError, match="shipped checkpoints, line 7"):
+        golden_cross("retained.jsonl", [text])
+
+
+@needs_golden
+def test_only_what_rust_trims_makes_a_line_blank() -> None:
+    text = golden("shipped.jsonl").read_text()
+    # Unicode White_Space, which Rust's `trim` strips, is a blank line.
+    assert len(parse_shipped([text + " \t\xa0\u3000\u2028\x85\n"])) == 4
+    assert golden_cross("retained.jsonl", [text + "\xa0\n"]).ok
+    # U+001C..U+001F are not White_Space, though `str.strip()` strips them: Rust reads the line
+    # as JSON and fails, and so does the SDK.
+    for bad in ("\x1c", "\x1d\x1e\x1f"):
+        with pytest.raises(ExportError, match="line 7"):
+            parse_shipped([text + bad + "\n"])
+        with pytest.raises(ExportError, match="line 7"):
+            golden_cross("retained.jsonl", [text + bad + "\n"])
+    export = golden("retained.jsonl").read_text()
+    jwks = golden_jwks()
+    assert verify_export([export + "\u3000\n"], checkpoint_public_keys=jwks).ok
+    with pytest.raises(ExportError, match="line"):
+        verify_export([export + "\x1f\n"], checkpoint_public_keys=jwks)
+
+
+@pytest.mark.parametrize("written", ["10.0", "1e1", "1.0e1"])
+def test_an_unsigned_integer_written_with_a_fraction_or_exponent_is_refused(
+    written: str,
+) -> None:
+    # Rust reads `seq` and the anchor's seqs as u64 and refuses these; so does the SDK.
+    objs = make_export()
+    cp = checkpoints_of(objs)[0]
+    line = rfc8785.dumps(envelope(cp)).decode().replace(f'"seq":{cp["seq"]}', f'"seq":{written}')
+    with pytest.raises(ExportError, match="`seq` must be a non-negative integer"):
+        parse_shipped([line])
+    anchor_line = ANCHOR_LINE.replace('"through_seq":3', f'"through_seq":{written}')
+    with pytest.raises(ExportError, match="`through_seq` must be a non-negative integer"):
+        parse_shipped_anchors([anchor_line])
+    header = json.dumps(objs[0]).replace('"from": 1', f'"from": {written}')
+    with pytest.raises(ExportError, match="`from` must be a non-negative integer"):
+        verify_export([header + "\n", *lines(objs[1:])], checkpoint_public_keys=JWKS)

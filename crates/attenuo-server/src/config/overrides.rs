@@ -12,11 +12,16 @@
 //! - Only scalar keys (string, integer, float, bool, and the strings that stand for an
 //!   address, a path or a choice) can be set. Lists, tables of names (`[policy.catalog]`,
 //!   `headers`, ...), arrays of tables (`[[agents]]`, `[[upstreams]]`, ...) and optional
-//!   sections absent from the file (`[audit.sink]`, `[approvals.notify]`) cannot.
+//!   sections absent from the file (`[audit.sink]`, `[approvals.notify]`, `[leases.notify]`)
+//!   cannot.
 //! - The value is typed by the key it replaces: `true` or `false` for a bool, a decimal
 //!   integer for an integer, a number for a float, the text as is for a string.
 //! - `[dev]` keys are refused: the unverified root mint is switched on in the file, where a
 //!   review sees it, or not at all.
+//! - `[server.tls]` keys are refused, also when the file has the section: the certificate, the
+//!   key and whether clients are asked for certificates are set in the file, where a review
+//!   sees them. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
+//!   certificate headers is always in the reviewed file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
 //!   an unknown key, a value of the wrong type, an empty value, two variables for one key, and
 //!   a variable that sets the same key as `ATTENUO_ADMIN_TOKEN` or `ATTENUO_LOG_FORMAT`.
@@ -41,6 +46,7 @@ const NAME_TABLES: &[&[&str]] = &[
     &["policy", "user_attributes"],
     &["telemetry", "resource_attributes"],
     &["approvals", "notify", "headers"],
+    &["leases", "notify", "headers"],
 ];
 
 /// One key that an environment variable set.
@@ -171,6 +177,27 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[dev] keys cannot be set from the environment: the development-only switches \
              are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("server")
+        && segments[1].eq_ignore_ascii_case("forwarded_client_cert")
+    {
+        return Err(
+            "[server.forwarded_client_cert] keys cannot be set from the environment: whether \
+             a listener trusts forwarded certificate headers, and from which peers, is set in \
+             the config file, where a review sees it"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("server")
+        && segments[1].eq_ignore_ascii_case("tls")
+    {
+        return Err(
+            "[server.tls] keys cannot be set from the environment: the listener's TLS \
+             settings are set in the config file, where a review sees them"
                 .into(),
         );
     }
@@ -730,6 +757,91 @@ mod tests {
     }
 
     #[test]
+    fn server_tls_keys_are_refused_even_when_the_file_has_the_section() {
+        const TLS: &str = "[server.tls]\ncert_pem_path = \"a.crt\"\nkey_pem_path = \"a.key\"\n";
+        for (file, var, value) in [
+            (TLS, "ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES", "optional"),
+            (TLS, "ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES", "off"),
+            (TLS, "ATTENUO__SERVER__TLS__CERT_PEM_PATH", "/tmp/b.crt"),
+            (TLS, "attenuo__server__tls__key_pem_path", "/tmp/b.key"),
+            (TLS, "ATTENUO__SERVER__TLS__NO_SUCH_KEY", "x"),
+            ("", "ATTENUO__SERVER__TLS__CERT_PEM_PATH", "/tmp/b.crt"),
+            ("", "ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES", "optional"),
+        ] {
+            let e = refused(file, &[(var, value)]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [server.tls] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // The other [server] keys still can be.
+        let (cfg, _) = load(
+            TLS,
+            &[("ATTENUO__SERVER__PUBLIC_URL", "https://attenuo.example")],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.server.public_url.as_deref(),
+            Some("https://attenuo.example")
+        );
+    }
+
+    #[test]
+    fn forwarded_client_cert_keys_are_refused_even_when_the_file_has_the_section() {
+        const FWD: &str = "[server]\npublic_url = \"https://a.example\"\n\n\
+                           [server.forwarded_client_cert]\nlisten = \"127.0.0.1:8444\"\n\
+                           trusted_peers = [\"127.0.0.1\"]\n";
+        for (file, var, value) in [
+            (
+                FWD,
+                "ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN",
+                "127.0.0.1:9999",
+            ),
+            (
+                FWD,
+                "attenuo__server__forwarded_client_cert__listen",
+                "0.0.0.0:8444",
+            ),
+            (
+                FWD,
+                "ATTENUO__SERVER__FORWARDED_CLIENT_CERT__TRUSTED_PEERS",
+                "0.0.0.0/0",
+            ),
+            (FWD, "ATTENUO__SERVER__FORWARDED_CLIENT_CERT", "x"),
+            (
+                "",
+                "ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN",
+                "127.0.0.1:8444",
+            ),
+            (
+                "",
+                "ATTENUO__SERVER__FORWARDED_CLIENT_CERT__TRUSTED_PEERS",
+                "127.0.0.1",
+            ),
+        ] {
+            let e = refused(file, &[(var, value)]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [server.forwarded_client_cert] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // Without the section in the file, nothing in the environment makes one.
+        let (cfg, _) = load("", &[]).unwrap();
+        assert!(cfg.server.forwarded_client_cert.is_none());
+        // The file's section, as written.
+        let (cfg, _) = load(FWD, &[]).unwrap();
+        let f = cfg.server.forwarded_client_cert.unwrap();
+        assert_eq!(f.listen, "127.0.0.1:8444".parse().unwrap());
+        assert_eq!(f.trusted_peers, ["127.0.0.1"]);
+    }
+
+    #[test]
     fn lists_tables_of_names_and_arrays_of_tables_are_refused() {
         for (var, says) in [
             ("ATTENUO__AGENTS__ID", "[[agents]] is an array of tables"),
@@ -782,6 +894,27 @@ mod tests {
             e.contains("[approvals.notify] is not in the config file"),
             "{e}"
         );
+    }
+
+    /// `[leases.notify]` is optional like `[approvals.notify]`: a variable cannot create it,
+    /// and it can change a scalar key of a section the file has.
+    #[test]
+    fn lease_notify_follows_the_optional_section_rules() {
+        let e = refused("", &[("ATTENUO__LEASES__NOTIFY__URL", "https://n.example")]);
+        assert!(
+            e.contains("[leases.notify] is not in the config file"),
+            "{e}"
+        );
+        let file = "[leases.notify]\nurl = \"https://n.example/hook\"\n";
+        let (cfg, _) = load(file, &[("ATTENUO__LEASES__NOTIFY__MAX_ATTEMPTS", "9")]).unwrap();
+        let n = cfg.leases.notify.unwrap();
+        assert_eq!(n.max_attempts, 9);
+        assert_eq!(n.secret_env, "ATTENUO_LEASE_NOTIFY_SECRET");
+        let e = refused(
+            file,
+            &[("ATTENUO__LEASES__NOTIFY__HEADERS__X", "ATTENUO_TEST_HEADER")],
+        );
+        assert!(!e.is_empty());
     }
 
     #[test]
@@ -966,6 +1099,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.audit.sink = Some(super::super::SinkSection::new(super::super::SinkKind::File));
         cfg.approvals.notify = Some(super::super::NotifySection::new("https://n.example"));
+        cfg.leases.notify = Some(super::super::LeaseNotifySection::with_url(
+            "https://n.example",
+        ));
         let schema = serde_json::to_value(&cfg).unwrap();
         fn walk(node: &Json, path: &mut Vec<String>, found: &mut Vec<Vec<String>>) {
             if let Json::Object(map) = node {

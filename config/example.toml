@@ -18,11 +18,46 @@ listen = "127.0.0.1:8080"
 # /.well-known/authzen-configuration. Required when `listen` is not a loopback address (the
 # server refuses to start without it). On loopback it may stay unset: discovery then uses
 # http://<Host>, and only a Host of localhost, 127.0.0.1 or [::1] is accepted (400 otherwise).
-# The server has no TLS of its own: terminate TLS at a reverse proxy and give its https:// URL
-# here. A plain http:// public_url on a host that is not loopback is refused (tokens would
+# Terminate TLS at a reverse proxy and give its https:// URL here, or turn on [server.tls]
+# below. A plain http:// public_url on a host that is not loopback is refused (tokens would
 # cross the network in cleartext) unless allow_insecure_http = true.
 # public_url = "https://attenuo.example.com"
 # allow_insecure_http = false
+
+# TLS on this listener ([server] listen) only, off by default. The admin, console and metrics
+# listeners stay plain HTTP. TLS 1.3 only, HTTP/1.1 only. The files
+# are read at start: a renewed certificate needs a restart. With it, public_url must be set
+# and https://, and allow_insecure_http is refused. See docs/guides/deploying.md.
+# [server.tls]
+# # The server certificate first, then any intermediate certificates.
+# cert_pem_path = "/etc/attenuo/tls/server.crt"
+# # One private key (PKCS#8, SEC1 or PKCS#1, not encrypted). On Unix: owned by the server's
+# # user or root, no access for others, no group write, and group read only when root owns
+# # the file (0600 for the server's own file, 0640 when root owns it), as PostgreSQL asks of
+# # ssl_key_file.
+# key_pem_path = "/etc/attenuo/tls/server.key"
+# # "off" (default): ask for no client certificate. "optional": ask for one, never require
+# # one, so agents and PEPs with tls_client_cert_sha256 (a self-signed certificate) or
+# # tls_client_ca_pem_path (a certificate from a CA) can authenticate with it (RFC 8705).
+# # A proxy that ends TLS in front hides it: needs a direct connection or TCP pass-through,
+# # or [server.forwarded_client_cert] below.
+# # There is no "required".
+# client_certificates = "off"
+
+# Client certificates forwarded by a reverse proxy that ends TLS (RFC 9440 Client-Cert and
+# Client-Cert-Chain headers), on a listener of its own, off by default. DANGER: anyone who can
+# send these headers to this listener can claim any certificate, so it takes connections
+# from trusted_peers only (the TCP peer address, never a header). The proxy MUST remove any
+# copy the client sent and set them only from its own handshake. While this is set, every
+# other listener refuses the headers with 400. Plain HTTP; serves the main listener's routes
+# but never /admin/*. Needs an https:// public_url. Read at start only, never from
+# environment overrides. See docs/guides/deploying.md#forwarded-client-certificates.
+# [server.forwarded_client_cert]
+# # Not the address of any other listener. Bind it where only the proxy can reach it.
+# listen = "127.0.0.1:8444"
+# # The proxy's addresses: IPs or CIDRs, required, not empty, nothing wider than /8
+# # (IPv6: /32), no link-local IPv6 address.
+# trusted_peers = ["127.0.0.1/32"]
 
 [issuer]
 issuer = "http://127.0.0.1:8080"
@@ -36,7 +71,8 @@ lease_interval_seconds = 300
 # logged and served at /.well-known/jwks.json. Omit to use an ephemeral key.
 private_key_pem_path = "data/issuer.pem"
 # Key rotation: keep retired keys (PEM, private or public) trusted for verification and in the
-# JWKS until their tokens expire. They never sign. See docs/guides/deploying.md.
+# JWKS until their tokens expire. They never sign. POST /admin/keys/reload (attenuo admin key
+# reload) re-reads these two keys and their files without a restart. See docs/guides/deploying.md.
 # previous_key_paths = ["data/issuer-old.pem"]
 
 [policy]
@@ -133,6 +169,19 @@ allow_network_filesystem = false
 # max_lag_seconds = 300
 # queue_capacity = 1024
 
+# Pruning the oldest audit entries behind a signed anchor (ADR-0015). "off" (the default)
+# never prunes. "manual" lets the admin prune through GET /admin/audit/prune/plan and
+# POST /admin/audit/prune, after exporting and keeping the archive; it needs [audit.sink] and a
+# file sqlite_path. "auto" also prunes on a timer, with keep_seconds and the other keys of
+# [audit.retention] in docs/reference/config.md. Nothing younger than min_age_seconds is
+# pruned, and it may not be below [leases] retention_seconds + run_state_retention_seconds, nor
+# below [leases] user_window_retention_seconds (at most 100 years). The rows are deleted
+# afterwards, batch_rows per transaction (1 to 1000000), by the maintenance task.
+[audit.retention]
+prune = "off"
+min_age_seconds = 7776000
+batch_rows = 10000
+
 # MCP servers (Streamable HTTP), mounted at /mcp/<name>. `name` is the server part of
 # capabilities, e.g. "github:read_file".
 [[upstreams]]
@@ -205,7 +254,9 @@ attribute_claims = ["email", "groups", "amr"]
 # Agents (OAuth clients) that may present user credentials at POST /token, authenticated with
 # client_id/client_secret (form or HTTP Basic). secret_sha256 = `printf %s "$SECRET" | sha256sum`.
 # With no [[agents]], every request that authenticates with client credentials is rejected
-# (an agent with an actor_token from [[actor_trust]] needs no entry).
+# (an agent with an actor_token from [[actor_trust]] needs no entry). Read at startup, and
+# again with [[peps]] by `attenuo admin agent reload` (POST /admin/agents/reload), which puts
+# changed lists in force without a restart; tokens already issued are not revoked by it.
 [[agents]]
 id = "planner"
 secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7a"   # "planner-secret-change-me"
@@ -214,6 +265,26 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # `attenuo key gen --client planner.jwk` writes the private key and prints this line.
 # Up to 8 keys (RSA >= 2048 / RS256, P-256 / ES256, Ed25519 / EdDSA); give each a kid to rotate.
 # jwks = '''{"keys":[{"kty":"OKP","crv":"Ed25519","x":"<public key>","kid":"planner-1","alg":"EdDSA","use":"sig"}]}'''
+# Or the keys at a URL the agent publishes them at, so it can rotate them with no change here
+# (not with jwks). Fetched on first use, https:// only, no redirects, kept for
+# jwks_ttl_seconds and fetched again on an unknown kid. Optional ca_pem_path for a private CA.
+# jwks_url = "https://planner.example.com/.well-known/jwks.json"
+# jwks_ttl_seconds = 300
+# Or self-signed TLS client certificates (RFC 8705 self_signed_tls_client_auth): 1 to 8
+# SHA-256 thumbprints, lowercase hex. Needs [server.tls] client_certificates = "optional"
+# or [server.forwarded_client_cert].
+# The agent sends the certificate in the handshake and client_id with no secret. The
+# certificate must be within its dates, not a CA certificate, and allow clientAuth.
+# Thumbprint: openssl x509 -in planner.crt -outform DER | sha256sum | cut -d' ' -f1
+# tls_client_cert_sha256 = ["<64 lowercase hex characters>"]
+# Or TLS client certificates from a CA (RFC 8705 tls_client_auth): the CA file and exactly
+# one name the certificate must carry, a URI (a SPIFFE ID: then its only URI name) or a DNS
+# name (no wildcard). Not with tls_client_cert_sha256. No CRL or OCSP check. The agent may
+# send at most 4 intermediate CA certificates after its own.
+# tls_client_ca_pem_path = "/etc/attenuo/agents-ca.pem"
+# tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/planner"
+# # or, instead of the URI:
+# # tls_client_auth_san_dns = "planner.agents.internal"
 
 # Agents also authenticate on every token exchange (hop n to n+1) as the `actor` they name.
 [[agents]]
@@ -234,8 +305,13 @@ actor_auth = "either"
 # key. "off": never bind new tokens. "required": every token must be bound; unbound ones are
 # refused. Bound tokens always need proofs, whatever this says.
 dpop = "optional"
-# How far a proof's iat may be from the server's clock (seconds, 1 to 3600).
+# How far a proof's iat may be behind the server's clock (seconds, 1 to 3600).
 dpop_max_age_seconds = 300
+# How far a proof's iat may be ahead of the server's clock (seconds, 0 to dpop_max_age_seconds;
+# unset: 10, or dpop_max_age_seconds when that is smaller). A client whose clock runs further
+# ahead is refused. After a quick restart, proofs made then are refused for up to this long
+# plus about 11 seconds.
+dpop_future_skew_seconds = 10
 # Most proof jtis remembered for replay detection; when full, new proofs get 503.
 dpop_replay_capacity = 1000000
 # Server-provided DPoP nonces (RFC 9449 section 8). "required": every proof must carry the
@@ -275,8 +351,8 @@ ttl_seconds = 120
 # Seconds a chain's leases (with their recorded users and bindings) are kept once every lease
 # in the chain is revoked or expired. Keep it above the longest token lifetime you issue: an
 # expired lease can be renewed while its token is valid. A pruned chain is no longer found by
-# revoke-by-user or shown in the console; the audit log keeps every decision. 0 keeps every
-# lease.
+# revoke-by-user or shown in the console; the audit log keeps every decision unless pruned
+# ([audit.retention]). 0 keeps every lease.
 retention_seconds = 604800
 # Seconds a session binding (revoke by session) is kept after its chain's root lease expired;
 # a revoked chain's bindings go at the next pass (every minute by default). Keep it above the longest
@@ -286,7 +362,7 @@ session_retention_seconds = 86400
 # Seconds a run's run-limit counters, charge log and approvals are kept once the run's leases
 # are gone from the registry (after retention_seconds); nothing of a run still in the registry
 # is deleted. After it, an operator refund of the run's decisions answers 410 charge_pruned; the audit log
-# keeps every record. 0 keeps everything.
+# keeps every record unless pruned ([audit.retention]). 0 keeps everything.
 run_state_retention_seconds = 2592000
 # The task that prunes the three above runs every maintenance_interval_seconds (at least 1), in
 # passes of maintenance_batch_rows rows (1 to 100000), one write transaction each, and at most
@@ -294,6 +370,20 @@ run_state_retention_seconds = 2592000
 maintenance_interval_seconds = 60
 maintenance_batch_rows = 1000
 maintenance_max_passes = 100
+
+# POST a signed JSON notice (lease.revoked) to a webhook you own after each revocation request
+# that revoked at least one lease, so an enforcement point outside the server (a gateway on
+# /access/v1/evaluation, an ext-authz adapter) can refuse tokens whose chain holds a lease it
+# names, and ask again about the chains it names. It is a hint, not enforcement: a PEP still
+# learns of a revocation when it asks, and a lease that expires sends nothing. Same keys, signature and delivery as
+# [approvals.notify]; use a secret of its own (at least 32 bytes, required).
+# [leases.notify]
+# url = "https://hooks.example.com/attenuo/revocations"
+# secret_env = "ATTENUO_LEASE_NOTIFY_SECRET"
+# headers = { authorization = "ATTENUO_LEASE_NOTIFY_AUTH" }
+# timeout_seconds = 5
+# queue_capacity = 256
+# max_attempts = 5
 
 # Workload identities accepted as `actor_token` on an exchange or at hop 0. Each actor token
 # works for one request, and the token it obtains never outlives it. A SPIFFE trust domain, keys from the SPIRE
@@ -342,6 +432,7 @@ diagnostics = "peps"
 # [[peps]]
 # id = "gateway"
 # secret_sha256 = "<printf %s \"$SECRET\" | sha256sum>"
+# tls_client_cert_sha256 = ["<64 lowercase hex characters>"]   # with pep_id in the body
 
 [dev]
 # DEVELOPMENT ONLY. Mounts POST /admin/root-token, which mints root tokens for a user nobody
@@ -414,7 +505,7 @@ request_timeout_seconds = 60
 # Per-caller rate limits, per minute, off (0) by default: POST /token per authenticated
 # agent, POST /token that authenticated no agent per peer address (behind a reverse proxy
 # every caller shares its address), /mcp/{server} per run (root lease), and AuthZEN action
-# search (POST /access/v1/search/action, not audited) per run in a table of its own. Over:
+# search (POST /access/v1/search/action, one `search` audit record each) per run in a table of its own. Over:
 # 429 with Retry-After. Pick a few times the busiest legitimate rate.
 token_requests_per_minute = 0
 token_unauthenticated_requests_per_minute = 0
@@ -469,6 +560,6 @@ enabled = false
 # listen = "127.0.0.1:9101"
 # A non-loopback `listen` is refused at startup unless this is true.
 # allow_public = false
-# Mount POST /admin/leases/{id}/revoke, POST /admin/policies/reload, POST /admin/approvals/{id}
-# and POST /admin/budgets/refund on this listener.
+# Mount POST /admin/leases/{id}/revoke, POST /admin/policies/reload, POST /admin/approvals/{id},
+# POST /admin/budgets/refund and the operators and agents reloads on this listener.
 # allow_write = false

@@ -1,18 +1,33 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   ExportError,
+  PRUNE_TOOL,
+  SHIPPED_ANCHOR_FORMAT,
   SHIPPED_FORMAT,
   crossCheck,
   parseShipped,
+  parseShippedAnchors,
   verifyExport,
+  verifyExports,
+  type AnchorCheckReport,
   type CrossCheckReport,
   type ExportReport,
+  type ShippedMismatch,
   type VerifyExportOptions,
 } from "../src/index.js";
-import { entryHash, EXPORT_FORMAT, GENESIS_HASH } from "../src/audit.js";
+import {
+  entryHash,
+  EXPORT_FORMAT,
+  GENESIS_HASH,
+  isBlank,
+  lastShippedSeq,
+  type ShippedLine,
+} from "../src/audit.js";
 import { canonicalize } from "../src/jcs.js";
 import { b64 } from "./helpers.js";
 
@@ -492,6 +507,46 @@ describe("crossCheck", () => {
     expect([w.inRange, w.mismatches.map((m) => m.seq)]).toEqual([1, [6]]);
   });
 
+  it("checks a prune anchor line in the shipped file as an anchor", async () => {
+    const objs = await makeExport();
+    const shipped = await shippedLines(checkpointsOf(objs));
+    const anchor =
+      JSON.stringify({
+        anchor: {
+          archive_sha256: null,
+          at: "2026-10-24T00:00:00Z",
+          kid: "k",
+          previous_through_seq: null,
+          prune_entry_hash: "ab".repeat(32),
+          prune_seq: 7,
+          signature: "s",
+          through_hash: "cd".repeat(32),
+          through_seq: 3,
+        },
+        anchor_sha256: "ef".repeat(32),
+        format: "attenuo-shipped-anchor-v1",
+        kid: "k",
+        public_url: null,
+        signature: "s",
+      }) + "\n";
+    const [first, second] = shipped as [string, string];
+    const withAnchor = [first, anchor, second];
+    const parsed = await parseShipped(withAnchor);
+    expect(parsed.map((p) => p.line)).toEqual([1, 3]);
+    const r = await cross(objs, withAnchor);
+    expect(r).toMatchObject({ mismatches: [], shipped: 2, matched: 2 });
+    // The anchor itself is checked: this one is not signed by a key of the JWKS.
+    expect(r.ok).toBe(false);
+    expect(r.anchors).toMatchObject({ ok: false, shipped: 1 });
+    expect(r.anchors.mismatches).toEqual([
+      {
+        seq: 3,
+        line: 2,
+        reason: "shipped envelope is inconsistent: `anchor_sha256` does not match the anchor",
+      },
+    ]);
+  });
+
   it("matches the genesis checkpoint and accepts an empty shipped file", async () => {
     const objs = await makeExport(6, { cps: [0, 3, 6] });
     objs.push({ type: "checkpoint", ...(await sign(0, GENESIS_HASH)) });
@@ -517,5 +572,692 @@ describe("crossCheck", () => {
     await expect(cross(objs.slice(1), [])).rejects.toThrow("no header");
     const o = { checkpointPublicKeys: { [KID]: "AAAA" } };
     await expect(crossCheck(lines(objs), [], o)).rejects.toThrow("32 bytes");
+  });
+});
+
+// ---- a pruned log: the header anchor and several files ------------------------------------
+
+async function signAnchor(a: Obj, key?: CryptoKey): Promise<string> {
+  const ctx = new TextEncoder().encode("attenuo-audit-anchor-v1");
+  const payload = new TextEncoder().encode(
+    canonicalize([
+      a.through_seq,
+      a.through_hash,
+      a.prune_seq,
+      a.prune_entry_hash,
+      a.previous_through_seq,
+      a.archive_sha256,
+      a.at,
+      a.kid,
+    ]),
+  );
+  const msg = new Uint8Array(4 + ctx.length + payload.length);
+  new DataView(msg.buffer).setUint32(0, ctx.length);
+  msg.set(ctx, 4);
+  msg.set(payload, 4 + ctx.length);
+  return b64(new Uint8Array(await crypto.subtle.sign("Ed25519", key ?? priv, msg)));
+}
+
+/**
+ * A log of 13 entries pruned through 10 by the record at 11: the archive (1..=10, ending at a
+ * checkpoint) and the retained export (11..=13, its header carrying the anchor).
+ */
+async function prunedLog(
+  digest: string | null = "ab".repeat(32),
+): Promise<{ archive: Obj[]; retained: Obj[] }> {
+  const entries: Obj[] = [];
+  let prev = GENESIS_HASH;
+  for (let seq = 1; seq <= 13; seq++) {
+    let rec = record(seq);
+    if (seq === 11) {
+      const args = {
+        through_seq: 10,
+        through_hash: entries[9]!.entry_hash,
+        previous_through_seq: null,
+        archive_sha256: digest,
+      };
+      rec = {
+        ...GOLDEN_RECORD,
+        kind: "admin",
+        server: "attenuo",
+        tool: PRUNE_TOOL,
+        decision: "allow",
+        reason: "admin_action",
+        arguments_digest: await sha256Hex(canonicalize(args)),
+      };
+    }
+    const h = await entryHash(seq, prev, rec);
+    entries.push({ type: "entry", seq, prev_hash: prev, record: rec, entry_hash: h });
+    prev = h;
+  }
+  const hashOf = (s: number): string => entries[s - 1]!.entry_hash as string;
+  const anchor: Obj = {
+    through_seq: 10,
+    through_hash: hashOf(10),
+    prune_seq: 11,
+    prune_entry_hash: hashOf(11),
+    previous_through_seq: null,
+    archive_sha256: digest,
+    at: "2026-10-24T00:00:00Z",
+    kid: KID,
+  };
+  anchor.signature = await signAnchor(anchor);
+  const header = (from: number, to: number, extra: Obj = {}): Obj => ({
+    type: "header",
+    format: EXPORT_FORMAT,
+    from,
+    to,
+    exported_at: "2026-10-24T00:00:00Z",
+    ...extra,
+  });
+  const cps = async (...seqs: number[]): Promise<Obj[]> => {
+    const out: Obj[] = [];
+    for (const s of seqs) out.push({ type: "checkpoint", ...(await sign(s, hashOf(s))) });
+    return out;
+  };
+  return {
+    archive: [header(1, 10), ...entries.slice(0, 10), ...(await cps(5, 10))],
+    retained: [header(11, 13, { anchor }), ...entries.slice(10), ...(await cps(11, 13))],
+  };
+}
+
+const copy = (objs: Obj[]): Obj[] => JSON.parse(JSON.stringify(objs)) as Obj[];
+
+async function withAnchor(objs: Obj[], changes: Obj, key?: CryptoKey): Promise<Obj[]> {
+  const out = copy(objs);
+  const a = out[0]!.anchor as Obj;
+  Object.assign(a, changes);
+  a.signature = await signAnchor(a, key);
+  return out;
+}
+
+describe("a pruned log", () => {
+  it("starts the retained export from its signed anchor", async () => {
+    const { archive, retained } = await prunedLog();
+    const r = await verify(retained);
+    expect(r.ok).toBe(true);
+    expect([r.fromAnchor, r.fromGenesis, r.prunedThrough, r.anchors]).toEqual([true, false, 10, 1]);
+    expect(r.badAnchors).toEqual([]);
+    expect((await verify((await prunedLog(null)).retained)).ok).toBe(true);
+    const a = await verify(archive);
+    expect([a.ok, a.fromGenesis, a.fromAnchor, a.anchors]).toEqual([true, true, false, 0]);
+  });
+
+  it("verifies the retained export as a window without its anchor", async () => {
+    const { retained } = await prunedLog();
+    const bare = copy(retained);
+    delete bare[0]!.anchor;
+    const r = await verify(bare);
+    expect([r.ok, r.fromAnchor, r.prunedThrough, r.anchors]).toEqual([true, false, undefined, 0]);
+  });
+
+  it("reports a header anchor that does not verify or does not fit", async () => {
+    const { retained } = await prunedLog();
+    const other = (
+      (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair
+    ).privateKey;
+    const cases: [Obj[], string][] = [
+      [await withAnchor(retained, {}, other), "signature does not verify"],
+      [await withAnchor(retained, { kid: "k9" }), "unknown signing key `k9`"],
+      [await withAnchor(retained, { through_seq: 9 }), "the header's anchor is through seq 9"],
+      [
+        await withAnchor(retained, { prune_entry_hash: "00".repeat(32) }),
+        "does not hash to prune_entry_hash",
+      ],
+      [
+        await withAnchor(retained, { archive_sha256: "cd".repeat(32) }),
+        "arguments digest does not match",
+      ],
+    ];
+    for (const [objs, reason] of cases) {
+      const r = await verify(objs);
+      expect(r.ok, reason).toBe(false);
+      expect(r.fromAnchor, reason).toBe(false);
+      expect(r.badAnchors.length, reason).toBe(1);
+      expect(r.badAnchors[0]!.reason).toContain(reason);
+    }
+  });
+
+  it("refuses a malformed header anchor", async () => {
+    const { retained } = await prunedLog();
+    const bad = copy(retained);
+    bad[0]!.anchor.through_seq = "10";
+    await expect(verify(bad)).rejects.toThrow(/through_seq/);
+    bad[0]!.anchor = "anchor";
+    await expect(verify(bad)).rejects.toThrow(ExportError);
+  });
+
+  it("verifies archives and the retained export as one log", async () => {
+    const { archive, retained } = await prunedLog();
+    const dir = mkdtempSync(join(tmpdir(), "attenuo-audit-"));
+    try {
+      const a = join(dir, "archive.jsonl");
+      const b = join(dir, "retained.jsonl");
+      writeFileSync(a, lines(archive).join(""));
+      writeFileSync(b, lines(retained).join(""));
+      const opts = { checkpointPublicKeys: jwks };
+      const r = await verifyExports([{ path: a }, { path: b }], opts);
+      expect(r.ok).toBe(true);
+      expect(r.links).toEqual([]);
+      expect(r.files[1]!.fromAnchor).toBe(true);
+
+      const back = await verifyExports([{ path: b }, { path: a }], opts);
+      expect(back.ok).toBe(false);
+      expect(back.links[0]).toEqual({
+        earlier: 0,
+        later: 1,
+        reason:
+          "the seqs are not contiguous: the earlier file ends at seq 13, the later one starts at seq 1",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const opts = { checkpointPublicKeys: jwks };
+    const short = archive.filter((o) => !(o.type === "checkpoint" && o.seq === 10));
+    const r = await verifyExports([lines(short), lines(retained)], opts);
+    expect(r.links.some((p) => p.reason.includes("does not end at a checkpoint"))).toBe(true);
+    for (const [which, seq] of [
+      [0, 4],
+      [1, 12],
+    ] as const) {
+      const files = [copy(archive), copy(retained)];
+      const e = files[which]!.find((o) => o.type === "entry" && o.seq === seq)!;
+      e.record.reason += "x";
+      const v = await verifyExports(
+        files.map((f) => lines(f)),
+        opts,
+      );
+      expect(v.ok).toBe(false);
+      expect(v.files[which]!.firstBadSeq).toBe(seq);
+    }
+    const openTail = retained.slice(0, -1);
+    const tail = { checkpointPublicKeys: jwks, allowUnsignedTail: true };
+    expect((await verifyExports([lines(archive), lines(openTail)], tail)).ok).toBe(true);
+    const first = (await verifyExports([lines(openTail), lines(archive)], tail)).files[0]!;
+    expect([first.ok, first.unsignedTailRejected]).toEqual([false, true]);
+  });
+
+  it("names a header anchor that is not the earlier file's end", async () => {
+    const { archive, retained } = await prunedLog();
+    const cut = archive.filter(
+      (o) => !((o.type === "entry" || o.type === "checkpoint") && o.seq === 10),
+    );
+    cut[0] = { ...cut[0], to: 9 };
+    const r = await verifyExports([lines(cut), lines(retained)], { checkpointPublicKeys: jwks });
+    expect(
+      r.links.some((p) =>
+        p.reason.includes("header anchor is through seq 10, not the earlier file's end at seq 9"),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("verifyExports input", () => {
+  it("throws on an empty list and on one export given alone", async () => {
+    const o = { checkpointPublicKeys: jwks };
+    await expect(verifyExports([], o)).rejects.toThrow("at least one export");
+    const { archive } = await prunedLog();
+    const text = lines(archive).join("");
+    await expect(verifyExports(text as never, o)).rejects.toThrow(ExportError);
+    await expect(verifyExports(new TextEncoder().encode(text) as never, o)).rejects.toThrow(
+      "not one export",
+    );
+    await expect(verifyExports({ path: "a.jsonl" } as never, o)).rejects.toThrow("not one export");
+  });
+});
+
+const GOLDEN = fileURLToPath(new URL("../../../testdata/audit-retention/", import.meta.url));
+
+describe.skipIf(!existsSync(GOLDEN))("the golden files written by the Rust code", () => {
+  // Written by `cargo test -p attenuo-audit --test retention write_golden_files -- --ignored`
+  // with a fixed key: the anchors here are signed by the server code, not by this test.
+  const read = (n: string): string => readFileSync(join(GOLDEN, n), "utf8");
+  const names = ["archive-1.jsonl", "archive-2.jsonl", "retained.jsonl"];
+
+  it("verify as one log from genesis", async () => {
+    const o: VerifyExportOptions = {
+      checkpointPublicKeys: JSON.parse(read("jwks.json")) as { keys: unknown[] },
+    };
+    const r = await verifyExports(
+      names.map((n) => ({ path: join(GOLDEN, n) })),
+      o,
+    );
+    expect(r.ok).toBe(true);
+    expect(r.links).toEqual([]);
+    expect([r.fromGenesis, r.fromAnchor, r.prunedThrough]).toEqual([true, false, undefined]);
+    expect(r.files.map((f) => f.prunedThrough)).toEqual([undefined, 5, 10]);
+    expect(r.files.map((f) => f.fromAnchor)).toEqual([false, true, true]);
+    // Each anchor signs the digest of the archive that holds the entries it pruned.
+    for (const [archive, later] of [
+      ["archive-1.jsonl", "archive-2.jsonl"],
+      ["archive-2.jsonl", "retained.jsonl"],
+    ] as const) {
+      const header = JSON.parse(read(later).split("\n")[0] as string) as {
+        anchor: { archive_sha256: string };
+      };
+      const digest = createHash("sha256")
+        .update(readFileSync(join(GOLDEN, archive)))
+        .digest("hex");
+      expect(header.anchor.archive_sha256).toBe(digest);
+    }
+    const alone = await verifyExports([{ path: join(GOLDEN, "retained.jsonl") }], o);
+    expect([alone.ok, alone.fromGenesis, alone.fromAnchor, alone.prunedThrough]).toEqual([
+      true,
+      false,
+      true,
+      10,
+    ]);
+    for (const n of names) {
+      const c = await crossCheck(
+        { path: join(GOLDEN, n) },
+        { path: join(GOLDEN, "shipped.jsonl") },
+        o,
+      );
+      expect(c.ok).toBe(true);
+    }
+    // One changed member of a signed anchor is caught.
+    const text = read("retained.jsonl").split("\n");
+    const header = JSON.parse(text[0] as string) as { anchor: { through_hash: string } };
+    header.anchor.through_hash = "0".repeat(64);
+    const bad = [JSON.stringify(header), ...text.slice(1)].join("\n");
+    const r2 = await verifyExports([{ path: join(GOLDEN, "archive-2.jsonl") }, bad], o);
+    expect(r2.ok).toBe(false);
+    expect(r2.files[1]?.badAnchors.length).toBe(1);
+  });
+});
+
+// ---- the shipped prune anchors, against the golden files the Rust code writes -------------
+
+const goldenText = (n: string): string => readFileSync(join(GOLDEN, n), "utf8");
+const goldenOpts = (): VerifyExportOptions => ({
+  checkpointPublicKeys: JSON.parse(goldenText("jwks.json")) as { keys: unknown[] },
+});
+const goldenSource = (v: string | string[]): string[] | { path: string } =>
+  typeof v === "string" ? { path: join(GOLDEN, v) } : v;
+const goldenCross = (exp: string | string[], shipped: string | string[]) =>
+  crossCheck(goldenSource(exp), goldenSource(shipped), goldenOpts());
+
+interface GoldenCheck {
+  export: string;
+  shipped: string;
+  checkpoints: Obj;
+  anchors: Obj;
+}
+const goldenChecks = (): GoldenCheck[] =>
+  existsSync(GOLDEN)
+    ? (JSON.parse(goldenText("cross-checks.json")) as { checks: GoldenCheck[] }).checks
+    : [];
+
+const mismatchJson = (ms: ShippedMismatch[]): Obj[] =>
+  ms.map((m) => ({ seq: m.seq, line: m.line, reason: m.reason }));
+
+describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () => {
+  // `cross-checks.json` is what the Rust `cross_check` and `cross_check_anchors` answer for each
+  // pair, written with the other golden files.
+  it.each(goldenChecks().map((c) => [`${c.export}+${c.shipped}`, c] as const))(
+    "gives the Rust verdict for %s",
+    async (_name, check) => {
+      const r = await goldenCross(check.export, check.shipped);
+      expect({
+        shipped: r.shipped,
+        in_range: r.inRange,
+        matched: r.matched,
+        beyond_range: r.beyondRange,
+        below_range: r.belowRange,
+        last_shipped_seq: r.lastShippedSeq ?? null,
+        mismatches: mismatchJson(r.mismatches),
+        ok: r.mismatches.length === 0,
+      }).toEqual(check.checkpoints);
+      expect({
+        shipped: r.anchors.shipped,
+        checked: r.anchors.checked,
+        matched: r.anchors.matched,
+        beyond_range: r.anchors.beyondRange,
+        mismatches: mismatchJson(r.anchors.mismatches),
+        ok: r.anchors.ok,
+      }).toEqual(check.anchors);
+      expect(r.ok).toBe(check.checkpoints.ok === true && check.anchors.ok === true);
+    },
+  );
+
+  it("accounts for both shipped anchors in the archives and the retained export", async () => {
+    for (const [n, counts] of [
+      ["archive-1.jsonl", [0, 0, 2]],
+      ["archive-2.jsonl", [1, 1, 1]],
+      ["retained.jsonl", [2, 2, 0]],
+    ] as const) {
+      const r = await goldenCross(n, "shipped.jsonl");
+      expect(r.ok).toBe(true);
+      expect([r.anchors.checked, r.anchors.matched, r.anchors.beyondRange]).toEqual(counts);
+    }
+    expect((await goldenCross("retained.jsonl", "shipped.jsonl")).belowRange).toBe(1);
+  });
+
+  it("reports a rewound log that verifies on its own", async () => {
+    expect((await verifyExport({ path: join(GOLDEN, "rewound.jsonl") }, goldenOpts())).ok).toBe(
+      true,
+    );
+    const r = await goldenCross("rewound.jsonl", "shipped.jsonl");
+    expect([r.ok, r.mismatches]).toEqual([false, []]);
+    expect(r.anchors.mismatches).toHaveLength(1);
+    const m = r.anchors.mismatches[0]!;
+    expect([m.seq, m.line]).toEqual([10, 6]);
+    expect(m.reason).toMatch(/^REWOUND: the shipped anchor says the log was pruned through seq 10/);
+  });
+
+  it("reports an export that holds the boundary of a later shipped prune", async () => {
+    expect((await verifyExport({ path: join(GOLDEN, "stale.jsonl") }, goldenOpts())).ok).toBe(true);
+    const r = await goldenCross("stale.jsonl", "shipped.jsonl");
+    expect(r.anchors.mismatches).toHaveLength(1);
+    expect(r.anchors.mismatches[0]).toMatchObject({ seq: 10 });
+    expect(r.anchors.mismatches[0]!.reason).toContain("has its boundary inside this export");
+  });
+
+  it("reports a tampered shipped anchor signature", async () => {
+    const r = await goldenCross("retained.jsonl", "shipped-bad-signature.jsonl");
+    expect([r.ok, r.mismatches]).toEqual([false, []]);
+    expect(mismatchJson(r.anchors.mismatches)).toEqual([
+      { seq: 10, line: 6, reason: "shipped anchor does not verify: signature does not verify" },
+      {
+        seq: 10,
+        line: 0,
+        reason:
+          "the export's header anchor is not in the shipped file (it was not shipped, or the " +
+          "file is incomplete)",
+      },
+    ]);
+  });
+
+  it("reports another shipped anchor for the header's boundary", async () => {
+    const r = await goldenCross("archive-2.jsonl", "shipped-other-anchor.jsonl");
+    expect(mismatchJson(r.anchors.mismatches)).toEqual([
+      {
+        seq: 5,
+        line: 5,
+        reason: "the export's header carries another anchor for this boundary than the one shipped",
+      },
+    ]);
+  });
+
+  it("reports a header anchor that was not shipped", async () => {
+    const text = goldenText("shipped.jsonl")
+      .split("\n")
+      .filter((l) => l !== "");
+    const noFirst = text.filter((l) => !l.includes('"through_seq":5}'));
+    expect(noFirst).toHaveLength(text.length - 1);
+    const r = await goldenCross("archive-2.jsonl", noFirst);
+    expect(r.anchors.mismatches).toHaveLength(1);
+    expect(r.anchors.mismatches[0]).toMatchObject({ seq: 5, line: 0 });
+    // No anchor line at all, and no anchor in the header: nothing to check.
+    const onlyCps = text.filter((l) => !l.includes('"anchor"'));
+    const empty: AnchorCheckReport = {
+      shipped: 0,
+      checked: 0,
+      matched: 0,
+      beyondRange: 0,
+      mismatches: [],
+      ok: true,
+    };
+    const r2 = await goldenCross("archive-1.jsonl", onlyCps);
+    expect([r2.ok, r2.anchors]).toEqual([true, empty]);
+  });
+
+  it("parses S3 objects joined without newlines", async () => {
+    const joined = goldenText("shipped.jsonl").replaceAll("\n", "");
+    expect(joined.split("\n")).toHaveLength(1);
+    expect(await parseShipped([joined])).toHaveLength(
+      (await parseShipped({ path: join(GOLDEN, "shipped.jsonl") })).length,
+    );
+    const anchors = await parseShippedAnchors([joined]);
+    expect(anchors.map((a) => [a.line, a.anchor.through_seq])).toEqual([
+      [1, 5],
+      [1, 10],
+    ]);
+    for (const n of ["archive-1.jsonl", "archive-2.jsonl", "retained.jsonl"]) {
+      expect((await goldenCross(n, [joined])).ok).toBe(true);
+    }
+  });
+
+  it("reads the anchor envelopes", async () => {
+    const anchors = await parseShippedAnchors({ path: join(GOLDEN, "shipped.jsonl") });
+    expect(anchors).toHaveLength(2);
+    const first = anchors[0]!;
+    expect([first.format, first.publicUrl]).toEqual([SHIPPED_ANCHOR_FORMAT, undefined]);
+    expect([first.kid, first.signature]).toEqual([first.anchor.kid, first.anchor.signature]);
+    expect(Object.keys(first.anchor).sort()).toEqual([
+      "archive_sha256",
+      "at",
+      "kid",
+      "previous_through_seq",
+      "prune_entry_hash",
+      "prune_seq",
+      "signature",
+      "through_hash",
+      "through_seq",
+    ]);
+    expect(await parseShippedAnchors(["not json\n", '{"seq":1}\n'])).toEqual([]);
+  });
+
+  it("reports inconsistent anchor envelopes and counts a retried delivery once", async () => {
+    const text = goldenText("shipped.jsonl")
+      .split("\n")
+      .filter((l) => l !== "");
+    const cps = text.slice(0, -2);
+    const first = JSON.parse(text[text.length - 2]!) as Obj;
+    const second = JSON.parse(text[text.length - 1]!) as Obj;
+    const anchorsOf = async (...envs: Obj[]): Promise<AnchorCheckReport> =>
+      (await goldenCross("retained.jsonl", [...cps, ...envs.map((e) => JSON.stringify(e))]))
+        .anchors;
+    const retry = await anchorsOf(first, first, second);
+    expect([retry.ok, retry.shipped, retry.checked, retry.matched]).toEqual([true, 3, 2, 2]);
+    for (const [change, reason] of [
+      [{ anchor_sha256: "0".repeat(64) }, "`anchor_sha256` does not match the anchor"],
+      [{ kid: "other" }, "`kid` or `signature` differs from the anchor's own"],
+    ] as const) {
+      const r = await anchorsOf({ ...first, ...change }, second);
+      expect(r.mismatches[0]).toEqual({
+        seq: 5,
+        line: cps.length + 1,
+        reason: `shipped envelope is inconsistent: ${reason}`,
+      });
+    }
+    // Another format with an `anchor` member is neither an anchor nor a checkpoint, as for the
+    // CLI: the file does not parse.
+    const other = JSON.stringify({ ...first, format: "v0" });
+    expect((await parseShippedAnchors([other]))[0]!.format).toBe("v0");
+    await expect(goldenCross("retained.jsonl", [other])).rejects.toThrow(
+      "shipped checkpoints, line 1",
+    );
+  });
+});
+
+describe("shipped anchors", () => {
+  const anchorLine = (extra: Obj): string =>
+    JSON.stringify({
+      anchor: {
+        archive_sha256: null,
+        at: "2026-10-24T00:00:00Z",
+        kid: "k",
+        previous_through_seq: null,
+        prune_entry_hash: "ab".repeat(32),
+        prune_seq: 7,
+        signature: "s",
+        through_hash: "cd".repeat(32),
+        through_seq: 3,
+      },
+      anchor_sha256: "ef".repeat(32),
+      format: "attenuo-shipped-anchor-v1",
+      kid: "k",
+      public_url: null,
+      signature: "s",
+      ...extra,
+    });
+
+  it.each([
+    [{ kid: 1 }, "shipped anchors, line 1: `kid` must be a string"],
+    [{ anchor_sha256: null }, "`anchor_sha256` must be a string"],
+    [{ public_url: 3 }, "`public_url` must be a string"],
+    [{ anchor: 1 }, "shipped anchors, line 1: anchor: must be an object"],
+    [{ anchor: { through_seq: -1 } }, "`through_seq` must be a non-negative integer"],
+  ])("refuses a value with an anchor member that is not a shipped anchor: %j", async (c, m) => {
+    await expect(parseShippedAnchors([anchorLine(c)])).rejects.toThrow(m);
+  });
+
+  const anchorEnvelope = async (a: Obj): Promise<string> =>
+    canonicalize({
+      anchor: a,
+      anchor_sha256: await sha256Hex(canonicalize(a)),
+      format: SHIPPED_ANCHOR_FORMAT,
+      kid: a.kid,
+      public_url: null,
+      signature: a.signature,
+    });
+
+  it("checks the shipped checkpoint at the anchor's boundary, twins and a missing header anchor", async () => {
+    const { retained } = await prunedLog();
+    const anchor = retained[0]!.anchor as Obj;
+    const good = await sign(10, anchor.through_hash as string);
+    const other = await sign(10, "ee".repeat(32));
+    const env = await anchorEnvelope(anchor);
+    const ok = await cross(retained, [env, canonicalize(await envelope(good))]);
+    expect([ok.ok, ok.belowRange, ok.anchors.matched]).toEqual([true, 1, 1]);
+    const bad = await cross(retained, [env, canonicalize(await envelope(other))]);
+    expect(bad.mismatches).toEqual([
+      {
+        seq: 10,
+        line: 2,
+        reason:
+          "the shipped checkpoint at the anchor's through_seq names another hash than the " +
+          "anchor (history rewritten before the prune)",
+      },
+    ]);
+    // Two different valid anchors for one boundary.
+    const twin: Obj = { ...anchor, archive_sha256: "ff".repeat(32) };
+    twin.signature = await signAnchor(twin);
+    const twins = await cross(retained, [env, await anchorEnvelope(twin)]);
+    expect(twins.anchors.mismatches.map((m) => m.reason)).toEqual([
+      "the sink holds two different anchors for this boundary (lines 1 and 2): the log was " +
+        "pruned through this seq twice",
+    ]);
+    // An export that starts right after a shipped anchor's boundary but carries none.
+    const bareHeader: Obj = { ...retained[0]! };
+    delete bareHeader.anchor;
+    const bare = await cross([bareHeader, ...retained.slice(1)], [env]);
+    expect(bare.anchors.mismatches.map((m) => m.reason)).toEqual([
+      "the export starts right after this shipped anchor's boundary, but its header carries " +
+        "no anchor",
+    ]);
+  });
+});
+
+// ---- what the readers skip and refuse, as the Rust readers do -----------------------------
+
+describe.skipIf(!existsSync(GOLDEN))("reading shipped files as Rust does", () => {
+  it("reports a checkpoint envelope relabelled as an anchor", async () => {
+    // The golden file has the last checkpoint again, its head_hash zeroed and its format the
+    // anchor format, with no `anchor` member. Rust reads it as a checkpoint envelope with an
+    // unsupported format, so it is not skipped.
+    const r = await goldenCross("retained.jsonl", "shipped-relabelled.jsonl");
+    expect(r.ok).toBe(false);
+    expect(r.anchors.ok).toBe(true);
+    expect(r.mismatches).toEqual([
+      {
+        seq: 14,
+        line: 5,
+        reason: "shipped envelope is inconsistent: unsupported format `attenuo-shipped-anchor-v1`",
+      },
+    ]);
+    const parsed = await parseShipped({ path: join(GOLDEN, "shipped-relabelled.jsonl") });
+    expect(parsed.map((p) => [p.line, p.checkpoint.seq]).at(-1)).toEqual([5, 14]);
+  });
+
+  it.each([
+    '{"format":"attenuo-shipped-anchor-v1"}',
+    '{"format":"attenuo-shipped-anchor-v1","kid":"k"}',
+  ])("does not skip %s, a line with the anchor format and no anchor", async (line) => {
+    const text = goldenText("shipped.jsonl") + line + "\n";
+    await expect(parseShipped([text])).rejects.toThrow("shipped checkpoints, line 7");
+    await expect(goldenCross("retained.jsonl", [text])).rejects.toThrow(
+      "shipped checkpoints, line 7",
+    );
+  });
+
+  it("takes as blank only the lines Rust's trim makes empty", async () => {
+    const text = goldenText("shipped.jsonl");
+    // Unicode White_Space, which Rust's `trim` strips, is a blank line.
+    expect(await parseShipped([text + " \t\u00a0\u3000\u2028\u0085\n"])).toHaveLength(4);
+    expect((await goldenCross("retained.jsonl", [text + "\u0085\n"])).ok).toBe(true);
+    // U+FEFF is not White_Space, though JavaScript's `trim` strips it; nor is U+001F.
+    for (const bad of ["\ufeff", "\u001c\u001d\u001e\u001f"]) {
+      await expect(parseShipped([text + bad + "\n"])).rejects.toThrow("line 7");
+      await expect(goldenCross("retained.jsonl", [text + bad + "\n"])).rejects.toThrow("line 7");
+    }
+    const exp = goldenText("retained.jsonl");
+    expect((await verifyExport([exp + "\u0085\n"], goldenOpts())).ok).toBe(true);
+    await expect(verifyExport([exp + "\ufeff\n"], goldenOpts())).rejects.toThrow("line");
+    expect(isBlank("\u2000\u200a\u202f\u205f\v\f\r")).toBe(true);
+    expect(isBlank("\u200b")).toBe(false);
+  });
+
+  // Rust reads these fields as u64 and refuses `10.0` or `1e1`, and so does Python. A double
+  // cannot tell them from `10`, so the parser marks where it read one.
+  const written = (v: number): string[] => [`${v}.0`, `${v / 10}e1`, `${v}E0`];
+
+  it.each(written(10))("refuses a shipped checkpoint seq written as %s", async (form) => {
+    const text = goldenText("shipped.jsonl").replace('"seq":10,', `"seq":${form},`);
+    await expect(parseShipped([text])).rejects.toThrow(
+      "line 1: `seq` must be a non-negative integer",
+    );
+  });
+
+  it.each(written(5))("refuses a shipped anchor through_seq written as %s", async (form) => {
+    const text = goldenText("shipped.jsonl").replace('"through_seq":5', `"through_seq":${form}`);
+    await expect(parseShippedAnchors([text])).rejects.toThrow(
+      "`through_seq` must be a non-negative integer",
+    );
+  });
+
+  it.each(written(11))("refuses an export header from written as %s", async (form) => {
+    const text = goldenText("retained.jsonl").replace('"from":11', `"from":${form}`);
+    expect(text).not.toEqual(goldenText("retained.jsonl"));
+    await expect(verifyExport([text], goldenOpts())).rejects.toThrow(
+      "`from` must be a non-negative integer",
+    );
+  });
+
+  it.each(written(5))("refuses a header previous_through_seq written as %s", async (form) => {
+    const text = goldenText("retained.jsonl").replace(
+      '"previous_through_seq":5',
+      `"previous_through_seq":${form}`,
+    );
+    await expect(verifyExport([text], goldenOpts())).rejects.toThrow("previous_through_seq");
+  });
+
+  it("still reads integers written as integers, and fractions in a record", async () => {
+    expect((await goldenCross("retained.jsonl", "shipped.jsonl")).ok).toBe(true);
+    // The last entry's record holds a fraction written with an exponent; its checkpoint goes.
+    const objs = (await makeExport()).filter((o) => !(o.type === "checkpoint" && o.seq === 6));
+    const last = objs.find((o) => o.type === "entry" && o.seq === 6) as Obj;
+    last.record = { ...last.record, ratio: 0.5 };
+    last.entry_hash = await entryHash(6, last.prev_hash as string, last.record);
+    const text = lines(objs).map((l) => l.replace('"ratio":0.5', '"ratio":5.0e-1'));
+    expect(text.some((l) => l.includes("5.0e-1"))).toBe(true);
+    const r = await verifyExport(text, { checkpointPublicKeys: jwks, allowUnsignedTail: true });
+    expect(r).toMatchObject({ ok: true, entries: 6, firstBadSeq: undefined });
+  });
+});
+
+describe("lastShippedSeq", () => {
+  it("handles more lines than a spread can pass as arguments", () => {
+    const n = 300_000;
+    const many: ShippedLine[] = Array.from({ length: n }, (_, i) => ({
+      line: i + 1,
+      checkpoint: { seq: (i * 7919) % n, head_hash: "", at: "", kid: "", signature: "" },
+      inconsistency: undefined,
+    }));
+    const seqs = many.map((s) => s.checkpoint.seq);
+    expect(() => Math.max(...seqs)).toThrow(RangeError);
+    expect(lastShippedSeq(many)).toBe(n - 1);
+    expect(lastShippedSeq([])).toBeUndefined();
   });
 });

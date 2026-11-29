@@ -4,32 +4,40 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
-use attenuo_audit::{CheckpointKeys, SqliteAudit, SqliteLeaseStore};
+use attenuo_audit::{SqliteAudit, SqliteLeaseStore};
 use attenuo_policy::{PolicyEngine, PolicyEngineBuilder};
-use attenuo_token::{Issuer, IssuerConfig, Verifier};
-use serde_json::Value;
+use attenuo_token::{Issuer, IssuerConfig};
 use sha2::Digest;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
-use crate::clientauth::{AssertionPolicy, Clients};
+use crate::clientauth::{ClientRules, SharedClients};
 use crate::config::{ActorAuth, Config, RootGrant};
 use crate::idp::IdpRegistry;
+use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::Metrics;
 
 /// Everything the handlers share.
 pub struct AppState {
-    /// Mints and exchanges tokens with the server's signing key.
-    pub issuer: Issuer,
-    /// Verifies delegation tokens against the current and retired issuer keys.
-    pub verifier: Verifier,
+    /// The issuer's keys in force: the signing key, the verifier of the current and retired
+    /// keys, the JWKS and the keys audit checkpoints are checked with. `POST /admin/keys/reload`
+    /// swaps them in whole; a request takes one snapshot ([`AppState::keys`]).
+    pub keys: SharedKeys,
+    /// Held by `POST /admin/keys/reload` from reading the files to the swap, so two reloads
+    /// cannot cross.
+    pub keys_reload: tokio::sync::Mutex<()>,
+    /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
+    /// stay keyed by it until a restart ([`crate::issuer_keys`]).
+    pub startup_kid: String,
+    /// What is keyed by the startup key and does not follow a key reload: `[token]
+    /// dpop_nonce` and the subject digests, each when it is on.
+    pub startup_key_uses: Vec<&'static str>,
     /// The decision pipeline the proxy and the AuthZEN endpoints share.
     pub pipeline: Arc<Pipeline>,
     /// The hash-chained audit log.
     pub audit: Arc<SqliteAudit>,
-    /// Public keys that may have signed audit checkpoints (the JWKS: current plus retired).
-    pub checkpoint_keys: CheckpointKeys,
     /// `[audit] checkpoint_interval_seconds`; zero means no timer.
     pub checkpoint_interval: std::time::Duration,
     /// The lease registry. It shares the audit log's SQLite file unless that is `:memory:`.
@@ -66,22 +74,36 @@ pub struct AppState {
     /// reloads cannot cross.
     pub operators_reload: tokio::sync::Mutex<()>,
     /// The config file the server was started with ([`Config::source_path`]), which
-    /// `POST /admin/operators/reload` re-reads; `None` when the config was not read from a
-    /// file.
+    /// `POST /admin/operators/reload` and `POST /admin/agents/reload` re-read; `None` when the
+    /// config was not read from a file.
     pub config_path: Option<PathBuf>,
+    /// Held by `POST /admin/agents/reload` from reading the file to the swap, so two reloads
+    /// cannot cross.
+    pub agents_reload: tokio::sync::Mutex<()>,
+    /// What the check of `[[agents]]` and `[[peps]]` reads from the rest of the config in
+    /// force: startup and `POST /admin/agents/reload` check the lists with it.
+    pub(crate) client_rules: ClientRules,
+    /// A digest of each section of the config in force but the reloadable lists, which
+    /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
+    pub(crate) config_sections: crate::config::SectionDigests,
     /// `[[root_grants]]`, the ceilings of root tokens.
     pub root_grants: Vec<RootGrant>,
     /// Trusted IdPs for hop-0 intake.
     pub idps: IdpRegistry,
-    /// Agents allowed to present IdP credentials (`[[agents]]`, validated, with their
-    /// `private_key_jwt` keys).
-    pub agents: Clients,
+    /// The agents allowed to authenticate at `POST /token` (`[[agents]]`) and the PEPs allowed
+    /// to send unsigned chains or see diagnostics at AuthZEN (`[[peps]]`), validated, with
+    /// their `private_key_jwt` keys. `POST /admin/agents/reload` swaps both at once; a request
+    /// takes one snapshot.
+    pub clients: SharedClients,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
     pub require_actor_auth: bool,
     /// `[token] actor_auth`.
     pub actor_auth: ActorAuth,
+    /// `[token] tls_client_certificate_bound_access_tokens`: bind tokens issued to agents that
+    /// authenticated with a TLS client certificate to it (`crate::cert_binding`).
+    pub cert_bound_tokens: bool,
     /// Issuers of actor tokens (`[[actor_trust]]`).
     pub actor_trust: ActorTrustRegistry,
     /// `[authzen] allow_unsigned_chain`.
@@ -90,14 +112,10 @@ pub struct AppState {
     pub authzen_max_batch: usize,
     /// `[authzen] diagnostics`.
     pub authzen_diagnostics: crate::config::AuthzenDiagnostics,
-    /// PEPs allowed to send unsigned chains (`[[peps]]`, validated, with their keys).
-    pub peps: Clients,
     /// `[server] public_url`.
     pub public_url: Option<String>,
     /// `[issuer] lease_interval_seconds`: lifetime of a lease after issuance or renewal.
     pub lease_interval: Duration,
-    /// Precomputed `/.well-known/jwks.json` body.
-    pub jwks: Value,
     /// The server's metrics, served on the `[metrics]` listener.
     pub metrics: Arc<Metrics>,
     /// One-time use of IdP credentials and of (parent token, actor) exchanges.
@@ -108,10 +126,18 @@ pub struct AppState {
     pub checkpoint_sink: Option<crate::sink::CheckpointSink>,
     /// `[audit.sink] fail_readiness`.
     pub sink_fails_readiness: bool,
+    /// `[audit.retention]`: whether the admin may prune the log, the age floor and the rows
+    /// of one delete batch (ADR-0015).
+    pub retention: crate::config::RetentionSection,
+    /// The last run of the automatic prune (`[audit.retention] prune = "auto"`), for
+    /// `GET /admin/audit/prune/plan`.
+    pub auto_prune: crate::auto_prune::AutoPruneStatus,
     /// `[approvals] client_id`: the `aud` of approval ID tokens, when set.
     pub approvals_client_id: Option<String>,
     /// `[approvals.notify]`: the approval notifier; `None` when unset.
     pub approval_notifier: Option<crate::notify::ApprovalNotifier>,
+    /// `[leases.notify]`: the revocation notifier; `None` when unset.
+    pub lease_notifier: Option<crate::notify::LeaseNotifier>,
     /// The time of every request check (token, lease and approval expiry, the embedded
     /// proxy's session TTL and record windows): the system clock, except in tests that step
     /// past a TTL with a [`attenuo_core::ManualClock`] ([`crate::build_with_clock`]).
@@ -121,6 +147,20 @@ pub struct AppState {
     pub trace: Option<Arc<crate::telemetry::ServerTrace>>,
     /// `[limits]`: the in-flight cap, the deadlines and the rate limits ([`crate::limits`]).
     pub(crate) limits: Arc<crate::limits::Limits>,
+    /// `[server.tls]`: the TLS configuration of the main listener, read at startup and swapped
+    /// by `POST /admin/tls/reload` ([`crate::tls`]); `None` for plain HTTP. [`crate::run`]
+    /// serves `[server] listen` with it.
+    pub(crate) main_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
+    /// when the section is absent. [`crate::run`] serves its listener, and every router
+    /// refuses the `Client-Cert` headers anywhere else.
+    pub(crate) forwarded: Option<crate::forwarded::Settings>,
+    /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
+    /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
+    /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
+    /// marker or accept a proof after that, and then joins the thread, so no write is under
+    /// way once the next server may open the file.
+    dpop_heartbeat: Option<crate::dpop::LivenessHeartbeat>,
     /// The single-writer fence on `<sqlite_path>.lock`, held for as long as the state lives
     /// (the OS releases it when the process exits); `None` for `:memory:`. Declared last, so
     /// it is released after the stores above.
@@ -155,7 +195,16 @@ impl AppState {
             tracing::warn!("{warning}");
         }
         config.server.check_public_url()?;
+        // Read once, here: a file that cannot be used stops the server before anything starts.
+        let main_tls = config
+            .server
+            .tls
+            .as_ref()
+            .map(crate::tls::ServerTls::load)
+            .transpose()?
+            .map(Arc::new);
         config.admin.check_listen(config.server.listen)?;
+        let forwarded = crate::forwarded::Settings::from_config(config)?;
         config
             .dev
             .check(config.admin.api_listen(config.server.listen))?;
@@ -176,24 +225,38 @@ impl AppState {
         config.proxy.upstream_timeouts()?;
         config.limits.check()?;
         config.audit.append_limits()?;
+        config.check_retention()?;
         config.token.check_dpop()?;
         config.token.check_client_assertion()?;
+        config
+            .token
+            .check_certificate_binding(config.server.takes_client_certificates())?;
         config.approvals.check()?;
+        if let Some(n) = &config.leases.notify {
+            n.validate()?;
+            if let Some(a) = &config.approvals.notify {
+                if let Some(warning) = crate::config::shared_notify_secret(a, n) {
+                    tracing::warn!("{warning}");
+                }
+            }
+        }
         let lease_maintenance = config.leases.maintenance()?;
         let user_window_retention = config.leases.user_window_retention()?;
         let issuer = load_issuer(config)?;
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`).
-        let dpop = Arc::new(
-            crate::dpop::Dpop::new(
-                config.token.dpop,
-                config.token.dpop_max_age_seconds,
-                config.token.dpop_replay_capacity,
-                config.server.public_url.clone(),
-            )
-            .with_nonce(config.token.dpop_nonce, issuer.private_key_pem().as_bytes()),
-        );
-        let verifier = issuer.verifier();
-        let jwks = crate::issuer_keys::jwks_from_keys(&issuer.trusted_public_keys())?;
+        let dpop = crate::dpop::Dpop::new(
+            config.token.dpop,
+            config.token.dpop_max_age_seconds,
+            config.token.dpop_replay_capacity,
+            config.server.public_url.clone(),
+        )
+        .with_future_skew(config.token.dpop_future_skew())
+        .with_nonce(config.token.dpop_nonce, issuer.private_key_pem().as_bytes());
+        let startup_kid = issuer.key_id();
+        let mut startup_key_uses = Vec::new();
+        if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
+            startup_key_uses.push("[token] dpop_nonce");
+        }
 
         let (engine, policies_sha256) = build_engine(config)?;
         if config
@@ -208,8 +271,10 @@ impl AppState {
         });
         let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
 
-        let checkpoint_keys = CheckpointKeys::from_jwks(&jwks)?;
         let metrics = Metrics::new();
+        if let Some(tls) = &main_tls {
+            metrics.tls_certificate_not_after(tls.current().not_after_unix());
+        }
         let metrics_for_limits = metrics.clone();
         let checkpoint_sink = match &config.audit.sink {
             Some(cfg) => {
@@ -225,12 +290,34 @@ impl AppState {
             }
             None => None,
         };
+        let signer = issuer.detached_signer();
+        let keys = SharedKeys::new(
+            IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
+        );
         let (audit, leases, store_fence) = open_storage(
             &config.audit,
-            issuer.detached_signer(),
+            signer,
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
         )?;
+        if let Some(sink) = &checkpoint_sink {
+            ship_unshipped_anchors(sink, &audit, clock.clone())?;
+        }
+        // `audit_prune_last_timestamp_seconds` starts from the newest prune in the file.
+        if let Some(t) = audit
+            .newest_anchor()?
+            .and_then(|a| OffsetDateTime::parse(&a.anchor.at, &Rfc3339).ok())
+        {
+            metrics.audit_pruned_at(u64::try_from(t.unix_timestamp()).unwrap_or(0));
+        }
+        // The DPoP restart fence, from the liveness marker in the same file; none in memory.
+        let (dpop, dpop_heartbeat) = if store_fence.is_some() {
+            let (dpop, heartbeat) = restart_fence(dpop, &leases, clock.clone())?;
+            (dpop, Some(heartbeat))
+        } else {
+            (dpop, None)
+        };
+        let dpop = Arc::new(dpop);
         // Single use of credentials, in the same file as the leases it guards (`crate::replay`).
         let replay =
             crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY);
@@ -243,10 +330,19 @@ impl AppState {
             )?),
             None => None,
         };
+        let lease_notifier = match &config.leases.notify {
+            Some(cfg) => Some(crate::notify::LeaseNotifier::start(
+                cfg,
+                metrics.clone(),
+                leases.clone(),
+                clock.clone(),
+            )?),
+            None => None,
+        };
         let mut pipeline = Pipeline::new(policy, leases.clone(), audit.clone())
             .with_metrics(metrics.clone())
             .with_approval_ttl(config.approvals.ttl())
-            .with_approval_verifier(verifier.clone());
+            .with_approval_verifier(keys.clone());
         let trace_settings = config.telemetry.resolve()?;
         let trace = trace_settings
             .as_ref()
@@ -254,8 +350,9 @@ impl AppState {
         if trace.is_some() || config.logging.redact_subjects {
             // Keyed like the DPoP nonces, by the issuer's private key (open question 5). The
             // log lines use the same digest as the exported span, so the two can be matched.
-            let digest =
-                crate::telemetry::SubjectDigest::derive(issuer.private_key_pem().as_bytes());
+            let digest = crate::telemetry::SubjectDigest::derive(
+                keys.snapshot().issuer.private_key_pem().as_bytes(),
+            );
             if config.logging.redact_subjects {
                 let d = digest.clone();
                 pipeline = pipeline
@@ -264,30 +361,13 @@ impl AppState {
             if trace.is_some() {
                 pipeline = pipeline.with_subject_digest(digest);
             }
+            startup_key_uses.push("subject digests ([telemetry], [logging] redact_subjects)");
         }
         if let Some(n) = &approval_notifier {
             pipeline = pipeline.with_approval_notifier(n.handle());
         }
         let pipeline = Arc::new(pipeline);
         let idps = IdpRegistry::from_config(&config.idps, &config.issuer.issuer)?;
-        let assertion_policy = AssertionPolicy::from_config(config);
-        let agents = Clients::agents(&config.agents, assertion_policy.clone())?;
-        let peps = Clients::peps(&config.peps, assertion_policy)?;
-        for idp in &config.idps {
-            for agent in agents
-                .iter()
-                .filter(|a| !idp.client_ids.contains_key(&a.id))
-            {
-                tracing::warn!(
-                    idp = ?idp.issuer,
-                    agent = ?agent.id,
-                    "[[idps]] client_ids has no entry for this agent: its ID tokens must carry \
-                     aud = `{0}` (the agent id). Set client_ids.{0} = \"<client id at the IdP>\" \
-                     to bind ID tokens to the agent explicitly (SR-37)",
-                    agent.id
-                );
-            }
-        }
         let actor_trust = ActorTrustRegistry::from_config(&config.actor_trust)?;
         let actor_auth = config.token.actor_auth;
         if actor_auth == ActorAuth::ActorToken && actor_trust.is_empty() {
@@ -295,11 +375,13 @@ impl AppState {
                 "[token] actor_auth = \"actor_token\" needs at least one [[actor_trust]] entry"
             );
         }
-        if actor_auth == ActorAuth::ActorToken && agents.iter().any(|a| a.has_keys()) {
-            tracing::warn!(
-                "[[agents]] entries have jwks but [token] actor_auth = \"actor_token\": client \
-                 assertions, like client secrets, are refused"
-            );
+        // `[[agents]]` and `[[peps]]`, with the check `POST /admin/agents/reload` makes too.
+        let client_rules = ClientRules::from_config(config);
+        let (clients, warnings) =
+            client_rules.check(&config.agents, &config.peps, clock.now_utc())?;
+        crate::client_crl::log_in_force(clients.crl_sets());
+        for warning in warnings {
+            tracing::warn!("{warning}");
         }
         if actor_auth == ActorAuth::Secret && !actor_trust.is_empty() {
             tracing::warn!(
@@ -313,28 +395,14 @@ impl AppState {
                  without authenticating it, so agent identity in policies and audit records is \
                  only asserted"
             );
-        } else if agents.is_empty() && actor_trust.is_empty() {
-            tracing::warn!(
-                "[[agents]] and [[actor_trust]] are empty and [token] require_actor_auth = \
-                 true: every token exchange will be rejected"
-            );
         }
         if config.authzen.allow_unsigned_chain {
-            if peps.is_empty() {
-                anyhow::bail!(
-                    "[authzen] allow_unsigned_chain = true needs at least one [[peps]] entry"
-                );
-            }
             tracing::warn!(
                 "[authzen] allow_unsigned_chain = true: authenticated [[peps]] may send \
                  delegation chains without the signed token"
             );
         }
-        if !idps.is_empty() && agents.is_empty() {
-            tracing::warn!(
-                "[[idps]] are configured but [[agents]] is empty; IdP intake rejects every request"
-            );
-        }
+        let config_sections = config.section_digests()?;
         if config.leases.retention_seconds > 0
             && config.leases.retention_seconds < config.issuer.default_ttl_seconds
         {
@@ -347,11 +415,12 @@ impl AppState {
         }
 
         Ok(Self {
-            issuer,
-            verifier,
+            keys,
+            keys_reload: tokio::sync::Mutex::new(()),
+            startup_kid,
+            startup_key_uses,
             pipeline,
             audit,
-            checkpoint_keys,
             checkpoint_interval: std::time::Duration::from_secs(
                 config.audit.checkpoint_interval_seconds,
             ),
@@ -367,36 +436,69 @@ impl AppState {
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
             operators_reload: tokio::sync::Mutex::new(()),
             config_path: config.source_path.clone(),
+            agents_reload: tokio::sync::Mutex::new(()),
+            client_rules,
+            config_sections,
             root_grants: config.root_grants.clone(),
             idps,
-            agents,
+            clients: SharedClients::new(clients),
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
             authzen_diagnostics: config.authzen.diagnostics,
             require_actor_auth: config.token.require_actor_auth,
             actor_auth,
+            cert_bound_tokens: config.token.tls_client_certificate_bound_access_tokens,
             actor_trust,
-            peps,
             public_url: config.server.public_url.clone(),
             lease_interval: lease_interval(config)?,
-            jwks,
             metrics,
             replay,
             dpop,
             checkpoint_sink,
             sink_fails_readiness: config.audit.sink.as_ref().is_some_and(|s| s.fail_readiness),
+            retention: config.audit.retention.clone(),
+            auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             approvals_client_id: config.approvals.client_id.clone(),
             approval_notifier,
+            lease_notifier,
             clock,
             trace,
             limits: Arc::new(crate::limits::Limits::new(
                 &config.limits,
                 metrics_for_limits,
             )),
+            main_tls,
+            forwarded,
+            dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
         })
+    }
+
+    /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,
+    /// "Restart fence"). For tests that move a [`attenuo_core::ManualClock`] past the marker;
+    /// the server itself never calls it, and no request writes the marker.
+    ///
+    /// # Errors
+    ///
+    /// When there is no marker (`:memory:`), the write fails, or the heartbeat has stopped.
+    pub fn beat_dpop_liveness(&self) -> Result<(), String> {
+        let beat = self
+            .dpop_heartbeat
+            .as_ref()
+            .ok_or_else(|| "no DPoP liveness marker (sqlite_path = \":memory:\")".to_owned())?;
+        beat.liveness()
+            .extend(self.clock.now_utc().unix_timestamp())
+    }
+
+    /// Until when the DPoP restart fence refuses proofs made now: the previous process's
+    /// liveness marker while the clock is at or before it, else `None`. `/readyz` is not ready
+    /// until then.
+    pub fn dpop_fenced_until(&self) -> Option<i64> {
+        self.dpop
+            .fence()
+            .filter(|&b| self.clock.now_utc().unix_timestamp() <= b)
     }
 
     /// The lock file of the single-writer fence this state holds (`<sqlite_path>.lock`);
@@ -419,6 +521,12 @@ impl AppState {
             // is dropped.
             while rx.changed().await.is_ok() {}
         }
+    }
+
+    /// The issuer's keys in force now. A request takes them once and uses them throughout, so
+    /// a key reload meanwhile does not split it between two sets.
+    pub fn keys(&self) -> Arc<IssuerKeys> {
+        self.keys.snapshot()
     }
 
     /// The current time by [`AppState::clock`].
@@ -498,8 +606,7 @@ fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
         Some(path) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
-            Issuer::from_pem(ic, &pem)
-                .with_context(|| format!("parsing issuer key {}", path.display()))?
+            crate::issuer_keys::signing_key(ic, path, &pem)?
         }
         Some(path) => {
             let issuer = Issuer::generate(ic);
@@ -518,6 +625,7 @@ fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
     for path in &config.issuer.previous_key_paths {
         let pem = std::fs::read_to_string(path)
             .with_context(|| format!("reading previous issuer key {}", path.display()))?;
+        crate::issuer_keys::previous_key_id(path, &pem)?;
         issuer
             .trust_previous_key(&pem)
             .with_context(|| format!("parsing previous issuer key {}", path.display()))?;
@@ -650,6 +758,106 @@ fn warn_if_same_mount(sink_path: &Path, sqlite_path: &str) {
     let _ = (sink_path, sqlite_path);
 }
 
+/// Read the previous process's DPoP liveness marker, write this one's, and start the thread
+/// that keeps it ahead of the clock (`crate::dpop`, "Restart fence"). The marker is read before
+/// the first write, which may replace it. A failed first write stops the start-up.
+fn restart_fence(
+    dpop: crate::dpop::Dpop,
+    leases: &Arc<SqliteLeaseStore>,
+    clock: Arc<dyn attenuo_core::Clock>,
+) -> anyhow::Result<(crate::dpop::Dpop, crate::dpop::LivenessHeartbeat)> {
+    use crate::dpop::{
+        Liveness, LivenessHeartbeat, LIVENESS_HEARTBEAT_SECONDS, LIVENESS_LEAD_SECONDS,
+    };
+    let previous = leases
+        .dpop_max_iat()
+        .context("reading the DPoP liveness marker")?;
+    let store = Arc::downgrade(leases);
+    let write: crate::dpop::MarkerWrite = Box::new(move |until| {
+        let store = store
+            .upgrade()
+            .ok_or_else(|| "the lease store is closed".to_owned())?;
+        store.extend_dpop_max_iat(until).map_err(|e| e.to_string())
+    });
+    let now = clock.now_utc().unix_timestamp();
+    let skew = dpop.future_skew_seconds();
+    let liveness = Arc::new(
+        Liveness::start(write, skew, now)
+            .map_err(|e| anyhow::anyhow!("writing the DPoP liveness marker: {e}"))?,
+    );
+    if let Some(marker) = previous {
+        let refused_for = marker.saturating_add(1).saturating_sub(now);
+        // A marker no running server would have written: the clock was stepped back, or was
+        // ahead when the marker was written (a VM resumed with a wrong clock, say).
+        let normal = LIVENESS_LEAD_SECONDS
+            .saturating_add(i64::try_from(skew).unwrap_or(i64::MAX))
+            .saturating_add(60);
+        if refused_for > normal {
+            tracing::error!(
+                marker,
+                seconds = refused_for,
+                "the DPoP liveness marker in this database is far ahead of the clock: every \
+                 DPoP proof is refused (invalid_dpop_proof) until the clock passes it. If the \
+                 clock is right now, stop the server, delete the marker (sqlite3 <sqlite_path> \
+                 \"DELETE FROM audit_meta WHERE key = 'dpop_max_iat'\") and start again; that \
+                 start is then not fenced"
+            );
+        } else if refused_for > 0 {
+            tracing::warn!(
+                marker,
+                seconds = refused_for,
+                "a server used this database moments ago: DPoP proofs with iat at or before \
+                 `marker` are refused with invalid_dpop_proof (the restart fence), for about \
+                 `seconds` more; /readyz answers 503 until then"
+            );
+        }
+    }
+    let period = std::time::Duration::from_secs(LIVENESS_HEARTBEAT_SECONDS.unsigned_abs());
+    let heartbeat = LivenessHeartbeat::spawn(liveness.clone(), clock, period)
+        .context("starting the DPoP liveness thread")?;
+    Ok((dpop.with_restart_fence(previous, liveness), heartbeat))
+}
+
+/// Record each anchor `[audit.sink]` delivers (`shipped_at`, ADR-0015), and queue again every
+/// anchor not delivered yet: one queued before a restart, or before the sink was set. Weak, so
+/// the sink's thread does not keep the store alive.
+fn ship_unshipped_anchors(
+    sink: &crate::sink::CheckpointSink,
+    audit: &Arc<SqliteAudit>,
+    clock: Arc<dyn attenuo_core::Clock>,
+) -> anyhow::Result<()> {
+    let weak = Arc::downgrade(audit);
+    sink.on_anchor_delivered(move |a| {
+        let Some(audit) = weak.upgrade() else { return };
+        if let Err(e) = audit.mark_anchor_shipped(a.through_seq, clock.now_utc()) {
+            // The anchor is queued again at the next start; a second copy is harmless.
+            tracing::error!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
+        }
+    });
+    let unshipped = audit
+        .unshipped_anchors()
+        .context("reading the prune anchors not yet shipped")?;
+    let handle = sink.handle();
+    for a in &unshipped {
+        handle.push_anchor(&a.anchor);
+    }
+    if !unshipped.is_empty() {
+        tracing::warn!(
+            anchors = unshipped.len(),
+            "[audit.sink] queued again the prune anchors it had not delivered before the restart"
+        );
+    }
+    Ok(())
+}
+
+/// Report the database's size on the metrics (`audit_db_size_bytes`, `audit_db_free_bytes`),
+/// read at each scrape only when the store's reader is free, so a scrape never waits. Weak,
+/// as for the WAL source.
+fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
+    let weak = Arc::downgrade(audit);
+    metrics.set_db_size_source(move || weak.upgrade().and_then(|a| a.try_db_size().ok().flatten()));
+}
+
 fn open_storage(
     cfg: &crate::config::AuditSection,
     signer: attenuo_token::DetachedSigner,
@@ -662,6 +870,13 @@ fn open_storage(
 )> {
     let (append_queue, append_timeout) = cfg.append_limits()?;
     let wal_metrics = Arc::clone(&metrics);
+    // A prune's anchor, after its commit, between the two checkpoints of the prune.
+    let anchor_sink = sink.clone();
+    let ship_anchor = move |a: &attenuo_audit::Anchor| {
+        if let Some(sink) = &anchor_sink {
+            sink.push_anchor(a);
+        }
+    };
     // Runs after the commit that wrote the checkpoint was synced (SR-50); the sink only queues.
     let count = move |cp: &attenuo_audit::Checkpoint| {
         metrics.audit_checkpoint();
@@ -677,9 +892,11 @@ fn open_storage(
             SqliteAudit::open_in_memory()?
                 .with_append_limits(append_queue, append_timeout)
                 .with_checkpointing(signer, cfg.checkpoint_every)
-                .with_checkpoint_hook(count),
+                .with_checkpoint_hook(count)
+                .with_anchor_hook(ship_anchor),
         );
         watch_append_shedding(&wal_metrics, &audit);
+        watch_db_size(&wal_metrics, &audit);
         return Ok((audit, Arc::new(SqliteLeaseStore::open_in_memory()?), None));
     }
     let p = Path::new(path);
@@ -709,6 +926,7 @@ fn open_storage(
             .with_append_limits(append_queue, append_timeout)
             .with_checkpointing(signer, cfg.checkpoint_every)
             .with_checkpoint_hook(count)
+            .with_anchor_hook(ship_anchor)
             .with_wal_checkpoints(wal_interval)
             .with_context(|| format!("starting the WAL checkpointer for {path}"))?,
     );
@@ -717,6 +935,7 @@ fn open_storage(
     let weak = Arc::downgrade(&audit);
     wal_metrics.set_wal_source(move || weak.upgrade().and_then(|a| a.wal_stats()));
     watch_append_shedding(&wal_metrics, &audit);
+    watch_db_size(&wal_metrics, &audit);
     let mut leases = SqliteLeaseStore::open_with(p, cfg.durability)
         .with_context(|| format!("opening lease store {path}"))?;
     if !wal_interval.is_zero() {
@@ -932,7 +1151,7 @@ mod tests {
             LeaseId::new("l1"),
         )
         .unwrap();
-        let send = |amount: Value| {
+        let send = |amount: serde_json::Value| {
             let call = ToolCall::new(
                 "banking",
                 "send_money",
@@ -1262,7 +1481,10 @@ mod tests {
         cfg.issuer.private_key_pem_path = Some(dir.path().join("k/issuer.pem"));
         let a = AppState::from_config(&cfg).unwrap();
         let b = AppState::from_config(&cfg).unwrap();
-        assert_eq!(a.issuer.public_key_pem(), b.issuer.public_key_pem());
+        assert_eq!(
+            a.keys().issuer.public_key_pem(),
+            b.keys().issuer.public_key_pem()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

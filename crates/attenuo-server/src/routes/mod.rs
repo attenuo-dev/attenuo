@@ -5,10 +5,13 @@ pub mod approvals;
 pub mod authzen;
 pub mod dev_root;
 pub mod extract;
+pub mod keys;
 pub mod ops;
 pub mod page;
 pub mod policies;
 pub mod renew;
+pub mod retention;
+pub mod tls_reload;
 pub mod token;
 pub mod wellknown;
 
@@ -20,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::cert_binding::Binding;
 use crate::error::{ApiError, REASON_INVALID_TOKEN};
 use crate::metrics::TokenKind;
 use crate::operators::AdminIdentity;
@@ -66,21 +70,22 @@ pub(crate) fn no_store(headers: &mut HeaderMap) {
 
 /// Register the lease of a token this server just minted, bind it to the token's chain, and
 /// record the chain's originating user (`LeaseRegistry::record_subject`) so the lease can be
-/// revoked by user.
+/// revoked by user. `verifier` is that of the keys the token was signed with (the request's
+/// snapshot, [`AppState::keys`]), so a key reload meanwhile cannot make it fail.
 ///
 /// The lease expiry is [`AppState::initial_lease_expiry`]. The binding is the digest of the
 /// chain exactly as the signed token carries it (`LeaseRegistry::bind`), so an AuthZEN body chain
 /// can later be matched against what was issued (SR-08).
 pub(crate) fn register_issued(
     state: &AppState,
+    verifier: &attenuo_token::Verifier,
     token: &str,
     lease: &LeaseId,
     parent: Option<&LeaseId>,
     token_exp: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    let chain = state
-        .verifier
+    let chain = verifier
         .verify(token, now)
         .map_err(|e| ApiError::internal(format!("cannot re-verify an issued token: {e}")))?
         .chain;
@@ -158,8 +163,27 @@ pub(crate) fn audit_admin(
     arguments: Value,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
+    let record = admin_record(actor, tool, decision, reason, leases, arguments, now);
+    let id = record.id;
+    state
+        .metrics
+        .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))?;
+    Ok(id)
+}
+
+/// The record [`audit_admin`] appends, built without appending it: the prune of the audit log
+/// writes its record inside its own transaction (`POST /admin/audit/prune`).
+pub(crate) fn admin_record(
+    actor: &AdminIdentity,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> DecisionRecord {
     let call = ToolCall::new(AUDIT_SERVER, tool, arguments);
-    let record = DecisionRecord {
+    DecisionRecord {
         id: uuid::Uuid::new_v4(),
         at: now,
         kind: if tool == "admin.lease.revoke" {
@@ -181,18 +205,16 @@ pub(crate) fn audit_admin(
         session_id: None,
         policy_ids: Vec::new(),
         dpop_bound: false,
+        cert_bound: false,
         decision_id: None,
         result: None,
         labels: None,
         approval: None,
         budget: None,
         usage: None,
-    };
-    let id = record.id;
-    state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))?;
-    Ok(id)
+        search: None,
+        id_jag_ceiling: None,
+    }
 }
 
 /// Record a token issuance in the audit log.
@@ -201,28 +223,39 @@ pub(crate) fn audit_admin(
 /// reason `token_issued`, server `attenuo` and tool `token.exchange` (or `token.root` for a
 /// dev root mint). The chain is the *new* chain, so the record names the new hop's agent and
 /// lease; the arguments (actor, requested capabilities) are stored as a digest like any call.
-/// `dpop_bound` records whether the new token is bound to a key (SR-24).
+/// `binding` records whether the new token is bound to a key (`dpop_bound`, SR-24) or to a
+/// TLS client certificate (`cert_bound`, RFC 8705 §3).
 pub(crate) fn audit_issuance(
     state: &AppState,
     tool: &str,
     chain: &DelegationChain,
     arguments: Value,
-    dpop_bound: bool,
+    binding: Binding,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
-    let id = audit_event(
-        state,
-        if tool == "token.root" {
-            RecordKind::RootToken
-        } else {
-            RecordKind::Exchange
-        },
-        tool,
-        chain,
-        arguments,
-        dpop_bound,
-        now,
-    )?;
+    audit_issuance_with(state, tool, chain, arguments, binding, None, now)
+}
+
+/// [`audit_issuance`], with the record's `id_jag_ceiling` member for a root token minted
+/// under `[idps.id_jag_ceiling]` (SR-126). `None` gives exactly the record of
+/// [`audit_issuance`].
+pub(crate) fn audit_issuance_with(
+    state: &AppState,
+    tool: &str,
+    chain: &DelegationChain,
+    arguments: Value,
+    binding: Binding,
+    ceiling: Option<attenuo_core::CeilingInfo>,
+    now: OffsetDateTime,
+) -> Result<uuid::Uuid, ApiError> {
+    let kind = if tool == "token.root" {
+        RecordKind::RootToken
+    } else {
+        RecordKind::Exchange
+    };
+    let mut record = event_record(kind, tool, chain, arguments, binding, now);
+    record.id_jag_ceiling = ceiling;
+    let id = append_audit(state, record)?;
     state.metrics.token_issued(if tool == "token.root" {
         TokenKind::Root
     } else {
@@ -233,23 +266,48 @@ pub(crate) fn audit_issuance(
 
 /// Record a server-performed event (issuance, lease renewal) as an `allow` decision record
 /// (reason `token_issued`, or `lease_renewed` for a renewal), server `attenuo` and `tool` naming the event, and the record's
-/// `dpop_bound` flag.
+/// `dpop_bound` and `cert_bound` flags.
 pub(crate) fn audit_event(
     state: &AppState,
     kind: RecordKind,
     tool: &str,
     chain: &DelegationChain,
     arguments: Value,
-    dpop_bound: bool,
+    binding: Binding,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
+    append_audit(
+        state,
+        event_record(kind, tool, chain, arguments, binding, now),
+    )
+}
+
+/// The record [`audit_event`] appends.
+fn event_record(
+    kind: RecordKind,
+    tool: &str,
+    chain: &DelegationChain,
+    arguments: Value,
+    binding: Binding,
+    now: OffsetDateTime,
+) -> DecisionRecord {
     let reason = match kind {
         RecordKind::LeaseRenew => REASON_LEASE_RENEWED,
         _ => REASON_TOKEN_ISSUED,
     };
-    let call = ToolCall::new(AUDIT_SERVER, tool, arguments).with_dpop_bound(dpop_bound);
-    let record =
-        DecisionRecord::new(now, Decision::Allow, reason, chain, &call, Vec::new()).with_kind(kind);
+    let call = ToolCall::new(AUDIT_SERVER, tool, arguments)
+        .with_dpop_bound(binding.dpop())
+        .with_cert_bound(binding.cert());
+    DecisionRecord::new(now, Decision::Allow, reason, chain, &call, Vec::new()).with_kind(kind)
+}
+
+/// Append `record` to the audit log, timed (`audit_append_seconds`), and count a failure
+/// (`audit_append_errors_total`). A failure is the caller's error: the action it records
+/// must not happen, or be answered, without its record (fail closed).
+pub(crate) fn append_audit(
+    state: &AppState,
+    record: DecisionRecord,
+) -> Result<uuid::Uuid, ApiError> {
     let id = record.id;
     if let Err(e) = state
         .metrics

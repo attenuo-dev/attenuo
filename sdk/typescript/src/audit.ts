@@ -11,7 +11,18 @@
  * (`[audit.sink]`), the Rust `cross_check` (`attenuo audit verify --file --checkpoints`) rule for
  * rule: a checkpoint signed again after it was shipped, one deleted from the export, two
  * different shipped copies for one seq, and a shipped copy that does not verify are reported
- * with the same `seq` and reason in both.
+ * with the same `seq` and reason in both. The same file holds the signed anchors of the prunes
+ * (`attenuo-shipped-anchor-v1`), and `crossCheck` checks them as the Rust `cross_check_anchors`
+ * does, into the report's `anchors`: each must verify, the anchor of the boundary right before
+ * the export's start must be the one in its header, and an anchor that says entries the export
+ * still holds were pruned means the log was rewound. The report's `ok` covers both checks.
+ *
+ * An export taken after a prune starts at the first retained entry, and its header carries the
+ * prune's signed `anchor`. `verifyExport` checks the anchor's signature, that the file starts
+ * right after it, and the prune record when it is in the file, then reports `fromAnchor` and
+ * `prunedThrough`, as the Rust check does. `verifyExports` verifies several files, oldest first
+ * (the archives of the prunes, then the retained export), and checks that they link into one
+ * log, as `attenuo audit verify --file a --file b` does.
  *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
  * an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
@@ -23,7 +34,13 @@
  */
 
 import { AttenuoError } from "./errors.js";
-import { canonicalize, parseJson, type JsonValue } from "./jcs.js";
+import {
+  canonicalize,
+  parseJson,
+  parseJsonValues,
+  type FractionMarks,
+  type JsonValue,
+} from "./jcs.js";
 import { b64urlDecode } from "./token.js";
 
 /** First element of the array the entry hash covers. */
@@ -34,7 +51,16 @@ export const GENESIS_HASH = "0".repeat(64);
 export const EXPORT_FORMAT = "attenuo-audit-export-v2";
 /** Value of a shipped checkpoint's `format` member. */
 export const SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1";
+/** The tool of a prune's own audit record. */
+export const PRUNE_TOOL = "admin.audit.prune";
+/**
+ * Value of a shipped anchor's `format` member: the envelope of a prune's signed anchor, which the
+ * sink ships with the checkpoints (ADR-0015). `parseShipped` skips these lines and
+ * `parseShippedAnchors` reads them.
+ */
+export const SHIPPED_ANCHOR_FORMAT = "attenuo-shipped-anchor-v1";
 const CHECKPOINT_CONTEXT = "attenuo-checkpoint-v1";
+const ANCHOR_CONTEXT = "attenuo-audit-anchor-v1";
 
 /** The input is not an audit export this version can verify. */
 export class ExportError extends AttenuoError {}
@@ -42,6 +68,41 @@ export class ExportError extends AttenuoError {}
 export interface BadCheckpoint {
   seq: number;
   reason: string;
+}
+
+/** A prune anchor that failed verification. */
+export interface BadAnchor {
+  /** The `through_seq` the anchor claims. */
+  throughSeq: number;
+  reason: string;
+}
+
+/** Why two files given in a row to `verifyExports` do not form one log. */
+export interface LinkProblem {
+  /** Index of the earlier file, from 0, in the order given. */
+  earlier: number;
+  /** Index of the later file (`earlier + 1`). */
+  later: number;
+  reason: string;
+}
+
+/** The verdict of `verifyExports`. */
+export interface ExportsReport {
+  /** Every file verifies and every pair of neighbours links. */
+  ok: boolean;
+  /** Each file's own report, in the order given. */
+  files: ExportReport[];
+  /** Each pair of neighbouring files that does not link. */
+  links: LinkProblem[];
+  /** The first file starts at seq 1 with the genesis `prev_hash`. */
+  fromGenesis: boolean;
+  /**
+   * The first file starts right after the valid prune anchor in its header: the archives of the
+   * earlier prunes are not among the files.
+   */
+  fromAnchor: boolean;
+  /** The first file's anchor `through_seq` when `fromAnchor` is set. */
+  prunedThrough: number | undefined;
 }
 
 /** The verdict on an export (the fields of the Rust `ExportReport`). */
@@ -70,6 +131,18 @@ export interface ExportReport {
   outsideRange: number;
   /** Failed only because of an unsigned tail that `allowUnsignedTail` did not accept. */
   unsignedTailRejected: boolean;
+  /**
+   * The header carries a prune anchor whose signature verifies, and the file starts right after
+   * it (its first entry is `through_seq + 1` with `prev_hash` equal to `through_hash`): the
+   * entries before were pruned through the server.
+   */
+  fromAnchor: boolean;
+  /** The anchor's `through_seq` when the walk started from a valid header anchor. */
+  prunedThrough: number | undefined;
+  /** Anchors in the header (0 or 1). */
+  anchors: number;
+  /** The header's anchor, when it does not verify or does not fit the file. */
+  badAnchors: BadAnchor[];
 }
 
 /** One parsed line of a shipped-checkpoint file. */
@@ -99,7 +172,64 @@ export interface ShippedMismatch {
   reason: string;
 }
 
-/** The verdict of `crossCheck` (the fields of the Rust `CrossCheckReport`). */
+/** The nine members of a signed prune anchor (a missing optional member is `null`). */
+export interface AnchorFields {
+  through_seq: number;
+  through_hash: string;
+  prune_seq: number;
+  prune_entry_hash: string;
+  previous_through_seq: number | null;
+  archive_sha256: string | null;
+  at: string;
+  kid: string;
+  signature: string;
+}
+
+/** One shipped prune anchor (`attenuo-shipped-anchor-v1`) of a shipped file. */
+export interface ShippedAnchor {
+  /** 1-based line number in the file. */
+  line: number;
+  /** The signed anchor. */
+  anchor: AnchorFields;
+  /** The envelope's `format`, `kid`, `signature` and `anchor_sha256`, as shipped. */
+  format: string;
+  kid: string;
+  signature: string;
+  anchorSha256: string;
+  /** `[server] public_url` of the server that signed it, when set. */
+  publicUrl: string | undefined;
+}
+
+/** The shipped-anchor part of `crossCheck` (the fields of the Rust `AnchorCheckReport`). */
+export interface AnchorCheckReport {
+  /** Anchor lines in the shipped file. */
+  shipped: number;
+  /**
+   * Shipped anchors whose prune record lies at or before the export's end: the export was taken
+   * after that prune, so it must account for it (checked).
+   */
+  checked: number;
+  /** Of those, the ones the export accounts for. */
+  matched: number;
+  /**
+   * Shipped anchors whose prune record is past the export's end (an archive, or an export taken
+   * before that prune): not checked.
+   */
+  beyondRange: number;
+  /**
+   * Each shipped anchor the export does not account for, or that is unusable; `seq` is the
+   * anchor's `through_seq`. Also the header's own anchor (`line` 0) when the shipped file does
+   * not hold it.
+   */
+  mismatches: ShippedMismatch[];
+  /** No mismatches. */
+  ok: boolean;
+}
+
+/**
+ * The verdict of `crossCheck` (the fields of the Rust `CrossCheckReport`, and the shipped anchors
+ * in `anchors`).
+ */
 export interface CrossCheckReport {
   /** Lines in the shipped file. */
   shipped: number;
@@ -116,8 +246,15 @@ export interface CrossCheckReport {
   lastShippedSeq: number | undefined;
   /** In the order of the shipped file; the first is the first offending seq. */
   mismatches: ShippedMismatch[];
-  /** No mismatches. */
+  /** No mismatches here and none in `anchors`. */
   ok: boolean;
+  /**
+   * Shipped checkpoints before the export's range: not checked against its entries. The one at
+   * the header anchor's `through_seq` is checked against the anchor.
+   */
+  belowRange: number;
+  /** The shipped prune anchors of the same file, checked against the export. */
+  anchors: AnchorCheckReport;
 }
 
 /** An export to verify. */
@@ -157,6 +294,22 @@ interface Checkpoint extends Obj {
   kid: string;
   signature: string;
 }
+interface Anchor extends Obj {
+  through_seq: number;
+  through_hash: string;
+  prune_seq: number;
+  prune_entry_hash: string;
+  previous_through_seq: number | null;
+  archive_sha256: string | null;
+  at: string;
+  kid: string;
+  signature: string;
+}
+interface Parsed {
+  header: Obj;
+  entries: Entry[];
+  checkpoints: Checkpoint[];
+}
 
 const enc = new TextEncoder();
 
@@ -183,7 +336,114 @@ export async function verifyExport(
   opts: VerifyExportOptions,
 ): Promise<ExportReport> {
   const keys = loadKeys(opts.checkpointPublicKeys);
-  const { header, entries, checkpoints: cps } = parse(await readText(source));
+  return verifyParsed(parse(await readText(source)), keys, opts.allowUnsignedTail === true);
+}
+
+/**
+ * Verify several exports, oldest first, as one log: `attenuo audit verify --file a --file b`.
+ * Each file is verified strictly on its own (`allowUnsignedTail` applies to the last file
+ * only), then each file and the next must link: both hold entries, the seqs are contiguous, the
+ * later file's first `prev_hash` is the earlier file's last entry hash, the earlier file has a
+ * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
+ * present, names the earlier file's end. `fromGenesis` and `fromAnchor` say where the set
+ * starts: neither is set when the first file starts at a later seq without an anchor, so
+ * entries before it are not covered.
+ *
+ * Throws `ExportError` for an empty list, and for a bare string or `Uint8Array` (pass an array
+ * of sources).
+ */
+export async function verifyExports(
+  sources: Iterable<ExportSource>,
+  opts: VerifyExportOptions,
+): Promise<ExportsReport> {
+  const given: unknown = sources;
+  if (
+    typeof given === "string" ||
+    given instanceof Uint8Array ||
+    typeof given !== "object" ||
+    given === null ||
+    !(Symbol.iterator in given)
+  ) {
+    throw new ExportError("verifyExports takes an array of exports, not one export");
+  }
+  const list = [...sources];
+  if (list.length === 0) throw new ExportError("verifyExports needs at least one export");
+  const keys = loadKeys(opts.checkpointPublicKeys);
+  const parsed: Parsed[] = [];
+  for (const src of list) parsed.push(parse(await readText(src)));
+  const files: ExportReport[] = [];
+  for (const [i, p] of parsed.entries()) {
+    files.push(
+      await verifyParsed(p, keys, opts.allowUnsignedTail === true && i === parsed.length - 1),
+    );
+  }
+  const links = linkProblems(parsed);
+  const first = files[0] as ExportReport;
+  return {
+    ok: files.every((f) => f.ok) && links.length === 0,
+    files,
+    links,
+    fromGenesis: first.fromGenesis,
+    fromAnchor: first.fromAnchor,
+    prunedThrough: first.prunedThrough,
+  };
+}
+
+function linkProblems(parsed: Parsed[]): LinkProblem[] {
+  const out: LinkProblem[] = [];
+  for (let i = 0; i + 1 < parsed.length; i++) {
+    const a = parsed[i] as Parsed;
+    const b = parsed[i + 1] as Parsed;
+    const fail = (reason: string): void => {
+      out.push({ earlier: i, later: i + 1, reason });
+    };
+    const last = a.entries[a.entries.length - 1];
+    const first = b.entries[0];
+    if (last === undefined || first === undefined) {
+      fail(
+        last === undefined
+          ? "the earlier file holds no entries"
+          : "the later file holds no entries",
+      );
+      continue;
+    }
+    if (last.seq + 1 !== first.seq) {
+      fail(
+        `the seqs are not contiguous: the earlier file ends at seq ${last.seq}, the later one ` +
+          `starts at seq ${first.seq}`,
+      );
+    } else if (first.prev_hash !== last.entry_hash) {
+      fail(
+        `the later file's first entry (seq ${first.seq}) does not link to the earlier file's ` +
+          `last (its prev_hash is not the entry hash at seq ${last.seq})`,
+      );
+    }
+    const cp = a.checkpoints.find((c) => c.seq === last.seq);
+    if (cp === undefined) {
+      fail(`the earlier file does not end at a checkpoint: none at its last seq ${last.seq}`);
+    } else if (cp.head_hash !== last.entry_hash) {
+      fail(
+        `the earlier file's checkpoint at its last seq ${last.seq} names another hash than ` +
+          "its entry",
+      );
+    }
+    const an = b.header.anchor as Anchor | undefined | null;
+    if (an && (an.through_seq !== last.seq || an.through_hash !== last.entry_hash)) {
+      fail(
+        `the later file's header anchor is through seq ${an.through_seq}, not the earlier ` +
+          `file's end at seq ${last.seq} and its hash`,
+      );
+    }
+  }
+  return out;
+}
+
+async function verifyParsed(
+  parsed: Parsed,
+  keys: Map<string, Uint8Array>,
+  allowUnsignedTail: boolean,
+): Promise<ExportReport> {
+  const { header, entries, checkpoints: cps } = parsed;
   const from = header.from as number;
   const to = header.to as number;
 
@@ -192,7 +452,29 @@ export async function verifyExport(
   const firstSeq = first?.seq;
   const lastSeq = lastEntry?.seq;
   const fromGenesis = firstSeq === 1 && first?.prev_hash === GENESIS_HASH;
-  const anchored = firstSeq === 1;
+  // An anchor in the header: checked here, and the walk starts where it says.
+  const anchor = (header.anchor ?? undefined) as Anchor | undefined;
+  const badAnchors: BadAnchor[] = [];
+  if (anchor !== undefined) {
+    let reason = await verifyAnchor(anchor, keys);
+    if (reason === undefined && anchor.through_seq + 1 !== from) {
+      reason =
+        `the header's anchor is through seq ${anchor.through_seq}, but the export starts at ` +
+        `${from}`;
+    }
+    if (reason === undefined) {
+      const rec = entries.find((e) => e.seq === anchor.prune_seq);
+      if (rec !== undefined) reason = await checkPruneRecord(anchor, rec);
+    }
+    if (reason !== undefined) badAnchors.push({ throughSeq: anchor.through_seq, reason });
+  }
+  const startAnchor = badAnchors.length === 0 ? anchor : undefined;
+  const genesis = startAnchor === undefined && firstSeq === 1;
+  const fromAnchor =
+    startAnchor !== undefined &&
+    first !== undefined &&
+    first.seq === startAnchor.through_seq + 1 &&
+    first.prev_hash === startAnchor.through_hash;
   const lo = firstSeq ?? 0;
   const hi = lastSeq ?? 0;
   const inside = cps.filter((c) => c.seq >= lo && c.seq <= hi);
@@ -204,11 +486,11 @@ export async function verifyExport(
   let okCount = 0;
   let lastOk: number | undefined;
   let firstBad: number | undefined;
-  let expectedSeq = 1;
-  let expectedPrev = GENESIS_HASH;
+  let expectedSeq = startAnchor === undefined ? 1 : startAnchor.through_seq + 1;
+  let expectedPrev = startAnchor === undefined ? GENESIS_HASH : startAnchor.through_hash;
   for (const [i, e] of entries.entries()) {
     count++;
-    if (i === 0 && !anchored) {
+    if (i === 0 && !genesis && startAnchor === undefined) {
       expectedSeq = e.seq;
       expectedPrev = e.prev_hash;
     }
@@ -234,7 +516,7 @@ export async function verifyExport(
       bad.push({ seq: cp.seq, reason });
       continue;
     }
-    const actual = cp.seq === 0 ? (anchored ? GENESIS_HASH : undefined) : okHashes.get(cp.seq);
+    const actual = cp.seq === 0 ? (genesis ? GENESIS_HASH : undefined) : okHashes.get(cp.seq);
     if (actual !== undefined && actual === cp.head_hash) {
       lastSigned = lastSigned === undefined ? cp.seq : Math.max(lastSigned, cp.seq);
     } else if (actual !== undefined) {
@@ -263,9 +545,14 @@ export async function verifyExport(
       ? firstSeq !== from || lastSeq < to
       : to >= from && to > 0;
   const outsideRange = entries.filter((e) => e.seq < from || e.seq > to).length;
-  const unsignedTailRejected = unsignedTail > 0 && !opts.allowUnsignedTail;
+  const unsignedTailRejected = unsignedTail > 0 && !allowUnsignedTail;
   const ok =
-    chainOk && bad.length === 0 && !truncated && outsideRange === 0 && !unsignedTailRejected;
+    chainOk &&
+    bad.length === 0 &&
+    badAnchors.length === 0 &&
+    !truncated &&
+    outsideRange === 0 &&
+    !unsignedTailRejected;
   return {
     ok,
     entries: count,
@@ -280,6 +567,10 @@ export async function verifyExport(
     truncated,
     outsideRange,
     unsignedTailRejected,
+    fromAnchor,
+    prunedThrough: startAnchor?.through_seq,
+    anchors: anchor === undefined ? 0 : 1,
+    badAnchors,
   };
 }
 
@@ -297,45 +588,144 @@ const sameCheckpoint = (a: CheckpointFields, b: CheckpointFields): boolean =>
  *
  * A line is the sink's envelope (`format`, `checkpoint`, `kid`, `signature`,
  * `checkpoint_sha256`) or a bare checkpoint (an export's `checkpoint` line, or
- * `GET /admin/audit/checkpoint` saved by an operator's own job). Blank lines are skipped;
- * anything else throws `ExportError`. An envelope that disagrees with its own checkpoint is not
- * an error here: the line carries `inconsistency` and `crossCheck` reports it.
+ * `GET /admin/audit/checkpoint` saved by an operator's own job). Blank lines are skipped, and
+ * so are values that have an `anchor` member and the format `attenuo-shipped-anchor-v1` (the
+ * signed anchor of a prune, which the sink ships with the checkpoints; `parseShippedAnchors`
+ * reads them). Anything else throws `ExportError`. An envelope that disagrees with its own
+ * checkpoint is not an error here: the line carries `inconsistency` and `crossCheck` reports it.
+ * A checkpoint envelope relabelled with the anchor format is such a disagreement.
  */
 export async function parseShipped(source: ExportSource): Promise<ShippedLine[]> {
+  return shippedLines(await readText(source));
+}
+
+async function shippedLines(text: string): Promise<ShippedLine[]> {
   const out: ShippedLine[] = [];
-  for (const [n, raw] of (await readText(source)).split("\n").entries()) {
+  for (const [n, raw] of text.split("\n").entries()) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (line.trim() === "") continue;
+    if (isBlank(line)) continue;
     const where = `shipped checkpoints, line ${n + 1}`;
-    const obj = parseLine(line, where);
-    if (!isObj(obj)) throw new ExportError(`${where}: not a JSON object`);
-    if ("checkpoint" in obj) {
-      need(obj, where, { format: "str", kid: "str", signature: "str", checkpoint_sha256: "str" });
-      if (
-        obj.public_url !== undefined &&
-        obj.public_url !== null &&
-        typeof obj.public_url !== "string"
-      ) {
-        throw new ExportError(`${where}: \`public_url\` must be a string`);
+    for (const obj of lineValues(line, where)) {
+      if (!isObj(obj)) throw new ExportError(`${where}: not a JSON object`);
+      // As Rust: only a value with an `anchor` member and the anchor format is an anchor line.
+      if ("anchor" in obj && obj.format === SHIPPED_ANCHOR_FORMAT) continue;
+      if ("checkpoint" in obj) {
+        need(obj, where, { format: "str", kid: "str", signature: "str", checkpoint_sha256: "str" });
+        checkPublicUrl(obj, where);
+        if (!isObj(obj.checkpoint))
+          throw new ExportError(`${where}: \`checkpoint\` must be an object`);
+        const cp = cp5(toCheckpoint(obj.checkpoint, where));
+        out.push({ line: n + 1, checkpoint: cp, inconsistency: await inconsistency(obj, cp) });
+      } else {
+        const { type, ...rest } = obj;
+        if (type !== undefined && type !== "checkpoint") {
+          throw new ExportError(`${where}: not a checkpoint line (type ${JSON.stringify(type)})`);
+        }
+        const objMarks = FRACTIONS.get(obj);
+        if (objMarks !== undefined) FRACTIONS.set(rest, objMarks);
+        out.push({
+          line: n + 1,
+          checkpoint: cp5(toCheckpoint(rest, where)),
+          inconsistency: undefined,
+        });
       }
-      if (!isObj(obj.checkpoint))
-        throw new ExportError(`${where}: \`checkpoint\` must be an object`);
-      const cp = cp5(toCheckpoint(obj.checkpoint, where));
-      out.push({ line: n + 1, checkpoint: cp, inconsistency: await inconsistency(obj, cp) });
-    } else {
-      const { type, ...rest } = obj;
-      if (type !== undefined && type !== "checkpoint") {
-        throw new ExportError(`${where}: not a checkpoint line (type ${JSON.stringify(type)})`);
-      }
+    }
+  }
+  return out;
+}
+
+/** The JSON values of one line: usually one, or several objects written back to back. */
+function lineValues(line: string, where: string): JsonValue[] {
+  try {
+    return parseJsonValues(line, FRACTIONS);
+  } catch (e) {
+    throw new ExportError(`${where}: ${(e as Error).message}`);
+  }
+}
+
+function checkPublicUrl(obj: Obj, where: string): void {
+  if (
+    obj.public_url !== undefined &&
+    obj.public_url !== null &&
+    typeof obj.public_url !== "string"
+  ) {
+    throw new ExportError(`${where}: \`public_url\` must be a string`);
+  }
+}
+
+/**
+ * Every shipped prune anchor of a shipped file: the values of a line that have an `anchor`
+ * member, with their 1-based line number. Other lines are skipped, and so is a line that is not
+ * JSON (`parseShipped` reports it). Objects written back to back on one line (S3 objects joined
+ * with `cat`, which adds no newline) are each read.
+ *
+ * Throws `ExportError` naming the line when a value with an `anchor` member is not a shipped
+ * anchor (a member missing or of the wrong type). An envelope that disagrees with its anchor is
+ * not an error here: `crossCheck` reports it.
+ */
+export async function parseShippedAnchors(source: ExportSource): Promise<ShippedAnchor[]> {
+  return shippedAnchors(await readText(source));
+}
+
+function shippedAnchors(text: string): ShippedAnchor[] {
+  const out: ShippedAnchor[] = [];
+  for (const [n, raw] of text.split("\n").entries()) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (isBlank(line)) continue;
+    let values: JsonValue[];
+    try {
+      values = parseJsonValues(line, FRACTIONS);
+    } catch {
+      continue;
+    }
+    const where = `shipped anchors, line ${n + 1}`;
+    for (const obj of values) {
+      if (!isObj(obj) || !("anchor" in obj)) continue;
+      need(obj, where, { format: "str", kid: "str", signature: "str", anchor_sha256: "str" });
+      checkPublicUrl(obj, where);
+      checkAnchor(obj.anchor, `${where}: anchor`);
       out.push({
         line: n + 1,
-        checkpoint: cp5(toCheckpoint(rest, where)),
-        inconsistency: undefined,
+        anchor: anchor9(obj.anchor as Anchor),
+        format: obj.format as string,
+        kid: obj.kid as string,
+        signature: obj.signature as string,
+        anchorSha256: obj.anchor_sha256 as string,
+        publicUrl: typeof obj.public_url === "string" ? obj.public_url : undefined,
       });
     }
   }
   return out;
 }
+
+function anchor9(a: Anchor): AnchorFields {
+  return {
+    through_seq: a.through_seq,
+    through_hash: a.through_hash,
+    prune_seq: a.prune_seq,
+    prune_entry_hash: a.prune_entry_hash,
+    previous_through_seq: a.previous_through_seq ?? null,
+    archive_sha256: a.archive_sha256 ?? null,
+    at: a.at,
+    kid: a.kid,
+    signature: a.signature,
+  };
+}
+
+const ANCHOR_FIELDS = [
+  "through_seq",
+  "through_hash",
+  "prune_seq",
+  "prune_entry_hash",
+  "previous_through_seq",
+  "archive_sha256",
+  "at",
+  "kid",
+  "signature",
+] as const;
+
+const sameAnchor = (a: AnchorFields, b: AnchorFields): boolean =>
+  ANCHOR_FIELDS.every((k) => a[k] === b[k]);
 
 async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | undefined> {
   if (env.format !== SHIPPED_FORMAT) return `unsupported format \`${String(env.format)}\``;
@@ -374,9 +764,12 @@ export async function crossCheck(
 ): Promise<CrossCheckReport> {
   const keys = loadKeys(opts.checkpointPublicKeys);
   const { header, entries, checkpoints } = parse(await readText(exportSource));
-  const shipped = await parseShipped(shippedSource);
+  const shippedText = await readText(shippedSource);
+  const shipped = await shippedLines(shippedText);
+  const anchors = await checkAnchors(header, entries, shippedAnchors(shippedText), keys);
   const from = header.from as number;
   const to = header.to as number;
+  const headerAnchor = (header.anchor ?? undefined) as Anchor | undefined;
   const exported = new Map(checkpoints.map((c) => [c.seq, cp5(c)]));
   const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstBySeq = new Map<number, ShippedLine>();
@@ -384,6 +777,7 @@ export async function crossCheck(
   let inRange = 0;
   let matched = 0;
   let beyond = 0;
+  let below = 0;
   for (const s of shipped) {
     const cp = s.checkpoint;
     const fail = (reason: string): void => {
@@ -408,7 +802,21 @@ export async function crossCheck(
       beyond++;
       continue;
     }
-    if (cp.seq < from && !(cp.seq === 0 && from <= 1)) continue;
+    if (cp.seq < from && !(cp.seq === 0 && from <= 1)) {
+      below++;
+      if (headerAnchor !== undefined && headerAnchor.through_seq === cp.seq) {
+        const why = await verifyCheckpoint(cp, keys);
+        if (why !== undefined) {
+          fail(`shipped checkpoint does not verify: ${why}`);
+        } else if (cp.head_hash !== headerAnchor.through_hash) {
+          fail(
+            "the shipped checkpoint at the anchor's through_seq names another hash than the " +
+              "anchor (history rewritten before the prune)",
+          );
+        }
+      }
+      continue;
+    }
     inRange++;
     const why = await verifyCheckpoint(cp, keys);
     if (why !== undefined) {
@@ -445,8 +853,123 @@ export async function crossCheck(
     inRange,
     matched,
     beyondRange: beyond,
-    lastShippedSeq:
-      shipped.length > 0 ? Math.max(...shipped.map((s) => s.checkpoint.seq)) : undefined,
+    lastShippedSeq: lastShippedSeq(shipped),
+    mismatches,
+    ok: mismatches.length === 0 && anchors.ok,
+    belowRange: below,
+    anchors,
+  };
+}
+
+/** The Rust `cross_check_anchors`, rule for rule. */
+async function checkAnchors(
+  header: Obj,
+  entries: Entry[],
+  shipped: ShippedAnchor[],
+  keys: Map<string, Uint8Array>,
+): Promise<AnchorCheckReport> {
+  const from = header.from as number;
+  const to = header.to as number;
+  const lastEntry = entries[entries.length - 1];
+  const last = lastEntry === undefined ? to : Math.max(lastEntry.seq, to);
+  const end = lastEntry?.seq;
+  const rawHeaderAnchor = (header.anchor ?? undefined) as Anchor | undefined;
+  const headerAnchor = rawHeaderAnchor === undefined ? undefined : anchor9(rawHeaderAnchor);
+  const mismatches: ShippedMismatch[] = [];
+  let checked = 0;
+  let matched = 0;
+  let beyond = 0;
+  const firstByThrough = new Map<number, ShippedAnchor>();
+  let headerSeen = false;
+  for (const s of shipped) {
+    const a = s.anchor;
+    const through = a.through_seq;
+    const fail = (reason: string): void => {
+      mismatches.push({ seq: through, line: s.line, reason });
+    };
+    if (s.format !== SHIPPED_ANCHOR_FORMAT) {
+      fail(`shipped envelope is inconsistent: unsupported format \`${s.format}\``);
+      continue;
+    }
+    if (s.kid !== a.kid || s.signature !== a.signature) {
+      fail("shipped envelope is inconsistent: `kid` or `signature` differs from the anchor's own");
+      continue;
+    }
+    if (s.anchorSha256 !== (await sha256Hex(canonicalize(a)))) {
+      fail("shipped envelope is inconsistent: `anchor_sha256` does not match the anchor");
+      continue;
+    }
+    const why = await verifyAnchor(a as Anchor, keys);
+    if (why !== undefined) {
+      fail(`shipped anchor does not verify: ${why}`);
+      continue;
+    }
+    const prev = firstByThrough.get(through);
+    if (prev !== undefined) {
+      if (!sameAnchor(prev.anchor, a)) {
+        fail(
+          "the sink holds two different anchors for this boundary " +
+            `(lines ${prev.line} and ${s.line}): the log was pruned through this seq twice`,
+        );
+      }
+      continue; // else: a retried delivery, same content, counted once
+    }
+    firstByThrough.set(through, s);
+    // The boundary right before the export's start: its header's anchor, wherever the export
+    // ends.
+    const atStart = through + 1 === from;
+    if (a.prune_seq > last && !atStart) {
+      // An archive ends at its prune's boundary; a boundary strictly inside the export says the
+      // export holds entries that a later prune removed.
+      if (through >= from && through <= last && through !== end) {
+        checked++;
+        fail(
+          `the shipped prune through seq ${through} (its record at seq ${a.prune_seq} is past ` +
+            `this export's end at seq ${last}) has its boundary inside this export: the export ` +
+            "was taken before that prune, or the log was rewound to before it; check an export " +
+            "taken now",
+        );
+        continue;
+      }
+      beyond++;
+      continue;
+    }
+    checked++;
+    if (through + 1 < from) {
+      matched++;
+    } else if (atStart) {
+      headerSeen = true;
+      if (headerAnchor === undefined) {
+        fail(
+          "the export starts right after this shipped anchor's boundary, but its header " +
+            "carries no anchor",
+        );
+      } else if (sameAnchor(headerAnchor, a)) {
+        matched++;
+      } else {
+        fail("the export's header carries another anchor for this boundary than the one shipped");
+      }
+    } else {
+      fail(
+        `REWOUND: the shipped anchor says the log was pruned through seq ${through}, but the ` +
+          `export holds entries from seq ${from} (a restored backup, or the anchor row removed)`,
+      );
+    }
+  }
+  if (headerAnchor !== undefined && !headerSeen) {
+    mismatches.push({
+      seq: headerAnchor.through_seq,
+      line: 0,
+      reason:
+        "the export's header anchor is not in the shipped file (it was not shipped, or the " +
+        "file is incomplete)",
+    });
+  }
+  return {
+    shipped: shipped.length,
+    checked,
+    matched,
+    beyondRange: beyond,
     mismatches,
     ok: mismatches.length === 0,
   };
@@ -486,10 +1009,43 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 const isUint = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
+/**
+ * Where the parsed shipped and export data wrote a number with a fraction or an exponent. Rust
+ * reads these fields as `u64` and refuses `10.0` or `1e1`, and so does Python. A double alone
+ * cannot tell them from `10`.
+ */
+const FRACTIONS: FractionMarks = new WeakMap();
+
+/** `o[name]` is an unsigned integer written as one (not `10.0` or `1e1`). */
+const uintAt = (o: Obj, name: string): boolean =>
+  isUint(o[name]) && FRACTIONS.get(o)?.has(name) !== true;
+
+/**
+ * The characters Rust's `str::trim` strips (Unicode White_Space), which decide a blank line in
+ * the Rust readers. JavaScript's `trim` strips another set (it adds U+FEFF and leaves U+0085),
+ * so the readers use this one.
+ */
+const RUST_WS =
+  "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const RUST_BLANK = new RegExp(`^[${RUST_WS}]*$`);
+const RUST_WS_START = new RegExp(`^[${RUST_WS}]+`);
+
+/** A blank line, as Rust's `line.trim().is_empty()` decides it. */
+export const isBlank = (line: string): boolean => RUST_BLANK.test(line);
+
+/** The largest `seq` of the shipped lines, found by a loop: a spread can overflow the stack. */
+export function lastShippedSeq(lines: readonly ShippedLine[]): number | undefined {
+  let last: number | undefined;
+  for (const s of lines) {
+    if (last === undefined || s.checkpoint.seq > last) last = s.checkpoint.seq;
+  }
+  return last;
+}
+
 function need(o: Obj, where: string, spec: Record<string, "uint" | "str">): void {
   for (const [name, kind] of Object.entries(spec)) {
     const v = o[name];
-    if (kind === "uint" ? !isUint(v) : typeof v !== "string") {
+    if (kind === "uint" ? !uintAt(o, name) : typeof v !== "string") {
       throw new ExportError(
         `${where}: \`${name}\` must be ${kind === "uint" ? "a non-negative integer" : "a string"}`,
       );
@@ -499,20 +1055,20 @@ function need(o: Obj, where: string, spec: Record<string, "uint" | "str">): void
 
 function parseLine(text: string, where: string): JsonValue {
   try {
-    return parseJson(text);
+    return parseJson(text, FRACTIONS);
   } catch (e) {
     throw new ExportError(`${where}: ${(e as Error).message}`);
   }
 }
 
-function parse(text: string): { header: Obj; entries: Entry[]; checkpoints: Checkpoint[] } {
+function parse(text: string): Parsed {
   let header: Obj | undefined;
   const entries: Entry[] = [];
   const checkpoints: Checkpoint[] = [];
   let whole: JsonValue | undefined;
-  if (text.trimStart().startsWith("{")) {
+  if (text.replace(RUST_WS_START, "").startsWith("{")) {
     try {
-      whole = parseJson(text);
+      whole = parseJson(text, FRACTIONS);
     } catch {
       whole = undefined;
     }
@@ -529,7 +1085,7 @@ function parse(text: string): { header: Obj; entries: Entry[]; checkpoints: Chec
   } else {
     for (const [n, raw] of text.split("\n").entries()) {
       const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-      if (line.trim() === "") continue;
+      if (isBlank(line)) continue;
       const where = `line ${n + 1}`;
       const obj = parseLine(line, where);
       if (!isObj(obj)) throw new ExportError(`${where}: not a JSON object`);
@@ -576,7 +1132,37 @@ function checkHeader(h: unknown): Obj {
         "or decision filters, then filter that",
     );
   }
+  if (h.anchor !== undefined && h.anchor !== null) checkAnchor(h.anchor);
   return h;
+}
+
+function checkAnchor(a: unknown, where = "header anchor"): void {
+  if (!isObj(a)) {
+    throw new ExportError(
+      where === "header anchor"
+        ? "header: `anchor` must be an object"
+        : `${where}: must be an object`,
+    );
+  }
+  need(a, where, {
+    through_seq: "uint",
+    through_hash: "str",
+    prune_seq: "uint",
+    prune_entry_hash: "str",
+    at: "str",
+    kid: "str",
+    signature: "str",
+  });
+  const prev = a.previous_through_seq;
+  if (prev !== undefined && prev !== null && !uintAt(a, "previous_through_seq")) {
+    throw new ExportError(
+      `${where}: \`previous_through_seq\` must be a non-negative integer or null`,
+    );
+  }
+  const digest = a.archive_sha256;
+  if (digest !== undefined && digest !== null && typeof digest !== "string") {
+    throw new ExportError(`${where}: \`archive_sha256\` must be a string or null`);
+  }
 }
 
 function toEntry(e: unknown, where: string): Entry {
@@ -603,10 +1189,9 @@ function b64urlStrict(text: string): Uint8Array | undefined {
   } catch {
     return undefined;
   }
-  const again = btoa(String.fromCharCode(...raw))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+  let binary = "";
+  for (const b of raw) binary += String.fromCharCode(b);
+  const again = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return again === text ? raw : undefined;
 }
 
@@ -635,16 +1220,78 @@ function loadKeys(src: VerifyExportOptions["checkpointPublicKeys"]): Map<string,
 }
 
 /** Undefined when the signature verifies, else why not. */
-async function verifyCheckpoint(
+function verifyCheckpoint(
   cp: CheckpointFields,
   keys: Map<string, Uint8Array>,
 ): Promise<string | undefined> {
-  const key = keys.get(cp.kid);
-  if (key === undefined) return `unknown signing key \`${cp.kid}\``;
-  const sig = b64urlStrict(cp.signature);
+  const payload = canonicalize([cp.seq, cp.head_hash, cp.at, cp.kid]);
+  return verifySigned(cp.kid, CHECKPOINT_CONTEXT, payload, cp.signature, keys);
+}
+
+/**
+ * The anchor's signature: over the RFC 8785 JSON of `[through_seq, through_hash, prune_seq,
+ * prune_entry_hash, previous_through_seq, archive_sha256, at, kid]`, framed with the anchor
+ * context.
+ */
+function verifyAnchor(a: Anchor, keys: Map<string, Uint8Array>): Promise<string | undefined> {
+  const payload = canonicalize([
+    a.through_seq,
+    a.through_hash,
+    a.prune_seq,
+    a.prune_entry_hash,
+    a.previous_through_seq ?? null,
+    a.archive_sha256 ?? null,
+    a.at,
+    a.kid,
+  ]);
+  return verifySigned(a.kid, ANCHOR_CONTEXT, payload, a.signature, keys);
+}
+
+/**
+ * `undefined` when `e` is the anchor's prune record: at `prune_seq`, hashing to
+ * `prune_entry_hash`, an allowed admin record of `PRUNE_TOOL` by the server, whose
+ * `arguments_digest` is that of the anchor's values.
+ */
+async function checkPruneRecord(a: Anchor, e: Entry): Promise<string | undefined> {
+  const r = e.record;
+  if (e.seq !== a.prune_seq || e.entry_hash !== a.prune_entry_hash) {
+    return "the entry at prune_seq does not hash to prune_entry_hash";
+  }
+  if (
+    r.kind !== "admin" ||
+    r.tool !== PRUNE_TOOL ||
+    r.server !== "attenuo" ||
+    r.decision !== "allow"
+  ) {
+    return `the entry at prune_seq is not an allowed \`${PRUNE_TOOL}\` admin record`;
+  }
+  const digest = await sha256Hex(
+    canonicalize({
+      through_seq: a.through_seq,
+      through_hash: a.through_hash,
+      previous_through_seq: a.previous_through_seq ?? null,
+      archive_sha256: a.archive_sha256 ?? null,
+    }),
+  );
+  if (r.arguments_digest !== digest) {
+    return "the prune record's arguments digest does not match the anchor";
+  }
+  return undefined;
+}
+
+async function verifySigned(
+  kid: string,
+  context: string,
+  payloadText: string,
+  signature: string,
+  keys: Map<string, Uint8Array>,
+): Promise<string | undefined> {
+  const key = keys.get(kid);
+  if (key === undefined) return `unknown signing key \`${kid}\``;
+  const sig = b64urlStrict(signature);
   if (sig === undefined) return "signature does not verify";
-  const ctx = enc.encode(CHECKPOINT_CONTEXT);
-  const payload = enc.encode(canonicalize([cp.seq, cp.head_hash, cp.at, cp.kid]));
+  const ctx = enc.encode(context);
+  const payload = enc.encode(payloadText);
   const msg = new Uint8Array(4 + ctx.length + payload.length);
   new DataView(msg.buffer).setUint32(0, ctx.length);
   msg.set(ctx, 4);

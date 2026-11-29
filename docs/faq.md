@@ -82,9 +82,9 @@ You do not need to write much of it. Before Cedar runs, a capability check in pl
 
 ## How do I rotate keys?
 
-Point `private_key_pem_path` at a new key, list the old one in `previous_key_paths`, and restart. Tokens signed with the old key keep verifying (they carry a `kid`, and the JWKS lists both keys) until you remove it. The steps are in [Deploying](guides/deploying.md#key-rotation).
+Point `private_key_pem_path` at a new key, list the old one in `previous_key_paths`, and run `attenuo admin key reload` (`POST /admin/keys/reload`), or restart. Tokens signed with the old key, and children rooted under it, keep verifying (they carry a `kid`, and the JWKS lists both keys) until you remove it. With several replicas, publish the new key first and swap after; see the two steps in the guide. The steps are in [Deploying](guides/deploying.md#key-rotation).
 
-Rotating the signing key does not touch the audit log, which is not signed with it. Rotating `[admin] token`, agent secrets or agent client keys also means editing the config and restarting. A named operator's token can be replaced without a restart: edit its `[[admin.operators]]` entry and call `POST /admin/operators/reload` (`attenuo admin operator reload`).
+The audit log's signed checkpoints and anchors name the key that signed them, so keep an old key in `previous_key_paths` for as long as you keep checkpoints it signed. The reload refuses to drop such a key unless asked, but it only sees the live log, not archives, exports or shipped checkpoints. Save a copy of the JWKS with each archive, or simply keep the old public key listed. Rotating `[admin] token` also means editing the config and restarting. A named operator's token can be replaced without a restart: edit its `[[admin.operators]]` entry and call `POST /admin/operators/reload` (`attenuo admin operator reload`). So can an agent's or a PEP's secret or client keys: edit its `[[agents]]` or `[[peps]]` entry and call `POST /admin/agents/reload` (`attenuo admin agent reload`).
 
 ## How is the audit log tamper-evident?
 
@@ -123,4 +123,4 @@ Without those, it cannot stop an agent from misusing something it is legitimatel
 
 ## Is it ready for production?
 
-No. It is pre-alpha. Formats will change before 1.0 ([what may change](reference/api-compatibility.md)), there is one node and one SQLite file, admin authentication is static bearer tokens (one per operator, with a role and an optional expiry, but no login), and the twenty security review passes were done by the project itself with no outside audit (every finding but three is fixed or accepted; SR-117, SR-126 and SR-135, Info, are open as design choices; see [Status](status.md)). Use it to evaluate the model, in staging, or in a closed pilot where you accept those limits. [Deploying](guides/deploying.md) lists what to harden.
+No. It is pre-alpha. Formats will change before 1.0 ([what may change](reference/api-compatibility.md)), there is one node and one SQLite file, admin authentication is static bearer tokens (one per operator, with a role and an optional expiry, but no login), and the twenty security review passes were done by the project itself with no outside audit (every finding is fixed or accepted, and none is open; see [Status](status.md)). Use it to evaluate the model, in staging, or in a closed pilot where you accept those limits. [Deploying](guides/deploying.md) lists what to harden.

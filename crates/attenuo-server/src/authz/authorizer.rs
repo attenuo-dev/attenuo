@@ -10,7 +10,7 @@ use attenuo_core::{DelegationChain, OutputLabel, ToolCall};
 use attenuo_proxy::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, RequestAuth, Stage,
 };
-use attenuo_token::{Claims, VerifiedToken, Verifier};
+use attenuo_token::{Claims, VerifiedToken};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -20,30 +20,45 @@ use super::usage::micros;
 use super::{
     result_digest, untrusted_args_json, usage_json, LimitHit, Pipeline, REASON_LABEL_ERROR,
 };
+use crate::issuer_keys::VerifierSource;
 
 /// The proxy's authorizer: token verification, DPoP ([`crate::dpop`]) and
 /// [`Pipeline::decide`].
 pub struct ServerAuthorizer {
-    verifier: Verifier,
+    verifier: VerifierSource,
     pipeline: Arc<Pipeline>,
     pub(super) verified: VerifiedTokens,
     dpop: Option<Arc<crate::dpop::Dpop>>,
     trace: Option<Arc<crate::telemetry::ServerTrace>>,
     limits: Option<Arc<crate::limits::Limits>>,
+    /// The server, for the `[[agents]]` in force: the revocation check of a token bound to a
+    /// certificate (`crate::cert_binding::check_revocation`).
+    clients: Option<Arc<crate::state::AppState>>,
 }
 
 impl ServerAuthorizer {
-    /// An authorizer that verifies tokens with `verifier` and decides with `pipeline`. DPoP is
-    /// not checked until [`Self::with_dpop`], so a bound token is refused until then.
-    pub fn new(verifier: Verifier, pipeline: Arc<Pipeline>) -> Self {
+    /// An authorizer that verifies tokens with `verifier` (a [`attenuo_token::Verifier`], or
+    /// the server's [`crate::issuer_keys::SharedKeys`], which a key reload swaps) and decides
+    /// with `pipeline`. DPoP is not checked until [`Self::with_dpop`], so a bound token is
+    /// refused until then.
+    pub fn new(verifier: impl Into<VerifierSource>, pipeline: Arc<Pipeline>) -> Self {
         Self {
-            verifier,
+            verifier: verifier.into(),
             pipeline,
             verified: VerifiedTokens::new(VERIFIED_TOKENS_CAPACITY),
             dpop: None,
             trace: None,
             limits: None,
+            clients: None,
         }
+    }
+
+    /// Check a certificate-bound token's certificate against the CRLs of its agents' entries
+    /// in `state`'s `[[agents]]` (`crate::cert_binding::check_revocation`). Without this, the
+    /// thumbprint alone decides.
+    pub(crate) fn with_clients(mut self, state: Arc<crate::state::AppState>) -> Self {
+        self.clients = Some(state);
+        self
     }
 
     /// Count each authenticated request against `[limits] mcp_requests_per_minute` of its run
@@ -92,8 +107,11 @@ impl ServerAuthorizer {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<(Verified, bool), AuthError> {
-        let key = VerifiedTokens::key(token);
-        if let Some(claims) = self.verified.get(&key, now, self.verifier.max_depth()) {
+        // One set of keys for the lookup and the verification; the cache entry is tied to it,
+        // so a key reload is never answered from an entry the old set verified.
+        let verifier = self.verifier.current();
+        let key = VerifiedTokens::key(verifier.generation(), token);
+        if let Some(claims) = self.verified.get(&key, now, verifier.max_depth()) {
             return Ok((
                 Verified {
                     claims,
@@ -102,7 +120,7 @@ impl ServerAuthorizer {
                 true,
             ));
         }
-        let VerifiedToken { chain, claims } = self.verifier.verify(token, now).map_err(|e| {
+        let VerifiedToken { chain, claims } = verifier.verify(token, now).map_err(|e| {
             if crate::error::is_expiry(&e) {
                 AuthError::TokenExpired
             } else {
@@ -157,14 +175,15 @@ pub const VERIFIED_TOKENS_CAPACITY: usize = 4096;
 /// narrowing of its parent), which would make the cache's 4096 entries hundreds of MiB (SR-46).
 pub const VERIFIED_TOKEN_MAX_BYTES: usize = 16 * 1024;
 
-/// Claims of tokens that already passed [`Verifier::verify`], keyed by the SHA-256 of the
-/// exact token text. An entry is the claims alone: `claims.chain` is the verified chain, and
+/// Claims of tokens that already passed [`attenuo_token::Verifier::verify`], keyed by the
+/// SHA-256 of the generation of the keys that verified them and the exact token text. An entry is the claims alone: `claims.chain` is the verified chain, and
 /// the copy [`VerifiedToken`] keeps beside it is not stored.
 ///
 /// An agent sends the same bearer token on every call, and verifying it (two Ed25519
 /// signatures, JSON decoding, structural checks) costs about 100 us, the largest single stage
-/// after the policy. None of that can change while the server runs: the trusted keys are fixed
-/// when the verifier is built, and the token's bytes are what was signed. The only
+/// after the policy. None of that can change for a given set of keys: the trusted keys are fixed
+/// within one generation (a key reload starts the next, whose lookups miss every older entry),
+/// and the token's bytes are what was signed. The only
 /// time-dependent checks are expiry, so a cache hit re-runs `validate_at(now)` (every hop's
 /// expiry, which includes the token's `exp`, the last hop's) and nothing is cached for a token
 /// that failed. Lease revocation is unaffected: leases are checked on every call.
@@ -184,9 +203,15 @@ impl VerifiedTokens {
         }
     }
 
-    pub(super) fn key(token: &str) -> [u8; 32] {
+    /// The key of `token` verified by the keys of `generation`
+    /// ([`crate::issuer_keys::IssuerKeys::generation`]).
+    pub(super) fn key(generation: u64, token: &str) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        Sha256::digest(token.as_bytes()).into()
+        Sha256::new()
+            .chain_update(generation.to_be_bytes())
+            .chain_update(token.as_bytes())
+            .finalize()
+            .into()
     }
 
     /// The cached claims, if their chain is still valid at `now`.
@@ -213,17 +238,21 @@ impl VerifiedTokens {
 
 #[async_trait]
 impl Authorizer for ServerAuthorizer {
-    /// Without the request there is no DPoP proof to check: a bound token is refused.
+    /// Without the request there is no DPoP proof and no client certificate to check: a bound
+    /// token is refused.
     async fn authenticate(
         &self,
         bearer: &str,
         now: OffsetDateTime,
     ) -> Result<DelegationChain, AuthError> {
         let v = self.verify(bearer, now)?;
-        if v.claims.cnf.is_some() {
-            return Err(AuthError::DpopRequired);
+        match crate::cert_binding::Binding::of(v.claims.cnf.as_ref()) {
+            crate::cert_binding::Binding::None => Ok(v.into_chain()),
+            crate::cert_binding::Binding::Dpop => Err(AuthError::DpopRequired),
+            crate::cert_binding::Binding::Cert => {
+                Err(crate::cert_binding::CertFailure::Required.into())
+            }
         }
-        Ok(v.into_chain())
     }
 
     async fn authenticate_request(
@@ -232,27 +261,60 @@ impl Authorizer for ServerAuthorizer {
         now: OffsetDateTime,
     ) -> Result<Authenticated, AuthError> {
         let v = self.verify(req.token, now)?;
-        let dpop_bound = match &self.dpop {
+        let binding = match &self.dpop {
             Some(dpop) => {
                 // An `[[ext_authz]]` entry names the gateway URL the agent's proof is for.
                 let url = req
                     .url
                     .map_or_else(|| dpop.expected_url(req.host, req.path), str::to_owned);
-                dpop.check_presented(
-                    v.claims.cnf.as_ref(),
-                    req.token,
-                    req.dpop,
-                    req.method,
-                    &url,
+                // A token bound to a certificate needs the request's certificate, which the
+                // proxy has from the server (`crate::cert_binding::expose_to_proxy`); the
+                // gateway route never passes one.
+                crate::cert_binding::check_presented(
+                    dpop,
+                    &crate::cert_binding::Presented {
+                        cnf: v.claims.cnf.as_ref(),
+                        token: req.token,
+                        proof: req.dpop,
+                        dpop_scheme: req.dpop_scheme,
+                        cert: req.client_cert.as_ref(),
+                        method: req.method,
+                        url: &url,
+                    },
                     now,
                 )?
             }
-            None if v.claims.cnf.is_some() => return Err(AuthError::DpopRequired),
-            None => false,
+            // Without the DPoP checker (unit tests only), a bound token is refused.
+            None => match crate::cert_binding::Binding::of(v.claims.cnf.as_ref()) {
+                crate::cert_binding::Binding::None => crate::cert_binding::Binding::None,
+                crate::cert_binding::Binding::Dpop => return Err(AuthError::DpopRequired),
+                crate::cert_binding::Binding::Cert => {
+                    return Err(crate::cert_binding::CertFailure::Required.into())
+                }
+            },
         };
+        // A token bound to the request's certificate: that certificate still passes the check
+        // of its agents' entries with CRLs. Only for such a token: nothing more for others.
+        if binding.cert() {
+            if let Some(state) = &self.clients {
+                let cert = crate::cert_binding::request_certificate();
+                crate::cert_binding::check_revocation(
+                    &state.clients,
+                    &v.claims.chain,
+                    cert.as_ref(),
+                    now,
+                )?;
+            }
+        }
+        let dpop_bound = binding.dpop();
         // The key an approval for this hop is bound to: only when the request proved it.
         let jkt = dpop_bound
-            .then(|| v.claims.cnf.as_ref().map(|c| c.jkt.clone()))
+            .then(|| {
+                v.claims
+                    .cnf
+                    .as_ref()
+                    .and_then(|c| c.key_thumbprint().map(str::to_owned))
+            })
             .flatten();
         // The per-run rate limit, keyed by the root lease: known from the verified token (a
         // cache hit after the first request), before any lease lookup, decision, audit append
@@ -267,6 +329,7 @@ impl Authorizer for ServerAuthorizer {
             chain: v.into_chain(),
             dpop_bound,
             jkt,
+            cert_bound: binding.cert(),
         })
     }
 

@@ -35,7 +35,13 @@
 //! first refuses a kind the issuer's `[[idps]] credentials` does not list with
 //! `credential_type_not_accepted`, SR-122); for
 //! an ID-JAG, require its `client_id` to be the authenticated agent and, when it has a
-//! `cnf.jkt`, a DPoP proof by that key (`credential_pop_required`, `credential_pop_mismatch`);
+//! `cnf.jkt`, a DPoP proof by that key (`credential_pop_required`, `credential_pop_mismatch`),
+//! or, when it has a `cnf.x5t#S256`, that the agent authenticated with that TLS client
+//! certificate and that the root token is bound to it ([`check_cert_bound_id_jag`]:
+//! `credential_cert_required`, `credential_cert_mismatch`; a `cnf` with anything else is
+//! `credential_cnf_unsupported`). The `cnf` rules are also applied to the ID-JAG's payload
+//! right after the agent is authenticated, before anything single-use is recorded, so that a
+//! refusal for the binding uses nothing up;
 //! build the originating user
 //! ([`claims::originating_user`]); find the `[[root_grants]]` entry for (issuer, agent,
 //! subject) and attenuate the request against it (`invalid_scope`); for an ID-JAG from an
@@ -47,10 +53,11 @@
 //! token's `exp` (`actor_token_expired`); use the credential and the actor token once
 //! ([`crate::replay`], `replayed`); then `Issuer::issue_root`, register the lease, and audit
 //! as `token.root` / `token_issued`, with `agent_auth` and the actor token's subject and trust
-//! entry in the record's arguments.
+//! entry in the record's arguments, and, under `[idps.id_jag_ceiling]`, the record's
+//! `id_jag_ceiling` member (the claims that narrowed and a digest of their values, SR-126).
 
 use attenuo_audit::LeaseRegistry;
-use attenuo_core::{AgentId, CapabilitySet};
+use attenuo_core::{AgentId, CapabilitySet, CeilingInfo};
 use attenuo_token::{ExchangeResponse, AUTHORIZATION_DETAILS_TYPE, TOKEN_EXCHANGE_GRANT_TYPE};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -63,14 +70,15 @@ use time::{Duration, OffsetDateTime};
 use super::JWT_BEARER_GRANT_TYPE;
 use super::{claims, CredentialKind, IntakeError, ID_JAG_TOKEN_TYPE, ID_TOKEN_TYPE};
 use crate::actor::{VerifiedActor, ACTOR_TOKEN_TYPE};
-use crate::clientauth::{self, invalid_request, Authenticated, Clients};
+use crate::client_cert::ClientCertificate;
+use crate::clientauth::{self, invalid_request, Authenticated, Clients, FetchedKey};
 use crate::config::{capability_set, ActorAuth, RootGrant};
 use crate::error::{
     limit_conflict_detail, limit_split_detail, size_code, ApiError, LIMIT_CONFLICT_AT_ROOT,
     LIMIT_SPLIT_AT_ROOT,
 };
 use crate::routes::token::take_actor_token;
-use crate::routes::{audit_issuance, no_store, register_issued};
+use crate::routes::{audit_issuance_with, no_store, register_issued};
 use crate::state::AppState;
 
 /// Does this `/token` request carry an IdP credential (rather than an attenuo token)?
@@ -122,6 +130,7 @@ pub(crate) async fn handle(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     body: Value,
+    cert: Option<&ClientCertificate>,
     mark: Option<&crate::limits::CallerMark>,
     now: OffsetDateTime,
 ) -> Result<Response, ApiError> {
@@ -141,20 +150,100 @@ pub(crate) async fn handle(
         Some(token) => Some((state.actor_trust.verify(&token, now).await?, token)),
         None => None,
     };
+    // A client assertion's key, for an agent with `jwks_url`, is fetched before the check,
+    // which uses the same snapshot of the lists. Not when client credentials are refused
+    // anyway.
+    let clients = state.clients.snapshot();
+    let fetched = match state.actor_auth {
+        ActorAuth::ActorToken => FetchedKey::none(),
+        _ => clients.agents.fetch_key(assertion.as_deref()).await,
+    };
     let (agent, agent_auth, client) = authenticate_agent(
-        &state.agents,
+        &clients.agents,
         state.actor_auth,
         headers,
         &req,
-        assertion.as_deref(),
+        assertion.as_deref().map(|a| (a, &fetched)),
+        cert,
         actor.as_ref().map(|(v, _)| v),
         now,
     )?;
+    // `client_cert` of the record's arguments, only for an agent authenticated by its TLS
+    // client certificate, so other records digest as before.
+    let client_cert = client.as_ref().and_then(Authenticated::client_cert_audit);
+    let client_x5t = client_cert
+        .as_ref()
+        .and_then(|c| c.get("x5t#S256"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let client_source = client_cert
+        .as_ref()
+        .and_then(|c| c.get("source"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // The SHA-256 of the certificate that authenticated the agent, if one did: the only
+    // certificate an ID-JAG bound to a certificate (`cnf.x5t#S256`) can be used with.
+    let authenticated_cert = client
+        .as_ref()
+        .and_then(Authenticated::client_cert)
+        .map(|c| *c.sha256());
+    // An ID-JAG's `cnf` decides, before anything is used up, what this request may be: read
+    // from the ID-JAG's payload before its signature is checked, so that a request refused for
+    // its binding uses up no client assertion, DPoP proof, ID-JAG or actor token, and the
+    // client can send it again corrected (SR-108, SR-111). Only a refusal comes of it: the
+    // verified claims decide again below. Counted by `[limits] token_requests_per_minute` as
+    // the later refusals are, except that an assertion already used is refused as a replay
+    // first (`clientauth::refuse_before_commit`).
+    if kind == CredentialKind::IdJag {
+        if let Some(payload) = super::unverified_payload(credential) {
+            let early = claims::id_jag_cnf(&payload)
+                .map_err(ApiError::from)
+                .and_then(|cnf| match cnf {
+                    claims::IdJagCnf::X5tS256(bound) => check_cert_bound_id_jag(
+                        state.cert_bound_tokens,
+                        authenticated_cert.as_ref(),
+                        cert.is_some(),
+                        headers,
+                        &bound,
+                    ),
+                    claims::IdJagCnf::None | claims::IdJagCnf::Jkt(_) => Ok(()),
+                });
+            if let Err(refused) = early {
+                // A used client assertion is answered as a replay and not counted; an unused
+                // one is not recorded, and the request is counted.
+                let key = client
+                    .as_ref()
+                    .and_then(Authenticated::replay_key)
+                    .map(str::to_owned);
+                let (agent, mark) = (agent.clone(), mark.cloned());
+                return Err(state
+                    .blocking(move |s| {
+                        clientauth::refuse_before_commit(
+                            s,
+                            key.as_deref(),
+                            &agent,
+                            mark.as_ref(),
+                            now,
+                            refused,
+                        )
+                    })
+                    .await);
+            }
+        }
+    }
     // A client assertion authenticates this one request, whatever its outcome: its `jti` is
     // recorded now (`crate::clientauth`), unlike the actor token and the IdP credential, which
     // are recorded together once the root token is issued. The rate limit and a DPoP proof
     // that will be refused come first, so that a request the client is told to send again
     // does not use its assertion up (SR-108, SR-111).
+    // `[token] tls_client_certificate_bound_access_tokens`: the certificate the root token is
+    // bound to, when the agent authenticated with one (`crate::cert_binding`). A `DPoP`
+    // header would bind it a second time: refused before anything is used up.
+    let issuing =
+        crate::cert_binding::issuing_cert(state.cert_bound_tokens, client.as_ref()).cloned();
+    if issuing.is_some() && crate::dpop::header_proof(headers)?.is_some() {
+        return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
+    }
     if let Some(client) = client {
         client.check_before_commit(state, headers, mark, now)?;
         state
@@ -164,14 +253,18 @@ pub(crate) async fn handle(
     // `[limits] token_requests_per_minute`: before the DPoP proof, the IdP credential, the
     // lease registration, signing and the audit append.
     state.limits.admit_agent(mark, &agent)?;
-    // DPoP (SR-24): bind the root token to the proof's key, per `[token] dpop`.
-    let cnf = state.dpop.bind_new(
+    // DPoP (SR-24): bind the root token to the proof's key, per `[token] dpop`; or to the
+    // agent's certificate (RFC 8705 §3), per `[token]
+    // tls_client_certificate_bound_access_tokens`.
+    let cnf = crate::cert_binding::bind_root(
+        &state.dpop,
+        issuing.as_ref(),
         crate::dpop::header_proof(headers)?,
-        "POST",
         &state.dpop.expected_url_for(headers, "/token"),
         now,
     )?;
-    let dpop_bound = cnf.is_some();
+    let binding = crate::cert_binding::Binding::of(cnf.as_ref());
+    let dpop_bound = binding.dpop();
     let requested: CapabilitySet = req
         .authorization_details
         .iter()
@@ -186,6 +279,8 @@ pub(crate) async fn handle(
     }
 
     let verified = state.idps.verify(credential, kind, &agent, now).await?;
+    // An ID-JAG bound to the certificate the root token is bound to: the record's `id_jag_cnf`.
+    let mut id_jag_cert_bound = false;
     if kind == CredentialKind::IdJag {
         let jag = claims::map_id_jag(&verified.claims)?;
         if jag.client_id != agent {
@@ -195,25 +290,17 @@ pub(crate) async fn handle(
             }
             .into());
         }
-        // A sender-constrained ID-JAG (draft -04 §9.8.1.2, -06 §4.4.1): the request must carry
-        // a DPoP proof by the key in `cnf.jkt`, and the root token is then bound to that key.
-        if let Some(jkt) = &jag.cnf_jkt {
-            match &cnf {
-                Some(c) if c.jkt == *jkt => {}
-                Some(_) => return Err(IntakeError::PopMismatch.into()),
-                None => {
-                    return Err(IntakeError::PopRequired(
-                        if state.dpop.mode() == crate::config::DpopMode::Off {
-                            "the ID-JAG is bound to a DPoP key and [token] dpop is off".into()
-                        } else {
-                            "the ID-JAG is bound to a DPoP key: send a DPoP proof by that key"
-                                .into()
-                        },
-                    )
-                    .into())
-                }
-            }
-        }
+        id_jag_cert_bound = verified_binding(
+            &jag.cnf,
+            cnf.as_ref(),
+            &Binder {
+                dpop_off: state.dpop.mode() == crate::config::DpopMode::Off,
+                cert_bound_tokens: state.cert_bound_tokens,
+                authenticated_cert: authenticated_cert.as_ref(),
+                request_has_cert: cert.is_some(),
+                headers,
+            },
+        )?;
     }
     let user = claims::originating_user(&verified)?;
     if crate::routes::is_reserved_subject(&user.subject) {
@@ -256,6 +343,7 @@ pub(crate) async fn handle(
     let Narrowed {
         capabilities,
         ceiling_claims,
+        ceiling_record,
         ceiling_log,
     } = narrowed?;
     let may_act = grant
@@ -266,7 +354,7 @@ pub(crate) async fn handle(
     let requested_ttl = req
         .requested_ttl_seconds
         .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
-        .unwrap_or(state.issuer.config().default_ttl);
+        .unwrap_or(state.keys().issuer.config().default_ttl);
     let remaining = Duration::seconds(verified.expires_at - now.unix_timestamp());
     if remaining < Duration::seconds(1) {
         return Err(ApiError::bad_request(
@@ -303,7 +391,9 @@ pub(crate) async fn handle(
     // Everything from here on touches SQLite; run it on the blocking pool.
     let issued = state
         .blocking(move |state| {
-            let issued = state
+            // One snapshot of the issuer's keys to sign and register the token with.
+            let issuer_keys = state.keys();
+            let issued = issuer_keys
                 .issuer
                 .issue_root_with(
                     user,
@@ -329,6 +419,7 @@ pub(crate) async fn handle(
             state.replay.use_all_once(&keys, now)?;
             register_issued(
                 state,
+                &issuer_keys.verifier,
                 &issued.token,
                 &issued.lease,
                 None,
@@ -343,6 +434,12 @@ pub(crate) async fn handle(
                 "agent_auth": agent_auth,
                 "dpop_bound": dpop_bound,
             });
+            binding.add_to(&mut args);
+            // Present only for an ID-JAG bound to a certificate, so the digest of every other
+            // record is unchanged.
+            if id_jag_cert_bound {
+                args["id_jag_cnf"] = "x5t#S256".into();
+            }
             // Present only under `[idps.id_jag_ceiling]`, so the digest of every other
             // record is unchanged: the claims that narrowed the root grant (empty when the
             // ID-JAG carried none of them).
@@ -353,9 +450,20 @@ pub(crate) async fn handle(
                 args["actor_subject"] = subject.into();
                 args["actor_trust"] = trust.into();
             }
-            if let Err(e) =
-                audit_issuance(state, "token.root", &issued.chain, args, dpop_bound, now)
-            {
+            if let Some(c) = client_cert {
+                args["client_cert"] = c;
+            }
+            // The same claims as a readable member of the record, with a digest of their full
+            // values (SR-126); absent without the ceiling, so other records are unchanged.
+            if let Err(e) = audit_issuance_with(
+                state,
+                "token.root",
+                &issued.chain,
+                args,
+                binding,
+                ceiling_record,
+                now,
+            ) {
                 let _ = state.leases.revoke(&issued.lease, "audit_error", now);
                 return Err(e);
             }
@@ -369,6 +477,9 @@ pub(crate) async fn handle(
         credential = kind.as_str(),
         agent = ?agent,
         agent_auth,
+        client_cert_x5t_s256 = client_x5t.as_deref(),
+        client_cert_source = client_source.as_deref(),
+        id_jag_cnf = id_jag_cert_bound.then_some("x5t#S256"),
         lease = %issued.lease.0,
         // Only when `[idps.id_jag_ceiling]` was applied: which claims narrowed the root grant
         // and what they said, as the IdP signed them, capped and Debug-formatted (SR-126).
@@ -392,10 +503,12 @@ const CONFLICT_OF_THE_CLAIMS: &str = "a requested capability is under one or mor
      capabilities of the ID-JAG's claims whose limits one capability cannot carry together";
 
 /// What [`narrow`] gives: the root token's capabilities and, under `[idps.id_jag_ceiling]`,
-/// the claims that narrowed (for the record) and their names and values (for the log line).
+/// the claims that narrowed (for the record's arguments and its `id_jag_ceiling` member) and
+/// their names and values (for the log line).
 pub(crate) struct Narrowed {
     pub(crate) capabilities: CapabilitySet,
     ceiling_claims: Option<Vec<&'static str>>,
+    ceiling_record: Option<CeilingInfo>,
     ceiling_log: Option<(String, String)>,
 }
 
@@ -600,15 +713,20 @@ pub(crate) fn narrow_with(
                 applied.claims.join(","),
                 ceiling_claim_values(&applied.claims, claims),
             ));
+            // The full values, not the log line's cut ones: the digest lets an investigation
+            // check the claims of an ID-JAG it holds against the record (SR-126).
+            let ceiling_record = Some(CeilingInfo::new(applied.claims.iter().copied(), claims));
             Ok(Narrowed {
                 capabilities: narrowed,
                 ceiling_claims: Some(applied.claims),
+                ceiling_record,
                 ceiling_log,
             })
         }
         None => Ok(Narrowed {
             capabilities,
             ceiling_claims: None,
+            ceiling_record: None,
             ceiling_log: None,
         }),
     }
@@ -638,6 +756,130 @@ fn ceiling_claim_values(names: &[&str], claims: &serde_json::Map<String, Value>)
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// What the binding of a hop-0 request depends on, for [`verified_binding`].
+struct Binder<'a> {
+    /// `[token] dpop = "off"`.
+    dpop_off: bool,
+    /// `[token] tls_client_certificate_bound_access_tokens`.
+    cert_bound_tokens: bool,
+    /// The SHA-256 of the certificate that authenticated the agent, if one did.
+    authenticated_cert: Option<&'a [u8; 32]>,
+    /// Whether the request shows a verified client certificate at all.
+    request_has_cert: bool,
+    /// The request's headers (for a `DPoP` header).
+    headers: &'a HeaderMap,
+}
+
+/// The binding rules on the verified `cnf` of an ID-JAG (`cnf_claim`), given the binding the
+/// root token is about to get (`root`). Returns whether the ID-JAG is bound to a certificate
+/// (the record's `id_jag_cnf`).
+///
+/// - no `cnf`: nothing to check;
+/// - `cnf.jkt`: the root token is bound to that key, else `credential_pop_mismatch` (another
+///   key) or `credential_pop_required` (no key, or the agent's certificate);
+/// - `cnf.x5t#S256`: [`check_cert_bound_id_jag`], and the root token is bound to that
+///   certificate, else `credential_cert_mismatch`.
+fn verified_binding(
+    cnf_claim: &claims::IdJagCnf,
+    root: Option<&attenuo_token::Confirmation>,
+    b: &Binder<'_>,
+) -> Result<bool, ApiError> {
+    match cnf_claim {
+        claims::IdJagCnf::None => Ok(false),
+        // A sender-constrained ID-JAG (draft -04 §9.8.1.2, -06 §4.4.1): the request must
+        // carry a DPoP proof by the key in `cnf.jkt`, and the root token is then bound to
+        // that key.
+        claims::IdJagCnf::Jkt(jkt) => match root {
+            Some(c) if c.key_thumbprint() == Some(jkt.as_str()) => Ok(false),
+            Some(attenuo_token::Confirmation::Jkt(_)) => Err(IntakeError::PopMismatch.into()),
+            // Bound to the agent's certificate: the ID-JAG's key binding cannot be kept.
+            Some(attenuo_token::Confirmation::X5tS256(_)) => Err(IntakeError::PopRequired(
+                "the ID-JAG is bound to a DPoP key, and this server binds tokens of \
+                     agents that authenticate with a certificate to the certificate \
+                     ([token] tls_client_certificate_bound_access_tokens)"
+                    .into(),
+            )
+            .into()),
+            None => Err(IntakeError::PopRequired(if b.dpop_off {
+                "the ID-JAG is bound to a DPoP key and [token] dpop is off".into()
+            } else {
+                "the ID-JAG is bound to a DPoP key: send a DPoP proof by that key".into()
+            })
+            .into()),
+        },
+        // Bound to a TLS client certificate (-06 §9.11.2, RFC 8705 §3, ADR-0025): the
+        // agent authenticated with that certificate, and the root token is bound to it.
+        // `handle` decided this already from the payload; here it is decided from the
+        // verified claims.
+        claims::IdJagCnf::X5tS256(bound) => {
+            check_cert_bound_id_jag(
+                b.cert_bound_tokens,
+                b.authenticated_cert,
+                b.request_has_cert,
+                b.headers,
+                bound,
+            )?;
+            match root.and_then(attenuo_token::Confirmation::cert_thumbprint) {
+                Some(issued) if crate::cert_binding::check_cert(issued, Some(bound)).is_ok() => {}
+                // Not reached: the root token is bound to the certificate that
+                // authenticated the agent, which is the one checked. Fail closed.
+                _ => return Err(IntakeError::CertMismatch.into()),
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// The rules of an ID-JAG bound to a TLS client certificate (`cnf.x5t#S256`, SHA-256
+/// `bound`; draft -06 §9.11.2, RFC 8705 §3,
+/// [ADR-0025](../../docs/decisions/0025-id-jag-certificate-binding.md)), in this order:
+///
+/// 1. no `DPoP` header: the root token gets one binding, the certificate
+///    (400 `invalid_request` / `dpop_with_certificate_binding`);
+/// 2. `[token] tls_client_certificate_bound_access_tokens` on (`enabled`): otherwise the root
+///    token would be a bearer token, so the ID-JAG's binding would be lost
+///    (`credential_cert_required`);
+/// 3. the agent authenticated with a TLS client certificate on this request
+///    (`self_signed_tls_client_auth` or `tls_client_auth`, from the handshake or from a
+///    trusted proxy): `authenticated` is its SHA-256. A certificate on the request
+///    (`request_has_cert`) that did not authenticate the agent does not count
+///    (`credential_cert_required`);
+/// 4. that certificate is the bound one, compared in constant time
+///    (`credential_cert_mismatch`).
+///
+/// Every refusal but the first is 400 `invalid_grant`, as for `cnf.jkt` (-06 §9.11).
+fn check_cert_bound_id_jag(
+    enabled: bool,
+    authenticated: Option<&[u8; 32]>,
+    request_has_cert: bool,
+    headers: &HeaderMap,
+    bound: &[u8; 32],
+) -> Result<(), ApiError> {
+    if crate::dpop::header_proof(headers)?.is_some() {
+        return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
+    }
+    if !enabled {
+        return Err(IntakeError::CertRequired(
+            "this server does not bind its tokens to client certificates \
+             ([token] tls_client_certificate_bound_access_tokens is off)",
+        )
+        .into());
+    }
+    let Some(authenticated) = authenticated else {
+        return Err(IntakeError::CertRequired(if request_has_cert {
+            "the agent did not authenticate with the TLS client certificate of this request"
+        } else {
+            "the request shows no verified TLS client certificate"
+        })
+        .into());
+    };
+    if crate::routes::admin::constant_time_eq(authenticated, bound) {
+        Ok(())
+    } else {
+        Err(IntakeError::CertMismatch.into())
+    }
 }
 
 /// Which credential the request carries, by grant type and token type.
@@ -678,14 +920,22 @@ fn authenticate_client(
     agents: &Clients,
     headers: &HeaderMap,
     req: &IntakeRequest,
-    assertion: Option<&str>,
+    assertion: Option<(&str, &FetchedKey)>,
+    cert: Option<&ClientCertificate>,
     now: OffsetDateTime,
 ) -> Result<Authenticated, ApiError> {
-    agents.authenticate(
+    let none = FetchedKey::none();
+    let (assertion, fetched) = match assertion {
+        Some((a, f)) => (Some(a), f),
+        None => (None, &none),
+    };
+    agents.authenticate_with(
         headers,
         req.client_id.as_deref(),
         req.client_secret.as_deref(),
         assertion,
+        fetched,
+        cert,
         now,
     )
 }
@@ -696,19 +946,27 @@ type AgentAuth = (String, &'static str, Option<Authenticated>);
 
 /// Authenticate the agent of a hop-0 request under `[token] actor_auth` (see the module
 /// docs), and check that `actor` and `client_id` name it. Returns the agent id, how it
-/// authenticated (`client_secret`, `private_key_jwt`, `actor_token`,
-/// `actor_token+client_secret` or `actor_token+private_key_jwt`) and, for client credentials,
-/// the [`Authenticated`] to commit.
+/// authenticated (`client_secret`, `private_key_jwt`, `self_signed_tls_client_auth`,
+/// `actor_token`, or `actor_token+` one of the three) and, for client credentials, the
+/// [`Authenticated`] to commit.
+#[allow(clippy::too_many_arguments)]
 fn authenticate_agent(
     agents: &Clients,
     mode: ActorAuth,
     headers: &HeaderMap,
     req: &IntakeRequest,
-    assertion: Option<&str>,
+    assertion: Option<(&str, &FetchedKey)>,
+    cert: Option<&ClientCertificate>,
     actor: Option<&VerifiedActor>,
     now: OffsetDateTime,
 ) -> Result<AgentAuth, ApiError> {
-    let presented = clientauth::presented(headers, req.client_secret.as_deref(), assertion)?;
+    let presented = clientauth::presented(
+        headers,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+        assertion.map(|(a, _)| a),
+        cert,
+    )?;
     if presented && mode == ActorAuth::ActorToken {
         return Err(invalid_request(
             "client_auth_not_accepted",
@@ -729,7 +987,7 @@ fn authenticate_agent(
                 }
             }
             if presented {
-                let client = authenticate_client(agents, headers, req, assertion, now)?;
+                let client = authenticate_client(agents, headers, req, assertion, cert, now)?;
                 let id = client.id().to_owned();
                 if id != verified.agent {
                     return Err(invalid_request(
@@ -754,7 +1012,7 @@ fn authenticate_agent(
             ));
         }
         None => {
-            let client = authenticate_client(agents, headers, req, assertion, now)?;
+            let client = authenticate_client(agents, headers, req, assertion, cert, now)?;
             (
                 client.id().to_owned(),
                 client.method().as_str(),
@@ -813,7 +1071,7 @@ mod tests {
         h: &HeaderMap,
         r: &IntakeRequest,
     ) -> Result<String, ApiError> {
-        authenticate_client(agents, h, r, None, now()).map(|c| c.id().to_owned())
+        authenticate_client(agents, h, r, None, None, now()).map(|c| c.id().to_owned())
     }
 
     fn req(id: Option<&str>, secret: Option<&str>) -> IntakeRequest {
@@ -900,6 +1158,17 @@ mod tests {
             id: "a".into(),
             secret_sha256: None,
             jwks: None,
+            jwks_url: None,
+            jwks_ttl_seconds: None,
+            ca_pem_path: None,
+            tls_client_cert_sha256: None,
+            tls_client_ca_pem_path: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_dns: None,
+            tls_client_crl_paths: None,
+            tls_client_crl_issuer_pem_path: None,
+            tls_client_crl_stale: None,
+            tls_client_crl_missing: None,
         };
         let e = validate_agents(&[neither]).err().unwrap().to_string();
         assert!(e.contains("set secret_sha256, jwks"), "{e}");
@@ -920,7 +1189,7 @@ mod tests {
     fn agent_auth_follows_actor_auth_modes() {
         let h = HeaderMap::new();
         let auth = |mode, r: &IntakeRequest, actor: Option<&VerifiedActor>| {
-            authenticate_agent(&agents(), mode, &h, r, None, actor, now())
+            authenticate_agent(&agents(), mode, &h, r, None, None, actor, now())
                 .map(|(a, how, _)| (a, how))
         };
         let desc = |r: Result<(String, &'static str), ApiError>| r.unwrap_err().description;
@@ -1011,8 +1280,18 @@ mod tests {
         };
         let h = HeaderMap::new();
         let auth = |mode, a: &str, actor: Option<&VerifiedActor>| {
-            authenticate_agent(&agents, mode, &h, &req(None, None), Some(a), actor, now())
-                .map(|(a, how, c)| (a, how, c.is_some()))
+            let none = FetchedKey::none();
+            authenticate_agent(
+                &agents,
+                mode,
+                &h,
+                &req(None, None),
+                Some((a, &none)),
+                None,
+                actor,
+                now(),
+            )
+            .map(|(a, how, c)| (a, how, c.is_some()))
         };
         let desc = |r: Result<(String, &'static str, bool), ApiError>| r.unwrap_err().description;
         assert_eq!(
@@ -1048,6 +1327,132 @@ mod tests {
             )),
             Some("client_auth_not_accepted")
         );
+    }
+
+    /// The rules of an ID-JAG bound to a certificate, in their order: a DPoP proof first, then
+    /// the setting, then a certificate that authenticated the agent, then the thumbprint.
+    #[test]
+    fn a_certificate_bound_id_jag_needs_the_certificate_that_authenticated() {
+        let bound = [1u8; 32];
+        let other = [2u8; 32];
+        let none = HeaderMap::new();
+        let mut dpop = HeaderMap::new();
+        dpop.insert("dpop", HeaderValue::from_static("x.y.z"));
+        let code = |r: Result<(), ApiError>| r.unwrap_err().stable_code().to_owned();
+        let check = |enabled, authenticated, on_request, headers: &HeaderMap| {
+            check_cert_bound_id_jag(enabled, authenticated, on_request, headers, &bound)
+        };
+        assert!(check(true, Some(&bound), true, &none).is_ok());
+        for (enabled, authenticated, on_request, headers, want) in [
+            (
+                true,
+                Some(&bound),
+                true,
+                &dpop,
+                "dpop_with_certificate_binding",
+            ),
+            (
+                false,
+                Some(&bound),
+                true,
+                &dpop,
+                "dpop_with_certificate_binding",
+            ),
+            (false, Some(&bound), true, &none, "credential_cert_required"),
+            (true, None, true, &none, "credential_cert_required"),
+            (true, None, false, &none, "credential_cert_required"),
+            (true, Some(&other), true, &none, "credential_cert_mismatch"),
+        ] {
+            let e = check(enabled, authenticated, on_request, headers).unwrap_err();
+            assert_eq!(e.stable_code(), want);
+            let error = if want == "dpop_with_certificate_binding" {
+                "invalid_request"
+            } else {
+                "invalid_grant"
+            };
+            assert_eq!((e.status.as_u16(), e.code.as_str()), (400, error), "{want}");
+        }
+        // A thumbprint that differs in its last byte only.
+        let mut near = bound;
+        near[31] ^= 1;
+        assert_eq!(
+            code(check(true, Some(&near), true, &none)),
+            "credential_cert_mismatch"
+        );
+    }
+
+    /// The checks on the verified claims, which also hold when the earlier pass on the
+    /// payload did not run: a `cnf.x5t#S256` needs the certificate that authenticated the
+    /// agent and a root token bound to it; a `cnf.jkt` needs a root token bound to its key.
+    #[test]
+    fn the_verified_cnf_decides_the_binding() {
+        use attenuo_token::Confirmation;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let bound = [3u8; 32];
+        let other = [4u8; 32];
+        let x5t = |d: &[u8; 32]| Confirmation::x5t_s256(URL_SAFE_NO_PAD.encode(d));
+        let headers = HeaderMap::new();
+        let binder = |authenticated: Option<&'static [u8; 32]>| Binder {
+            dpop_off: false,
+            cert_bound_tokens: true,
+            authenticated_cert: authenticated,
+            request_has_cert: authenticated.is_some(),
+            headers: &headers,
+        };
+        static BOUND: [u8; 32] = [3u8; 32];
+        static OTHER: [u8; 32] = [4u8; 32];
+        let cert = claims::IdJagCnf::X5tS256(bound);
+        let code = |r: Result<bool, ApiError>| r.unwrap_err().stable_code().to_owned();
+
+        assert!(verified_binding(&cert, Some(&x5t(&bound)), &binder(Some(&BOUND))).unwrap());
+        // The root token would be unbound, bound to a key, or bound to another certificate.
+        for root in [None, Some(Confirmation::jkt("k")), Some(x5t(&other))] {
+            assert_eq!(
+                code(verified_binding(
+                    &cert,
+                    root.as_ref(),
+                    &binder(Some(&BOUND))
+                )),
+                "credential_cert_mismatch",
+                "{root:?}"
+            );
+        }
+        // The agent did not authenticate with the bound certificate.
+        assert_eq!(
+            code(verified_binding(&cert, Some(&x5t(&bound)), &binder(None))),
+            "credential_cert_required"
+        );
+        assert_eq!(
+            code(verified_binding(
+                &cert,
+                Some(&x5t(&bound)),
+                &binder(Some(&OTHER))
+            )),
+            "credential_cert_mismatch"
+        );
+        let mut off = binder(Some(&BOUND));
+        off.cert_bound_tokens = false;
+        assert_eq!(
+            code(verified_binding(&cert, Some(&x5t(&bound)), &off)),
+            "credential_cert_required"
+        );
+
+        // `cnf.jkt` and no `cnf`.
+        let jkt = claims::IdJagCnf::Jkt("k".into());
+        let b = binder(None);
+        assert!(!verified_binding(&jkt, Some(&Confirmation::jkt("k")), &b).unwrap());
+        assert_eq!(
+            code(verified_binding(&jkt, Some(&Confirmation::jkt("j")), &b)),
+            "credential_pop_mismatch"
+        );
+        for root in [None, Some(x5t(&bound))] {
+            assert_eq!(
+                code(verified_binding(&jkt, root.as_ref(), &b)),
+                "credential_pop_required"
+            );
+        }
+        assert!(!verified_binding(&claims::IdJagCnf::None, None, &b).unwrap());
+        assert!(!verified_binding(&claims::IdJagCnf::None, Some(&x5t(&bound)), &b).unwrap());
     }
 
     #[test]

@@ -21,14 +21,20 @@ mod out;
 mod cli;
 mod client;
 mod client_key;
+mod compact_cmd;
+mod connect;
 mod dpop_key;
 mod health;
+mod init_cmd;
 mod jwt;
 mod operator_cmd;
 mod policy_cmd;
+mod prune_cmd;
 mod render;
 mod secrets;
+mod sse;
 mod stdio_bridge;
+mod tls;
 mod watch;
 
 #[cfg(test)]
@@ -45,10 +51,12 @@ use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 
 use cli::{
-    AdminCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd, Cli, Command, ExportFormat, Field,
-    HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd, TokenCmd,
+    AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
+    Cli, Command, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd,
+    TokenCmd,
 };
 use client::{query_escape, Client};
+use prune_cmd::{audit_prune, PruneArgs};
 use render::fmt_audit_entry;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,6 +139,10 @@ fn print_json(v: &Value) -> Result<()> {
 
 async fn run(cli: Cli) -> Result<Outcome> {
     let json = cli.json;
+    if matches!(cli.command, Command::Connect(_)) && cli.admin_token_stdin {
+        // Standard input carries the MCP messages.
+        anyhow::bail!("connect reads MCP messages from standard input: --admin-token-stdin cannot be used with it");
+    }
     // `token inspect` without --verify is purely local; do not insist on a sane --server.
     let mut stdin = secrets::Stdin::default();
     let admin_token = secrets::resolve(
@@ -141,14 +153,30 @@ async fn run(cli: Cli) -> Result<Outcome> {
         secrets::ADMIN_TOKEN_ENV,
         &mut stdin,
     )?;
+    // Read and checked before anything is sent, whatever the command: a client certificate
+    // without its key, or a file that cannot be read, is an error here.
+    let tls = tls::Tls::from_flags(
+        cli.tls_ca_cert.as_deref(),
+        cli.tls_client_cert.as_deref(),
+        cli.tls_client_key.as_deref(),
+    )?;
     // An empty `ATTENUO_ADMIN_SERVER` (a compose file's `${VAR:-}`) counts as unset.
+    // Whether the TLS options fit the URLs is checked where a client for them is built
+    // (`Client::new`, `connect::run`), so a command that sends nothing is not refused.
     let admin_server = cli.admin_server.as_deref().filter(|s| !s.is_empty());
-    let client = Client::new(&cli.server, admin_server, admin_token);
+    let client = Client::new(&cli.server, admin_server, admin_token, &tls);
     match cli.command {
-        Command::Token(TokenCmd::Inspect(args)) => inspect(client.ok(), args, json).await,
+        Command::Token(TokenCmd::Inspect(args)) => inspect(client, args, json).await,
         Command::Health(a) => health(&client?, &a, json).await,
         // Talks to no attenuo server.
         Command::StdioBridge(a) => stdio_bridge::run(a).await.map(|()| Outcome::Ok),
+        Command::Init(a) => init_cmd::run(a).await.map(|()| Outcome::Ok),
+        Command::Connect(a) => connect::run(&cli.server, a, &tls)
+            .await
+            .map(|code| match code {
+                0 => Outcome::Ok,
+                code => Outcome::Exit(code),
+            }),
         Command::Admin(AdminCmd::Operator(OperatorCmd::New {
             name,
             role,
@@ -317,6 +345,11 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 if let Some(secret) = secret {
                     body["client_id"] = client_id.into();
                     body["client_secret"] = secret.into();
+                } else if tls.has_client_cert() && body.get("actor_token").is_none() {
+                    // RFC 8705 `self_signed_tls_client_auth`: the certificate on the connection
+                    // authenticates the `client_id`. Not next to an actor token, where a
+                    // `client_id` would make the certificate count too.
+                    body["client_id"] = client_id.into();
                 }
             }
             let given = a
@@ -526,7 +559,9 @@ async fn run(cli: Cli) -> Result<Outcome> {
         Command::Approval(ApprovalCmd::Decline { id }) => {
             approval_decide(&client?, &id, "decline", json).await
         }
-        Command::Approval(ApprovalCmd::Verify(args)) => approval_verify(client, args, json).await,
+        Command::Approval(ApprovalCmd::Verify(args)) => {
+            approval_verify(client, &tls, args, json).await
+        }
         Command::Budget(BudgetCmd::Refund {
             decision_id,
             reason,
@@ -609,23 +644,42 @@ async fn run(cli: Cli) -> Result<Outcome> {
             Ok(Outcome::Ok)
         }
         Command::Audit(AuditCmd::Verify {
-            file: Some(file),
+            file,
             jwks,
             allow_unsigned_tail,
             checkpoints,
-        }) => {
-            let options = attenuo_audit::VerifyOptions {
-                allow_unsigned_tail,
-            };
-            audit_verify_file(
+        }) if !file.is_empty() => {
+            audit_verify_files(
                 client,
                 &file,
                 jwks.as_deref(),
                 checkpoints.as_deref(),
-                options,
+                allow_unsigned_tail,
                 json,
             )
             .await
+        }
+        Command::Audit(AuditCmd::Prune {
+            before,
+            through,
+            archive,
+            jwks,
+            dry_run,
+            reuse_archive,
+        }) => {
+            let args = PruneArgs {
+                before,
+                through,
+                archive,
+                jwks,
+                dry_run,
+                reuse_archive,
+            };
+            audit_prune(&client?, &args, json).await
+        }
+        // Offline: works on the file, talks to no server.
+        Command::Audit(AuditCmd::Compact { db, dry_run }) => {
+            compact_cmd::audit_compact(&db, dry_run, json)
         }
         Command::Audit(AuditCmd::Export {
             from,
@@ -806,6 +860,50 @@ async fn run(cli: Cli) -> Result<Outcome> {
             } else {
                 Outcome::No
             })
+        }
+        Command::Admin(AdminCmd::Agent(AgentCmd::Reload {
+            allow_empty,
+            allow_mismatch,
+        })) => {
+            let body = json!({"allow_empty": allow_empty, "allow_mismatch": allow_mismatch});
+            let resp = client?.admin_post("/admin/agents/reload", &body).await?;
+            if json {
+                print_json(&resp)?;
+            } else {
+                out!("{}", render::render_agents_reload(&resp))?;
+            }
+            // The reload happened: exit 0, with each warning on stderr, in both modes.
+            err!("{}", render::agents_reload_warnings(&resp));
+            Ok(Outcome::Ok)
+        }
+        Command::Admin(AdminCmd::Key(AdminKeyCmd::Reload {
+            allow_drop_current,
+            allow_drop_audit_key,
+            allow_mismatch,
+        })) => {
+            let body = json!({
+                "allow_drop_current": allow_drop_current,
+                "allow_drop_audit_key": allow_drop_audit_key,
+                "allow_mismatch": allow_mismatch,
+            });
+            let resp = client?.admin_post("/admin/keys/reload", &body).await?;
+            if json {
+                print_json(&resp)?;
+            } else {
+                out!("{}", render::render_keys_reload(&resp))?;
+            }
+            // The reload happened: exit 0, with each warning on stderr, in both modes.
+            err!("{}", render::keys_reload_warnings(&resp));
+            Ok(Outcome::Ok)
+        }
+        Command::Admin(AdminCmd::Tls(AdminTlsCmd::Reload)) => {
+            let resp = client?.admin_post("/admin/tls/reload", &json!({})).await?;
+            if json {
+                print_json(&resp)?;
+            } else {
+                out!("{}", render::render_tls_reload(&resp))?;
+            }
+            Ok(Outcome::Ok)
         }
         Command::Admin(AdminCmd::Operator(OperatorCmd::Reload)) => {
             let resp = client?
@@ -1033,7 +1131,7 @@ fn print_token(resp: &Value, only: Option<Field>, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn inspect(client: Option<Client>, args: cli::InspectArgs, json: bool) -> Result<Outcome> {
+async fn inspect(client: Result<Client>, args: cli::InspectArgs, json: bool) -> Result<Outcome> {
     let token = if args.jwt == "-" {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
@@ -1045,7 +1143,7 @@ async fn inspect(client: Option<Client>, args: cli::InspectArgs, json: bool) -> 
     let now = OffsetDateTime::now_utc();
     let mut verdict: Option<Result<attenuo_token::VerifiedToken>> = None;
     if args.verify {
-        let client = client.context("--verify needs a valid --server URL to fetch the JWKS")?;
+        let client = client.context("--verify fetches the JWKS from --server")?;
         let jwks = client.get("/.well-known/jwks.json").await?;
         verdict = Some(jwt::verify_with_jwks(
             &token,
@@ -1085,11 +1183,17 @@ async fn inspect(client: Option<Client>, args: cli::InspectArgs, json: bool) -> 
             _ => c.may_act.as_ref(),
         };
         outln!("{}", render::fmt_may_act(may_act))?;
-        if let Some(cnf) = &c.cnf {
-            outln!(
-                "bound to DPoP key jkt {} (needs a proof by that key)",
-                cnf.jkt
-            )?;
+        match &c.cnf {
+            Some(attenuo_token::Confirmation::Jkt(jkt)) => {
+                outln!("bound to DPoP key jkt {jkt} (needs a proof by that key)")?;
+            }
+            Some(attenuo_token::Confirmation::X5tS256(t)) => {
+                outln!(
+                    "bound to TLS client certificate x5t#S256 {t} (needs a connection that \
+                     shows that certificate)"
+                )?;
+            }
+            None => {}
         }
         match &verdict {
             None => outln!("signature NOT verified (decoded only; pass --verify to check it)")?,
@@ -1196,6 +1300,7 @@ async fn approval_decide(client: &Client, id: &str, decision: &str, json: bool) 
 /// `approval verify`: check an approval token offline against the issuer's JWKS.
 async fn approval_verify(
     client: Result<Client>,
+    tls: &tls::Tls,
     args: cli::ApprovalVerifyArgs,
     json: bool,
 ) -> Result<Outcome> {
@@ -1209,7 +1314,13 @@ async fn approval_verify(
     let (header, claims) = jwt::decode_approval_unverified(&token)?;
     let jwks: Value = match args.jwks.as_deref() {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
-            let resp = client::http_client()?
+            // `--tls-ca-cert` applies, and the client certificate only for a URL on the
+            // origin of `--server`. Without a valid `--server`, no certificate at all.
+            let http = match client.as_ref() {
+                Ok(c) => c.http_for_url(u)?,
+                Err(_) => tls.build(tls::Target::Admin, client::client_builder())?,
+            };
+            let resp = http
                 .get(u)
                 .send()
                 .await
@@ -1414,10 +1525,30 @@ fn tools_text(resp: &Value) -> PrintedText {
 fn verify_lines(resp: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if resp["first_bad_seq"].is_null() {
-        out.push(format!(
-            "audit chain OK: {} entries verified",
-            resp["entries"]
-        ));
+        let anchors_ok = resp["bad_anchors"].as_array().is_none_or(Vec::is_empty);
+        match resp["pruned_through"].as_u64() {
+            Some(b) if anchors_ok => out.push(format!(
+                "audit chain OK: {} entries verified from seq {} (pruned through {b}; anchor \
+                 signature OK)",
+                resp["entries"],
+                b + 1
+            )),
+            Some(b) => out.push(format!(
+                "audit chain links: {} entries verified from seq {} (pruned through {b})",
+                resp["entries"],
+                b + 1
+            )),
+            None if anchors_ok => out.push(format!(
+                "audit chain OK: {} entries verified",
+                resp["entries"]
+            )),
+            // A prune anchor failed, so the walk ran from genesis: the rows link, but the
+            // log's start is not what its anchor says.
+            None => out.push(format!(
+                "audit chain links: {} entries verified from genesis (a prune anchor is INVALID)",
+                resp["entries"]
+            )),
+        }
     } else {
         out.push(format!(
             "audit chain BROKEN at seq {} ({} entries examined)",
@@ -1440,37 +1571,60 @@ fn verify_lines(resp: &Value) -> Vec<String> {
             bad["reason"].as_str().unwrap_or("unknown")
         ));
     }
+    for bad in resp["bad_anchors"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "prune anchor through seq {} INVALID: {}",
+            bad["through_seq"],
+            bad["reason"].as_str().unwrap_or("unknown")
+        ));
+    }
     out
 }
 
 /// Request path of `audit export`.
-fn export_path(from: u64, to: Option<u64>, filter: &attenuo_audit::RecordFilter) -> String {
-    let mut path = format!("/admin/audit/export?from={from}");
+/// Without `from` the server starts at the first entry it holds (after a prune, one above the
+/// boundary).
+fn export_path(from: Option<u64>, to: Option<u64>, filter: &attenuo_audit::RecordFilter) -> String {
+    let mut params = Vec::new();
+    if let Some(from) = from {
+        params.push(format!("from={from}"));
+    }
     if let Some(to) = to {
-        path.push_str(&format!("&to={to}"));
+        params.push(format!("to={to}"));
     }
     if let Some(kind) = filter.kind {
-        path.push_str(&format!("&kind={kind}"));
+        params.push(format!("kind={kind}"));
     }
     if let Some(chain_id) = &filter.chain_id {
-        path.push_str(&format!("&chain_id={}", query_escape(chain_id)));
+        params.push(format!("chain_id={}", query_escape(chain_id)));
     }
     if let Some(tool) = &filter.tool {
-        path.push_str(&format!("&tool={}", query_escape(tool)));
+        params.push(format!("tool={}", query_escape(tool)));
     }
     match filter.decision {
-        Some(attenuo_core::Decision::Allow) => path.push_str("&decision=allow"),
-        Some(attenuo_core::Decision::Deny) => path.push_str("&decision=deny"),
+        Some(attenuo_core::Decision::Allow) => params.push("decision=allow".into()),
+        Some(attenuo_core::Decision::Deny) => params.push("decision=deny".into()),
         None => {}
     }
-    path
+    if params.is_empty() {
+        "/admin/audit/export".to_string()
+    } else {
+        format!("/admin/audit/export?{}", params.join("&"))
+    }
 }
 
 /// `audit export`: stream the server's JSON Lines to `out` (or stdout), or collect them into
 /// one JSON object for `--format json`.
+///
+/// With `out` a regular file (or a name not taken yet), the export goes to a temporary file
+/// next to it, flushed to disk, and is renamed to `out` only once the server's body ended
+/// without an error: an export the server cut short (a prune that committed while it
+/// streamed) leaves no file that looks complete. A file it replaces keeps its mode. Any other
+/// `out` (a symbolic link, `/dev/stdout`, a FIFO, a process substitution, anything under
+/// `/dev` or `/proc`) is written directly, as before.
 async fn audit_export(
     client: &Client,
-    from: u64,
+    from: Option<u64>,
     to: Option<u64>,
     filter: &attenuo_audit::RecordFilter,
     format: ExportFormat,
@@ -1479,17 +1633,73 @@ async fn audit_export(
     use std::io::Write;
 
     let path = export_path(from, to, filter);
-    let mut resp = client.admin_get_stream(&path).await?;
-    let mut sink: Box<dyn Write> = match out {
-        Some(p) => Box::new(std::io::BufWriter::new(
-            std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?,
-        )),
-        None => Box::new(std::io::BufWriter::new(out::Stdout)),
+    let resp = client.admin_get_stream(&path).await?;
+    let Some(out) = out else {
+        let mut sink = std::io::BufWriter::new(out::Stdout);
+        write_export(resp, format, &mut sink).await?;
+        sink.flush()?;
+        return Ok(Outcome::Ok);
     };
+    let existing = match std::fs::symlink_metadata(out) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", out.display())),
+    };
+    let special_dir = {
+        let dir = out.parent().unwrap_or(std::path::Path::new(""));
+        let dir = std::fs::canonicalize(if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        })
+        .unwrap_or_else(|_| dir.to_path_buf());
+        dir.starts_with("/dev") || dir.starts_with("/proc")
+    };
+    if special_dir || existing.as_ref().is_some_and(|m| !m.file_type().is_file()) {
+        let file =
+            std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
+        let mut sink = std::io::BufWriter::new(file);
+        write_export(resp, format, &mut sink).await?;
+        sink.flush()?;
+        return Ok(Outcome::Ok);
+    }
+    let tmp = partial_path(out);
+    let file = create_partial(&tmp, false)?;
+    let written = async {
+        let mut sink = std::io::BufWriter::new(file);
+        write_export(resp, format, &mut sink).await?;
+        let file = sink.into_inner().map_err(|e| e.into_error())?;
+        if let Some(m) = &existing {
+            file.set_permissions(m.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, out).with_context(|| format!("renaming to {}", out.display()))?;
+        // Best effort for an export: the file is complete either way.
+        let _ = sync_parent(out);
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!("the export was not written to {}", out.display())));
+    }
+    Ok(Outcome::Ok)
+}
+
+/// Copy an export body to `sink`: the JSON Lines as they come, or one JSON object.
+async fn write_export(
+    mut resp: reqwest::Response,
+    format: ExportFormat,
+    sink: &mut impl std::io::Write,
+) -> Result<()> {
     match format {
         ExportFormat::Jsonl => {
             // Stop reading once the reader of stdout has gone (`audit export | head`).
-            while let Some(chunk) = resp.chunk().await? {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .context("the server ended the export early")?
+            {
                 sink.write_all(&chunk)?;
                 if out::closed() {
                     break;
@@ -1497,29 +1707,76 @@ async fn audit_export(
             }
         }
         ExportFormat::Json => {
-            let text = resp.text().await?;
+            let text = resp
+                .text()
+                .await
+                .context("the server ended the export early")?;
             let export = attenuo_audit::parse_export(&text)?;
-            serde_json::to_writer_pretty(&mut sink, &attenuo_audit::to_json_form(&export))?;
+            serde_json::to_writer_pretty(&mut *sink, &attenuo_audit::to_json_form(&export))?;
             writeln!(sink)?;
         }
     }
-    sink.flush()?;
-    Ok(Outcome::Ok)
+    Ok(())
 }
 
-/// `audit verify --file`: check an export with nothing but the issuer's JWKS.
-async fn audit_verify_file(
-    client: Result<Client>,
-    file: &std::path::Path,
+/// The temporary name an export to `out` is written under first:
+/// `.<name>.partial-<pid>-<random>` in the same directory, so the final rename or link stays
+/// on one file system and two runs never pick the same name.
+fn partial_path(out: &std::path::Path) -> std::path::PathBuf {
+    use ring::rand::SecureRandom;
+
+    let name = out
+        .file_name()
+        .map_or_else(|| "export".into(), |n| n.to_string_lossy().into_owned());
+    let mut r = [0u8; 6];
+    // Without randomness the pid alone still names it; `create_new` refuses a clash.
+    let _ = ring::rand::SystemRandom::new().fill(&mut r);
+    out.with_file_name(format!(
+        ".{name}.partial-{}-{}",
+        std::process::id(),
+        hex::encode(r)
+    ))
+}
+
+/// Create `tmp` for writing, failing if it exists; with `private`, readable and writable by
+/// the owner only (mode 0600 on Unix).
+fn create_partial(tmp: &std::path::Path, private: bool) -> Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    o.open(tmp)
+        .with_context(|| format!("creating {}", tmp.display()))
+}
+
+/// Flush the directory holding `path`, so a rename or link into it survives a crash. On a
+/// platform that cannot open a directory (Windows) there is nothing to flush.
+fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// The issuer keys, from `jwks` when given, else from the server's `/.well-known/jwks.json`.
+async fn issuer_keys(
+    client: Result<&Client>,
     jwks: Option<&std::path::Path>,
-    shipped: Option<&std::path::Path>,
-    options: attenuo_audit::VerifyOptions,
-    json: bool,
-) -> Result<Outcome> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let export = attenuo_audit::parse_export(&text)
-        .with_context(|| format!("parsing {}", file.display()))?;
+) -> Result<attenuo_audit::CheckpointKeys> {
     let jwks: Value = match jwks {
         Some(p) => serde_json::from_str(
             &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
@@ -1530,40 +1787,182 @@ async fn audit_verify_file(
             .await
             .context("fetching the JWKS (or pass --jwks <file>)")?,
     };
-    let keys = attenuo_audit::CheckpointKeys::from_jwks(&jwks)?;
-    let report = attenuo_audit::verify_export_with(&export, &keys, options)?;
-    let mut v = serde_json::to_value(&report)?;
-    let mut ok = report.report.ok;
-    if let Some(p) = shipped {
-        let text =
-            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-        let lines = attenuo_audit::parse_shipped(&text)
-            .with_context(|| format!("parsing {}", p.display()))?;
-        let cross = attenuo_audit::cross_check(&export, &lines, &keys);
-        ok &= cross.ok;
-        v["shipped"] = serde_json::to_value(&cross)?;
-        v["ok"] = json!(ok);
-    }
-    if json {
-        print_json(&v)?;
-    } else {
-        for line in export_lines(&v) {
-            outln!("{line}")?;
+    Ok(attenuo_audit::CheckpointKeys::from_jwks(&jwks)?)
+}
+
+/// Read and parse an export file.
+fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    attenuo_audit::parse_export(&text).with_context(|| format!("parsing {}", file.display()))
+}
+
+/// `audit verify --file ...`: check one export, or several as one log, with nothing but the
+/// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
+/// links}`, where `links` lists each pair of neighbouring files that does not link.
+async fn audit_verify_files(
+    client: Result<Client>,
+    files: &[std::path::PathBuf],
+    jwks: Option<&std::path::Path>,
+    shipped: Option<&std::path::Path>,
+    allow_unsigned_tail: bool,
+    json: bool,
+) -> Result<Outcome> {
+    let exports = files
+        .iter()
+        .map(|f| read_export(f))
+        .collect::<Result<Vec<_>>>()?;
+    let keys = issuer_keys(client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")), jwks).await?;
+    let shipped = match shipped {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let checkpoints = attenuo_audit::parse_shipped(&text)
+                .with_context(|| format!("parsing {}", p.display()))?;
+            let anchors = attenuo_audit::parse_shipped_anchors(&text)
+                .with_context(|| format!("parsing {}", p.display()))?;
+            Some((checkpoints, anchors))
         }
-        if v.get("shipped").is_some() {
-            for line in shipped_lines(&v["shipped"]) {
+        None => None,
+    };
+    let mut ok = true;
+    let mut reports = Vec::new();
+    for (i, export) in exports.iter().enumerate() {
+        // Only the newest file may run past its last checkpoint.
+        let options = attenuo_audit::VerifyOptions {
+            allow_unsigned_tail: allow_unsigned_tail && i + 1 == exports.len(),
+        };
+        let report = attenuo_audit::verify_export_with(export, &keys, options)?;
+        let mut v = serde_json::to_value(&report)?;
+        let mut file_ok = report.report.ok;
+        if let Some((checkpoints, anchors)) = &shipped {
+            let cross = attenuo_audit::cross_check(export, checkpoints, &keys);
+            let anchors = attenuo_audit::cross_check_anchors(export, anchors, &keys);
+            file_ok &= cross.ok && anchors.ok;
+            v["shipped"] = serde_json::to_value(&cross)?;
+            v["shipped_anchors"] = serde_json::to_value(&anchors)?;
+            v["ok"] = json!(file_ok);
+        }
+        ok &= file_ok;
+        reports.push(v);
+    }
+    let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
+    let links = attenuo_audit::link_exports(&refs);
+    ok &= links.is_empty();
+    if let [v] = reports.as_slice() {
+        if json {
+            print_json(v)?;
+        } else {
+            for line in file_report_lines(v) {
                 outln!("{line}")?;
             }
         }
+        return Ok(if ok { Outcome::Ok } else { Outcome::No });
+    }
+    let name = |i: usize| files[i].display().to_string();
+    // Where the set starts: at genesis, right after a prune whose earlier files are not given,
+    // or in the middle of the log.
+    let head = reports.first().cloned().unwrap_or(Value::Null);
+    let start = if head["from_genesis"] == true {
+        "genesis"
+    } else if head["from_anchor"] == true {
+        "anchor"
+    } else {
+        "window"
+    };
+    if json {
+        let files_json: Vec<Value> = reports
+            .iter()
+            .zip(files)
+            .map(|(v, f)| {
+                let mut v = v.clone();
+                v["file"] = json!(f.display().to_string());
+                v
+            })
+            .collect();
+        let links_json: Vec<Value> = links
+            .iter()
+            .map(|l| {
+                json!({
+                    "earlier": name(l.earlier),
+                    "later": name(l.later),
+                    "reason": l.reason,
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "ok": ok,
+            "from_genesis": start == "genesis",
+            "from_anchor": start == "anchor",
+            "first_seq": head["first_seq"],
+            "last_seq": reports.last().map_or(Value::Null, |v| v["last_seq"].clone()),
+            "files": files_json,
+            "links": links_json,
+        }))?;
+    } else {
+        for (v, f) in reports.iter().zip(files) {
+            outln!("{}:", render::escape_controls(&f.display().to_string()))?;
+            for line in file_report_lines(v) {
+                outln!("  {line}")?;
+            }
+        }
+        for l in &links {
+            outln!(
+                "files do NOT link: {} then {}: {}",
+                render::escape_controls(&name(l.earlier)),
+                render::escape_controls(&name(l.later)),
+                l.reason
+            )?;
+        }
+        let first = head["first_seq"].as_u64();
+        let last = reports.last().and_then(|v| v["last_seq"].as_u64());
+        if let (true, Some(f), Some(l)) = (ok, first, last) {
+            let from = match start {
+                "genesis" => "from genesis".to_string(),
+                "anchor" => format!(
+                    "starting right after the prune through seq {} (the archives before it are \
+                     not among the files)",
+                    f - 1
+                ),
+                _ => format!(
+                    "starting at seq {f}, not at genesis: entries before it are not covered"
+                ),
+            };
+            outln!(
+                "files link: {} files hold seq {f}..{l} as one log, {from}",
+                reports.len()
+            )?;
+        }
+        outln!(
+            "{}",
+            if ok {
+                "all files: OK"
+            } else {
+                "all files: FAILED"
+            }
+        )?;
     }
     Ok(if ok { Outcome::Ok } else { Outcome::No })
+}
+
+/// The text of one file's verification, with the shipped cross-checks when they ran.
+fn file_report_lines(v: &Value) -> Vec<String> {
+    let mut out = export_lines(v);
+    if v.get("shipped").is_some() {
+        out.extend(shipped_lines(&v["shipped"]));
+    }
+    if v.get("shipped_anchors").is_some() {
+        out.extend(shipped_anchor_lines(&v["shipped_anchors"]));
+    }
+    out
 }
 
 /// Text for the cross-check against shipped checkpoints (`--checkpoints`).
 fn shipped_lines(v: &Value) -> Vec<String> {
     let mut out = vec![format!(
-        "shipped checkpoints: {} in the file, {} inside the export's range, {} match",
-        v["shipped"], v["in_range"], v["matched"]
+        "shipped checkpoints: {} in the file, {} inside the export's range, {} match, {} below \
+         it (pruned or archived)",
+        v["shipped"], v["in_range"], v["matched"], v["below_range"]
     )];
     for m in v["mismatches"].as_array().into_iter().flatten() {
         out.push(format!(
@@ -1575,9 +1974,10 @@ fn shipped_lines(v: &Value) -> Vec<String> {
     }
     if let Some(n) = v["beyond_range"].as_u64().filter(|n| *n > 0) {
         out.push(format!(
-            "note: {n} shipped checkpoints lie past the export's range and were not checked; if \
-             the export runs to the head of the log, the log is shorter than what was shipped \
-             (last shipped seq {})",
+            "note: {n} shipped checkpoints are newer than this export (past its range, last \
+             shipped seq {}) and were not checked; if this file should run to the head of the \
+             log (the retained export, or the last file of a set), it is cut short or the log \
+             is shorter than what was shipped",
             v["last_shipped_seq"]
         ));
     }
@@ -1588,6 +1988,32 @@ fn shipped_lines(v: &Value) -> Vec<String> {
             "shipped checkpoints: FAILED (signed again after shipping, or deleted)".to_string(),
         );
     }
+    out
+}
+
+/// Text for the cross-check against shipped prune anchors (`--checkpoints`).
+fn shipped_anchor_lines(v: &Value) -> Vec<String> {
+    if v["shipped"] == 0 && v["mismatches"].as_array().is_none_or(Vec::is_empty) {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "shipped prune anchors: {} in the file, {} the export must account for, {} accounted \
+         for, {} past its end",
+        v["shipped"], v["checked"], v["matched"], v["beyond_range"]
+    )];
+    for m in v["mismatches"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "shipped anchor through seq {} (line {}) MISMATCH: {}",
+            m["seq"],
+            m["line"],
+            m["reason"].as_str().unwrap_or_default()
+        ));
+    }
+    out.push(if v["ok"] == true {
+        "shipped prune anchors: OK".to_string()
+    } else {
+        "shipped prune anchors: FAILED".to_string()
+    });
     out
 }
 
@@ -1615,7 +2041,13 @@ fn export_lines(v: &Value) -> Vec<String> {
             v["unsigned_tail"]
         ));
     }
-    if v["from_genesis"] == false && v["first_seq"].is_u64() {
+    if v["from_anchor"] == true {
+        out.push(format!(
+            "the file continues a pruned log: its first entry links to the signed anchor in its \
+             header (entries before seq {} were pruned; check them in the archive)",
+            v["first_seq"]
+        ));
+    } else if v["from_genesis"] == false && v["first_seq"].is_u64() {
         out.push(format!(
             "note: the file does not start at the first entry of the log; entries before seq {} are not covered",
             v["first_seq"]
@@ -1801,6 +2233,57 @@ mod tests {
         assert_eq!(refund_refusal(&anyhow::anyhow!("no route"), "D1"), None);
     }
 
+    /// A pruned log (`[audit.retention]`): the live verify names the boundary and the anchor,
+    /// and an export from B + 1 says it continues the pruned log.
+    #[test]
+    fn verify_and_export_lines_name_the_prune_anchor() {
+        let v = json!({"entries": 15, "ok": true, "first_bad_seq": null, "checkpoints": 2,
+                       "last_signed_seq": 36, "unsigned_tail": 0, "bad_checkpoints": [],
+                       "pruned_through": 20, "anchors": 1, "bad_anchors": []});
+        let lines = verify_lines(&v);
+        assert_eq!(
+            lines[0],
+            "audit chain OK: 15 entries verified from seq 21 (pruned through 20; anchor signature OK)"
+        );
+        let bad = json!({"entries": 15, "ok": false, "first_bad_seq": null, "checkpoints": 2,
+                         "last_signed_seq": 36, "unsigned_tail": 0, "bad_checkpoints": [],
+                         "pruned_through": 20, "anchors": 1,
+                         "bad_anchors": [{"through_seq": 20, "reason": "bad signature"}]});
+        let lines = verify_lines(&bad);
+        assert!(!lines[0].contains("signature OK"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "prune anchor through seq 20 INVALID: bad signature"),
+            "{lines:?}"
+        );
+        // The anchor failed, so the server walked from genesis and found the rows intact:
+        // the first line must not say OK.
+        let genesis = json!({"entries": 36, "ok": false, "first_bad_seq": null,
+                             "checkpoints": 2, "last_signed_seq": 36, "unsigned_tail": 0,
+                             "bad_checkpoints": [], "pruned_through": null, "anchors": 1,
+                             "bad_anchors": [{"through_seq": 20, "reason": "bad signature"}]});
+        let lines = verify_lines(&genesis);
+        assert_eq!(
+            lines[0],
+            "audit chain links: 36 entries verified from genesis (a prune anchor is INVALID)"
+        );
+        let e = json!({"entries": 15, "ok": true, "first_bad_seq": null, "checkpoints": 2,
+                       "last_signed_seq": 36, "unsigned_tail": 0, "bad_checkpoints": [],
+                       "first_seq": 21, "last_seq": 36, "from_genesis": false,
+                       "from_anchor": true, "truncated": false, "outside_range": 0,
+                       "unsigned_tail_rejected": false, "pruned_through": 20});
+        let lines = export_lines(&e);
+        assert!(
+            lines.iter().any(|l| l.contains("continues a pruned log")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("not covered")),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn export_lines_describe_coverage_and_problems() {
         let v = json!({"entries": 5, "ok": false, "first_bad_seq": null, "checkpoints": 1,
@@ -1863,8 +2346,16 @@ mod tests {
     fn export_path_carries_range_and_escaped_filters() {
         use attenuo_audit::RecordFilter;
         assert_eq!(
-            export_path(1, None, &RecordFilter::default()),
+            export_path(Some(1), None, &RecordFilter::default()),
             "/admin/audit/export?from=1"
+        );
+        assert_eq!(
+            export_path(None, None, &RecordFilter::default()),
+            "/admin/audit/export"
+        );
+        assert_eq!(
+            export_path(None, Some(9), &RecordFilter::default()),
+            "/admin/audit/export?to=9"
         );
         let f = RecordFilter {
             kind: Some(attenuo_core::RecordKind::LeaseRenew),
@@ -1872,7 +2363,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            export_path(5, Some(9), &f),
+            export_path(Some(5), Some(9), &f),
             "/admin/audit/export?from=5&to=9&kind=lease_renew&chain_id=l%201%26x%3D%C3%A9"
         );
         let f = RecordFilter {
@@ -1881,7 +2372,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            export_path(1, None, &f),
+            export_path(Some(1), None, &f),
             "/admin/audit/export?from=1&tool=token.exchange&decision=deny"
         );
     }
@@ -1977,7 +2468,10 @@ mod tests {
 
     #[test]
     fn server_name_instead_of_url_is_explained() {
-        let err = Client::new("github", None, None).err().unwrap().to_string();
+        let err = Client::new("github", None, None, &tls::Tls::default())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("base URL"), "{err}");
     }
 }

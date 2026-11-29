@@ -30,6 +30,7 @@ pub mod budget;
 pub mod checkpoint;
 pub mod error;
 pub mod export;
+pub mod fsutil;
 pub mod lease;
 pub mod log;
 pub mod memory;
@@ -46,14 +47,14 @@ pub use approval::{
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{
-    verify_with_checkpoints, BadCheckpoint, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
-    CHECKPOINT_CONTEXT,
+    verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
+    SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
 };
 pub use error::AuditError;
 pub use export::{
-    checkpoint_line, entry_line, header_line, parse_export, to_json_form, verify_export,
-    verify_export_with, Export, ExportHeader, ExportReport, RecordFilter, VerifyOptions,
-    EXPORT_FORMAT,
+    checkpoint_line, entry_line, header_line, link_exports, parse_export, to_json_form,
+    verify_export, verify_export_file, verify_export_with, Export, ExportFileReport, ExportHeader,
+    ExportReport, LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT,
 };
 pub use lease::{
     approval_last_touched, lease_end, run_state_prunable, session_prunable, tree_prunable,
@@ -68,10 +69,19 @@ pub use memory::MemoryAudit;
 pub use query::{EntryFilter, Order};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use shipped::{
-    checkpoint_sha256, cross_check, parse_shipped, CrossCheckReport, ShippedCheckpoint,
-    ShippedLine, ShippedMismatch, SHIPPED_FORMAT,
+    checkpoint_sha256, cross_check, cross_check_anchors, parse_shipped, parse_shipped_anchors,
+    AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
+    ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+pub use sqlite::{
+    compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
+    TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
+};
+pub use sqlite::{
+    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
+};
 pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SqliteAudit,
     SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD,

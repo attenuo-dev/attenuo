@@ -25,6 +25,13 @@
 //! they existed reads exactly as it did, and a verifier that predates them still refuses a
 //! file filtered on them because it refuses any header that has a `filter` at all.
 //!
+//! A header may carry `anchor` (an [`Anchor`], audit retention) when the export starts right
+//! after a prune of the log: `from` is the anchor's `through_seq + 1`. [`verify_export_with`]
+//! then checks the anchor's signature and that the first entry is `through_seq + 1` with
+//! `prev_hash` equal to `through_hash`, and reports `from_anchor: true`. A verifier that does
+//! not know the member ignores it and verifies the file as a window, as before. Added without
+//! a format bump, as `filter`'s members were.
+//!
 //! Format `attenuo-audit-export-v2` goes with entry hash construction
 //! [`ENTRY_HASH_VERSION`](crate::ENTRY_HASH_VERSION) (RFC 8785, SR-20). A `v1` export, hashed
 //! the earlier way, is refused when parsed.
@@ -33,7 +40,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::checkpoint::{
-    verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
+    verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
+    Start,
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -96,6 +104,11 @@ pub struct ExportHeader {
     /// export, then filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<RecordFilter>,
+    /// The signed anchor of the prune the export starts after (`from` is its
+    /// `through_seq + 1`), when the log was pruned and the export starts at its first
+    /// retained entry. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
 }
 
 impl ExportHeader {
@@ -107,7 +120,14 @@ impl ExportHeader {
             to,
             exported_at,
             filter: None,
+            anchor: None,
         }
+    }
+
+    /// The same header for an export that starts right after the prune `anchor` names.
+    pub fn with_anchor(mut self, anchor: Option<Anchor>) -> Self {
+        self.anchor = anchor;
+        self
     }
 
     /// The same header for a filtered export (an empty filter is no filter).
@@ -273,6 +293,11 @@ pub struct ExportReport {
     /// The file starts at seq 1 and its first `prev_hash` is the genesis value. When `false`
     /// the entries before `first_seq` are not covered by this file.
     pub from_genesis: bool,
+    /// The header carries a prune anchor whose signature verifies, and the file starts right
+    /// after it: its first entry is the anchor's `through_seq + 1` with `prev_hash` equal to
+    /// its `through_hash`. The entries before were pruned from the log through the server.
+    #[serde(default)]
+    pub from_anchor: bool,
     /// Entries of the header's range are missing from the start or end of the file.
     pub truncated: bool,
     /// Entries whose seq lies outside the header's `from..=to`. Any makes the export fail:
@@ -328,6 +353,22 @@ pub fn verify_export_with(
     options: VerifyOptions,
 ) -> Result<ExportReport, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
+    refuse_filtered(header)?;
+    let mut facts = EntryFacts::default();
+    for e in &export.entries {
+        facts.observe(header, e);
+    }
+    verify_parts(
+        header,
+        facts,
+        export.entries.iter().cloned().map(Ok),
+        &export.checkpoints,
+        keys,
+        options,
+    )
+}
+
+fn refuse_filtered(header: &ExportHeader) -> Result<(), AuditError> {
     if header.filter.is_some() {
         return Err(bad(
             "the export is filtered (its header has a `filter`), so its hash chain has gaps \
@@ -335,30 +376,107 @@ pub fn verify_export_with(
              --chain-id, --tool or --decision, then filter that",
         ));
     }
-    let first_seq = export.entries.first().map(|e| e.seq);
-    let last_seq = export.entries.last().map(|e| e.seq);
-    let from_genesis = first_seq == Some(1) && export.entries[0].prev_hash == crate::GENESIS_HASH;
-    let start = if first_seq == Some(1) {
-        Start::Genesis
-    } else {
-        Start::Window
+    Ok(())
+}
+
+/// What [`verify_parts`] needs to know about the entries before it walks them: gathered in
+/// one pass, so that a file can be checked without holding its entries in memory.
+#[derive(Default)]
+struct EntryFacts {
+    /// Seq and `prev_hash` of the first entry.
+    first: Option<(u64, String)>,
+    /// Seq and entry hash of the last entry.
+    last: Option<(u64, String)>,
+    /// Entries outside the header's range.
+    outside_range: u64,
+    /// The first entry at the header anchor's `prune_seq`, if any.
+    prune_entry: Option<AuditEntry>,
+    /// Entries seen.
+    count: u64,
+}
+
+impl EntryFacts {
+    fn observe(&mut self, header: &ExportHeader, e: &AuditEntry) {
+        if self.first.is_none() {
+            self.first = Some((e.seq, e.prev_hash.clone()));
+        }
+        self.last = Some((e.seq, e.entry_hash.clone()));
+        if e.seq < header.from || e.seq > header.to {
+            self.outside_range += 1;
+        }
+        if self.prune_entry.is_none()
+            && header.anchor.as_ref().is_some_and(|a| a.prune_seq == e.seq)
+        {
+            self.prune_entry = Some(e.clone());
+        }
+        self.count += 1;
+    }
+}
+
+/// The checks of [`verify_export_with`], on a header, the facts of a first pass over the
+/// entries, the entries again (in file order) and the checkpoints.
+fn verify_parts<I>(
+    header: &ExportHeader,
+    facts: EntryFacts,
+    entries: I,
+    checkpoints: &[Checkpoint],
+    keys: &CheckpointKeys,
+    options: VerifyOptions,
+) -> Result<ExportReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    let first_seq = facts.first.as_ref().map(|(s, _)| *s);
+    let last_seq = facts.last.as_ref().map(|(s, _)| *s);
+    let from_genesis = facts
+        .first
+        .as_ref()
+        .is_some_and(|(s, prev)| *s == 1 && prev == crate::GENESIS_HASH);
+    // An anchor in the header: checked here, and the walk starts where it says.
+    let mut bad_anchors = Vec::new();
+    let anchor = header.anchor.as_ref();
+    if let Some(a) = anchor {
+        let fail = |reason: String| BadAnchor {
+            through_seq: a.through_seq,
+            reason,
+        };
+        if let Err(reason) = keys.verify_anchor(a) {
+            bad_anchors.push(fail(reason));
+        } else if a.through_seq.checked_add(1) != Some(header.from) {
+            bad_anchors.push(fail(format!(
+                "the header's anchor is through seq {}, but the export starts at {}",
+                a.through_seq, header.from
+            )));
+        } else if let Some(p) = &facts.prune_entry {
+            if let Err(reason) = a.check_prune_record(p) {
+                bad_anchors.push(fail(reason));
+            }
+        }
+    }
+    let anchored = anchor.filter(|_| bad_anchors.is_empty());
+    let start = match anchored {
+        Some(a) => Start::Anchored {
+            seq: a.through_seq,
+            hash: a.through_hash.clone(),
+        },
+        None if first_seq == Some(1) => Start::Genesis,
+        None => Start::Window,
     };
+    let from_anchor = anchored.is_some_and(|a| {
+        facts.first.as_ref().is_some_and(|(s, prev)| {
+            Some(*s) == a.through_seq.checked_add(1) && *prev == a.through_hash
+        })
+    });
     // Checkpoints beyond the window cannot be matched to an entry; only those inside count.
     let (lo, hi) = (first_seq.unwrap_or(0), last_seq.unwrap_or(0));
-    let inside: Vec<Checkpoint> = export
-        .checkpoints
+    let inside: Vec<Checkpoint> = checkpoints
         .iter()
         .filter(|c| c.seq >= lo && c.seq <= hi)
         .cloned()
         .collect();
-    let mut report =
-        verify_with_checkpoints(export.entries.iter().cloned().map(Ok), &inside, keys, start)?;
+    let mut report = verify_with_checkpoints(entries, &inside, keys, start)?;
     // Outside the window: still check the signature so a forged one is not silently dropped.
-    for cp in export
-        .checkpoints
-        .iter()
-        .filter(|c| c.seq < lo || c.seq > hi)
-    {
+    for cp in checkpoints.iter().filter(|c| c.seq < lo || c.seq > hi) {
         if let Err(reason) = keys.verify(cp) {
             report
                 .bad_checkpoints
@@ -369,18 +487,19 @@ pub fn verify_export_with(
             report.ok = false;
         }
     }
-    report.checkpoints = export.checkpoints.len() as u64;
+    report.checkpoints = checkpoints.len() as u64;
+    report.anchors = u64::from(anchor.is_some());
+    if !bad_anchors.is_empty() {
+        report.ok = false;
+    }
+    report.bad_anchors = bad_anchors;
     // The header says which range was asked for; a file that starts later or ends earlier has
     // had entries cut off, and one with entries outside it holds more than it declares.
     let truncated = match (first_seq, last_seq) {
         (Some(f), Some(l)) => f != header.from || l < header.to,
         _ => header.to >= header.from && header.to > 0,
     };
-    let outside_range = export
-        .entries
-        .iter()
-        .filter(|e| e.seq < header.from || e.seq > header.to)
-        .count() as u64;
+    let outside_range = facts.outside_range;
     let unsigned_tail_rejected = report.unsigned_tail > 0 && !options.allow_unsigned_tail;
     if truncated || outside_range > 0 || unsigned_tail_rejected {
         report.ok = false;
@@ -390,8 +509,227 @@ pub fn verify_export_with(
         first_seq,
         last_seq,
         from_genesis,
+        from_anchor,
         truncated,
         outside_range,
         unsigned_tail_rejected,
     })
+}
+
+/// What [`verify_export_file`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFileReport {
+    /// The report [`verify_export_with`] gives for the same file.
+    pub report: ExportReport,
+    /// The file's header.
+    pub header: ExportHeader,
+    /// SHA-256 of the file's bytes, lower-case hex.
+    pub sha256: String,
+    /// Entry hash of the file's last entry, if any.
+    pub last_entry_hash: Option<String>,
+    /// Entries in the file.
+    pub entries: u64,
+}
+
+/// [`verify_export_with`] on a JSON Lines export file, without loading its entries into
+/// memory: one pass reads the header and the checkpoints, takes the SHA-256 of the bytes and
+/// notes what the checks need of the entries, and a second pass walks the entries and takes
+/// the SHA-256 again. Only the checkpoints are held. The header must be the first line (as every export this crate and
+/// the server write has it); the single-object JSON form is not read here.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] when the file cannot be read; [`AuditError::Export`] when a line
+/// does not parse (as for [`parse_export`]), the first line is not a header, the header
+/// carries a `filter`, or the two passes read different bytes.
+pub fn verify_export_file(
+    path: &std::path::Path,
+    keys: &CheckpointKeys,
+    options: VerifyOptions,
+) -> Result<ExportFileReport, AuditError> {
+    use sha2::{Digest, Sha256};
+    use std::io::BufRead;
+
+    let io = |e: std::io::Error| AuditError::Storage(format!("reading {}: {e}", path.display()));
+    let open = || {
+        std::fs::File::open(path)
+            .map(|f| std::io::BufReader::with_capacity(1 << 16, f))
+            .map_err(io)
+    };
+    // Pass 1: the header, the checkpoints, the digest and the facts.
+    let mut reader = open()?;
+    let mut hasher = Sha256::new();
+    let mut line = String::new();
+    let mut n = 0usize;
+    let mut header: Option<ExportHeader> = None;
+    let mut checkpoints = Vec::new();
+    let mut facts = EntryFacts::default();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(io)? == 0 {
+            break;
+        }
+        n += 1;
+        hasher.update(line.as_bytes());
+        if line.trim().is_empty() {
+            continue;
+        }
+        let at = |e: serde_json::Error| bad(format!("line {n}: {e}"));
+        let v: Value = serde_json::from_str(&line).map_err(at)?;
+        match (v.get("type").and_then(Value::as_str), &header) {
+            (Some("header"), None) => header = Some(serde_json::from_value(v).map_err(at)?),
+            (Some("header"), Some(_)) => return Err(bad(format!("line {n}: second header"))),
+            (_, None) => {
+                return Err(bad(format!(
+                    "line {n}: the first line of the file is not its header"
+                )))
+            }
+            (Some("entry"), Some(h)) => {
+                let e: AuditEntry = serde_json::from_value(v).map_err(at)?;
+                facts.observe(h, &e);
+            }
+            (Some("checkpoint"), Some(_)) => {
+                checkpoints.push(serde_json::from_value(v).map_err(at)?);
+            }
+            (other, Some(_)) => return Err(bad(format!("line {n}: unknown line type {other:?}"))),
+        }
+    }
+    let export = Export {
+        header,
+        entries: Vec::new(),
+        checkpoints: Vec::new(),
+    };
+    check_header(&export)?;
+    let header = export.header.ok_or_else(missing_header)?;
+    refuse_filtered(&header)?;
+    let sha256 = hex::encode(hasher.finalize());
+    let last_entry_hash = facts.last.as_ref().map(|(_, h)| h.clone());
+    let entries = facts.count;
+    // Pass 2: the entries, one at a time, hashing the bytes again: the file must not change
+    // between the passes.
+    let mut reader = open()?;
+    let mut n = 0usize;
+    let second = std::cell::RefCell::new(Sha256::new());
+    let walk = std::iter::from_fn(|| loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(io(e))),
+        }
+        second.borrow_mut().update(line.as_bytes());
+        n += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Pass 1 parsed every line; the header and the checkpoints are passed over.
+        let v: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(bad(format!("line {n}: {e}")))),
+        };
+        if v.get("type").and_then(Value::as_str) == Some("entry") {
+            return Some(serde_json::from_value(v).map_err(|e| bad(format!("line {n}: {e}"))));
+        }
+    });
+    let report = verify_parts(&header, facts, walk, &checkpoints, keys, options)?;
+    // The walk may stop early (a broken chain): read the rest for the digest.
+    let mut second = second.into_inner();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(io)? == 0 {
+            break;
+        }
+        second.update(line.as_bytes());
+    }
+    if hex::encode(second.finalize()) != sha256 {
+        return Err(bad(format!("{} changed while it was read", path.display())));
+    }
+    Ok(ExportFileReport {
+        report,
+        header,
+        sha256,
+        last_entry_hash,
+        entries,
+    })
+}
+
+/// Why two files given in a row do not form one log ([`link_exports`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkProblem {
+    /// Index of the earlier file, from 0, in the order given.
+    pub earlier: usize,
+    /// Index of the later file (`earlier + 1`).
+    pub later: usize,
+    /// What does not link.
+    pub reason: String,
+}
+
+/// Check that `exports`, in the order given (oldest first: the archives of the prunes, then
+/// the retained export), form one log: for each file and the next,
+///
+/// - both hold entries;
+/// - the later file's first seq is one above the earlier file's last;
+/// - the later file's first `prev_hash` is the earlier file's last entry hash;
+/// - the earlier file has a checkpoint at its last seq that names that hash (an archive ends
+///   at the checkpoint its prune was made at);
+/// - an anchor in the later file's header names the earlier file's end (`through_seq` and
+///   `through_hash`).
+///
+/// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a
+/// file whose own chain or checkpoints fail is reported there, at its seq.
+pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
+    let mut out = Vec::new();
+    for (i, pair) in exports.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let mut fail = |reason: String| {
+            out.push(LinkProblem {
+                earlier: i,
+                later: i + 1,
+                reason,
+            });
+        };
+        let (Some(last), Some(first)) = (a.entries.last(), b.entries.first()) else {
+            fail(if a.entries.is_empty() {
+                "the earlier file holds no entries".to_string()
+            } else {
+                "the later file holds no entries".to_string()
+            });
+            continue;
+        };
+        if last.seq.checked_add(1) != Some(first.seq) {
+            fail(format!(
+                "the seqs are not contiguous: the earlier file ends at seq {}, the later one \
+                 starts at seq {}",
+                last.seq, first.seq
+            ));
+        } else if first.prev_hash != last.entry_hash {
+            fail(format!(
+                "the later file's first entry (seq {}) does not link to the earlier file's last \
+                 (its prev_hash is not the entry hash at seq {})",
+                first.seq, last.seq
+            ));
+        }
+        match a.checkpoints.iter().find(|c| c.seq == last.seq) {
+            Some(c) if c.head_hash == last.entry_hash => {}
+            Some(_) => fail(format!(
+                "the earlier file's checkpoint at its last seq {} names another hash than its \
+                 entry",
+                last.seq
+            )),
+            None => fail(format!(
+                "the earlier file does not end at a checkpoint: none at its last seq {}",
+                last.seq
+            )),
+        }
+        if let Some(an) = b.header.as_ref().and_then(|h| h.anchor.as_ref()) {
+            if an.through_seq != last.seq || an.through_hash != last.entry_hash {
+                fail(format!(
+                    "the later file's header anchor is through seq {}, not the earlier file's \
+                     end at seq {} and its hash",
+                    an.through_seq, last.seq
+                ));
+            }
+        }
+    }
+    out
 }
