@@ -435,17 +435,19 @@ async fn authenticate_refuses_resource_bound_tokens() {
         ),
         "{err:?}"
     );
-    assert!(
-        err.challenge().starts_with("Bearer "),
-        "{}",
-        err.challenge()
+    assert_eq!(
+        err.challenge(),
+        "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"resource_mismatch\""
     );
     let err = auth.authenticate(&dpop_bound.token, now).await.unwrap_err();
     assert!(
         matches!(err, AuthError::Resource { dpop: true, .. }),
         "{err:?}"
     );
-    assert!(err.challenge().starts_with("DPoP "), "{}", err.challenge());
+    assert_eq!(
+        err.challenge(),
+        "DPoP error=\"invalid_token\", error_description=\"resource_mismatch\", algs=\"EdDSA ES256\""
+    );
     assert_eq!(
         auth.authenticate(&unbound.token, now).await.unwrap(),
         unbound.chain
