@@ -143,6 +143,15 @@ impl ApprovalStore for Rendezvous {
         self.inner.approval(id)
     }
 
+    fn approvals_for_call(
+        &self,
+        chain_id: &attenuo_core::LeaseId,
+        call_hash: &str,
+        state: attenuo_audit::ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        self.inner.approvals_for_call(chain_id, call_hash, state)
+    }
+
     fn approvals(
         &self,
         c: Option<&LeaseId>,

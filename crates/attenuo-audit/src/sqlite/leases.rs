@@ -1207,6 +1207,16 @@ impl ApprovalStore for SqliteLeaseStore {
         approval_in(&conn, id)
     }
 
+    fn approvals_for_call(
+        &self,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        let conn = self.conn.lock()?;
+        approvals_for_call(&conn, chain_id, call_hash, state)
+    }
+
     fn approvals(
         &self,
         chain_id: Option<&LeaseId>,

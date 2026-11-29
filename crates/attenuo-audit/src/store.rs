@@ -388,6 +388,27 @@ pub trait ApprovalStore: Send + Sync {
     /// Only a store fault (see [`LeaseStore`]): an unknown id is `Ok(None)`.
     fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError>;
 
+    /// The approvals of the run `chain_id` for the call `call_hash` in `state`, in no set
+    /// order, expired ones included. The SQLite store reads them through its `(chain_id,
+    /// call_hash, state)` index; the default lists the run in `state` and filters.
+    ///
+    /// # Errors
+    ///
+    /// Only a store fault (see [`LeaseStore`]).
+    fn approvals_for_call(
+        &self,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        Ok(self
+            .approvals(Some(chain_id), Some(state), None, usize::MAX)?
+            .into_iter()
+            .map(|(_, a)| a)
+            .filter(|a| a.call_hash == call_hash)
+            .collect())
+    }
+
     /// Approvals newest first, each with its position, at most `limit`: only those of the run
     /// `chain_id` and in `state` when given, and only those positioned below `before` when
     /// given.

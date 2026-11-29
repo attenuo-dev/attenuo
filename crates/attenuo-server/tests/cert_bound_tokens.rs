@@ -3412,7 +3412,59 @@ async fn twin_approvals_of_one_call_show_their_holders() {
         list.body
     );
 
-    h.grant(&hops).await;
+    // The originating user, with an ID token, sees the twin too (`GET` and the grant's
+    // answer); the hop, with its delegation token, never does.
+    let user_get = h
+        .send(
+            h.main(None),
+            Method::GET,
+            &format!("/approvals/{peps}"),
+            Some((&h.idp.id_token("alice"), Auth::Bearer)),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(user_get.status, StatusCode::OK, "{}", user_get.body);
+    assert_eq!(user_get.body["binding"], json!({"kind": "none"}));
+    assert_eq!(user_get.body["same_call_waiting"], json!([hops]));
+    let path = format!("/approvals/{hops}");
+    let key = hop.dpop.as_ref().unwrap();
+    let proof = key.proof(
+        "GET",
+        &format!("{PUBLIC_URL}{path}"),
+        Some(&hop.token),
+        now(),
+    );
+    let hop_get = h
+        .send(
+            hop.via,
+            Method::GET,
+            &path,
+            Some((&hop.token, Auth::Bearer)),
+            None,
+            &[("DPoP", proof)],
+        )
+        .await;
+    assert_eq!(hop_get.status, StatusCode::OK, "{}", hop_get.body);
+    assert_eq!(hop_get.body["binding"]["kind"], "dpop");
+    assert!(
+        hop_get.body.get("same_call_waiting").is_none(),
+        "{}",
+        hop_get.body
+    );
+    let granted = h
+        .send(
+            h.main(None),
+            Method::POST,
+            &path,
+            Some((&h.idp.id_token("alice"), Auth::Bearer)),
+            Some(&json!({"decision": "grant"})),
+            &[],
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    assert_eq!(granted.body["same_call_waiting"], json!([peps]));
+
     let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
     assert_eq!(v["context"]["reason"], "approval_invalid", "{v}");
     assert_eq!(h.last("delete_repo").await["approval"], json!({"id": hops}));
