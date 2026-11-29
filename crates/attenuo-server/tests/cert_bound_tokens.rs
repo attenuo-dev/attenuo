@@ -3136,6 +3136,14 @@ impl Harness {
     }
 
     async fn approval_state(&self, id: &str) -> String {
+        self.admin_approval(id).await["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// `GET /admin/approvals/{id}`.
+    async fn admin_approval(&self, id: &str) -> Value {
         let a = self
             .send(
                 self.main(None),
@@ -3147,7 +3155,7 @@ impl Harness {
             )
             .await;
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
-        a.body["state"].as_str().unwrap().to_owned()
+        a.body
     }
 
     async fn pep_decides(&self, body: &Value) -> Value {
@@ -3192,6 +3200,15 @@ async fn a_peps_unsigned_chain_cannot_use_the_approval_of(
         Some(want.clone()),
         "the token names the binding"
     );
+    let kind = match &want {
+        attenuo_token::Confirmation::Jkt(_) => "dpop",
+        attenuo_token::Confirmation::X5tS256(_) => "certificate",
+    };
+    assert_eq!(
+        h.admin_approval(&id).await["binding"],
+        json!({"kind": kind, "thumbprint": want.value()}),
+        "the approver sees the binding"
+    );
 
     for (what, token) in [
         ("the approval token", Some(approval.as_str())),
@@ -3208,6 +3225,8 @@ async fn a_peps_unsigned_chain_cannot_use_the_approval_of(
         let r = h.last("delete_repo").await;
         assert_eq!(r["decision"], "deny", "{what}: {r}");
         assert_eq!(r["reason"], "approval_invalid", "{what}: {r}");
+        // The record names the approval it was refused, which was not used (no `by`).
+        assert_eq!(r["approval"], json!({"id": id}), "{what}: {r}");
     }
 
     // The hop presents its token over the MCP proxy.
@@ -3337,5 +3356,76 @@ async fn the_approval_route_answers_a_certificate_bound_approval_token() {
     );
     let a = h.hop_deletes(&hop, Some(approval)).await;
     assert!(allowed(&a), "{}", a.body);
+    h.stop().await;
+}
+
+/// The twin case of ADR-0027: a PEP's unsigned call opens an unbound approval, then the
+/// DPoP-bound hop gates the same call and opens its own. The two look alike except for
+/// `binding`; each names the other in `same_call_waiting` so the approver can tell. Granting
+/// the hop's lets only the hop through: the PEP is refused, naming it, while its own waits.
+#[tokio::test]
+async fn twin_approvals_of_one_call_show_their_holders() {
+    let h = Harness::start(unsigned_chain_opts()).await;
+    let key = DpopKey::generate().unwrap();
+    let hop = Hop {
+        token: h.dev_root(Some(&key)).await,
+        via: h.main(None),
+        dpop: Some(key),
+    };
+    let chain = h.chain(&hop.token);
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    assert_eq!(v["context"]["reason"], "approval_required", "{v}");
+    let peps = v["context"]["approval_id"].as_str().unwrap().to_owned();
+    let a = h.hop_deletes(&hop, None).await;
+    assert_eq!(a.code(), "approval_required", "{}", a.body);
+    let hops = a.body["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(peps, hops, "the hop does not join the PEP's approval");
+
+    let p = h.admin_approval(&peps).await;
+    assert_eq!(p["binding"], json!({"kind": "none"}), "{p}");
+    assert_eq!(p["same_call_waiting"], json!([hops]), "{p}");
+    let o = h.admin_approval(&hops).await;
+    assert_eq!(
+        o["binding"],
+        json!({"kind": "dpop", "thumbprint": hop.dpop.as_ref().unwrap().thumbprint()}),
+        "{o}"
+    );
+    assert_eq!(o["same_call_waiting"], json!([peps]), "{o}");
+    let list = h
+        .send(
+            h.main(None),
+            Method::GET,
+            "/admin/approvals?state=pending",
+            Some((ADMIN, Auth::Bearer)),
+            None,
+            &[],
+        )
+        .await;
+    let listed = list.body["approvals"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{}", list.body);
+    assert!(
+        listed.iter().all(|a| a["same_call_waiting"].is_array()),
+        "{}",
+        list.body
+    );
+
+    h.grant(&hops).await;
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    assert_eq!(v["context"]["reason"], "approval_invalid", "{v}");
+    assert_eq!(h.last("delete_repo").await["approval"], json!({"id": hops}));
+    assert_eq!(h.approval_state(&hops).await, "granted");
+    let a = h.hop_deletes(&hop, None).await;
+    assert!(allowed(&a), "{}", a.body);
+    assert_eq!(h.approval_state(&hops).await, "consumed");
+    assert_eq!(h.approval_state(&peps).await, "pending");
+    // Once nothing else is live for the call, the PEP's approval names no twin.
+    assert!(h
+        .admin_approval(&peps)
+        .await
+        .get("same_call_waiting")
+        .is_none());
     h.stop().await;
 }

@@ -535,6 +535,8 @@ impl Pipeline {
         // The record id is fixed first: a taken approval names the decision that consumed it.
         let decision_id = Uuid::new_v4();
         let mut taken: Option<Approval> = None;
+        // A granted approval of another holder this call was refused (ADR-0027).
+        let mut refused_approval: Option<String> = None;
         let mut budget = BudgetView::default();
         // Held from the budget read to the charge (SR-55).
         let run_guard = leases
@@ -571,9 +573,10 @@ impl Pipeline {
                     }
                 };
                 match took {
-                    Err(detail) => {
-                        tracing::info!(detail = ?detail, "approval token refused");
-                        diagnostics.push(detail);
+                    Err(refusal) => {
+                        tracing::info!(detail = ?refusal.detail, "approval refused");
+                        diagnostics.push(refusal.detail);
+                        refused_approval = refusal.approval;
                         diagnostics.extend(run.error);
                         diagnostics.extend(args.error);
                         diagnostics.extend(budget.usage_error.clone());
@@ -716,6 +719,9 @@ impl Pipeline {
             info.by = Some(by.clone());
             info.presented = approval_by_token.then(|| "token".to_string());
             record.approval = Some(info);
+        } else if let Some(id) = &refused_approval {
+            // The record names the approval the call was refused, with no `by`: it was not used.
+            record.approval = Some(ApprovalInfo::new(Uuid::parse_str(id).unwrap_or_default()));
         }
         record.budget = charged.clone();
         record.usage = budget
@@ -856,7 +862,7 @@ impl Pipeline {
         decision_id: Uuid,
         now: OffsetDateTime,
         diagnostics: &mut Vec<String>,
-    ) -> Result<Option<Approval>, String> {
+    ) -> Result<Option<Approval>, ApprovalRefusal> {
         let (Some(chain_id), Some(hop)) = (chain_id_of(chain), chain.hops.last()) else {
             return Ok(None);
         };
@@ -870,7 +876,7 @@ impl Pipeline {
         ) {
             Ok(ApprovalTake::Consumed(a)) => Ok(Some(*a)),
             Ok(ApprovalTake::Nothing) => Ok(None),
-            Ok(ApprovalTake::OtherHolder(id)) => Err(other_holder(&id)),
+            Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
             Err(e) => {
                 tracing::error!(error = %e, "approval store unreadable; deciding without approval");
                 diagnostics.push(format!("approval store unreadable: {e}"));
@@ -890,7 +896,7 @@ impl Pipeline {
         holder: Holder<'_>,
         decision_id: Uuid,
         now: OffsetDateTime,
-    ) -> Result<Approval, String> {
+    ) -> Result<Approval, ApprovalRefusal> {
         let verifier = self
             .approval_verifier
             .as_ref()
@@ -910,7 +916,12 @@ impl Pipeline {
                 &call_hash,
                 proved_cnf(holder).as_ref(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ApprovalRefusal {
+                detail: e.to_string(),
+                // A genuine token of another holder: the record names its approval.
+                approval: matches!(e, attenuo_token::ApprovalMismatch::Key)
+                    .then(|| claims.jti.clone()),
+            })?;
         let chain_id = LeaseId::new(chain_id);
         match self.leases.take_approval_by_id(
             &claims.jti,
@@ -922,7 +933,7 @@ impl Pipeline {
             now,
         ) {
             Ok(ApprovalTake::Consumed(a)) => Ok(*a),
-            Ok(ApprovalTake::OtherHolder(id)) => Err(other_holder(&id)),
+            Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
             Ok(ApprovalTake::Nothing) => {
                 let state = match self.leases.approval(&claims.jti) {
                     Ok(Some(a)) if a.is_expired(now) => {
@@ -936,11 +947,12 @@ impl Pipeline {
                 Err(format!(
                     "approval `{}` cannot be used (state: {state}; or its lease is not live)",
                     claims.jti
-                ))
+                )
+                .into())
             }
             Err(e) => {
                 tracing::error!(error = %e, "approval store unreadable; refusing the approval token");
-                Err(format!("approval store unreadable: {e}"))
+                Err(format!("approval store unreadable: {e}").into())
             }
         }
     }
@@ -1608,13 +1620,42 @@ fn proved_cnf(holder: Holder<'_>) -> Option<attenuo_token::Confirmation> {
     }
 }
 
-/// The diagnostic of a call that found a granted approval asked for with a holder binding it
-/// did not prove: the approval is left for its holder.
-fn other_holder(id: &str) -> String {
-    format!(
-        "approval `{id}` was asked for with a DPoP key or TLS client certificate this request \
-         did not prove; it stays granted for the request that holds it"
-    )
+/// Why an approval (by token or by identical retry) was refused: the diagnostic, and the
+/// approval the refusal is about when the call found one granted for another holder, which
+/// the decision record then names (ADR-0027).
+#[derive(Debug)]
+struct ApprovalRefusal {
+    detail: String,
+    approval: Option<String>,
+}
+
+impl ApprovalRefusal {
+    /// A granted approval asked for with a holder binding this request did not prove: it is
+    /// left for its holder.
+    fn other_holder(id: String) -> Self {
+        Self {
+            detail: format!(
+                "approval `{id}` was asked for with a DPoP key or TLS client certificate this \
+                 request did not prove; it stays granted for the request that holds it"
+            ),
+            approval: Some(id),
+        }
+    }
+}
+
+impl From<String> for ApprovalRefusal {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            approval: None,
+        }
+    }
+}
+
+impl From<&str> for ApprovalRefusal {
+    fn from(detail: &str) -> Self {
+        detail.to_string().into()
+    }
 }
 
 /// For a tool that keeps run usage (one the catalog marks destructive, design section 3.5, or

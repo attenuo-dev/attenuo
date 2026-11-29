@@ -545,6 +545,7 @@ pub fn notice_json(kind: NoticeKind, event_id: &str, a: &Approval) -> Value {
         "requested_at": fmt(a.created_at),
         "expires_at": fmt(a.expires_at),
         "reason": reason_summary(a),
+        "binding": crate::routes::approvals::binding_json(a),
     });
     if kind == NoticeKind::Decided {
         let decision = match a.state {
@@ -1577,7 +1578,15 @@ mod tests {
                 "expires_at": "2026-05-28T20:28:40Z",
                 "reason": "a policy asks for approval of this call; the run read untrusted \
                            results from github/read_web",
+                "binding": {"kind": "none"},
             })
+        );
+        // The holder a request must prove to consume it (ADR-0027).
+        let mut bound = a.clone();
+        bound.x5t_s256 = Some("C1".into());
+        assert_eq!(
+            notice_json(NoticeKind::Pending, "e1", &bound)["binding"],
+            json!({"kind": "certificate", "thumbprint": "C1"})
         );
         let body = String::from_utf8(Notice::new(NoticeKind::Pending, &a).body).unwrap();
         assert!(

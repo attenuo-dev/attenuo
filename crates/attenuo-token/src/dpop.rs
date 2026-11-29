@@ -120,12 +120,7 @@ impl Confirmation {
     }
 
     /// The thumbprint, whichever kind it is.
-    pub fn value_str(&self) -> &str {
-        self.value()
-    }
-
-    /// The thumbprint, whichever kind it is.
-    fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         match self {
             Confirmation::Jkt(v) | Confirmation::X5tS256(v) => v,
         }

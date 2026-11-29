@@ -420,6 +420,69 @@ fn an_identical_retry_consumes_only_its_holders_approval_adr0027() {
     }
 }
 
+/// ADR-0027: an unbound approval (asked for by an unbound hop or a PEP's unsigned chain, or
+/// stored before the binding existed) is consumed by any holder, a DPoP-bound or
+/// certificate-bound retry included. When a bound holder's own approval and an unbound one
+/// are both granted for the call, the bound holder spends its own first, even when the
+/// unbound one is older.
+#[test]
+fn an_unbound_approval_is_any_holders_and_a_bound_holder_spends_its_own_first() {
+    use attenuo_audit::{ApprovalTake, Holder};
+    let cert = Holder {
+        jkt: None,
+        x5t_s256: Some("cert-a"),
+    };
+    let key = Holder {
+        jkt: Some("jkt-a"),
+        x5t_s256: None,
+    };
+    for (name, store) in stores() {
+        let store = store.as_ref();
+        leases(store);
+        let now = t0() + Duration::seconds(5);
+        let take_as = |holder: Holder<'_>, d: &str| {
+            store
+                .take_approval(&id("l1"), &id("l2"), "h1", holder, d, now)
+                .unwrap()
+        };
+        // Unbound, consumed by a certificate holder, then (another one) by a key holder.
+        for (n, holder) in [(1, cert), (2, key)] {
+            let (a, _) = store
+                .create_approval(&pending(n, "h1", Duration::seconds(120)))
+                .unwrap();
+            store.decide_approval(&a.id, true, &user(), now).unwrap();
+            let used = take_as(holder, &format!("d{n}")).consumed().unwrap();
+            assert_eq!(used.id, a.id, "{name}: {holder:?}");
+            assert_eq!(take_as(holder, "dx"), ApprovalTake::Nothing, "{name}");
+        }
+        // An older unbound one and a newer one bound to the certificate.
+        let (older, _) = store
+            .create_approval(&pending(3, "h1", Duration::seconds(120)))
+            .unwrap();
+        let mut bound = pending(4, "h1", Duration::seconds(120));
+        bound.created_at = t0() + Duration::seconds(1);
+        bound.x5t_s256 = Some("cert-a".into());
+        let (bound, created) = store.create_approval(&bound).unwrap();
+        assert!(created, "{name}");
+        store
+            .decide_approval(&older.id, true, &user(), now)
+            .unwrap();
+        store
+            .decide_approval(&bound.id, true, &user(), now)
+            .unwrap();
+        assert_eq!(
+            take_as(cert, "d3").consumed().unwrap().id,
+            bound.id,
+            "{name}: own first"
+        );
+        assert_eq!(
+            take_as(cert, "d4").consumed().unwrap().id,
+            older.id,
+            "{name}: then unbound"
+        );
+    }
+}
+
 /// A presented approval token names its approval by id (`jti`): taking it by id checks the
 /// same things as the identical-retry lookup, and is single use too.
 #[test]

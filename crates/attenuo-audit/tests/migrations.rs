@@ -1031,9 +1031,14 @@ fn a_version_5_file_gains_the_approval_certificate() {
     assert_eq!(pending, approval(1));
     assert_eq!(pending.x5t_s256, None);
     let now = t0() + Duration::seconds(5);
-    // The granted one is consumed by an unproven retry, as before the upgrade.
+    // The granted one is consumed by a retry that proves a certificate, as by any retry
+    // before the upgrade: an old row has no binding to check.
+    let cert = Holder {
+        jkt: None,
+        x5t_s256: Some("cert-b"),
+    };
     let used = store
-        .take_approval(&id("l1"), &id("l2"), "h2", Holder::NONE, "d1", now)
+        .take_approval(&id("l1"), &id("l2"), "h2", cert, "d1", now)
         .unwrap()
         .consumed()
         .unwrap();

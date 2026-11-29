@@ -382,15 +382,27 @@ pub(crate) mod rules {
     }
 
     /// Take one of `candidates` (each [`usable`] for the call) for a request that proved
-    /// `holder`: the oldest one it satisfies, else [`ApprovalTake::OtherHolder`] naming the
-    /// oldest candidate, else [`ApprovalTake::Nothing`]. Returns the index to consume.
+    /// `holder`: the oldest one asked for with exactly that binding, else the oldest one it
+    /// satisfies (an unbound one), else [`ApprovalTake::OtherHolder`] naming the oldest
+    /// candidate, else [`ApprovalTake::Nothing`]. So a bound hop spends its own approval
+    /// before an unbound one of the same call. Returns the index to consume.
     pub(crate) fn pick<'a>(
         candidates: impl IntoIterator<Item = (usize, &'a Approval)>,
         holder: Holder<'_>,
     ) -> Result<usize, ApprovalTake> {
         let mut all: Vec<(usize, &Approval)> = candidates.into_iter().collect();
         all.sort_by_key(|(_, a)| a.created_at);
-        if let Some((i, _)) = all.iter().find(|(_, a)| holder.satisfies(a)) {
+        // `satisfies` compares the values (in constant time); then the same kinds is exact.
+        let exact = |a: &Approval| {
+            holder.satisfies(a)
+                && a.jkt.is_some() == holder.jkt.is_some()
+                && a.x5t_s256.is_some() == holder.x5t_s256.is_some()
+        };
+        let found = all
+            .iter()
+            .find(|(_, a)| exact(a))
+            .or_else(|| all.iter().find(|(_, a)| holder.satisfies(a)));
+        if let Some((i, _)) = found {
             return Ok(*i);
         }
         Err(match all.first() {

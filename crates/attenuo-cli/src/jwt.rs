@@ -201,13 +201,13 @@ pub(crate) fn verify_approval_with_jwks(
         let got = c.cnf.as_ref();
         let ok = match (want, got) {
             (None, None) => true,
-            (Some(w), Some(g)) => g.member() == member && g.value_str() == w,
+            (Some(w), Some(g)) => g.member() == member && g.value() == w,
             _ => false,
         };
         if !ok {
             let shown = got.map_or_else(
                 || "absent".to_string(),
-                |g| format!("`{}` {}", g.member(), g.value_str()),
+                |g| format!("`{}` {}", g.member(), g.value()),
             );
             bail!(
                 "`cnf` is {shown}, expected {}",

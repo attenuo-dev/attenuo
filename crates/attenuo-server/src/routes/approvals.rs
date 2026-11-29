@@ -119,6 +119,7 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
         "agents": a.chain.hops.iter().map(|h| h.agent.0.as_str()).collect::<Vec<_>>(),
         "created_at": fmt(a.created_at),
         "expires_at": fmt(a.expires_at),
+        "binding": binding_json(a),
     });
     if let Some(p) = &a.approver {
         v["approver"] = json!({
@@ -138,6 +139,63 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
         v["untrusted_args"] = crate::authz::untrusted_args_json(&a.untrusted_args);
     }
     v
+}
+
+/// The holder binding of the request that asked for `a` (ADR-0027): `{"kind": "none"}`,
+/// `{"kind": "dpop", "thumbprint": <jkt>}` or `{"kind": "certificate", "thumbprint":
+/// <x5t#S256>}`. Only a request that proves that key or certificate consumes it, so an
+/// approver can tell an approval asked for by the hop from one asked for without its binding
+/// (a PEP's unsigned chain).
+pub fn binding_json(a: &Approval) -> Value {
+    match (a.jkt.as_deref(), a.x5t_s256.as_deref()) {
+        (Some(t), _) => json!({"kind": "dpop", "thumbprint": t}),
+        (None, Some(t)) => json!({"kind": "certificate", "thumbprint": t}),
+        (None, None) => json!({"kind": "none"}),
+    }
+}
+
+/// The ids of the other live approvals (pending, or granted and unexpired) of the same hop
+/// and call whose holder binding differs from `a`'s, oldest first. Two such approvals look
+/// alike but are consumed by different requests: granting the wrong one lets the other
+/// holder through (ADR-0027). A run has at most 32 pending approvals, so the scan is short.
+fn same_call_waiting(
+    state: &AppState,
+    a: &Approval,
+    now: OffsetDateTime,
+) -> Result<Vec<String>, AuditError> {
+    let mut ids = Vec::new();
+    for st in [ApprovalState::Pending, ApprovalState::Granted] {
+        for (_, o) in state
+            .leases
+            .approvals(Some(&a.chain_id), Some(st), None, MAX_LIST)?
+        {
+            if o.id != a.id
+                && o.lease == a.lease
+                && o.call_hash == a.call_hash
+                && (o.jkt != a.jkt || o.x5t_s256 != a.x5t_s256)
+                && !o.is_expired(now)
+            {
+                ids.push((o.created_at, o.id));
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids.into_iter().map(|(_, id)| id).collect())
+}
+
+/// [`approval_json`] plus `same_call_waiting` when [`same_call_waiting`] finds any, for the
+/// admin routes.
+fn admin_json(
+    state: &AppState,
+    mut v: Value,
+    a: &Approval,
+    now: OffsetDateTime,
+) -> Result<Value, AuditError> {
+    let twins = same_call_waiting(state, a, now)?;
+    if !twins.is_empty() {
+        v["same_call_waiting"] = json!(twins);
+    }
+    Ok(v)
 }
 
 /// The approval token for `a` (see the module docs), or `None` unless `a` is granted and
@@ -458,7 +516,7 @@ pub async fn admin_decide(
                 method: ApprovalMethod::AdminToken,
             };
             let a = decide(s, &id, grant, approver, now)?;
-            Ok(Json(approval_body(s, &a, now)))
+            Ok(Json(admin_json(s, approval_body(s, &a, now), &a, now)?))
         })
         .await
 }
@@ -474,7 +532,10 @@ pub async fn admin_get(
 ) -> Result<Json<Value>, ApiError> {
     let now = state.now();
     state
-        .blocking(move |s| Ok(Json(approval_body(s, &load(s, &id)?, now))))
+        .blocking(move |s| {
+            let a = load(s, &id)?;
+            Ok(Json(admin_json(s, approval_body(s, &a, now), &a, now)?))
+        })
         .await
 }
 
@@ -514,7 +575,10 @@ pub async fn admin_list(
                 .approvals(chain.as_ref(), want, before, limit + 1)?;
             let next = (listed.len() > limit).then(|| listed[limit - 1].0);
             listed.truncate(limit);
-            let approvals: Vec<Value> = listed.iter().map(|(_, a)| approval_json(a, now)).collect();
+            let approvals = listed
+                .iter()
+                .map(|(_, a)| admin_json(s, approval_json(a, now), a, now))
+                .collect::<Result<Vec<Value>, AuditError>>()?;
             Ok(Json(json!({
                 "approvals": approvals,
                 "next_cursor": next.map(|p| page::encode(page::List::Approvals, dir, p)),
