@@ -1202,8 +1202,8 @@ impl Pipeline {
     /// `holder` proves ([`Holder::is_holder_of`]), whose `decided_at` is less than
     /// `decline_block` before `now`. One read of the run's declined approvals for the call
     /// hash (an index lookup in SQLite); a repeat refused here writes nothing, so asking again
-    /// while blocked cannot grow it. A store error, logged and noted in the diagnostics, is
-    /// no block: the call is gated as before, and a person still has to approve it.
+    /// while blocked cannot grow it. A store error, logged, noted in the diagnostics and
+    /// counted in `approvals_decline_lookup_errors_total`, is no block: the call is gated as before, and a person still has to approve it.
     fn declined_block(
         &self,
         chain: &DelegationChain,
@@ -1224,6 +1224,7 @@ impl Pipeline {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "declined approvals unreadable; asking as before");
+                self.metrics.approval_decline_lookup_error();
                 diagnostics.push(format!("declined approvals unreadable: {e}"));
                 return None;
             }
@@ -1232,7 +1233,7 @@ impl Pipeline {
             .iter()
             .filter(|a| a.lease == hop.lease && holder.is_holder_of(a))
             .filter_map(|a| {
-                let until = a.decided_at? + self.decline_block;
+                let until = a.decided_at?.saturating_add(self.decline_block);
                 (until > now).then_some((until, a))
             })
             .max_by_key(|(until, _)| *until)

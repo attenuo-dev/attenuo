@@ -402,7 +402,7 @@ pub(crate) fn render_entry_view(v: &Value) -> String {
         // ADR-0029: an `approval_declined` decision names the declined approval.
         out.push_str(&format!(
             "declined    approval {}: asking again for this call is blocked until {}\n",
-            s(&r["approval"], "id"),
+            escape_controls(s(&r["approval"], "id")),
             escape_controls(until)
         ));
     }

@@ -44,14 +44,20 @@ Chosen option: B.
 - **What is written.** One `decision` record, as for any denial, with `approval: {id, blocked_until}`. `blocked_until` is a new optional member of `approval`, left out when absent, so the hashes of every other record are unchanged. No approval is stored, no `approval_request` is recorded, and no notice is sent. `attenuo_approvals_reask_refused_total` counts these refusals.
 - **Lifting a block.** There is no route to lift a block. The approvals API has grant and decline for pending approvals only, and a block is not an approval. Adding a "lift" verb would add a decision a person makes about a call they have not seen again. The block runs out at `blocked_until`. Until then an operator can revoke the run, or restart with a lower setting, which applies at once because the block is computed on each request, not stored.
 - **Storage and cost.** No migration. An approval row already holds `chain_id`, `lease`, `call_hash`, `state`, `decided_at`, `jkt` and `x5t_s256`. The lookup reads the run's declined approvals for the call hash through the existing `approvals_call_idx` index on `(chain_id, call_hash, state)`. Declined rows are made only by a person declining, and at most 32 approvals of a run are pending at a time, so the rows read stay few. A blocked request writes nothing but its decision record, as every denial does, so asking again while blocked grows no approval state.
-- **A store error** reading declined approvals fails open to today's behaviour: the call is gated as `approval_required`, and a person still has to approve it. The error is logged and in the diagnostics. Failing closed here would deny calls a person could approve, on a feature meant only to save the person a question.
+- **A store error** reading declined approvals fails open to today's behaviour: the call is gated as `approval_required`, and a person still has to approve it. The error is logged, in the diagnostics, and counted in `attenuo_approvals_decline_lookup_errors_total`, so a store that keeps failing, which turns the block off in effect, shows on a dashboard. Failing closed here would deny calls a person could approve, on a feature meant only to save the person a question.
+- **The dry run.** `POST /admin/policies/evaluate` never looks up stored approvals, so it does not apply the block: a call the policy gates answers `approval_required` there even while a real call would get `approval_declined`.
+- **Clock changes.** `blocked_until` is an absolute time, compared with the server's clock. Setting the clock back makes a block last longer; setting it forward ends it early.
+- **A re-ask racing the decline.** The declined approvals are read before, and outside, the transaction that opens a new approval. A re-ask that reads them just before the decline commits, and opens its approval just after, opens one new pending approval and sends one notice. Re-asks after that find the decline, or join that pending approval. So a race costs at most one extra prompt per decline and holder, and that prompt grants nothing by itself: a person still has to approve it. Checking inside the transaction would need a new store method on both stores, and the decision record, which is written before the approval is opened, would have to change after it. That is not worth one extra prompt.
 
 ### What an agent can vary to get past the block
 
 | The agent changes | Blocked? | Why this is acceptable |
 | --- | --- | --- |
 | nothing, asks again inside the window | yes | this is the case the setting is for |
-| the arguments (another amount, recipient, a space) | no | another call hash is another call. The person sees the new arguments and decides on them. Near-copies are bounded only by the 32 pending approvals per run and `ttl_seconds`. |
+| the arguments (another amount or recipient) | no | another call hash is another call. The person sees the new arguments and decides on them. Near-copies are bounded only by the 32 pending approvals per run and `ttl_seconds`. |
+| how the same arguments are written (key order, whitespace, `1000` as `1e3` or `1000.0`) | yes | the call hash is over the canonical JSON (RFC 8785) of `{server, tool, arguments}`, so these give the same hash |
+| arguments with the same effect on the upstream: an extra or `null` argument the upstream ignores, a string that is the same under Unicode normalization or case folding, `"1000"` where the upstream reads it as the number 1000 | no | attenuo compares JSON values, not what the upstream makes of them, so each is a new call. The new request shows the varied arguments, and the person sees them. A catalog that declares the tool's inputs, and a policy or token constraint that refuses unknown or mistyped ones, narrows this. |
+| the `server` name: the same upstream configured twice under two names | no | the server name is part of the call hash. Configuring one upstream under two names is the operator's choice; the new request names the other server. |
 | the hop: it delegates to a sub-agent, which asks | no | blocking it would let one hop's decline block another hop. Each exchange is audited, the sub-agent's request names its own lease, and the approver sees which hop asks. |
 | the run: a new login | no | a new run needs the user to log in again. That is the user's own act. |
 | the holder on the same hop | only where nothing is proved | a bound hop's key or certificate is fixed by its token's `cnf` and every child keeps it (ADR-0022), so the hop cannot change it. The one other holder on a hop is a PEP's unsigned chain (`[authzen] allow_unsigned_chain`), which proves nothing. A bound hop and a PEP do not block each other. A bearer hop and a PEP both prove nothing, so they count as one holder, as they do for consuming an approval (ADR-0027). |
@@ -65,7 +71,7 @@ A decline blocks only requests whose binding is exactly the one that asked for t
 
 - Good, because a person who declines a call is not asked the same question again by the same agent for a time they choose.
 - Good, because the agent gets a clear answer, `approval_declined` with `blocked_until`, and can stop instead of retrying.
-- Good, because at the default 0 nothing changes: no lookup runs, no record or hash changes, and the reasons and codes clients already see are the same.
+- Good, because at the default 0 decisions do not change: no lookup runs, no record or hash changes, and the reasons and codes clients already see are the same. The metrics output gains the two new counters, at 0.
 - Bad, because an agent that changes the arguments or asks through a sub-agent is not blocked. This setting removes the cheapest repeat, not every repeat.
 - Bad, because there is no way to lift one block. A person who changes their mind waits, or the operator revokes the run.
 - Bad, because an older build cannot verify a log that holds a blocked record: it reads the record without `blocked_until`, so the hash it computes does not match, and it reports the chain as broken there. This happens only once the setting is on. Readers of the log are upgraded with the server.
@@ -83,7 +89,11 @@ A decline blocks only requests whose binding is exactly the one that asked for t
   - `the_block_is_bounded_at_start_adr0029`.
 - `crates/attenuo-server/tests/approval_notifier.rs`: `a_blocked_reask_notifies_nobody_adr0029`.
 - `crates/attenuo-server/tests/cert_bound_tokens.rs`: `a_decline_blocks_only_its_own_holder_adr0029`, between a DPoP-bound hop and a PEP's unsigned chain.
-- `crates/attenuo-server/src/authz/run_lock_tests.rs`: `a_decline_blocks_its_exact_holder_until_the_block_ends_adr0029` and `off_or_unreadable_the_call_is_asked_as_before_adr0029`.
+- `crates/attenuo-server/src/authz/run_lock_tests.rs`:
+  - `a_decline_blocks_its_exact_holder_until_the_block_ends_adr0029`;
+  - `off_or_unreadable_the_call_is_asked_as_before_adr0029`, with the lookup error counter;
+  - `the_block_applies_only_to_a_call_the_policy_gates_adr0029`: a policy reloaded to permit the call allows it inside the window, and a revoked lease is refused `lease_revoked` without naming the decline;
+  - `a_granted_approval_is_used_before_the_block_is_checked_adr0029`: after `k1`'s decline, a granted unbound approval is still used by `k1`, and `k1`'s next call is blocked.
 - `crates/attenuo-audit/tests/approvals.rs`: `is_holder_of_is_exact_where_satisfies_is_not`. `crates/attenuo-audit/tests/audit.rs` pins the hash of a record with `blocked_until` and checks the others are unchanged.
 - `examples/spend-limit-demo` turns the setting on and shows the refused re-ask.
 

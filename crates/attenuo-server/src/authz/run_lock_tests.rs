@@ -14,7 +14,7 @@ use attenuo_core::limits::REASON_BUDGET_EXHAUSTED;
 use attenuo_core::REASON_APPROVAL_DECLINED;
 use attenuo_core::{AgentId, Capability, CapabilitySet, Limits, OriginatingUser};
 use attenuo_core::{Charge, DelegationChain, LeaseId, LimitKind, ToolCall, WindowCharge};
-use attenuo_policy::{ArgType, PolicyEngineBuilder, ToolAttrs, ToolCatalog};
+use attenuo_policy::{ArgType, PolicyEngine, PolicyEngineBuilder, ToolAttrs, ToolCatalog};
 use attenuo_proxy::CallContext;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -672,6 +672,41 @@ fn declining_run(
     Arc<Rendezvous>,
     Arc<MemoryAudit>,
 ) {
+    let (p, chain, now, leases, audit, _) = declining_run_with_policy(block);
+    (p, chain, now, leases, audit)
+}
+
+/// The policy of [`declining_run`]: everything permitted, `bank/send` gated on an approval
+/// unless `gated` is false.
+fn declining_engine(gated: bool) -> PolicyEngine {
+    let gate = r#"
+@id("ask")
+@obligation("approval")
+forbid (principal, action == Action::"bank/send", resource)
+when { !context.approval.present };
+"#;
+    PolicyEngineBuilder::new()
+        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
+        .with_policies_str(&format!(
+            "permit(principal, action, resource);\n{}",
+            if gated { gate } else { "" }
+        ))
+        .build()
+        .unwrap()
+}
+
+/// [`declining_run`], with the shared policy so that a test can reload it.
+#[allow(clippy::type_complexity)]
+fn declining_run_with_policy(
+    block: Duration,
+) -> (
+    Pipeline,
+    DelegationChain,
+    OffsetDateTime,
+    Arc<Rendezvous>,
+    Arc<MemoryAudit>,
+    Arc<SharedPolicy>,
+) {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(Rendezvous {
         inner: MemoryLeaseStore::new(),
@@ -685,26 +720,10 @@ fn declining_run(
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
-    let engine = PolicyEngineBuilder::new()
-        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
-        .with_policies_str(
-            r#"
-permit(principal, action, resource);
-@id("ask")
-@obligation("approval")
-forbid (principal, action == Action::"bank/send", resource)
-when { !context.approval.present };
-"#,
-        )
-        .build()
-        .unwrap();
+    let policy = Arc::new(SharedPolicy::new(declining_engine(true)));
     let audit = Arc::new(MemoryAudit::new());
-    let pipeline = Pipeline::new(
-        Arc::new(SharedPolicy::new(engine)),
-        leases.clone(),
-        audit.clone(),
-    )
-    .with_decline_block(block);
+    let pipeline =
+        Pipeline::new(policy.clone(), leases.clone(), audit.clone()).with_decline_block(block);
     let chain = DelegationChain::root(
         OriginatingUser {
             subject: "alice".into(),
@@ -719,7 +738,7 @@ when { !context.approval.present };
         LeaseId::new("l1"),
     )
     .unwrap();
-    (pipeline, chain, now, leases, audit)
+    (pipeline, chain, now, leases, audit, policy)
 }
 
 fn holder(jkt: Option<&str>) -> CallContext {
@@ -730,13 +749,100 @@ fn holder(jkt: Option<&str>) -> CallContext {
 }
 
 fn decline(leases: &Rendezvous, id: Uuid, now: OffsetDateTime) {
+    decide(leases, id, false, now);
+}
+
+fn decide(leases: &Rendezvous, id: Uuid, grant: bool, now: OffsetDateTime) {
     let operator = Approver {
         subject: "urn:attenuo:admin".into(),
         method: attenuo_audit::ApprovalMethod::AdminToken,
     };
     leases
-        .decide_approval(&id.to_string(), false, &operator, now)
+        .decide_approval(&id.to_string(), grant, &operator, now)
         .unwrap();
+}
+
+/// The block is checked only where the policy asks for an approval: a call the policy
+/// allows (after a reload) is allowed inside the window, and a revoked lease is refused for
+/// the lease, as before, without naming the declined approval.
+#[test]
+fn the_block_applies_only_to_a_call_the_policy_gates_adr0029() {
+    let (p, chain, now, leases, audit, policy) = declining_run_with_policy(Duration::seconds(60));
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let k1 = holder(Some("k1"));
+    let first = p
+        .decide_with(&chain, &call, &k1, now)
+        .approval
+        .unwrap()
+        .approval_id;
+    decline(&leases, first, now);
+    let at = now + Duration::seconds(10);
+    assert_eq!(
+        p.decide_with(&chain, &call, &k1, at).reason,
+        REASON_APPROVAL_DECLINED
+    );
+
+    // The policy is reloaded to permit the call: allowed, though the block has not ended.
+    policy.swap(Arc::new(declining_engine(false)));
+    let d = p.decide_with(&chain, &call, &k1, at);
+    assert!(d.is_allow(), "{d:#?}");
+    assert_eq!(d.reason, attenuo_policy::REASON_POLICY_ALLOW);
+    assert!(d.declined.is_none());
+    let record = audit.snapshot().unwrap().last().unwrap().record.clone();
+    assert!(record.approval.is_none(), "{record:?}");
+
+    // Gated again, the call is blocked again; once the lease is revoked it is refused for
+    // the lease, and the declined approval is not named.
+    policy.swap(Arc::new(declining_engine(true)));
+    assert_eq!(
+        p.decide_with(&chain, &call, &k1, at).reason,
+        REASON_APPROVAL_DECLINED
+    );
+    leases.revoke(&LeaseId::new("l1"), "test", at).unwrap();
+    let d = p.decide_with(&chain, &call, &k1, at);
+    assert_eq!(d.reason, "lease_revoked", "{d:#?}");
+    assert!(d.declined.is_none());
+    let record = audit.snapshot().unwrap().last().unwrap().record.clone();
+    assert_eq!(record.reason, "lease_revoked");
+    assert!(record.approval.is_none(), "{record:?}");
+}
+
+/// A granted approval is taken before the block is looked at: holder `k1`'s request was
+/// declined, an unbound request for the same call was then granted, and `k1`'s next call
+/// uses that grant (an unbound approval is any holder's, ADR-0027). The call after it,
+/// with no grant left, is blocked again.
+#[test]
+fn a_granted_approval_is_used_before_the_block_is_checked_adr0029() {
+    let (p, chain, now, leases, _) = declining_run(Duration::seconds(60));
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let k1 = holder(Some("k1"));
+    let first = p
+        .decide_with(&chain, &call, &k1, now)
+        .approval
+        .unwrap()
+        .approval_id;
+    decline(&leases, first, now);
+    let at = now + Duration::seconds(5);
+    let unbound = p
+        .decide_with(&chain, &call, &holder(None), at)
+        .approval
+        .unwrap()
+        .approval_id;
+    assert_ne!(unbound, first);
+    decide(&leases, unbound, true, at);
+
+    let d = p.decide_with(&chain, &call, &k1, at + Duration::seconds(1));
+    assert!(d.is_allow(), "{d:#?}");
+    assert_eq!(d.reason, attenuo_policy::REASON_POLICY_ALLOW);
+    assert_eq!(
+        d.consumed_approval.as_ref().map(|(id, _)| *id),
+        Some(unbound)
+    );
+    assert!(d.declined.is_none());
+
+    let d = p.decide_with(&chain, &call, &k1, at + Duration::seconds(2));
+    assert_eq!(d.reason, REASON_APPROVAL_DECLINED, "{d:#?}");
+    assert_eq!(d.declined.unwrap().approval_id, first);
 }
 
 /// The block follows the exact holder binding: a decline asked for with key `k1` blocks
@@ -818,6 +924,10 @@ fn off_or_unreadable_the_call_is_asked_as_before_adr0029() {
         "off reads nothing: {:?}",
         d.diagnostics
     );
+    assert!(p
+        .metrics()
+        .render()
+        .contains("attenuo_approvals_decline_lookup_errors_total 0\n"));
 
     let (p, chain, now, leases, _) = declining_run(Duration::seconds(60));
     let first = p
@@ -838,5 +948,10 @@ fn off_or_unreadable_the_call_is_asked_as_before_adr0029() {
             .any(|m| m.starts_with("declined approvals unreadable")),
         "{:?}",
         d.diagnostics
-    );
+    ); // Each failed read is counted, so a store that keeps failing shows.
+    p.decide_with(&chain, &call, &holder(None), now);
+    assert!(p
+        .metrics()
+        .render()
+        .contains("attenuo_approvals_decline_lookup_errors_total 2\n"));
 }
