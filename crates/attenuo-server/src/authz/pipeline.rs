@@ -663,11 +663,15 @@ impl Pipeline {
                             max: c.max,
                         })
                         .collect();
-                    charged = (!limits.is_empty()).then_some(RecordBudget { charged: limits });
+                    charged = (!limits.is_empty()).then_some(RecordBudget {
+                        charged: limits,
+                        refused: None,
+                    });
                 }
                 Ok(ChargeOutcome::Exhausted { index, used }) => {
                     exhausted_at = ExhaustedAt::Charge;
-                    let hit = LimitHit::of(&budget.charges[index], used);
+                    let c = &budget.charges[index];
+                    let hit = LimitHit::of(c, used, c.amount);
                     diagnostics.push(hit.detail());
                     limit = Some(hit);
                     (decision, reason, policy_ids) = (
@@ -724,6 +728,15 @@ impl Pipeline {
             record.approval = Some(ApprovalInfo::new(Uuid::parse_str(id).unwrap_or_default()));
         }
         record.budget = charged.clone();
+        if record.reason == REASON_BUDGET_EXHAUSTED {
+            // Which limit refused the call and what it asked for (nothing was charged).
+            if let Some(hit) = &limit {
+                record.budget = Some(RecordBudget {
+                    charged: Vec::new(),
+                    refused: Some(hit.to_record()),
+                });
+            }
+        }
         record.usage = budget
             .usage
             .as_ref()
@@ -1084,7 +1097,7 @@ impl Pipeline {
                 LimitKind::CallsPer | LimitKind::Distinct => context.destination_new &= u == 0,
             }
             if hit.is_none() && held.checked_add(adds).is_none_or(|n| n > c.max) {
-                hit = Some(LimitHit::of(c, held));
+                hit = Some(LimitHit::of(c, held, adds));
             }
         }
         if let Some(h) = &hit {

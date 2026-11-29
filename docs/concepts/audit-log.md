@@ -28,11 +28,12 @@ A record names the agent chain and the originating user separately. That is the 
 - a digest of the arguments,
 - the session id and the ids of the policies that decided,
 - for an allowed call that matched run limits, `budget.charged`: each counter it was charged against and what it held afterwards,
+- for a call refused with `budget_exhausted`, `budget.refused`: the limit that refused it (hop, capability, kind, argument name), its maximum, what its counter held, and what the call asked for (`requested`: 1 for a count, the amount for a `sum`),
 - for a call to a destructive tool, `usage`: the run's calls, amount and whether the destination was seen before, as the policy saw them (when usage is tracked),
 - for an action search, `search`: how many candidate tools it evaluated and how many it returned,
 - for a root token minted under `[idps.id_jag_ceiling]`, `id_jag_ceiling`: the ID-JAG claims that narrowed the root grant and a digest of their values (see [The ID-JAG ceiling](#the-id-jag-ceiling)).
 
-The log stores a digest of the arguments, not the arguments. Secrets and personal data in tool inputs do not end up in the log.
+The log stores a digest of the arguments, not the arguments. Secrets and personal data in tool inputs do not end up in the log. Run-limit figures are the exception the limits themselves make: `budget.charged[].used_after` already holds the running total of a `sum` argument, so `budget.refused.requested` records the one amount a refused `sum` call asked for. It is never another argument's value: for `calls`, `calls_per` and `distinct` it is 1, and the values those limits count are kept only as keyed hashes in the lease store.
 
 Issuance and renewal use the same record shape. They have `server` set to `attenuo` and the tool set to `token.root`, `token.exchange` or `lease.renew`.
 

@@ -315,11 +315,41 @@ pub struct RecordWindow {
 }
 
 /// What a decision record says about run limits (see [`DecisionRecord::budget`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RecordBudget {
     /// Every counter the call was charged against, in the order of
-    /// [`crate::limits::charges_for`].
+    /// [`crate::limits::charges_for`]. Empty, and then omitted, on a `budget_exhausted` deny,
+    /// which charged nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charged: Vec<BudgetCharge>,
+    /// On a `budget_exhausted` deny: the limit that refused the call. Omitted on every other
+    /// record, so the hashes of older records do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<BudgetRefused>,
+}
+
+/// The limit that refused a `budget_exhausted` call (see [`RecordBudget::refused`]): which
+/// limit, of which capability of which hop, what its counter held and what the call asked
+/// for. The figures are counts or amounts, never an argument's value: `requested` is 1 for a
+/// `calls`, `calls_per` or `distinct` limit and the summed amount for a `sum` limit, the same
+/// number a [`BudgetCharge`] of an allowed call adds to `used_after`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetRefused {
+    /// Position of the hop in the chain (0 is the root).
+    pub hop: usize,
+    /// Index of the capability in the hop's capability set.
+    pub cap: usize,
+    /// Which limit refused the call.
+    pub kind: crate::limits::LimitKind,
+    /// The argument a `sum`, `calls_per` or `distinct` limit counts; absent for `calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg: Option<String>,
+    /// The limit's `max`.
+    pub max: u64,
+    /// What the counter held before the call (for `distinct`, how many values it has seen).
+    pub used: u64,
+    /// What the call would have added.
+    pub requested: u64,
 }
 
 /// One counter a decision charged: which limit, of which capability of which hop, and what it

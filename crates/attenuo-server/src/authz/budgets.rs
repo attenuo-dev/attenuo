@@ -49,16 +49,35 @@ pub struct LimitHit {
     pub max: u64,
     /// What the counter held before the call.
     pub used: u64,
+    /// Index of the capability in the hop's capability set.
+    pub cap: usize,
+    /// What the call would have added: 1, or the summed amount.
+    pub requested: u64,
 }
 
 impl LimitHit {
-    pub(super) fn of(charge: &Charge, used: u64) -> Self {
+    pub(super) fn of(charge: &Charge, used: u64, requested: u64) -> Self {
         Self {
             hop: charge.hop,
             kind: charge.kind,
             arg: charge.arg.clone(),
             max: charge.max,
             used,
+            cap: charge.cap,
+            requested,
+        }
+    }
+
+    /// The decision record's `budget.refused`.
+    pub fn to_record(&self) -> attenuo_core::BudgetRefused {
+        attenuo_core::BudgetRefused {
+            hop: self.hop,
+            cap: self.cap,
+            kind: self.kind,
+            arg: self.arg.clone(),
+            max: self.max,
+            used: self.used,
+            requested: self.requested,
         }
     }
 

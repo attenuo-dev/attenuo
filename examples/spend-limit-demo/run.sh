@@ -194,6 +194,12 @@ note "an approval lets one call past the policy, never past the budget."
 step 2 'agent buy --merchant audio-shop --item "speaker" --amount 3000'
 expect budget_exhausted
 case "$OUT" in *"APPROVAL REQUIRED"*) echo "!! budget refusal asked for an approval" >&2; exit 1 ;; esac
+REFUSED="$(field decision)"
+[ -n "$REFUSED" ] || { echo "!! expected a decision id" >&2; exit 1; }
+note "The refusal's audit record names the limit that refused it and what the purchase asked for:"
+note "the run's own budget (hop 0), capability 0 of the token, the sum over amount."
+step 0 'attenuo audit show --id "$REFUSED"'
+expect 'refused by  hop 0 cap 0  sum amount: 10000 of 10000 used, the call asked for 3000'
 
 say "8. The audit log has every step, and its hash chain checks out"
 step 0 'attenuo audit tail -n 50'

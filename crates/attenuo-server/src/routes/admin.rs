@@ -623,7 +623,12 @@ fn no_charge_refusal(state: &AppState, decision_id: &str) -> ApiError {
         };
     };
     let decided = record.kind == RecordKind::Decision && record.decision.is_allow();
-    if decided && record.budget.is_some() {
+    if decided
+        && record
+            .budget
+            .as_ref()
+            .is_some_and(|b| !b.charged.is_empty())
+    {
         ApiError::new(
             StatusCode::GONE,
             CHARGE_PRUNED,
