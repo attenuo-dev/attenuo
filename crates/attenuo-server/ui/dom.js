@@ -234,7 +234,7 @@ export const REASONS = {
   approval_required: 'A policy gated the call on an approval; the agent got JSON-RPC -32008.',
   approval_requested: 'An approval was opened for this exact call.',
   approval_granted: 'A user or the operator granted the approval; one identical retry may run.',
-  approval_declined: 'A user or the operator declined the approval.',
+  approval_declined: 'A user or the operator declined the approval; on a decision, the same hop asked again for a call declined less than [approvals] decline_blocks_retry_seconds ago, and no new approval was opened.',
   // Run limits (ADR-0010).
   budget_exhausted: 'The call would take a run limit in the token past its maximum; no approval passes it.',
   budget_error: 'The run-limit counters could not be read or written, so the call failed closed.',

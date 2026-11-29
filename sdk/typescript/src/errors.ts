@@ -395,6 +395,27 @@ export class ApprovalRequiredError extends DeniedError {
 }
 
 /**
+ * A call that was declined is blocked from asking again (JSON-RPC `-32003`). It is a
+ * `DeniedError` with `reason === "approval_declined"`, thrown only when the server sets
+ * `[approvals] decline_blocks_retry_seconds`: the same hop, with the same DPoP key or TLS client
+ * certificate (or neither), asked for this exact call and a person declined it a short time ago.
+ * No new approval was opened and nobody was told. `approvalId` names the declined approval.
+ * `blockedUntil` is when asking again makes sense; before it the same call gets this error
+ * again. `data`, `usage` and `untrustedArgs` are set as on `DeniedError`.
+ */
+export class ApprovalDeclinedError extends DeniedError {
+  constructor(
+    decisionId: string | undefined,
+    readonly approvalId: string | undefined,
+    readonly blockedUntil: Date | undefined,
+    detail = "",
+    data?: Json,
+  ) {
+    super("approval_declined", decisionId, detail || "attenuo: approval declined", data);
+  }
+}
+
+/**
  * Waiting for an approval ended without a grant. `state` is `declined`, `expired` (nobody decided
  * in time), `consumed` (a retry already used the grant) or `timeout` (the wait's own `timeoutMs`
  * ran out while the approval was still pending).

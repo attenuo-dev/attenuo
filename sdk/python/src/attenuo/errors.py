@@ -449,6 +449,33 @@ class ApprovalRequired(Denied):
         )
 
 
+class ApprovalDeclined(Denied):
+    """A call that was declined is blocked from asking again (JSON-RPC ``-32003``).
+
+    It is a :class:`Denied` with ``reason == "approval_declined"``, raised only when the server
+    sets ``[approvals] decline_blocks_retry_seconds``: the same hop, with the same DPoP key or
+    TLS client certificate (or neither), asked for this exact call and a person declined it
+    a short time ago. No new approval was opened and nobody was told. ``approval_id`` names
+    the declined approval. ``blocked_until`` is when asking again makes sense; before it the
+    same call gets this error again. ``data``, ``usage`` and ``untrusted_args`` are set as on
+    :class:`Denied`.
+    """
+
+    def __init__(
+        self,
+        decision_id: str | None,
+        approval_id: str | None,
+        blocked_until: datetime | None = None,
+        message: str = "",
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        self.approval_id = approval_id
+        self.blocked_until = blocked_until
+        super().__init__(
+            "approval_declined", decision_id, message or "attenuo: approval declined", data
+        )
+
+
 class ApprovalNotGranted(AttenuoError):
     """Waiting for an approval ended without a grant.
 

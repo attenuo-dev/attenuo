@@ -11,15 +11,18 @@ use attenuo_audit::{
 };
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::limits::REASON_BUDGET_EXHAUSTED;
+use attenuo_core::REASON_APPROVAL_DECLINED;
 use attenuo_core::{AgentId, Capability, CapabilitySet, Limits, OriginatingUser};
 use attenuo_core::{Charge, DelegationChain, LeaseId, LimitKind, ToolCall, WindowCharge};
 use attenuo_policy::{ArgType, PolicyEngineBuilder, ToolAttrs, ToolCatalog};
+use attenuo_proxy::CallContext;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::sync::{Barrier, Condvar};
 use time::Duration;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 /// A lease store whose budget reads wait (up to a bound) for a second reader, so two
 /// concurrent decisions both read before either charges unless something serialises them.
@@ -33,6 +36,8 @@ struct Rendezvous {
     stale: std::sync::atomic::AtomicBool,
     /// Per-user windows cannot be read or charged (a store that lost them).
     no_windows: std::sync::atomic::AtomicBool,
+    /// Approvals cannot be looked up by call (ADR-0029's declined lookup fails).
+    no_declined: std::sync::atomic::AtomicBool,
 }
 
 impl LeaseRegistry for Rendezvous {
@@ -149,6 +154,9 @@ impl ApprovalStore for Rendezvous {
         call_hash: &str,
         state: attenuo_audit::ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
+        if self.no_declined.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AuditError::Storage("approvals unreadable".into()));
+        }
         self.inner.approvals_for_call(chain_id, call_hash, state)
     }
 
@@ -360,6 +368,7 @@ fn runs_with_audit(
         arrived: Condvar::new(),
         stale: stale.into(),
         no_windows: no_windows.into(),
+        no_declined: false.into(),
     });
     for l in ["l1", "l2"] {
         leases
@@ -650,4 +659,184 @@ fn a_new_run_does_not_reset_the_users_window() {
     assert!(d.is_allow(), "{d:#?}");
     let w = d.usage.unwrap().user_window.day;
     assert_eq!((w.calls, w.amount), (1, 1500));
+}
+
+/// ADR-0029 in the pipeline: a run whose `bank/send` is gated on an approval, with the
+/// decline block set to `block`, and its lease store.
+fn declining_run(
+    block: Duration,
+) -> (
+    Pipeline,
+    DelegationChain,
+    OffsetDateTime,
+    Arc<Rendezvous>,
+    Arc<MemoryAudit>,
+) {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(Rendezvous {
+        inner: MemoryLeaseStore::new(),
+        readers: Mutex::new(0),
+        window_readers: Mutex::new(0),
+        arrived: Condvar::new(),
+        stale: false.into(),
+        no_windows: false.into(),
+        no_declined: false.into(),
+    });
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
+        .with_policies_str(
+            r#"
+permit(principal, action, resource);
+@id("ask")
+@obligation("approval")
+forbid (principal, action == Action::"bank/send", resource)
+when { !context.approval.present };
+"#,
+        )
+        .build()
+        .unwrap();
+    let audit = Arc::new(MemoryAudit::new());
+    let pipeline = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        audit.clone(),
+    )
+    .with_decline_block(block);
+    let chain = DelegationChain::root(
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "idp".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([Capability::new("bank", "send")]),
+        now,
+        Duration::hours(1),
+        LeaseId::new("l1"),
+    )
+    .unwrap();
+    (pipeline, chain, now, leases, audit)
+}
+
+fn holder(jkt: Option<&str>) -> CallContext {
+    CallContext {
+        jkt: jkt.map(str::to_string),
+        ..CallContext::default()
+    }
+}
+
+fn decline(leases: &Rendezvous, id: Uuid, now: OffsetDateTime) {
+    let operator = Approver {
+        subject: "urn:attenuo:admin".into(),
+        method: attenuo_audit::ApprovalMethod::AdminToken,
+    };
+    leases
+        .decide_approval(&id.to_string(), false, &operator, now)
+        .unwrap();
+}
+
+/// The block follows the exact holder binding: a decline asked for with key `k1` blocks
+/// `k1` only, not `k2` nor a request with no binding; a decline asked for with no binding
+/// blocks only requests with none. It ends `block` after the decline.
+#[test]
+fn a_decline_blocks_its_exact_holder_until_the_block_ends_adr0029() {
+    let (p, chain, now, leases, audit) = declining_run(Duration::seconds(60));
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let k1 = holder(Some("k1"));
+    let d = p.decide_with(&chain, &call, &k1, now);
+    assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED);
+    let first = d.approval.unwrap().approval_id;
+    decline(&leases, first, now);
+
+    let d = p.decide_with(&chain, &call, &k1, now + Duration::seconds(10));
+    assert_eq!(d.reason, REASON_APPROVAL_DECLINED);
+    assert!(!d.is_allow());
+    assert!(d.approval.is_none());
+    let blocked = d.declined.unwrap();
+    assert_eq!(blocked.approval_id, first);
+    assert_eq!(blocked.blocked_until, now + Duration::seconds(60));
+    let record = audit.snapshot().unwrap().last().unwrap().record.clone();
+    assert_eq!(record.reason, REASON_APPROVAL_DECLINED);
+    let info = record.approval.as_ref().unwrap();
+    assert_eq!(
+        (info.id, info.blocked_until, info.by.as_deref()),
+        (first, Some(now + Duration::seconds(60)), None)
+    );
+
+    // Another key, and no key at all, are other holders: asked as usual.
+    for other in [holder(Some("k2")), holder(None)] {
+        let d = p.decide_with(&chain, &call, &other, now + Duration::seconds(10));
+        assert_eq!(
+            d.reason,
+            attenuo_policy::REASON_APPROVAL_REQUIRED,
+            "{:?}",
+            other.jkt
+        );
+        let id = d.approval.unwrap().approval_id;
+        assert_ne!(id, first);
+        if other.jkt.is_none() {
+            // A decline of the unbound request blocks the unbound requests only.
+            decline(&leases, id, now + Duration::seconds(10));
+            let d = p.decide_with(&chain, &call, &other, now + Duration::seconds(20));
+            assert_eq!(d.reason, REASON_APPROVAL_DECLINED);
+            assert_eq!(d.declined.unwrap().approval_id, id);
+        }
+    }
+    let d = p.decide_with(&chain, &call, &k1, now + Duration::seconds(59));
+    assert_eq!(d.reason, REASON_APPROVAL_DECLINED);
+    let d = p.decide_with(&chain, &call, &k1, now + Duration::seconds(60));
+    assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED);
+    assert!(p
+        .metrics()
+        .render()
+        .contains("attenuo_approvals_reask_refused_total 3\n"));
+}
+
+/// Off (zero) never reads the declined approvals; a failed read asks as before, with a
+/// diagnostic, so a person still has to approve the call.
+#[test]
+fn off_or_unreadable_the_call_is_asked_as_before_adr0029() {
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let (p, chain, now, leases, _) = declining_run(Duration::ZERO);
+    let first = p
+        .decide_with(&chain, &call, &holder(None), now)
+        .approval
+        .unwrap()
+        .approval_id;
+    decline(&leases, first, now);
+    leases
+        .no_declined
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = p.decide_with(&chain, &call, &holder(None), now);
+    assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED);
+    assert!(
+        d.diagnostics.is_empty(),
+        "off reads nothing: {:?}",
+        d.diagnostics
+    );
+
+    let (p, chain, now, leases, _) = declining_run(Duration::seconds(60));
+    let first = p
+        .decide_with(&chain, &call, &holder(None), now)
+        .approval
+        .unwrap()
+        .approval_id;
+    decline(&leases, first, now);
+    leases
+        .no_declined
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = p.decide_with(&chain, &call, &holder(None), now);
+    assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED);
+    assert!(d.approval.is_some());
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|m| m.starts_with("declined approvals unreadable")),
+        "{:?}",
+        d.diagnostics
+    );
 }

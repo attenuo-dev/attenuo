@@ -1932,3 +1932,255 @@ async fn a_run_with_too_many_pending_approvals_gets_no_new_one_sr92() {
     h.gated(&token, "alice/one-too-many").await;
     h.verify_ok().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// ADR-0029: a declined approval blocks asking again for the same call, for
+// `[approvals] decline_blocks_retry_seconds`.
+// ---------------------------------------------------------------------------------------------
+
+const BLOCK: u64 = 60;
+
+fn rfc3339(s: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+impl Harness {
+    /// A server that blocks re-asks for [`BLOCK`] seconds after a decline.
+    async fn blocking() -> Self {
+        Self::start_with(|c| c.approvals.decline_blocks_retry_seconds = BLOCK).await
+    }
+
+    /// The approvals of the run of `token`, in any state.
+    async fn approvals_of(&self, token: &str) -> Vec<Value> {
+        let (chain_id, _) = self.run_of(token);
+        self.admin_get(&format!("/admin/approvals?chain_id={chain_id}"))
+            .await["approvals"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// Gate `repo`'s delete and decline it as the operator: the approval id.
+    async fn declined(&self, token: &str, repo: &str) -> String {
+        let g = self.gated(token, repo).await;
+        let (status, v) = self.admin_decide(&g.approval_id, "decline").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        g.approval_id
+    }
+}
+
+/// The `-32003 approval_declined` a blocked re-ask gets: the declined approval and when the
+/// block ends.
+fn expect_declined(v: &Value, approval_id: &str) -> (String, OffsetDateTime) {
+    let err = &v["error"];
+    assert_eq!(err["code"], -32003, "{v}");
+    assert_eq!(err["message"], "attenuo: denied: approval_declined", "{v}");
+    let data = &err["data"];
+    assert_eq!(data["reason"], "approval_declined", "{v}");
+    assert_eq!(data["code"], "approval_declined", "{v}");
+    assert_eq!(data["approval_id"], approval_id, "{v}");
+    assert!(data.get("call_hash").is_none(), "{v}");
+    (
+        data["decision_id"].as_str().unwrap().to_string(),
+        rfc3339(data["blocked_until"].as_str().expect("blocked_until")),
+    )
+}
+
+/// Off by default: a declined call is asked for again at once, as before ADR-0029.
+#[tokio::test]
+async fn by_default_a_declined_call_can_be_asked_for_again_adr0029() {
+    let h = Harness::start().await;
+    assert_eq!(h.cfg.approvals.decline_blocks_retry_seconds, 0);
+    let token = h.root().await;
+    h.taint(&token).await;
+    let first = h.declined(&token, "alice/site").await;
+    let again = h.gated(&token, "alice/site").await;
+    assert_ne!(again.approval_id, first);
+    assert_eq!(metric(&h, "attenuo_approvals_reask_refused_total"), 0);
+    assert_eq!(metric(&h, "attenuo_approvals_created_total"), 2);
+}
+
+/// On: inside the window the same call by the same hop is refused `approval_declined`, with
+/// no new approval, no approval request record and nothing sent upstream; the decision is
+/// recorded with the declined approval and the end of the block. Other arguments are another
+/// call. Once the window has passed, the call is gated as usual again.
+#[tokio::test]
+async fn a_declined_call_is_not_asked_for_again_inside_the_window_adr0029() {
+    let h = Harness::blocking().await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    let first = h.declined(&token, "alice/site").await;
+    let decided_at = rfc3339(
+        h.admin_get(&format!("/admin/approvals/{first}")).await["decided_at"]
+            .as_str()
+            .unwrap(),
+    );
+
+    for _ in 0..3 {
+        let (decision_id, until) = expect_declined(&h.delete(&token, "alice/site").await, &first);
+        assert_eq!(until, decided_at + time::Duration::seconds(BLOCK as i64));
+        let records = h.records().await;
+        let r = records
+            .iter()
+            .find(|r| r["id"] == decision_id.as_str())
+            .expect("the refusal's decision record");
+        assert_eq!(r["kind"], "decision", "{r}");
+        assert_eq!(r["decision"], "deny", "{r}");
+        assert_eq!(r["reason"], "approval_declined", "{r}");
+        assert_eq!(r["approval"]["id"], first.as_str(), "{r}");
+        assert_eq!(
+            rfc3339(r["approval"]["blocked_until"].as_str().unwrap()),
+            until
+        );
+        assert_eq!(
+            r["policy_ids"],
+            json!(["confirm_destructive_after_untrusted_read"]),
+            "{r}"
+        );
+    }
+    // Nothing new was opened, recorded as requested, counted as created or sent upstream.
+    assert_eq!(h.approvals_of(&token).await.len(), 1);
+    let requests = h.records().await;
+    let requests = requests
+        .iter()
+        .filter(|r| r["kind"] == "approval_request")
+        .count();
+    assert_eq!(requests, 1);
+    assert_eq!(metric(&h, "attenuo_approvals_created_total"), 1);
+    assert_eq!(metric(&h, "attenuo_approvals_reask_refused_total"), 3);
+    assert_eq!(
+        metric(
+            &h,
+            "attenuo_decisions_total{decision=\"deny\",reason=\"approval_declined\"}"
+        ),
+        3
+    );
+    assert_eq!(h.deletes_upstream(), 0);
+
+    // Other arguments are another call: gated as usual.
+    let other = h.gated(&token, "alice/other").await;
+    assert_ne!(other.approval_id, first);
+
+    // One second before the end, still blocked; at the end, gated again.
+    h.clock.advance(std::time::Duration::from_secs(BLOCK - 1));
+    expect_declined(&h.delete(&token, "alice/site").await, &first);
+    h.clock.advance(std::time::Duration::from_secs(1));
+    let after = h.gated(&token, "alice/site").await;
+    assert_ne!(after.approval_id, first);
+    // A grant of the new approval lets the call through once.
+    let (status, v) = h.admin_decide(&after.approval_id, "grant").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(allowed(&h.delete(&token, "alice/site").await));
+    assert_eq!(h.deletes_upstream(), 1);
+    h.verify_ok().await;
+}
+
+/// Only a declined approval blocks: a granted (and consumed) one and one that expired with
+/// nobody deciding leave the next request for the same call gated as usual.
+#[tokio::test]
+async fn an_approved_or_expired_approval_does_not_block_adr0029() {
+    let h = Harness::start_with(|c| {
+        c.approvals.decline_blocks_retry_seconds = BLOCK;
+        c.approvals.ttl_seconds = 30;
+    })
+    .await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    let g = h.gated(&token, "alice/site").await;
+    let (status, v) = h.admin_decide(&g.approval_id, "grant").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(allowed(&h.delete(&token, "alice/site").await));
+    let next = h.gated(&token, "alice/site").await;
+    assert_ne!(next.approval_id, g.approval_id);
+    // `next` expires pending; the call is then gated again, with a new approval.
+    h.clock.advance(std::time::Duration::from_secs(31));
+    let after = h.gated(&token, "alice/site").await;
+    assert_ne!(after.approval_id, next.approval_id);
+    assert_eq!(metric(&h, "attenuo_approvals_reask_refused_total"), 0);
+}
+
+/// The block is the declining hop's: a sub-agent (another lease) asking for the same call
+/// gets its own approval, and a decline of the sub-agent's does not block the parent.
+#[tokio::test]
+async fn a_decline_blocks_only_the_hop_that_asked_adr0029() {
+    let h = Harness::start_with(|c| {
+        c.approvals.decline_blocks_retry_seconds = BLOCK;
+        c.token.require_actor_auth = false;
+    })
+    .await;
+    let parent = h.root().await;
+    h.taint(&parent).await;
+    let child = h.exchange(&parent, "helper").await;
+    let theirs = h.declined(&child, "alice/site").await;
+    expect_declined(&h.delete(&child, "alice/site").await, &theirs);
+    let mine = h.declined(&parent, "alice/site").await;
+    assert_ne!(mine, theirs);
+    expect_declined(&h.delete(&parent, "alice/site").await, &mine);
+    // Another run of the same user is not blocked either.
+    let other = h.root().await;
+    h.taint(&other).await;
+    h.gated(&other, "alice/site").await;
+}
+
+/// AuthZEN answers a blocked re-ask with `decision: false`, `context.reason`
+/// `approval_declined`, the declined approval's id and `blocked_until`.
+#[tokio::test]
+async fn authzen_answers_a_blocked_reask_adr0029() {
+    let h = Harness::blocking().await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    let first = h.declined(&token, "alice/site").await;
+    let resp = h
+        .client
+        .post(h.server.url("/access/v1/evaluation"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "subject": {"type": "agent", "id": ""},
+            "action": {"name": "delete_repo"},
+            "resource": {"type": "tool", "id": "github/delete_repo",
+                         "properties": {"server": "github"}},
+            "context": {"input": {"repo": "alice/site"}},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["decision"], false, "{v}");
+    assert_eq!(v["context"]["reason"], "approval_declined", "{v}");
+    assert_eq!(v["context"]["approval_id"], first.as_str(), "{v}");
+    let until = rfc3339(v["context"]["blocked_until"].as_str().unwrap());
+    let (_, from_proxy) = expect_declined(&h.delete(&token, "alice/site").await, &first);
+    assert_eq!(until, from_proxy);
+    assert!(v["context"].get("call_hash").is_none(), "{v}");
+    assert_eq!(h.approvals_of(&token).await.len(), 1);
+}
+
+/// `[approvals] decline_blocks_retry_seconds` is 0 to 86400; anything above is refused at
+/// start, naming the setting.
+#[test]
+fn the_block_is_bounded_at_start_adr0029() {
+    for (secs, ok) in [(0, true), (1, true), (86_400, true), (86_401, false)] {
+        let mut cfg = Config::default();
+        cfg.approvals.decline_blocks_retry_seconds = secs;
+        let got = cfg.approvals.check();
+        assert_eq!(got.is_ok(), ok, "{secs}: {got:?}");
+        if let Err(e) = got {
+            assert!(
+                e.to_string()
+                    .contains("[approvals] decline_blocks_retry_seconds must be between 0"),
+                "{e}"
+            );
+            let at_start = attenuo_server::build(&cfg).err().expect("refused at start");
+            assert!(
+                format!("{at_start:#}").contains("decline_blocks_retry_seconds"),
+                "{at_start:#}"
+            );
+        }
+    }
+    assert_eq!(
+        attenuo_server::config::MAX_DECLINE_BLOCK_SECONDS,
+        86_400,
+        "the documented bound"
+    );
+}

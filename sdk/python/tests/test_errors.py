@@ -12,6 +12,7 @@ import pytest
 from attenuo import (
     AdminClient,
     ApiError,
+    ApprovalDeclined,
     ApprovalRequired,
     AsyncAdminClient,
     AsyncClient,
@@ -412,6 +413,44 @@ async def test_approval_required_keeps_its_data(make: Any) -> None:  # noqa: F81
     assert e.value.untrusted_args == [UntrustedArg("repo", "kgram", 7)]
     assert e.value.usage == RunUsage(1, 0, False)
     assert e.value.data == data
+
+
+async def test_a_blocked_reask_is_approval_declined(make: Any) -> None:  # noqa: F811
+    # ADR-0029: a `-32003` with reason `approval_declined` names the declined approval and when
+    # asking again makes sense. It is still a `Denied`.
+    data = {
+        "code": "approval_declined",
+        "reason": "approval_declined",
+        "decision_id": DEC,
+        "approval_id": "appr-1",
+        "blocked_until": "2026-11-12T10:05:00Z",
+    }
+    client, _ = make(denial(data))
+    with pytest.raises(ApprovalDeclined) as e:
+        await call(client, "call_tool", "TOK", "github", "delete_repo")
+    assert isinstance(e.value, Denied)
+    assert (e.value.reason, e.value.stable_code) == ("approval_declined", "approval_declined")
+    assert (e.value.decision_id, e.value.approval_id) == (DEC, "appr-1")
+    assert e.value.blocked_until is not None and e.value.blocked_until.minute == 5
+    assert e.value.data == data
+
+    # The wrapper does not wait for an approval that was not opened.
+    client, _ = make(denial(data))
+    with pytest.raises(ApprovalDeclined):
+        await call(client, "call_tool_with_approval", "TOK", "github", "delete_repo")
+
+    # Odd members leave the typed fields unset; the denial stands.
+    odd = {
+        "reason": "approval_declined",
+        "decision_id": DEC,
+        "approval_id": 3,
+        "blocked_until": "x",
+    }
+    client, _ = make(denial(odd))
+    with pytest.raises(ApprovalDeclined) as e2:
+        await call(client, "call_tool", "TOK", "github", "delete_repo")
+    assert (e2.value.approval_id, e2.value.blocked_until) == (None, None)
+    assert ApprovalDeclined("id", None).stable_code == "approval_declined"
 
 
 def test_denied_tolerates_odd_shapes() -> None:

@@ -410,6 +410,15 @@ pub struct ApprovalInfo {
     /// hash as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presented: Option<String>,
+    /// On an `approval_declined` decision: when the block on asking again for the call ends
+    /// (the approval's `decided_at` plus `[approvals] decline_blocks_retry_seconds`). Omitted
+    /// on every other record, so their hashes do not change.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub blocked_until: Option<OffsetDateTime>,
 }
 
 impl ApprovalInfo {
@@ -424,6 +433,7 @@ impl ApprovalInfo {
             method: None,
             outcome: None,
             presented: None,
+            blocked_until: None,
         }
     }
 }
@@ -640,7 +650,10 @@ impl DecisionRecord {
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
 /// `reason` of an [`RecordKind::ApprovalGrant`] record that granted the approval.
 pub const REASON_APPROVAL_GRANTED: &str = "approval_granted";
-/// `reason` of an [`RecordKind::ApprovalGrant`] record that declined the approval.
+/// `reason` of an [`RecordKind::ApprovalGrant`] record that declined the approval, and of a
+/// deny decision that refused to ask again for a call the same holder had declined less than
+/// `[approvals] decline_blocks_retry_seconds` ago (ADR-0029); that record's `approval` names
+/// the declined approval and `blocked_until`.
 pub const REASON_APPROVAL_DECLINED: &str = "approval_declined";
 /// `reason` of a decision that refused a presented approval token (`params._meta
 /// ["dev.attenuo/approval"]`, AuthZEN `context.approval_token`): its signature, type or expiry

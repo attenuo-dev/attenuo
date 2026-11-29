@@ -1364,6 +1364,15 @@ fn evaluate_value(
                 .unwrap_or_default());
         }
     }
+    if let Some(declined) = &d.declined {
+        // ADR-0029: the declined approval that blocks asking again, as the proxy's `-32003`
+        // carries it.
+        context["approval_id"] = json!(declined.approval_id);
+        context["blocked_until"] = json!(declined
+            .blocked_until
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default());
+    }
     if let Some((id, by)) = &d.consumed_approval {
         context["approval"] = json!({ "id": id, "by": by });
         if d.approval_by_token {

@@ -1523,6 +1523,13 @@ pub struct ApprovalsSection {
     /// user by itself.
     #[serde(default)]
     pub allow_unset_client_id: bool,
+    /// After an approval is declined, how many seconds the same hop, proving the same DPoP key
+    /// or TLS client certificate (or none), may not ask again for the same call (ADR-0029).
+    /// Such a call is denied `approval_declined`: no approval is opened and nobody is
+    /// notified. Default 0: off, a declined call may be asked for again at once. 0 to
+    /// [`MAX_DECLINE_BLOCK_SECONDS`].
+    #[serde(default)]
+    pub decline_blocks_retry_seconds: u64,
     /// `[approvals.notify]`: `POST` a signed notice to a webhook when an approval becomes
     /// pending, is decided, or expires. Unset by default.
     #[serde(default)]
@@ -1783,6 +1790,12 @@ pub const UNSET_APPROVAL_CLIENT_ID: &str = "a loaded policy carries @obligation(
 /// Default of `[approvals] ttl_seconds`.
 pub const DEFAULT_APPROVAL_TTL_SECONDS: u64 = 120;
 
+/// Most `[approvals] decline_blocks_retry_seconds` may be: one day, the same bound as
+/// `ttl_seconds`. A decline is a person's answer to one call at one moment; a block longer
+/// than a working day outlives the context the person decided in, and keeping a run from
+/// asking for longer is what revoking it is for (ADR-0029).
+pub const MAX_DECLINE_BLOCK_SECONDS: u64 = 86_400;
+
 fn default_approval_ttl_seconds() -> u64 {
     DEFAULT_APPROVAL_TTL_SECONDS
 }
@@ -1793,24 +1806,34 @@ impl Default for ApprovalsSection {
             ttl_seconds: DEFAULT_APPROVAL_TTL_SECONDS,
             client_id: None,
             allow_unset_client_id: false,
+            decline_blocks_retry_seconds: 0,
             notify: None,
         }
     }
 }
 
 impl ApprovalsSection {
-    /// Startup check: `ttl_seconds` in 1..=86400, `client_id` not empty when set, and
+    /// Startup check: `ttl_seconds` in 1..=86400, `decline_blocks_retry_seconds` in
+    /// 0..=[`MAX_DECLINE_BLOCK_SECONDS`], `client_id` not empty when set, and
     /// `[approvals.notify]` when set.
     ///
     /// # Errors
     ///
-    /// When `ttl_seconds` is outside 1..=86400, `client_id` is set but empty, or
-    /// `[approvals.notify]` is set and does not validate.
+    /// When `ttl_seconds` is outside 1..=86400, `decline_blocks_retry_seconds` is above
+    /// [`MAX_DECLINE_BLOCK_SECONDS`], `client_id` is set but empty, or `[approvals.notify]` is
+    /// set and does not validate.
     pub fn check(&self) -> anyhow::Result<()> {
         if !(1..=86_400).contains(&self.ttl_seconds) {
             anyhow::bail!(
                 "[approvals] ttl_seconds must be between 1 and 86400, got {}",
                 self.ttl_seconds
+            );
+        }
+        if self.decline_blocks_retry_seconds > MAX_DECLINE_BLOCK_SECONDS {
+            anyhow::bail!(
+                "[approvals] decline_blocks_retry_seconds must be between 0 (off) and \
+                 {MAX_DECLINE_BLOCK_SECONDS}, got {}",
+                self.decline_blocks_retry_seconds
             );
         }
         if self.client_id.as_deref().is_some_and(str::is_empty) {
@@ -1849,6 +1872,17 @@ impl ApprovalsSection {
     /// `ttl_seconds` as a duration.
     pub fn ttl(&self) -> time::Duration {
         time::Duration::seconds(i64::try_from(self.ttl_seconds).unwrap_or(i64::MAX))
+    }
+
+    /// `decline_blocks_retry_seconds` as a duration; zero when off.
+    pub fn decline_block(&self) -> time::Duration {
+        time::Duration::seconds(
+            i64::try_from(
+                self.decline_blocks_retry_seconds
+                    .min(MAX_DECLINE_BLOCK_SECONDS),
+            )
+            .unwrap_or(0),
+        )
     }
 }
 

@@ -87,8 +87,9 @@ A call that a policy gates with `@obligation("approval")` gets a `decision` reco
 | approval opened | `approval_request` | `deny`, `approval_requested`; `decision_id` is the gated decision, `labels` as on it | `id`, `call_hash`, `expires_at` |
 | granted or declined | `approval_grant` | `allow`, `approval_granted`, or `deny`, `approval_declined`; `decision_id` is the gated decision | `id`, `by` (`user` or `operator`), `approver` (the user's subject or `urn:attenuo:admin`), `method` (`id_token` or `admin_token`), `outcome` (`grant` or `decline`), `call_hash`, `expires_at` |
 | the retry that used it | `decision` | `allow`, the policy's reason | `id`, `by` |
+| asking again after a decline, while blocked | `decision` | `deny`, `approval_declined` | `id` (the declined approval), `blocked_until` |
 
-A repeated gated call while its approval is still pending gets a new `decision` record but no new `approval_request`. The record of the retry and the consumption of the grant go together: the grant is given back if the retry is not allowed or its record cannot be written, so every used grant has exactly one allowed decision naming it. A test in `attenuo-audit` pins the hashes of these records and checks that records without them hash as before.
+A repeated gated call while its approval is still pending gets a new `decision` record but no new `approval_request`. The last row appears only with `[approvals] decline_blocks_retry_seconds` above 0 ([ADR-0029](../decisions/0029-declined-approvals.md)): the same hop and holder asked again for a call declined less than that long ago, and no approval was opened. `blocked_until` is left out of every other record, so their hashes do not change. The record of the retry and the consumption of the grant go together: the grant is given back if the retry is not allowed or its record cannot be written, so every used grant has exactly one allowed decision naming it. A test in `attenuo-audit` pins the hashes of these records and checks that records without them hash as before.
 
 ## Action searches
 

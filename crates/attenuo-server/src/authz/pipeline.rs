@@ -15,13 +15,14 @@ use attenuo_core::limits::{
 use attenuo_core::{
     chain_id_of, ApprovalInfo, BudgetCharge, Charge, Decision, DecisionRecord, DelegationChain,
     LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultInfo, ToolCall,
-    UntrustedArg, UntrustedKind, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
+    UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED, REASON_APPROVAL_INVALID,
+    REASON_APPROVAL_REQUESTED,
 };
 use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
     SessionLabels, UsageContext,
 };
-use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, Stage};
+use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, DeclinedApproval, Stage};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -74,6 +75,9 @@ pub struct PipelineDecision {
     /// For `approval_required`: the pending approval stored for the call. `None` otherwise,
     /// or when it could not be stored or recorded (the diagnostics say why).
     pub approval: Option<ApprovalTicket>,
+    /// For `approval_declined` (ADR-0029): the declined approval that blocks asking again,
+    /// and when the block ends. `None` otherwise.
+    pub declined: Option<DeclinedApproval>,
     /// For an allowed call that consumed an approval: its id and `by` (`user` or `operator`).
     pub consumed_approval: Option<(Uuid, String)>,
     /// The consumed approval was presented as a signed approval token.
@@ -109,6 +113,9 @@ pub struct Pipeline {
     metrics: Arc<Metrics>,
     /// `[approvals] ttl_seconds`.
     approval_ttl: time::Duration,
+    /// `[approvals] decline_blocks_retry_seconds` (ADR-0029): how long a declined approval
+    /// blocks asking again for the same call by the same holder. Zero is off.
+    decline_block: time::Duration,
     /// Checks presented approval tokens: the issuer's public keys, `iss` and `aud`. `None`
     /// refuses every presented token (`approval_invalid`).
     approval_verifier: Option<crate::issuer_keys::VerifierSource>,
@@ -222,6 +229,7 @@ impl Pipeline {
             approval_ttl: time::Duration::seconds(
                 i64::try_from(crate::config::DEFAULT_APPROVAL_TTL_SECONDS).unwrap_or(i64::MAX),
             ),
+            decline_block: time::Duration::ZERO,
             approval_verifier: None,
             run_locks: (0..RUN_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             user_locks: (0..USER_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
@@ -332,6 +340,14 @@ impl Pipeline {
     /// How long a pending approval stays usable (`[approvals] ttl_seconds`, default 120 s).
     pub fn with_approval_ttl(mut self, ttl: time::Duration) -> Self {
         self.approval_ttl = ttl;
+        self
+    }
+
+    /// Refuse, for `block` after a decline, to open a new approval for the same call by the
+    /// same hop and holder (`[approvals] decline_blocks_retry_seconds`, ADR-0029): such a call
+    /// is denied `approval_declined`. Zero (the default) turns it off.
+    pub fn with_decline_block(mut self, block: time::Duration) -> Self {
+        self.decline_block = block.max(time::Duration::ZERO);
         self
     }
 
@@ -708,6 +724,14 @@ impl Pipeline {
                 self.give_back(&a, decision_id);
             }
         }
+        // ADR-0029: the policy gates the call, and its holder had the same call declined less
+        // than `decline_block` ago. No new approval is opened; the call is refused as such.
+        let declined = (reason == attenuo_policy::REASON_APPROVAL_REQUIRED)
+            .then(|| self.declined_block(chain, call, holder_of(ctx), now, &mut diagnostics))
+            .flatten();
+        if declined.is_some() {
+            (decision, reason) = (Decision::Deny, REASON_APPROVAL_DECLINED.to_string());
+        }
         let consumed_approval = taken.as_ref().map(|a| {
             let by = a
                 .approver
@@ -731,6 +755,11 @@ impl Pipeline {
         } else if let Some(id) = &refused_approval {
             // The record names the approval the call was refused, with no `by`: it was not used.
             record.approval = Some(ApprovalInfo::new(Uuid::parse_str(id).unwrap_or_default()));
+        } else if let Some(d) = &declined {
+            // The record names the declined approval and when the block ends.
+            let mut info = ApprovalInfo::new(d.approval_id);
+            info.blocked_until = Some(d.blocked_until);
+            record.approval = Some(info);
         }
         record.budget = charged.clone();
         if record.reason == REASON_BUDGET_EXHAUSTED {
@@ -789,6 +818,9 @@ impl Pipeline {
                 if let Some((_, by)) = &consumed_approval {
                     self.metrics.approval_consumed(by);
                 }
+                if declined.is_some() {
+                    self.metrics.approval_reask_refused();
+                }
                 if !record_labels.untrusted_args.is_empty() {
                     self.metrics.taint_match(record.decision.is_allow());
                 }
@@ -827,6 +859,7 @@ impl Pipeline {
                     policy_ids: record.policy_ids,
                     diagnostics,
                     approval,
+                    declined,
                     consumed_approval,
                     approval_by_token,
                     budget: budget.context,
@@ -854,6 +887,7 @@ impl Pipeline {
                     policy_ids: Vec::new(),
                     diagnostics,
                     approval: None,
+                    declined: None,
                     consumed_approval: None,
                     approval_by_token: false,
                     budget: budget.context,
@@ -1160,6 +1194,52 @@ impl Pipeline {
             // The approval stays spent: the user approves again. Fails closed.
             tracing::error!(error = %e, approval = %approval.id, "could not give an approval back");
         }
+    }
+
+    /// The block a declined approval puts on asking again for `call` (ADR-0029), when
+    /// `decline_block` is set: the most recent decline of an approval of this run for this
+    /// call hash, asked for by the same hop (its lease) with exactly the holder binding
+    /// `holder` proves ([`Holder::is_holder_of`]), whose `decided_at` is less than
+    /// `decline_block` before `now`. One read of the run's declined approvals for the call
+    /// hash (an index lookup in SQLite); a repeat refused here writes nothing, so asking again
+    /// while blocked cannot grow it. A store error, logged and noted in the diagnostics, is
+    /// no block: the call is gated as before, and a person still has to approve it.
+    fn declined_block(
+        &self,
+        chain: &DelegationChain,
+        call: &ToolCall,
+        holder: Holder<'_>,
+        now: OffsetDateTime,
+        diagnostics: &mut Vec<String>,
+    ) -> Option<DeclinedApproval> {
+        if self.decline_block <= time::Duration::ZERO {
+            return None;
+        }
+        let (chain_id, hop) = (chain_id_of(chain)?, chain.hops.last()?);
+        let declined = match self.leases.approvals_for_call(
+            &LeaseId::new(chain_id),
+            &call.call_hash(),
+            ApprovalState::Declined,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "declined approvals unreadable; asking as before");
+                diagnostics.push(format!("declined approvals unreadable: {e}"));
+                return None;
+            }
+        };
+        declined
+            .iter()
+            .filter(|a| a.lease == hop.lease && holder.is_holder_of(a))
+            .filter_map(|a| {
+                let until = a.decided_at? + self.decline_block;
+                (until > now).then_some((until, a))
+            })
+            .max_by_key(|(until, _)| *until)
+            .map(|(until, a)| DeclinedApproval {
+                approval_id: Uuid::parse_str(&a.id).unwrap_or_default(),
+                blocked_until: until,
+            })
     }
 
     /// Store a pending approval for a call the policy gated (or find the pending one for the

@@ -206,6 +206,27 @@ describe("too many pending approvals", () => {
     expect(f.reason).toBe("approval_required");
     expect([f.approvalId, f.expiresAt, f.callHash]).toEqual([undefined, undefined, HASH]);
     expect(f.diagnostics).toEqual(["too many pending approvals for this run"]);
+    expect(f.blockedUntil).toBeUndefined();
+
+    // A blocked re-ask after a decline (ADR-0029) names the approval and the end of the block.
+    const blocked = mockFetch(() =>
+      jsonResponse({
+        decision: false,
+        context: {
+          reason: "approval_declined",
+          decision_id: "d6",
+          approval_id: APPROVAL_ID,
+          blocked_until: "2026-11-06T10:07:00Z",
+        },
+      }),
+    );
+    const b = await new AttenuoClient(URL_, { fetch: blocked.fetch }).authzenEvaluate(
+      "TOK",
+      "g",
+      "t",
+    );
+    expect([b.decision, b.reason, b.approvalId]).toEqual([false, "approval_declined", APPROVAL_ID]);
+    expect(b.blockedUntil?.toISOString()).toBe("2026-11-06T10:07:00.000Z");
   });
 });
 

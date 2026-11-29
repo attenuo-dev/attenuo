@@ -168,6 +168,7 @@ export type {
 } from "./client.js";
 export {
   ApiError,
+  ApprovalDeclinedError,
   ApprovalNotGrantedError,
   ApprovalRequiredError,
   DeniedError,

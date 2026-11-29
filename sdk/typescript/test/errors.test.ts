@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   AdminClient,
   ApiError,
+  ApprovalDeclinedError,
   ApprovalRequiredError,
   AttenuoClient,
   AttenuoError,
@@ -410,6 +411,50 @@ describe("a denial keeps what the server says (K-3)", () => {
     expect(e.untrustedArgs).toEqual([{ arg: "repo", kind: "kgram", seq: 7 }]);
     expect(e.usage).toEqual({ calls: 1, amount: 0, destinationSeen: false });
     expect(e.data).toEqual(data);
+  });
+
+  it("throws ApprovalDeclinedError for a blocked re-ask (ADR-0029)", async () => {
+    const data = {
+      code: "approval_declined",
+      reason: "approval_declined",
+      decision_id: DEC,
+      approval_id: "appr-1",
+      blocked_until: "2026-11-12T10:05:00Z",
+    };
+    const { ob } = client(denial(data));
+    const e = (await caught(ob.callTool("TOK", "github", "delete_repo"))) as ApprovalDeclinedError;
+    expect(e).toBeInstanceOf(ApprovalDeclinedError);
+    expect(e).toBeInstanceOf(DeniedError);
+    expect([e.reason, e.stableCode, e.decisionId, e.approvalId]).toEqual([
+      "approval_declined",
+      "approval_declined",
+      DEC,
+      "appr-1",
+    ]);
+    expect(e.blockedUntil?.toISOString()).toBe("2026-11-12T10:05:00.000Z");
+    expect(e.data).toEqual(data);
+
+    // The wrapper does not wait for an approval that was not opened.
+    const { ob: ob2 } = client(denial(data));
+    expect(await caught(ob2.callToolWithApproval("TOK", "github", "delete_repo"))).toBeInstanceOf(
+      ApprovalDeclinedError,
+    );
+
+    // Odd members leave the typed fields unset; the denial stands.
+    const odd = {
+      reason: "approval_declined",
+      decision_id: DEC,
+      approval_id: 3,
+      blocked_until: "x",
+    };
+    const { ob: ob3 } = client(denial(odd));
+    const e3 = (await caught(
+      ob3.callTool("TOK", "github", "delete_repo"),
+    )) as ApprovalDeclinedError;
+    expect([e3.approvalId, e3.blockedUntil]).toEqual([undefined, undefined]);
+    expect(new ApprovalDeclinedError("id", undefined, undefined).stableCode).toBe(
+      "approval_declined",
+    );
   });
 
   it("tolerates odd shapes and the old constructors", () => {

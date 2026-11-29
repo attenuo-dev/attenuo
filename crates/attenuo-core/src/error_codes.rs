@@ -145,6 +145,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("agents_invalid", &[r(422, "agents_invalid")], NO_RPC, "The reloaded config file does not parse, or its `[[agents]]` or `[[peps]]` break a startup rule; the agents and peps in force are unchanged."),
     e("agents_reload_empties", &[r(422, "agents_reload_empties")], NO_RPC, "The reloaded config file has no `[[agents]]` (or no `[[peps]]`) while some are in force, as an empty or cut-off file has; refused unless `allow_empty` is sent. The agents and peps in force are unchanged."),
     e("already_refunded", &[r(409, "already_refunded")], NO_RPC, "The budget charge was already refunded."),
+    d("approval_declined", NONE, DENY, "The policy gates this call, and the same hop, proving the same DPoP key or TLS client certificate (or none), asked for it in an approval that was declined less than `[approvals] decline_blocks_retry_seconds` ago; no new approval is opened until `blocked_until`. Also the `reason` of an `approval_grant` record that declined an approval."),
     e("approval_expired", &[r(409, "approval_expired")], NO_RPC, "The approval, or the lease it is bound to, has expired."),
     d("approval_invalid", NONE, DENY, "A presented approval token does not verify, is for another call, or names an approval that is no longer granted; or the call's granted approval was asked for with a DPoP key or TLS client certificate this request does not prove."),
     e("approval_not_pending", &[r(409, "approval_not_pending")], NO_RPC, "The approval is already decided."),

@@ -132,7 +132,7 @@ With writes on:
 - **Revoke** shows how many leases a revoke would change and which active agents hold them, asks for a reason (recorded in the audit log) and the last 6 characters of the lease id, then revokes. It reports the server's count next to the preview's. It cannot be undone.
 - **Reload…** swaps in the policy file, after a confirmation. If the file does not load, the old policies stay in force and the console shows the error.
 - The **Reload** page reloads the admin operators, the agents and PEPs, and the issuer keys, each after a confirmation (above).
-- **Grant** lets the agent's identical retry run once; **Decline** ends the approval. Both are recorded in the audit log as `approval_grant` records.
+- **Grant** lets the agent's identical retry run once; **Decline** ends the approval; with `[approvals] decline_blocks_retry_seconds` set, it also refuses the same call from the same hop and holder for that long, without a new approval ([ADR-0029](../decisions/0029-declined-approvals.md)). Both are recorded in the audit log as `approval_grant` records.
 
 One action writes even when `allow_write` is off, because it changes no lease, policy or audit entry: **Sign head now** (`GET /admin/audit/checkpoint`, which stores a checkpoint). Evaluate, check and the other reads write nothing.
 

@@ -3481,3 +3481,71 @@ async fn twin_approvals_of_one_call_show_their_holders() {
         .is_none());
     h.stop().await;
 }
+
+/// ADR-0029: a decline blocks asking again only for the holder that asked. The DPoP-bound
+/// hop's declined approval does not block the PEP's unsigned chain for the same call (which
+/// proves no binding), and the PEP's declined approval does not block the hop; each is then
+/// blocked by its own decline, naming it.
+#[tokio::test]
+async fn a_decline_blocks_only_its_own_holder_adr0029() {
+    let mut opts = unsigned_chain_opts();
+    opts.extra = Box::leak(
+        format!(
+            "[approvals]\ndecline_blocks_retry_seconds = 60\n\n{}",
+            opts.extra
+        )
+        .into_boxed_str(),
+    );
+    let h = Harness::start(opts).await;
+    let key = DpopKey::generate().unwrap();
+    let hop = Hop {
+        token: h.dev_root(Some(&key)).await,
+        via: h.main(None),
+        dpop: Some(key),
+    };
+    let chain = h.chain(&hop.token);
+    let decline = |id: String| {
+        let h = &h;
+        async move {
+            let d = h
+                .send(
+                    h.main(None),
+                    Method::POST,
+                    &format!("/admin/approvals/{id}"),
+                    Some((ADMIN, Auth::Bearer)),
+                    Some(&json!({"decision": "decline"})),
+                    &[],
+                )
+                .await;
+            assert_eq!(d.status, StatusCode::OK, "{}", d.body);
+        }
+    };
+
+    let a = h.hop_deletes(&hop, None).await;
+    assert_eq!(a.code(), "approval_required", "{}", a.body);
+    let hops = a.body["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    decline(hops.clone()).await;
+
+    // The PEP proves no binding: not the declining holder, so it is asked as usual.
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    assert_eq!(v["context"]["reason"], "approval_required", "{v}");
+    let peps = v["context"]["approval_id"].as_str().unwrap().to_owned();
+    assert_ne!(peps, hops);
+    decline(peps.clone()).await;
+
+    // Each is now blocked by its own decline.
+    let a = h.hop_deletes(&hop, None).await;
+    assert_eq!(a.code(), "approval_declined", "{}", a.body);
+    assert_eq!(a.body["error"]["data"]["approval_id"], hops.as_str());
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    assert_eq!(v["decision"], false, "{v}");
+    assert_eq!(v["context"]["reason"], "approval_declined", "{v}");
+    assert_eq!(v["context"]["approval_id"], peps.as_str());
+    let r = h.last("delete_repo").await;
+    assert_eq!(r["reason"], "approval_declined", "{r}");
+    assert_eq!(r["approval"]["id"], peps.as_str(), "{r}");
+    h.stop().await;
+}
