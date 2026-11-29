@@ -291,13 +291,13 @@ jwks_url = "https://planner.example.com/jwks.json"
 tls_client_cert_from_jwks = true
 ```
 
-The client sends the certificate and `client_id` exactly as above. An inline `jwks` works too, but then a new certificate needs a reload, as a thumbprint does.
+The client sends the certificate and `client_id` exactly as above. An inline `jwks` works too, but then a new certificate needs a reload, as a thumbprint does. Use one key set per entry: two entries with the setting and the same `jwks_url` refuse to start.
 
 Notes:
 
 - Without `tls_client_cert_from_jwks`, `x5c` is ignored. A set that carries `x5c` for other reasons does not authenticate anyone by its certificates.
 - Only the first certificate of `x5c` counts, and the client must present that one. It must be self-signed, as in step 1. A certificate from a CA is refused: use [`tls_client_auth`](#tls-client-certificates-from-a-ca-spiffe) for those.
-- To rotate, publish a set with both certificates, at least 30 seconds before the client first uses the new one. Switch the client. Then publish a set without the old one. The old one stops working at the latest `jwks_ttl_seconds` after the server's last fetch.
+- To rotate, publish a set with both certificates, at least 30 seconds before the client first uses the new one. Switch the client. Then publish a set without the old one. The old one stops working at the latest `jwks_ttl_seconds` after the server's last fetch. With this setting `jwks_ttl_seconds` may be at most one day.
 - The key can still sign client assertions (`private_key_jwt`).
 - There is no CRL check. To revoke the certificate, remove its key from the set. A token already bound to it with `[token] tls_client_certificate_bound_access_tokens` keeps working with it until the token expires. Revoke the lease to stop it sooner.
 

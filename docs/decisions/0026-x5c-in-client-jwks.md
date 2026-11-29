@@ -41,6 +41,8 @@ Chosen option: the first, a setting per entry.
 - It does not go with `tls_client_cert_sha256`, nor with `tls_client_ca_pem_path` or a SAN key: an entry checks certificates one way. CRL keys need `tls_client_ca_pem_path`, so they are refused too.
 - It needs `[server.tls] client_certificates = "optional"` or `[server.forwarded_client_cert]`, as a pin does.
 - With `jwks`, at least one key must have `x5c`.
+- With `jwks_url`, `jwks_ttl_seconds` may be at most 86400 (one day). Removing a certificate from the set is how it is revoked, and the cached set is used until its TTL ends. A larger value refuses to start, as other out-of-range values in the config do; it is not clamped.
+- Two entries of one list with the setting may not have the same `jwks_url`, compared after the URL parser normalises it (scheme and host case, default port, `.` segments, no fragment). Use one key set per entry.
 - Without the setting, `x5c` is not read at all, as before.
 
 **Reading `x5c`.** For an entry with the setting, each key's `x5c` is read strictly:
@@ -53,7 +55,7 @@ Chosen option: the first, a setting per entry.
 - Only the first certificate is used. The client must present that certificate, byte for byte.
 - One certificate may register one client of a list. The same certificate on two keys of one entry, or on keys of two entries, or as a pin of another entry, refuses to start.
 
-In an inline `jwks`, any error refuses to start or refuses the reload. The message names the entry, the key and the certificate by index, never the content. In a fetched set, a bad `x5c` on a key the server keeps refuses the whole set, as a bad key does today (ADR-0017). A key the server skips (another `use`, another algorithm) is skipped with its `x5c`.
+In an inline `jwks`, any error refuses to start or refuses the reload. The message names the entry, the key and the certificate by index, never the content. With the setting, `x5c` and `x5t#S256` are read only by these rules, so a member of the wrong type gets a fixed text too. In a fetched set, a bad `x5c` on a key the server keeps refuses the whole set, as a bad key does today (ADR-0017). A key the server skips (another `use`, another algorithm) is skipped with its `x5c`.
 
 **The check per request.** The certificate check of ADR-0019 is reused, not copied. For an entry with the setting:
 
@@ -62,7 +64,7 @@ In an inline `jwks`, any error refuses to start or refuses the reload. The messa
 - Then the same `check_usable` as for a pin: within its dates, not a CA, `clientAuth` if it has an extended key usage, signed by its own key. A certificate a CA issued is refused.
 - The method is `self_signed_tls_client_auth`. Every refusal is 401 `invalid_client` / `client_authentication_failed`. The reason goes to the debug log only. New reasons: `x5c_mismatch`, `jwks_unavailable`, `jwks_not_fetched` (a caller that skipped the lookup; it should not happen) and `certificate_of_another_client`. There is no new HTTP error code.
 
-**Fetches.** The lookup uses the entry's existing JWKS cache. A certificate the fresh set does not hold forces one refetch, at most once per 30 seconds per entry, shared with unknown `kid`s. A failed fetch starts the 5 second backoff. So a caller with random certificates makes at most the fetches a caller with random `kid`s makes today. A lookup happens only for an id configured with `jwks_url` and the setting, and only when the request has a certificate and no other credential. A request with a client id and a certificate counts as a request with client credentials for `[limits] token_unauthenticated_requests_per_minute` (SR-109), as before. An AuthZEN batch looks up each such entry at most once, however many `pep_id`s it names.
+**Fetches.** A certificate that is not usable (expired, not yet valid, a CA certificate, one a CA issued) is refused before any lookup, so it never makes a fetch. The lookup uses the entry's existing JWKS cache. A certificate the fresh set does not hold forces one refetch, at most once per 30 seconds per entry, shared with unknown `kid`s. A failed fetch starts the 5 second backoff. So a caller with random certificates makes at most the fetches a caller with random `kid`s makes today. A lookup happens only for an id configured with `jwks_url` and the setting, and only when the request has a certificate and no other credential. Under `[token] actor_auth = "actor_token"` client credentials are refused (400 `client_auth_not_accepted`), so no lookup is made. A request with a client id and a certificate counts as a request with client credentials for `[limits] token_unauthenticated_requests_per_minute` (SR-109), as before. An AuthZEN request looks up only ids whose evaluation carries no `pep_secret`, each such entry at most once, however many `pep_id`s it names. One request makes at most 2 lookups; the others are refused without one. Each lookup can wait for a fetch of up to 5 seconds, so a request waits for at most 10 seconds of fetches. One certificate authenticates one client, so a request that authenticates needs one lookup.
 
 **`private_key_jwt`.** A key with `x5c` can still sign client assertions. The setting only adds a way in. A client that wants certificates only can publish a key whose private half it does not use for signing, but the server cannot tell.
 
@@ -90,8 +92,9 @@ In an inline `jwks`, any error refuses to start or refuses the reload. The messa
 
 ### Confirmation
 
-- `crates/attenuo-server/tests/client_jwks_x5c.rs`, through `attenuo_server::run` with the native TLS listener and the forwarding listener: accepted from inline `jwks` and from `jwks_url`, at hop 0 and at an exchange, with the record digest; every refusal is the one answer and writes no record; a bad or missing fetched set; rotation through `jwks_url`; `private_key_jwt` with a key that has `x5c`; the fetch bounds for an anonymous caller, on both listeners and with a failing key server; a bound token whose certificate leaves the set; an ID-JAG bound to such a certificate; an agents reload on an open connection; a PEP, also in a batch; startup refusals.
-- Unit tests in `client_x5c` (the parser and the key match, for RSA, P-256 and Ed25519) and in `clientauth` (the config rules, the check, the lookup, the list digest).
+- `crates/attenuo-server/tests/client_jwks_x5c.rs`, through `attenuo_server::run` with the native TLS listener and the forwarding listener: accepted from inline `jwks` and from `jwks_url`, at hop 0 and at an exchange, with the record digest; every refusal is the one answer and writes no record; a bad or missing fetched set; rotation through `jwks_url`; `private_key_jwt` with a key that has `x5c`; the fetch bounds for an anonymous caller, on both listeners and with a failing key server; a bound token whose certificate leaves the set; an ID-JAG bound to such a certificate; an agents reload on an open connection; a PEP, also in a batch, and no lookup next to a `pep_secret`; no fetch for an expired certificate; `actor_auth = "actor_token"`; startup refusals.
+- Unit tests in `client_x5c` (the parser and the key match, for RSA, P-256 and Ed25519), in `clientauth` (the config rules, the TTL bound, one URL per entry, the check, the lookup and its bounds, the list digest) and in `routes::authzen` (the ids of a body that are looked up).
+- The fuzz target `client_x5c`.
 
 ## Pros and Cons of the Options
 
@@ -117,6 +120,10 @@ In an inline `jwks`, any error refuses to start or refuses the reload. The messa
 
 ## More Information
 
-Not done here: `x5c` chains for `tls_client_auth` (the CA path of ADR-0020 does not read key sets); `x5u`; a certificate-only key that cannot be used for `private_key_jwt`; finding two remote entries whose sets publish one certificate (each set is only seen when it is fetched, so this is not checked).
+Not done here: `x5c` chains for `tls_client_auth` (the CA path of ADR-0020 does not read key sets); `x5u`; a certificate-only key that cannot be used for `private_key_jwt`.
+
+Two entries whose fetched sets overlap. Two entries with the same `jwks_url` are refused at start. Two different URLs whose sets publish one certificate cannot be found: each set is only seen when it is fetched, and it can change at any time. This is not a way into another owner's entry. To authenticate as an entry, a client must complete the TLS handshake with the private key of a certificate in that entry's own set. So only whoever controls that entry's set, and holds the key, can do it. If one owner publishes the same certificate in two sets they control, that certificate can authenticate as both of their entries, which is that owner's choice.
+
+The `x5c` reads have a fuzz target, `client_x5c`: the whole `jwks` check with and without the setting, and the `SubjectPublicKeyInfo` comparison.
 
 Related: ADR-0017 (client keys and `jwks_url`), ADR-0019 (pinned self-signed certificates, which this extends), ADR-0021 (forwarded certificates), ADR-0022 (certificate-bound tokens), ADR-0024 (CRL files), ADR-0025 (ID-JAG bound to a certificate).
