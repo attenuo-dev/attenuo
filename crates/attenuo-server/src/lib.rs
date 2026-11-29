@@ -89,6 +89,7 @@ pub(crate) mod client_cert;
 pub(crate) mod client_cert_verifier;
 pub(crate) mod client_crl;
 pub(crate) mod client_pki;
+pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
 pub mod config;
 // Used by the fuzz targets.

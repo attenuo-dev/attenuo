@@ -156,14 +156,31 @@ pub(crate) async fn handle(
     let clients = state.clients.snapshot();
     let fetched = match state.actor_auth {
         ActorAuth::ActorToken => FetchedKey::none(),
-        _ => clients.agents.fetch_key(assertion.as_deref()).await,
+        _ => {
+            let mut fetched = clients.agents.fetch_key(assertion.as_deref()).await;
+            // The key set of an agent with `jwks_url` and `tls_client_cert_from_jwks`, for a
+            // request whose only credential is its certificate.
+            if let Some(id) = crate::clientauth::certificate_client(
+                headers,
+                req.client_id.as_deref(),
+                req.client_secret.as_deref(),
+                assertion.as_deref(),
+                cert,
+            ) {
+                clients
+                    .agents
+                    .fetch_certificate(&mut fetched, &[id], cert)
+                    .await;
+            }
+            fetched
+        }
     };
     let (agent, agent_auth, client) = authenticate_agent(
         &clients.agents,
         state.actor_auth,
         headers,
         &req,
-        assertion.as_deref().map(|a| (a, &fetched)),
+        (assertion.as_deref(), &fetched),
         cert,
         actor.as_ref().map(|(v, _)| v),
         now,
@@ -914,21 +931,20 @@ fn credential_of(req: &IntakeRequest) -> Result<(CredentialKind, &str), ApiError
     }
 }
 
-/// Authenticate the agent against `[[agents]]` with its client credentials (secret or
-/// assertion).
+/// Authenticate the agent against `[[agents]]` with its client credentials (secret,
+/// assertion or certificate). `assertion` is the client assertion, if any, and what was
+/// fetched before the check: the assertion's key, or the key set that registers the
+/// certificate, for an entry with `jwks_url` ([`Clients::fetch_key`],
+/// [`Clients::fetch_certificate`]).
 fn authenticate_client(
     agents: &Clients,
     headers: &HeaderMap,
     req: &IntakeRequest,
-    assertion: Option<(&str, &FetchedKey)>,
+    assertion: (Option<&str>, &FetchedKey),
     cert: Option<&ClientCertificate>,
     now: OffsetDateTime,
 ) -> Result<Authenticated, ApiError> {
-    let none = FetchedKey::none();
-    let (assertion, fetched) = match assertion {
-        Some((a, f)) => (Some(a), f),
-        None => (None, &none),
-    };
+    let (assertion, fetched) = assertion;
     agents.authenticate_with(
         headers,
         req.client_id.as_deref(),
@@ -955,7 +971,7 @@ fn authenticate_agent(
     mode: ActorAuth,
     headers: &HeaderMap,
     req: &IntakeRequest,
-    assertion: Option<(&str, &FetchedKey)>,
+    assertion: (Option<&str>, &FetchedKey),
     cert: Option<&ClientCertificate>,
     actor: Option<&VerifiedActor>,
     now: OffsetDateTime,
@@ -964,7 +980,7 @@ fn authenticate_agent(
         headers,
         req.client_id.as_deref(),
         req.client_secret.as_deref(),
-        assertion.map(|(a, _)| a),
+        assertion.0,
         cert,
     )?;
     if presented && mode == ActorAuth::ActorToken {
@@ -1071,7 +1087,8 @@ mod tests {
         h: &HeaderMap,
         r: &IntakeRequest,
     ) -> Result<String, ApiError> {
-        authenticate_client(agents, h, r, None, None, now()).map(|c| c.id().to_owned())
+        authenticate_client(agents, h, r, (None, &FetchedKey::none()), None, now())
+            .map(|c| c.id().to_owned())
     }
 
     fn req(id: Option<&str>, secret: Option<&str>) -> IntakeRequest {
@@ -1169,6 +1186,7 @@ mod tests {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         };
         let e = validate_agents(&[neither]).err().unwrap().to_string();
         assert!(e.contains("set secret_sha256, jwks"), "{e}");
@@ -1189,7 +1207,8 @@ mod tests {
     fn agent_auth_follows_actor_auth_modes() {
         let h = HeaderMap::new();
         let auth = |mode, r: &IntakeRequest, actor: Option<&VerifiedActor>| {
-            authenticate_agent(&agents(), mode, &h, r, None, None, actor, now())
+            let none = FetchedKey::none();
+            authenticate_agent(&agents(), mode, &h, r, (None, &none), None, actor, now())
                 .map(|(a, how, _)| (a, how))
         };
         let desc = |r: Result<(String, &'static str), ApiError>| r.unwrap_err().description;
@@ -1286,7 +1305,7 @@ mod tests {
                 mode,
                 &h,
                 &req(None, None),
-                Some((a, &none)),
+                (Some(a), &none),
                 None,
                 actor,
                 now(),

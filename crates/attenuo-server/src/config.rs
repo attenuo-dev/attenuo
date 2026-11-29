@@ -602,8 +602,8 @@ pub struct ServerTlsSection {
     /// owns the file.
     pub key_pem_path: PathBuf,
     /// Whether the listener asks clients for a certificate, for RFC 8705
-    /// `self_signed_tls_client_auth` (`[[agents]]` and `[[peps]]` `tls_client_cert_sha256`)
-    /// and `tls_client_auth` (`tls_client_ca_pem_path`).
+    /// `self_signed_tls_client_auth` (`[[agents]]` and `[[peps]]` `tls_client_cert_sha256`
+    /// or `tls_client_cert_from_jwks`) and `tls_client_auth` (`tls_client_ca_pem_path`).
     /// `"off"` (the default): no certificate is asked for. `"optional"`: one is asked for and
     /// never required, so clients without one connect as before.
     #[serde(default)]
@@ -619,8 +619,8 @@ pub enum ClientCertificates {
     Off,
     /// The listener asks for a client certificate and accepts a connection without one. A
     /// certificate whose handshake signature verifies is taken to the request; whether it
-    /// authenticates anyone is decided there, against `tls_client_cert_sha256` or
-    /// `tls_client_ca_pem_path`.
+    /// authenticates anyone is decided there, against `tls_client_cert_sha256`,
+    /// `tls_client_cert_from_jwks` or `tls_client_ca_pem_path`.
     Optional,
 }
 
@@ -3132,6 +3132,17 @@ pub struct AgentConfig {
     /// setting. Two values let a client rotate its certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_cert_sha256: Option<Vec<String>>,
+    /// RFC 8705 `self_signed_tls_client_auth` with the certificates registered in the
+    /// client's JWK Set (RFC 8705 §2.2.2): `true` makes the first certificate of the `x5c` of
+    /// each key of `jwks`, or of the key set fetched from `jwks_url`, a certificate the client
+    /// may present in the TLS handshake (compared byte for byte). Each `x5c` is then read
+    /// strictly: standard base64 DER certificates, at most 4, the first one's public key the
+    /// JWK's own. Default `false`: an `x5c` is ignored, as before. Needs `jwks` or
+    /// `jwks_url`; not with `tls_client_cert_sha256` or `tls_client_ca_pem_path`; refused
+    /// without a listener that takes client certificates. With `jwks_url` the client rotates
+    /// its certificate by publishing a new key set, with no reload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_client_cert_from_jwks: bool,
     /// RFC 8705 `tls_client_auth`: a PEM file of the CA certificates that issue this client's
     /// TLS certificate (at most 16, each with `basicConstraints` `CA:TRUE`, nothing else in
     /// the file). The client presents its certificate, and any intermediates, in the TLS
@@ -3207,6 +3218,7 @@ impl AgentConfig {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         }
     }
 
@@ -3227,6 +3239,7 @@ impl AgentConfig {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         }
     }
 
@@ -3276,6 +3289,7 @@ impl AgentConfig {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         }
     }
 
@@ -3300,6 +3314,7 @@ impl AgentConfig {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         }
     }
 
@@ -3321,6 +3336,7 @@ impl AgentConfig {
             tls_client_crl_issuer_pem_path: None,
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
+            tls_client_cert_from_jwks: false,
         }
     }
 }

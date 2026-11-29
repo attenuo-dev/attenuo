@@ -183,7 +183,24 @@ pub async fn exchange(
         .get("client_assertion")
         .and_then(Value::as_str)
         .filter(|_| state.actor_auth != ActorAuth::ActorToken);
-    let fetched = clients.agents.fetch_key(assertion).await;
+    let mut fetched = clients.agents.fetch_key(assertion).await;
+    // So is the key set of an agent with `jwks_url` and `tls_client_cert_from_jwks` that the
+    // request names with its certificate as its only credential.
+    if state.actor_auth != ActorAuth::ActorToken {
+        let field = |k: &str| value.get(k).and_then(Value::as_str);
+        if let Some(id) = clientauth::certificate_client(
+            &headers,
+            field("client_id"),
+            field("client_secret"),
+            assertion,
+            cert.as_ref(),
+        ) {
+            clients
+                .agents
+                .fetch_certificate(&mut fetched, &[id], cert.as_ref())
+                .await;
+        }
+    }
     // Lease lookups, registration and the audit append are SQLite calls: off the async workers.
     state
         .blocking(move |s| {

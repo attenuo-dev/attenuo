@@ -141,7 +141,7 @@ where
     // the decision in `second` looks up the chain's leases and their expiry again, as of its
     // own time (a lease never outlives its token).
     let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
-    let peps = PepKeys::fetch(&state, &body, wanted, cert).await;
+    let peps = PepKeys::fetch(&state, &headers, &body, wanted, cert).await;
     state
         .blocking(move |s| second(s, &headers, prepared, bearer, &peps))
         .await
@@ -907,13 +907,23 @@ struct PepKeys {
 /// snapshot of the lists ([`PepKeys`]), so the result cannot go stale within it.
 pub(crate) struct ConnCert {
     cert: Option<ClientCertificate>,
+    /// For a PEP with `jwks_url` and `tls_client_cert_from_jwks` that the request names: the
+    /// lookup of the certificate in its key set, made on the async side
+    /// ([`clientauth::Clients::fetch_certificate`]).
+    fetched: clientauth::FetchedKey,
     authenticated: std::sync::Mutex<Vec<String>>,
 }
 
 impl ConnCert {
+    #[cfg(test)]
     pub(crate) fn new(cert: Option<ClientCertificate>) -> Self {
+        Self::with_fetched(cert, clientauth::FetchedKey::none())
+    }
+
+    fn with_fetched(cert: Option<ClientCertificate>, fetched: clientauth::FetchedKey) -> Self {
         Self {
             cert,
+            fetched,
             authenticated: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -950,31 +960,68 @@ impl PepKeys {
     /// The lists in force, and the key of the body's assertion, fetched only when `wanted`.
     async fn fetch(
         state: &AppState,
+        headers: &HeaderMap,
         body: &Bytes,
         wanted: bool,
         cert: Option<ClientCertificate>,
     ) -> Self {
-        /// The top-level `client_assertion` of a body, the only place it may be.
+        /// The top-level `client_assertion` of a body, the only place it may be, and the
+        /// `pep_id`s of the body and of its `evaluations`.
         #[derive(serde::Deserialize)]
         struct Top {
             client_assertion: Option<Value>,
+            pep_id: Option<Value>,
+            evaluations: Option<Value>,
         }
         let clients = state.clients.snapshot();
-        let fetched = if wanted && clients.peps.fetches_keys() {
-            // A body that does not parse is refused later, by the check that parses it.
-            let top = serde_json::from_slice::<Top>(body).ok();
-            let assertion = top
-                .as_ref()
-                .and_then(|t| t.client_assertion.as_ref())
-                .and_then(Value::as_str);
-            clients.peps.fetch_key(assertion).await
-        } else {
-            clientauth::FetchedKey::none()
+        // A body that does not parse is refused later, by the check that parses it.
+        let top = (wanted && clients.peps.fetches_keys())
+            .then(|| serde_json::from_slice::<Top>(body).ok())
+            .flatten();
+        let assertion = top
+            .as_ref()
+            .and_then(|t| t.client_assertion.as_ref())
+            .and_then(Value::as_str);
+        let fetched = match &top {
+            Some(_) => clients.peps.fetch_key(assertion).await,
+            None => clientauth::FetchedKey::none(),
         };
+        // For a PEP with `jwks_url` and `tls_client_cert_from_jwks` that names itself with
+        // `pep_id` over a connection with a certificate and sends no assertion and no Basic
+        // credentials: the lookup of the certificate in its key set. At most one per entry
+        // of `[[peps]]` with these settings, whatever the body holds.
+        let mut cert_fetched = clientauth::FetchedKey::none();
+        if let Some(t) = top
+            .as_ref()
+            .filter(|_| assertion.is_none() && cert.is_some())
+        {
+            if clientauth::basic_credentials(headers).is_ok_and(|b| b.is_none()) {
+                fn pep_id(v: &Value) -> Option<&str> {
+                    v.get("pep_id").and_then(Value::as_str)
+                }
+                let mut ids: Vec<&str> = Vec::new();
+                let entries = t.evaluations.as_ref().and_then(Value::as_array);
+                let named = t
+                    .pep_id
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .chain(entries.into_iter().flatten().filter_map(pep_id));
+                for id in named {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                clients
+                    .peps
+                    .fetch_certificate(&mut cert_fetched, &ids, cert.as_ref())
+                    .await;
+            }
+        }
         Self {
             clients,
             fetched,
-            cert: ConnCert::new(cert),
+            cert: ConnCert::with_fetched(cert, cert_fetched),
         }
     }
 }
@@ -1191,7 +1238,8 @@ fn by_certificate(
     now: time::OffsetDateTime,
 ) -> Result<String, ApiError> {
     let check = || {
-        let a = peps.authenticate(headers, pep_id, None, None, conn.get(), now)?;
+        let a =
+            peps.authenticate_with(headers, pep_id, None, None, &conn.fetched, conn.get(), now)?;
         let by_cert = a.client_cert_audit().is_some();
         Ok((a.commit(&state.replay, now)?, by_cert))
     };
