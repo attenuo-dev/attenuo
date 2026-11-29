@@ -21,10 +21,11 @@ clippy:
 test:
     cargo test --workspace
 
-# the GitHub MCP leak demo, the multi-hop delegation demo and the IdP exchange demo, end to end
+# the GitHub MCP leak demo, the multi-hop delegation demo, the spend limit demo and the IdP exchange demo, end to end
 demo:
     bash examples/github-leak-demo/run.sh
     bash examples/multi-hop-demo/run.sh
+    bash examples/spend-limit-demo/run.sh
     bash examples/idp-exchange-demo/run.sh
 
 # run docs/guides/getting-started.md as written and check its outputs
@@ -39,9 +40,9 @@ walkthrough:
 snippets:
     bash scripts/dev.sh snippets
 
-# the Cedar policy tests (both demos' and config/policies/), offline
+# the Cedar policy tests (the three demos' and config/policies/), offline
 policy:
-    cargo run -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml
+    cargo run -q -p attenuo-cli -- policy test examples/github-leak-demo/policy_test.yaml examples/multi-hop-demo/policy_test.yaml examples/spend-limit-demo/policy_test.yaml
     cargo run -q -p attenuo-cli -- policy test --fail-on-unexercised config/policies/*_test.yaml
 
 # rustdoc with warnings as errors
