@@ -4165,6 +4165,33 @@ async fn grant_and_body_chain_refusals_name_their_reason_in_code() {
     assert!(b["decision_id"].is_string(), "still audited: {b}");
 }
 
+/// The proxy's refusal of an upstream's `401`: the upstream (a fake that wants a header the
+/// proxy does not send) refused attenuo's own credentials, so the agent gets
+/// `upstream_auth_refused`, not a generic upstream code and not a `401`.
+#[tokio::test]
+async fn an_upstream_refusal_names_its_reason_in_code() {
+    let upstream = FakeMcpServer::new(TOOLS).with_required_header("x-upstream-key", "unset");
+    let h = Harness::start_against(false, upstream, |_| {}).await;
+    let mut a = CodeAudit::default();
+    let root = h.mint_root("alice", "planner", &["github:*"]).await;
+    let resp = h
+        .client
+        .post(h.url("/mcp/github"))
+        .bearer_auth(&root.token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(resp.headers().get("www-authenticate").is_none());
+    a.rpc(
+        "proxy: the upstream refused attenuo's credentials",
+        &resp.json().await.unwrap(),
+        Some("upstream_auth_refused"),
+    );
+}
+
 /// A refusal as the client sees it: status, every header but `date` and `content-length`, and
 /// the whole JSON body, with a decision id (body and `X-Attenuo-Decision-Id`) replaced by
 /// `<decision_id>` once checked to be the same in both.

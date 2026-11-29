@@ -84,6 +84,14 @@ pub const REASON_UPSTREAM_BODY_TOO_LARGE: &str = "upstream_body_too_large";
 /// transport error itself is only logged (SR-17).
 pub const REASON_UPSTREAM_UNREACHABLE: &str = "upstream_unreachable";
 
+/// Reason code (HTTP 502, JSON-RPC `data.reason`) when the upstream answered `401`, or an HTTP
+/// proxy between attenuo and the upstream answered `407`: the request was refused for the
+/// credentials of attenuo's own hop to the upstream (its `[upstreams.credential]`: missing,
+/// wrong or expired), not for the agent's attenuo token. The agent gets `502` so that it does
+/// not start OAuth discovery against attenuo, or fetch a new attenuo token, which cannot help.
+/// The upstream's body and its challenge are not relayed.
+pub const REASON_UPSTREAM_AUTH_REFUSED: &str = "upstream_auth_refused";
+
 /// Reason code (HTTP 504, JSON-RPC `data.reason`) when the upstream accepted the request but
 /// did not send its response headers, or the rest of a body the proxy buffers, within
 /// [`ProxyConfig::upstream_response_timeout`]. Unlike [`REASON_UPSTREAM_UNREACHABLE`] the
@@ -133,7 +141,8 @@ const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 /// headers are recomputed by the server. Never `WWW-Authenticate`: the agent authenticates to
 /// attenuo, not to the upstream, and a challenge from the upstream could send it to a
 /// `resource_metadata` document, and an authorization server, of the upstream's choosing
-/// (ADR-0031). An upstream's `401` reaches the agent with no challenge.
+/// (ADR-0031). An upstream's `401` does not reach the agent at all: it gets `502`
+/// [`REASON_UPSTREAM_AUTH_REFUSED`] ([`upstream_auth_refused`]).
 const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     HEADER_MCP_SESSION_ID,
@@ -1624,6 +1633,11 @@ async fn passthrough_request(
             Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
             }
+            // Refused for attenuo's own credentials, not the agent's token: `502`, the body
+            // unread, and the session left as it is (a `DELETE` did not end it).
+            Ok(resp) if refuses_proxy_auth(resp.status()) => {
+                return upstream_auth_refused(&upstream, &server, resp.status());
+            }
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             Ok(resp) if is_delete && upstream.credential.is_some() => {
                 buffer_scanned(&state, &upstream, &server, resp, None, None, deadline).await
@@ -1791,6 +1805,56 @@ fn upstream_error(failure: UpstreamFailure) -> Response {
         Some(serde_json::json!({ "reason": failure.reason() })),
     );
     json_response(status, &body)
+}
+
+/// Does an upstream answer with `status` refuse the proxy's request for the credentials of
+/// attenuo's hop to the upstream: `401` from the upstream, or `407` from an HTTP proxy on the
+/// way? Neither is about the agent's attenuo token, so neither is relayed
+/// ([`upstream_auth_refused`]). A `403` is: it is the upstream's answer to a request it could
+/// authenticate, and without a `WWW-Authenticate` challenge (never forwarded) it sends an MCP
+/// client to no authorization step.
+fn refuses_proxy_auth(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    )
+}
+
+/// `502` [`REASON_UPSTREAM_AUTH_REFUSED`] in place of an upstream's `401` or `407`
+/// ([`refuses_proxy_auth`]). An agent that got the `401` would read it as attenuo's own: an MCP
+/// client would start OAuth discovery against attenuo or fetch a new attenuo token, which
+/// cannot help. The upstream's body is dropped unread (it may describe the upstream's
+/// credential problem), and so is its challenge. The error log names the upstream, the status
+/// and the kind of credential configured for it, never a value. Counted, like every answer,
+/// in `http_requests_total` under its `502`.
+fn upstream_auth_refused(upstream: &Upstream, server: &str, status: StatusCode) -> Response {
+    let credential = upstream.credential_kind().unwrap_or("none");
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        tracing::error!(
+            server = ?server,
+            status = status.as_u16(),
+            credential,
+            "an HTTP proxy between attenuo and the upstream asked for credentials; \
+             the agent gets 502 upstream_auth_refused"
+        );
+    } else {
+        tracing::error!(
+            server = ?server,
+            status = status.as_u16(),
+            credential,
+            "the upstream refused the proxy's credential for it (missing, wrong or expired; \
+             see [upstreams.credential]); the agent gets 502 upstream_auth_refused"
+        );
+    }
+    let body = attenuo_error(
+        Value::Null,
+        CODE_UPSTREAM,
+        REASON_UPSTREAM_AUTH_REFUSED,
+        "attenuo: the upstream refused attenuo's credentials for it; the agent's token is not \
+         the cause",
+        Some(serde_json::json!({ "reason": REASON_UPSTREAM_AUTH_REFUSED })),
+    );
+    json_response(StatusCode::BAD_GATEWAY, &body)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2111,6 +2175,15 @@ async fn handle_post_inner(
             let _ = state.awaited.take(&scope, &p.id, now);
         }
         return secret_echo_response(server, state.authorizer.as_ref());
+    }
+    if refuses_proxy_auth(resp.status()) {
+        // Refused for attenuo's own credentials, before any answer: the allowed calls of this
+        // request are not awaited any more, as for a withheld answer.
+        let now = Instant::now();
+        for p in &screened.results {
+            let _ = state.awaited.take(&scope, &p.id, now);
+        }
+        return upstream_auth_refused(upstream, server, resp.status());
     }
     let headers_in = Instant::now();
     timing.upstream = Some(headers_in - sent);
@@ -3322,6 +3395,18 @@ mod tests {
         assert_eq!(out[HEADER_MCP_SESSION_ID], "s-1");
         let out = upstream_request_headers(&with(&["x", "y"]), None, None);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn upstream_auth_refusals_are_401_and_407_only() {
+        for code in 100..=599u16 {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                refuses_proxy_auth(status),
+                code == 401 || code == 407,
+                "{code}"
+            );
+        }
     }
 
     #[test]

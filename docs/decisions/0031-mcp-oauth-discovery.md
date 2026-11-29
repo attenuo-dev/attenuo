@@ -243,7 +243,7 @@ Related: [ADR-0007](0007-actor-authentication.md) (actor authentication), [ADR-0
 Follow-ups, not in this change:
 
 - Teach the Python and TypeScript SDKs to read the challenge and the metadata to find the token endpoint.
-- Map a `401` from the upstream to `502` `upstream_error`. Today it is relayed as a `401` with no challenge, which a client may read as "my attenuo token is bad" when it is the upstream's own credential that failed.
+- Done (after this ADR): a `401` from the upstream (and a `407` from an HTTP proxy before it) is answered `502`, `-32005`, `data.reason` `upstream_auth_refused`, on `POST`, `GET` and `DELETE`, without the upstream's body or challenge. Every `401` on `/mcp/{server}` is now attenuo's own. The test `an_upstream_401_carries_no_challenge_adr0031` checks the new answer. See the [HTTP API reference](../reference/http-api.md#mcp-proxy).
 - Add `error="invalid_token"` to the `Bearer` challenge of a token that does not verify, has expired or has a revoked lease, as RFC 6750 §3 describes. The challenge today names no `error`, as before this change.
 - Refuse userinfo in `[server] public_url` for every use of the URL, not only for discovery.
 - Per-upstream `resource_name`.
