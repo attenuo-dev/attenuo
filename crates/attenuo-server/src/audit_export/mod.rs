@@ -29,7 +29,7 @@
 //! configured is moved and counted the same way before anything is sent.
 //!
 //! **Secrets.** Read once here, at start, from a variable or a secret file
-//! ([`crate::upstream_credentials::read_secret`]); kept in memory that is zeroed on drop, and
+//! (`upstream_credentials::read_secret`); kept in memory that is zeroed on drop, and
 //! sent in a header marked sensitive. No log line, error, status or metric holds one, nor the
 //! URL beyond its host.
 
