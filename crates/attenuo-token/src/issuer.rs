@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use attenuo_core::{AgentId, CapabilitySet, DelegationChain, LeaseId, OriginatingUser};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use time::{Duration, OffsetDateTime};
 
@@ -13,6 +15,7 @@ use crate::detached::DetachedSigner;
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
 use crate::keys::{PublicKey, SigningKey};
+use crate::signer::{ExternalSigner, IssuerKey, SignerError, SignerErrorKind};
 use crate::verifier::Verifier;
 
 /// Static configuration of an [`Issuer`].
@@ -102,10 +105,12 @@ pub struct IssuedToken {
 /// or `DelegationChain::extend` from `attenuo-core`, so attenuation and expiry monotonicity are
 /// enforced by the same code that verifiers run.
 pub struct Issuer {
-    key: Arc<SigningKey>,
+    key: Arc<IssuerKey>,
     /// Retired public keys that still verify (rotation overlap); never used to sign.
     previous: Vec<PublicKey>,
-    encoding_key: EncodingKey,
+    /// The `jsonwebtoken` key of a file key; `None` for an external signer, whose tokens are
+    /// put together here ([`Issuer::sign_jws`]).
+    encoding_key: Option<EncodingKey>,
     config: IssuerConfig,
 }
 
@@ -151,11 +156,91 @@ impl Issuer {
     fn with_key(config: IssuerConfig, key: SigningKey) -> Self {
         let encoding_key = EncodingKey::from_ed_der(key.pkcs8_der());
         Self {
-            key: Arc::new(key),
+            key: Arc::new(IssuerKey::File(key)),
             previous: Vec::new(),
-            encoding_key,
+            encoding_key: Some(encoding_key),
             config,
         }
+    }
+
+    /// Create an issuer whose key is held by `signer` (a KMS or an HSM, ADR-0035). Every
+    /// signature it makes is asked of `signer` and checked against `signer`'s public key before
+    /// it is used. The tokens are the bytes a file key holding the same private key would make.
+    ///
+    /// This does not call `signer`; run [`Issuer::self_test`] before putting it in service.
+    pub fn with_external_signer(config: IssuerConfig, signer: Arc<dyn ExternalSigner>) -> Self {
+        Self {
+            key: Arc::new(IssuerKey::external(signer)),
+            previous: Vec::new(),
+            encoding_key: None,
+            config,
+        }
+    }
+
+    /// The backend of the external signer that holds the key (`vault`), or `None` for a key
+    /// in a file or generated.
+    pub fn signer_backend(&self) -> Option<&'static str> {
+        self.key.backend()
+    }
+
+    /// Check that the external signer signs with the key it names: sign a fixed message twice
+    /// (under a reserved context, so it is no token or checkpoint), check both signatures
+    /// against the public key, and check they are equal, since Ed25519 signatures are
+    /// deterministic and [`Issuer::secret_material`] relies on that. A file key passes without
+    /// signing anything.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Signer`] when the signer gives no signature, one that does not verify, or
+    /// two different ones.
+    pub fn self_test(&self) -> Result<(), TokenError> {
+        let IssuerKey::External { signer, .. } = self.key.as_ref() else {
+            return Ok(());
+        };
+        let message =
+            crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, self.key_id().as_bytes());
+        let first = self.key.sign_raw(&message)?;
+        let second = self.key.sign_raw(&message)?;
+        if first != second {
+            return Err(TokenError::Signer(SignerError::new(
+                signer.backend(),
+                SignerErrorKind::BadResponse,
+                "two signatures of the same message differ: the key does not sign with pure                  Ed25519",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bytes only this key's holder can compute, the same for the key on every start and
+    /// replica: what the server keys its DPoP nonces and subject digests with. For a file key
+    /// it is the private key PEM, as before external signers. For an external signer it is the
+    /// signer's Ed25519 signature over a fixed message under a reserved context (one call to
+    /// the signer); the signature is checked, and never published.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Signer`] when the external signer gives no usable signature.
+    pub fn secret_material(&self) -> Result<Vec<u8>, TokenError> {
+        match self.key.file() {
+            Some(k) => Ok(k.private_pem().into_bytes()),
+            None => self
+                .key
+                .sign_raw(&crate::detached::frame(crate::signer::SECRET_CONTEXT, b"")),
+        }
+    }
+
+    /// Also trust tokens signed by a retired key given as its raw 32-byte Ed25519 public key
+    /// (an earlier version of an external signer's key). As [`Issuer::trust_previous_key`].
+    pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) {
+        let key = PublicKey::from_raw(raw);
+        if key != self.key.public_key() && !self.previous.contains(&key) {
+            self.previous.push(key);
+        }
+    }
+
+    /// The `kid` a raw 32-byte Ed25519 public key has (as [`Issuer::key_id`]).
+    pub fn public_key_id(raw: [u8; 32]) -> String {
+        PublicKey::from_raw(raw).kid()
     }
 
     /// Also trust tokens signed by a retired key, given as a `PUBLIC KEY` or `PRIVATE KEY` PEM
@@ -205,9 +290,20 @@ impl Issuer {
         DetachedSigner::new(Arc::clone(&self.key))
     }
 
-    /// The key that signs tokens (for approval tokens, [`crate::approval`]).
-    pub(crate) fn encoding_key(&self) -> &EncodingKey {
-        &self.encoding_key
+    /// The compact JWS of `claims` under `header`: by `jsonwebtoken` with a file key, as
+    /// before external signers, or put together here the way `jsonwebtoken` does it (base64url
+    /// of the JSON of each, joined by `.`) and signed by the external signer.
+    pub(crate) fn sign_jws<T: serde::Serialize>(
+        &self,
+        header: &Header,
+        claims: &T,
+    ) -> Result<String, TokenError> {
+        if let Some(key) = &self.encoding_key {
+            return Ok(jsonwebtoken::encode(header, claims, key)?);
+        }
+        let message = format!("{}.{}", jws_part(header)?, jws_part(claims)?);
+        let signature = self.key.sign_raw(message.as_bytes())?;
+        Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
     }
 
     /// The configuration this issuer was built with.
@@ -221,8 +317,19 @@ impl Issuer {
     }
 
     /// The issuer's private key as a PKCS#8 `PRIVATE KEY` PEM, for persistence. Secret.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an issuer whose key is held by an external signer: there is no private key
+    /// here. Use [`Issuer::try_private_key_pem`] when the issuer may be one.
     pub fn private_key_pem(&self) -> String {
-        self.key.private_pem()
+        self.try_private_key_pem()
+            .expect("the issuer key is held by an external signer: no private key here")
+    }
+
+    /// The private key PEM of a file key, or `None` when an external signer holds the key.
+    pub fn try_private_key_pem(&self) -> Option<String> {
+        self.key.file().map(SigningKey::private_pem)
     }
 
     /// A verifier holding only public keys (the current one and any retired ones added with
@@ -276,7 +383,8 @@ impl Issuer {
     /// `now`; [`TokenError::Chain`] when [`DelegationChain::root`] refuses the hop (empty
     /// subject, agent or capabilities, an invalid capability, an unrepresentable expiry);
     /// [`TokenError::Malformed`] when a time in the chain has no RFC 3339 form or `options.cnf`
-    /// is not a SHA-256 thumbprint.
+    /// is not a SHA-256 thumbprint; [`TokenError::Signer`] when an external signer holds the key and gives no
+    /// usable signature (nothing is minted).
     pub fn issue_root_with(
         &self,
         user: OriginatingUser,
@@ -306,7 +414,7 @@ impl Issuer {
                 &self.config.issuer,
                 &chain.originating_user,
                 &chain.hops[0],
-            )),
+            ))?,
             kid: self.key.public_key().kid(),
         };
         self.mint(chain, ou, lease, options, now)
@@ -357,7 +465,8 @@ impl Issuer {
     /// [`TokenError::ActorNotPermitted`]; [`TokenError::BindingRequired`];
     /// [`TokenError::BindingMismatch`]; [`TokenError::NoLifetimeLeft`] when `options.not_after` leaves under a second;
     /// [`TokenError::Chain`] from [`DelegationChain::extend`] (not covered, too deep, a duplicate
-    /// agent, an empty actor); and [`TokenError::Malformed`] for an ill-formed `options.cnf`.
+    /// agent, an empty actor); [`TokenError::Malformed`] for an ill-formed `options.cnf`; and
+    /// [`TokenError::Signer`] when an external signer gives no usable signature.
     pub fn exchange_with(
         &self,
         parent_token: &str,
@@ -446,7 +555,7 @@ impl Issuer {
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(TOKEN_TYPE.to_owned());
         header.kid = Some(self.key.public_key().kid());
-        let token = jsonwebtoken::encode(&header, &claims, &self.encoding_key)?;
+        let token = self.sign_jws(&header, &claims)?;
         Ok(IssuedToken {
             token,
             chain,
@@ -495,4 +604,153 @@ struct OuSig {
 
 fn new_lease() -> LeaseId {
     LeaseId::new(uuid::Uuid::new_v4().to_string())
+}
+
+/// base64url (no padding) of the JSON of `v`: one part of a compact JWS, as `jsonwebtoken`
+/// writes it.
+fn jws_part<T: serde::Serialize + ?Sized>(v: &T) -> Result<String, TokenError> {
+    let json = serde_json::to_vec(v).map_err(|e| TokenError::Malformed(e.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signer::tests::{LocalSigner, Mode};
+    use attenuo_core::{Capability, OriginatingUser};
+    use time::macros::datetime;
+
+    fn config() -> IssuerConfig {
+        IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: Duration::minutes(10),
+        }
+    }
+
+    fn user(now: OffsetDateTime) -> OriginatingUser {
+        OriginatingUser {
+            subject: "user:alice".into(),
+            issuer: "https://idp.test".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        }
+    }
+
+    /// The two issuers of one key: from its PEM, and an external signer holding it.
+    fn pair() -> (Issuer, Issuer, Arc<LocalSigner>) {
+        let local = LocalSigner::new();
+        let file = Issuer::from_pem(config(), &local.key.private_pem()).unwrap();
+        let external = Issuer::with_external_signer(config(), local.clone());
+        (file, external, local)
+    }
+
+    /// The JWS put together for an external signer is the token `jsonwebtoken` makes with a
+    /// file key holding the same private key, byte for byte (Ed25519 is deterministic).
+    #[test]
+    fn an_external_jws_is_the_file_jws() {
+        let (file, external, _) = pair();
+        assert_eq!(file.key_id(), external.key_id());
+        assert_eq!(file.trusted_public_keys(), external.trusted_public_keys());
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.typ = Some(TOKEN_TYPE.to_owned());
+        header.kid = Some(file.key_id());
+        let claims = serde_json::json!({"iss": "x", "n": 1, "s": "\u{e9}\"/"});
+        assert_eq!(
+            file.sign_jws(&header, &claims).unwrap(),
+            external.sign_jws(&header, &claims).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_external_issuer_mints_tokens_that_verify_and_exchange() {
+        let (file, external, local) = pair();
+        let now = datetime!(2026-11-29 12:00 UTC);
+        let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+        let root = external
+            .issue_root(user(now), AgentId::new("planner"), caps.clone(), None, now)
+            .unwrap();
+        // The file issuer of the same key verifies it, and so does the external one.
+        file.verifier().verify(&root.token, now).unwrap();
+        external.verifier().verify(&root.token, now).unwrap();
+        let child = external
+            .exchange(
+                &root.token,
+                AgentId::new("coder"),
+                CapabilitySet::from_iter([Capability::new("github", "read_file")]),
+                None,
+                now,
+            )
+            .unwrap();
+        file.verifier().verify(&child.token, now).unwrap();
+        // A root mint signs twice (ou_sig and the JWS), an exchange once.
+        assert_eq!(local.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_wrong_or_missing_signature_mints_nothing() {
+        let (_, external, local) = pair();
+        let now = datetime!(2026-11-29 12:00 UTC);
+        let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+        for mode in [
+            Mode::OtherKey,
+            Mode::Flipped,
+            Mode::Short,
+            Mode::Fail(SignerErrorKind::Unavailable),
+        ] {
+            local.set(mode);
+            let err = external
+                .issue_root(user(now), AgentId::new("planner"), caps.clone(), None, now)
+                .unwrap_err();
+            assert!(matches!(err, TokenError::Signer(_)), "{mode:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn self_test_and_secret_material() {
+        let (file, external, local) = pair();
+        file.self_test().unwrap();
+        external.self_test().unwrap();
+        assert_eq!(file.signer_backend(), None);
+        assert_eq!(external.signer_backend(), Some("local"));
+        // A file key's secret material is its PEM, as before.
+        assert_eq!(
+            file.secret_material().unwrap(),
+            local.key.private_pem().into_bytes()
+        );
+        let a = external.secret_material().unwrap();
+        assert_eq!(a, external.secret_material().unwrap());
+        assert_eq!(a.len(), 64);
+        assert_eq!(external.try_private_key_pem(), None);
+        assert!(file.try_private_key_pem().is_some());
+        local.set(Mode::Flipped);
+        assert!(external.self_test().is_err());
+        assert!(external.secret_material().is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "held by an external signer")]
+    fn an_external_issuer_has_no_private_key_pem() {
+        let (_, external, _) = pair();
+        let _ = external.private_key_pem();
+    }
+
+    #[test]
+    fn previous_raw_keys_are_trusted_once() {
+        let (_, mut external, local) = pair();
+        let other = LocalSigner::new();
+        external.trust_previous_public_key(other.public_key());
+        external.trust_previous_public_key(other.public_key());
+        external.trust_previous_public_key(local.public_key());
+        let kids: Vec<String> = external
+            .trusted_public_keys()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            kids,
+            vec![external.key_id(), Issuer::public_key_id(other.public_key())]
+        );
+    }
 }

@@ -127,7 +127,7 @@ const MAX_ENV_NAME: usize = 64;
 /// (one with `-` or `.`, or a long one), not all: a classic `ghp_` token, an `sk_live_` key
 /// or 32 hex digits starting with a letter pass. So no message, log line, `Debug` or
 /// serialization prints the value of `secret_env`, whether it passes or not.
-fn env_name_ok(name: &str) -> bool {
+pub(crate) fn env_name_ok(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= MAX_ENV_NAME
         && bytes

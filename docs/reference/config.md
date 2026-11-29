@@ -50,10 +50,46 @@ The names reserved for the server's own audit records are refused at start: `att
 | `max_depth` | `8` | Longest allowed delegation chain. |
 | `default_ttl_seconds` | `900` | Token lifetime when the exchange does not ask for one. Must be positive. A token never outlives its parent, the credential or actor token it was minted from, or, when it is bound to a TLS client certificate, that certificate's `notAfter`. |
 | `lease_interval_seconds` | `300` | How long a lease lives after issuance or renewal. Must be positive. |
-| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. |
+| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. Not with `[issuer.vault]`. |
 | `previous_key_paths` | none | Retired keys (PEM) that stay trusted for verification and in the JWKS. They never sign. |
 
-`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
+`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys (or `[issuer.vault]`) from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
+
+### `[issuer.vault]`
+
+The signing key is an Ed25519 key of HashiCorp Vault's Transit secrets engine, so the private key never exists on attenuo's host ([ADR-0035](../decisions/0035-external-signer.md)). Every token, originating-user signature, approval token, audit checkpoint and prune anchor is signed by asking Vault, and every signature Vault returns is checked against the key version's public key before it is used. The tokens and the JWKS are the same as with a key file: the `kid` is computed from the public key in the same way, so verifiers need no change. Set it in place of `private_key_pem_path`: both together refuse to start. See [Holding the signing key outside the host](../guides/deploying.md#holding-the-signing-key-outside-the-host).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `address` | required | The Vault server: `https://vault.example:8200`, with no path, query or user info. Plain `http://` only to a loopback host (a Vault Agent on the same host); anything else refuses to start, since the token and the signatures would cross the network in cleartext. Redirects are never followed. |
+| `mount` | `transit` | The path the Transit engine is mounted at. Letters, digits, `_`, `-`, `.`, with `/` between segments. |
+| `key` | required | The Transit key name. The key must be of type `ed25519` and not derived (`vault write -f transit/keys/<key> type=ed25519`). It may be non-exportable, which is the point. |
+| `key_version` | latest | The key version that signs. Unset, the key's `latest_version` signs, read at start and at each keys reload. Every version Vault lists stays in the JWKS. |
+| `namespace` | unset | The Vault Enterprise or HCP Vault namespace, sent as `X-Vault-Namespace`. |
+| `token_env` | unset | The NAME of the environment variable that holds the Vault token, not the token. The same rules as `[upstreams.credential] secret_env`: letters, digits and `_`, at most 64 characters, never printed (debug output says `[redacted]`, the serialized config holds a digest). Read once, at start and at each keys reload. |
+| `token_path` | unset | The file that holds the Vault token, such as the sink file of a Vault Agent that logs in with Kubernetes or AppRole auth and renews the token. One trailing newline is dropped. The file follows the rule of `[upstreams.credential] secret_path` (not open to others). Read at start, at each keys reload, and again whenever Vault refuses the token, so a token the agent replaced is picked up without a restart. |
+| `ca_pem_path` | unset | PEM file of the CA certificates Vault's TLS certificate is checked against. When set, these are the only roots trusted for Vault (the built-in web PKI roots are not). The hostname check is unchanged. |
+| `timeout_ms` | `1000` | How long one request to Vault may take, connection included, 1 to 60000. |
+| `max_attempts` | `2` | How many times one signature is asked for, 1 to 5, when Vault cannot be reached, times out or answers `429` or `5xx`. A `4xx` is not retried. A signature that does not verify is never retried. |
+
+Set exactly one of `token_env` and `token_path`. There is no key for the token itself. The token needs a policy that allows `read` on `<mount>/keys/<key>` and `update` on `<mount>/sign/<key>`, and nothing else (see the guide).
+
+At start the server reads the key, signs a fixed self-test message twice under a reserved context, checks both signatures and that they are equal, and refuses to start if any of that fails. Vault down at start means no start. Afterwards, a signature Vault does not give (down, slower than `timeout_ms` on every attempt, the token refused, a signature that does not verify) means nothing is signed: the request answers `503` `signer_unavailable` and no token is issued. An audit append whose batch reaches a checkpoint (`[audit] checkpoint_every`) fails whole, so the decision it records is refused (`audit_error`), and the log never holds more than `checkpoint_every` entries past its last signed checkpoint. Counted in `signer_requests_total` and `signer_request_duration_seconds` ([metrics](http-api.md#metrics)).
+
+The DPoP nonces (`[token] dpop_nonce`) and the subject digests (`[telemetry]`, `[logging] redact_subjects`) are keyed by the key's Ed25519 signature over a fixed message under a reserved context, made once at start: the same on every replica and restart, never published, and known only to whoever can ask Vault to sign.
+
+```toml
+[issuer]
+issuer = "https://attenuo.example.com"
+# The key file used before Vault: its tokens keep verifying until they expire.
+previous_key_paths = ["/etc/attenuo/issuer-old.pub"]
+
+[issuer.vault]
+address = "https://vault.internal.example:8200"
+key = "attenuo-issuer"
+token_path = "/vault/secrets/token"
+ca_pem_path = "/etc/attenuo/vault-ca.pem"
+```
 
 ## `[policy]`
 

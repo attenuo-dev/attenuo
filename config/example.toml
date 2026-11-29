@@ -77,6 +77,21 @@ private_key_pem_path = "data/issuer.pem"
 # reload) re-reads these two keys and their files without a restart. See docs/guides/deploying.md.
 # previous_key_paths = ["data/issuer-old.pem"]
 
+# Hold the signing key in HashiCorp Vault's Transit engine instead (ADR-0035): the private key
+# never exists on this host. Remove private_key_pem_path above (both refuse to start) and list
+# the old key file in previous_key_paths. The key must be of type ed25519. The Vault token comes
+# from a file (a Vault Agent sink) or a variable, never from this file.
+# [issuer.vault]
+# address = "https://vault.example:8200"   # http:// only to a loopback Vault Agent
+# mount = "transit"
+# key = "attenuo-issuer"
+# # key_version = 3                        # default: the latest, read at start and reload
+# # namespace = "team-a"                   # Vault Enterprise / HCP
+# token_path = "/vault/secrets/token"      # or token_env = "VAULT_TOKEN"
+# # ca_pem_path = "/etc/attenuo/vault-ca.pem"   # the only roots trusted for Vault
+# timeout_ms = 1000
+# max_attempts = 2
+
 [policy]
 # Cedar policies. POST /admin/policies/reload re-reads this file.
 policies_path = "config/policies/default.cedar"

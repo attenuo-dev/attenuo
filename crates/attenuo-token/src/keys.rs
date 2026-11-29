@@ -70,6 +70,11 @@ impl SigningKey {
     pub(crate) fn sign_detached(&self, message: &[u8]) -> String {
         URL_SAFE_NO_PAD.encode(self.pair.sign(message).as_ref())
     }
+
+    /// Ed25519 signature over `message`, the 64 raw bytes.
+    pub(crate) fn sign_raw(&self, message: &[u8]) -> Vec<u8> {
+        self.pair.sign(message).as_ref().to_vec()
+    }
 }
 
 /// An Ed25519 public key (raw 32 bytes).
@@ -85,6 +90,11 @@ impl std::fmt::Debug for PublicKey {
 }
 
 impl PublicKey {
+    /// The key of the raw 32 bytes (checked when a signature is verified with it).
+    pub(crate) fn from_raw(raw: [u8; 32]) -> Self {
+        Self { raw }
+    }
+
     /// Parse a SubjectPublicKeyInfo `PUBLIC KEY` PEM holding an Ed25519 key.
     pub(crate) fn from_pem(pem: &str) -> Result<Self, TokenError> {
         let der = pem_decode(pem, "PUBLIC KEY")?;

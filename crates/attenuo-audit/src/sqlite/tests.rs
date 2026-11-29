@@ -1544,3 +1544,106 @@ fn a_swapped_checkpoint_signer_signs_from_then_on() {
     ));
     assert_eq!(no_signer.checkpoint_signer_kid(), None);
 }
+
+/// An external signer (ADR-0035) for the tests below: an in-memory Ed25519 key that can be
+/// switched to fail, or to answer with another key's signature.
+struct SwitchSigner {
+    key: ring::signature::Ed25519KeyPair,
+    other: ring::signature::Ed25519KeyPair,
+    mode: Mutex<SwitchMode>,
+}
+
+#[derive(Clone, Copy)]
+enum SwitchMode {
+    Good,
+    Down,
+    OtherKey,
+}
+
+impl SwitchSigner {
+    fn new() -> Arc<Self> {
+        let pair = || {
+            let rng = ring::rand::SystemRandom::new();
+            let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+        };
+        Arc::new(Self {
+            key: pair(),
+            other: pair(),
+            mode: Mutex::new(SwitchMode::Good),
+        })
+    }
+
+    fn set(&self, mode: SwitchMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+impl attenuo_token::ExternalSigner for SwitchSigner {
+    fn backend(&self) -> &'static str {
+        "switch"
+    }
+    fn public_key(&self) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        self.key.public_key().as_ref().try_into().unwrap()
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
+        match *self.mode.lock().unwrap() {
+            SwitchMode::Good => Ok(self.key.sign(message).as_ref().to_vec()),
+            SwitchMode::OtherKey => Ok(self.other.sign(message).as_ref().to_vec()),
+            SwitchMode::Down => Err(attenuo_token::SignerError::new(
+                "switch",
+                attenuo_token::SignerErrorKind::Unavailable,
+                "switched off",
+            )),
+        }
+    }
+}
+
+/// ADR-0035: with the key held by an external signer, an append whose batch reaches a
+/// checkpoint is refused whole while the signer gives no usable signature (it is down, or
+/// answers with another key's signature), so the unsigned tail never passes
+/// `checkpoint_every`. Appends before the boundary are written; once the signer is back the
+/// boundary entry is written and its checkpoint verifies.
+#[test]
+fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
+    let switch = SwitchSigner::new();
+    let external = attenuo_token::Issuer::with_external_signer(
+        attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        },
+        switch.clone(),
+    );
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(external.detached_signer(), 3);
+    log.append(record(0)).unwrap();
+    switch.set(SwitchMode::Down);
+    // Not at a boundary: written without a signature.
+    log.append(record(1)).unwrap();
+    for mode in [SwitchMode::Down, SwitchMode::OtherKey] {
+        switch.set(mode);
+        for _ in 0..2 {
+            assert!(matches!(log.append(record(2)), Err(AuditError::Signer(_))));
+            assert_eq!(log.len().unwrap(), 2);
+        }
+        assert!(matches!(
+            log.checkpoint_signed(datetime!(2026-10-23 13:00 UTC)),
+            Err(AuditError::Signer(_))
+        ));
+    }
+    assert!(log.last_checkpoint().unwrap().is_none());
+    switch.set(SwitchMode::Good);
+    log.append(record(2)).unwrap();
+    let cps = log.checkpoints_between(0, 10).unwrap();
+    assert_eq!(cps.len(), 1);
+    assert_eq!((cps[0].seq, cps[0].kid.clone()), (3, external.key_id()));
+    assert!(
+        log.verify_chain_signed(&checkpoint_keys(&[&external]))
+            .unwrap()
+            .ok
+    );
+}

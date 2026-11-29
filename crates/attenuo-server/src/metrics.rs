@@ -327,6 +327,11 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
+    /// An external signer (`[issuer.vault]`, ADR-0035): signatures asked for, by result (`ok`
+    /// then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// included.
+    signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
+    signer_duration: Histogram,
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -397,6 +402,8 @@ impl Default for Metrics {
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
+            signer_requests: Default::default(),
+            signer_duration: Histogram::new(&BUCKETS),
         }
     }
 }
@@ -575,6 +582,19 @@ impl Metrics {
     pub fn tls_certificate_not_after(&self, unix: u64) {
         self.tls_certificate_not_after_unix
             .store(unix, Ordering::Relaxed);
+    }
+
+    /// Count one signature asked of the external signer, and its time: `None` when it gave a
+    /// signature that verified, else why not.
+    pub fn signer_request(&self, failed: Option<attenuo_token::SignerErrorKind>, d: Duration) {
+        let i = failed.map_or(0, |k| {
+            1 + attenuo_token::SignerErrorKind::ALL
+                .iter()
+                .position(|x| *x == k)
+                .unwrap_or(0)
+        });
+        self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
+        self.signer_duration.observe(d);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -1125,6 +1145,29 @@ impl Metrics {
             &mut out,
             "audit_append_duration_seconds",
             "Time for one audit log append, including waiting for the store's lock.",
+        );
+        header_lines(
+            &mut out,
+            "signer_requests_total",
+            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]),              by result: ok, unavailable, timeout, denied, bad_response, bad_signature. Always              zero with a key file.",
+            "counter",
+        );
+        let results = std::iter::once("ok").chain(
+            attenuo_token::SignerErrorKind::ALL
+                .iter()
+                .map(|k| k.label()),
+        );
+        for (result, c) in results.zip(&self.signer_requests) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_signer_requests_total{{result=\"{result}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        self.signer_duration.render(
+            &mut out,
+            "signer_request_duration_seconds",
+            "Time to get one signature from the external signer, retries included.",
         );
         header_lines(
             &mut out,

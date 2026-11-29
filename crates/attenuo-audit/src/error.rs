@@ -151,6 +151,11 @@ pub enum AuditError {
         /// The filesystem's usual name (`"nfs"`, `"cifs"`, `"9p"`, ...).
         fs: &'static str,
     },
+    /// The issuer key is held by an external signer (ADR-0035) and it gave no usable signature
+    /// for a checkpoint or an anchor. Nothing of the transaction that needed it is written: an
+    /// append whose batch reaches a checkpoint fails whole (fail closed).
+    #[error("checkpoint not signed: {0}")]
+    Signer(attenuo_token::SignerError),
 }
 
 impl<T> From<std::sync::PoisonError<T>> for AuditError {

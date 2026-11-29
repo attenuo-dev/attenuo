@@ -204,7 +204,8 @@ fn checkpoint_signature_is_not_valid_under_another_context() {
     // The same bytes signed under a different context string must not pass as a checkpoint.
     let other = issuer
         .detached_signer()
-        .sign("attenuo-checkpoint-v2", &cp.signing_payload());
+        .sign("attenuo-checkpoint-v2", &cp.signing_payload())
+        .unwrap();
     let swapped = Checkpoint {
         signature: other,
         ..cp

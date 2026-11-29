@@ -64,7 +64,8 @@ impl Checkpoint {
     /// # Errors
     ///
     /// [`AuditError::TimeFormat`] when `now` cannot be written as RFC 3339 (a year outside
-    /// 0000..=9999).
+    /// 0000..=9999); [`AuditError::Signer`] when an external signer holds the key and gives no
+    /// usable signature.
     pub fn sign(
         signer: &attenuo_token::DetachedSigner,
         seq: u64,
@@ -78,8 +79,18 @@ impl Checkpoint {
             kid: signer.kid(),
             signature: String::new(),
         };
-        cp.signature = signer.sign(CHECKPOINT_CONTEXT, &cp.signing_payload());
+        cp.signature = signer
+            .sign(CHECKPOINT_CONTEXT, &cp.signing_payload())
+            .map_err(signer_error)?;
         Ok(cp)
+    }
+}
+
+/// A signing failure as an [`AuditError`]: an external signer's, the only kind there is.
+fn signer_error(e: attenuo_token::TokenError) -> AuditError {
+    match e {
+        attenuo_token::TokenError::Signer(e) => AuditError::Signer(e),
+        other => AuditError::Storage(format!("checkpoint not signed: {other}")),
     }
 }
 
@@ -171,7 +182,7 @@ impl Anchor {
     /// # Errors
     ///
     /// [`AuditError::TimeFormat`] when `now` cannot be written as RFC 3339 (a year outside
-    /// 0000..=9999).
+    /// 0000..=9999); [`AuditError::Signer`] as for [`Checkpoint::sign`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer: &attenuo_token::DetachedSigner,
@@ -194,7 +205,9 @@ impl Anchor {
             kid: signer.kid(),
             signature: String::new(),
         };
-        a.signature = signer.sign(ANCHOR_CONTEXT, &a.signing_payload());
+        a.signature = signer
+            .sign(ANCHOR_CONTEXT, &a.signing_payload())
+            .map_err(signer_error)?;
         Ok(a)
     }
 

@@ -262,8 +262,16 @@ impl AppState {
         }
         let lease_maintenance = config.leases.maintenance()?;
         let user_window_retention = config.leases.user_window_retention()?;
-        let issuer = load_issuer(config)?;
-        // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`).
+        // Before the issuer: an external signer counts its requests on it.
+        let metrics = Metrics::new();
+        let issuer = load_issuer(config, &metrics)?;
+        // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
+        // an external signer, by its signature over a fixed message (ADR-0035).
+        let key_secret = zeroize::Zeroizing::new(
+            issuer
+                .secret_material()
+                .context("[issuer.vault]: the key's secret material could not be signed")?,
+        );
         let dpop = crate::dpop::Dpop::new(
             config.token.dpop,
             config.token.dpop_max_age_seconds,
@@ -271,7 +279,7 @@ impl AppState {
             config.server.public_url.clone(),
         )
         .with_future_skew(config.token.dpop_future_skew())
-        .with_nonce(config.token.dpop_nonce, issuer.private_key_pem().as_bytes());
+        .with_nonce(config.token.dpop_nonce, &key_secret);
         let startup_kid = issuer.key_id();
         let mut startup_key_uses = Vec::new();
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
@@ -291,7 +299,6 @@ impl AppState {
         });
         let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
 
-        let metrics = Metrics::new();
         if let Some(tls) = &main_tls {
             metrics.tls_certificate_not_after(tls.current().not_after_unix());
         }
@@ -371,9 +378,7 @@ impl AppState {
         if trace.is_some() || config.logging.redact_subjects {
             // Keyed like the DPoP nonces, by the issuer's private key (open question 5). The
             // log lines use the same digest as the exported span, so the two can be matched.
-            let digest = crate::telemetry::SubjectDigest::derive(
-                keys.snapshot().issuer.private_key_pem().as_bytes(),
-            );
+            let digest = crate::telemetry::SubjectDigest::derive(&key_secret);
             if config.logging.redact_subjects {
                 let d = digest.clone();
                 pipeline = pipeline
@@ -625,22 +630,25 @@ fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
     })
 }
 
-/// Read the issuer key, or generate it (and write it if a path is configured).
-fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
+/// Read the issuer key, or generate it (and write it if a path is configured), or connect to
+/// the external signer that holds it (`[issuer.vault]`, ADR-0035) and check that it signs.
+fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
-    let mut issuer = match &config.issuer.private_key_pem_path {
-        Some(path) if path.exists() => {
+    check_key_source(&config.issuer)?;
+    let mut issuer = match (&config.issuer.vault, &config.issuer.private_key_pem_path) {
+        (Some(vault), _) => external_issuer(ic, vault, metrics)?,
+        (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
             crate::issuer_keys::signing_key(ic, path, &pem)?
         }
-        Some(path) => {
+        (None, Some(path)) => {
             let issuer = Issuer::generate(ic);
             write_private_key(path, &issuer.private_key_pem())?;
             tracing::info!(path = %path.display(), "generated a new issuer key");
             issuer
         }
-        None => {
+        (None, None) => {
             tracing::warn!(
                 "issuer.private_key_pem_path is not set; using an ephemeral key \
                  (tokens will not survive a restart)"
@@ -661,6 +669,56 @@ fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
         kid = %issuer.key_id(),
         previous_keys = issuer.trusted_public_keys().len() - 1,
         "issuer public key"
+    );
+    Ok(issuer)
+}
+
+/// At most one source of the signing key: a key file or an external signer.
+///
+/// # Errors
+///
+/// When both `private_key_pem_path` and `[issuer.vault]` are set.
+pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
+    if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
+        anyhow::bail!(
+            "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is              either in a file or held by Vault. To move from the file to Vault, remove              private_key_pem_path and list the file in previous_key_paths so that tokens it              signed keep verifying"
+        );
+    }
+    Ok(())
+}
+
+/// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
+/// run the self-test, so a signer that cannot sign stops the server before it serves.
+///
+/// # Errors
+///
+/// As [`crate::vault_signer::connect`], and when the self-test fails.
+pub(crate) fn external_issuer(
+    ic: IssuerConfig,
+    vault: &crate::config::VaultSignerSection,
+    metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
+    let signer = Arc::new(crate::vault_signer::connect(
+        vault,
+        &|var| std::env::var_os(var),
+        Some(Arc::clone(metrics)),
+    )?);
+    let mut issuer = Issuer::with_external_signer(ic, signer.clone());
+    for v in signer.other_versions() {
+        issuer.trust_previous_public_key(v.public_key);
+    }
+    issuer.self_test().with_context(|| {
+        format!(
+            "[issuer.vault]: the self-test signature of {} version {} failed",
+            signer.label(),
+            signer.signing_version().version
+        )
+    })?;
+    tracing::info!(
+        key = %signer.label(),
+        version = signer.signing_version().version,
+        other_versions = ?signer.other_versions().iter().map(|v| v.version).collect::<Vec<_>>(),
+        "the issuer key is held by Vault; the self-test signature verified"
     );
     Ok(issuer)
 }

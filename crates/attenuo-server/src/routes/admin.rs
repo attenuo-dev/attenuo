@@ -2168,11 +2168,20 @@ pub async fn reload_agents(
     let (agents, peps) = old.changes_to(&new);
     warnings.extend(state.client_rules.removed_agent_warnings(&agents.removed));
     // `restart_needed` leaves the key files out, as a keys reload applies them.
-    if crate::issuer_keys::KeyPaths::of(&file.issuer) != *state.keys().paths() {
+    let (in_file, in_force) = (crate::issuer_keys::KeyPaths::of(&file.issuer), state.keys());
+    let in_force = in_force.paths();
+    if (&in_file.signing, &in_file.previous) != (&in_force.signing, &in_force.previous) {
         warnings.push(
             "the file's [issuer] private_key_pem_path or previous_key_paths differ from the \
              key files in force: run a keys reload (POST /admin/keys/reload, attenuo admin \
              key reload) to apply them"
+                .to_string(),
+        );
+    }
+    if in_file.vault != in_force.vault {
+        warnings.push(
+            "the file's [issuer.vault] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
                 .to_string(),
         );
     }

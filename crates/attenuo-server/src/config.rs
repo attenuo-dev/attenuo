@@ -860,6 +860,120 @@ pub struct IssuerSection {
     /// they expire. They never sign. Remove an entry once its tokens have expired.
     #[serde(default)]
     pub previous_key_paths: Vec<PathBuf>,
+    /// `[issuer.vault]`: the signing key is held by HashiCorp Vault's Transit engine, never on
+    /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultSignerSection>,
+}
+
+/// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
+/// (ADR-0035, `crate::vault_signer`). Holds no secret: the Vault token is read from the
+/// variable `token_env` names or the file `token_path` names.
+///
+/// `token_env` should be a variable's name, but a token can be written there by mistake, so it
+/// is never shown: `Debug` prints `[redacted]`, and serialization writes `sha256:<hex>` of it,
+/// as `[upstreams.credential] secret_env`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSignerSection {
+    /// The Vault address: `https://vault.example:8200`, or `http://` to a loopback host only
+    /// (a Vault Agent on the same host).
+    pub address: String,
+    /// The path the Transit engine is mounted at (default `transit`).
+    #[serde(default = "default_vault_mount")]
+    pub mount: String,
+    /// The name of the Transit key. It must be of type `ed25519` and not derived.
+    pub key: String,
+    /// The key version that signs. Unset: the key's `latest_version`, read at start and at
+    /// each keys reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u64>,
+    /// The Vault Enterprise namespace (`X-Vault-Namespace`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The name of the environment variable that holds the Vault token.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_name_digest"
+    )]
+    pub token_env: Option<String>,
+    /// The file that holds the Vault token (a Vault Agent sink, a mounted secret). Read at
+    /// start, and again when Vault refuses the token, so a token the agent renews is picked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_path: Option<PathBuf>,
+    /// PEM file of the CA certificates that Vault's TLS certificate is checked against, in
+    /// place of the built-in web PKI roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_path: Option<PathBuf>,
+    /// How long one request to Vault may take, in milliseconds (default 1000).
+    #[serde(default = "default_vault_timeout_ms")]
+    pub timeout_ms: u64,
+    /// How many times one signature is asked for when Vault cannot be reached, times out or
+    /// answers `429` or `5xx` (default 2: one retry).
+    #[serde(default = "default_vault_max_attempts")]
+    pub max_attempts: u32,
+}
+
+impl std::fmt::Debug for VaultSignerSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSignerSection")
+            .field("address", &self.address)
+            .field("mount", &self.mount)
+            .field("key", &self.key)
+            .field("key_version", &self.key_version)
+            .field("namespace", &self.namespace)
+            .field("token_env", &self.token_env.as_ref().map(|_| "[redacted]"))
+            .field("token_path", &self.token_path)
+            .field("ca_pem_path", &self.ca_pem_path)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_attempts", &self.max_attempts)
+            .finish()
+    }
+}
+
+impl VaultSignerSection {
+    /// A section for `address` and `key` with every other key at its default and no token
+    /// source.
+    pub fn new(address: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            mount: default_vault_mount(),
+            key: key.into(),
+            key_version: None,
+            namespace: None,
+            token_env: None,
+            token_path: None,
+            ca_pem_path: None,
+            timeout_ms: default_vault_timeout_ms(),
+            max_attempts: default_vault_max_attempts(),
+        }
+    }
+}
+
+fn default_vault_mount() -> String {
+    "transit".into()
+}
+fn default_vault_timeout_ms() -> u64 {
+    1000
+}
+fn default_vault_max_attempts() -> u32 {
+    2
+}
+
+/// `sha256:<hex>` of a variable's name, for [`VaultSignerSection::token_env`].
+fn serialize_name_digest<S: serde::Serializer>(
+    name: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use sha2::Digest as _;
+    match name {
+        Some(n) => serializer.serialize_some(&format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(n.as_bytes()))
+        )),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl Default for IssuerSection {
@@ -872,6 +986,7 @@ impl Default for IssuerSection {
             lease_interval_seconds: default_lease_interval(),
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
+            vault: None,
         }
     }
 }
@@ -3843,8 +3958,8 @@ fn toml_place(text: &str, at: usize) -> String {
 }
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
-/// `[[admin.operators]]` and the key files of `[issuer]` (`private_key_pem_path`,
-/// `previous_key_paths`), which have reloads of their own: what `POST /admin/agents/reload`
+/// `[[admin.operators]]` and the keys of `[issuer]` (`private_key_pem_path`,
+/// `previous_key_paths`, `[issuer.vault]`), which have reloads of their own: what `POST /admin/agents/reload`
 /// and `POST /admin/keys/reload` compare the file with, to say which sections differ from the
 /// ones in force and so need a restart. Only digests are kept, no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -3906,6 +4021,7 @@ impl Config {
                 if let Some(issuer) = v.as_object_mut() {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
+                    issuer.remove("vault");
                 }
             }
             let name = if v.is_array() {
