@@ -24,9 +24,16 @@
 //! **Approval tokens.** A request may carry a signed approval token (output labelling,
 //! ADR-0009) in `context.approval_token`, as the proxy's `params._meta["dev.attenuo/approval"]`
 //! carries it. It is checked against the evaluated call exactly as at the proxy, with the
-//! bearer's `cnf.jkt` as the hop's key binding when the request proved possession of it (an
-//! unsigned body chain has no key binding, so a token minted for a DPoP-bound hop is refused
-//! there). A refused token answers `decision: false` with reason `approval_invalid`.
+//! bearer's `cnf` (`jkt` or `x5t#S256`) as the hop's binding when the request proved it.
+//! A refused token answers `decision: false` with reason `approval_invalid`.
+//!
+//! **Approvals and the unsigned chain (ADR-0027).** An approval records the DPoP key or TLS
+//! client certificate the request that asked for it proved, and only a request that proves the
+//! same consumes it, with a token or by identical retry. A PEP's unsigned body chain proves
+//! neither. So the PEP consumes the approvals it asked for itself, and those of hops with
+//! unbound tokens. The approval of a DPoP-bound or certificate-bound hop is denied to it with
+//! `approval_invalid`, and stays granted for the hop. The PEP is otherwise trusted for the
+//! decisions of every chain the server issued.
 //!
 //! The response is the AuthZEN `{decision, context}` with `context.reason`,
 //! `context.policy_ids`, `context.diagnostics` and `context.decision_id` (the audit record).
@@ -988,6 +995,8 @@ struct Bearer {
     jkt: Option<String>,
     /// The token is bound to a TLS client certificate and the request showed it.
     cert_bound: bool,
+    /// The token's `cnf.x5t#S256` when `cert_bound`.
+    x5t_s256: Option<String>,
 }
 
 /// Verify the `Authorization: Bearer` (or `DPoP`) token and its DPoP proof, if the request has
@@ -1044,11 +1053,21 @@ fn bearer_auth(
                 .and_then(|c| c.key_thumbprint().map(str::to_owned))
         })
         .flatten();
+    let x5t_s256 = binding
+        .cert()
+        .then(|| {
+            v.claims
+                .cnf
+                .as_ref()
+                .and_then(|c| c.cert_thumbprint().map(str::to_owned))
+        })
+        .flatten();
     Ok(Some(Bearer {
         chain: v.chain,
         dpop_bound,
         jkt,
         cert_bound: binding.cert(),
+        x5t_s256,
     }))
 }
 
@@ -1231,6 +1250,7 @@ fn evaluate_value(
     let ctx = attenuo_proxy::CallContext {
         approval_token,
         jkt: bearer.and_then(|b| b.jkt.clone()),
+        x5t_s256: bearer.and_then(|b| b.x5t_s256.clone()),
     };
     let mut d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
     let allow = d.is_allow();

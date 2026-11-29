@@ -61,6 +61,18 @@ fn pending(n: u32, call_hash: &str, ttl: Duration) -> Approval {
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
+    }
+}
+
+trait WithX5t {
+    fn with_x5t(self, x5t: &str) -> Self;
+}
+
+impl WithX5t for Approval {
+    fn with_x5t(mut self, x5t: &str) -> Self {
+        self.x5t_s256 = Some(x5t.into());
+        self
     }
 }
 
@@ -78,8 +90,16 @@ fn take(
     now: OffsetDateTime,
 ) -> Option<Approval> {
     store
-        .take_approval(&id("l1"), &id("l2"), hash, decision, now)
+        .take_approval(
+            &id("l1"),
+            &id("l2"),
+            hash,
+            attenuo_audit::Holder::NONE,
+            decision,
+            now,
+        )
         .unwrap()
+        .consumed()
 }
 
 #[test]
@@ -109,8 +129,16 @@ fn approval_is_granted_then_consumed_once() {
         // A different call hash or another hop's lease does not find it.
         assert!(take(store, "h2", "d1", now).is_none(), "{name}");
         assert!(store
-            .take_approval(&id("l1"), &id("l1"), "h1", "d1", now)
+            .take_approval(
+                &id("l1"),
+                &id("l1"),
+                "h1",
+                attenuo_audit::Holder::NONE,
+                "d1",
+                now
+            )
             .unwrap()
+            .consumed()
             .is_none());
 
         let used = take(store, "h1", "d1", now).unwrap();
@@ -298,6 +326,100 @@ fn approvals_persist_across_reopen() {
     assert_eq!(a.approver.unwrap().method.by(), "operator");
 }
 
+/// ADR-0027: an approval asked for by a request that proved a certificate (or a DPoP key) is
+/// consumed by the identical retry only when the retry proves the same one. A retry without
+/// it, or with another, gets `OtherHolder` and consumes nothing; the rightful holder still
+/// can afterwards. An unbound approval is consumable by any holder, as before. Each binding
+/// asks for its own approval: a repeat of the gated call with another binding does not join
+/// a waiting approval.
+#[test]
+fn an_identical_retry_consumes_only_its_holders_approval_adr0027() {
+    use attenuo_audit::{ApprovalTake, Holder};
+    let cert_a = Holder {
+        jkt: None,
+        x5t_s256: Some("cert-a"),
+    };
+    for (name, store) in stores() {
+        let store = store.as_ref();
+        leases(store);
+        let take_as = |holder: Holder<'_>, d: &str, now| {
+            store
+                .take_approval(&id("l1"), &id("l2"), "h1", holder, d, now)
+                .unwrap()
+        };
+        let mut bound = pending(1, "h1", Duration::seconds(120));
+        bound.x5t_s256 = Some("cert-a".into());
+        let (a, created) = store.create_approval(&bound).unwrap();
+        assert!(created, "{name}");
+        assert_eq!(
+            store.approval(&a.id).unwrap().unwrap().x5t_s256.as_deref(),
+            Some("cert-a"),
+            "{name}: x5t round trip"
+        );
+        // The same call with the same certificate joins it; with none it gets its own.
+        assert!(
+            !store
+                .create_approval(&pending(9, "h1", Duration::seconds(120)).with_x5t("cert-a"))
+                .unwrap()
+                .1,
+            "{name}"
+        );
+        let (b, created) = store
+            .create_approval(&pending(2, "h1", Duration::seconds(120)))
+            .unwrap();
+        assert!(
+            created,
+            "{name}: an unbound request does not join a bound approval"
+        );
+        assert_ne!(a.id, b.id);
+
+        let now = t0() + Duration::seconds(5);
+        assert_eq!(
+            take_as(Holder::NONE, "d1", now),
+            ApprovalTake::Nothing,
+            "{name}"
+        );
+        store.decide_approval(&a.id, true, &user(), now).unwrap();
+        for (what, holder) in [
+            ("no proof", Holder::NONE),
+            (
+                "another certificate",
+                Holder {
+                    jkt: None,
+                    x5t_s256: Some("cert-b"),
+                },
+            ),
+            (
+                "a DPoP key with the same text",
+                Holder {
+                    jkt: Some("cert-a"),
+                    x5t_s256: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                take_as(holder, "d1", now),
+                ApprovalTake::OtherHolder(a.id.clone()),
+                "{name}: {what}"
+            );
+            assert_eq!(
+                store.approval(&a.id).unwrap().unwrap().state,
+                ApprovalState::Granted,
+                "{name}: {what} consumes nothing"
+            );
+        }
+        // Once the unbound one is granted too, the unproven retry takes that one.
+        store.decide_approval(&b.id, true, &user(), now).unwrap();
+        let used = take_as(Holder::NONE, "d2", now).consumed().unwrap();
+        assert_eq!(used.id, b.id, "{name}");
+        // The rightful holder still has its own.
+        let used = take_as(cert_a, "d3", now).consumed().unwrap();
+        assert_eq!(used.id, a.id, "{name}");
+        assert_eq!(used.consumed_by.as_deref(), Some("d3"));
+        assert_eq!(take_as(cert_a, "d4", now), ApprovalTake::Nothing, "{name}");
+    }
+}
+
 /// A presented approval token names its approval by id (`jti`): taking it by id checks the
 /// same things as the identical-retry lookup, and is single use too.
 #[test]
@@ -316,8 +438,20 @@ fn approval_taken_by_id_checks_run_hop_call_and_state() {
         );
         let by_id = |id_: &str, chain: &str, lease: &str, hash: &str, d: &str, now| {
             store
-                .take_approval_by_id(id_, &id(chain), &id(lease), hash, d, now)
+                .take_approval_by_id(
+                    id_,
+                    &id(chain),
+                    &id(lease),
+                    hash,
+                    attenuo_audit::Holder {
+                        jkt: Some("jkt-1"),
+                        x5t_s256: None,
+                    },
+                    d,
+                    now,
+                )
                 .unwrap()
+                .consumed()
         };
         let now = t0() + Duration::seconds(5);
         assert!(
@@ -346,6 +480,39 @@ fn approval_taken_by_id_checks_run_hop_call_and_state() {
             by_id(&a.id, "l1", "l2", "h1", "d1", late).is_none(),
             "{name}: expired"
         );
+        // Another key, a certificate, or no proof at all: refused as another holder's,
+        // and nothing is consumed (ADR-0027).
+        for (what, holder) in [
+            ("no proof", attenuo_audit::Holder::NONE),
+            (
+                "another key",
+                attenuo_audit::Holder {
+                    jkt: Some("jkt-2"),
+                    x5t_s256: None,
+                },
+            ),
+            (
+                "a certificate",
+                attenuo_audit::Holder {
+                    jkt: None,
+                    x5t_s256: Some("jkt-1"),
+                },
+            ),
+        ] {
+            let got = store
+                .take_approval_by_id(&a.id, &id("l1"), &id("l2"), "h1", holder, "d0", now)
+                .unwrap();
+            assert_eq!(
+                got,
+                attenuo_audit::ApprovalTake::OtherHolder(a.id.clone()),
+                "{name}: {what}"
+            );
+            assert_eq!(
+                store.approval(&a.id).unwrap().unwrap().state,
+                ApprovalState::Granted,
+                "{name}: {what} consumes nothing"
+            );
+        }
         let used = by_id(&a.id, "l1", "l2", "h1", "d1", now).unwrap();
         assert_eq!(used.state, ApprovalState::Consumed, "{name}");
         assert!(

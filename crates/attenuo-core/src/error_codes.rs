@@ -146,7 +146,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("agents_reload_empties", &[r(422, "agents_reload_empties")], NO_RPC, "The reloaded config file has no `[[agents]]` (or no `[[peps]]`) while some are in force, as an empty or cut-off file has; refused unless `allow_empty` is sent. The agents and peps in force are unchanged."),
     e("already_refunded", &[r(409, "already_refunded")], NO_RPC, "The budget charge was already refunded."),
     e("approval_expired", &[r(409, "approval_expired")], NO_RPC, "The approval, or the lease it is bound to, has expired."),
-    d("approval_invalid", NONE, DENY, "A presented approval token does not verify, is for another call, or names an approval that is no longer granted."),
+    d("approval_invalid", NONE, DENY, "A presented approval token does not verify, is for another call, or names an approval that is no longer granted; or the call's granted approval was asked for with a DPoP key or TLS client certificate this request does not prove."),
     e("approval_not_pending", &[r(409, "approval_not_pending")], NO_RPC, "The approval is already decided."),
     d("approval_required", NONE, &[j(APPROVAL, 200)], "The policy asks a person to approve this exact call first."),
     e("approval_token_not_accepted", BAD_REQUEST, NO_RPC, "An AuthZEN action search carries `context.approval_token`; an approval token is spent only by the one decision it names."),

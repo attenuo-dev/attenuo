@@ -1346,6 +1346,7 @@ async fn approval_verify(
         lease: args.lease.as_deref(),
         call_hash: args.call_hash.as_deref(),
         jkt: args.jkt.as_deref().map(|k| (k != "none").then_some(k)),
+        x5t_s256: args.x5t_s256.as_deref().map(|t| (t != "none").then_some(t)),
     };
     let verdict = jwt::verify_approval_with_jwks(
         &token,
@@ -1379,10 +1380,13 @@ async fn approval_verify(
         outln!("lease     {}", s("lease"))?;
         outln!("call hash {}", s("ch"))?;
         outln!("expires   {exp}")?;
-        outln!(
-            "cnf.jkt   {}",
-            claims["cnf"]["jkt"].as_str().unwrap_or("- (bearer hop)")
-        )?;
+        match claims["cnf"]["x5t#S256"].as_str() {
+            Some(t) => outln!("cnf.x5t#S256 {t}")?,
+            None => outln!(
+                "cnf.jkt   {}",
+                claims["cnf"]["jkt"].as_str().unwrap_or("- (bearer hop)")
+            )?,
+        }
         outln!("iss {}   aud {}", s("iss"), s("aud"))?;
         match &error {
             None => outln!("VALID (signature, typ, iss, aud, exp and the given binding)")?,

@@ -80,6 +80,7 @@ fn approval(n: u32, chain_id: &str, lease: &str) -> Approval {
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
     }
 }
 
@@ -135,11 +136,12 @@ fn alice_run(s: &dyn LeaseStore) {
             &id("r"),
             &id("c"),
             "h1",
+            attenuo_audit::Holder::NONE,
             "d-retry",
             t0() + Duration::seconds(10),
         )
         .unwrap();
-    assert!(used.is_some());
+    assert!(used.consumed().is_some());
 }
 
 fn approval_ids(s: &dyn LeaseStore, ns: &[u32]) -> Vec<u32> {
@@ -292,8 +294,16 @@ fn a_granted_unconsumed_approval_of_a_live_run_is_kept() {
             assert!(p.wrapped, "{name}");
         }
         let taken = s
-            .take_approval(&id("r"), &id("c"), "h1", "d1", t0() + Duration::seconds(40))
-            .unwrap();
+            .take_approval(
+                &id("r"),
+                &id("c"),
+                "h1",
+                attenuo_audit::Holder::NONE,
+                "d1",
+                t0() + Duration::seconds(40),
+            )
+            .unwrap()
+            .consumed();
         assert_eq!(
             taken.map(|a| a.state),
             Some(ApprovalState::Consumed),

@@ -1550,6 +1550,7 @@ mod tests {
             decided_at: None,
             consumed_by: None,
             jkt: None,
+            x5t_s256: None,
         }
     }
 

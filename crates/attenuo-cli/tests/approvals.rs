@@ -165,7 +165,7 @@ async fn operator_lists_shows_grants_and_declines_approvals() {
         &call_hash,
         "--chain-id",
         &chain_id,
-        "--jkt",
+        "--x5t-s256",
         "none",
     ]))
     .await);
@@ -175,12 +175,13 @@ async fn operator_lists_shows_grants_and_declines_approvals() {
         "{out}"
     );
     assert!(out.contains("VALID"), "{out}");
-    // Another call, run or key binding: exit 2.
+    // Another call, run, key or certificate binding: exit 2.
     for wrong in [
         vec!["--call-hash", "00"],
         vec!["--chain-id", "other-run"],
         vec!["--lease", "other-hop"],
         vec!["--jkt", "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"],
+        vec!["--x5t-s256", "BimEMugGayniIjvMI6qVBLVq5Qj6vzQ1UIhpucMZDiI"],
     ] {
         let out = run(verify(&wrong)).await;
         assert_eq!(out.status.code(), Some(2), "{wrong:?}: {}", stdout(&out));
@@ -224,6 +225,7 @@ async fn operator_lists_shows_grants_and_declines_approvals() {
             granted_at: time::OffsetDateTime::now_utc(),
             expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
             jkt: None,
+            x5t_s256: None,
         })
         .unwrap();
     other_jwks["keys"][0]["kid"] = stranger.key_id().into();

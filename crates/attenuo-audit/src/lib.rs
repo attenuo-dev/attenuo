@@ -43,7 +43,8 @@ pub mod store;
 pub mod window;
 
 pub use approval::{
-    Approval, ApprovalLabel, ApprovalMethod, ApprovalState, Approver, MAX_PENDING_APPROVALS_PER_RUN,
+    Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
+    MAX_PENDING_APPROVALS_PER_RUN,
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{

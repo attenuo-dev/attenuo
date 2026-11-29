@@ -16,6 +16,13 @@
 //!    \--decline--> declined
 //! ```
 //!
+//! **Holder binding (ADR-0027).** An approval also keeps the holder binding the request that
+//! asked for it proved: the calling hop's DPoP key (`jkt`) or TLS client certificate
+//! (`x5t_s256`), or neither for a bearer hop or a PEP's unsigned chain. Only a request that
+//! proved the same binding can consume it ([`Holder`]), on the identical-retry path and by id
+//! alike; another request leaves it granted ([`ApprovalTake::OtherHolder`]). An approval
+//! stored before this, or asked for without a binding, can be consumed as before.
+//!
 //! Expiry is not a state: an approval whose `expires_at` has passed can no longer be granted
 //! or consumed, whatever its state says. Nor is revocation: a revoked or expired lease makes
 //! every approval bound to it unusable, because grant and consume both check the lease.
@@ -198,16 +205,89 @@ pub struct Approval {
     pub decided_at: Option<OffsetDateTime>,
     /// Id of the decision record that consumed it.
     pub consumed_by: Option<String>,
-    /// `cnf.jkt` of the calling hop's token when the request proved possession of its key
-    /// (DPoP). Copied into the approval token, which a retry must then present with a proof
-    /// by the same key.
+    /// `cnf.jkt` of the calling hop's token when the request that asked for the approval
+    /// proved possession of its key (DPoP). Only a request with a proof by the same key can
+    /// consume the approval, and the approval token carries it as `cnf.jkt`.
     pub jkt: Option<String>,
+    /// `cnf.x5t#S256` of the calling hop's token when the request that asked for the approval
+    /// showed that certificate (RFC 8705 §3). Only a request that shows the same certificate
+    /// can consume the approval, and the approval token carries it as `cnf.x5t#S256`. At most
+    /// one of `jkt` and `x5t_s256` is set.
+    pub x5t_s256: Option<String>,
 }
 
 impl Approval {
     /// `expires_at` has passed.
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         self.expires_at <= now
+    }
+
+    /// The holder binding the request that asked for the approval proved.
+    pub fn holder(&self) -> Holder<'_> {
+        Holder {
+            jkt: self.jkt.as_deref(),
+            x5t_s256: self.x5t_s256.as_deref(),
+        }
+    }
+}
+
+/// The holder binding a request proved for the token it presented: the thumbprint of the
+/// DPoP key it proved possession of (`jkt`), or of the TLS client certificate it showed
+/// (`x5t_s256`), or neither (a bearer token, a PEP's unsigned AuthZEN chain).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Holder<'a> {
+    /// `cnf.jkt` of a DPoP-bound token whose proof the request carried.
+    pub jkt: Option<&'a str>,
+    /// `cnf.x5t#S256` of a certificate-bound token whose certificate the request showed.
+    pub x5t_s256: Option<&'a str>,
+}
+
+impl Holder<'_> {
+    /// No binding proved.
+    pub const NONE: Holder<'static> = Holder {
+        jkt: None,
+        x5t_s256: None,
+    };
+
+    /// Did a request that proved `self` prove every binding `approval` was asked for with?
+    /// An approval asked for without one is satisfied by any request. Thumbprints are
+    /// compared in constant time.
+    pub fn satisfies(&self, approval: &Approval) -> bool {
+        let one = |wanted: Option<&str>, proved: Option<&str>| match wanted {
+            None => true,
+            Some(w) => {
+                proved.is_some_and(|p| attenuo_token::constant_time_eq(w.as_bytes(), p.as_bytes()))
+            }
+        };
+        // Both are checked, so a row with both set (never written) needs both: fail closed.
+        let key = one(approval.jkt.as_deref(), self.jkt);
+        let cert = one(approval.x5t_s256.as_deref(), self.x5t_s256);
+        key && cert
+    }
+}
+
+/// What taking an approval for a call found ([`crate::ApprovalStore::take_approval`],
+/// [`crate::ApprovalStore::take_approval_by_id`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalTake {
+    /// A usable approval the request's holder binding satisfies, now consumed.
+    Consumed(Box<Approval>),
+    /// No usable approval for this call (none granted, expired, another call or hop, a dead
+    /// lease).
+    Nothing,
+    /// A usable approval exists (the one with this id, the oldest when several) but it was
+    /// asked for with a holder binding the request did not prove. Nothing was consumed: the
+    /// approval stays granted for its holder.
+    OtherHolder(String),
+}
+
+impl ApprovalTake {
+    /// The consumed approval, if one was.
+    pub fn consumed(self) -> Option<Approval> {
+        match self {
+            ApprovalTake::Consumed(a) => Some(*a),
+            ApprovalTake::Nothing | ApprovalTake::OtherHolder(_) => None,
+        }
     }
 }
 
@@ -288,13 +368,34 @@ pub(crate) mod rules {
             && lease.is_some_and(|r| r.revoked_at.is_none())
     }
 
-    /// Is `a` a pending, unexpired approval for this call of this hop (one a repeated gated
-    /// call should reuse instead of creating another)?
+    /// Is `a` a pending, unexpired approval for this call of this hop, asked for with the same
+    /// holder binding (one a repeated gated call should reuse instead of creating another)?
+    /// A gated call with another binding gets an approval of its own, which only it can use.
     pub(crate) fn reusable(a: &Approval, new: &Approval, now: OffsetDateTime) -> bool {
         a.state == ApprovalState::Pending
             && a.chain_id == new.chain_id
             && a.lease == new.lease
             && a.call_hash == new.call_hash
+            && a.jkt == new.jkt
+            && a.x5t_s256 == new.x5t_s256
             && !a.is_expired(now)
+    }
+
+    /// Take one of `candidates` (each [`usable`] for the call) for a request that proved
+    /// `holder`: the oldest one it satisfies, else [`ApprovalTake::OtherHolder`] naming the
+    /// oldest candidate, else [`ApprovalTake::Nothing`]. Returns the index to consume.
+    pub(crate) fn pick<'a>(
+        candidates: impl IntoIterator<Item = (usize, &'a Approval)>,
+        holder: Holder<'_>,
+    ) -> Result<usize, ApprovalTake> {
+        let mut all: Vec<(usize, &Approval)> = candidates.into_iter().collect();
+        all.sort_by_key(|(_, a)| a.created_at);
+        if let Some((i, _)) = all.iter().find(|(_, a)| holder.satisfies(a)) {
+            return Ok(*i);
+        }
+        Err(match all.first() {
+            Some((_, a)) => ApprovalTake::OtherHolder(a.id.clone()),
+            None => ApprovalTake::Nothing,
+        })
     }
 }

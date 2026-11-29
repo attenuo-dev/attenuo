@@ -179,7 +179,7 @@ Anchors, and the checkpoint at the newest boundary, are never pruned. A key that
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `allow_unsigned_chain` | `false` | Accept `subject.properties.chain` without a bearer token from an authenticated `[[peps]]` entry. Every hop must match what the server issued. |
+| `allow_unsigned_chain` | `false` | Accept `subject.properties.chain` without a bearer token from an authenticated `[[peps]]` entry. Every hop must match what the server issued. Such a PEP is trusted for the decisions of every issued chain. It proves no DPoP key or TLS client certificate, so it cannot consume an approval that a DPoP-bound or certificate-bound hop asked for (`approval_invalid`; [ADR-0027](../decisions/0027-approval-holder-binding.md)). |
 | `max_batch` | 64 | Most evaluations one `POST /access/v1/evaluations` may carry. More is refused with 400 `batch_too_large` before anything is decided or audited. Also the most candidate tools one page of `POST /access/v1/search/action` evaluates, and that page's default size. Must be at least 1. |
 | `diagnostics` | `"peps"` | Who gets `context.diagnostics` (the effective capabilities a call fell outside, lease ids, Cedar errors): `"peps"` only callers that authenticated as a `[[peps]]` entry (with a bearer token, by `pep_id` and `pep_secret` in the body), `"always"` every caller, `"never"` nobody. Others get an empty list; `reason`, `policy_ids` and `decision_id` are always returned. |
 

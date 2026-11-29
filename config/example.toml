@@ -418,7 +418,9 @@ attributes = { mfa = false }
 # POST /access/v1/evaluation requires `Authorization: Bearer <attenuo token>` by default.
 # Set to true to also accept a chain in subject.properties.chain without the token, from a
 # PEP listed in [[peps]] (HTTP Basic, or pep_id/pep_secret in the body). Each hop of such a
-# chain must match what this server issued for its lease, or the request gets 403.
+# chain must match what this server issued for its lease, or the request gets 403. Such a PEP
+# is trusted for every issued chain's decisions, but cannot consume an approval that a DPoP- or
+# certificate-bound hop asked for (ADR-0027).
 allow_unsigned_chain = false
 # Most evaluations one POST /access/v1/evaluations may carry. Larger requests get 400
 # batch_too_large before anything is decided or audited.

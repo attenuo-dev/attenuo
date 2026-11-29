@@ -117,6 +117,7 @@ fn approval(n: u32) -> Approval {
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
     }
 }
 

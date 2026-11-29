@@ -26,7 +26,7 @@ use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::{Charge, LeaseId, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{Approval, ApprovalState, Approver};
+use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{
@@ -431,40 +431,49 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<Approval, AuditError>;
 
     /// Find a granted, unexpired approval for `call_hash` made by the hop holding `lease` in
-    /// the run `chain_id`, and mark it consumed by `decision_id`, in one transaction, so two
-    /// concurrent retries cannot both use it. The lease must be live. `None` when there is
-    /// none.
+    /// the run `chain_id` whose holder binding the request's `holder` satisfies
+    /// ([`Holder::satisfies`]), and mark it consumed by `decision_id`, in one transaction, so
+    /// two concurrent retries cannot both use it. The lease must be live.
+    /// [`ApprovalTake::Nothing`] when there is no such approval for the call;
+    /// [`ApprovalTake::OtherHolder`] when there is one but it was asked for with a binding
+    /// `holder` lacks, and then nothing is consumed (ADR-0027).
     ///
     /// # Errors
     ///
-    /// Only a store fault (see [`LeaseStore`]): a dead lease or no usable approval is `Ok(None)`.
+    /// Only a store fault (see [`LeaseStore`]): a dead lease or no usable approval is
+    /// `Ok(ApprovalTake::Nothing)`.
     fn take_approval(
         &self,
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError>;
+    ) -> Result<ApprovalTake, AuditError>;
 
     /// [`take_approval`](Self::take_approval) for one approval named by `id` (the `jti` of a
     /// presented approval token): mark it consumed by `decision_id` only if it is granted,
-    /// unexpired, of the run `chain_id`, of the hop holding `lease` (which must be live) and
-    /// for `call_hash`, in one transaction. `None` otherwise (unknown, pending, declined,
-    /// already consumed, expired, another call or hop, or a dead lease).
+    /// unexpired, of the run `chain_id`, of the hop holding `lease` (which must be live), for
+    /// `call_hash`, and `holder` satisfies its holder binding, in one transaction.
+    /// [`ApprovalTake::OtherHolder`] when only the holder binding is missing (nothing is
+    /// consumed); [`ApprovalTake::Nothing`] otherwise (unknown, pending, declined, already
+    /// consumed, expired, another call or hop, or a dead lease).
     ///
     /// # Errors
     ///
-    /// Only a store fault (see [`LeaseStore`]): every refusal listed above is `Ok(None)`.
+    /// Only a store fault (see [`LeaseStore`]): every refusal listed above is an `Ok`.
+    #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
         &self,
         id: &str,
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError>;
+    ) -> Result<ApprovalTake, AuditError>;
 
     /// Undo [`take_approval`](Self::take_approval) (or
     /// [`take_approval_by_id`](Self::take_approval_by_id)) for a decision that did not go through

@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use attenuo_audit::{
-    Approval, ApprovalLabel, ApprovalState, AuditSink, ChargeOutcome, LeaseStore, RunLabel,
+    Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChargeOutcome, Holder,
+    LeaseStore, RunLabel,
 };
 use attenuo_core::fingerprint::{fingerprints, pinned_arguments, Fingerprint};
 use attenuo_core::limits::{
@@ -558,11 +559,16 @@ impl Pipeline {
                 label_sources = run.sources;
                 // Leases are live, so a granted approval for this exact call may be used: the
                 // one a presented token names, or else the one the identical retry finds.
+                // Only by a request that proved the holder binding the approval was asked for
+                // with (ADR-0027).
+                let holder = holder_of(ctx);
                 let took = match ctx.approval_token.as_deref() {
                     Some(token) => self
-                        .take_presented(chain, call, token, ctx.jkt.as_deref(), decision_id, now)
+                        .take_presented(chain, call, token, holder, decision_id, now)
                         .map(Some),
-                    None => Ok(self.take_approval(chain, call, decision_id, now, &mut diagnostics)),
+                    None => {
+                        self.take_approval(chain, call, holder, decision_id, now, &mut diagnostics)
+                    }
                 };
                 match took {
                     Err(detail) => {
@@ -779,7 +785,7 @@ impl Pipeline {
                         self.request_approval(
                             chain,
                             call,
-                            ctx.jkt.as_deref(),
+                            holder_of(ctx),
                             decision_id,
                             &policy_ids,
                             &record_labels,
@@ -836,30 +842,39 @@ impl Pipeline {
         }
     }
 
-    /// Take a granted approval for `call` by the last hop of `chain` (ADR-0009), marking it
-    /// consumed by `decision_id`. A store error means no approval (fail closed) and a
-    /// diagnostic.
+    /// Take a granted approval for `call` by the last hop of `chain` (ADR-0009) that `holder`
+    /// satisfies (ADR-0027), marking it consumed by `decision_id`. A store error means no
+    /// approval (fail closed) and a diagnostic. `Err` (the decision is then
+    /// `approval_invalid`) when the call has a granted approval that was asked for with a
+    /// holder binding this request did not prove: it is left granted for its holder, and the
+    /// call is not gated again, so no second approval is asked for.
     fn take_approval(
         &self,
         chain: &DelegationChain,
         call: &ToolCall,
+        holder: Holder<'_>,
         decision_id: Uuid,
         now: OffsetDateTime,
         diagnostics: &mut Vec<String>,
-    ) -> Option<Approval> {
-        let (chain_id, hop) = (chain_id_of(chain)?, chain.hops.last()?);
+    ) -> Result<Option<Approval>, String> {
+        let (Some(chain_id), Some(hop)) = (chain_id_of(chain), chain.hops.last()) else {
+            return Ok(None);
+        };
         match self.leases.take_approval(
             &LeaseId::new(chain_id),
             &hop.lease,
             &call.call_hash(),
+            holder,
             &decision_id.to_string(),
             now,
         ) {
-            Ok(a) => a,
+            Ok(ApprovalTake::Consumed(a)) => Ok(Some(*a)),
+            Ok(ApprovalTake::Nothing) => Ok(None),
+            Ok(ApprovalTake::OtherHolder(id)) => Err(other_holder(&id)),
             Err(e) => {
                 tracing::error!(error = %e, "approval store unreadable; deciding without approval");
                 diagnostics.push(format!("approval store unreadable: {e}"));
-                None
+                Ok(None)
             }
         }
     }
@@ -872,7 +887,7 @@ impl Pipeline {
         chain: &DelegationChain,
         call: &ToolCall,
         token: &str,
-        jkt: Option<&str>,
+        holder: Holder<'_>,
         decision_id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Approval, String> {
@@ -889,7 +904,12 @@ impl Pipeline {
         };
         let call_hash = call.call_hash();
         claims
-            .check_binding(&chain_id, &hop.lease.0, &call_hash, jkt)
+            .check_binding(
+                &chain_id,
+                &hop.lease.0,
+                &call_hash,
+                proved_cnf(holder).as_ref(),
+            )
             .map_err(|e| e.to_string())?;
         let chain_id = LeaseId::new(chain_id);
         match self.leases.take_approval_by_id(
@@ -897,11 +917,13 @@ impl Pipeline {
             &chain_id,
             &hop.lease,
             &call_hash,
+            holder,
             &decision_id.to_string(),
             now,
         ) {
-            Ok(Some(a)) => Ok(a),
-            Ok(None) => {
+            Ok(ApprovalTake::Consumed(a)) => Ok(*a),
+            Ok(ApprovalTake::OtherHolder(id)) => Err(other_holder(&id)),
+            Ok(ApprovalTake::Nothing) => {
                 let state = match self.leases.approval(&claims.jti) {
                     Ok(Some(a)) if a.is_expired(now) => {
                         self.metrics.approval_expired();
@@ -1100,7 +1122,7 @@ impl Pipeline {
         &self,
         chain: &DelegationChain,
         call: &ToolCall,
-        jkt: Option<&str>,
+        holder: Holder<'_>,
         decision_id: Uuid,
         policy_ids: &[String],
         record_labels: &RecordLabels,
@@ -1129,7 +1151,8 @@ impl Pipeline {
             approver: None,
             decided_at: None,
             consumed_by: None,
-            jkt: jkt.map(str::to_owned),
+            jkt: holder.jkt.map(str::to_owned),
+            x5t_s256: holder.x5t_s256.map(str::to_owned),
         };
         let (stored, created) = match self.leases.create_approval(&wanted) {
             Ok(v) => v,
@@ -1567,6 +1590,33 @@ impl Pipeline {
 /// Run a blocking pipeline step on tokio's blocking pool, so lease lookups and the audit append
 /// (SQLite) never occupy an async worker. Appends from concurrent callers serialize on the
 /// audit store's lock, so the hash chain stays linear.
+/// The holder binding `ctx` says the request proved (ADR-0027).
+fn holder_of(ctx: &CallContext) -> Holder<'_> {
+    Holder {
+        jkt: ctx.jkt.as_deref(),
+        x5t_s256: ctx.x5t_s256.as_deref(),
+    }
+}
+
+/// The `cnf` an approval token presented with a request that proved `holder` must carry:
+/// the key or certificate thumbprint, `None` for a request that proved neither.
+fn proved_cnf(holder: Holder<'_>) -> Option<attenuo_token::Confirmation> {
+    match (holder.jkt, holder.x5t_s256) {
+        (Some(k), _) => Some(attenuo_token::Confirmation::jkt(k)),
+        (None, Some(t)) => Some(attenuo_token::Confirmation::x5t_s256(t)),
+        (None, None) => None,
+    }
+}
+
+/// The diagnostic of a call that found a granted approval asked for with a holder binding it
+/// did not prove: the approval is left for its holder.
+fn other_holder(id: &str) -> String {
+    format!(
+        "approval `{id}` was asked for with a DPoP key or TLS client certificate this request \
+         did not prove; it stays granted for the request that holds it"
+    )
+}
+
 /// For a tool that keeps run usage (one the catalog marks destructive, design section 3.5, or
 /// gives an `outbound` input, read-side exfiltration design option d): the inputs its catalog
 /// entry names as `amount`, `destination` and `outbound`. `None` for any other tool, and for

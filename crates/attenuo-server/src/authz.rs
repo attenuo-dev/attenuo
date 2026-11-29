@@ -30,13 +30,17 @@
 //!    unreadable index, or arguments that carry more than [`MAX_ARG_PROBES`] fingerprints in
 //!    all (then nothing is looked up), makes every unpinned argument untrusted (SR-91).
 //! 3. **Approval.** A granted, unexpired approval for this call (same run, same calling hop's
-//!    lease, same call hash) is taken from the lease store and marked consumed
-//!    (`ApprovalStore::take_approval`); Cedar then sees `context.approval.present` and `by`.
+//!    lease, same call hash) whose holder binding the request proves (the DPoP key or TLS
+//!    client certificate of the request that asked for it, if any; ADR-0027) is taken from the
+//!    lease store and marked consumed (`ApprovalStore::take_approval`); Cedar then sees
+//!    `context.approval.present` and `by`. A granted one the request does not prove the
+//!    binding of denies the call with `approval_invalid` and stays granted.
 //!    When the call presents a signed approval token ([`CallContext::approval_token`]), that
 //!    token decides instead: its signature, `typ` and `exp` must verify under the issuer key,
-//!    its `chain_id`, `lease`, `ch` and `cnf.jkt` must be the call's run, the calling hop's
-//!    lease, the call hash and the hop's key binding, and the approval it names (`jti`) is
-//!    taken by id (`ApprovalStore::take_approval_by_id`). A token that fails any of this, or
+//!    its `chain_id`, `lease`, `ch` and `cnf` (`jkt` or `x5t#S256`) must be the call's run, the
+//!    calling hop's lease, the call hash and the hop's proved binding, and the approval it
+//!    names (`jti`) is taken by id (`ApprovalStore::take_approval_by_id`), which checks the
+//!    approval's binding again. A token that fails any of this, or
 //!    names an approval that is consumed, declined, expired or bound to a dead lease, denies
 //!    the call with `approval_invalid` before the policy runs.
 //! 4. **Policy.** `PolicyEngine::authorize_labelled`: the capability stage (including the

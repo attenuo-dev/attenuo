@@ -1130,9 +1130,13 @@ pub(crate) struct ApprovalVerifyArgs {
     /// The call hash (`ch`): SHA-256 of the canonical `{server, tool, arguments}`.
     #[arg(long)]
     pub call_hash: Option<String>,
-    /// The calling hop's key thumbprint (`cnf.jkt`); `none` for a bearer hop.
-    #[arg(long)]
+    /// The calling hop's key thumbprint (`cnf.jkt`); `none` for a hop that proved no binding.
+    #[arg(long, conflicts_with = "x5t_s256")]
     pub jkt: Option<String>,
+    /// The calling hop's TLS client certificate thumbprint (`cnf.x5t#S256`); `none` for a
+    /// hop that proved no binding.
+    #[arg(long = "x5t-s256", value_name = "X5T")]
+    pub x5t_s256: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2432,7 +2436,19 @@ mod tests {
         assert_eq!(v.jwks.as_deref(), Some("j.json"));
         assert_eq!(v.call_hash.as_deref(), Some("ab"));
         assert_eq!(v.jkt.as_deref(), Some("none"));
+        assert!(v.x5t_s256.is_none());
         assert!(parse(&["approval", "verify"]).is_err());
+        assert!(parse(&["approval", "verify", "a.b.c", "--x5t-s256", "abc"]).is_ok());
+        assert!(parse(&[
+            "approval",
+            "verify",
+            "a.b.c",
+            "--jkt",
+            "a",
+            "--x5t-s256",
+            "b"
+        ])
+        .is_err());
     }
 
     #[test]

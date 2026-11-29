@@ -168,22 +168,25 @@ impl ApprovalStore for Rendezvous {
         c: &LeaseId,
         l: &LeaseId,
         h: &str,
+        who: attenuo_audit::Holder<'_>,
         d: &str,
         n: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
-        self.inner.take_approval(c, l, h, d, n)
+    ) -> Result<attenuo_audit::ApprovalTake, AuditError> {
+        self.inner.take_approval(c, l, h, who, d, n)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
         &self,
         id: &str,
         c: &LeaseId,
         l: &LeaseId,
         h: &str,
+        who: attenuo_audit::Holder<'_>,
         d: &str,
         n: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
-        self.inner.take_approval_by_id(id, c, l, h, d, n)
+    ) -> Result<attenuo_audit::ApprovalTake, AuditError> {
+        self.inner.take_approval_by_id(id, c, l, h, who, d, n)
     }
 
     fn restore_approval(&self, id: &str, d: &str) -> Result<(), AuditError> {

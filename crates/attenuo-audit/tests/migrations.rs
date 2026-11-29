@@ -258,6 +258,7 @@ fn approval(n: u32) -> Approval {
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
     }
 }
 
@@ -584,6 +585,12 @@ fn without_subject_issuer(conn: &Connection) {
         .unwrap();
 }
 
+/// Take `approvals` back to its shape before migration 6: no `x5t_s256` column.
+fn without_approval_certificate(conn: &Connection) {
+    conn.execute_batch("ALTER TABLE approvals DROP COLUMN x5t_s256;")
+        .unwrap();
+}
+
 /// `(position, id)` of every approval in the file, in table order, with the position read
 /// from `column` (`rowid` in a version 1 file, `position` after migration 2).
 fn approval_rowids(path: &Path, column: &str) -> Vec<(i64, String)> {
@@ -731,13 +738,14 @@ fn a_version_2_file_gains_the_replay_table() {
     }
     {
         // Version 2 is the current schema without migration 3's table and index, without
-        // migration 4's column and without migration 5's table.
+        // migration 4's column, without migration 5's table and without migration 6's column.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE used_credentials; DROP TABLE audit_anchors; PRAGMA user_version = 2;",
         )
         .unwrap();
         without_subject_issuer(&conn);
+        without_approval_certificate(&conn);
     }
     assert!(!objects(&path)
         .iter()
@@ -813,10 +821,11 @@ fn a_version_3_file_gains_the_subject_issuer() {
         store.record_subject(&id("l2"), "alice").unwrap();
     }
     {
-        // Version 3 is the current schema without migration 4's column and migration 5's
-        // table.
+        // Version 3 is the current schema without migration 4's column, migration 5's
+        // table and migration 6's column.
         let conn = Connection::open(&path).unwrap();
         without_subject_issuer(&conn);
+        without_approval_certificate(&conn);
         conn.execute_batch("DROP TABLE audit_anchors;").unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
     }
@@ -905,10 +914,12 @@ fn a_version_4_file_gains_the_anchor_table() {
         write_leases(&store);
     }
     {
-        // Version 4 is the current schema without migration 5's table.
+        // Version 4 is the current schema without migration 5's table and migration 6's
+        // column.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE audit_anchors; PRAGMA user_version = 4;")
             .unwrap();
+        without_approval_certificate(&conn);
     }
     assert!(!objects(&path).iter().any(|o| o == "audit_anchors"));
     let rows = dump(&path);
@@ -926,7 +937,11 @@ fn a_version_4_file_gains_the_anchor_table() {
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     for (table, content) in &rows {
-        assert_eq!(&after[table], content, "{table} is untouched");
+        assert_eq!(
+            &kept_columns(&after[table], content),
+            content,
+            "{table} is untouched"
+        );
     }
     assert_eq!(after["audit_anchors"].1, Vec::<String>::new());
     assert_eq!(head(&path), head_before);
@@ -938,6 +953,136 @@ fn a_version_4_file_gains_the_anchor_table() {
     assert_eq!(log.pruned_through().unwrap(), None);
     assert_eq!(log.first_retained_seq().unwrap(), 1);
     assert!(log.anchors_before(u64::MAX, 10).unwrap().is_empty());
+}
+
+/// Migration 6 on a version 5 file with a pending and a granted approval: every row is kept,
+/// `approvals` gains `x5t_s256` (the shape of a new file) as NULL on both, so neither is bound
+/// to a certificate: the granted one is consumed by a retry that proves nothing, as before the
+/// upgrade, and the pending one can still be decided. An approval asked for after the upgrade
+/// with a certificate keeps it and is refused to a retry without it (ADR-0027).
+#[test]
+fn a_version_5_file_gains_the_approval_certificate() {
+    use attenuo_audit::{ApprovalMethod, ApprovalTake, Approver, Holder};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 10);
+    let operator = Approver {
+        subject: "urn:attenuo:admin".into(),
+        method: ApprovalMethod::AdminToken,
+    };
+    let mut granted = approval(2);
+    granted.call_hash = "h2".into();
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+        store.create_approval(&granted).unwrap();
+        store
+            .decide_approval(&granted.id, true, &operator, t0())
+            .unwrap();
+    }
+    {
+        // Version 5 is the current schema without migration 6's column.
+        let conn = Connection::open(&path).unwrap();
+        without_approval_certificate(&conn);
+        conn.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let rows = dump(&path);
+    assert_eq!(rows["approvals"].1.len(), 2);
+    assert!(!rows["approvals"].0.iter().any(|c| c == "x5t_s256"));
+    let head_before = head(&path);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
+    assert_eq!(store.schema().migrated_from, Some(5));
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, None);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+    assert_eq!(objects(&path), current_objects());
+    {
+        let fresh = dir.path().join("fresh.sqlite");
+        drop(SqliteLeaseStore::open(&fresh).unwrap());
+        let table = |p: &Path| {
+            master(p)
+                .into_iter()
+                .find(|(_, name, _)| name == "approvals")
+                .unwrap()
+        };
+        assert_eq!(table(&path), table(&fresh), "the column of a new file");
+    }
+
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    for (table, content) in &rows {
+        assert_eq!(
+            &kept_columns(&after[table], content),
+            content,
+            "{table} is untouched"
+        );
+    }
+    assert_eq!(after["approvals"].0.last().unwrap(), "x5t_s256");
+    assert!(after["approvals"].1.iter().all(|r| r.ends_with("|NULL")));
+    assert_eq!(head(&path), head_before);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+
+    // Both read back with no binding.
+    let pending = store.approval(&approval(1).id).unwrap().unwrap();
+    assert_eq!(pending, approval(1));
+    assert_eq!(pending.x5t_s256, None);
+    let now = t0() + Duration::seconds(5);
+    // The granted one is consumed by an unproven retry, as before the upgrade.
+    let used = store
+        .take_approval(&id("l1"), &id("l2"), "h2", Holder::NONE, "d1", now)
+        .unwrap()
+        .consumed()
+        .unwrap();
+    assert_eq!(used.id, granted.id);
+    // The pending one can still be granted and is consumed the same way.
+    store
+        .decide_approval(&pending.id, true, &operator, now)
+        .unwrap();
+    assert!(store
+        .take_approval(&id("l1"), &id("l2"), "h1", Holder::NONE, "d2", now)
+        .unwrap()
+        .consumed()
+        .is_some());
+
+    // An approval asked for with a certificate after the upgrade keeps it.
+    let mut bound = approval(3);
+    bound.call_hash = "h3".into();
+    bound.x5t_s256 = Some("cert-a".into());
+    store.create_approval(&bound).unwrap();
+    store
+        .decide_approval(&bound.id, true, &operator, now)
+        .unwrap();
+    drop((log, store));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, None);
+    assert_eq!(
+        store
+            .approval(&bound.id)
+            .unwrap()
+            .unwrap()
+            .x5t_s256
+            .as_deref(),
+        Some("cert-a")
+    );
+    assert_eq!(
+        store
+            .take_approval(&id("l1"), &id("l2"), "h3", Holder::NONE, "d3", now)
+            .unwrap(),
+        ApprovalTake::OtherHolder(bound.id.clone())
+    );
+    let holder = Holder {
+        jkt: None,
+        x5t_s256: Some("cert-a"),
+    };
+    assert!(store
+        .take_approval(&id("l1"), &id("l2"), "h3", holder, "d3", now)
+        .unwrap()
+        .consumed()
+        .is_some());
 }
 
 /// The tables as of commit 3593549 (`kind` and `chain_id` on records, before the record-id
@@ -1172,8 +1317,8 @@ fn a_lease_file_from_before_the_approval_columns_is_adopted() {
     assert_rows_kept(&rows, &after);
     let approval_cols = &after["approvals"].0;
     assert_eq!(
-        &approval_cols[approval_cols.len() - 3..],
-        ["jkt", "untrusted_args", "position"]
+        &approval_cols[approval_cols.len() - 4..],
+        ["jkt", "untrusted_args", "position", "x5t_s256"]
     );
     assert_eq!(objects(&path), current_objects());
     assert_eq!(

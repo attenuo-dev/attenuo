@@ -1426,6 +1426,7 @@ async fn approval_token_for_a_declined_approval_is_refused() {
             granted_at: now,
             expires_at: now + time::Duration::seconds(60),
             jkt: None,
+            x5t_s256: None,
         })
         .unwrap();
     let v = h
@@ -1511,6 +1512,7 @@ async fn approval_token_of_a_dpop_bound_hop_is_bound_to_its_key() {
                 granted_at: now,
                 expires_at: now + time::Duration::seconds(60),
                 jkt,
+                x5t_s256: None,
             })
             .unwrap()
     };

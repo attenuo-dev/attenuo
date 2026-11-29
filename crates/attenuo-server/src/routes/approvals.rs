@@ -22,7 +22,8 @@
 //! `typ: attenuo-approval+jwt`, signed with the issuer key that signs delegation tokens (same
 //! `kid`, same JWKS), whose claims (`iss`, `aud`, `sub` = the approver, `by`, `chain_id`,
 //! `lease`, `ch` = the call hash, `iat` = when it was granted, `exp` = `expires_at`, `jti` =
-//! the approval id, and `cnf.jkt` when the calling hop's token is DPoP-bound) all come from
+//! the approval id, and `cnf.jkt` or `cnf.x5t#S256` when the request that asked for it proved
+//! the calling hop's DPoP key or TLS client certificate, ADR-0027) all come from
 //! the stored approval, so every answer carries the same token
 //! ([`attenuo_token::approval`]). The agent may retry with it in
 //! `params._meta["dev.attenuo/approval"]` (AuthZEN: `context.approval_token`) instead of
@@ -160,6 +161,7 @@ pub fn approval_token(
         granted_at: a.decided_at.unwrap_or(a.created_at),
         expires_at: a.expires_at,
         jkt: a.jkt.as_deref(),
+        x5t_s256: a.x5t_s256.as_deref(),
     };
     match issuer.issue_approval(&grant) {
         Ok(t) => Some(t),
