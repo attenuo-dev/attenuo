@@ -305,6 +305,34 @@ mod tests {
         assert!(run(&with_x5c(&jwk, json!([RSA_CERT]))).unwrap().is_some());
     }
 
+    /// The P-256 key set the recipe in the identity providers guide makes with `openssl`
+    /// registers its certificate, and the certificate is usable as a client certificate.
+    #[test]
+    fn the_guide_recipe_makes_a_set_that_registers_its_certificate() {
+        let jwk = json!({"kty": "EC", "crv": "P-256",
+            "x": "0fb4LqbpO1MhelZfbL_94_NJCO9tyO5QDBidgWK-FT0",
+            "y": "z_Ri5OV--XF6Y8JHMJ6INKWe9UPqqVINEZ1sTpWoABM",
+            "kid": "planner-cert-1", "use": "sig", "alg": "ES256"});
+        let x = run(&with_x5c(&jwk, json!([P256_CERT]))).unwrap().unwrap();
+        let cert =
+            ClientCertificate::new(CertificateDer::from(STANDARD.decode(P256_CERT).unwrap()));
+        assert!(x.is(&cert));
+        let at = time::macros::datetime!(2027-01-01 0:00 UTC);
+        assert!(cert.check_usable(at).is_ok());
+    }
+
+    /// A P-256 self-signed client certificate made by the guide's `openssl req -x509` line
+    /// (with `-days 3650`), base64.
+    const P256_CERT: &str = concat!(
+        "MIIBijCCATGgAwIBAgIUequ70Pxcz3FA6tTWgU/cJv9+KJkwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwH",
+        "cGxhbm5lcjAeFw0yNjExMjkwOTE3NDFaFw0zNjExMjYwOTE3NDFaMBIxEDAOBgNVBAMMB3BsYW5uZXIw",
+        "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATR9vgupuk7UyF6Vl9sv/3j80kI723I7lAMGJ2BYr4VPc/0",
+        "YuTlfvlxemPCRzCeiDSlnvVD6qlSDRGdbE6VqAATo2UwYzAdBgNVHQ4EFgQUWzwoIc5YAovKk5ED+JCr",
+        "UBNyRr8wHwYDVR0jBBgwFoAUWzwoIc5YAovKk5ED+JCrUBNyRr8wDAYDVR0TAQH/BAIwADATBgNVHSUE",
+        "DDAKBggrBgEFBQcDAjAKBggqhkjOPQQDAgNHADBEAiBhk8Gn4w5qrFBoSVyOA1aVggK74jCoA+8kypIB",
+        "bopaOQIgXz0k2+LdnP5ZAED+0mJ12DLSFIoqRNf8OZ107wl3WL0=",
+    );
+
     /// The modulus and exponent of an RSA `SubjectPublicKeyInfo`.
     fn rsa_members(spki: &[u8]) -> (&[u8], &[u8]) {
         let (spki, _) = expect(spki, SEQUENCE).unwrap();
