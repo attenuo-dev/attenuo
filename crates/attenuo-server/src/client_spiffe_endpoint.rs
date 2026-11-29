@@ -149,6 +149,9 @@ pub(crate) struct Endpoint {
     pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set when an agents reload replaced the source: it writes the state file no more.
     retired: AtomicBool,
+    /// Set when the state file was [`StateRead::Stale`] at load: it is set aside when the
+    /// source goes in force ([`Endpoint::set_aside_stale_state`]).
+    stale: AtomicBool,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -196,6 +199,7 @@ impl Endpoint {
                 settings.state_path.display().to_string()
             )
         })?;
+        let mut stale = false;
         let (roots, from, persisted) = match state {
             StateRead::Held { parsed, roots } => {
                 let mark = (roots.sha256().to_owned(), parsed.sequence);
@@ -208,24 +212,25 @@ impl Endpoint {
                     bootstrap_path = %settings.bootstrap_path.display(),
                     bootstrap_sha256 = %bootstrap_sha256,
                     "SPIFFE state file not used: {why}. The bundle of the bootstrap file is \
-                     held for the https_spiffe bundle endpoint, not the state file's, and the \
-                     next good fetch replaces the state file"
+                     held for the https_spiffe bundle endpoint, not the state file's. The \
+                     state file is set aside (renamed to <name>.stale) when the source goes in \
+                     force, so that it cannot be used again"
                 );
+                stale = true;
                 (bootstrap, TrustFrom::Bootstrap, None)
             }
             StateRead::Missing => (bootstrap, TrustFrom::Bootstrap, None),
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::MetadataExt;
             if let Ok(meta) = std::fs::metadata(parent_dir(settings.state_path)) {
-                if meta.permissions().mode() & 0o022 != 0 {
+                let euid = rustix::process::geteuid().as_raw();
+                if let Some(why) = state_dir_warning(meta.uid(), euid, meta.mode()) {
                     tracing::warn!(
                         trust_domain,
                         state_path = %settings.state_path.display(),
-                        "the directory of tls_client_spiffe_bundle_state_path is writable by its \
-                         group or by others: they can remove or replace the state file, and so \
-                         make the server hold the bootstrap bundle or refuse to start. Give the \
+                        "the directory of tls_client_spiffe_bundle_state_path {why}. Give the \
                          directory to the server's user alone (mode 0700)"
                     );
                 }
@@ -245,7 +250,9 @@ impl Endpoint {
                 endpoint_trust = from.label(),
                 "no root of the SPIFFE bundle held for the https_spiffe bundle endpoint is \
                  within its dates: no fetch can succeed. Put the trust domain's current bundle \
-                 in tls_client_spiffe_bundle_bootstrap_path, remove the state file, and reload"
+                 in tls_client_spiffe_bundle_bootstrap_path, remove the state file, and reload \
+                 (a new bootstrap file wins over the state file in any case, and the server sets \
+                 the old state file aside)"
             );
         }
         let state_key = canonical(settings.state_path);
@@ -259,7 +266,45 @@ impl Endpoint {
             trust: Arc::new(Trust::new(roots, from)),
             persisted: Mutex::new(persisted),
             retired: AtomicBool::new(false),
+            stale: AtomicBool::new(stale),
         })
+    }
+
+    /// When the state file was stale at load: rename it to `<name>.stale` in its directory
+    /// (replacing an older one), so that a later config with the old bootstrap file, or the
+    /// old settings, can never make it the bundle held again. Called when the source goes in
+    /// force (at start, and by an agents reload right before the swap), not when a list is
+    /// only checked. Under the state file's writers' lock, and only while the file is still
+    /// stale for this source (`key`, `trust_domain`): a file a new fetch wrote is kept. Best
+    /// effort: a failure is a warn line.
+    pub(crate) fn set_aside_stale_state(&self, key: &str, trust_domain: &str) {
+        if !self.stale.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let (path, key, td, id, boot) = (
+            self.state_path.clone(),
+            key.to_owned(),
+            trust_domain.to_owned(),
+            self.id.clone(),
+            self.bootstrap_sha256.clone(),
+        );
+        let run = move || set_aside(&path, &key, &td, &id, &boot);
+        match self.write_lock.clone().try_lock_owned() {
+            Ok(guard) => {
+                run();
+                drop(guard);
+            }
+            Err(_) => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let lock = self.write_lock.clone();
+                    handle.spawn(async move {
+                        let _writer = lock.lock().await;
+                        run();
+                    });
+                }
+                Err(_) => run(),
+            },
+        }
     }
 
     /// The settings that must be equal for a reload to keep a source's bundle.
@@ -275,6 +320,67 @@ impl Endpoint {
     pub(crate) fn retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }
+}
+
+/// Rename the state file `path` to `<name>.stale` when it is still stale for the source of
+/// `key`, `trust_domain`, `endpoint_id` and `bootstrap_sha256`.
+fn set_aside(
+    path: &Path,
+    key: &str,
+    trust_domain: &str,
+    endpoint_id: &str,
+    bootstrap_sha256: &str,
+) {
+    if !matches!(
+        read_state(path, key, trust_domain, endpoint_id, bootstrap_sha256),
+        Ok(StateRead::Stale(_))
+    ) {
+        return;
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".stale");
+    let aside = PathBuf::from(aside);
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::info!(
+            trust_domain,
+            state_path = %path.display(),
+            set_aside_as = %aside.display(),
+            "SPIFFE state file not used, set aside: it can no longer be the bundle held"
+        ),
+        Err(e) => tracing::warn!(
+            trust_domain,
+            state_path = %path.display(),
+            error = %e,
+            "SPIFFE state file not used, and it could not be set aside: remove it, or a later \
+             config with the bootstrap file it was written with makes it the bundle held again"
+        ),
+    }
+}
+
+/// Why the directory of the state file should be warned of, from its owner `uid` and `mode`
+/// and the server's `euid`: someone other than the server's user can change what is in it.
+pub(crate) fn state_dir_warning(uid: u32, euid: u32, mode: u32) -> Option<&'static str> {
+    if uid != euid {
+        return Some(
+            "is not owned by the user the server runs as: its owner can remove or replace the \
+             state file, and so make the server hold the bootstrap bundle, an older bundle or \
+             refuse to start",
+        );
+    }
+    if mode & 0o022 == 0 {
+        return None;
+    }
+    if mode & 0o1000 != 0 {
+        return Some(
+            "is writable by its group or by others, with the sticky bit: they cannot remove or \
+             rename the server's state file, but while it does not exist they can create a \
+             file of their own in its place, which refuses the start",
+        );
+    }
+    Some(
+        "is writable by its group or by others: they can remove or replace the state file, and \
+         so make the server hold the bootstrap bundle, an older bundle or refuse to start",
+    )
 }
 
 /// The directory of a file path (`.` for a bare name).
@@ -333,10 +439,20 @@ pub(crate) fn owner_and_mode(uid: u32, euid: u32, mode: u32) -> Result<(), &'sta
     Ok(())
 }
 
-/// Open `path` for reading. Without `follow`, a symbolic link is refused by the open itself
-/// (`O_NOFOLLOW`, with `O_NONBLOCK` so that a FIFO does not block it) on Unix, and by a
-/// check before the open elsewhere.
+/// Open `path` for reading, with `O_NONBLOCK` on Unix so that a FIFO does not block the open
+/// (the caller then refuses what is not a regular file). Without `follow`, a symbolic link is
+/// refused by the open itself (`O_NOFOLLOW`) on Unix, and by a check before the open
+/// elsewhere.
 fn open(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    if follow {
+        use std::os::unix::fs::OpenOptionsExt;
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+            .open(path);
+    }
+    #[cfg(not(unix))]
     if follow {
         return std::fs::File::open(path);
     }
@@ -1683,10 +1799,7 @@ mod tests {
             log.contains("the bootstrap file changed since the state file was written"),
             "{log}"
         );
-        assert!(
-            log.contains("the next good fetch replaces the state file"),
-            "{log}"
-        );
+        assert!(log.contains("The state file is set aside"), "{log}");
         assert!(log.contains("endpoint_trust=\"bootstrap file\""), "{log}");
         assert!(log.contains(&sha(&[&r2])), "{log}");
         // The state file still holds r1 until a good fetch replaces it.
@@ -1751,6 +1864,127 @@ mod tests {
             assert!(log.contains(warned), "{mode:o}: {log}");
         }
         set(0o700);
+    }
+
+    #[test]
+    fn the_state_directory_warning_rule() {
+        let euid = 1000;
+        assert_eq!(state_dir_warning(euid, euid, 0o40700), None);
+        assert_eq!(state_dir_warning(euid, euid, 0o40755), None);
+        for mode in [0o40770, 0o40707, 0o40777] {
+            let why = state_dir_warning(euid, euid, mode).unwrap();
+            assert!(why.contains("they can remove or replace"), "{mode:o}");
+        }
+        for mode in [0o41777, 0o41770] {
+            let why = state_dir_warning(euid, euid, mode).unwrap();
+            assert!(why.contains("sticky bit"), "{mode:o}");
+            assert!(why.contains("cannot remove or rename"), "{mode:o}");
+        }
+        // Another owner, whatever the mode.
+        for mode in [0o40700, 0o40755, 0o41777] {
+            let why = state_dir_warning(0, euid, mode).unwrap();
+            assert!(
+                why.contains("not owned by the user the server runs as"),
+                "{mode:o}"
+            );
+        }
+        // The sticky bit alone is no warning.
+        assert_eq!(state_dir_warning(euid, euid, 0o41700), None);
+    }
+
+    #[test]
+    fn a_stale_state_file_is_set_aside_and_never_held_again() {
+        let (r1, r2) = (TestCa::new("root 1"), TestCa::new("root 2"));
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let url = "https://127.0.0.1:1/bundle";
+        let key = crate::clientauth::normalised_url(url);
+        let aside = files.dir.path().join("state.json.stale");
+        // A state file written with the bootstrap file {r1}, holding a bundle of the attacker's
+        // choice ({r2} here stands for it).
+        let old_boot = boot_sha(&files);
+        let attacker = state_document(
+            &key,
+            TD,
+            ENDPOINT_ID,
+            &old_boot,
+            1,
+            &[r2.cert.der().clone()],
+            Some(9),
+        );
+        write_state(&files.state_path(), &attacker).unwrap();
+        // The operator recovers with a new bootstrap file; no fetch succeeds yet.
+        let r3 = TestCa::new("root 3");
+        files.bootstrap(&[&r3]);
+        let s = source(&clock, url, &files).unwrap();
+        assert_eq!(held(&s), (sha(&[&r3]), TrustFrom::Bootstrap));
+        // A list that is only checked leaves the file where it is.
+        assert!(files.state_path().exists());
+        // The source goes in force: the stale file is set aside.
+        let (_, log) = logged(|| {
+            s.inner
+                .endpoint
+                .as_ref()
+                .unwrap()
+                .set_aside_stale_state(&s.inner.key, TD);
+        });
+        assert!(!files.state_path().exists());
+        assert!(aside.exists());
+        assert!(log.contains("set aside"), "{log}");
+        // The old bootstrap file comes back (a config rollback): the attacker's bundle is not
+        // held again.
+        files.bootstrap(&[&r1]);
+        assert_eq!(boot_sha(&files), old_boot);
+        let s = source(&clock, url, &files).unwrap();
+        assert_eq!(held(&s), (sha(&[&r1]), TrustFrom::Bootstrap));
+        // Once only: a second call does nothing.
+        s.inner
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .set_aside_stale_state(&s.inner.key, TD);
+        assert!(aside.exists());
+        // A newer stale file replaces an older one set aside.
+        files.bootstrap(&[&r3]);
+        let newer = state_document(
+            &key,
+            TD,
+            ENDPOINT_ID,
+            &old_boot,
+            2,
+            &[r1.cert.der().clone()],
+            Some(10),
+        );
+        write_state(&files.state_path(), &newer).unwrap();
+        let s = source(&clock, url, &files).unwrap();
+        s.inner
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .set_aside_stale_state(&s.inner.key, TD);
+        assert!(!files.state_path().exists());
+        assert_eq!(std::fs::read(&aside).unwrap(), newer);
+        // A file that is no longer stale when the source goes in force (a fetch of the new
+        // source wrote it) is kept.
+        write_state(&files.state_path(), &attacker).unwrap();
+        let s = source(&clock, url, &files).unwrap();
+        let fresh = state_document(
+            &key,
+            TD,
+            ENDPOINT_ID,
+            &boot_sha(&files),
+            3,
+            &[r3.cert.der().clone()],
+            Some(11),
+        );
+        std::fs::remove_file(files.state_path()).unwrap();
+        write_state(&files.state_path(), &fresh).unwrap();
+        s.inner
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .set_aside_stale_state(&s.inner.key, TD);
+        assert_eq!(std::fs::read(files.state_path()).unwrap(), fresh);
     }
 
     #[tokio::test]
@@ -1953,6 +2187,21 @@ mod tests {
         std::fs::remove_file(files.bootstrap_path()).unwrap();
         let e = source(&clock, url, &files).unwrap_err();
         assert!(e.contains("cannot read the file"), "{e}");
+        // A FIFO as the bootstrap file is refused, and does not block the open.
+        #[cfg(unix)]
+        {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                files.bootstrap_path(),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let e = source(&clock, url, &files).unwrap_err();
+            assert!(e.contains("tls_client_spiffe_bundle_bootstrap_path"), "{e}");
+            assert!(e.contains("not a regular file"), "{e}");
+        }
     }
 
     #[test]

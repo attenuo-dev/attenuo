@@ -2582,7 +2582,8 @@ impl ClientSets {
     /// SPIFFE ID, bootstrap file bytes and state file), right before these lists go in force
     /// by a reload ([`crate::client_spiffe::BundleSource::inherit`]): a reload does not drop
     /// a good bundle, and its age goes on. `old`'s `https_spiffe` sources are retired: they
-    /// write their state files no more.
+    /// write their state files no more; then the stale state files of these lists are set
+    /// aside ([`ClientSets::set_aside_stale_states`]).
     pub(crate) fn inherit_bundles(&self, old: &Self) {
         let sources = |sets: &Self| -> Vec<crate::client_spiffe::BundleSource> {
             sets.agents
@@ -2610,6 +2611,20 @@ impl ClientSets {
         for o in &old_sources {
             if let Some(ep) = &o.inner.endpoint {
                 ep.retire();
+            }
+        }
+        self.set_aside_stale_states();
+    }
+
+    /// Set aside the state files that these lists' `https_spiffe` sources found stale at load
+    /// ([`crate::client_spiffe_endpoint::Endpoint::set_aside_stale_state`]): called when the
+    /// lists go in force, at start and by [`ClientSets::inherit_bundles`].
+    pub(crate) fn set_aside_stale_states(&self) {
+        for c in self.agents.iter().chain(self.peps.iter()) {
+            if let Some(s) = &c.spiffe {
+                if let Some(ep) = &s.source.inner.endpoint {
+                    ep.set_aside_stale_state(&s.source.inner.key, &s.source.inner.trust_domain);
+                }
             }
         }
     }
@@ -7546,6 +7561,44 @@ mod tests {
         assert_eq!(
             trust(&rewritten),
             Some((roots(&[&r2]), TrustFrom::Bootstrap))
+        );
+    }
+
+    #[test]
+    fn a_stale_state_file_is_set_aside_only_when_the_lists_go_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r1, r2) = (
+            TestCa::new("example.org root 1"),
+            TestCa::new("example.org root 2"),
+        );
+        let entry = https_spiffe(dir.path(), &r1);
+        let rules = bundle_rules();
+        let (old, _) = rules
+            .check(std::slice::from_ref(&entry), &[], now())
+            .unwrap();
+        // A state file written with another bootstrap file than today's.
+        let state = dir.path().join("state.json");
+        let doc = crate::client_spiffe_endpoint::state_document(
+            &normalised_url(BUNDLE_URL),
+            "example.org",
+            ENDPOINT_ID,
+            &"0".repeat(64),
+            1,
+            &[rustls::pki_types::CertificateDer::from(r2.der.clone())],
+            Some(5),
+        );
+        crate::client_spiffe_endpoint::write_state(&state, &doc).unwrap();
+        // Checked only (a reload that is then refused): the file stays.
+        let (new, _) = rules
+            .check(std::slice::from_ref(&entry), &[], now())
+            .unwrap();
+        assert!(state.exists());
+        // The reload goes in force: set aside.
+        new.inherit_bundles(&old);
+        assert!(!state.exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("state.json.stale")).unwrap(),
+            doc
         );
     }
 

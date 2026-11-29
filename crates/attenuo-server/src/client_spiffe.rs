@@ -880,7 +880,8 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                          the bootstrap file). If every root of that bundle was rotated away, put \
                          the trust domain's current bundle in \
                          tls_client_spiffe_bundle_bootstrap_path, remove the state file, and \
-                         reload"
+                         reload (a new bootstrap file wins over the state file in any case, and \
+                         the server sets the old state file aside)"
                     }
                 });
                 // The detail names the URL and the cause: logged, never answered (SR-17).
