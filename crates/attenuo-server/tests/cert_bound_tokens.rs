@@ -9,7 +9,8 @@
 //! `GET /approvals/{id}`, `POST /token` as subject token, the ext-authz adapter) with the bound
 //! certificate, no certificate, another certificate, another certificate of the same CA with the
 //! same SAN, and DPoP; children that keep the certificate; a DPoP parent that keeps the DPoP
-//! rules; token confusion across listeners; certificate rotation; and the startup refusals.
+//! rules; token confusion across listeners; certificate rotation; a token's lifetime capped at
+//! its certificate's `notAfter`; and the startup refusals.
 
 // Configs are built field by field, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -177,16 +178,31 @@ struct Certs {
 
 impl Certs {
     fn new() -> Self {
+        Self::until(None)
+    }
+
+    /// As [`Certs::new`], with `planner`, `coder` and `pki-coder` valid only until
+    /// `not_after` when given.
+    fn until(not_after: Option<OffsetDateTime>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = Ca::new("cert-bound test root CA");
         let mid = root.intermediate("cert-bound test intermediate CA");
         root.write(dir.path(), "ca.pem");
+        let pinned = |name: &str| match not_after {
+            Some(t) => ClientCert::with_dates(name, now() - time::Duration::days(1), t),
+            None => ClientCert::new(name),
+        };
         Self {
-            planner: ClientCert::new("planner"),
-            coder: ClientCert::new("coder"),
+            planner: pinned("planner"),
+            coder: pinned("coder"),
             coder_next: ClientCert::new("coder"),
             both: ClientCert::new("both"),
-            pki_coder: mid.client(|p| p.subject_alt_names = vec![uri_san(SPIFFE_CODER)]),
+            pki_coder: mid.client(|p| {
+                p.subject_alt_names = vec![uri_san(SPIFFE_CODER)];
+                if let Some(t) = not_after {
+                    p.not_after = t;
+                }
+            }),
             pki_coder_2: mid.client(|p| p.subject_alt_names = vec![uri_san(SPIFFE_CODER)]),
             dir,
         }
@@ -367,6 +383,29 @@ impl Harness {
 
     /// Start, on what a stopped harness kept when given.
     async fn start_on(opts: Opts, kept: Option<Kept>) -> Self {
+        Self::start_clocked(opts, kept, attenuo_core::clock::system_clock()).await
+    }
+
+    /// Start with these client certificates, and the server reading the time from `clock`.
+    async fn start_with_certs(
+        opts: Opts,
+        certs: Certs,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> Self {
+        let kept = Kept {
+            dir: tempfile::tempdir().unwrap(),
+            ca: Ca::new("cert-bound test server CA"),
+            idp: Idp::start().await,
+            certs,
+        };
+        Self::start_clocked(opts, Some(kept), clock).await
+    }
+
+    async fn start_clocked(
+        opts: Opts,
+        kept: Option<Kept>,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> Self {
         let Kept {
             dir,
             ca,
@@ -389,7 +428,7 @@ impl Harness {
             .unwrap();
         let path = write_config(dir.path(), &server_files, &idp, &certs, forwarded, opts);
         let cfg = load(&path, dir.path(), &upstream).unwrap();
-        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        let (router, state) = attenuo_server::build_with_clock(&cfg, clock).unwrap();
         let running = Running::start(cfg, state.clone(), router).await;
         let h = Self {
             dir,
@@ -2670,5 +2709,309 @@ async fn a_used_assertion_is_a_replay_before_the_early_exchange_refusal() {
         .await;
     let a = h.token(Via::Native(None), &ex(&other, &unused), &[]).await;
     assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS, "{}", a.body);
+    h.stop().await;
+}
+
+// --- lifetime: a bound token never outlives its certificate ----------------------------------
+
+impl Harness {
+    /// The verified `exp` of `token`.
+    fn exp(&self, token: &str) -> i64 {
+        self.state
+            .keys()
+            .verifier
+            .verify(token, self.state.now())
+            .unwrap()
+            .claims
+            .exp
+    }
+
+    /// A root token for `agent` bound to `cert` with the full TTL (900 s), signed and
+    /// registered directly, without the cap at the certificate's `notAfter`.
+    fn bound_root_without_cap(&self, cert: &ClientCert, agent: &str) -> String {
+        use attenuo_audit::LeaseRegistry;
+        let now = self.state.now();
+        let issued = self
+            .state
+            .keys()
+            .issuer
+            .issue_root_with(
+                attenuo_core::OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: IDP.into(),
+                    authenticated_at: now,
+                    attributes: Default::default(),
+                },
+                attenuo_core::AgentId::new(agent),
+                attenuo_core::CapabilitySet::from_iter(vec![attenuo_core::Capability::new(
+                    "github", "*",
+                )]),
+                Some(time::Duration::seconds(900)),
+                now,
+                &attenuo_token::IssueOptions {
+                    may_act: None,
+                    not_after: None,
+                    cnf: Some(attenuo_token::Confirmation::x5t_s256(cert.x5t_s256())),
+                },
+            )
+            .unwrap();
+        self.state
+            .leases
+            .register(&issued.lease, None, issued.expires_at)
+            .unwrap();
+        self.state
+            .leases
+            .bind(&issued.lease, &issued.chain.digest())
+            .unwrap();
+        issued.token
+    }
+
+    /// `POST /token` over `via` that must succeed: the access token.
+    async fn issued(&self, via: Via<'_>, body: &Value, what: &str) -> String {
+        let a = self.token(via, body, &[]).await;
+        assert_eq!(a.status, StatusCode::OK, "{what}: {}", a.body);
+        a.body["access_token"].as_str().unwrap().into()
+    }
+}
+
+/// A whole second `secs` from now.
+fn second_from_now(secs: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(now().unix_timestamp() + secs).unwrap()
+}
+
+/// Every place a certificate-bound token is minted caps its `exp` at the certificate's
+/// `notAfter`: hop 0 from an ID token and from an ID-JAG (with and without `cnf.x5t#S256`),
+/// pinned and CA-issued, from the handshake and from the trusted proxy; an exchange of an
+/// unbound parent and of a certificate-bound one. A renewal cannot then take the lease past
+/// `notAfter` either, although the lease interval would. A certificate that lives longer than
+/// the token leaves the lifetime as it was.
+#[tokio::test]
+async fn a_bound_token_never_outlives_its_certificate() {
+    // Shorter than the ID token (300 s), the lease interval (300 s) and the TTL (900 s).
+    let not_after = second_from_now(120);
+    let na = not_after.unix_timestamp();
+    let h = Harness::start_with_certs(
+        Opts::default(),
+        Certs::until(Some(not_after)),
+        attenuo_core::clock::system_clock(),
+    )
+    .await;
+    let c = &h.certs;
+    for (via, agent, what) in [
+        (Via::Native(Some(&c.planner)), "planner", "pinned, tls"),
+        (Via::Fwd(Some(&c.planner)), "planner", "pinned, forwarded"),
+        (Via::Native(Some(&c.pki_coder)), "pki-coder", "CA, tls"),
+        (Via::Fwd(Some(&c.pki_coder)), "pki-coder", "CA, forwarded"),
+    ] {
+        let id_token = intake_body(&h.idp.id_token("alice"), json!({"client_id": agent}));
+        let root = h.issued(via, &id_token, what).await;
+        assert!(h.x5t(&root).is_some(), "{what}");
+        assert_eq!(h.exp(&root), na, "ID token, {what}");
+        let cert = if agent == "planner" {
+            &c.planner
+        } else {
+            &c.pki_coder
+        };
+        for cnf in [x5t_cnf(cert), None] {
+            let jag = h.idp.id_jag("alice", agent, cnf.clone());
+            let root = h
+                .issued(via, &jag_body(&jag, json!({"client_id": agent})), what)
+                .await;
+            assert_eq!(h.exp(&root), na, "ID-JAG (cnf {cnf:?}), {what}");
+        }
+    }
+
+    // An exchange of an unbound parent (the dev mint's, 900 s), bound to the actor's
+    // certificate.
+    let child = h.bound_to(Via::Native(Some(&c.coder)), "coder").await;
+    assert_eq!(h.x5t(&child), Some(c.coder.x5t_s256()));
+    assert_eq!(h.exp(&child), na, "exchange of an unbound parent");
+    let fwd_child = h.bound_to(Via::Fwd(Some(&c.coder)), "coder").await;
+    assert_eq!(
+        h.exp(&fwd_child),
+        na,
+        "exchange of an unbound parent, forwarded"
+    );
+    // An exchange of a certificate-bound parent: the grandchild keeps the certificate and
+    // its cap.
+    let grandchild = h
+        .issued(
+            Via::Native(Some(&c.coder)),
+            &exchange_body(
+                &child,
+                "reviewer",
+                json!({"client_id": "reviewer", "client_secret": "reviewer-secret"}),
+            ),
+            "exchange of a bound parent",
+        )
+        .await;
+    assert_eq!(h.x5t(&grandchild), Some(c.coder.x5t_s256()));
+    assert!(h.exp(&grandchild) <= na, "exchange of a bound parent");
+    // The same, with a bound parent that outlives the certificate (as one minted before the
+    // cap would): the child is still capped at `notAfter`, not at the parent's `exp`.
+    let parent = h.bound_root_without_cap(&c.planner, "planner");
+    assert!(
+        h.exp(&parent) > na + 600,
+        "the parent outlives the certificate"
+    );
+    let capped = h
+        .issued(
+            Via::Native(Some(&c.planner)),
+            &exchange_body(
+                &parent,
+                "reviewer",
+                json!({"client_id": "reviewer", "client_secret": "reviewer-secret"}),
+            ),
+            "exchange of a bound parent that outlives its certificate",
+        )
+        .await;
+    assert_eq!(h.x5t(&capped), Some(c.planner.x5t_s256()));
+    assert_eq!(
+        h.exp(&capped),
+        na,
+        "child of a parent that outlives the certificate"
+    );
+
+    // A certificate that outlives the TTL changes nothing.
+    let long = h
+        .bound_to(Via::Native(Some(&c.pki_coder_2)), "pki-coder")
+        .await;
+    let ttl = h.exp(&long) - now().unix_timestamp();
+    assert!(
+        (121..=900).contains(&ttl),
+        "long-lived certificate: ttl {ttl}"
+    );
+
+    // A renewal right away would take the lease to now + 300 s; it stops at `notAfter`.
+    let a = h
+        .send(
+            Via::Native(Some(&c.coder)),
+            Method::POST,
+            "/token/renew",
+            Some((&child, Auth::Bearer)),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let renewed = OffsetDateTime::parse(
+        a.body["expires_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(
+        renewed.unix_timestamp() <= na,
+        "renewed past notAfter: {}",
+        a.body
+    );
+    assert!(a.body["expires_in"].as_i64().unwrap() <= 120, "{}", a.body);
+    h.stop().await;
+}
+
+/// A certificate with less than a second left gets no token: 400 `invalid_request` /
+/// `no_lifetime_left` at hop 0 and at an exchange (audited there as
+/// `exchange_no_lifetime_left`), as for an actor token that expires now. Once the certificate
+/// has expired, it no longer authenticates (401 `invalid_client`, as before), and the token
+/// bound to it has expired with it, so it can be neither used nor renewed.
+#[tokio::test]
+async fn a_certificate_that_leaves_no_lifetime_gets_no_token() {
+    let not_after = second_from_now(10);
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_with_certs(
+        Opts::default(),
+        Certs::until(Some(not_after)),
+        clock.clone(),
+    )
+    .await;
+    let c = &h.certs;
+    let root = h.dev_root(None).await;
+    let bound = h.bound_to(Via::Native(Some(&c.coder)), "coder").await;
+    assert_eq!(h.exp(&bound), not_after.unix_timestamp());
+
+    // Move the server's clock forward to `at` unless it is already past it. The clock is real
+    // time plus an offset, so this is done right before each request: each one then has
+    // about a second of real time, whatever the runner's speed before it.
+    let advance_to = |at: OffsetDateTime| {
+        let now = h.state.now();
+        if at > now {
+            clock.advance((at - now).try_into().unwrap());
+        }
+    };
+    // 0.3 s before `notAfter`: the certificate still authenticates (its dates are checked to
+    // the second), but leaves no lifetime.
+    let near_end = || advance_to(not_after - time::Duration::milliseconds(300));
+    let no_lifetime = |a: &Answer, what: &str| {
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{what}: {}", a.body);
+        assert_eq!(a.body["error"], "invalid_request", "{what}: {}", a.body);
+        assert_eq!(a.code(), "no_lifetime_left", "{what}: {}", a.body);
+    };
+    let id_token = h.idp.id_token("alice");
+    near_end();
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &intake_body(&id_token, json!({"client_id": "planner"})),
+            &[],
+        )
+        .await;
+    no_lifetime(&a, "hop 0");
+    assert!(
+        a.body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("TLS client certificate")),
+        "{}",
+        a.body
+    );
+    // The refusal did not use the ID token up: it mints a root token for a client with a
+    // certificate that lives on.
+    let a = h
+        .token(
+            Via::Native(Some(&c.both)),
+            &intake_body(&id_token, json!({"client_id": "both"})),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        a.status,
+        StatusCode::OK,
+        "same ID token, long-lived certificate: {}",
+        a.body
+    );
+    near_end();
+    let a = h
+        .token(
+            Via::Native(Some(&c.coder)),
+            &exchange_body(&root, "coder", json!({"client_id": "coder"})),
+            &[],
+        )
+        .await;
+    no_lifetime(&a, "exchange");
+    let r = h.last("token.exchange").await;
+    assert_eq!(r["reason"], "exchange_no_lifetime_left", "{r}");
+    assert_eq!(r["decision"], "deny", "{r}");
+
+    // Past `notAfter`: refused at authentication, and the bound token is dead.
+    advance_to(not_after + time::Duration::milliseconds(1500));
+    let a = h
+        .token(
+            Via::Native(Some(&c.coder)),
+            &exchange_body(&root, "coder", json!({"client_id": "coder"})),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
+    assert_eq!(a.body["error"], "invalid_client", "{}", a.body);
+    assert_eq!(a.code(), "client_authentication_failed", "{}", a.body);
+    let a = h
+        .send(
+            Via::Native(Some(&c.coder)),
+            Method::POST,
+            "/token/renew",
+            Some((&bound, Auth::Bearer)),
+            None,
+            &[],
+        )
+        .await;
+    a.refused("token_expired", "renewal of the bound token");
     h.stop().await;
 }

@@ -313,6 +313,9 @@ pub struct Metrics {
     tls_handshake_failures: [AtomicU64; HandshakeFailure::ALL.len()],
     tls_certificate_not_after_unix: AtomicU64,
     tls_reloads: [AtomicU64; 2],
+    /// Client certificates accepted through an intermediate CA the client sent that has no
+    /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
+    client_certificate_crl_unchecked: [AtomicU64; 2],
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -377,6 +380,7 @@ impl Default for Metrics {
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
+            client_certificate_crl_unchecked: Default::default(),
         }
     }
 }
@@ -560,6 +564,12 @@ impl Metrics {
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
     pub fn tls_reload(&self, ok: bool) {
         self.tls_reloads[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one client certificate accepted through an intermediate CA the client sent that
+    /// has no CRL in its entry: of a `[[peps]]` entry when `pep`, else of an `[[agents]]` one.
+    pub fn client_certificate_crl_unchecked(&self, pep: bool) {
+        self.client_certificate_crl_unchecked[usize::from(pep)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record how long one authorization decision took.
@@ -1136,6 +1146,24 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "{PREFIX}_tls_certificate_reloads_total{{result=\"{result}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        header_lines(
+            out,
+            "client_certificate_crl_unchecked_total",
+            "Client certificates accepted with no revocation check because their path goes \
+             through an intermediate CA the client sent that has no CRL in its entry \
+             (tls_client_crl_missing = \"allow\"), by list (agents, peps).",
+            "counter",
+        );
+        for (list, c) in ["agents", "peps"]
+            .iter()
+            .zip(&self.client_certificate_crl_unchecked)
+        {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_client_certificate_crl_unchecked_total{{list=\"{list}\"}} {}",
                 c.load(Ordering::Relaxed)
             );
         }
@@ -1875,6 +1903,12 @@ mod tests {
         assert!(text.contains("attenuo_tls_certificate_not_after_timestamp_seconds 0\n"));
         assert!(text.contains("attenuo_tls_certificate_reloads_total{result=\"ok\"} 0\n"));
         assert!(text.contains("attenuo_tls_certificate_reloads_total{result=\"failed\"} 0\n"));
+        for list in ["agents", "peps"] {
+            assert!(text.contains(&format!(
+                "attenuo_client_certificate_crl_unchecked_total{{list=\"{list}\"}} 0\n"
+            )));
+        }
+        m.client_certificate_crl_unchecked(true);
         m.tls_handshake_failed(HandshakeFailure::Timeout);
         m.tls_handshake_failed(HandshakeFailure::Timeout);
         m.tls_handshake_failed(HandshakeFailure::PeerAlert);
@@ -1891,6 +1925,8 @@ mod tests {
             "attenuo_tls_certificate_not_after_timestamp_seconds 1900000000",
             "attenuo_tls_certificate_reloads_total{result=\"ok\"} 1",
             "attenuo_tls_certificate_reloads_total{result=\"failed\"} 2",
+            "attenuo_client_certificate_crl_unchecked_total{list=\"agents\"} 0",
+            "attenuo_client_certificate_crl_unchecked_total{list=\"peps\"} 1",
         ] {
             assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
         }

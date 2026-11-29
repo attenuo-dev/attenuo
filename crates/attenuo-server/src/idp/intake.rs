@@ -282,6 +282,11 @@ pub(crate) async fn handle(
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();
+    // A certificate-bound root token never outlives its certificate (ADR-0022).
+    // `no_lifetime_left` when the certificate expires now; nothing single-use is spent yet
+    // but a client assertion, which was recorded above.
+    let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), issuing.as_ref(), now)
+        .map_err(crate::error::mint_refusal)?;
     let requested: CapabilitySet = req
         .authorization_details
         .iter()
@@ -420,7 +425,7 @@ pub(crate) async fn handle(
                     now,
                     &attenuo_token::IssueOptions {
                         may_act,
-                        not_after: None,
+                        not_after: cert_not_after,
                         cnf,
                     },
                 )

@@ -539,6 +539,8 @@ fn exchange_sync(
     let asked = req.requested.clone();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();
+    // A certificate-bound child never outlives its certificate, which this request showed.
+    let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), cert, now);
     let verified = Verified {
         keys: &issuer_keys,
         parent: &parent,
@@ -546,6 +548,7 @@ fn exchange_sync(
         actor_auth,
         client_cert: client_cert.clone(),
         cnf,
+        cert_not_after,
     };
     match exchange_verified(state, &mut req, verified, actor.as_ref(), now) {
         Ok(resp) => Ok(resp),
@@ -586,6 +589,9 @@ struct Verified<'a> {
     /// TLS client certificate.
     client_cert: Option<Value>,
     cnf: Option<attenuo_token::Confirmation>,
+    /// The `notAfter` of the certificate `cnf` binds the child to, or why it leaves no
+    /// lifetime ([`crate::cert_binding::bound_not_after`]).
+    cert_not_after: Result<Option<OffsetDateTime>, attenuo_token::TokenError>,
 }
 
 /// The exchange once the subject token (and its DPoP proof) verified: every refusal the
@@ -604,6 +610,7 @@ fn exchange_verified(
         actor_auth,
         client_cert,
         cnf,
+        cert_not_after,
     } = verified;
     if let Some(e) = mismatch {
         return Err(Failure::Refused(REASON_EXCHANGE_ACTOR_MISMATCH, e));
@@ -674,6 +681,10 @@ fn exchange_verified(
         }
         None => None,
     };
+    // Nor the certificate it is bound to: `no_lifetime_left` when that leaves under a second.
+    let cert_not_after = cert_not_after
+        .map_err(|e| Failure::Refused(REASON_EXCHANGE_NO_LIFETIME_LEFT, mint_refusal(e)))?;
+    let not_after = crate::cert_binding::earliest(not_after, cert_not_after);
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();
     // Run limits (ADR-0010): the child's `calls` and `sum` figures are clamped to what the
