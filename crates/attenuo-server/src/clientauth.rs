@@ -4283,7 +4283,7 @@ mod tests {
     async fn fetch_certificate_is_bounded() {
         let entry = |id: &str| AgentConfig {
             tls_client_cert_from_jwks: true,
-            ..AgentConfig::with_jwks_url(id, &format!("http://127.0.0.1:9/{id}"))
+            ..AgentConfig::with_jwks_url(id, format!("http://127.0.0.1:9/{id}"))
         };
         let c = Clients::agents(&[entry("a"), entry("b"), entry("c")], policy()).unwrap();
         let (expired, _) = x5c_key("k1", |p| {
