@@ -163,7 +163,7 @@ Whoever controls the URL controls the agent's identity at attenuo, so serve it f
 
 An agent or a PEP can also prove who it is with a self-signed TLS client certificate (RFC 8705 `self_signed_tls_client_auth`). The server keeps only the certificate's SHA-256 thumbprint. The client keeps the private key.
 
-This works only when the client connects to attenuo's own TLS listener. A proxy that ends TLS in front of attenuo hides the certificate. Use a direct connection or a TCP (layer 4) pass-through. See [TLS in attenuo itself](deploying.md#tls-in-attenuo-itself).
+This works when the client connects to attenuo's own TLS listener: directly, or through a TCP (layer 4) pass-through. See [TLS in attenuo itself](deploying.md#tls-in-attenuo-itself). A proxy that ends TLS in front of attenuo hides the certificate, unless it forwards it in the `Client-Cert` header to a listener set aside for that ([behind a TLS-terminating proxy](#behind-a-tls-terminating-proxy)).
 
 **1. Make a key and a certificate.** The certificate must not be a CA certificate, and its extended key usage must allow client authentication. A plain `openssl req -x509` makes a CA certificate, which attenuo refuses, so add the two `-addext` lines:
 
@@ -219,9 +219,36 @@ ATTENUO_TOKEN="$ID_TOKEN" attenuo --server https://attenuo.example.com:8443 \
   token exchange --subject-token-type id-token --actor planner --cap 'github:*'
 ```
 
-The CLI sends the certificate only to the origin of `--server`, never to an `--admin-server` or a `--jwks` URL on another origin, and it reads the key file once. It needs an `https://` `--server`. One exception: through an `https://` proxy (`HTTPS_PROXY=https://...`), the proxy is offered the certificate too if it asks for one, and its own certificate must chain to `--tls-ca-cert`. It sends no `client_id` when you pass an actor token (see the notes below). The CLI has no PEP mode, so it does not send `pep_id`. The Python and TypeScript SDKs cannot send a client certificate yet.
+The CLI sends the certificate only to the origin of `--server`, never to an `--admin-server` or a `--jwks` URL on another origin, and it reads the key file once. It needs an `https://` `--server`. One exception: through an `https://` proxy (`HTTPS_PROXY=https://...`), the proxy is offered the certificate too if it asks for one, and its own certificate must chain to `--tls-ca-cert`. It sends no `client_id` when you pass an actor token (see the notes below). The CLI has no PEP mode, so it does not send `pep_id`.
 
-**4. Rotate.** An entry takes up to 8 thumbprints. Add the new certificate's thumbprint next to the old one and run `attenuo admin agent reload`. Move the client to the new certificate. Then remove the old thumbprint and reload again. A removed thumbprint stops working on the next request, also on a connection that is already open.
+The Python and TypeScript SDKs take the same three files. The certificate goes only to the origin of the server URL, and `exchange` without a secret, a client assertion or an actor token sends `client_id` and no secret. The proxy exception is different: Python reaches an `https://` proxy with httpx's default roots and never offers it the client certificate, and the TypeScript options use no proxy at all.
+
+```python
+from attenuo import Client
+
+with Client(
+    "https://attenuo.example.com:8443",
+    tls_ca_cert="server-ca.pem",
+    tls_client_cert="planner-client.crt",
+    tls_client_key="planner-client.key",
+) as ob:
+    planner = ob.exchange(id_token, "planner", ["github:*"])
+```
+
+```ts
+import { AttenuoClient } from "@attenuo/sdk";
+
+const ob = new AttenuoClient("https://attenuo.example.com:8443", {
+  tlsCaCert: "server-ca.pem",
+  tlsClientCert: "planner-client.crt",
+  tlsClientKey: "planner-client.key",
+});
+const planner = await ob.exchange(idToken, "planner", ["github:*"]);
+```
+
+The SDKs work the same way with a certificate from a CA ([below](#tls-client-certificates-from-a-ca-spiffe)): put the intermediate CA certificates after the client certificate in the `tls_client_cert` (`tlsClientCert`) file, at most 4. Both SDKs' integration tests run an exchange with such a file against the server, and check that the client certificate alone, without its intermediate, gets `401`. The TypeScript options need Node.js 20.16 or later. The SDKs have no PEP mode either, and they do not read the `ATTENUO_TLS_*` variables. The details are in the [Python](https://github.com/attenuo-dev/attenuo/blob/main/sdk/python/README.md#tls-a-private-ca-and-a-client-certificate) and [TypeScript](https://github.com/attenuo-dev/attenuo/blob/main/sdk/typescript/README.md#tls-a-private-ca-and-a-client-certificate) READMEs.
+
+**4. Rotate.** An entry takes up to 8 thumbprints. Add the new certificate's thumbprint next to the old one and run `attenuo admin agent reload`. Move the client to the new certificate. Then remove the old thumbprint and reload again. A removed thumbprint stops working on the next request, also on a connection that is already open. A token bound to the old certificate does not work with the new one: get new tokens after the switch.
 
 Notes:
 
@@ -229,8 +256,8 @@ Notes:
 - If a request carries a secret or a client assertion too, that one decides. The certificate is then ignored.
 - A certificate on the connection makes `client_id` a credential, also next to an actor token. With an actor token, send no `client_id`, or present no certificate: otherwise the certificate counts too. Under `[token] actor_auth = "actor_token"` the request is then refused with `client_auth_not_accepted`, whatever the certificate. Under `"either"` it is refused with `client_authentication_failed` when the certificate is not pinned for that id.
 - The certificate's dates are checked on every request. An expired certificate stops working without a reload, so renew it in time.
-- There is no CRL or OCSP check. To revoke a certificate, remove its thumbprint and reload.
-- Tokens issued this way are bearer tokens (or DPoP-bound, if the client sends a DPoP proof). They are not bound to the certificate.
+- There is no CRL or OCSP check. To revoke a certificate, remove its thumbprint and reload. CRL files apply to certificates from a CA only.
+- Tokens issued this way are bearer tokens (or DPoP-bound, if the client sends a DPoP proof). With `[token] tls_client_certificate_bound_access_tokens = true` they are bound to the certificate instead, and every later request with them must show it ([binding tokens to a TLS client certificate](binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)).
 - Every refusal is the same `401 client_authentication_failed`. The reason is in the server's debug log.
 
 The full rules are in the [config reference](../reference/config.md#tls-client-certificates).
@@ -298,7 +325,7 @@ curl --cert coder.crt --key coder.key --cacert server-ca.pem \
 
 The audit record says `actor_auth` = `tls_client_auth`. The same call with a certificate for `spiffe://example.org/ns/agents/sa/reviewer` gets `401 client_authentication_failed`, and the server's debug log says `reason="san_mismatch"` with the name it found.
 
-**4. Rotate.** A new certificate from the same CA with the same name works at once, with no change. When the CA itself changes (SPIRE rotates its bundle), write the new CA certificates to the file, old and new together during the change, and run `attenuo admin agent reload`. The file may hold up to 16 CA certificates.
+**4. Rotate.** A new certificate from the same CA with the same name works at once, with no change. A token bound to the old certificate does not move to the new one, even with the same name: get new tokens with the new certificate. When the CA itself changes (SPIRE rotates its bundle), write the new CA certificates to the file, old and new together during the change, and run `attenuo admin agent reload`. The file may hold up to 16 CA certificates.
 
 Notes:
 
@@ -308,10 +335,84 @@ Notes:
 - The client may send at most 4 intermediate CA certificates. If it needs cross-certificates, it sends the one its path uses first: only the first one with a given subject is used.
 - A certificate that also carries the name of another agent (or, for a PEP, another PEP) is refused. Extra names that no entry uses are fine. So adding an entry whose name is an extra SAN in another client's certificate (for example one of SPIRE's `dns_names`) makes that certificate be refused for both entries; the debug log says `certificate_names_several_clients`.
 - A key-rollover link certificate (the new root signed by the old one) that the client sends is ignored, because it is self-issued: put the new root in the CA file.
-- There is no CRL or OCSP check. To stop a certificate before it expires, remove the CA or change the name on the entry and reload. Short-lived certificates make this matter less.
+- There is no OCSP check. To stop a certificate before it expires, list your CA's CRL ([below](#revoking-certificates-with-a-crl)), or remove the CA or change the name on the entry and reload. Short-lived certificates make this matter less.
 - A CA you list can make a certificate for any name. List a CA only on the entries it should vouch for.
 
 The full rules are in the [config reference](../reference/config.md#tls-client-certificates-from-a-ca).
+
+#### Revoking certificates with a CRL
+
+An entry can list CRL files from its CA. A certificate a CRL lists is refused on its next request, also on a connection that is already open. attenuo reads the files; it never fetches them.
+
+**1. Make a CRL.** With the CA from step 1 above, `openssl ca` keeps a small database of revoked certificates:
+
+```sh
+# Once: the database and its config.
+mkdir -p crl-db && touch crl-db/index.txt && echo 01 > crl-db/crlnumber
+cat > crl.cnf <<'END'
+[ca]
+default_ca = agents
+
+[agents]
+database = crl-db/index.txt
+crlnumber = crl-db/crlnumber
+default_md = sha256
+default_crl_days = 7
+crl_extensions = crl_ext
+
+[crl_ext]
+authorityKeyIdentifier = keyid:always
+END
+
+# Revoke coder's certificate, then write a new CRL.
+openssl ca -config crl.cnf -cert agents-ca.pem -keyfile agents-ca.key -revoke coder.crt
+openssl ca -config crl.cnf -cert agents-ca.pem -keyfile agents-ca.key -gencrl -out agents-ca.crl
+openssl crl -in agents-ca.crl -noout -text
+```
+
+Each `-gencrl` raises the CRL number, and the CRL is valid for `default_crl_days`. Run it again before then, also when nothing was revoked.
+
+**2. Configure.**
+
+```toml
+[[agents]]
+id = "coder"
+tls_client_ca_pem_path = "/etc/attenuo/agents-ca.pem"
+tls_client_auth_san_uri = "spiffe://example.org/ns/agents/sa/coder"
+tls_client_crl_paths = ["/etc/attenuo/agents-ca.crl"]
+```
+
+If an intermediate CA issues the certificates, list its CRL too, and put the intermediate's certificate in `tls_client_crl_issuer_pem_path`, so attenuo knows its key. The root's CRL then covers the intermediate itself. If the intermediate is in `tls_client_ca_pem_path` as well (for clients that send no chain), the path ends there, and attenuo checks the intermediate in the root's CRL only when the root is in `tls_client_ca_pem_path` or `tls_client_crl_issuer_pem_path` too. So keep the root in the CA file next to the intermediate. Each certificate of `tls_client_crl_issuer_pem_path` must have started (`notBefore`) and be issued by a CA allowed to sign certificates. Once the root's CRL revokes the intermediate, the reload goes on and the intermediate's CRL is ignored, with a warning: a revoked CA signs no CRL attenuo uses, so every certificate the intermediate issued is refused (`client_certificate_revocation_unknown`). An ignored CRL is not checked for staleness, nor against the one in force, so the intermediate's last CRL, even past its `nextUpdate`, does not hold the reload back; a certificate it lists is still `client_certificate_revoked`. When an intermediate is renewed, list its current certificate in `tls_client_crl_issuer_pem_path`: with only an expired copy there, its CRL is ignored and every certificate it issued is `client_certificate_revocation_unknown`. This takes effect at the next start or reload after `notAfter`, not at the moment `notAfter` passes. Remove the CRL of a revoked intermediate at the next reload to drop the warning.
+
+**3. Reload after each new CRL.** Copy the new file into place in one step (write it next to the old one, then `mv`), and run `attenuo admin agent reload`. The reload reads every CRL again. It is refused, and the CRLs in force stay, when a file is broken, signed by another key, or older than the one in force (`client_crl_older`).
+
+**What stale means.** A CRL is stale once its `nextUpdate` has passed. By default (`tls_client_crl_stale = "refuse"`) every certificate whose path needs that CRL is refused from that second on, with no reload: the server cannot tell whether it was revoked since. The answer is `401 client_certificate_revocation_unknown`. A server with a stale CRL does not start, and a reload with one is refused. So schedule the new CRL well before `nextUpdate`, and alert when the job fails. With `tls_client_crl_stale = "allow"`, a stale CRL is still used.
+
+Notes:
+
+- A revoked certificate gets `401 client_certificate_revoked`, logged at info level with its `x5t#S256`. Refusals are not audited.
+- A CA with no CRL in the entry is not checked, unless `tls_client_crl_missing = "refuse"`. Under the default, the start and each reload log a warning naming each such CA by subject.
+- A CA certificate in `tls_client_ca_pem_path` that is not self-signed, and whose issuer is in that file or in `tls_client_crl_issuer_pem_path`, is checked in its issuer's CRL like any intermediate, and a warning names it when that CRL lists it. A self-signed root, or a CA whose issuer neither file holds, cannot be revoked by a CRL: remove a compromised one from the file and reload.
+- The rule that a reload never goes back to an older CRL compares with the CRLs in force only. A restart accepts any valid CRL, also an older one than before the restart. So does a reload after one that dropped that CA's CRL. Keep only the newest file in place.
+- Pinned certificates (`tls_client_cert_sha256`) are not affected by CRLs.
+- A token bound to a revoked certificate stops working too; see [binding tokens](binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate).
+
+The full rules are in the [config reference](../reference/config.md#crl-files).
+
+### Behind a TLS-terminating proxy
+
+When TLS must end at a reverse proxy, the proxy can check the client's certificate and forward it to attenuo in the RFC 9440 headers `Client-Cert` and `Client-Cert-Chain`. Set `[server.forwarded_client_cert]` with a `listen` of its own and the proxy's addresses in `trusted_peers`, and point the proxy's backend there. The entries are the same: `tls_client_cert_sha256`, or `tls_client_ca_pem_path` with a name. The client does the same as above, against the proxy's URL.
+
+What is different:
+
+- attenuo sees no handshake. It trusts the proxy to have checked that the client holds the key. The proxy must remove any `Client-Cert` and `Client-Cert-Chain` the client sent and set them only from its own handshake.
+- Anyone who can connect to the forwarding listener from a listed address can claim any certificate. Bind it where only the proxy reaches it.
+- Every other listener refuses those headers with `400` while the section is set. So a client that sends them to the main listener fails at once.
+- The audit records say `"source": "forwarded"` in `client_cert`; `actor_auth` and `agent_auth` are the same as on the native listener.
+- With HAProxy, which sends no chain, put the intermediate CA in the entry's CA file. With CRLs, keep the root in that file too: the intermediate is then checked in the root's CRL, as when the client sends it.
+- With certificate-bound tokens, the proxy must forward the certificate on every route that takes a token, not only on `/token`.
+
+The setup, the fences, and a tested HAProxy recipe are in [forwarded client certificates](deploying.md#forwarded-client-certificates).
 
 ## `[[root_grants]]`
 
@@ -477,9 +578,20 @@ What attenuo checks:
 - `jti` is present (REQUIRED in the draft); each ID-JAG is accepted once.
 - `exp`, `iat`, `nbf`, `sub` as for an ID token.
 - With `[[idps]] tenant` set, `tenant` is present and equal to it (see below).
-- With a `cnf` claim (a sender-constrained ID-JAG), the request carries a DPoP proof by the key in `cnf.jkt`, and the root token is bound to that key. Without a proof the request fails with `credential_pop_required`, with a proof by another key with `credential_pop_mismatch`. A `cnf` without `jkt` (for example an mTLS certificate binding) is refused with `credential_pop_required`, because attenuo cannot check it, and so is any `cnf` when `[token] dpop = "off"`.
+- With a `cnf` claim (a sender-constrained ID-JAG), `cnf` holds exactly one of `jkt` and `x5t#S256`, and nothing else. A `cnf` with both, with another member, or with an `x5t#S256` that is not a base64url SHA-256 (43 characters, no padding) fails with `credential_cnf_unsupported`. A `cnf` that is not an object, or is empty, fails with `credential_pop_required`.
+- With `cnf.jkt`, the request carries a DPoP proof by that key, and the root token is bound to that key. Without a proof the request fails with `credential_pop_required`, with a proof by another key with `credential_pop_mismatch`. With `[token] dpop = "off"` it always fails with `credential_pop_required`.
+- With `cnf.x5t#S256` (a TLS client certificate, draft §9.11.2), the rules are below, under **ID-JAG bound to a certificate**.
 
-The agent always authenticates (client secret, client assertion or actor token), even for a sender-constrained ID-JAG; the draft only requires one or the other.
+The agent always authenticates (client secret, client assertion, TLS client certificate or actor token), even for a sender-constrained ID-JAG; the draft only requires one or the other.
+
+**ID-JAG bound to a certificate.** An ID-JAG with `cnf.x5t#S256` is accepted only when all of these hold ([ADR-0025](../decisions/0025-id-jag-certificate-binding.md)):
+
+- `[token] tls_client_certificate_bound_access_tokens = true` ([binding tokens](binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)). Without it the root token would be a bearer token, so the ID-JAG is refused with `credential_cert_required`. attenuo never drops the binding the IdP asked for.
+- The agent authenticated with its TLS client certificate on this request ([TLS client certificates](#tls-client-certificates), [from a CA](#tls-client-certificates-from-a-ca-spiffe)), from attenuo's own TLS listener or from a trusted proxy ([behind a proxy](#behind-a-tls-terminating-proxy)). Send `client_id` and no secret or assertion. An actor token next to it is fine. A certificate on the connection does not count when a secret, an assertion or an actor token alone authenticated the agent: `credential_cert_required`.
+- That certificate's SHA-256 is the `x5t#S256` value. Another certificate fails with `credential_cert_mismatch`, also a second certificate from the same CA with the same SAN, and the next certificate of a rotation.
+- The request has no `DPoP` header. A token has one binding: 400 `invalid_request` / `dpop_with_certificate_binding`.
+
+The root token is bound to the same certificate, and its children keep it. These checks run before anything is used up, so after a refusal the same ID-JAG, client assertion and DPoP proof can be sent again on a corrected request. The `token.root` audit record carries `"id_jag_cnf": "x5t#S256"`.
 
 By default the draft's `resource`, `scope` and `authorization_details` claims are not used: what the root token may carry comes from `[[root_grants]]` and the request, and an IdP that narrows an ID-JAG to one resource does not narrow the root token. `aud_tenant`, `aud_sub` and `sub_id` are never used: the user is `sub`.
 
@@ -693,6 +805,8 @@ Errors carry a stable `code` (the same value as `error_description`, which older
 | `400 invalid_grant` / `audience_mismatch` | An ID-JAG's `aud` is not `[issuer] issuer`, or is an array with more than one element |
 | `400 invalid_grant` / `tenant_mismatch` | An ID-JAG's `tenant` is not the `[[idps]] tenant` of its issuer |
 | `400 invalid_grant` / `credential_pop_required`, `credential_pop_mismatch` | The ID-JAG has a `cnf` claim and the request has no DPoP proof, a proof by another key, or `[token] dpop = "off"` |
+| `400 invalid_grant` / `credential_cert_required`, `credential_cert_mismatch` | The ID-JAG has `cnf.x5t#S256` and the agent did not authenticate with a TLS client certificate, authenticated with another one, or `[token] tls_client_certificate_bound_access_tokens` is off |
+| `400 invalid_grant` / `credential_cnf_unsupported` | The ID-JAG's `cnf` has both `jkt` and `x5t#S256`, another member, or an `x5t#S256` that is not a base64url SHA-256 |
 | `400 invalid_grant` / `unsupported_alg` | The token's `alg` is not in `allowed_algs` |
 | `400 invalid_grant` / `unknown_kid` | The signing key is not in the IdP's JWKS, even after a refetch |
 | `400 invalid_grant` / `bad_signature`, `expired`, `not_yet_valid` | The token is bad, stale, or your clock is off by more than `clock_skew_seconds` |
