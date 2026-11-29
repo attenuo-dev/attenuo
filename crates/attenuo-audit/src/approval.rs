@@ -281,6 +281,43 @@ impl Holder<'_> {
         let cert = one(approval.x5t_s256.as_deref(), self.x5t_s256);
         key && cert
     }
+
+    /// Did a request that proved `self` prove exactly the binding `cnf` of a hop's token
+    /// (ADR-0033): the same kind and thumbprint, or nothing for a token bound to nothing?
+    /// Thumbprints are compared in constant time.
+    pub fn proves(&self, cnf: Option<&attenuo_token::Confirmation>) -> bool {
+        let same = |p: &str, w: &str| attenuo_token::constant_time_eq(w.as_bytes(), p.as_bytes());
+        match (cnf, self.jkt, self.x5t_s256) {
+            (None, None, None) => true,
+            (Some(attenuo_token::Confirmation::Jkt(w)), Some(p), None) => same(p, w),
+            (Some(attenuo_token::Confirmation::X5tS256(w)), None, Some(p)) => same(p, w),
+            _ => false,
+        }
+    }
+}
+
+/// What the lease store knows of the proof-of-possession binding (`cnf`) of the token a lease
+/// was issued for ([`crate::LeaseRegistry::lease_cnf`], ADR-0033). Only the thumbprint is
+/// kept, never key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseCnf {
+    /// Nothing is recorded: the lease was issued before schema version 8, or the store does
+    /// not know it. The token's binding is then unknown.
+    Unrecorded,
+    /// The token's `cnf` as issued: `None` for a bearer token.
+    Recorded(Option<attenuo_token::Confirmation>),
+}
+
+/// Refuse to record a `cnf` whose value is not a SHA-256 thumbprint (43 base64url
+/// characters): the store keeps thumbprints only, never a key or a certificate.
+pub(crate) fn check_cnf(cnf: Option<&attenuo_token::Confirmation>) -> Result<(), AuditError> {
+    match cnf {
+        Some(c) if !c.is_well_formed() => Err(AuditError::Storage(format!(
+            "cnf `{}` is not a SHA-256 thumbprint",
+            c.member()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// What taking an approval for a call found ([`crate::ApprovalStore::take_approval`],

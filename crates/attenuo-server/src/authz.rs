@@ -49,6 +49,10 @@
 //!    `context.session`, the budget figures as `context.budget` and the run usage as
 //!    `context.usage`. A deny through
 //!    `@obligation("approval")` forbids only is `approval_required`.
+//!    Such a call opens an approval only for a request that proves exactly the binding the
+//!    lease store recorded for the hop's token (`LeaseRegistry::lease_cnf`, ADR-0033); a PEP's
+//!    unsigned AuthZEN chain for a bound hop, or for a hop whose lease predates the record, is
+//!    denied `approval_holder_required` instead, and steps 6 and 7 open nothing for it.
 //! 5. **Charge.** For an allowed call that matched limits, every counter is re-checked and
 //!    charged in one store transaction (`RunLimits::charge`), so concurrent calls cannot
 //!    overspend: if one spent first, the decision becomes `budget_exhausted`; if the store

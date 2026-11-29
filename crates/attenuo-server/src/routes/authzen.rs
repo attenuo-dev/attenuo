@@ -32,8 +32,11 @@
 //! same consumes it, with a token or by identical retry. A PEP's unsigned body chain proves
 //! neither. So the PEP consumes the approvals it asked for itself, and those of hops with
 //! unbound tokens. The approval of a DPoP-bound or certificate-bound hop is denied to it with
-//! `approval_invalid`, and stays granted for the hop. The PEP is otherwise trusted for the
-//! decisions of every chain the server issued.
+//! `approval_invalid`, and stays granted for the hop. Nor can the PEP open an approval for such
+//! a hop (ADR-0033): the lease store records each token's `cnf` thumbprint at issue, and a call
+//! the policy gates is denied `approval_holder_required` when the hop's token is bound, or when
+//! its lease predates that record, so the hop's own approval has no unbound twin. The PEP is
+//! otherwise trusted for the decisions of every chain the server issued.
 //!
 //! The response is the AuthZEN `{decision, context}` with `context.reason`,
 //! `context.policy_ids`, `context.diagnostics` and `context.decision_id` (the audit record).
@@ -1390,6 +1393,8 @@ fn evaluate_value(
         approval_token,
         jkt: bearer.and_then(|b| b.jkt.clone()),
         x5t_s256: bearer.and_then(|b| b.x5t_s256.clone()),
+        // A PEP's body chain, with no token (ADR-0033).
+        unsigned_chain: bearer.is_none(),
     };
     let mut d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
     let allow = d.is_allow();

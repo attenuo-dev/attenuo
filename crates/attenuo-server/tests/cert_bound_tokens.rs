@@ -22,6 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use attenuo_audit::{ApprovalStore, LeaseCnf, LeaseRegistry};
 use attenuo_policy::{ArgType, ToolAttrs};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::{ExtAuthzRoute, UpstreamConfig};
@@ -3169,6 +3170,80 @@ impl Harness {
         a.body
     }
 
+    /// What the lease store recorded of the `cnf` of `token`'s last hop (ADR-0033).
+    fn lease_cnf(&self, token: &str) -> LeaseCnf {
+        let lease = self.chain(token).hops.last().unwrap().lease.clone();
+        self.state.leases.lease_cnf(&lease).unwrap()
+    }
+
+    /// Make `token`'s lease look like one issued before schema version 8: delete its
+    /// `lease_cnf` row, as migration 8 leaves every lease of a run live at the upgrade.
+    fn forget_cnf(&self, token: &str) {
+        let lease = self.chain(token).hops.last().unwrap().lease.clone();
+        let conn = rusqlite::Connection::open(self.dir.path().join("audit.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let n = conn
+            .execute("DELETE FROM lease_cnf WHERE id = ?1", [&lease.0])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// Store an unbound copy of the pending approval `of`, as a PEP's unsigned chain opened
+    /// before ADR-0033 (`binding` `none`): its id.
+    fn unbound_twin_of(&self, of: &str) -> String {
+        let mut twin = self.state.leases.approval(of).unwrap().unwrap();
+        twin.id = uuid::Uuid::new_v4().to_string();
+        twin.decision_id = uuid::Uuid::new_v4().to_string();
+        twin.jkt = None;
+        twin.x5t_s256 = None;
+        let (stored, created) = self.state.leases.create_approval(&twin).unwrap();
+        assert!(created);
+        stored.id
+    }
+
+    /// Every approval, as `GET /admin/approvals` lists them.
+    async fn approvals(&self) -> Vec<Value> {
+        let a = self
+            .send(
+                self.main(None),
+                Method::GET,
+                "/admin/approvals",
+                Some((ADMIN, Auth::Bearer)),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        a.body["approvals"].as_array().unwrap().clone()
+    }
+
+    /// The PEP's unsigned chain asks for `delete_repo`, which the policy gates, for `chain`:
+    /// refused `approval_holder_required` (ADR-0033), with a diagnostic, no approval id and a
+    /// `deny` record with the reason and no `approval`.
+    async fn pep_is_refused_an_approval(&self, chain: &attenuo_core::DelegationChain, what: &str) {
+        let v = self.pep_decides(&pep_evaluation(chain, None)).await;
+        assert_eq!(v["decision"], false, "{what}: {v}");
+        assert_eq!(
+            v["context"]["reason"], "approval_holder_required",
+            "{what}: {v}"
+        );
+        assert!(v["context"].get("approval_id").is_none(), "{what}: {v}");
+        assert!(
+            v["context"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d.as_str().unwrap().contains("no approval is opened")),
+            "{what}: {v}"
+        );
+        let r = self.last("delete_repo").await;
+        assert_eq!(r["decision"], "deny", "{what}: {r}");
+        assert_eq!(r["reason"], "approval_holder_required", "{what}: {r}");
+        assert_eq!(r["id"], v["context"]["decision_id"], "{what}: {r}");
+        assert!(r.get("approval").is_none(), "{what}: {r}");
+    }
+
     async fn pep_decides(&self, body: &Value) -> Value {
         let a = self
             .send(
@@ -3294,20 +3369,23 @@ async fn a_dpop_bound_hops_approval_is_its_own() {
     h.stop().await;
 }
 
-/// An approval the PEP itself asked for (its unsigned chain proves no binding) has none, and
-/// the PEP consumes it by identical retry and by token, as before ADR-0027.
+/// An approval the PEP itself asked for, for a bearer (unbound) hop, has no binding, and the
+/// PEP consumes it by identical retry and by token, as before ADR-0027 and ADR-0033: the lease
+/// store records the hop's token as bound to nothing.
 #[tokio::test]
 async fn an_approval_the_pep_asked_for_is_the_peps() {
     let h = Harness::start(unsigned_chain_opts()).await;
-    let c = &h.certs;
-    let token = h
-        .bound_to(Via::Native(Some(&c.pki_coder)), "pki-coder")
-        .await;
+    let token = h.dev_root(None).await;
+    assert_eq!(h.lease_cnf(&token), LeaseCnf::Recorded(None));
     let chain = h.chain(&token);
     for by_token in [false, true] {
         let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
         assert_eq!(v["context"]["reason"], "approval_required", "{v}");
         let id = v["context"]["approval_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            h.admin_approval(&id).await["binding"],
+            json!({"kind": "none"})
+        );
         let approval = h.grant(&id).await;
         let claims = h
             .state
@@ -3325,6 +3403,21 @@ async fn an_approval_the_pep_asked_for_is_the_peps() {
         assert_eq!(v["decision"], true, "by token {by_token}: {v}");
         assert_eq!(h.approval_state(&id).await, "consumed");
     }
+    // The hop's own bearer request joins the PEP's pending approval: the same holder (none).
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    let peps = v["context"]["approval_id"].as_str().unwrap().to_owned();
+    let a = h
+        .hop_deletes(
+            &Hop {
+                token: token.clone(),
+                via: h.main(None),
+                dpop: None,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(a.code(), "approval_required", "{}", a.body);
+    assert_eq!(a.body["error"]["data"]["approval_id"], peps.as_str());
     h.stop().await;
 }
 
@@ -3370,8 +3463,186 @@ async fn the_approval_route_answers_a_certificate_bound_approval_token() {
     h.stop().await;
 }
 
-/// The twin case of ADR-0027: a PEP's unsigned call opens an unbound approval, then the
-/// DPoP-bound hop gates the same call and opens its own. The two look alike except for
+/// ADR-0033 for a bound hop: a PEP's unsigned chain cannot open an approval for it. The
+/// evaluation is `decision: false` with `approval_holder_required`, a `deny` record with that
+/// reason, and no approval row, while the hop's own approval is pending and while there is
+/// none; the hop's own request (its token and proof) still opens its approval as before; the
+/// PEP's calls that no approval gates are decided as before. For a DPoP-bound hop (dev mint)
+/// and a certificate-bound one (an exchange), native and forwarded.
+#[tokio::test]
+async fn a_peps_unsigned_chain_opens_no_approval_for_a_bound_hop_adr0033() {
+    let h = Harness::start(unsigned_chain_opts()).await;
+    let c = &h.certs;
+    let key = DpopKey::generate().unwrap();
+    let cert_token = h
+        .bound_to(Via::Native(Some(&c.pki_coder)), "pki-coder")
+        .await;
+    let hops = [
+        (
+            "dpop",
+            Hop {
+                token: h.dev_root(Some(&key)).await,
+                via: h.main(None),
+                dpop: Some(key),
+            },
+        ),
+        (
+            "certificate",
+            Hop {
+                token: cert_token.clone(),
+                via: Via::Native(Some(&c.pki_coder)),
+                dpop: None,
+            },
+        ),
+        (
+            "certificate, forwarded",
+            Hop {
+                token: h.bound_to(Via::Fwd(Some(&c.pki_coder)), "pki-coder").await,
+                via: Via::Fwd(Some(&c.pki_coder)),
+                dpop: None,
+            },
+        ),
+    ];
+    for (what, hop) in &hops {
+        let chain = h.chain(&hop.token);
+        assert!(
+            matches!(h.lease_cnf(&hop.token), LeaseCnf::Recorded(Some(_))),
+            "{what}"
+        );
+        let before = h.approvals().await.len();
+        h.pep_is_refused_an_approval(&chain, what).await;
+        assert_eq!(h.approvals().await.len(), before, "{what}: no approval row");
+
+        // The hop itself asks, with its token and proof: its approval opens as before.
+        let a = h.hop_deletes(hop, None).await;
+        assert_eq!(a.code(), "approval_required", "{what}: {}", a.body);
+        let id = a.body["error"]["data"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(h.approvals().await.len(), before + 1, "{what}");
+        // While it is pending, the PEP is refused again and opens no twin.
+        h.pep_is_refused_an_approval(&chain, what).await;
+        assert_eq!(h.approvals().await.len(), before + 1, "{what}: no twin");
+        assert!(
+            h.admin_approval(&id)
+                .await
+                .get("same_call_waiting")
+                .is_none(),
+            "{what}"
+        );
+        // A call no approval gates is still decided for the PEP.
+        let read = attenuo_core::ToolCall::new("github", "read_file", json!({"repo": "acme/api"}));
+        let mut body =
+            serde_json::to_value(attenuo_policy::authzen::to_request(&chain, &read)).unwrap();
+        body["pep_id"] = json!("gateway");
+        body["pep_secret"] = json!(PEP_SECRET);
+        let v = h.pep_decides(&body).await;
+        assert_eq!(v["decision"], true, "{what}: {v}");
+        // Granted, the hop's approval is the hop's (ADR-0027): the PEP is refused it.
+        h.grant(&id).await;
+        let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+        assert_eq!(v["context"]["reason"], "approval_invalid", "{what}: {v}");
+        let a = h.hop_deletes(hop, None).await;
+        assert!(allowed(&a), "{what}: {}", a.body);
+        assert_eq!(h.approval_state(&id).await, "consumed", "{what}");
+    }
+    h.stop().await;
+}
+
+/// Every mint path records the `cnf` of the token it issued with its lease (ADR-0033): the dev
+/// mint with and without a DPoP key, hop 0 from an ID token bound to a certificate, an
+/// exchange bound to a certificate, and the exchange of a DPoP-bound parent. Only the
+/// thumbprint the token carries is kept.
+#[tokio::test]
+async fn every_mint_path_records_the_tokens_cnf_adr0033() {
+    let h = Harness::start(Opts::default()).await;
+    let c = &h.certs;
+    let bearer = h.dev_root(None).await;
+    assert_eq!(h.lease_cnf(&bearer), LeaseCnf::Recorded(None));
+    let key = DpopKey::generate().unwrap();
+    let dpop = h.dev_root(Some(&key)).await;
+    let jkt = attenuo_token::Confirmation::Jkt(key.thumbprint().into());
+    assert_eq!(h.lease_cnf(&dpop), LeaseCnf::Recorded(Some(jkt.clone())));
+    let x5t = attenuo_token::Confirmation::X5tS256(c.pki_coder.x5t_s256());
+    let a = h
+        .token(
+            Via::Native(Some(&c.pki_coder)),
+            &intake_body(&h.idp.id_token("alice"), json!({"client_id": "pki-coder"})),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let hop0 = a.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(h.cnf(&hop0), Some(x5t.clone()));
+    assert_eq!(h.lease_cnf(&hop0), LeaseCnf::Recorded(Some(x5t.clone())));
+    let child = h.bound_to(Via::Fwd(Some(&c.pki_coder)), "pki-coder").await;
+    assert_eq!(h.lease_cnf(&child), LeaseCnf::Recorded(Some(x5t)));
+    // The DPoP-bound parent's child, bound to the same key.
+    let proof = key.proof("POST", &format!("{PUBLIC_URL}/token"), Some(&dpop), now());
+    let a = h
+        .token(
+            Via::Native(Some(&c.coder)),
+            &exchange_body(&dpop, "coder", json!({"client_id": "coder"})),
+            &[("DPoP", proof)],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let token = a.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(h.lease_cnf(&token), LeaseCnf::Recorded(Some(jkt)));
+    h.stop().await;
+}
+
+/// ADR-0033 for a lease issued before the upgrade (no `lease_cnf` row, as migration 8 leaves
+/// every lease of a run that was live at the upgrade): a PEP's unsigned chain cannot tell
+/// whether the hop's token is bound, so it is refused an approval (fail safe), with the
+/// reason and a `deny` record, for a bound hop and for a bearer hop alike. The hop's own
+/// request, which proves what its token has, still opens its approval, and the PEP's calls
+/// that no approval gates are decided as before.
+#[tokio::test]
+async fn a_lease_from_before_the_upgrade_gives_a_pep_no_approval_adr0033() {
+    let h = Harness::start(unsigned_chain_opts()).await;
+    let key = DpopKey::generate().unwrap();
+    for (what, hop) in [
+        (
+            "bearer",
+            Hop {
+                token: h.dev_root(None).await,
+                via: h.main(None),
+                dpop: None,
+            },
+        ),
+        (
+            "dpop",
+            Hop {
+                token: h.dev_root(Some(&key)).await,
+                via: h.main(None),
+                dpop: Some(key),
+            },
+        ),
+    ] {
+        h.forget_cnf(&hop.token);
+        assert_eq!(h.lease_cnf(&hop.token), LeaseCnf::Unrecorded, "{what}");
+        let chain = h.chain(&hop.token);
+        let before = h.approvals().await.len();
+        h.pep_is_refused_an_approval(&chain, what).await;
+        assert_eq!(h.approvals().await.len(), before, "{what}");
+        let a = h.hop_deletes(&hop, None).await;
+        assert_eq!(a.code(), "approval_required", "{what}: {}", a.body);
+        assert_eq!(h.approvals().await.len(), before + 1, "{what}");
+        let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+        assert_eq!(
+            v["context"]["reason"], "approval_holder_required",
+            "{what}: {v}"
+        );
+    }
+    h.stop().await;
+}
+
+/// The twin case of ADR-0027, which ADR-0033 leaves only for approvals stored before the
+/// upgrade: the DPoP-bound hop gates a call and opens its approval, and a PEP's unbound
+/// approval of the same call, opened before the upgrade, is still waiting (written straight to
+/// the store here, as the PEP's call cannot open it any more). The two look alike except for
 /// `binding`; each names the other in `same_call_waiting` so the approver can tell. Granting
 /// the hop's lets only the hop through: the PEP is refused, naming it, while its own waits.
 #[tokio::test]
@@ -3384,16 +3655,17 @@ async fn twin_approvals_of_one_call_show_their_holders() {
         dpop: Some(key),
     };
     let chain = h.chain(&hop.token);
-    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
-    assert_eq!(v["context"]["reason"], "approval_required", "{v}");
-    let peps = v["context"]["approval_id"].as_str().unwrap().to_owned();
     let a = h.hop_deletes(&hop, None).await;
     assert_eq!(a.code(), "approval_required", "{}", a.body);
     let hops = a.body["error"]["data"]["approval_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_ne!(peps, hops, "the hop does not join the PEP's approval");
+    let peps = h.unbound_twin_of(&hops);
+    assert_ne!(peps, hops);
+    // The PEP's call now opens no third approval, and joins neither.
+    h.pep_is_refused_an_approval(&chain, "twin").await;
+    assert_eq!(h.approvals().await.len(), 2);
 
     let p = h.admin_approval(&peps).await;
     assert_eq!(p["binding"], json!({"kind": "none"}), "{p}");
@@ -3493,10 +3765,11 @@ async fn twin_approvals_of_one_call_show_their_holders() {
     h.stop().await;
 }
 
-/// ADR-0029: a decline blocks asking again only for the holder that asked. The DPoP-bound
-/// hop's declined approval does not block the PEP's unsigned chain for the same call (which
-/// proves no binding), and the PEP's declined approval does not block the hop; each is then
-/// blocked by its own decline, naming it.
+/// ADR-0029: a decline blocks asking again only for the holder that asked. A PEP's unbound
+/// approval of the DPoP-bound hop's call, stored before the upgrade (ADR-0033) and declined,
+/// does not block the hop; the hop's own decline blocks the hop, naming it; and the PEP's
+/// unsigned chain is refused an approval for the bound hop (`approval_holder_required`)
+/// whether or not a decline blocks it.
 #[tokio::test]
 async fn a_decline_blocks_only_its_own_holder_adr0029() {
     let mut opts = unsigned_chain_opts();
@@ -3534,30 +3807,29 @@ async fn a_decline_blocks_only_its_own_holder_adr0029() {
 
     let a = h.hop_deletes(&hop, None).await;
     assert_eq!(a.code(), "approval_required", "{}", a.body);
+    let first = a.body["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The PEP's approval from before the upgrade, declined: not the hop's holder, so the hop
+    // is asked as usual.
+    let peps = h.unbound_twin_of(&first);
+    decline(peps.clone()).await;
+    let a = h.hop_deletes(&hop, None).await;
+    assert_eq!(a.code(), "approval_required", "{}", a.body);
     let hops = a.body["error"]["data"]["approval_id"]
         .as_str()
         .unwrap()
         .to_owned();
+    assert_eq!(hops, first, "the hop joins its own pending approval");
     decline(hops.clone()).await;
 
-    // The PEP proves no binding: not the declining holder, so it is asked as usual.
-    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
-    assert_eq!(v["context"]["reason"], "approval_required", "{v}");
-    let peps = v["context"]["approval_id"].as_str().unwrap().to_owned();
-    assert_ne!(peps, hops);
-    decline(peps.clone()).await;
-
-    // Each is now blocked by its own decline.
+    // The hop is now blocked by its own decline.
     let a = h.hop_deletes(&hop, None).await;
     assert_eq!(a.code(), "approval_declined", "{}", a.body);
     assert_eq!(a.body["error"]["data"]["approval_id"], hops.as_str());
-    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
-    assert_eq!(v["decision"], false, "{v}");
-    assert_eq!(v["context"]["reason"], "approval_declined", "{v}");
-    assert_eq!(v["context"]["approval_id"], peps.as_str());
-    let r = h.last("delete_repo").await;
-    assert_eq!(r["reason"], "approval_declined", "{r}");
-    assert_eq!(r["approval"]["id"], peps.as_str(), "{r}");
+    // The PEP is refused an approval for the bound hop.
+    h.pep_is_refused_an_approval(&chain, "declined").await;
     h.stop().await;
 }
 

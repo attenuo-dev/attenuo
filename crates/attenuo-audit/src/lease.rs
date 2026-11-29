@@ -12,7 +12,7 @@ use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{
     plan, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     DISTINCT_VALUE_KIND, USAGE_KINDS,
@@ -758,6 +758,8 @@ pub struct MemoryLeaseStore {
     hop_limits: Mutex<BTreeMap<LeaseId, Vec<HopLimit>>>,
     /// The RFC 8707 resources of each bound lease (`record_resources`).
     resources: Mutex<BTreeMap<LeaseId, Vec<String>>>,
+    /// The `cnf` of each lease's token, `None` for a bearer token (`record_cnf`, ADR-0033).
+    cnf: Mutex<BTreeMap<LeaseId, Option<attenuo_token::Confirmation>>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
 }
@@ -1089,6 +1091,7 @@ impl PruneOps for MemoryPrune<'_> {
         s.spans.lock()?.runs.remove(lease);
         s.hop_limits.lock()?.remove(lease);
         s.resources.lock()?.remove(lease);
+        s.cnf.lock()?.remove(lease);
         Ok(found)
     }
 }
@@ -1206,6 +1209,33 @@ impl LeaseRegistry for MemoryLeaseStore {
             .get(lease)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn record_cnf(
+        &self,
+        lease: &LeaseId,
+        cnf: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError> {
+        crate::approval::check_cnf(cnf)?;
+        if !self.rows.lock()?.contains_key(lease) {
+            return Err(AuditError::UnknownLease(lease.0.clone()));
+        }
+        let mut all = self.cnf.lock()?;
+        match all.get(lease) {
+            Some(have) if have.as_ref() == cnf => Ok(()),
+            Some(_) => Err(AuditError::BindingConflict(lease.0.clone())),
+            None => {
+                all.insert(lease.clone(), cnf.cloned());
+                Ok(())
+            }
+        }
+    }
+
+    fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+        Ok(match self.cnf.lock()?.get(lease) {
+            Some(c) => LeaseCnf::Recorded(c.clone()),
+            None => LeaseCnf::Unrecorded,
+        })
     }
 
     fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {
