@@ -32,6 +32,10 @@ spec:
     spec:
       serviceAccountName: {{ include "attenuo.serviceAccountName" . }}
       automountServiceAccountToken: false
+      # No Service environment variables. The server reads none, and a Service named
+      # `attenuo--<x>` in the namespace would add ATTENUO__<X>_... variables, which the
+      # server reads as config overrides and refuses at start.
+      enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -52,7 +56,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: attenuo
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--config", "/etc/attenuo/config/config.toml"]
           env:
@@ -132,6 +140,7 @@ spec:
             timeoutSeconds: 3
           securityContext:
             allowPrivilegeEscalation: false
+            privileged: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]

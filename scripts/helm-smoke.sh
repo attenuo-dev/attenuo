@@ -10,8 +10,10 @@
 # publicUrl without allowInsecureHttp, no config, no policy, config together with
 # existingConfigSecret, an access mode that is not ReadWriteOnce). They also check what the
 # rendered Deployment must always say: one replica, strategy Recreate, a non-root user, a
-# read-only root filesystem, no service account token, and no admin port on the Service or
-# the Ingress.
+# read-only root filesystem, no privilege, every capability dropped, the runtime's seccomp
+# profile, no service account token and no Service environment variables, resource requests
+# and a memory limit, and no admin port on the Service or the Ingress. The optional
+# NetworkPolicy, PodDisruptionBudget and image digest render as asked.
 #
 # Cluster test (needs `helm`, `kubectl` and a cluster; CI uses kind): a fake GitHub MCP server
 # (examples/github-leak-demo/fake_github_mcp.py, in the stock Python image) and the chart
@@ -63,6 +65,14 @@ has "runAsNonRoot: true"
 has "readOnlyRootFilesystem: true"
 has "automountServiceAccountToken: false"
 has "terminationGracePeriodSeconds: 35"
+has "enableServiceLinks: false"
+has "privileged: false"
+has 'drop: ["ALL"]'
+has "type: RuntimeDefault"
+has "memory: 128Mi"
+has "memory: 1Gi"
+lacks "kind: NetworkPolicy"
+lacks "kind: PodDisruptionBudget"
 has "failureThreshold: 150"
 # The admin API is on loopback in the pod unless its Service is on.
 has 'value: "127.0.0.1:9102"'
@@ -80,6 +90,7 @@ svc=$(awk '/^kind: Service$/,/^---$/' <<<"$out")
 if grep -q "9102\|targetPort: admin" <<<"$svc"; then fail "the Service exposes the admin port"; fi
 
 say "render with every optional part on"
+digest="sha256:$(printf 'ab%.0s' $(seq 32))"
 out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${base_values[@]}" \
     --set publicUrl=https://attenuo.example.com --set allowInsecureHttp=false \
     --set issuerKey.existingSecret=attenuo-issuer \
@@ -89,7 +100,13 @@ out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${base_values[@]}
     --set 'extraVolumeMounts[0].name=ca' --set 'extraVolumeMounts[0].mountPath=/etc/attenuo/ca' \
     --set ingress.enabled=true --set ingress.className=nginx \
     --set 'ingress.hosts[0].host=attenuo.example.com' \
-    --set 'extraEnv[0].name=ATTENUO__LIMITS__MAX_IN_FLIGHT' --set-string 'extraEnv[0].value=64')
+    --set 'extraEnv[0].name=ATTENUO__LIMITS__MAX_IN_FLIGHT' --set-string 'extraEnv[0].value=64' \
+    --set "image.digest=$digest" \
+    --set networkPolicy.enabled=true --set podDisruptionBudget.enabled=true \
+    --set 'networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.team=edge' \
+    --set 'networkPolicy.metricsFrom[0].namespaceSelector.matchLabels.team=monitoring' \
+    --set 'networkPolicy.adminFrom[0].podSelector.matchLabels.role=operator' \
+    --set 'networkPolicy.egress[0].ports[0].port=53' --set 'networkPolicy.egress[0].ports[0].protocol=UDP')
 has "kind: Ingress"
 has "$release-attenuo-admin"
 has "$release-attenuo-metrics"
@@ -102,6 +119,25 @@ has "ATTENUO__METRICS__ENABLED"
 has "ATTENUO__LIMITS__MAX_IN_FLIGHT"
 lacks "kind: PersistentVolumeClaim"
 lacks "ALLOW_INSECURE_HTTP"
+has "@$digest\""
+has "kind: PodDisruptionBudget"
+has "maxUnavailable: 0"
+np=$(awk '/^kind: NetworkPolicy$/,/^---$/' <<<"$out")
+[ -n "$np" ] || fail "no NetworkPolicy in the render"
+for want in "port: http" "port: metrics" "port: admin" "team: edge" "team: monitoring" \
+    "role: operator" "- Egress" "port: 53"; do
+    grep -qF -- "$want" <<<"$np" || fail "the NetworkPolicy lacks: $want"
+done
+
+say "a NetworkPolicy without the admin and metrics ports"
+out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${base_values[@]}" \
+    --set networkPolicy.enabled=true)
+np=$(awk '/^kind: NetworkPolicy$/,/^---$/' <<<"$out")
+[ -n "$np" ] || fail "no NetworkPolicy in the render"
+grep -qF "port: http" <<<"$np" || fail "the NetworkPolicy does not open the main port"
+for bad in "port: metrics" "port: admin" "- Egress" "from:"; do
+    if grep -qF -- "$bad" <<<"$np"; then fail "the NetworkPolicy has: $bad"; fi
+done
 ing=$(awk '/^kind: Ingress$/,/^---$/' <<<"$out")
 [ -n "$ing" ] || fail "no Ingress in the render"
 # A host given without paths gets "/".

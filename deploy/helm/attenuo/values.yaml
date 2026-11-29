@@ -6,6 +6,9 @@ image:
   repository: ghcr.io/attenuo-dev/attenuo
   # Defaults to the chart's appVersion.
   tag: ""
+  # An image digest (sha256:<hex>). When set it is used in place of the tag, so the pod
+  # runs exactly the image you checked, even if the tag is moved.
+  digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
@@ -133,7 +136,41 @@ startupProbe:
 # then the checkpoint sink and the notifiers, then the telemetry flush.
 terminationGracePeriodSeconds: 35
 
-resources: {}
+# Requests so the scheduler reserves room for the pod; a memory limit so a leak cannot take
+# the node. See docs/guides/capacity.md for what the server used under load on one machine,
+# and size these for your own traffic.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 1Gi
+
+# A NetworkPolicy for the pod. Off by default because the right peers depend on your
+# cluster (the ingress controller's namespace, the Prometheus namespace). When on, only the
+# ports below can be reached:
+#   - the main port, from the peers in ingressFrom, or from every source when it is empty;
+#   - the metrics port (metrics.enabled), only from the peers in metricsFrom;
+#   - the admin port (admin.service.enabled), only from the peers in adminFrom.
+# Each list holds NetworkPolicy peers, for example
+#   - namespaceSelector:
+#       matchLabels:
+#         kubernetes.io/metadata.name: ingress-nginx
+# With egress set, only those egress rules are allowed (include DNS, the upstream MCP
+# servers, the IdP's JWKS URLs and the audit sink); with egress empty, egress is not limited.
+# Whether the kubelet's probes are subject to the policy depends on your CNI; most allow them.
+networkPolicy:
+  enabled: false
+  ingressFrom: []
+  metricsFrom: []
+  adminFrom: []
+  egress: []
+
+# A PodDisruptionBudget with maxUnavailable 0. There is one replica, so this blocks every
+# voluntary eviction: `kubectl drain` then waits until you delete the pod yourself, at a time
+# you choose. Off by default, because it blocks unattended node upgrades.
+podDisruptionBudget:
+  enabled: false
 podAnnotations: {}
 podLabels: {}
 nodeSelector: {}

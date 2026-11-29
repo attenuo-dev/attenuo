@@ -1,0 +1,16 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# One replica: this budget allows no voluntary eviction, so `kubectl drain` waits until
+# someone deletes the pod by hand, at a time they chose (the pod then restarts on another
+# node, with a short gap in service).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "attenuo.fullname" . }}
+  labels:
+    {{- include "attenuo.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "attenuo.selectorLabels" . | nindent 6 }}
+{{- end }}
