@@ -78,6 +78,41 @@ pub(crate) fn fetch_client(
         .build()
 }
 
+/// [`fetch_client`] that trusts `roots` and nothing else: not the built-in web PKI roots.
+/// For a fetch whose answer is itself a set of trust roots (a SPIFFE bundle), where a web
+/// PKI CA must not be able to vouch for the endpoint once the operator names its CA.
+///
+/// # Errors
+///
+/// As [`fetch_client`].
+pub(crate) fn fetch_client_only(
+    timeout: Duration,
+    roots: &[reqwest::Certificate],
+) -> reqwest::Result<reqwest::Client> {
+    roots
+        .iter()
+        .fold(
+            fetch_client_builder(timeout).tls_built_in_root_certs(false),
+            |b, c| b.add_root_certificate(c.clone()),
+        )
+        .build()
+}
+
+/// The CA certificates of a CA file, as [`read_ca_pem`] reads them, and the SHA-256 of the
+/// file's bytes as read (lowercase hex).
+///
+/// # Errors
+///
+/// As [`read_ca_pem`].
+pub(crate) fn read_ca_pem_and_digest(
+    path: &std::path::Path,
+) -> Result<(Vec<reqwest::Certificate>, String), String> {
+    use sha2::{Digest, Sha256};
+    let pem = read_ca_file(path)?;
+    let certs = ca_pem_certs(&pem)?;
+    Ok((certs, hex::encode(Sha256::digest(&pem))))
+}
+
 /// The CA certificates of an `[[idps]]` or `[[actor_trust]]` `ca_pem_path`: every
 /// `CERTIFICATE` block of a PEM file. Other blocks (a private key, say) are ignored.
 ///

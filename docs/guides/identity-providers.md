@@ -405,7 +405,7 @@ federation {
 }
 ```
 
-Use `https_web`, with `acme` or with `serving_cert_file` (a certificate from a public CA, or from your own CA named in `tls_client_spiffe_bundle_ca_pem_path` below). SPIRE's default profile, `https_spiffe`, does not work: its certificate is an SVID that must be checked against a bundle, and attenuo does not do that. Tested: SPIRE 1.16.0's bundle holds one `x509-svid` key with exactly one certificate in `x5c`, a `jwt-svid` key, `spiffe_sequence` 1 and `spiffe_refresh_hint` 300.
+Use `https_web`, with `acme` or with `serving_cert_file` (a certificate from a public CA, or from your own CA named in `tls_client_spiffe_bundle_ca_pem_path` below). With that file set, attenuo trusts only its CAs for the bundle endpoint, not the web PKI roots: the bundle is your trust roots, so no public CA should vouch for it. Without the file, any web PKI CA that issues a certificate for the endpoint's host does. SPIRE's default profile, `https_spiffe`, does not work: its certificate is an SVID that must be checked against a bundle, and attenuo does not do that. A fetch from it fails TLS verification: the WARN line `SPIFFE bundle fetch failed` names the TLS error and has a `hint` that says to use `https_web` or the CA file. Tested: SPIRE 1.16.0's bundle holds one `x509-svid` key with exactly one certificate in `x5c`, a `jwt-svid` key, `spiffe_sequence` 1 and `spiffe_refresh_hint` 300.
 
 **2. One entry per workload.** Register the workload in SPIRE as usual. Each agent (or PEP) gets an entry with its SPIFFE ID and the bundle URL:
 
@@ -436,6 +436,7 @@ The trust domain is the one of the SPIFFE ID; entries that share a URL must all 
 
 Notes:
 
+- If you rebuild the SPIRE server and its bundle's `spiffe_sequence` starts again lower, attenuo refuses the new bundle (an old copy must not bring back a removed CA) until the bundle it holds is past its maximum age, 3600 seconds after its last good fetch; then it takes the new one. A restart of attenuo takes it at once; `attenuo admin agent reload` does not. The WARN line says when.
 - When the endpoint is down, the last good bundle is used for up to 3600 seconds after its fetch; after that no one authenticates with it until a fetch succeeds. A bundle that attenuo cannot read is refused whole, and the last good one stays. The WARN line `SPIFFE bundle fetch failed` says why; the metrics `spiffe_bundle_fetches_total`, `spiffe_bundle_age_seconds` and `spiffe_bundles_unusable` show it ([metrics](../reference/http-api.md#metrics)).
 - There are no CRLs for these entries. SVIDs are short-lived; to stop trusting a CA, remove it from the bundle.
 - The full rules are in the [config reference](../reference/config.md#tls-client-certificates-from-a-spiffe-bundle).

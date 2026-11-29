@@ -283,7 +283,8 @@ pub mod fuzzing {
         use sha2::Digest as _;
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "not JSON".to_owned())?;
-        let parsed = crate::client_spiffe::parse(&doc)?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let parsed = crate::client_spiffe::parse(&doc, now)?;
         crate::client_spiffe::Roots::new(parsed.roots.clone())?;
         let shas = parsed
             .roots

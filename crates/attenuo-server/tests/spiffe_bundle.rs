@@ -877,6 +877,36 @@ async fn an_anonymous_caller_cannot_force_fetches() {
     h.stop().await;
 }
 
+/// Before the first fetch, certificates that do not carry the entry's SPIFFE ID (from a
+/// rogue CA, or from the bundle's own root) make no fetch at all, on both listeners; the first
+/// certificate that carries it does.
+#[tokio::test]
+async fn a_certificate_without_the_entrys_id_makes_no_fetch() {
+    let h = Harness::start(Opts::default()).await;
+    let rogue = Ca::new("rogue");
+    for cert in [
+        svid(&rogue, &["spiffe://example.org/ns/agents/sa/intruder"]),
+        svid(&rogue, &[REVIEWER]),
+        svid(&h.root, &[REVIEWER]),
+        rogue.client(|_| {}),
+    ] {
+        for via in [Via::Native(Some(&cert)), Via::Fwd(Some(&cert))] {
+            h.exchange(via, "coder").await.refused("without coder's ID");
+        }
+    }
+    assert_eq!(
+        h.spire.hits("/bundle"),
+        0,
+        "no fetch before the first that needs it"
+    );
+    assert_eq!(h.metric("spiffe_bundle_fetches_total{result=\"ok\"}"), "0");
+    h.exchange(Via::Native(Some(&svid(&rogue, &[CODER]))), "coder")
+        .await
+        .refused("coder's ID from a rogue CA");
+    assert_eq!(h.spire.hits("/bundle"), 1, "the ID makes the first fetch");
+    h.stop().await;
+}
+
 /// With certificate-bound tokens, a token issued to an SVID is bound to it and capped at its
 /// `notAfter`.
 #[tokio::test]

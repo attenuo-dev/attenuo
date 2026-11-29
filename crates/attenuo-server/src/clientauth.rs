@@ -4522,6 +4522,8 @@ mod tests {
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
+            // Valid at [`now`] too, where the SPIFFE bundle tests read it as a root.
+            params.not_before = now() - time::Duration::days(1);
             let cert = params.self_signed(&key).unwrap();
             let (pem, der) = (cert.pem(), cert.der().to_vec());
             Self {
@@ -4540,11 +4542,25 @@ mod tests {
 
         /// A client certificate with these names, valid around [`now`].
         fn client(&self, names: Vec<rcgen::SanType>) -> ClientCertificate {
+            self.client_dated(
+                names,
+                now() - time::Duration::days(1),
+                now() + time::Duration::days(1),
+            )
+        }
+
+        /// A client certificate with these names and dates.
+        fn client_dated(
+            &self,
+            names: Vec<rcgen::SanType>,
+            not_before: OffsetDateTime,
+            not_after: OffsetDateTime,
+        ) -> ClientCertificate {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
             params.subject_alt_names = names;
-            params.not_before = now() - time::Duration::days(1);
-            params.not_after = now() + time::Duration::days(1);
+            params.not_before = not_before;
+            params.not_after = not_after;
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
             ClientCertificate::new(params.signed_by(&key, &issuer).unwrap().der().clone())
@@ -6910,5 +6926,117 @@ mod tests {
             .fetch_certificate(&mut f, &["coder"], Some(&cert), now())
             .await;
         assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reload_with_another_trust_domain_or_endpoint_ca_fetches_anew() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let root = TestCa::new("example.org root");
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = TestCa::new("endpoint CA one").write(dir.path(), "endpoint-ca.pem");
+        let with_ca = |id: &str| AgentConfig {
+            tls_client_spiffe_bundle_ca_pem_path: Some(ca_path.clone()),
+            ..from_bundle("coder", BUNDLE_URL, id)
+        };
+        let rules = bundle_rules();
+        let fetch = |c: &Clients, cert: &ClientCertificate| {
+            let c = c.clone();
+            let cert = cert.clone();
+            async move {
+                let mut f = FetchedKey::none();
+                c.fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+                    .await;
+                f.bundles[0].outcome.is_ok()
+            }
+        };
+        let cert = root.client(vec![uri(CODER_ID)]);
+        let (old, _) = rules.check(&[with_ca(CODER_ID)], &[], now()).unwrap();
+        let (_, calls) = fake_bundle(&old.agents, "coder", bundle_doc(&[&root], 1));
+        assert!(fetch(&old.agents, &cert).await);
+        assert_eq!(calls.load(SeqCst), 1);
+        // The same entry again: inherited, no fetch (the control).
+        let (same, _) = rules.check(&[with_ca(CODER_ID)], &[], now()).unwrap();
+        let (_, same_calls) = fake_bundle(&same.agents, "coder", bundle_doc(&[&root], 1));
+        same.inherit_bundles(&old);
+        assert!(fetch(&same.agents, &cert).await);
+        assert_eq!(same_calls.load(SeqCst), 0);
+        // The same URL for another trust domain: not inherited.
+        let other_id = "spiffe://other.org/ns/agents/sa/coder";
+        let (moved, _) = rules.check(&[with_ca(other_id)], &[], now()).unwrap();
+        let (_, moved_calls) = fake_bundle(&moved.agents, "coder", bundle_doc(&[&root], 1));
+        moved.inherit_bundles(&old);
+        fetch(&moved.agents, &root.client(vec![uri(other_id)])).await;
+        assert_eq!(
+            moved_calls.load(SeqCst),
+            1,
+            "another trust domain fetches anew"
+        );
+        // The same path with another endpoint CA in it: not inherited.
+        TestCa::new("endpoint CA two").write(dir.path(), "endpoint-ca.pem");
+        let (rewritten, _) = rules.check(&[with_ca(CODER_ID)], &[], now()).unwrap();
+        let (_, rewritten_calls) = fake_bundle(&rewritten.agents, "coder", bundle_doc(&[&root], 1));
+        rewritten.inherit_bundles(&old);
+        assert!(fetch(&rewritten.agents, &cert).await);
+        assert_eq!(
+            rewritten_calls.load(SeqCst),
+            1,
+            "another endpoint CA fetches anew"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bundle_fetched_from_another_source_is_not_used() {
+        let root = TestCa::new("example.org root");
+        let list = [from_bundle("coder", BUNDLE_URL, CODER_ID)];
+        let rules = bundle_rules();
+        let (one, _) = rules.check(&list, &[], now()).unwrap();
+        let (two, _) = rules.check(&list, &[], now()).unwrap();
+        fake_bundle(&one.agents, "coder", bundle_doc(&[&root], 1));
+        let cert = root.client(vec![uri(CODER_ID)]);
+        let mut f = FetchedKey::none();
+        one.agents
+            .fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
+        let h = HeaderMap::new();
+        assert!(one
+            .agents
+            .authenticate_with(&h, Some("coder"), None, None, &f, Some(&cert), now())
+            .is_ok());
+        // The same entry of other lists (a reload that did not inherit): another source, so
+        // the lookup made for the first does not count; fail closed.
+        let e = two
+            .agents
+            .authenticate_with(&h, Some("coder"), None, None, &f, Some(&cert), now())
+            .unwrap_err();
+        assert_eq!(e.stable_code(), "client_authentication_failed");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_outside_its_dates_makes_no_unknown_issuer_refetch() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (root, rogue) = (TestCa::new("example.org root"), TestCa::new("rogue"));
+        let (sets, _) = bundle_rules()
+            .check(&[from_bundle("coder", BUNDLE_URL, CODER_ID)], &[], now())
+            .unwrap();
+        let c = sets.agents;
+        let (_, calls) = fake_bundle(&c, "coder", bundle_doc(&[&root], 1));
+        let fetch = |cert: ClientCertificate| {
+            let c = &c;
+            async move {
+                let mut f = FetchedKey::none();
+                c.fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+                    .await;
+            }
+        };
+        fetch(root.client(vec![uri(CODER_ID)])).await;
+        assert_eq!(calls.load(SeqCst), 1);
+        let day = time::Duration::days(1);
+        // The right ID from an unknown issuer, expired or not yet valid: no refetch.
+        fetch(rogue.client_dated(vec![uri(CODER_ID)], now() - day * 3, now() - day)).await;
+        fetch(rogue.client_dated(vec![uri(CODER_ID)], now() + day, now() + day * 3)).await;
+        assert_eq!(calls.load(SeqCst), 1);
+        // Within its dates: the one refetch.
+        fetch(rogue.client(vec![uri(CODER_ID)])).await;
+        assert_eq!(calls.load(SeqCst), 2);
     }
 }

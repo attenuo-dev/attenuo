@@ -3201,10 +3201,11 @@ pub struct AgentConfig {
     /// `tls_client_cert_sha256`, `tls_client_cert_from_jwks` or the CRL keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_spiffe_bundle_url: Option<String>,
-    /// PEM file of CA certificates trusted, for the TLS certificate of
-    /// `tls_client_spiffe_bundle_url` only, in addition to the built-in web PKI roots, as
-    /// [`IdpConfig::ca_pem_path`]. Read at start and by an agents reload; only with
-    /// `tls_client_spiffe_bundle_url`.
+    /// PEM file of the CA certificates trusted for the TLS certificate of
+    /// `tls_client_spiffe_bundle_url`, and the only ones: when it is set, the built-in web PKI
+    /// roots are not trusted for that endpoint (unlike [`IdpConfig::ca_pem_path`], which adds
+    /// to them), since the bundle it serves is the set of trust roots. Read at start and by an
+    /// agents reload; only with `tls_client_spiffe_bundle_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_spiffe_bundle_ca_pem_path: Option<PathBuf>,
 }

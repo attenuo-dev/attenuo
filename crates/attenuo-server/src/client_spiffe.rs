@@ -20,21 +20,27 @@
 //! - An `x509-svid` key's `x5c` is an array of exactly one certificate (§4.2.1), in standard
 //!   base64 DER of at most 16 KiB that rustls-webpki parses ([`crate::client_x5c::certificate`]).
 //!   It must be a CA certificate (`basicConstraints` `CA:TRUE`) that can be a trust anchor.
-//! - 1 to [`MAX_BUNDLE_ROOTS`] distinct certificates; a certificate listed twice counts once.
+//! - At most [`MAX_BUNDLE_ROOTS`] distinct certificates; a certificate listed twice counts
+//!   once. A certificate outside its dates (`notBefore`, `notAfter`) at the fetch is skipped,
+//!   since rustls-webpki does not check the dates of a trust anchor; at least one must be left.
 //! - The key's other members (`kty`, `n`, `x`, `kid` and so on) are not read: the certificate
 //!   is the root.
 //!
 //! Any failure refuses the whole document: the bundle in force stays in force, as a failed
 //! fetch would leave it. A document with a `spiffe_sequence` lower than the bundle in force,
-//! or with none while the bundle in force has one, is refused the same way, so an old copy of
-//! the bundle cannot bring back a removed root.
+//! or with none while the bundle in force has one, is refused the same way while the bundle
+//! in force may still be used, so an old copy of the bundle cannot bring back a removed root.
+//! Once the bundle in force is past [`MAX_AGE_SECS`] it gives no trust, and its sequence no
+//! longer applies: an endpoint rebuilt with a sequence that started again is accepted then. An
+//! equal sequence with other roots is accepted, as some issuers do not raise it.
 //!
 //! # Fetches ([`BundleSource`])
 //!
 //! The fetch rules of the key URLs ([`crate::idp::jwks::fetch_json`]): `https://` only (plain
 //! `http://` only to a loopback host), no redirects, [`MAX_BUNDLE_BYTES`], a
-//! [`FETCH_TIMEOUT`], the endpoint's certificate checked against the built-in web PKI roots
-//! plus `tls_client_spiffe_bundle_ca_pem_path`. One source per URL, shared by every entry of
+//! [`FETCH_TIMEOUT`]. The endpoint's certificate is checked against the CA certificates of
+//! `tls_client_spiffe_bundle_ca_pem_path` only, when it is set (the bundle is the trust roots,
+//! so no web PKI CA can vouch for it then), and against the built-in web PKI roots otherwise. One source per URL, shared by every entry of
 //! both lists that names it. Nothing is fetched at start: the first request that needs the
 //! bundle fetches it, and until a fetch succeeds the entry authenticates no one.
 //!
@@ -51,7 +57,8 @@
 //!   it. After that the entry authenticates no one until a fetch succeeds. So a removed root
 //!   stops being trusted within [`MAX_AGE_SECS`], whatever happens to the endpoint.
 //! - **Unknown issuer.** A certificate that carries the entry's name and is within its dates,
-//!   but none of whose issuers is a root of the bundle, makes one refetch, at most once per
+//!   but none of whose issuers is a root of the bundle ([`Roots::knows_issuer`]: by name, and
+//!   by key identifier where both sides have one), makes one refetch, at most once per
 //!   [`FORCED_REFETCH_COOLDOWN_SECS`] per source (a new root that the bundle in force does
 //!   not have yet).
 //! - One fetch at a time per source, in a task of its own, so a caller that goes away does not
@@ -104,11 +111,13 @@ pub(crate) struct Parsed {
     pub(crate) roots: Vec<CertificateDer<'static>>,
     pub(crate) sequence: Option<u64>,
     pub(crate) refresh_hint: Option<u64>,
+    /// Distinct `x509-svid` certificates left out because they were outside their dates.
+    pub(crate) out_of_date: usize,
 }
 
-/// Read a bundle document by the rules of the module docs. The error is a fixed text that
-/// names a key by its index, never the document's content.
-pub(crate) fn parse(doc: &Value) -> Result<Parsed, String> {
+/// Read a bundle document by the rules of the module docs, at `now` (Unix seconds). The
+/// error is a fixed text that names a key by its index, never the document's content.
+pub(crate) fn parse(doc: &Value, now: i64) -> Result<Parsed, String> {
     let Some(obj) = doc.as_object() else {
         return Err("the bundle is not a JSON object".into());
     };
@@ -133,6 +142,8 @@ pub(crate) fn parse(doc: &Value) -> Result<Parsed, String> {
         ));
     }
     let mut roots: Vec<CertificateDer<'static>> = Vec::new();
+    let mut seen: Vec<CertificateDer<'static>> = Vec::new();
+    let mut out_of_date = 0;
     for (i, key) in keys.iter().enumerate() {
         let Some(key) = key.as_object() else {
             return Err(format!("key {i} is not a JSON object"));
@@ -158,22 +169,43 @@ pub(crate) fn parse(doc: &Value) -> Result<Parsed, String> {
                  (basicConstraints CA:TRUE)"
             ));
         }
-        if !roots.contains(&der) {
-            roots.push(der);
+        if seen.contains(&der) {
+            continue;
         }
-        if roots.len() > MAX_BUNDLE_ROOTS {
+        seen.push(der.clone());
+        if seen.len() > MAX_BUNDLE_ROOTS {
             return Err(format!(
                 "the bundle holds more than {MAX_BUNDLE_ROOTS} x509-svid certificates"
             ));
         }
+        // rustls-webpki does not check a trust anchor's dates: a root outside them is left
+        // out here.
+        match crate::client_pki::validity(der.as_ref()) {
+            Some((not_before, not_after)) if not_before <= now && now <= not_after => {
+                roots.push(der);
+            }
+            Some(_) => out_of_date += 1,
+            None => {
+                return Err(format!(
+                    "x509-svid key {i}: the x5c certificate has dates that cannot be read"
+                ))
+            }
+        }
+    }
+    if seen.is_empty() {
+        return Err("the bundle holds no x509-svid key".into());
     }
     if roots.is_empty() {
-        return Err("the bundle holds no x509-svid key".into());
+        return Err(format!(
+            "every x509-svid certificate of the bundle ({}) is outside its dates",
+            seen.len()
+        ));
     }
     Ok(Parsed {
         roots,
         sequence,
         refresh_hint,
+        out_of_date,
     })
 }
 
@@ -194,7 +226,25 @@ pub(crate) fn roots_sha256(roots: &[CertificateDer<'_>]) -> String {
 /// test of an unknown-issuer refetch.
 pub(crate) struct Roots {
     pub(crate) ca: Arc<CaFile>,
-    subjects: Vec<Vec<u8>>,
+    /// Each root's subject name, and its subject key identifier when it has one.
+    subjects: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// The `keyIdentifier` of a certificate's subject key identifier (2.5.29.14): `None` without
+/// the extension, or when it cannot be read.
+fn subject_key_id(cert: &[u8]) -> Option<Vec<u8>> {
+    let value = crate::client_pki::extension(cert, &[0x55, 0x1d, 0x0e])??;
+    let (id, rest) = crate::client_pki::expect(value, 0x04)?;
+    rest.is_empty().then(|| id.to_vec())
+}
+
+/// The `keyIdentifier` ([0]) of a certificate's authority key identifier (2.5.29.35): `None`
+/// without the extension or the field, or when it cannot be read.
+fn authority_key_id(cert: &[u8]) -> Option<Vec<u8>> {
+    let value = crate::client_pki::extension(cert, &[0x55, 0x1d, 0x23])??;
+    let (aki, _) = crate::client_pki::expect(value, 0x30)?;
+    let (tag, id, _) = crate::client_pki::element(aki)?;
+    (tag == 0x80).then(|| id.to_vec())
 }
 
 impl Roots {
@@ -202,7 +252,10 @@ impl Roots {
         let sha256 = roots_sha256(&roots);
         let subjects = roots
             .iter()
-            .filter_map(|c| crate::client_pki::tbs(c.as_ref()).map(|t| t.subject.to_vec()))
+            .filter_map(|c| {
+                crate::client_pki::tbs(c.as_ref())
+                    .map(|t| (t.subject.to_vec(), subject_key_id(c.as_ref())))
+            })
             .collect();
         let ca = crate::client_pki::ca_roots(roots, sha256, "of the bundle")?;
         Ok(Self {
@@ -212,13 +265,27 @@ impl Roots {
     }
 
     /// Whether a certificate of `cert`'s chain (its own, or an intermediate the client sent
-    /// and the connection kept) names a root of these as its issuer. Names only: no
-    /// signature. A test of whether a refetch may help, never a trust decision.
+    /// and the connection kept) names a root of these as its issuer: the root's subject is
+    /// the certificate's issuer name and, when the certificate has an authority key
+    /// identifier and the root a subject key identifier, the two are equal. So a new root
+    /// with the subject of an old one is not taken for it. No signature is checked: a test of
+    /// whether a refetch may help, never a trust decision.
     pub(crate) fn knows_issuer(&self, cert: &ClientCertificate) -> bool {
-        let chain = std::iter::once(cert.der()).chain(cert.intermediates().into_iter().flatten());
-        chain
-            .filter_map(|c| crate::client_pki::tbs(c.as_ref()))
-            .any(|t| self.subjects.iter().any(|s| s.as_slice() == t.issuer))
+        let mut chain =
+            std::iter::once(cert.der()).chain(cert.intermediates().into_iter().flatten());
+        chain.any(|c| {
+            let Some(t) = crate::client_pki::tbs(c.as_ref()) else {
+                return false;
+            };
+            let aki = authority_key_id(c.as_ref());
+            self.subjects.iter().any(|(subject, ski)| {
+                subject.as_slice() == t.issuer
+                    && match (&aki, ski) {
+                        (Some(a), Some(s)) => a == s,
+                        _ => true,
+                    }
+            })
+        })
     }
 }
 
@@ -581,7 +648,7 @@ async fn fetch(inner: &Inner) -> Result<(Parsed, Arc<Roots>), (FetchResult, Stri
     let doc = doc.map_err(|e| (FetchResult::Unavailable, e))?;
     let shown = crate::idp::jwks::url_for_log(&inner.url);
     let refused = |e: String| (FetchResult::Refused, format!("{shown}: {e}"));
-    let parsed = parse(&doc).map_err(refused)?;
+    let parsed = parse(&doc, inner.clock.now_utc().unix_timestamp()).map_err(refused)?;
     let same = inner
         .lock()
         .bundle
@@ -602,21 +669,30 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
         st.fetching = false;
         // One fetch at a time: the one ending is the last one started.
         st.ended = st.started;
-        // An older copy of the bundle never replaces the one in force.
-        let outcome = outcome.and_then(|(parsed, roots)| {
-            match (st.bundle.as_ref().and_then(|b| b.sequence), parsed.sequence) {
-                (Some(old), new) if new.is_none_or(|n| n < old) => Err((
-                    FetchResult::Refused,
-                    format!(
-                        "{}: spiffe_sequence {} is older than the {old} of the bundle in force",
-                        crate::idp::jwks::url_for_log(&inner.url),
-                        new.map_or_else(|| "(none)".to_owned(), |n| n.to_string())
-                    ),
-                )),
-                _ => Ok((parsed, roots)),
-            }
+        // An older copy of the bundle never replaces one that may still be used. Past the
+        // maximum age the bundle in force gives no trust, so its sequence is no floor: an
+        // endpoint rebuilt with a sequence that started again is accepted then.
+        let floor = st
+            .bundle
+            .as_ref()
+            .filter(|b| b.usable_at(now))
+            .and_then(|b| b.sequence.map(|s| (s, b.fetched_at)));
+        let outcome = outcome.and_then(|(parsed, roots)| match (floor, parsed.sequence) {
+            (Some((old, fetched_at)), new) if new.is_none_or(|n| n < old) => Err((
+                FetchResult::Refused,
+                format!(
+                    "{}: spiffe_sequence {} is older than the {old} of the bundle in force. If \
+                     the bundle endpoint was rebuilt and its sequence started again, the new \
+                     bundle is accepted once the bundle in force is past its maximum age, at \
+                     {} (Unix time), or after a restart",
+                    crate::idp::jwks::url_for_log(&inner.url),
+                    new.map_or_else(|| "(none)".to_owned(), |n| n.to_string()),
+                    fetched_at + MAX_AGE_SECS
+                ),
+            )),
+            _ => Ok((parsed, roots)),
         });
-        match outcome {
+        let result = match outcome {
             Ok((parsed, roots)) => {
                 let changed = st
                     .bundle
@@ -635,6 +711,7 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                         roots = bundle.roots.ca.len(),
                         roots_sha256 = %bundle.roots.ca.sha256(),
                         sequence = ?bundle.sequence,
+                        out_of_date_left_out = parsed.out_of_date,
                         "SPIFFE bundle fetched; its X.509 roots are in force"
                     );
                 } else {
@@ -652,11 +729,20 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                     .min(MAX_BACKOFF_SECS);
                 st.retry_at = Some(now + backoff);
                 let in_force = st.bundle.as_ref().map(|b| b.usable_at(now));
+                // A TLS failure on SPIRE's default profile is the usual first mistake. The
+                // hint is on every unavailable result, worded for that case, so that no
+                // decision is made on the error's text.
+                let hint = (result == FetchResult::Unavailable).then_some(
+                    "if the cause is the bundle endpoint's TLS certificate: use SPIRE's https_web \
+                     profile (https_spiffe is not supported), with a certificate from a web PKI \
+                     CA or from the CA in tls_client_spiffe_bundle_ca_pem_path",
+                );
                 // The detail names the URL and the cause: logged, never answered (SR-17).
                 tracing::warn!(
                     trust_domain = %inner.trust_domain,
                     result = result.label(),
                     detail = ?detail,
+                    hint,
                     failures = st.failures,
                     retry_in_seconds = backoff,
                     bundle_in_force = match in_force {
@@ -668,12 +754,15 @@ fn end_fetch(inner: &Inner, outcome: Result<(Parsed, Arc<Roots>), (FetchResult, 
                 );
                 result
             }
-        }
+        };
+        // Under the lock, where callers subscribe: a caller that subscribed for a later
+        // fetch never takes this one's end for its own.
+        inner.done.send_modify(|n| *n = n.wrapping_add(1));
+        result
     };
     if let Some(m) = &inner.metrics {
         m.spiffe_bundle_fetch(result);
     }
-    inner.done.send_modify(|n| *n = n.wrapping_add(1));
 }
 
 /// The sources of one start or reload, by normalised URL, shared by the agents and the PEPs,
@@ -747,20 +836,40 @@ impl Sources {
         }
         crate::idp::jwks::check_fetch_url(url)
             .map_err(|e| format!("tls_client_spiffe_bundle_url {url:?}: {e}"))?;
-        let shared = match &mut self.shared_client {
-            Some(c) => c,
-            None => self.shared_client.insert(
-                crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[]).map_err(|e| {
-                    format!(
-                        "the HTTP client cannot be built ({})",
-                        crate::idp::jwks::error_chain(&e)
-                    )
-                })?,
-            ),
+        let built = |e: reqwest::Error| {
+            format!(
+                "the HTTP client cannot be built ({})",
+                crate::idp::jwks::error_chain(&e)
+            )
         };
-        let (client, ca_pem_sha256) =
-            crate::idp::jwks::entry_client_and_ca_digest(shared, ca_pem_path, FETCH_TIMEOUT)
-                .map_err(|e| format!("tls_client_spiffe_bundle_{e}"))?;
+        let (client, ca_pem_sha256) = match ca_pem_path {
+            None => {
+                let shared = match &mut self.shared_client {
+                    Some(c) => c,
+                    None => self
+                        .shared_client
+                        .insert(endpoint_client(None, &[]).map_err(built)?),
+                };
+                (shared.clone(), None)
+            }
+            Some(path) => {
+                let fail = |e: String| {
+                    format!(
+                        "tls_client_spiffe_bundle_ca_pem_path {:?}: {e}",
+                        path.display().to_string()
+                    )
+                };
+                let (roots, sha256) =
+                    crate::idp::jwks::read_ca_pem_and_digest(path).map_err(fail)?;
+                let client = endpoint_client(Some(&roots), &[]).map_err(|e| {
+                    fail(format!(
+                        "a certificate cannot be used as a trust anchor ({})",
+                        crate::idp::jwks::error_chain(&e)
+                    ))
+                })?;
+                (client, Some(sha256))
+            }
+        };
         let s = BundleSource::new(
             url.to_owned(),
             key,
@@ -773,6 +882,20 @@ impl Sources {
         );
         self.list.push(s.clone());
         Ok(s)
+    }
+}
+
+/// The HTTP client of a bundle endpoint: with `only` (the certificates of
+/// `tls_client_spiffe_bundle_ca_pem_path`), trusting those CAs and nothing else; without,
+/// the built-in web PKI roots plus `stand_in_web_roots`, which only a test sets, to stand in
+/// for a public CA.
+fn endpoint_client(
+    only: Option<&[reqwest::Certificate]>,
+    stand_in_web_roots: &[reqwest::Certificate],
+) -> reqwest::Result<reqwest::Client> {
+    match only {
+        Some(roots) => crate::idp::jwks::fetch_client_only(FETCH_TIMEOUT, roots),
+        None => crate::idp::jwks::fetch_client(FETCH_TIMEOUT, stand_in_web_roots),
     }
 }
 
@@ -821,6 +944,9 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A fixed time for [`parse`]: the certificates the tests make are valid at it.
+    const NOW: i64 = 1_900_000_000;
+
     fn ca(name: &str) -> rcgen::Certificate {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -857,12 +983,12 @@ mod tests {
             "spiffe_sequence": 7,
             "spiffe_refresh_hint": 60,
         });
-        let p = parse(&doc).unwrap();
+        let p = parse(&doc, NOW).unwrap();
         assert_eq!(p.roots.len(), 2, "a root listed twice counts once");
         assert_eq!(p.roots[0].as_ref(), a.der().as_ref());
         assert_eq!(p.roots[1].as_ref(), b.der().as_ref());
         assert_eq!((p.sequence, p.refresh_hint), (Some(7), Some(60)));
-        let p = parse(&json!({"keys": [x509(&a)]})).unwrap();
+        let p = parse(&json!({"keys": [x509(&a)]}), NOW).unwrap();
         assert_eq!((p.sequence, p.refresh_hint), (None, None));
         // The order of the keys does not change the roots' digest.
         let ab = roots_sha256(&[a.der().clone(), b.der().clone()]);
@@ -925,7 +1051,7 @@ mod tests {
                 "fractional hint",
             ),
         ] {
-            let e = parse(&doc).expect_err(what);
+            let e = parse(&doc, NOW).expect_err(what);
             assert!(
                 !e.contains("MII"),
                 "{what}: the message quotes the input: {e}"
@@ -1113,6 +1239,301 @@ mod tests {
         // Its age goes on: past the maximum age it is refused.
         clock.advance(Duration::from_secs(MAX_AGE_SECS as u64));
         assert_eq!(new.bundle(now(&clock), |_| true).await.err(), Some(TOO_OLD));
+    }
+
+    #[tokio::test]
+    async fn a_lower_sequence_is_refused_until_the_bundle_in_force_is_too_old() {
+        let clock = attenuo_core::ManualClock::new();
+        let s = source(clock.clone());
+        let (doc, calls) = serve(&s);
+        let (a, b) = (ca("a"), ca("b"));
+        let sha_a = roots_sha256(&[a.der().clone()]);
+        let sha_b = roots_sha256(&[b.der().clone()]);
+        let yes = |_: &Bundle| true;
+        *doc.lock().unwrap() = Ok(json!({"keys": [x509(&a)], "spiffe_sequence": 100}));
+        assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_a.clone()));
+        // The endpoint is rebuilt: its sequence starts again. While the bundle in force may be
+        // used, the lower sequence is refused (an old copy cannot bring back a root).
+        *doc.lock().unwrap() = Ok(json!({"keys": [x509(&b)], "spiffe_sequence": 1}));
+        let fetched = now(&clock);
+        while now(&clock) + 300 < fetched + MAX_AGE_SECS {
+            clock.advance(Duration::from_secs(300));
+            assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_a.clone()));
+        }
+        // A reload in between carries the bundle, and the same rule.
+        let new = source(clock.clone());
+        let (new_doc, _) = serve(&new);
+        *new_doc.lock().unwrap() = Ok(json!({"keys": [x509(&b)], "spiffe_sequence": 1}));
+        new.inherit(&s);
+        clock.advance(Duration::from_secs(61));
+        assert_eq!(
+            sha(&new.bundle(now(&clock), yes).await),
+            Some(sha_a.clone())
+        );
+        // Past the maximum age the old bundle gives no trust, and its sequence no floor.
+        clock.advance(Duration::from_secs(
+            u64::try_from(fetched + MAX_AGE_SECS - now(&clock)).unwrap_or(0) + 61,
+        ));
+        assert_eq!(
+            sha(&new.bundle(now(&clock), yes).await),
+            Some(sha_b.clone())
+        );
+        assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_b.clone()));
+        assert!(calls.load(Ordering::SeqCst) > 2);
+        // And from then on the new sequence is the floor.
+        *doc.lock().unwrap() = Ok(json!({"keys": [x509(&a)], "spiffe_sequence": 0}));
+        clock.advance(Duration::from_secs(300));
+        assert_eq!(sha(&s.bundle(now(&clock), yes).await), Some(sha_b));
+    }
+
+    /// A CA with `name` and a fresh key, and a client certificate it issues (with an authority
+    /// key identifier when `aki`).
+    fn ca_and_leaf(name: &str, aki: bool) -> (rcgen::Certificate, ClientCertificate) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        let root = p.clone().self_signed(&key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut lp = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        lp.use_authority_key_identifier_extension = aki;
+        let issuer = rcgen::Issuer::from_params(&p, &key);
+        let leaf = lp.signed_by(&leaf_key, &issuer).unwrap();
+        (root, ClientCertificate::new(leaf.der().clone()))
+    }
+
+    #[test]
+    fn a_new_root_with_an_old_subject_is_an_unknown_issuer() {
+        let (old, old_leaf) = ca_and_leaf("example.org SPIRE root", true);
+        let (_, new_leaf) = ca_and_leaf("example.org SPIRE root", true);
+        let (_, new_leaf_no_aki) = ca_and_leaf("example.org SPIRE root", false);
+        let (_, other_leaf) = ca_and_leaf("another root", true);
+        assert!(subject_key_id(old.der()).is_some());
+        assert!(authority_key_id(old_leaf.der().as_ref()).is_some());
+        let roots = Roots::new(vec![old.der().clone()]).unwrap();
+        assert!(roots.knows_issuer(&old_leaf));
+        assert!(!roots.knows_issuer(&new_leaf), "same name, another key id");
+        assert!(!roots.knows_issuer(&other_leaf));
+        // Without an authority key identifier only the name can be compared.
+        assert!(roots.knows_issuer(&new_leaf_no_aki));
+    }
+
+    #[test]
+    fn a_root_outside_its_dates_is_left_out() {
+        let dated = |name: &str, from: i64, to: i64| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            p.distinguished_name.push(rcgen::DnType::CommonName, name);
+            p.not_before = time::OffsetDateTime::from_unix_timestamp(from).unwrap();
+            p.not_after = time::OffsetDateTime::from_unix_timestamp(to).unwrap();
+            p.self_signed(&key).unwrap()
+        };
+        let expired = dated("expired", NOW - 200, NOW - 100);
+        let future = dated("future", NOW + 100, NOW + 200);
+        let good = ca("good");
+        let p = parse(
+            &json!({"keys": [x509(&expired), x509(&good), x509(&future)]}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(p.roots, vec![good.der().clone()]);
+        assert_eq!(p.out_of_date, 2);
+        let e = parse(&json!({"keys": [x509(&expired), x509(&future)]}), NOW).unwrap_err();
+        assert!(e.contains("outside its dates"), "{e}");
+        // The edges are inside.
+        let edge = dated("edge", NOW, NOW);
+        assert_eq!(
+            parse(&json!({"keys": [x509(&edge)]}), NOW)
+                .unwrap()
+                .roots
+                .len(),
+            1
+        );
+    }
+
+    /// A one-shot HTTP/1.1 server on 127.0.0.1 that answers every request with `answer`,
+    /// over TLS with `tls` (a certificate chain and key) or plain; and its port and hit count.
+    async fn raw_server(
+        answer: Vec<u8>,
+        tls: Option<(
+            Vec<CertificateDer<'static>>,
+            rustls::pki_types::PrivateKeyDer<'static>,
+        )>,
+    ) -> (u16, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let acceptor = tls.map(|(chain, key)| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let (answer, acceptor, h) = (answer.clone(), acceptor.clone(), h.clone());
+                tokio::spawn(async move {
+                    async fn reply<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+                        mut s: S,
+                        answer: &[u8],
+                        h: &AtomicUsize,
+                    ) {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(answer).await;
+                        let _ = s.shutdown().await;
+                    }
+                    match acceptor {
+                        Some(a) => {
+                            if let Ok(tls) = a.accept(tcp).await {
+                                reply(tls, &answer, &h).await;
+                            }
+                        }
+                        None => reply(tcp, &answer, &h).await,
+                    }
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    /// An HTTP/1.1 200 answer with `body` in chunks of `chunk` bytes and no Content-Length.
+    fn chunked(body: &[u8], chunk: usize) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+            transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+            .to_vec();
+        for c in body.chunks(chunk) {
+            out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            out.extend_from_slice(c);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn a_chunked_answer_over_the_limit_is_refused_as_it_arrives() {
+        let big = json!({"keys": [], "pad": "x".repeat(MAX_BUNDLE_BYTES)}).to_string();
+        let (port, _) = raw_server(chunked(big.as_bytes(), 16 * 1024), None).await;
+        let url = format!("http://127.0.0.1:{port}/");
+        let client = endpoint_client(None, &[]).unwrap();
+        // The shared fetch of the key URLs.
+        let e = crate::idp::jwks::fetch_json(&client, &url, MAX_BUNDLE_BYTES)
+            .await
+            .unwrap_err();
+        assert!(e.contains("document too large"), "{e}");
+        // A chunked answer under the limit is read whole.
+        let small = json!({"keys": [x509(&ca("a"))], "spiffe_sequence": 1}).to_string();
+        let (small_port, _) = raw_server(chunked(small.as_bytes(), 100), None).await;
+        let small_url = format!("http://127.0.0.1:{small_port}/");
+        assert!(
+            crate::idp::jwks::fetch_json(&client, &small_url, MAX_BUNDLE_BYTES)
+                .await
+                .is_ok()
+        );
+        // Through the bundle source: the fetch fails, and no bundle is in force.
+        let clock = attenuo_core::ManualClock::new();
+        let at = |u: &str| {
+            BundleSource::new(
+                u.into(),
+                u.into(),
+                "example.org".into(),
+                None,
+                None,
+                client.clone(),
+                clock.clone(),
+                None,
+            )
+        };
+        let s = at(&url);
+        assert_eq!(
+            s.bundle(now(&clock), |_| true).await.err(),
+            Some(NEVER_FETCHED)
+        );
+        assert_eq!(s.inner.lock().failures, 1);
+        let s = at(&small_url);
+        assert!(s.bundle(now(&clock), |_| true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_ca_file_is_the_only_trust_for_the_bundle_endpoint() {
+        // `web` stands in for a public CA of the built-in roots: the real ones cannot sign
+        // a certificate for a test. `own` is the operator's CA.
+        let make_ca = |name: &str| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            p.distinguished_name.push(rcgen::DnType::CommonName, name);
+            let cert = p.clone().self_signed(&key).unwrap();
+            (p, key, cert)
+        };
+        let serve_from = |p: &rcgen::CertificateParams, k: &rcgen::KeyPair| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut lp = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            lp.subject_alt_names = vec![rcgen::SanType::IpAddress([127, 0, 0, 1].into())];
+            let leaf = lp
+                .signed_by(&key, &rcgen::Issuer::from_params(p, k))
+                .unwrap();
+            (
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+        };
+        let (web_p, web_k, web) = make_ca("stand-in web PKI CA");
+        let (own_p, own_k, own) = make_ca("operator CA");
+        let cert = |c: &rcgen::Certificate| reqwest::Certificate::from_der(c.der()).unwrap();
+        let body = json!({"keys": [x509(&ca("a"))]}).to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (web_port, _) = raw_server(answer.clone(), Some(serve_from(&web_p, &web_k))).await;
+        let (own_port, _) = raw_server(answer, Some(serve_from(&own_p, &own_k))).await;
+        let get = |client: reqwest::Client, port: u16| async move {
+            crate::idp::jwks::fetch_json(&client, &format!("https://127.0.0.1:{port}/"), 1 << 20)
+                .await
+        };
+        // Without a file: the (stand-in) web PKI vouches for the endpoint.
+        assert!(get(endpoint_client(None, &[cert(&web)]).unwrap(), web_port)
+            .await
+            .is_ok());
+        assert!(get(endpoint_client(None, &[cert(&web)]).unwrap(), own_port)
+            .await
+            .is_err());
+        // With a file: its CA, and nothing else, even with the web PKI root at hand.
+        let only = [cert(&own)];
+        assert!(get(
+            endpoint_client(Some(&only), &[cert(&web)]).unwrap(),
+            own_port
+        )
+        .await
+        .is_ok());
+        let e = get(
+            endpoint_client(Some(&only), &[cert(&web)]).unwrap(),
+            web_port,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("certificate"), "{e}");
     }
 
     #[test]

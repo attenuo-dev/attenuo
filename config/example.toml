@@ -305,7 +305,9 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # spiffe_refresh_hint seconds, kept between 30 and 300), so a CA rotation needs no reload.
 # tls_client_auth_san_uri must then be a SPIFFE ID, whose trust domain is the bundle's. Not
 # with tls_client_ca_pem_path, tls_client_cert_sha256, tls_client_cert_from_jwks,
-# tls_client_auth_san_dns or the CRL keys. Optional CA file for the endpoint's own certificate.
+# tls_client_auth_san_dns or the CRL keys. Optional CA file for the endpoint's own certificate:
+# when set, ONLY its CAs are trusted for the endpoint (not the web PKI roots, since the bundle
+# is the trust roots); without it, any web PKI CA vouches for the endpoint.
 # tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
 # tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
 

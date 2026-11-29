@@ -61,9 +61,10 @@ cleanup() {
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
-  if [ "${KEEP:-}" = 1 ] || [ "$rc" != 0 ]; then
+  if [ "${KEEP:-}" = 1 ]; then
     echo "kept $WORK" >&2
   else
+    [ "$rc" != 0 ] && echo "failed (exit $rc); set KEEP=1 to keep the logs in the temp dir" >&2
     rm -rf "$WORK"
   fi
 }
