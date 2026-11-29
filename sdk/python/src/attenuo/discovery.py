@@ -13,9 +13,12 @@ as untrusted:
 - the challenge is parsed as RFC 9110 §11.6.1 says: several challenges in one field or in
   several fields, quoted strings with escapes, ``Bearer`` and ``DPoP`` schemes in any letter
   case. A malformed field, or two challenges that name different documents, is an error;
-- the metadata URL must be ``https://``, or ``http://`` to a loopback address, and on the same
-  origin (scheme, host and port) as the endpoint, unless the caller allows otherwise;
-- no redirect is followed, the body is read up to a size limit, and the request has a timeout;
+- the metadata URL must be on the same origin (scheme, host and port) as the endpoint, and
+  ``https://`` or ``http://`` to the endpoint's own loopback origin, unless the caller allows
+  otherwise;
+- only ``Accept`` and ``Accept-Encoding: identity`` are sent, no redirect is followed, a
+  compressed body is refused, the body is read up to a size limit, and the whole request has
+  one deadline;
 - the body must be a JSON object whose ``resource`` is the endpoint the caller named, byte for
   byte (RFC 9728 §3.3). Nothing else in it is used.
 
@@ -25,17 +28,20 @@ here mints, exchanges or replaces a token.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+import re
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from .errors import ApiError, AttenuoError
+from .errors import AttenuoError
 
 #: Most bytes read from a metadata document by default.
 DEFAULT_MAX_METADATA_BYTES = 64 * 1024
@@ -54,12 +60,13 @@ _TOKEN68 = frozenset("-._~+/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 class ResourceDiscoveryError(AttenuoError):
     """The resource could not be found, or what the network said was not used.
 
-    ``reason`` is a stable code: ``invalid_endpoint``, ``malformed_challenge``,
+    ``reason`` is a stable code: ``invalid_endpoint``, ``cross_origin_endpoint`` (from a
+    client method only), ``malformed_challenge``,
     ``conflicting_metadata``, ``invalid_metadata_url``, ``insecure_metadata_url``,
     ``cross_origin_metadata``, ``metadata_unreachable``, ``metadata_redirect``,
-    ``metadata_status``, ``metadata_too_large``, ``metadata_not_json``, ``metadata_invalid``
-    or ``metadata_resource_mismatch``. The message never quotes the document, and quotes from
-    a challenge or a ``resource`` only a short, escaped part.
+    ``metadata_status``, ``metadata_encoded``, ``metadata_too_large``, ``metadata_not_json``,
+    ``metadata_invalid`` or ``metadata_resource_mismatch``. The message never quotes the
+    document, and quotes from a challenge or a ``resource`` only a short, escaped part.
     """
 
     def __init__(self, reason: str, message: str) -> None:
@@ -247,9 +254,35 @@ class _Origin:
     port: int
 
 
+_HOST = re.compile(r"[a-z0-9._-]+")
+_QUAD = re.compile(
+    r"(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}"
+)
+
+
+def _host_problem(host: str) -> str | None:
+    """Why ``host`` (lower case, without brackets) is not written the one plain way, or
+    ``None``. A name is letters, digits, ``.``, ``-`` and ``_``; a host whose last label is a
+    number must be a dotted quad (``127.1``, ``0x7f000001`` and ``2130706433`` are refused, as
+    a browser would read them as other addresses); an IPv6 address must be in its compressed
+    form (``::1``, not ``0:0:0:0:0:0:0:1``)."""
+    if ":" in host:
+        try:
+            canonical = ipaddress.IPv6Address(host).compressed
+        except ValueError:
+            return "is not an IPv6 address"
+        return None if canonical == host else "is not an IPv6 address in its compressed form"
+    if not _HOST.fullmatch(host):
+        return "holds a character that is not a letter, a digit, '.', '-' or '_'"
+    last = host.rstrip(".").rsplit(".", 1)[-1]
+    if last.isdigit() or last.startswith("0x"):
+        return None if _QUAD.fullmatch(host) else "is a number that is not a dotted quad"
+    return None
+
+
 def _split(url: str, what: str, reason: str) -> tuple[_Origin, str]:
     """``url``'s origin and path, refused with ``reason`` when it is not an absolute
-    ``http(s)`` URL of visible ASCII with a host and no userinfo or fragment."""
+    ``http(s)`` URL of visible ASCII with a plain host and no userinfo or fragment."""
     if not url or not all(0x21 <= ord(c) <= 0x7E for c in url):
         raise ResourceDiscoveryError(
             reason, f"{what} {_shown(url)} is empty or holds a space, a control or non-ASCII"
@@ -260,23 +293,33 @@ def _split(url: str, what: str, reason: str) -> tuple[_Origin, str]:
     except ValueError as e:
         raise ResourceDiscoveryError(reason, f"{what} {_shown(url)} is not a URL: {e}") from None
     scheme = parts.scheme.lower()
-    if scheme not in ("http", "https") or not parts.hostname:
+    if (
+        scheme not in ("http", "https")
+        or not parts.hostname
+        or not url[len(scheme) :].startswith("://")
+    ):
         raise ResourceDiscoveryError(reason, f"{what} {_shown(url)} is not an http(s) URL")
     if "@" in parts.netloc:
         raise ResourceDiscoveryError(reason, f"{what} {_shown(url)} holds userinfo")
     if "#" in url:
         raise ResourceDiscoveryError(reason, f"{what} {_shown(url)} has a fragment")
+    host = parts.hostname.lower()
+    problem = _host_problem(host)
+    if problem is not None:
+        raise ResourceDiscoveryError(reason, f"the host of {what} {_shown(url)} {problem}")
     default = 443 if scheme == "https" else 80
-    return _Origin(scheme, parts.hostname.lower(), port or default), parts.path
+    return _Origin(scheme, host, default if port is None else port), parts.path
 
 
 def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    """The loopback hosts, as written: ``localhost``, ``127.x.y.z`` and ``::1``."""
+    return host in ("localhost", "::1") or (
+        host.startswith("127.") and _QUAD.fullmatch(host) is not None
+    )
+
+
+def _origin(url: str) -> _Origin:
+    return _split(url, "the URL", "invalid_endpoint")[0]
 
 
 def metadata_url(
@@ -291,9 +334,11 @@ def metadata_url(
     §3.1 well-known URL built from the endpoint
     (``https://host/.well-known/oauth-protected-resource/mcp/github``).
 
-    The URL must be ``https://``, or ``http://`` to a loopback host (``allow_http=True``
-    accepts any ``http://``), and on the endpoint's origin (``allow_other_origin=True`` lifts
-    that). Raises :class:`ResourceDiscoveryError` otherwise.
+    The URL must be on the endpoint's origin; ``allow_other_origin=True`` lifts that, and then
+    the endpoint's challenge may name any ``https://`` host, internal names included. It must
+    be ``https://``, or ``http://`` to a loopback host on the endpoint's own origin;
+    ``allow_http=True`` accepts any ``http://``. Raises :class:`ResourceDiscoveryError`
+    otherwise.
     """
     origin, path = _split(endpoint, "the endpoint", "invalid_endpoint")
     if urlsplit(endpoint).query:
@@ -309,10 +354,15 @@ def metadata_url(
         base = endpoint[: len(endpoint) - len(path)] if path else endpoint
         named = f"{base}{WELL_KNOWN}{path if path != '/' else ''}"
     meta, _ = _split(named, "the metadata URL", "invalid_metadata_url")
-    if meta.scheme != "https" and not allow_http and not _is_loopback(meta.host):
+    if (
+        meta.scheme != "https"
+        and not allow_http
+        and not (_is_loopback(meta.host) and meta == origin)
+    ):
         raise ResourceDiscoveryError(
             "insecure_metadata_url",
-            f"the metadata URL {_shown(named)} is not https:// and not on a loopback address",
+            f"the metadata URL {_shown(named)} is not https://, and not http:// to the "
+            "endpoint's own loopback origin",
         )
     if meta != origin and not allow_other_origin:
         raise ResourceDiscoveryError(
@@ -367,31 +417,10 @@ def _check_document(body: bytes, url: str, endpoint: str) -> str:
     return resource
 
 
-@contextmanager
-def _translated(url: str) -> Iterator[None]:
-    """A transport failure or the SDK's refused redirect as a :class:`ResourceDiscoveryError`."""
-    try:
-        yield
-    except ApiError as e:
-        if e.code == "redirect_not_followed":
-            raise ResourceDiscoveryError(
-                "metadata_redirect", f"{url} answered a redirect, which is not followed"
-            ) from None
-        raise
-    except httpx.TransportError as e:
-        raise ResourceDiscoveryError(
-            "metadata_unreachable", f"GET {url} failed: {type(e).__name__}"
-        ) from e
-
-
-def _request_kwargs(timeout: float) -> dict[str, Any]:
-    # No auth of the client's (``auth=None``): the metadata needs no token.
-    return {
-        "headers": {"Accept": "application/json"},
-        "timeout": timeout,
-        "follow_redirects": False,
-        "auth": None,
-    }
+#: The only headers of the metadata request: no auth, cookie or header of a client is sent,
+#: and the body must come as it is (a compressed body is refused, so the limit is on the bytes
+#: that arrive).
+_HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
 
 
 def _check_limits(timeout: float, max_bytes: int) -> None:
@@ -399,6 +428,130 @@ def _check_limits(timeout: float, max_bytes: int) -> None:
         raise ValueError("timeout must be more than 0 and at most 300 seconds")
     if not 0 < max_bytes <= 16 * 1024 * 1024:
         raise ValueError("max_bytes must be more than 0 and at most 16 MiB")
+
+
+def _request(url: str, timeout: float) -> httpx.Request:
+    """The metadata request, built on its own: none of a client's headers, cookies, params or
+    auth are in it."""
+    return httpx.Request(
+        "GET",
+        url,
+        headers=_HEADERS,
+        extensions={
+            "timeout": {"connect": timeout, "read": timeout, "write": timeout, "pool": timeout}
+        },
+    )
+
+
+def _transport_of(client: httpx.Client | httpx.AsyncClient, url: httpx.URL) -> Any:
+    """The transport ``client`` uses for ``url`` (its TLS settings, proxies and mounts). The
+    request is sent on it directly, so the client's headers, cookies, params, auth and event
+    hooks are not used, and a ``Set-Cookie`` of the answer does not reach its cookie jar."""
+    pick = getattr(client, "_transport_for_url", None)
+    if pick is None:
+        raise TypeError("client must be an httpx.Client or httpx.AsyncClient")
+    return pick(url)
+
+
+def _check_head(resp: httpx.Response, url: str, max_bytes: int) -> None:
+    if 300 <= resp.status_code < 400:
+        raise ResourceDiscoveryError(
+            "metadata_redirect", f"{url} answered {resp.status_code}; no redirect is followed"
+        )
+    if resp.status_code != 200:
+        raise ResourceDiscoveryError("metadata_status", f"{url} answered {resp.status_code}")
+    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in ("", "identity"):
+        raise ResourceDiscoveryError(
+            "metadata_encoded",
+            f"{url} answered a body with Content-Encoding {_shown(encoding, 40)}; it was asked "
+            "for none",
+        )
+    length = resp.headers.get("content-length")
+    if length is not None and length.strip().isdigit() and int(length) > max_bytes:
+        raise _too_large(url, max_bytes)
+
+
+def _too_large(url: str, max_bytes: int) -> ResourceDiscoveryError:
+    return ResourceDiscoveryError(
+        "metadata_too_large", f"the document at {url} is larger than {max_bytes} bytes"
+    )
+
+
+def _too_slow(url: str, timeout: float) -> ResourceDiscoveryError:
+    return ResourceDiscoveryError(
+        "metadata_unreachable", f"GET {url} took more than {timeout:g} seconds"
+    )
+
+
+def _unreachable(url: str, e: Exception) -> ResourceDiscoveryError:
+    return ResourceDiscoveryError("metadata_unreachable", f"GET {url} failed: {type(e).__name__}")
+
+
+def _raw(resp: httpx.Response) -> Iterator[bytes]:
+    """The bytes of ``resp`` as they arrive, not decoded. An answer built in memory (a mock
+    transport's) is already read."""
+    if resp.is_stream_consumed:
+        yield resp.content
+    else:
+        yield from resp.iter_raw()
+
+
+async def _araw(resp: httpx.Response) -> AsyncIterator[bytes]:
+    if resp.is_stream_consumed:
+        yield resp.content
+    else:
+        async for chunk in resp.aiter_raw():
+            yield chunk
+
+
+def _fetch(client: httpx.Client, url: str, timeout: float, max_bytes: int) -> bytes:
+    """GET ``url`` within ``timeout`` seconds in all, reading at most ``max_bytes``."""
+    deadline = time.monotonic() + timeout
+    request = _request(url, timeout)
+    transport = _transport_of(client, request.url)
+    try:
+        resp = transport.handle_request(request)
+    except httpx.HTTPError as e:
+        raise _unreachable(url, e) from e
+    try:
+        _check_head(resp, url, max_bytes)
+        body = bytearray()
+        try:
+            for chunk in _raw(resp):
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    raise _too_large(url, max_bytes)
+                if time.monotonic() > deadline:
+                    raise _too_slow(url, timeout)
+        except httpx.HTTPError as e:
+            raise _unreachable(url, e) from e
+        return bytes(body)
+    finally:
+        resp.close()
+
+
+def _within(timeout: float, url: str, work: Callable[[], bytes]) -> bytes:
+    """``work()`` within ``timeout`` seconds in all. It runs on a thread of its own, so a
+    server that sends one byte at a time just under the read timeout cannot hold the caller
+    longer; the thread stops at its next chunk or read timeout."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["body"] = work()
+        except BaseException as e:  # handed to the caller below
+            box["error"] = e
+
+    worker = threading.Thread(target=run, name="attenuo-discover-resource", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise _too_slow(url, timeout)
+    if "error" in box:
+        raise box["error"]
+    body: bytes = box["body"]
+    return body
 
 
 def discover_resource(
@@ -421,8 +574,11 @@ def discover_resource(
     ``resource_metadata``, the RFC 9728 well-known URL of the endpoint is used. See
     :func:`metadata_url` for what the URL must be.
 
-    The document is fetched with ``client`` (default: a new ``httpx.Client``), with no
-    redirect followed, no auth of the client's, at most ``max_bytes`` read, within ``timeout``
+    The document is fetched on the transport of ``client`` (its TLS settings, proxies and
+    mounts; default: a new ``httpx.Client``), with only ``Accept`` and ``Accept-Encoding:
+    identity`` sent: none of the client's headers, cookies, params or auth, and its cookie jar
+    is not changed. No redirect is followed, a compressed body is refused, at most
+    ``max_bytes`` are read, and the whole request, answer included, takes at most ``timeout``
     seconds. Its ``resource`` must be ``endpoint`` byte for byte. Raises
     :class:`ResourceDiscoveryError` with a ``reason`` for each failure.
     """
@@ -434,14 +590,37 @@ def discover_resource(
         allow_http=allow_http,
     )
     own = client is None
-    http = httpx.Client(follow_redirects=False) if client is None else client
+    http = httpx.Client() if client is None else client
     try:
-        with _translated(url), http.stream("GET", url, **_request_kwargs(timeout)) as resp:
-            body = _read(resp, url, max_bytes)
+        body = _within(timeout, url, lambda: _fetch(http, url, timeout, max_bytes))
     finally:
         if own:
             http.close()
     return _check_document(body, url, endpoint)
+
+
+async def _fetch_async(
+    client: httpx.AsyncClient, url: str, timeout: float, max_bytes: int
+) -> bytes:
+    request = _request(url, timeout)
+    transport = _transport_of(client, request.url)
+    try:
+        resp = await transport.handle_async_request(request)
+    except httpx.HTTPError as e:
+        raise _unreachable(url, e) from e
+    try:
+        _check_head(resp, url, max_bytes)
+        body = bytearray()
+        try:
+            async for chunk in _araw(resp):
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    raise _too_large(url, max_bytes)
+        except httpx.HTTPError as e:
+            raise _unreachable(url, e) from e
+        return bytes(body)
+    finally:
+        await resp.aclose()
 
 
 async def discover_resource_async(
@@ -455,7 +634,8 @@ async def discover_resource_async(
     allow_other_origin: bool = False,
     allow_http: bool = False,
 ) -> str:
-    """The ``asyncio`` :func:`discover_resource`, with an ``httpx.AsyncClient``."""
+    """The ``asyncio`` :func:`discover_resource`, with an ``httpx.AsyncClient``. The whole
+    request is cancelled at ``timeout``."""
     _check_limits(timeout, max_bytes)
     url = metadata_url(
         endpoint,
@@ -464,45 +644,12 @@ async def discover_resource_async(
         allow_http=allow_http,
     )
     own = client is None
-    http = httpx.AsyncClient(follow_redirects=False) if client is None else client
+    http = httpx.AsyncClient() if client is None else client
     try:
-        with _translated(url):
-            async with http.stream("GET", url, **_request_kwargs(timeout)) as resp:
-                _check_status_limited(resp, url, max_bytes)
-                body = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > max_bytes:
-                        raise _too_large_n(url, max_bytes)
+        body = await asyncio.wait_for(_fetch_async(http, url, timeout, max_bytes), timeout)
+    except asyncio.TimeoutError:
+        raise _too_slow(url, timeout) from None
     finally:
         if own:
             await http.aclose()
-    return _check_document(bytes(body), url, endpoint)
-
-
-def _check_status_limited(resp: httpx.Response, url: str, max_bytes: int) -> None:
-    if 300 <= resp.status_code < 400:
-        raise ResourceDiscoveryError(
-            "metadata_redirect", f"{url} answered {resp.status_code}; no redirect is followed"
-        )
-    if resp.status_code != 200:
-        raise ResourceDiscoveryError("metadata_status", f"{url} answered {resp.status_code}")
-    length = resp.headers.get("content-length")
-    if length is not None and length.isdigit() and int(length) > max_bytes:
-        raise _too_large_n(url, max_bytes)
-
-
-def _too_large_n(url: str, max_bytes: int) -> ResourceDiscoveryError:
-    return ResourceDiscoveryError(
-        "metadata_too_large", f"the document at {url} is larger than {max_bytes} bytes"
-    )
-
-
-def _read(resp: httpx.Response, url: str, max_bytes: int) -> bytes:
-    _check_status_limited(resp, url, max_bytes)
-    body = bytearray()
-    for chunk in resp.iter_bytes():
-        body.extend(chunk)
-        if len(body) > max_bytes:
-            raise _too_large_n(url, max_bytes)
-    return bytes(body)
+    return _check_document(body, url, endpoint)

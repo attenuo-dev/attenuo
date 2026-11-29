@@ -3,9 +3,12 @@ treated as untrusted (ADR-0031, ADR-0032). HTTP is mocked with ``httpx.MockTrans
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import inspect
 import json
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import httpx
@@ -201,6 +204,61 @@ def test_http_on_loopback_is_accepted(host: str) -> None:
     )
 
 
+def test_http_to_loopback_is_only_for_the_endpoints_own_loopback_origin() -> None:
+    # A remote endpoint may not send the client to a local service, even across origins.
+    for local in ("http://localhost:8080/admin", "http://127.0.0.1/x", "http://[::1]:9/x"):
+        header = f'Bearer resource_metadata="{local}"'
+        with pytest.raises(ResourceDiscoveryError) as e:
+            metadata_url(ENDPOINT, header, allow_other_origin=True)
+        assert e.value.reason == "insecure_metadata_url", local
+        assert metadata_url(ENDPOINT, header, allow_other_origin=True, allow_http=True) == local
+    # Another loopback port is another origin, and not the endpoint's own.
+    header = 'Bearer resource_metadata="http://127.0.0.1:9090/m"'
+    with pytest.raises(ResourceDiscoveryError) as e:
+        metadata_url("http://127.0.0.1:8080/mcp/github", header, allow_other_origin=True)
+    assert e.value.reason == "insecure_metadata_url"
+    # The endpoint's own loopback origin is fine.
+    own = 'Bearer resource_metadata="http://127.0.0.1:8080/m"'
+    assert metadata_url("http://127.0.0.1:8080/mcp/github", own) == "http://127.0.0.1:8080/m"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.1",
+        "0x7f000001",
+        "2130706433",
+        "0177.0.0.1",
+        "127.0.0.01",
+        "[0:0:0:0:0:0:0:1]",
+        "%61ttenuo.example",
+        "256.0.0.1",
+    ],
+)
+def test_a_host_written_another_way_is_refused(host: str) -> None:
+    with pytest.raises(ResourceDiscoveryError) as e:
+        metadata_url(f"http://{host}/mcp/github")
+    assert e.value.reason == "invalid_endpoint"
+    with pytest.raises(ResourceDiscoveryError) as e:
+        metadata_url(
+            ENDPOINT,
+            f'Bearer resource_metadata="http://{host}/m"',
+            allow_http=True,
+            allow_other_origin=True,
+        )
+    assert e.value.reason == "invalid_metadata_url"
+
+
+def test_port_zero_is_not_the_default_port() -> None:
+    header = 'Bearer resource_metadata="https://attenuo.example/m"'
+    with pytest.raises(ResourceDiscoveryError) as e:
+        metadata_url("https://attenuo.example:0/mcp/github", header)
+    assert e.value.reason == "cross_origin_metadata"
+    assert metadata_url("https://attenuo.example:443/mcp/github", header) == (
+        "https://attenuo.example/m"
+    )
+
+
 @pytest.mark.parametrize(
     "endpoint",
     [
@@ -331,32 +389,187 @@ async def test_a_smaller_limit_and_a_timeout_are_passed_on(discover: Any) -> Non
             discover_resource(ENDPOINT, **bad)  # type: ignore[arg-type]
 
 
-def test_a_streamed_body_without_a_length_is_cut_at_the_limit() -> None:
-    sent = 0
+class Body(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A response body that is streamed (not read when the response is built), sync or
+    async: ``chunks`` in turn, ``pause`` seconds before each, and a count of those read."""
 
-    def chunks() -> Iterator[bytes]:
-        nonlocal sent
-        yield b'{"resource":"' + ENDPOINT.encode() + b'","pad":"'
-        while True:
-            sent += 1
-            yield b"x" * 4096
+    def __init__(self, chunks: list[bytes], pause: float = 0.0, fail: Exception | None = None):
+        self.chunks = chunks
+        self.pause = pause
+        self.fail = fail
+        self.read = 0
 
+    def __iter__(self) -> Iterator[bytes]:
+        for c in self.chunks:
+            if self.pause:
+                time.sleep(self.pause)
+            self.read += 1
+            yield c
+        if self.fail is not None:
+            raise self.fail
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for c in self.chunks:
+            if self.pause:
+                await asyncio.sleep(self.pause)
+            self.read += 1
+            yield c
+        if self.fail is not None:
+            raise self.fail
+
+
+def streamed(body: Body, headers: dict[str, str] | None = None) -> Handler:
+    return lambda r: httpx.Response(200, headers=headers or {}, stream=body)
+
+
+# 4 MiB at most, so a regression fails here instead of running out of memory.
+def long_body() -> Body:
+    head = b'{"resource":"' + ENDPOINT.encode() + b'","pad":"'
+    return Body([head] + [b"x" * 4096] * 1024)
+
+
+async def test_a_streamed_body_without_a_length_is_cut_at_the_limit(discover: Any) -> None:
+    body = long_body()
+    got, _ = await discover(streamed(body), ENDPOINT, max_bytes=16 * 1024)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_too_large"
+    assert body.read < 10, "the body was read past the limit"
+
+
+async def test_a_large_content_length_is_refused_before_the_body_is_read(discover: Any) -> None:
+    body = Body([b"{}"])
+    got, _ = await discover(streamed(body, {"content-length": "70000"}), ENDPOINT)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_too_large"
+    assert body.read == 0, "the length was not checked before the body was read"
+
+
+async def test_a_compressed_body_is_refused_and_none_is_asked_for(discover: Any) -> None:
+    # 16 MiB of a JSON string, 16 KiB on the wire: the limit is on what arrives.
+    bomb = gzip.compress(b'{"resource":"' + ENDPOINT.encode() + b'","pad":"' + b"x" * (16 << 20))
+    assert len(bomb) < 64 * 1024
+    for encoding in ("gzip", "GZIP", "br", "deflate, gzip"):
+        body = Body([bomb])
+        got, rec = await discover(streamed(body, {"content-encoding": encoding}), ENDPOINT)
+        assert isinstance(got, ResourceDiscoveryError), encoding
+        assert got.reason == "metadata_encoded", encoding
+        assert body.read == 0
+        assert rec.requests[0].headers["accept-encoding"] == "identity"
+    # Garbage that says it is gzip is the same refusal, not a decoding error.
+    got, _ = await discover(streamed(Body([b"not gzip"]), {"content-encoding": "gzip"}), ENDPOINT)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_encoded"
+    # "identity" is no encoding.
+    plain = json.dumps({"resource": ENDPOINT}).encode()
+    got, _ = await discover(streamed(Body([plain]), {"content-encoding": "identity"}), ENDPOINT)
+    assert got == ENDPOINT
+
+
+async def test_a_broken_body_is_unreachable(discover: Any) -> None:
+    body = Body([b'{"resource":'], fail=httpx.RemoteProtocolError("peer closed"))
+    got, _ = await discover(streamed(body), ENDPOINT)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_unreachable"
+
+
+async def test_the_timeout_is_for_the_whole_request(discover: Any) -> None:
+    # One byte every 50 ms for 10 s: each read is quick, the whole is not.
+    body = Body([b" "] * 200, pause=0.05)
+    started = time.monotonic()
+    got, _ = await discover(streamed(body), ENDPOINT, timeout=0.3)
+    assert isinstance(got, ResourceDiscoveryError) and got.reason == "metadata_unreachable"
+    assert time.monotonic() - started < 2
+    assert body.read < 100
+
+
+def test_a_slow_answer_is_cut_at_the_timeout_sync() -> None:
+    def slow(r: httpx.Request) -> httpx.Response:
+        time.sleep(1.5)
+        return doc()
+
+    started = time.monotonic()
     with (
-        httpx.Client(
-            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=chunks()))
-        ) as c,
+        httpx.Client(transport=httpx.MockTransport(slow)) as c,
         pytest.raises(ResourceDiscoveryError) as e,
     ):
-        discover_resource(ENDPOINT, client=c, max_bytes=16 * 1024)
-    assert e.value.reason == "metadata_too_large"
-    assert sent < 10, "the body was read past the limit"
+        discover_resource(ENDPOINT, client=c, timeout=0.2)
+    assert e.value.reason == "metadata_unreachable"
+    assert time.monotonic() - started < 1
 
 
-def test_the_clients_auth_is_not_sent() -> None:
-    rec = Recorder(lambda r: doc())
-    with httpx.Client(transport=httpx.MockTransport(rec), auth=("u", "p")) as c:
-        assert discover_resource(ENDPOINT, client=c) == ENDPOINT
-    assert "authorization" not in rec.requests[0].headers
+async def test_a_slow_answer_is_cut_at_the_timeout_async() -> None:
+    async def slow(r: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.5)
+        return doc()
+
+    started = time.monotonic()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as c:
+        with pytest.raises(ResourceDiscoveryError) as e:
+            await discover_resource_async(ENDPOINT, client=c, timeout=0.2)
+    assert e.value.reason == "metadata_unreachable"
+    assert time.monotonic() - started < 1
+
+
+SECRET_HEADERS = {"x-api-key": "k-" + "3" * 20, "user-agent": "caller-agent"}
+SENT = {"host", "accept", "accept-encoding"}
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["same-origin", "cross-origin"])
+async def test_no_header_cookie_or_param_of_the_callers_client_is_sent(cross: bool) -> None:
+    endpoint = "https://third.example/mcp/x" if cross else ENDPOINT
+    other = 'Bearer resource_metadata="https://meta.example/m"'
+    kw: dict[str, Any] = {"allow_other_origin": True} if cross else {}
+    answer = lambda r: httpx.Response(  # noqa: E731
+        200, json={"resource": endpoint}, headers={"set-cookie": "planted=1; Path=/"}
+    )
+    common: dict[str, Any] = {
+        "headers": SECRET_HEADERS,
+        "cookies": {"sid": "c-" + "4" * 20},
+        "params": {"p": "v"},
+        "auth": ("u", "p"),
+    }
+    for mode in ("sync", "async"):
+        rec = Recorder(answer)
+        header = challenge_401(other) if cross else None
+        if mode == "sync":
+            with httpx.Client(transport=httpx.MockTransport(rec), **common) as c:
+                assert discover_resource(endpoint, header, client=c, **kw) == endpoint
+                jar = dict(c.cookies)
+        else:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(rec), **common) as ac:
+                got = await discover_resource_async(endpoint, header, client=ac, **kw)
+                assert got == endpoint
+                jar = dict(ac.cookies)
+        (req,) = rec.requests
+        assert set(req.headers.keys()) == SENT, mode
+        assert req.headers["accept-encoding"] == "identity"
+        assert req.url.query == b"", mode
+        assert jar == {"sid": "c-" + "4" * 20}, "the answer's cookie reached the jar"
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["same-origin", "cross-origin"])
+async def test_the_client_methods_send_none_of_the_clients_headers(make: Any, cross: bool) -> None:
+    endpoint = "https://third.example/mcp/x" if cross else ENDPOINT
+    rec = Recorder(lambda r: httpx.Response(200, json={"resource": endpoint}))
+    cls = make.cls
+    client = cls(BASE, transport=httpx.MockTransport(rec), headers=SECRET_HEADERS)
+    kw = {"allow_other_server": True} if cross else {}
+    assert await call(client, "discover_resource", endpoint, **kw) == endpoint
+    (req,) = rec.requests
+    assert set(req.headers.keys()) == SENT
+
+
+async def test_the_client_methods_refuse_another_server_by_default(make: Any) -> None:
+    client, rec = make(lambda r: doc("https://third.example/mcp/x"))
+    for endpoint in (
+        "https://third.example/mcp/x",
+        "http://attenuo.example/mcp/github",
+        "https://attenuo.example:8443/mcp/github",
+    ):
+        with pytest.raises(ResourceDiscoveryError) as e:
+            await call(client, "discover_resource", endpoint)
+        assert e.value.reason == "cross_origin_endpoint"
+    assert rec.requests == []
+    # Its own origin, written with the default port, is its own.
+    client, _ = make(lambda r: doc("https://attenuo.example:443/mcp/github"))
+    got = await call(client, "discover_resource", "https://attenuo.example:443/mcp/github")
+    assert got == "https://attenuo.example:443/mcp/github"
 
 
 def test_response_and_header_values_are_not_both_given() -> None:
@@ -369,11 +582,13 @@ def test_response_and_header_values_are_not_both_given() -> None:
 
 @pytest.fixture(params=["sync", "async"])
 def make(request: pytest.FixtureRequest) -> Callable[[Handler], tuple[Any, Recorder]]:
+    cls = Client if request.param == "sync" else AsyncClient
+
     def build(handler: Handler) -> tuple[Any, Recorder]:
         rec = Recorder(handler)
-        cls = Client if request.param == "sync" else AsyncClient
         return cls(BASE, transport=httpx.MockTransport(rec)), rec
 
+    build.cls = cls  # type: ignore[attr-defined]
     return build
 
 

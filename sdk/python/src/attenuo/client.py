@@ -27,6 +27,8 @@ from .capability import CapabilityLike
 from .discovery import (
     DEFAULT_DISCOVERY_TIMEOUT,
     DEFAULT_MAX_METADATA_BYTES,
+    ResourceDiscoveryError,
+    _origin,
     discover_resource,
     discover_resource_async,
 )
@@ -621,15 +623,19 @@ class Client:
         max_bytes: int = DEFAULT_MAX_METADATA_BYTES,
         allow_other_origin: bool = False,
         allow_http: bool = False,
+        allow_other_server: bool = False,
     ) -> str:
         """The ``resource`` to pass to :meth:`exchange` for an MCP endpoint: an upstream name
         (``"github"``, the endpoint ``<server_url>/mcp/github``) or an endpoint URL. Reads
         the metadata named by ``response`` (the endpoint's ``401``) or ``www_authenticate``,
-        else the endpoint's well-known metadata URL, with this client's TLS settings. See
-        :func:`~attenuo.discover_resource`; nothing is exchanged here.
+        else the endpoint's well-known metadata URL, on this client's transport (its TLS
+        settings) but with none of its headers, cookies or auth. An endpoint URL must be on
+        this client's server origin unless ``allow_other_server=True`` (``cross_origin_endpoint``
+        otherwise); use :func:`~attenuo.discover_resource` for endpoints of other servers. See
+        that function for the checks; nothing is exchanged here.
         """
         return discover_resource(
-            _endpoint(self.server_url, server_or_endpoint),
+            _endpoint(self.server_url, server_or_endpoint, allow_other_server),
             response,
             www_authenticate=www_authenticate,
             client=self._http,
@@ -1106,9 +1112,11 @@ class AsyncClient:
         max_bytes: int = DEFAULT_MAX_METADATA_BYTES,
         allow_other_origin: bool = False,
         allow_http: bool = False,
+        allow_other_server: bool = False,
     ) -> str:
+        """The ``asyncio`` :meth:`Client.discover_resource`."""
         return await discover_resource_async(
-            _endpoint(self.server_url, server_or_endpoint),
+            _endpoint(self.server_url, server_or_endpoint, allow_other_server),
             response,
             www_authenticate=www_authenticate,
             client=self._http,
@@ -1141,9 +1149,17 @@ class AsyncClient:
         )
 
 
-def _endpoint(server_url: str, server_or_endpoint: str) -> str:
-    """An endpoint URL as it is, or the endpoint of an upstream name on ``server_url``."""
+def _endpoint(server_url: str, server_or_endpoint: str, allow_other_server: bool) -> str:
+    """An endpoint URL as it is, or the endpoint of an upstream name on ``server_url``. An
+    endpoint URL on another origin than ``server_url`` is refused unless
+    ``allow_other_server``: the client is set up for one server."""
     if "://" in server_or_endpoint:
+        if not allow_other_server and _origin(server_or_endpoint) != _origin(server_url):
+            raise ResourceDiscoveryError(
+                "cross_origin_endpoint",
+                f"the endpoint {server_or_endpoint[:120]!r} is not on this client's server "
+                f"{server_url!r}; pass allow_other_server=True, or use discover_resource()",
+            )
         return server_or_endpoint
     return f"{server_url}/mcp/{w.path_segment(server_or_endpoint, 'server')}"
 
