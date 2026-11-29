@@ -15,6 +15,8 @@
 //! | `POST /access/v1/search/action` | same as above | AuthZEN action search: the catalog tools of one server the pipeline would allow, at most `[authzen] max_batch` evaluated per page; one `search` audit record, no charge or approval |
 //! | `GET /.well-known/authzen-configuration` | none | AuthZEN metadata |
 //! | `GET /.well-known/jwks.json` | none | issuer public key |
+//! | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp/{server}` | none | RFC 9728 Protected Resource Metadata of the base URL and of each MCP upstream, with `[oauth_discovery]` on ([`discovery`]) |
+//! | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata of the issuer and its token endpoint, with `[oauth_discovery]` on |
 //! | `GET /healthz` | none | liveness |
 //! | `GET /metrics` | none | Prometheus metrics, on `[metrics] listen` only (separate port) |
 //! | `GET /readyz` | none | readiness: audit store and lease store answer; `[audit.sink]` health ([`sink`]) |
@@ -95,6 +97,8 @@ pub(crate) mod clientauth;
 pub mod config;
 // Used by the fuzz targets.
 pub mod dpop;
+// Used by the integration tests (the paths).
+pub mod discovery;
 pub(crate) mod early_close;
 // Used by the integration tests.
 pub mod error;
@@ -552,6 +556,22 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             get(approvals::user_get).post(approvals::user_decide),
         )
         .merge(authzen_routes);
+    if state.oauth_discovery.is_some() {
+        // `[oauth_discovery]`: only when on; otherwise the paths are unknown.
+        api = api
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(discovery::protected_resource_root),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp/{server}",
+                get(discovery::protected_resource_server),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(discovery::authorization_server_metadata),
+            );
+    }
     if config.admin.on_main_listener() {
         // Never on the forwarding listener (`forwarded::only_served_routes` below).
         api = api.merge(admin_routes(&state));
@@ -574,6 +594,17 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             .proxy
             .apply(ProxyConfig::new(config.server.listen, upstreams))
             .with_ext_authz(config.ext_authz.clone())
+            // RFC 9728 §5.1 `resource_metadata`, and RFC 9449 §7.2 `DPoP` beside `Bearer`
+            // on a request with no token whenever new tokens can be bound to a DPoP key.
+            .with_challenges(
+                state
+                    .oauth_discovery
+                    .as_ref()
+                    .map(|d| d.metadata_urls())
+                    .unwrap_or_default(),
+                config.token.dpop != config::DpopMode::Off,
+            )
+            .expect("`Discovery::from_config` checked every metadata URL")
             // Read at start (`AppState::from_config`); each is used only for its own URL.
             .with_credentials(state.upstream_credentials.clone()),
         authorizer,

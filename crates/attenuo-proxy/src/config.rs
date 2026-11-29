@@ -1,5 +1,6 @@
 //! Proxy configuration.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -152,6 +153,31 @@ pub struct ProxyConfig {
     /// `url`. Never serialized; its `Debug` never shows a value. Default: none.
     #[serde(skip)]
     pub credentials: UpstreamCredentials,
+    /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each
+    /// upstream, by server name. A `401` on `/mcp/{server}` names it in a `resource_metadata`
+    /// parameter of each `WWW-Authenticate` challenge (RFC 9728 §5.1). Built by the caller
+    /// from its configuration, never from a request. Empty (the default): no challenge names
+    /// one. Not used on `/ext-authz/v1/mcp/{server}`, whose `401` goes to a gateway.
+    #[serde(default)]
+    pub resource_metadata: BTreeMap<String, String>,
+    /// Answer a request to `/mcp/{server}` that carries no token with a `DPoP` challenge as
+    /// well as the `Bearer` one (RFC 9449 §7.2), as two `WWW-Authenticate` header fields,
+    /// `Bearer` first. Set it when the authorizer accepts DPoP-bound tokens. Default `false`:
+    /// only the `Bearer` challenge.
+    #[serde(default)]
+    pub offer_dpop: bool,
+}
+
+/// A [`ProxyConfig::resource_metadata`] URL that cannot be put in a `WWW-Authenticate`
+/// challenge as it is ([`ProxyConfig::with_challenges`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the resource_metadata URL of server {server:?} is empty or holds a quote, a backslash or a \
+     byte that is not visible ASCII"
+)]
+pub struct InvalidChallengeUrl {
+    /// The server whose URL was refused.
+    pub server: String,
 }
 
 fn default_upstream_connect_timeout() -> Duration {
@@ -218,6 +244,8 @@ impl ProxyConfig {
             upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
             ext_authz: Vec::new(),
             credentials: UpstreamCredentials::new(),
+            resource_metadata: BTreeMap::new(),
+            offer_dpop: false,
         }
     }
 
@@ -225,6 +253,31 @@ impl ProxyConfig {
     pub fn with_credentials(mut self, credentials: UpstreamCredentials) -> Self {
         self.credentials = credentials;
         self
+    }
+
+    /// Set [`ProxyConfig::resource_metadata`] and [`ProxyConfig::offer_dpop`].
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidChallengeUrl`] for the first URL that cannot be quoted in a challenge as it
+    /// is ([`crate::auth::is_challenge_url`]: empty, or holding `"`, `\` or a byte that is not
+    /// visible ASCII); the config is then not changed.
+    pub fn with_challenges(
+        mut self,
+        resource_metadata: BTreeMap<String, String>,
+        offer_dpop: bool,
+    ) -> Result<Self, InvalidChallengeUrl> {
+        if let Some((server, _)) = resource_metadata
+            .iter()
+            .find(|(_, url)| !crate::auth::is_challenge_url(url))
+        {
+            return Err(InvalidChallengeUrl {
+                server: server.clone(),
+            });
+        }
+        self.resource_metadata = resource_metadata;
+        self.offer_dpop = offer_dpop;
+        Ok(self)
     }
 
     /// Set [`ProxyConfig::ext_authz`].

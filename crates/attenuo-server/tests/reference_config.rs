@@ -117,6 +117,10 @@ token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000
 role = "viewer"
 expires_at = "2030-01-01T00:00:00Z"
 
+[oauth_discovery]
+resource_name = "Example MCP servers"
+resource_documentation = "https://docs.example.com/mcp"
+
 [token]
 dpop_future_skew_seconds = 10
 

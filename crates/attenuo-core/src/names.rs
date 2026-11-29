@@ -9,7 +9,9 @@
 //!   No spaces, no `/`, no `:` (the capability separator), no `*` (the glob), no control
 //!   characters and nothing outside ASCII, so there are no look-alike or differently
 //!   normalized forms of one name.
-//! - A **server name** is one segment.
+//! - A **server name** is one segment, and not `.` or `..`. Those two are path dot segments
+//!   (RFC 3986 section 5.2.4): a client that normalizes `/mcp/..` sends `/` instead, so such
+//!   an upstream would answer one client and not another.
 //! - A **tool name**, as an MCP server lists it in `tools/list` and a client sends it in
 //!   `tools/call` `params.name`, is one segment. This is the character set the MCP
 //!   specification recommends for tool names.
@@ -80,6 +82,14 @@ pub enum NameError {
         /// The first character outside the allowed set, escaped for display.
         found: String,
     },
+    /// The name is `.` or `..`, a path dot segment, which a server name may not be.
+    #[error("{kind} name {name} is a path dot segment, which is not allowed")]
+    DotSegment {
+        /// What sort of name it is.
+        kind: NameKind,
+        /// The refused name, escaped for display.
+        name: String,
+    },
 }
 
 /// Is `c` allowed inside one name segment: `[A-Za-z0-9_.-]`?
@@ -112,15 +122,24 @@ fn check_segment_chars(kind: NameKind, name: &str, segment: &str) -> Result<(), 
     }
 }
 
-/// Check a server name: one segment of allowed characters, 1 to [`MAX_NAME_LEN`] bytes.
+/// Check a server name: one segment of allowed characters, 1 to [`MAX_NAME_LEN`] bytes, and
+/// not `.` or `..`.
 ///
 /// # Errors
 ///
-/// [`NameError::Empty`], [`NameError::TooLong`], or [`NameError::InvalidChar`] for the first
-/// character outside `[A-Za-z0-9_.-]` (a `/` included).
+/// [`NameError::Empty`], [`NameError::TooLong`], [`NameError::InvalidChar`] for the first
+/// character outside `[A-Za-z0-9_.-]` (a `/` included), or [`NameError::DotSegment`] for `.`
+/// and `..`.
 pub fn check_server_name(name: &str) -> Result<(), NameError> {
     check_len(NameKind::Server, name)?;
-    check_segment_chars(NameKind::Server, name, name)
+    check_segment_chars(NameKind::Server, name, name)?;
+    if matches!(name, "." | "..") {
+        return Err(NameError::DotSegment {
+            kind: NameKind::Server,
+            name: format!("{name:?}"),
+        });
+    }
+    Ok(())
 }
 
 /// Check a tool name as MCP carries it (`tools/list`, `tools/call`): one segment, no `/`.
@@ -231,6 +250,24 @@ mod tests {
                 kind: NameKind::Tool
             })
         );
+    }
+
+    #[test]
+    fn a_server_name_is_never_a_dot_segment() {
+        for bad in [".", ".."] {
+            assert_eq!(
+                check_server_name(bad),
+                Err(NameError::DotSegment {
+                    kind: NameKind::Server,
+                    name: format!("{bad:?}"),
+                }),
+                "{bad}"
+            );
+            assert!(check_server_pattern(bad).is_err(), "{bad}");
+        }
+        for ok in ["...", ".a", "a.", "a..b", "_.."] {
+            assert!(check_server_name(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

@@ -277,7 +277,7 @@ Optional, RFC 9449. See [Binding tokens to keys](../guides/binding-tokens-to-key
 - **Binding.** A `DPoP` header (one proof by an Ed25519 or P-256 key, for this method and URL) on `POST /token` or `POST /admin/root-token` binds the new token to the key: its `cnf.jkt` is the key's thumbprint and the response says `"token_type": "DPoP"`. A child of a bound token is always bound. To bind it to a key other than the parent's, the body adds `subject_token_dpop`, the sign-off: a proof by the parent's key with `ath` of `subject_token`, `child_jkt` (the new key's thumbprint) and `child_actor` (the `actor`). See [Binding tokens to keys](../guides/binding-tokens-to-keys.md).
 - **Use.** A bound token is accepted only with a `DPoP` proof by its key that carries `ath`, on every route that takes a token: `/mcp/{server}`, `/token/renew`, `/access/v1/evaluation(s)`, `/access/v1/search/action` and `/token` (as `subject_token`). Send `Authorization: DPoP <token>`; `Bearer` is also accepted.
 - **Nonces.** With `[token] dpop_nonce = "required"`, every response to a request with a `DPoP` header, and every `WWW-Authenticate: DPoP` challenge, carries `DPoP-Nonce: <nonce>`. A `DPoP` header proof must carry the latest one in its `nonce` claim; the exchange sign-off needs none.
-- **Errors.** 401 `dpop_required` (no proof where one is needed), `invalid_dpop_proof` (wrong key, method, URL or `ath`, `iat` more than `[token] dpop_max_age_seconds` behind or `dpop_future_skew_seconds` ahead of the server's clock, `iat` from before a restart, replayed `jti`, bad signature, several `DPoP` headers) or `use_dpop_nonce` (a valid proof without a current server nonce; retry with the response's `DPoP-Nonce`), with `WWW-Authenticate: DPoP error="…", algs="EdDSA ES256"`. The proxy uses JSON-RPC `-32001` with the same `data.reason`. A full replay cache is 503 `temporarily_unavailable` with `error_description` `dpop_replay_cache_full`; a server that cannot write its liveness marker answers 503 `dpop_liveness_stale`.
+- **Errors.** 401 `dpop_required` (no proof where one is needed), `invalid_dpop_proof` (wrong key, method, URL or `ath`, `iat` more than `[token] dpop_max_age_seconds` behind or `dpop_future_skew_seconds` ahead of the server's clock, `iat` from before a restart, replayed `jti`, bad signature, several `DPoP` headers) or `use_dpop_nonce` (a valid proof without a current server nonce; retry with the response's `DPoP-Nonce`), with `WWW-Authenticate: DPoP error="…", algs="EdDSA ES256"`. The proxy uses JSON-RPC `-32001` with the same `data.reason`, and on `/mcp/{server}` adds `resource_metadata` to the challenge when [OAuth discovery](#oauth-discovery) is on. A request to `/mcp/{server}` with no token gets `WWW-Authenticate: Bearer realm="attenuo"` and then a second field, `WWW-Authenticate: DPoP algs="EdDSA ES256"`, unless `[token] dpop = "off"`. A full replay cache is 503 `temporarily_unavailable` with `error_description` `dpop_replay_cache_full`; a server that cannot write its liveness marker answers 503 `dpop_liveness_stale`.
 - `htu` is `[server] public_url` plus the path, or `http://<Host>` plus the path when `public_url` is unset. The query is not compared.
 
 ### Certificate-bound tokens
@@ -331,7 +331,7 @@ The method shows in the server log and in the audit record's arguments: `agent_a
 
 ### Forwarded certificates
 
-With [`[server.forwarded_client_cert]`](config.md#serverforwardedclientcert) set, attenuo opens one more plain-HTTP listener for a TLS-terminating proxy ([ADR-0021](../decisions/0021-forwarded-client-certificates.md), [deploying](../guides/deploying.md#forwarded-client-certificates)). It serves only `POST /token`, `POST /token/renew`, `POST /access/v1/evaluation`, `POST /access/v1/evaluations`, `POST /access/v1/search/action`, `/mcp/{server}`, `/approvals/{id}`, `GET /.well-known/jwks.json`, `GET /.well-known/authzen-configuration`, `GET /healthz` and `GET /readyz`. Every other path, `/admin/*` and `/ext-authz/v1/mcp/{server}` included, answers 404 with an empty body there, for every method, as an unknown path does.
+With [`[server.forwarded_client_cert]`](config.md#serverforwardedclientcert) set, attenuo opens one more plain-HTTP listener for a TLS-terminating proxy ([ADR-0021](../decisions/0021-forwarded-client-certificates.md), [deploying](../guides/deploying.md#forwarded-client-certificates)). It serves only `POST /token`, `POST /token/renew`, `POST /access/v1/evaluation`, `POST /access/v1/evaluations`, `POST /access/v1/search/action`, `/mcp/{server}`, `/approvals/{id}`, `GET /.well-known/jwks.json`, `GET /.well-known/authzen-configuration`, the [OAuth discovery](#oauth-discovery) documents (when on), `GET /healthz` and `GET /readyz`. Every other path, `/admin/*` and `/ext-authz/v1/mcp/{server}` included, answers 404 with an empty body there, for every method, as an unknown path does.
 
 - A connection from a TCP peer address not in `trusted_peers` gets 403 `forwarded_peer_not_trusted` for every request, before routing, with `Connection: close`. `X-Forwarded-For` and `Forwarded` play no part.
 - On that listener, `Client-Cert` (one RFC 8941 byte sequence) and the optional `Client-Cert-Chain` (a list of at most 4 byte sequences) are read and then removed from the request. Anything not well formed, an empty `Client-Cert` too, is 400 `invalid_request` / `client_cert_header_malformed`, with one fixed `detail` that never repeats the header. A good certificate then goes through exactly the checks above, with the same answers.
@@ -347,6 +347,67 @@ With [`[server.forwarded_client_cert]`](config.md#serverforwardedclientcert) set
 | `GET /readyz` | none | Readiness. Checks the audit store and the lease store, and whether the last audit append failed. 200 `{"ready":true,"checks":{"audit":"ok","audit_append":"ok","leases":"ok"}}` or 503 with `"error"` for the failing check and no error text. `checks.audit_append` is `"error"` from a failed audit append (a full disk, for example, while reads still work) until the next append succeeds, or for at most 30 s when no append is made after it; no probe is written. With `[audit.sink]` the body also has `"degraded"` and `checks.checkpoint_sink` (`"ok"` or `"degraded"`); a degraded sink is a 503 only with `fail_readiness = true`. With `[approvals.notify]` it also has `checks.approval_notifier` (`"ok"` or `"degraded"`), which sets `"degraded"` but never makes the answer a 503, and with `[leases.notify]` `checks.lease_notifier` on the same rule. Right after a quick restart, while the DPoP restart fence refuses proofs made now (at most about 21 s with the defaults), it is a 503 with `checks.dpop_restart_fence` `"fenced"`; the member is absent otherwise. |
 | `GET /.well-known/jwks.json` | none | Public keys for token verification, including retired keys. |
 | `GET /.well-known/authzen-configuration` | none | AuthZEN discovery (AuthZEN 1.0 section 9): `policy_decision_point`, `access_evaluation_endpoint`, `access_evaluations_endpoint` and `search_action_endpoint`, and nothing else; no subject or resource search endpoints, which are not served, and no `capabilities` or `signed_metadata` ([why](authzen.md#discovery)). Public metadata: no credential is needed and an `Authorization` header is ignored ([why](authzen.md#discovery)). The URLs are built from `[server] public_url`. Without it (loopback only) from `Host`, which must be `localhost`, `127.0.0.1` or `[::1]`; anything else is 400 `invalid_host`. |
+
+## OAuth discovery
+
+With [`[oauth_discovery]`](config.md#oauthdiscovery) on, the server publishes where an MCP client gets a token, as the MCP authorization specification asks ([ADR-0031](../decisions/0031-mcp-oauth-discovery.md)). The routes are public: no credential is needed and `Authorization` is ignored. Each answers `200` with `Content-Type: application/json` and `Cache-Control: public, max-age=300`. When discovery is off they are unknown paths (404, empty body).
+
+| Method and path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /.well-known/oauth-protected-resource/mcp/{server}` | none | The OAuth 2.0 Protected Resource Metadata (RFC 9728) of `/mcp/{server}`, for each `[[upstreams]]` entry. A name that is not one is 404 with an empty body, like any unknown path. |
+| `GET /.well-known/oauth-protected-resource` | none | The same document for the base URL (`resource` is `[server] public_url`). A client that looks for the metadata of an MCP endpoint here discards it, because `resource` is not the endpoint (RFC 9728 §3.3). |
+| `GET /.well-known/oauth-authorization-server` | none | The Authorization Server Metadata (RFC 8414) of the issuer (`[issuer] issuer`) and its token endpoint. |
+
+The Protected Resource Metadata of `/mcp/github`:
+
+```json
+{
+  "resource": "https://attenuo.example.com/mcp/github",
+  "authorization_servers": ["https://attenuo.example.com"],
+  "bearer_methods_supported": ["header"],
+  "dpop_signing_alg_values_supported": ["EdDSA", "ES256"]
+}
+```
+
+- `resource` is the URL of the MCP endpoint, exactly: `[server] public_url` plus `/mcp/{server}`.
+- `authorization_servers` is `[issuer] issuer`, the issuer of the tokens the proxy accepts.
+- `dpop_signing_alg_values_supported` is left out with `[token] dpop = "off"`. `dpop_bound_access_tokens_required: true` is added with `dpop = "required"`.
+- `tls_client_certificate_bound_access_tokens: true` is added with `[token] tls_client_certificate_bound_access_tokens = true`.
+- `resource_name` and `resource_documentation` are added when `[oauth_discovery]` sets them.
+
+The Authorization Server Metadata:
+
+```json
+{
+  "issuer": "https://attenuo.example.com",
+  "token_endpoint": "https://attenuo.example.com/token",
+  "jwks_uri": "https://attenuo.example.com/.well-known/jwks.json",
+  "grant_types_supported": ["urn:ietf:params:oauth:grant-type:token-exchange"],
+  "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "private_key_jwt"],
+  "token_endpoint_auth_signing_alg_values_supported": ["RS256", "ES256", "EdDSA"],
+  "authorization_details_types_supported": ["attenuo_capabilities"],
+  "dpop_signing_alg_values_supported": ["EdDSA", "ES256"]
+}
+```
+
+- `grant_types_supported` adds `urn:ietf:params:oauth:grant-type:jwt-bearer`, and `authorization_grant_profiles_supported` is `["urn:ietf:params:oauth:grant-profile:id-jag"]`, when an `[[idps]]` entry accepts ID-JAGs.
+- `token_endpoint_auth_methods_supported` adds `tls_client_auth` and `self_signed_tls_client_auth` when a listener takes client certificates. It adds `none` whenever a token request can succeed with no client credential: with `[token] actor_auth = "either"` (the default) and an `[[actor_trust]]` entry, where an `actor_token` alone is accepted, and with `[token] require_actor_auth = false`, where an exchange needs no authentication. With `actor_auth = "actor_token"` it is `["none"]`: no client credential is accepted, and the agent authenticates with an `actor_token` instead.
+- `dpop_signing_alg_values_supported` and `tls_client_certificate_bound_access_tokens` follow the same settings as above.
+- There is no `authorization_endpoint`, `registration_endpoint`, `response_types_supported` or `scopes_supported`: attenuo has no authorization code flow and no client registration. A client that needs them cannot get a token from attenuo alone ([what works](../guides/integrating-mcp-clients.md#oauth-discovery)).
+
+Every URL in the documents is built at startup from `[server] public_url`. No request header (`Host`, `X-Forwarded-*`, `Forwarded`) changes any of them.
+
+**The `401` challenge.** With discovery on, every `401` that attenuo itself answers on `/mcp/{server}` names that server's document in a `resource_metadata` parameter (RFC 9728 §5.1):
+
+```text
+WWW-Authenticate: Bearer realm="attenuo", resource_metadata="https://attenuo.example.com/.well-known/oauth-protected-resource/mcp/github"
+```
+
+- A request with no token gets a second field when `[token] dpop` is not `"off"`, whether discovery is on or not: `WWW-Authenticate: DPoP algs="EdDSA ES256"`, with the same `resource_metadata` when discovery is on (RFC 9449 §7.2). `Bearer` is always the first field.
+- A DPoP refusal keeps its one `DPoP` challenge (`error="invalid_token", error_description="dpop_required"`, `error="invalid_dpop_proof"` or `error="use_dpop_nonce"`, each with `algs`), plus `resource_metadata`.
+- The status, the JSON-RPC body and `data.reason` do not change.
+- A `401` from the upstream is relayed with the upstream's status and body and no `WWW-Authenticate` at all. The proxy never forwards the upstream's `WWW-Authenticate`: the agent authenticates to attenuo, not to the upstream, and an upstream's challenge could send the agent to a metadata document and an authorization server of the upstream's choosing.
+- The gateway route `/ext-authz/v1/mcp/{server}` adds nothing to its challenges.
 
 ## Token
 

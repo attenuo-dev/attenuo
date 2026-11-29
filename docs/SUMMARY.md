@@ -102,6 +102,7 @@
   - [ADR-0028: SPIFFE X.509 bundles for TLS client certificates](decisions/0028-spiffe-x509-bundles.md)
   - [ADR-0029: A declined approval can block asking again](decisions/0029-declined-approvals.md)
   - [ADR-0030: The proxy sends an upstream's credential](decisions/0030-upstream-credentials.md)
+  - [ADR-0031: OAuth discovery for MCP clients](decisions/0031-mcp-oauth-discovery.md)
 
 # Research
 
