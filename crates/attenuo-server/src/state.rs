@@ -402,6 +402,8 @@ impl AppState {
             .with_clock(clock.clone());
         let (clients, warnings) =
             client_rules.check(&config.agents, &config.peps, clock.now_utc())?;
+        // These lists go in force: a state file they found stale is set aside (ADR-0034).
+        clients.set_aside_stale_states();
         crate::client_crl::log_in_force(clients.crl_sets());
         for warning in warnings {
             tracing::warn!("{warning}");

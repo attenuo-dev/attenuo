@@ -3313,6 +3313,46 @@ pub struct AgentConfig {
     /// agents reload; only with `tls_client_spiffe_bundle_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_spiffe_bundle_ca_pem_path: Option<PathBuf>,
+    /// How the TLS certificate of `tls_client_spiffe_bundle_url` is checked (ADR-0034), the
+    /// SPIFFE Federation endpoint profile: `"https_web"` (the default) or `"https_spiffe"`.
+    /// Only with `tls_client_spiffe_bundle_url`. With `"https_spiffe"` the endpoint presents an
+    /// X.509-SVID that must carry `tls_client_spiffe_bundle_endpoint_spiffe_id` and chain to
+    /// the bundle attenuo already holds for the trust domain: first the bundle of
+    /// `tls_client_spiffe_bundle_bootstrap_path`, then the last bundle it fetched (kept in
+    /// `tls_client_spiffe_bundle_state_path`). No web PKI root and no host name check then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_profile: Option<SpiffeBundleProfile>,
+    /// With `tls_client_spiffe_bundle_profile = "https_spiffe"` (and only then): the SPIFFE ID
+    /// the bundle endpoint's X.509-SVID must carry, compared exactly. Its trust domain must be
+    /// the trust domain of `tls_client_auth_san_uri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_endpoint_spiffe_id: Option<String>,
+    /// With `tls_client_spiffe_bundle_profile = "https_spiffe"` (and only then): a SPIFFE
+    /// bundle file (the JSON document the endpoint serves, as `spire-server bundle show
+    /// -format spiffe` prints it) whose `x509-svid` roots check the endpoint until a first
+    /// fetch is kept in `tls_client_spiffe_bundle_state_path`. Read at start and by an agents
+    /// reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_bootstrap_path: Option<PathBuf>,
+    /// With `tls_client_spiffe_bundle_profile = "https_spiffe"` (and only then): the file the
+    /// server writes the last bundle it fetched to (atomically, mode 0600), and reads at start
+    /// and by an agents reload. When it exists it checks the endpoint instead of the bootstrap
+    /// bundle. Its directory must exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_state_path: Option<PathBuf>,
+}
+
+/// `[[agents]]` and `[[peps]]` `tls_client_spiffe_bundle_profile`: the SPIFFE Federation
+/// profile of the bundle endpoint (ADR-0034).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpiffeBundleProfile {
+    /// The endpoint's certificate is a web certificate for its host, checked against the
+    /// built-in web PKI roots or `tls_client_spiffe_bundle_ca_pem_path` (ADR-0028).
+    #[default]
+    HttpsWeb,
+    /// The endpoint presents an X.509-SVID, checked against the bundle attenuo holds.
+    HttpsSpiffe,
 }
 
 /// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
@@ -3346,6 +3386,10 @@ impl AgentConfig {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         }
     }
 
@@ -3369,6 +3413,10 @@ impl AgentConfig {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         }
     }
 
@@ -3427,6 +3475,10 @@ impl AgentConfig {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         }
     }
 
@@ -3454,6 +3506,10 @@ impl AgentConfig {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         }
     }
 
@@ -3478,6 +3534,10 @@ impl AgentConfig {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         }
     }
 }

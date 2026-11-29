@@ -111,6 +111,11 @@ impl CaFile {
         self.anchors.len()
     }
 
+    /// The trust anchors, in the order of the file.
+    pub(crate) fn trust_anchors(&self) -> &[TrustAnchor<'static>] {
+        &self.anchors
+    }
+
     /// Each CA certificate as a trust anchor, with the certificate it was made from.
     pub(crate) fn anchors(&self) -> impl Iterator<Item = (&TrustAnchor<'static>, &[u8])> {
         self.anchors
