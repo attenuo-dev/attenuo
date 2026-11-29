@@ -3371,10 +3371,19 @@ async fn a_dpop_bound_hops_approval_is_its_own() {
 
 /// An approval the PEP itself asked for, for a bearer (unbound) hop, has no binding, and the
 /// PEP consumes it by identical retry and by token, as before ADR-0027 and ADR-0033: the lease
-/// store records the hop's token as bound to nothing.
+/// store records the hop's token as bound to nothing. A decline then blocks the PEP's
+/// identical call with `approval_declined` (ADR-0029).
 #[tokio::test]
 async fn an_approval_the_pep_asked_for_is_the_peps() {
-    let h = Harness::start(unsigned_chain_opts()).await;
+    let mut opts = unsigned_chain_opts();
+    opts.extra = Box::leak(
+        format!(
+            "[approvals]\ndecline_blocks_retry_seconds = 60\n\n{}",
+            opts.extra
+        )
+        .into_boxed_str(),
+    );
+    let h = Harness::start(opts).await;
     let token = h.dev_root(None).await;
     assert_eq!(h.lease_cnf(&token), LeaseCnf::Recorded(None));
     let chain = h.chain(&token);
@@ -3418,6 +3427,30 @@ async fn an_approval_the_pep_asked_for_is_the_peps() {
         .await;
     assert_eq!(a.code(), "approval_required", "{}", a.body);
     assert_eq!(a.body["error"]["data"]["approval_id"], peps.as_str());
+    // ADR-0029 on the unsigned path: once declined, the PEP's identical call is refused
+    // `approval_declined`, naming the declined approval, and opens nothing.
+    let d = h
+        .send(
+            h.main(None),
+            Method::POST,
+            &format!("/admin/approvals/{peps}"),
+            Some((ADMIN, Auth::Bearer)),
+            Some(&json!({"decision": "decline"})),
+            &[],
+        )
+        .await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.body);
+    let before = h.approvals().await.len();
+    let v = h.pep_decides(&pep_evaluation(&chain, None)).await;
+    assert_eq!(v["decision"], false, "{v}");
+    assert_eq!(v["context"]["reason"], "approval_declined", "{v}");
+    assert_eq!(v["context"]["approval_id"], peps.as_str(), "{v}");
+    assert!(v["context"]["blocked_until"].is_string(), "{v}");
+    let r = h.last("delete_repo").await;
+    assert_eq!(r["decision"], "deny", "{r}");
+    assert_eq!(r["reason"], "approval_declined", "{r}");
+    assert_eq!(r["approval"]["id"], peps.as_str(), "{r}");
+    assert_eq!(h.approvals().await.len(), before, "no new approval");
     h.stop().await;
 }
 
@@ -3590,6 +3623,77 @@ async fn every_mint_path_records_the_tokens_cnf_adr0033() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     let token = a.body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(h.lease_cnf(&token), LeaseCnf::Recorded(Some(jkt)));
+    h.stop().await;
+}
+
+/// ADR-0033: a `cnf` that cannot be recorded fails the issuance (a 5xx, no token), and it is
+/// recorded before the lease is bound to its chain, so no PEP can ever match a chain whose
+/// lease has no binding record. The store is made to refuse every `lease_cnf` insert; the dev
+/// mint and an exchange then answer 5xx with no `access_token`, and no lease binding is
+/// written. Once the store accepts the rows again, both mint as before.
+#[tokio::test]
+async fn a_cnf_that_cannot_be_recorded_fails_the_issuance_adr0033() {
+    let h = Harness::start(Opts::default()).await;
+    let c = &h.certs;
+    let parent = h.dev_root(None).await;
+    let db = || {
+        let conn = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        conn
+    };
+    let count = |table: &str| -> i64 {
+        db().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    db().execute_batch(
+        "CREATE TRIGGER refuse_cnf BEFORE INSERT ON lease_cnf \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+    )
+    .unwrap();
+    let (bindings, cnfs) = (count("lease_bindings"), count("lease_cnf"));
+
+    let root = h
+        .send(
+            h.main(None),
+            Method::POST,
+            "/admin/root-token",
+            Some((ADMIN, Auth::Bearer)),
+            Some(
+                &json!({"subject": "alice", "issuer": IDP, "agent": "planner",
+                         "capabilities": ["github:*"]}),
+            ),
+            &[],
+        )
+        .await;
+    let exchange = h
+        .token(
+            Via::Native(Some(&c.pki_coder)),
+            &exchange_body(&parent, "pki-coder", json!({"client_id": "pki-coder"})),
+            &[],
+        )
+        .await;
+    for (what, a) in [("dev mint", &root), ("exchange", &exchange)] {
+        assert!(
+            a.status.is_server_error(),
+            "{what}: {} {}",
+            a.status,
+            a.body
+        );
+        assert!(a.body.get("access_token").is_none(), "{what}: {}", a.body);
+    }
+    // Recorded before the binding: a failed record leaves no bound lease behind.
+    assert_eq!(count("lease_bindings"), bindings, "no lease was bound");
+    assert_eq!(count("lease_cnf"), cnfs);
+
+    db().execute_batch("DROP TRIGGER refuse_cnf;").unwrap();
+    let token = h.dev_root(None).await;
+    assert_eq!(h.lease_cnf(&token), LeaseCnf::Recorded(None));
+    let child = h
+        .bound_to(Via::Native(Some(&c.pki_coder)), "pki-coder")
+        .await;
+    assert!(matches!(h.lease_cnf(&child), LeaseCnf::Recorded(Some(_))));
+    assert_eq!(count("lease_bindings"), bindings + 3);
     h.stop().await;
 }
 

@@ -2611,8 +2611,8 @@ async fn screen_message(
         approval_token,
         jkt: who.jkt.clone(),
         x5t_s256: who.x5t_s256.clone(),
-        // The proxy always has the hop's token (ADR-0033).
-        unsigned_chain: false,
+        // The chain is the presented token's own (ADR-0033).
+        token_presented: true,
     };
     let verdict = state
         .authorizer

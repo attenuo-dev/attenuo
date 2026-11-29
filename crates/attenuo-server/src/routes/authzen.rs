@@ -1393,8 +1393,9 @@ fn evaluate_value(
         approval_token,
         jkt: bearer.and_then(|b| b.jkt.clone()),
         x5t_s256: bearer.and_then(|b| b.x5t_s256.clone()),
-        // A PEP's body chain, with no token (ADR-0033).
-        unsigned_chain: bearer.is_none(),
+        // With a bearer, the chain is the token's own (`attach_chain`); without one it is a
+        // PEP's body chain (ADR-0033).
+        token_presented: bearer.is_some(),
     };
     let mut d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
     let allow = d.is_allow();

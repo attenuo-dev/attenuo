@@ -400,6 +400,8 @@ fn runs_with_audit(
         leases
             .register(&LeaseId::new(l), None, now + Duration::hours(1))
             .unwrap();
+        // Bearer tokens issued by this build (ADR-0033): gated calls open approvals.
+        leases.record_cnf(&LeaseId::new(l), None).unwrap();
     }
     let attrs = ToolAttrs::new()
         .with_input("amount", ArgType::Long)
@@ -768,9 +770,11 @@ fn declining_run_with_policy(
     (pipeline, chain, now, leases, audit, policy)
 }
 
+/// A request that presented the hop's token and proved `jkt` (or nothing).
 fn holder(jkt: Option<&str>) -> CallContext {
     CallContext {
         jkt: jkt.map(str::to_string),
+        token_presented: true,
         ..CallContext::default()
     }
 }
@@ -996,10 +1000,10 @@ fn a_gated_call_opens_an_approval_only_for_the_tokens_holder_adr0033() {
     let other = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([8u8; 32]);
     let jkt = attenuo_token::Confirmation::Jkt(key.clone());
     let x5t = attenuo_token::Confirmation::X5tS256(key.clone());
-    let ctx = |unsigned_chain: bool, jkt: Option<&str>, x5t: Option<&str>| CallContext {
+    let ctx = |token_presented: bool, jkt: Option<&str>, x5t: Option<&str>| CallContext {
         jkt: jkt.map(str::to_string),
         x5t_s256: x5t.map(str::to_string),
-        unsigned_chain,
+        token_presented,
         ..CallContext::default()
     };
     let cases: Vec<(
@@ -1008,23 +1012,28 @@ fn a_gated_call_opens_an_approval_only_for_the_tokens_holder_adr0033() {
         bool,
     )> = vec![
         // Recorded as bound to a key: only a request proving that key opens one.
-        (Some(Some(&jkt)), ctx(true, None, None), false),
-        (Some(Some(&jkt)), ctx(false, Some(&key), None), true),
-        (Some(Some(&jkt)), ctx(false, Some(&other), None), false),
-        (Some(Some(&jkt)), ctx(false, None, Some(&key)), false),
+        (Some(Some(&jkt)), ctx(false, None, None), false),
+        (Some(Some(&jkt)), ctx(true, Some(&key), None), true),
+        (Some(Some(&jkt)), ctx(true, Some(&other), None), false),
+        (Some(Some(&jkt)), ctx(true, None, Some(&key)), false),
         // Recorded as bound to a certificate.
-        (Some(Some(&x5t)), ctx(true, None, None), false),
-        (Some(Some(&x5t)), ctx(false, None, Some(&key)), true),
-        (Some(Some(&x5t)), ctx(false, Some(&key), None), false),
+        (Some(Some(&x5t)), ctx(false, None, None), false),
+        (Some(Some(&x5t)), ctx(true, None, Some(&key)), true),
+        (Some(Some(&x5t)), ctx(true, Some(&key), None), false),
         // Recorded as a bearer token: a request that proves nothing, the PEP's too.
-        (Some(None), ctx(true, None, None), true),
         (Some(None), ctx(false, None, None), true),
-        (Some(None), ctx(false, Some(&key), None), false),
+        (Some(None), ctx(true, None, None), true),
+        (Some(None), ctx(true, Some(&key), None), false),
         // Not recorded (issued before the upgrade): refused only for a chain without its
         // token, whose holder says nothing about the token.
-        (None, ctx(true, None, None), false),
-        (None, ctx(false, None, None), true),
-        (None, ctx(false, Some(&key), None), true),
+        (None, ctx(false, None, None), false),
+        (None, ctx(true, None, None), true),
+        (None, ctx(true, Some(&key), None), true),
+        // The default context is a chain without its token (fail closed), so `decide`, which
+        // passes it, opens no approval for a lease with no record.
+        (None, CallContext::default(), false),
+        (Some(Some(&jkt)), CallContext::default(), false),
+        (Some(None), CallContext::default(), true),
     ];
     for (i, (recorded, ctx, opens)) in cases.into_iter().enumerate() {
         let (p, chain, now, leases, audit, _) = declining_run_with_policy(Duration::ZERO);
@@ -1079,11 +1088,8 @@ fn an_unreadable_token_binding_refuses_only_an_unsigned_chain_adr0033() {
         .no_cnf
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let call = ToolCall::new("bank", "send", json!({"to": "x"}));
-    let unsigned = CallContext {
-        unsigned_chain: true,
-        ..CallContext::default()
-    };
-    let d = p.decide_with(&chain, &call, &unsigned, now);
+    // The default context: a chain without its token.
+    let d = p.decide_with(&chain, &call, &CallContext::default(), now);
     assert_eq!(
         d.reason,
         attenuo_core::REASON_APPROVAL_HOLDER_REQUIRED,
@@ -1095,7 +1101,11 @@ fn an_unreadable_token_binding_refuses_only_an_unsigned_chain_adr0033() {
         "{:?}",
         d.diagnostics
     );
-    let d = p.decide_with(&chain, &call, &CallContext::default(), now);
+    let presented = CallContext {
+        token_presented: true,
+        ..CallContext::default()
+    };
+    let d = p.decide_with(&chain, &call, &presented, now);
     assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED, "{d:#?}");
     assert!(d.approval.is_some());
 }

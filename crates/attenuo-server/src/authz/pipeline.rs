@@ -400,7 +400,10 @@ impl Pipeline {
         self.policy.snapshot()
     }
 
-    /// Decide `call` for the agent at the end of `chain`, and record the decision.
+    /// Decide `call` for the agent at the end of `chain`, and record the decision, with the
+    /// default [`CallContext`]: no approval token, no binding proved, and a chain that is not
+    /// known to be a presented token's own (`token_presented` false). So a call the policy
+    /// gates opens an approval only for a lease recorded as bound to nothing (ADR-0033).
     pub fn decide(
         &self,
         chain: &DelegationChain,
@@ -1211,11 +1214,12 @@ impl Pipeline {
     ///
     /// - recorded: the request must prove exactly it, member and thumbprint, or prove nothing
     ///   for a bearer token. A request with the hop's token always does; a PEP's unsigned
-    ///   chain (`ctx.unsigned_chain`) proves nothing, so it is refused for a bound hop;
-    /// - not recorded (a lease issued before the upgrade): refused for an unsigned chain,
-    ///   whose holder says nothing about the token (fail safe); a request with the hop's
-    ///   token proved what the token has, and is asked as before;
-    /// - a store error: refused for an unsigned chain, asked as before otherwise.
+    ///   chain proves nothing, so it is refused for a bound hop;
+    /// - not recorded (a lease issued before the upgrade): refused unless the chain is that
+    ///   of a presented token (`ctx.token_presented`), whose request proved what the token
+    ///   has. The default is "not presented", so a caller that does not say is refused (fail
+    ///   safe);
+    /// - a store error: refused unless `ctx.token_presented`, asked as before then.
     ///
     /// `true` adds the reason to `diagnostics`. One store read, only for a gated call.
     fn holder_refusal(
@@ -1242,13 +1246,13 @@ impl Pipeline {
             Ok(LeaseCnf::Recorded(None)) => "the hop's token is bound to nothing, and this \
                  request proved a binding; no approval is opened"
                 .to_string(),
-            Ok(LeaseCnf::Unrecorded) if ctx.unsigned_chain => "the hop's lease was issued \
+            Ok(LeaseCnf::Unrecorded) if !ctx.token_presented => "the hop's lease was issued \
                  before this server recorded token bindings, so a chain without its token \
                  cannot tell whether it is bound; no approval is opened: the hop asks with \
                  its own token"
                 .to_string(),
             Ok(LeaseCnf::Unrecorded) => return false,
-            Err(e) if ctx.unsigned_chain => {
+            Err(e) if !ctx.token_presented => {
                 tracing::error!(error = %e, "token binding of the hop unreadable; no approval for an unsigned chain");
                 format!("the hop's token binding is unreadable ({e}); no approval is opened")
             }

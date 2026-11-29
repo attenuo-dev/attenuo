@@ -236,6 +236,8 @@ export const REASONS = {
   approval_requested: 'An approval was opened for this exact call.',
   approval_granted: 'A user or the operator granted the approval; one identical retry may run.',
   approval_declined: 'A user or the operator declined the approval; on a decision, the same hop asked again for a call declined less than [approvals] decline_blocks_retry_seconds ago, and no new approval was opened.',
+  approval_invalid: 'A presented approval token did not verify or named an approval that is no longer granted, or the granted approval was asked for with a DPoP key or TLS client certificate this request did not prove; it stays granted for its holder.',
+  approval_holder_required: 'A policy gated the call, but the request (a PEP chain without the agent token) did not prove the DPoP key or TLS client certificate the hop token is bound to, or the hop lease predates the record of token bindings; no approval was opened.',
   // Run limits (ADR-0010).
   budget_exhausted: 'The call would take a run limit in the token past its maximum; no approval passes it.',
   budget_error: 'The run-limit counters could not be read or written, so the call failed closed.',
