@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use arbitrary::{Arbitrary, Result, Unstructured};
 use attenuo_audit::{
-    Approval, ApprovalMethod, ApprovalState, Approver, LeaseStore, MemoryLeaseStore,
+    Approval, ApprovalMethod, ApprovalState, Approver, Holder, LeaseStore, MemoryLeaseStore,
     SqliteLeaseStore,
 };
 use attenuo_core::{
@@ -60,6 +60,7 @@ fn grant_token(jkt: Option<&str>) -> String {
             granted_at: f.now,
             expires_at: f.now + Duration::minutes(5),
             jkt,
+            x5t_s256: None,
         })
         .expect("approval token issues")
 }
@@ -282,6 +283,7 @@ fn take_in(store: &dyn LeaseStore, retry: &ToolCall, other_lease: bool) -> (bool
         decided_at: None,
         consumed_by: None,
         jkt: None,
+        x5t_s256: None,
     };
     store.create_approval(&pending).unwrap();
     let approver = Approver {
@@ -294,22 +296,26 @@ fn take_in(store: &dyn LeaseStore, retry: &ToolCall, other_lease: bool) -> (bool
     let lease = if other_lease { &other } else { &hop };
     let hash = retry.call_hash();
     let by_scan = store
-        .take_approval(&root, lease, &hash, "d-1", f.now)
-        .unwrap();
+        .take_approval(&root, lease, &hash, Holder::NONE, "d-1", f.now)
+        .unwrap()
+        .consumed();
     // Single use: a second take finds nothing.
     assert!(store
-        .take_approval(&root, lease, &hash, "d-2", f.now)
+        .take_approval(&root, lease, &hash, Holder::NONE, "d-2", f.now)
         .unwrap()
+        .consumed()
         .is_none());
     if by_scan.is_some() {
         store.restore_approval(APPROVAL_ID, "d-1").unwrap();
     }
     let by_id = store
-        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, "d-3", f.now)
-        .unwrap();
-    assert!(store
-        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, "d-4", f.now)
+        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, Holder::NONE, "d-3", f.now)
         .unwrap()
+        .consumed();
+    assert!(store
+        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, Holder::NONE, "d-4", f.now)
+        .unwrap()
+        .consumed()
         .is_none());
     (by_scan.is_some(), by_id.is_some())
 }
@@ -371,14 +377,16 @@ fuzz_target!(|input: Input| {
                 assert_eq!(c.aud, attenuo_fuzz::AUD);
                 assert!(c.exp > f.now.unix_timestamp());
                 assert!(c.cnf.as_ref().is_none_or(|k| k.is_well_formed()));
+                // The holder proved this DPoP key, or nothing.
+                let holder = jkt.clone().map(attenuo_token::Confirmation::Jkt);
                 let ok = c
-                    .check_binding(&chain_id, &lease, &ch, jkt.as_deref())
+                    .check_binding(&chain_id, &lease, &ch, holder.as_ref())
                     .is_ok();
                 let expected = c.chain_id == chain_id
                     && c.lease == lease
                     && c.ch == ch
-                    // An approval is bound to a key only: a certificate binding matches nothing.
-                    && c.cnf.as_ref().map(|k| k.key_thumbprint()) == jkt.as_deref().map(Some);
+                    // Exactly the proved binding: a certificate binding matches no key.
+                    && c.cnf == holder;
                 assert_eq!(ok, expected, "check_binding disagrees with the claims");
             }
             // An approval token is never a delegation token.
