@@ -81,15 +81,18 @@ private_key_pem_path = "data/issuer.pem"
 # never exists on this host. Remove private_key_pem_path above (both refuse to start) and list
 # the old key file in previous_key_paths. The key must be of type ed25519. The Vault token comes
 # from a file (a Vault Agent sink) or a variable, never from this file.
+# expected_kids pins the versions to trust: start once with expected_kids = [] and the refusal
+# names the kid of each version Vault lists; check them (deploying guide) and copy them here.
 # [issuer.vault]
 # address = "https://vault.example:8200"   # http:// only to a loopback Vault Agent
 # mount = "transit"
 # key = "attenuo-issuer"
-# # key_version = 3                        # default: the latest, read at start and reload
+# key_version = 1                          # or "latest"; with replicas, a number
+# expected_kids = ["<kid of version 1>"]   # required: the versions that may be trusted
 # # namespace = "team-a"                   # Vault Enterprise / HCP
 # token_path = "/vault/secrets/token"      # or token_env = "VAULT_TOKEN"
 # # ca_pem_path = "/etc/attenuo/vault-ca.pem"   # the only roots trusted for Vault
-# timeout_ms = 1000
+# timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
 # max_attempts = 2
 
 [policy]

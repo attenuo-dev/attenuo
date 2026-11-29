@@ -148,10 +148,11 @@ impl std::fmt::Debug for IssuerKey {
 }
 
 impl IssuerKey {
-    /// An external key. Its public key is asked for once, here.
-    pub(crate) fn external(signer: Arc<dyn ExternalSigner>) -> Self {
-        let public = PublicKey::from_raw(signer.public_key());
-        Self::External { signer, public }
+    /// An external key. Its public key is asked for once, here, and refused when it is weak
+    /// ([`crate::is_weak_ed25519_key`]).
+    pub(crate) fn external(signer: Arc<dyn ExternalSigner>) -> Result<Self, TokenError> {
+        let public = PublicKey::from_raw(signer.public_key())?;
+        Ok(Self::External { signer, public })
     }
 
     /// The public half.
@@ -282,7 +283,7 @@ pub(crate) mod tests {
     #[test]
     fn an_external_signature_is_checked_before_use() {
         let local = LocalSigner::new();
-        let key = IssuerKey::external(local.clone());
+        let key = IssuerKey::external(local.clone()).unwrap();
         assert_eq!(key.public_key(), local.key.public_key());
         let good = key.sign_detached(b"msg").unwrap();
         assert_eq!(good, local.key.sign_detached(b"msg"));

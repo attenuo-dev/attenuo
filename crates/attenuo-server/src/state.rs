@@ -327,6 +327,7 @@ impl AppState {
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
         )?;
+        check_external_audit_kids(&keys.snapshot(), &audit)?;
         if let Some(sink) = &checkpoint_sink {
             ship_unshipped_anchors(sink, &audit, clock.clone())?;
         }
@@ -681,7 +682,7 @@ fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer
 pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
     if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
         anyhow::bail!(
-            "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is              either in a file or held by Vault. To move from the file to Vault, remove              private_key_pem_path and list the file in previous_key_paths so that tokens it              signed keep verifying"
+            "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
         );
     }
     Ok(())
@@ -703,9 +704,23 @@ pub(crate) fn external_issuer(
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
     )?);
-    let mut issuer = Issuer::with_external_signer(ic, signer.clone());
+    let mut issuer = Issuer::with_external_signer(ic, signer.clone()).with_context(|| {
+        format!(
+            "[issuer.vault]: the public key of {} version {}",
+            signer.label(),
+            signer.signing_version().version
+        )
+    })?;
     for v in signer.other_versions() {
-        issuer.trust_previous_public_key(v.public_key);
+        issuer
+            .trust_previous_public_key(v.public_key)
+            .with_context(|| {
+                format!(
+                    "[issuer.vault]: the public key of {} version {}",
+                    signer.label(),
+                    v.version
+                )
+            })?;
     }
     issuer.self_test().with_context(|| {
         format!(
@@ -721,6 +736,39 @@ pub(crate) fn external_issuer(
         "the issuer key is held by Vault; the self-test signature verified"
     );
     Ok(issuer)
+}
+
+/// With an external signer (ADR-0035), refuse to start when a key that signed an audit
+/// checkpoint or prune anchor the log holds is not among the verifying keys: `audit verify`
+/// would then report them as signed by an unknown key. The keys come from Vault and
+/// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
+/// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
+/// A key file is not checked here, as before external signers.
+fn check_external_audit_kids(keys: &IssuerKeys, audit: &SqliteAudit) -> anyhow::Result<()> {
+    if keys.issuer.signer_backend().is_none() {
+        return Ok(());
+    }
+    let trusted = keys.kids();
+    let missing: Vec<String> = audit
+        .signing_kids()?
+        .into_iter()
+        .filter(|k| !trusted.contains(k))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
+             is not among the verifying keys (Vault's versions that expected_kids lists, and \
+             previous_key_paths), so `audit verify` would fail. Add the kid to expected_kids \
+             if Vault still lists its version, or put the key's public file in \
+             previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {

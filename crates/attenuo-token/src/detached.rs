@@ -150,7 +150,7 @@ mod tests {
     fn an_external_key_signs_as_the_file_key_and_is_checked() {
         use crate::signer::tests::{LocalSigner, Mode};
         let local = LocalSigner::new();
-        let external = DetachedSigner::new(Arc::new(IssuerKey::external(local.clone())));
+        let external = DetachedSigner::new(Arc::new(IssuerKey::external(local.clone()).unwrap()));
         let pk = local.key.public_key().raw().to_vec();
         let sig = external.sign("ctx-a", b"payload").unwrap();
         assert_eq!(sig, local.key.sign_detached(&frame("ctx-a", b"payload")));

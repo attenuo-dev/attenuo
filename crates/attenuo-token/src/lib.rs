@@ -104,5 +104,6 @@ pub use exchange::{
     TOKEN_EXCHANGE_GRANT_TYPE,
 };
 pub use issuer::{IssueOptions, IssuedToken, Issuer, IssuerConfig};
+pub use keys::is_weak_ed25519_key;
 pub use signer::{ExternalSigner, SignerError, SignerErrorKind};
 pub use verifier::{VerifiedToken, Verifier};

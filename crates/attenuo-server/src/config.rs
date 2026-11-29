@@ -884,10 +884,17 @@ pub struct VaultSignerSection {
     pub mount: String,
     /// The name of the Transit key. It must be of type `ed25519` and not derived.
     pub key: String,
-    /// The key version that signs. Unset: the key's `latest_version`, read at start and at
-    /// each keys reload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_version: Option<u64>,
+    /// The key version that signs: a number, or `"latest"` for the key's `latest_version` as
+    /// Vault lists it at start and at each keys reload. Required, so that signing with a
+    /// version nobody has published yet is a choice someone wrote down: with replicas, pin a
+    /// number.
+    pub key_version: VaultKeyVersion,
+    /// The `kid` of every version of the key that may be trusted (ADR-0035): the signing
+    /// version's must be listed, or the start and the reload are refused, and a version Vault
+    /// lists whose `kid` is not here is left out of the JWKS. Required. Vault is not trusted
+    /// to say which keys are the issuer's: whoever can change the Transit key, or answer in
+    /// Vault's place, could otherwise publish a key of their choosing.
+    pub expected_kids: Vec<String>,
     /// The Vault Enterprise namespace (`X-Vault-Namespace`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -922,6 +929,7 @@ impl std::fmt::Debug for VaultSignerSection {
             .field("mount", &self.mount)
             .field("key", &self.key)
             .field("key_version", &self.key_version)
+            .field("expected_kids", &self.expected_kids)
             .field("namespace", &self.namespace)
             .field("token_env", &self.token_env.as_ref().map(|_| "[redacted]"))
             .field("token_path", &self.token_path)
@@ -940,7 +948,8 @@ impl VaultSignerSection {
             address: address.into(),
             mount: default_vault_mount(),
             key: key.into(),
-            key_version: None,
+            key_version: VaultKeyVersion::Latest,
+            expected_kids: Vec::new(),
             namespace: None,
             token_env: None,
             token_path: None,
@@ -948,6 +957,62 @@ impl VaultSignerSection {
             timeout_ms: default_vault_timeout_ms(),
             max_attempts: default_vault_max_attempts(),
         }
+    }
+}
+
+/// `[issuer.vault] key_version`: a version number, or `"latest"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultKeyVersion {
+    /// The key's `latest_version`, read at start and at each keys reload.
+    Latest,
+    /// This version (from 1).
+    Number(u64),
+}
+
+impl Serialize for VaultKeyVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Latest => serializer.serialize_str("latest"),
+            Self::Number(n) => serializer.serialize_u64(*n),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VaultKeyVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = VaultKeyVersion;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a key version number (1 or more) or \"latest\"")
+            }
+            fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Self::Value, E> {
+                if n == 0 {
+                    return Err(E::custom(
+                        "key_version starts at 1; write \"latest\" for the latest version",
+                    ));
+                }
+                Ok(VaultKeyVersion::Number(n))
+            }
+            fn visit_i64<E: serde::de::Error>(self, n: i64) -> Result<Self::Value, E> {
+                u64::try_from(n)
+                    .map_err(|_| E::custom("key_version is a version number, 1 or more"))
+                    .and_then(|n| self.visit_u64(n))
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "latest" => Ok(VaultKeyVersion::Latest),
+                    // An environment override arrives as text.
+                    _ => match s.parse::<u64>() {
+                        Ok(n) => self.visit_u64(n),
+                        Err(_) => Err(E::custom(
+                            "key_version is a version number (1 or more) or \"latest\"",
+                        )),
+                    },
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 

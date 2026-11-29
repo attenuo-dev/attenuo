@@ -76,6 +76,7 @@ previous_key_paths = ["old.pem"]
 address = "https://vault.example:8200"
 key = "attenuo-issuer"
 key_version = 1
+expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 namespace = "team-a"
 token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"

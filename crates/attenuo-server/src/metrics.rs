@@ -332,6 +332,11 @@ pub struct Metrics {
     /// included.
     signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
     signer_duration: Histogram,
+    /// Signatures refused at once in the external signer's fail-fast window, without asking it.
+    signer_fail_fast: AtomicU64,
+    /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
+    /// 2 it failed (for `/readyz`).
+    signer_last: std::sync::atomic::AtomicU8,
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -404,6 +409,8 @@ impl Default for Metrics {
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
             signer_requests: Default::default(),
             signer_duration: Histogram::new(&BUCKETS),
+            signer_fail_fast: AtomicU64::new(0),
+            signer_last: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
@@ -595,6 +602,23 @@ impl Metrics {
         });
         self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
         self.signer_duration.observe(d);
+        self.signer_last
+            .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// Count one signature refused in the external signer's fail-fast window.
+    pub fn signer_fail_fast(&self) {
+        self.signer_fail_fast.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the last signature asked of the external signer failed: `None` before any was
+    /// asked (always, with a key file).
+    pub fn signer_failing(&self) -> Option<bool> {
+        match self.signer_last.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -1149,7 +1173,9 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_requests_total",
-            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]),              by result: ok, unavailable, timeout, denied, bad_response, bad_signature. Always              zero with a key file.",
+            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]), \
+             by result: ok, unavailable, timeout, denied, bad_response, bad_signature. Always \
+             zero with a key file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -1168,6 +1194,14 @@ impl Metrics {
             &mut out,
             "signer_request_duration_seconds",
             "Time to get one signature from the external signer, retries included.",
+        );
+        simple_counter(
+            &mut out,
+            "signer_fail_fast_total",
+            "Signatures refused at once, without asking the external signer, in the 2 s after \
+             one failed (one request is then let through as a probe). Always zero with a key \
+             file.",
+            &self.signer_fail_fast,
         );
         header_lines(
             &mut out,

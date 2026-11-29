@@ -168,13 +168,22 @@ impl Issuer {
     /// it is used. The tokens are the bytes a file key holding the same private key would make.
     ///
     /// This does not call `signer`; run [`Issuer::self_test`] before putting it in service.
-    pub fn with_external_signer(config: IssuerConfig, signer: Arc<dyn ExternalSigner>) -> Self {
-        Self {
-            key: Arc::new(IssuerKey::external(signer)),
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when the signer's public key is a point of small order or not
+    /// canonically encoded ([`crate::is_weak_ed25519_key`]): some signatures verify under such
+    /// a key for any message, so checking signatures against it would prove nothing.
+    pub fn with_external_signer(
+        config: IssuerConfig,
+        signer: Arc<dyn ExternalSigner>,
+    ) -> Result<Self, TokenError> {
+        Ok(Self {
+            key: Arc::new(IssuerKey::external(signer)?),
             previous: Vec::new(),
             encoding_key: None,
             config,
-        }
+        })
     }
 
     /// The backend of the external signer that holds the key (`vault`), or `None` for a key
@@ -201,14 +210,7 @@ impl Issuer {
             crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, self.key_id().as_bytes());
         let first = self.key.sign_raw(&message)?;
         let second = self.key.sign_raw(&message)?;
-        if first != second {
-            return Err(TokenError::Signer(SignerError::new(
-                signer.backend(),
-                SignerErrorKind::BadResponse,
-                "two signatures of the same message differ: the key does not sign with pure                  Ed25519",
-            )));
-        }
-        Ok(())
+        deterministic(signer.backend(), &first, &second)
     }
 
     /// Bytes only this key's holder can compute, the same for the key on every start and
@@ -231,16 +233,21 @@ impl Issuer {
 
     /// Also trust tokens signed by a retired key given as its raw 32-byte Ed25519 public key
     /// (an earlier version of an external signer's key). As [`Issuer::trust_previous_key`].
-    pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) {
-        let key = PublicKey::from_raw(raw);
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]).
+    pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) -> Result<(), TokenError> {
+        let key = PublicKey::from_raw(raw)?;
         if key != self.key.public_key() && !self.previous.contains(&key) {
             self.previous.push(key);
         }
+        Ok(())
     }
 
     /// The `kid` a raw 32-byte Ed25519 public key has (as [`Issuer::key_id`]).
     pub fn public_key_id(raw: [u8; 32]) -> String {
-        PublicKey::from_raw(raw).kid()
+        PublicKey::kid_of_raw(raw)
     }
 
     /// Also trust tokens signed by a retired key, given as a `PUBLIC KEY` or `PRIVATE KEY` PEM
@@ -613,6 +620,21 @@ fn jws_part<T: serde::Serialize + ?Sized>(v: &T) -> Result<String, TokenError> {
     Ok(URL_SAFE_NO_PAD.encode(json))
 }
 
+/// The self-test's last check: two signatures of one message, both verified, must be equal,
+/// as pure Ed25519's are. A signer that signs with a random nonce (or a variant that is not
+/// pure Ed25519) would give another DPoP nonce key and subject digest key on every start and
+/// replica ([`Issuer::secret_material`]).
+fn deterministic(backend: &'static str, first: &[u8], second: &[u8]) -> Result<(), TokenError> {
+    if first == second {
+        return Ok(());
+    }
+    Err(TokenError::Signer(SignerError::new(
+        backend,
+        SignerErrorKind::BadResponse,
+        "two signatures of the same message differ: the key does not sign with pure Ed25519",
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,7 +664,7 @@ mod tests {
     fn pair() -> (Issuer, Issuer, Arc<LocalSigner>) {
         let local = LocalSigner::new();
         let file = Issuer::from_pem(config(), &local.key.private_pem()).unwrap();
-        let external = Issuer::with_external_signer(config(), local.clone());
+        let external = Issuer::with_external_signer(config(), local.clone()).unwrap();
         (file, external, local)
     }
 
@@ -740,9 +762,15 @@ mod tests {
     fn previous_raw_keys_are_trusted_once() {
         let (_, mut external, local) = pair();
         let other = LocalSigner::new();
-        external.trust_previous_public_key(other.public_key());
-        external.trust_previous_public_key(other.public_key());
-        external.trust_previous_public_key(local.public_key());
+        external
+            .trust_previous_public_key(other.public_key())
+            .unwrap();
+        external
+            .trust_previous_public_key(other.public_key())
+            .unwrap();
+        external
+            .trust_previous_public_key(local.public_key())
+            .unwrap();
         let kids: Vec<String> = external
             .trusted_public_keys()
             .into_iter()
@@ -752,5 +780,53 @@ mod tests {
             kids,
             vec![external.key_id(), Issuer::public_key_id(other.public_key())]
         );
+    }
+
+    /// A signer that names the identity point and answers every message with `R` = identity,
+    /// `s` = 0, which `ring` verifies for any message under that key.
+    struct IdentityProbe;
+
+    impl ExternalSigner for IdentityProbe {
+        fn backend(&self) -> &'static str {
+            "probe"
+        }
+        fn public_key(&self) -> [u8; 32] {
+            let mut raw = [0; 32];
+            raw[0] = 1;
+            raw
+        }
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            let mut sig = vec![0; 64];
+            sig[0] = 1;
+            Ok(sig)
+        }
+    }
+
+    #[test]
+    fn a_signer_naming_a_small_order_key_is_refused_at_load() {
+        match Issuer::with_external_signer(config(), Arc::new(IdentityProbe)) {
+            Err(TokenError::Key(e)) => assert!(e.contains("small order"), "{e}"),
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("the identity point was taken as an issuer key"),
+        }
+        let (_, mut external, _) = pair();
+        assert!(matches!(
+            external.trust_previous_public_key(IdentityProbe.public_key()),
+            Err(TokenError::Key(_))
+        ));
+    }
+
+    /// Two valid signatures of one message that differ cannot be made with `ring` (it signs
+    /// deterministically), so the comparison the self-test ends with is tested on its own.
+    #[test]
+    fn the_self_test_refuses_two_different_signatures() {
+        deterministic("local", &[1; 64], &[1; 64]).unwrap();
+        match deterministic("local", &[1; 64], &[2; 64]) {
+            Err(TokenError::Signer(e)) => {
+                assert_eq!(e.kind, SignerErrorKind::BadResponse);
+                assert!(e.detail.contains("pure Ed25519"), "{}", e.detail);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -313,10 +313,14 @@ pub async fn reload_keys(
             backquoted(&dropped_audit)
         ));
     }
-    if !changed && new.paths() != current.paths() {
+    // An issuer held by Vault was connected again for this reload: a new token file, CA file,
+    // address or timeout is in the new client, so it goes in force even when the keys are the
+    // same.
+    let reconnected = new.issuer.signer_backend().is_some();
+    if !changed && !reconnected && new.paths() != current.paths() {
         // The same keys from other files: only what an agents reload compares changes.
         state.keys.swap(new);
-    } else if changed {
+    } else if changed || reconnected {
         // The verifying set first, then the audit signer: a checkpoint signed with the new key
         // is never checked against a set without it. A request in flight finishes with the
         // snapshot it took.

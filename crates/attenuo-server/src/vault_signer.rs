@@ -8,10 +8,17 @@
 //! (`POST /v1/<mount>/sign/<key>`) and checks every signature against the version's public key
 //! before handing it back. The issuer checks it again.
 //!
+//! Vault is not trusted to say which keys are the issuer's: only versions whose `kid` is in
+//! `expected_kids` are used, the signing version's must be, and a public key that is a point
+//! of small order or not canonically encoded is refused ([`attenuo_token::is_weak_ed25519_key`]).
+//!
 //! The calls run on a thread of their own ([`Runner`]), with its own single-thread runtime, so
 //! signing works from any thread: the blocking threads that mint tokens and append audit
-//! records, and startup. A call waits at most `timeout_ms` per attempt and `max_attempts`
-//! attempts. Vault being down, slow or refusing is an error, never an unsigned token.
+//! records, and startup. One signature waits at most [`check`]'s bound, [`MAX_WAIT_MS`] in all
+//! (attempts, the pauses between them and a re-read token included). After a failed
+//! signature the signer fails fast for [`FAIL_FAST`], then lets one request through as a
+//! probe, so callers queued behind an outage do not each wait the full bound. Vault being
+//! down, slow or refusing is an error, never an unsigned token.
 //!
 //! What the module never does: print the token (no message, log line or `Debug` holds it, and
 //! the header is marked sensitive), follow a redirect, or send the token over plain `http://`
@@ -33,16 +40,25 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::config::{url_host_is_loopback, VaultSignerSection};
+use crate::config::{url_host_is_loopback, VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
 /// [`ExternalSigner::backend`] of this signer.
 pub(crate) const BACKEND: &str = "vault";
 
-/// Longest `timeout_ms`.
-const MAX_TIMEOUT_MS: u64 = 60_000;
+/// The longest one signature may wait in all: `timeout_ms` x `max_attempts`, plus
+/// [`BACKOFF_MAX_MS`] between attempts. An audit checkpoint is signed while the audit writer
+/// holds the SQLite write lock, and other writers of the file (a lease revocation, a lease
+/// registration) wait for it up to the 5 s busy timeout; half of that leaves them room.
+pub(crate) const MAX_WAIT_MS: u64 = 2_500;
+/// The longest pause between two attempts (jittered, from a quarter of it).
+const BACKOFF_MAX_MS: u64 = 100;
 /// Most `max_attempts`.
 const MAX_ATTEMPTS: u32 = 5;
+/// Most `expected_kids`.
+const MAX_EXPECTED_KIDS: usize = 64;
+/// After a failed signature, how long every signature fails at once, without asking Vault.
+pub(crate) const FAIL_FAST: Duration = Duration::from_secs(2);
 /// Longest Vault token accepted, in bytes.
 const MAX_TOKEN_BYTES: usize = 4096;
 /// Largest answer read from Vault. A key with many versions is a few KiB.
@@ -55,9 +71,11 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 /// An `address` that is not an `https://` URL with a host and no user info, query or path
 /// (or `http://` to a host that is not loopback); a `mount` or `key` with characters other
 /// than letters, digits, `_`, `-`, `.` (and `/` between the segments of a mount), or a `.` or
-/// `..` segment; `key_version` 0; an empty or ill-formed `namespace`; neither or both of
-/// `token_env` and `token_path`, or a `token_env` that is not a variable's name (not quoted);
-/// `timeout_ms` outside 1 to 60000; `max_attempts` outside 1 to 5.
+/// `..` segment; `key_version` 0; an `expected_kids` entry that is not a `kid` (22 characters
+/// of base64url), a repeated one, or more than 64; an empty or ill-formed `namespace`; neither
+/// or both of `token_env` and `token_path`, or a `token_env` that is not a variable's name
+/// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; and a longest wait
+/// ([`max_wait`]) above [`MAX_WAIT_MS`].
 pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     let at = "[issuer.vault]";
     let url = reqwest::Url::parse(&c.address)
@@ -96,8 +114,26 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     if !segment_ok(&c.key) {
         anyhow::bail!("{at} key must be a Transit key name: letters, digits, `_`, `-` and `.`");
     }
-    if c.key_version == Some(0) {
-        anyhow::bail!("{at} key_version starts at 1; leave it out to sign with the latest");
+    if c.key_version == VaultKeyVersion::Number(0) {
+        anyhow::bail!("{at} key_version starts at 1; write \"latest\" to sign with the latest");
+    }
+    if c.expected_kids.len() > MAX_EXPECTED_KIDS {
+        anyhow::bail!("{at} expected_kids lists more than {MAX_EXPECTED_KIDS} kids");
+    }
+    for (i, kid) in c.expected_kids.iter().enumerate() {
+        let kid_ok = kid.len() == 22
+            && kid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !kid_ok {
+            anyhow::bail!(
+                "{at} expected_kids[{i}] is not a kid: 22 characters of base64url, as the JWKS \
+                 and the startup log show it"
+            );
+        }
+        if c.expected_kids[..i].contains(kid) {
+            anyhow::bail!("{at} expected_kids lists `{kid}` twice");
+        }
     }
     if let Some(ns) = &c.namespace {
         if !ns.split('/').filter(|s| !s.is_empty()).all(segment_ok)
@@ -127,13 +163,37 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
         }
         _ => {}
     }
-    if c.timeout_ms == 0 || c.timeout_ms > MAX_TIMEOUT_MS {
-        anyhow::bail!("{at} timeout_ms must be 1 to {MAX_TIMEOUT_MS}");
+    if c.timeout_ms == 0 {
+        anyhow::bail!("{at} timeout_ms must be at least 1");
     }
     if c.max_attempts == 0 || c.max_attempts > MAX_ATTEMPTS {
         anyhow::bail!("{at} max_attempts must be 1 to {MAX_ATTEMPTS}");
     }
+    let wait = max_wait(c);
+    if wait > Duration::from_millis(MAX_WAIT_MS) {
+        anyhow::bail!(
+            "{at}: one signature could wait {} ms (timeout_ms {} x max_attempts {}, plus up to \
+             {BACKOFF_MAX_MS} ms between attempts), more than {MAX_WAIT_MS} ms. An audit \
+             checkpoint is signed while the audit writer holds the database's write lock, and \
+             other writers (a lease revocation) wait for it up to the 5 s SQLite busy timeout; \
+             lower timeout_ms or max_attempts",
+            wait.as_millis(),
+            c.timeout_ms,
+            c.max_attempts
+        );
+    }
     Ok(())
+}
+
+/// The longest one signature of `c` waits: every attempt's `timeout_ms` and the longest pause
+/// between attempts.
+pub(crate) fn max_wait(c: &VaultSignerSection) -> Duration {
+    let attempts = u64::from(c.max_attempts);
+    Duration::from_millis(
+        c.timeout_ms
+            .saturating_mul(attempts)
+            .saturating_add(BACKOFF_MAX_MS.saturating_mul(attempts.saturating_sub(1))),
+    )
 }
 
 /// Where the Vault token comes from (the path only, never the token).
@@ -264,6 +324,8 @@ struct Inner {
     source: TokenSource,
     timeout: Duration,
     max_attempts: u32,
+    /// [`max_wait`]: the deadline of one call.
+    max_wait: Duration,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -277,12 +339,29 @@ pub(crate) struct KeyVersion {
 }
 
 /// An Ed25519 Transit key of Vault as an [`ExternalSigner`]: signs with one version and knows
-/// the public keys of the others.
+/// the public keys of the other versions `expected_kids` lists.
 pub(crate) struct VaultSigner {
     inner: Arc<Inner>,
     signing: KeyVersion,
     others: Vec<KeyVersion>,
     label: String,
+    fail_fast: Mutex<FailFast>,
+}
+
+/// The fail-fast window: after a failed signature, every signature fails at once until
+/// `open_until`; then one is let through as a probe, and the others still fail while it runs.
+#[derive(Debug, Default)]
+struct FailFast {
+    open_until: Option<Instant>,
+    probing: bool,
+}
+
+/// What [`FailFast`] says about a signature that is about to be asked for.
+enum Gate {
+    /// Ask Vault (the window is closed, or this is the probe).
+    Ask,
+    /// Fail at once.
+    Refuse,
 }
 
 impl std::fmt::Debug for VaultSigner {
@@ -361,41 +440,116 @@ pub(crate) fn connect(
         source,
         timeout,
         max_attempts: c.max_attempts,
+        max_wait: max_wait(c),
         metrics,
     });
     let label = format!("{}/{}", c.mount, c.key);
     let versions = inner
         .call(|inner| Box::pin(read_key(inner)))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
-    let want = match c.key_version {
-        Some(v) => v,
-        None => versions.latest,
-    };
-    let signing = *versions
-        .versions
-        .iter()
-        .find(|v| v.version == want)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "[issuer.vault] the key {label} has no version {want} (versions {:?})",
-                versions
-                    .versions
-                    .iter()
-                    .map(|v| v.version)
-                    .collect::<Vec<_>>()
-            )
-        })?;
-    let others = versions
-        .versions
-        .into_iter()
-        .filter(|v| v.version != want)
-        .collect();
+    let (signing, others) = pinned_versions(c, &label, versions)?;
     Ok(VaultSigner {
         inner,
         signing,
         others,
         label,
+        fail_fast: Mutex::new(FailFast::default()),
     })
+}
+
+/// `version 1 kid `...`, version 2 kid `...``, for messages.
+fn listing(versions: &[KeyVersion]) -> String {
+    versions
+        .iter()
+        .map(|v| {
+            format!(
+                "version {} kid `{}`",
+                v.version,
+                attenuo_token::Issuer::public_key_id(v.public_key)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The signing version and the other trusted versions of what Vault listed, held to
+/// `key_version` and `expected_kids`.
+///
+/// # Errors
+///
+/// When `expected_kids` is empty (the message lists the kids Vault answered with, so the
+/// operator can check them and pin them), when the version `key_version` names is not listed,
+/// and when the signing version's kid is not in `expected_kids`.
+fn pinned_versions(
+    c: &VaultSignerSection,
+    label: &str,
+    versions: Versions,
+) -> anyhow::Result<(KeyVersion, Vec<KeyVersion>)> {
+    let at = "[issuer.vault]";
+    let kid = |v: &KeyVersion| attenuo_token::Issuer::public_key_id(v.public_key);
+    let listed = listing(&versions.versions);
+    if c.expected_kids.is_empty() {
+        anyhow::bail!(
+            "{at} expected_kids is empty. Vault answered for {label} with {listed}. Check \
+             these kids against the key in Vault from a session you trust (the deploying \
+             guide shows how), then list in expected_kids the kids of the versions to trust"
+        );
+    }
+    let want = match c.key_version {
+        VaultKeyVersion::Number(n) => n,
+        VaultKeyVersion::Latest => versions.latest,
+    };
+    let Some(signing) = versions
+        .versions
+        .iter()
+        .find(|v| v.version == want)
+        .copied()
+    else {
+        anyhow::bail!(
+            "{at} the key {label} has no version {want} that Vault lists (it lists {listed}). \
+             A version can leave the listing when it is trimmed, or when the key's \
+             min_decryption_version is raised above it; set key_version to a version Vault \
+             lists"
+        );
+    };
+    let signing_kid = kid(&signing);
+    if !c.expected_kids.contains(&signing_kid) {
+        anyhow::bail!(
+            "{at} the signing version {want} of {label} has kid `{signing_kid}`, which \
+             expected_kids does not list, so it is not trusted to sign. If this version is \
+             yours (check it in Vault from a session you trust), add `{signing_kid}` to \
+             expected_kids. Vault lists {listed}"
+        );
+    }
+    let (others, ignored): (Vec<KeyVersion>, Vec<KeyVersion>) = versions
+        .versions
+        .iter()
+        .filter(|v| v.version != want)
+        .partition(|v| c.expected_kids.contains(&kid(v)));
+    if !ignored.is_empty() {
+        tracing::warn!(
+            key = %label,
+            ignored = %listing(&ignored),
+            "[issuer.vault]: Vault lists versions whose kid expected_kids does not list; \
+             they are not trusted and not in the JWKS"
+        );
+    }
+    let seen: Vec<String> = versions.versions.iter().map(kid).collect();
+    let missing: Vec<&String> = c
+        .expected_kids
+        .iter()
+        .filter(|k| !seen.contains(k))
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(
+            key = %label,
+            missing = ?missing,
+            "[issuer.vault]: expected_kids lists kids that no version Vault lists has \
+             (trimmed, or below min_decryption_version); they are not in the JWKS, and tokens \
+             and audit checkpoints they signed no longer verify"
+        );
+    }
+    Ok((signing, others))
 }
 
 impl VaultSigner {
@@ -426,6 +580,74 @@ impl ExternalSigner for VaultSigner {
     }
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        if let Gate::Refuse = self.gate() {
+            if let Some(m) = &self.inner.metrics {
+                m.signer_fail_fast();
+            }
+            return Err(error(
+                SignerErrorKind::Unavailable,
+                format!(
+                    "a signature failed less than {} s ago, so this one fails at once without \
+                     asking Vault; one request is let through after that to see whether Vault \
+                     answers again",
+                    FAIL_FAST.as_secs()
+                ),
+            ));
+        }
+        let result = self.sign_now(message);
+        self.settle(result.is_ok());
+        result
+    }
+}
+
+impl VaultSigner {
+    /// Whether to ask Vault now ([`FailFast`]).
+    fn gate(&self) -> Gate {
+        let mut ff = self
+            .fail_fast
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match ff.open_until {
+            None => Gate::Ask,
+            Some(until) if Instant::now() < until || ff.probing => Gate::Refuse,
+            Some(_) => {
+                ff.probing = true;
+                Gate::Ask
+            }
+        }
+    }
+
+    /// Record how a signature that was asked of Vault went: open the window on a failure,
+    /// close it on a success.
+    fn settle(&self, ok: bool) {
+        let mut ff = self
+            .fail_fast
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was_open = ff.open_until.is_some();
+        ff.probing = false;
+        if ok {
+            ff.open_until = None;
+            if was_open {
+                tracing::info!(
+                    key = %self.label,
+                    "[issuer.vault]: Vault signs again; no longer failing fast"
+                );
+            }
+        } else {
+            ff.open_until = Some(Instant::now() + FAIL_FAST);
+            if !was_open {
+                tracing::warn!(
+                    key = %self.label,
+                    seconds = FAIL_FAST.as_secs(),
+                    "[issuer.vault]: a signature failed; failing fast, then one probe"
+                );
+            }
+        }
+    }
+
+    /// Ask Vault for a signature of `message` and check it.
+    fn sign_now(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         let started = Instant::now();
         let input = STANDARD.encode(message);
         let version = self.signing.version;
@@ -473,27 +695,40 @@ type Call<T> = Pin<Box<dyn Future<Output = Result<T, SignerError>> + Send>>;
 
 impl Inner {
     /// Run `attempt` on the signer's thread up to `max_attempts` times while it fails with
-    /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], and once more after
-    /// re-reading a token file when Vault refuses the token.
+    /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], with a short jittered
+    /// pause between attempts, and once more after re-reading a token file when Vault refuses
+    /// the token. Everything ends by the deadline `max_wait` after the start: an attempt that
+    /// would start after it is not made, and the wait for one is cut at it.
     fn call<T: Send + 'static>(
         self: &Arc<Self>,
         attempt: impl Fn(Arc<Inner>) -> Call<T> + Send + Sync + 'static,
     ) -> Result<T, SignerError> {
         let attempt = Arc::new(attempt);
+        let deadline = Instant::now() + self.max_wait;
         let mut reread = matches!(self.source, TokenSource::File(_));
         let mut tries = 0;
         loop {
             tries += 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(error(
+                    SignerErrorKind::Timeout,
+                    format!(
+                        "no answer within {} ms in all (timeout_ms x max_attempts)",
+                        self.max_wait.as_millis()
+                    ),
+                ));
+            }
             let (inner, attempt_now) = (Arc::clone(self), Arc::clone(&attempt));
             // The client's own timeout ends each request; this is the backstop.
-            let wait = self.timeout + Duration::from_secs(1);
+            let wait = left.min(self.timeout + Duration::from_millis(50));
             let result = self
                 .runner
                 .run(async move { attempt_now(inner).await }, wait)
                 .unwrap_or_else(|| {
                     Err(error(
                         SignerErrorKind::Timeout,
-                        format!("no answer within {} ms", self.timeout.as_millis()),
+                        format!("no answer within {} ms", wait.as_millis()),
                     ))
                 });
             match result {
@@ -503,7 +738,10 @@ impl Inner {
                         SignerErrorKind::Unavailable | SignerErrorKind::Timeout
                     ) && tries < self.max_attempts =>
                 {
-                    continue
+                    let pause =
+                        backoff(tries).min(deadline.saturating_duration_since(Instant::now()));
+                    std::thread::sleep(pause);
+                    continue;
                 }
                 Err(e) if e.kind == SignerErrorKind::Denied && reread => {
                     reread = false;
@@ -560,15 +798,34 @@ impl Inner {
             })?
         };
         token.set_sensitive(true);
+        // `X-Vault-Request` is what a Vault Agent or Proxy listener with
+        // `require_request_header` asks for; Vault itself ignores it.
         let mut req = self
             .client
             .request(method, url)
-            .header("X-Vault-Token", token);
+            .header("X-Vault-Token", token)
+            .header("X-Vault-Request", "true");
         if let Some(ns) = &self.namespace {
             req = req.header("X-Vault-Namespace", ns.clone());
         }
         Ok(req)
     }
+}
+
+/// The pause after the `tries`-th failed attempt: from a quarter of [`BACKOFF_MAX_MS`] doubling
+/// with each try, at most [`BACKOFF_MAX_MS`], and a random part of it, so replicas that saw the
+/// same failure do not retry in step.
+fn backoff(tries: u32) -> Duration {
+    use ring::rand::SecureRandom as _;
+    let ceiling = (BACKOFF_MAX_MS / 4)
+        .saturating_mul(1u64 << tries.saturating_sub(1).min(4))
+        .min(BACKOFF_MAX_MS);
+    let mut byte = [0u8; 1];
+    let random = ring::rand::SystemRandom::new()
+        .fill(&mut byte)
+        .map_or(255, |()| u64::from(byte[0]));
+    // Half the ceiling, plus up to half again at random.
+    Duration::from_millis(ceiling / 2 + ceiling * random / 255 / 2)
 }
 
 /// Send `req` and read a JSON answer, mapping every failure to a [`SignerError`] that holds
@@ -589,6 +846,29 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
         )
     })?;
     let status = resp.status();
+    if status.is_redirection() {
+        // A standby node answers so, naming the active one. Redirects are not followed: the
+        // token would go wherever `Location` says.
+        let target = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|l| reqwest::Url::parse(l).ok())
+            .map(|u| {
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                format!(" to {}://{}{port}", u.scheme(), u.host_str().unwrap_or("?"))
+            })
+            .unwrap_or_default();
+        return Err(error(
+            SignerErrorKind::Unavailable,
+            format!(
+                "HTTP {}: Vault redirected{target}, as a standby node does; redirects are not \
+                 followed, so set address to the active node or to a load balancer that sends \
+                 requests to it",
+                status.as_u16()
+            ),
+        ));
+    }
     let mut body = Vec::new();
     loop {
         match resp.chunk().await {
@@ -612,17 +892,26 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
             }
         }
     }
-    let kind = match status.as_u16() {
-        200 => None,
-        401 | 403 => Some(SignerErrorKind::Denied),
-        404 => {
-            return Err(error(
-                SignerErrorKind::BadResponse,
-                "HTTP 404: no such mount or key (check mount and key)",
-            ))
-        }
-        429 | 500..=599 => Some(SignerErrorKind::Unavailable),
-        _ => Some(SignerErrorKind::BadResponse),
+    let (kind, hint) = match status.as_u16() {
+        200 => (None, ""),
+        // Vault answers 403 also for a path the token's policy does not cover, which includes
+        // a mount or key that does not exist.
+        401 | 403 => (
+            Some(SignerErrorKind::Denied),
+            " (check the token, its policy, the mount and the key name: Vault answers 403 for \
+             any path the policy does not cover)",
+        ),
+        404 => (
+            Some(SignerErrorKind::BadResponse),
+            " (no such mount or key: check mount and key)",
+        ),
+        400 => (
+            Some(SignerErrorKind::BadResponse),
+            " (Vault refused the request; a key_version below the key's \
+             min_encryption_version is one cause)",
+        ),
+        429 | 500..=599 => (Some(SignerErrorKind::Unavailable), ""),
+        _ => (Some(SignerErrorKind::BadResponse), ""),
     };
     if let Some(kind) = kind {
         // Vault's `errors` are fixed words of its own ("permission denied"); they hold no token.
@@ -639,7 +928,10 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
                 })
             })
             .unwrap_or_default();
-        return Err(error(kind, format!("HTTP {}: {errors}", status.as_u16())));
+        return Err(error(
+            kind,
+            format!("HTTP {}: {errors}{hint}", status.as_u16()),
+        ));
     }
     serde_json::from_slice(&body)
         .map_err(|_| error(SignerErrorKind::BadResponse, "the answer is not JSON"))
@@ -672,10 +964,14 @@ fn parse_key(v: &Value) -> Result<Versions, SignerError> {
         }
         None => return Err(bad("the answer names no key `type`")),
     }
-    if data.get("derived").and_then(Value::as_bool) == Some(true) {
-        return Err(bad(
-            "the key is derived (it signs under a context); create it with derived=false",
-        ));
+    match data.get("derived").and_then(Value::as_bool) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(bad(
+                "the key is derived (it signs under a context); create it with derived=false",
+            ))
+        }
+        None => return Err(bad("the answer does not say whether the key is `derived`")),
     }
     let latest = data
         .get("latest_version")
@@ -700,6 +996,13 @@ fn parse_key(v: &Value) -> Result<Versions, SignerError> {
                     "version {version} has no `public_key` of 32 bytes in base64"
                 ))
             })?;
+        if attenuo_token::is_weak_ed25519_key(&public_key) {
+            return Err(bad(&format!(
+                "version {version} has a public key that is a point of small order or not \
+                 canonically encoded: no private key stands behind it, and some signatures \
+                 verify under it for any message"
+            )));
+        }
         versions.push(KeyVersion {
             version,
             public_key,
@@ -793,17 +1096,132 @@ mod tests {
             assert!(check_err(&c).contains("key"), "{key}");
         }
         let mut c = section();
-        c.key_version = Some(0);
+        c.key_version = VaultKeyVersion::Number(0);
         assert!(check_err(&c).contains("key_version"));
         let mut c = section();
         c.timeout_ms = 0;
         assert!(check_err(&c).contains("timeout_ms"));
+        for (bad, want) in [
+            (vec!["short".to_owned()], "is not a kid"),
+            (vec!["a".repeat(21) + "="], "is not a kid"),
+            (vec!["a".repeat(22), "a".repeat(22)], "twice"),
+        ] {
+            let mut c = section();
+            c.expected_kids = bad;
+            assert!(check_err(&c).contains(want), "{}", check_err(&c));
+        }
+        let mut c = section();
+        c.expected_kids = (0..65).map(|i| format!("{i:022}")).collect();
+        assert!(check_err(&c).contains("more than 64"));
         let mut c = section();
         c.max_attempts = 6;
         assert!(check_err(&c).contains("max_attempts"));
         let mut c = section();
         c.namespace = Some("team a".into());
         assert!(check_err(&c).contains("namespace"));
+    }
+
+    /// One signature waits at most 2.5 s in all, below the 5 s SQLite busy timeout that a
+    /// lease revocation waits behind a checkpoint for.
+    #[test]
+    fn the_longest_wait_is_bounded_below_the_busy_timeout() {
+        let c = section();
+        // The defaults: 2 x 1000 ms and one pause of at most 100 ms.
+        assert_eq!(max_wait(&c), Duration::from_millis(2100));
+        check(&c).unwrap();
+        let mut c = section();
+        (c.timeout_ms, c.max_attempts) = (600, 4);
+        assert_eq!(max_wait(&c), Duration::from_millis(2700));
+        assert!(check_err(&c).contains("2700 ms"), "{}", check_err(&c));
+        (c.timeout_ms, c.max_attempts) = (2500, 1);
+        check(&c).unwrap();
+        c.timeout_ms = 2501;
+        assert!(check_err(&c).contains("more than 2500 ms"));
+        // 25, 50, then 100 ms ceilings; each pause is between half the ceiling and all of it.
+        for (tries, ceiling) in [(1, 25), (2, 50), (3, 100), (4, 100), (5, 100)] {
+            for _ in 0..50 {
+                let pause = backoff(tries);
+                assert!(
+                    pause <= Duration::from_millis(ceiling),
+                    "{tries}: {pause:?}"
+                );
+                assert!(
+                    pause >= Duration::from_millis(ceiling / 2),
+                    "{tries}: {pause:?}"
+                );
+            }
+        }
+    }
+
+    fn versions(keys: &[[u8; 32]]) -> Versions {
+        Versions {
+            latest: keys.len() as u64,
+            versions: keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| KeyVersion {
+                    version: i as u64 + 1,
+                    public_key: *k,
+                })
+                .collect(),
+        }
+    }
+
+    fn real_key() -> [u8; 32] {
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        ring::signature::KeyPair::public_key(&pair)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_pinned_versions_are_trusted_and_the_signing_one_must_be() {
+        let (k1, k2, k3) = (real_key(), real_key(), real_key());
+        let kid = attenuo_token::Issuer::public_key_id;
+        let mut c = section();
+        // Nothing pinned: refused, and the message lists the kids to check.
+        let err = format!(
+            "{:#}",
+            pinned_versions(&c, "t/k", versions(&[k1, k2])).unwrap_err()
+        );
+        assert!(err.contains("expected_kids is empty"), "{err}");
+        assert!(err.contains(&kid(k1)) && err.contains(&kid(k2)), "{err}");
+        // The latest is version 2, which is not pinned: refused.
+        c.expected_kids = vec![kid(k1)];
+        let err = format!(
+            "{:#}",
+            pinned_versions(&c, "t/k", versions(&[k1, k2])).unwrap_err()
+        );
+        assert!(err.contains("not trusted to sign"), "{err}");
+        assert!(err.contains(&kid(k2)), "{err}");
+        // Version 1 pinned: it signs, version 2 is left out.
+        c.key_version = VaultKeyVersion::Number(1);
+        let (signing, others) = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
+        assert_eq!(signing.public_key, k1);
+        assert!(others.is_empty());
+        // Version 3 pinned too: trusted, not signing.
+        c.expected_kids.push(kid(k3));
+        let (signing, others) = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
+        assert_eq!(signing.version, 1);
+        assert_eq!(others.iter().map(|v| v.version).collect::<Vec<_>>(), [3]);
+        // A pinned version Vault no longer lists: refused, with the reason it may have gone.
+        c.key_version = VaultKeyVersion::Number(4);
+        let err = format!(
+            "{:#}",
+            pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap_err()
+        );
+        assert!(
+            err.contains("no version 4") && err.contains("min_decryption_version"),
+            "{err}"
+        );
+        // A pinned kid Vault does not list is only a warning.
+        c.key_version = VaultKeyVersion::Latest;
+        c.expected_kids = vec![kid(k1), kid(k2)];
+        let (signing, _) = pinned_versions(&c, "t/k", versions(&[k1])).unwrap();
+        assert_eq!(signing.version, 1);
     }
 
     #[test]
@@ -872,6 +1290,8 @@ mod tests {
     #[test]
     fn key_answers_are_read_strictly() {
         let pk = STANDARD.encode([7u8; 32]);
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
         let good = json!({"data": {"type": "ed25519", "derived": false, "latest_version": 2,
             "keys": {"1": {"public_key": pk}, "2": {"public_key": STANDARD.encode([9u8; 32])}}}});
         let v = parse_key(&good).unwrap();
@@ -900,24 +1320,33 @@ mod tests {
                 "derived",
             ),
             (
-                json!({"data": {"type": "ed25519", "keys": {}}}),
+                json!({"data": {"type": "ed25519", "latest_version": 1, "keys": {"1": {"public_key": pk}}}}),
+                "`derived`",
+            ),
+            (
+                json!({"data": {"type": "ed25519", "derived": false, "keys": {}}}),
                 "latest_version",
             ),
             (
-                json!({"data": {"type": "ed25519", "latest_version": 1, "keys": {}}}),
+                json!({"data": {"type": "ed25519", "derived": false, "latest_version": 1, "keys": {}}}),
                 "no version",
             ),
             (
-                json!({"data": {"type": "ed25519", "latest_version": 1, "keys": {"1": 1700000000}}}),
+                json!({"data": {"type": "ed25519", "derived": false, "latest_version": 1, "keys": {"1": 1700000000}}}),
                 "public_key",
             ),
             (
-                json!({"data": {"type": "ed25519", "latest_version": 1, "keys": {"1": {"public_key": STANDARD.encode([1u8; 31])}}}}),
+                json!({"data": {"type": "ed25519", "derived": false, "latest_version": 1, "keys": {"1": {"public_key": STANDARD.encode([1u8; 31])}}}}),
                 "32 bytes",
             ),
             (
-                json!({"data": {"type": "ed25519", "latest_version": 1, "keys": {"x": {"public_key": pk}}}}),
+                json!({"data": {"type": "ed25519", "derived": false, "latest_version": 1, "keys": {"x": {"public_key": pk}}}}),
                 "not a number",
+            ),
+            // The identity point: `R` = identity, `s` = 0 would verify for any message.
+            (
+                json!({"data": {"type": "ed25519", "derived": false, "latest_version": 2, "keys": {"1": {"public_key": pk}, "2": {"public_key": STANDARD.encode(identity)}}}}),
+                "small order",
             ),
         ] {
             let e = parse_key(&bad).err().unwrap_or_else(|| panic!("{bad}"));

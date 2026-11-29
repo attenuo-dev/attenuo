@@ -1616,7 +1616,8 @@ fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
             default_ttl: time::Duration::minutes(5),
         },
         switch.clone(),
-    );
+    )
+    .unwrap();
     let log = SqliteAudit::open_in_memory()
         .unwrap()
         .with_checkpointing(external.detached_signer(), 3);
