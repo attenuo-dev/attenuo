@@ -131,6 +131,10 @@ def buy(args: argparse.Namespace) -> int:
         return 2
     print(f"DENIED  {reason}")
     print(f"decision {data.get('decision_id')}")
+    if reason == "approval_declined":
+        print(f"approval {data.get('approval_id')}")
+        print(f"blocked  until {data.get('blocked_until')}")
+        print("agent: a person declined this purchase; not asking again before then")
     limit = data.get("limit")
     if limit:
         arg = f" {limit['arg']}" if limit.get("arg") else ""

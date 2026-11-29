@@ -38,6 +38,9 @@ sqlite_path = ":memory:"
 # off loopback refuses to start (SR-64).
 [approvals]
 client_id = "demo-approval-page"
+# After a decline, the same purchase from the same agent is refused for 10 minutes
+# (approval_declined) instead of asking the person again (ADR-0029). The default, 0, is off.
+decline_blocks_retry_seconds = 600
 
 [[upstreams]]
 name = "payments"

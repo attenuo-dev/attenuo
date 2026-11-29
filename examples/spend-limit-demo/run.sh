@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A shopping agent with a spending budget, end to end: small purchases go through, a large one
-# waits for a person (granted once, declined once), and once the run's budget is spent nothing
+# waits for a person (granted once, declined once, and the declined one is not asked again), and once the run's budget is spent nothing
 # more goes through. Every step is in the audit log, whose hash chain is checked at the end.
 #
 #   examples/spend-limit-demo/run.sh
@@ -167,15 +167,22 @@ APPROVAL2="$(field approval)"
 [ -n "$APPROVAL2" ] || { echo "!! expected an approval id" >&2; exit 1; }
 step 0 'attenuo approval decline "$APPROVAL2"'
 expect declined
-note "The agent sends the same purchase again. It does not go through: it is held again, as a"
-note "new request that a person would have to approve. A held or declined purchase costs no budget."
+note "The agent sends the same purchase again. It is refused at once, without asking the person"
+note "again: config.toml sets [approvals] decline_blocks_retry_seconds = 600, so for 10 minutes"
+note "after a decline the same purchase from the same agent is refused (approval_declined)."
+note "A held, declined or refused purchase costs no budget."
 step 2 'agent buy --merchant ticket-office --item "concert ticket" --amount 3000'
-expect "APPROVAL REQUIRED"
-APPROVAL3="$(field approval)"
-[ "$APPROVAL3" != "$APPROVAL2" ] || { echo "!! expected a new approval request" >&2; exit 1; }
-note "The declined request stays declined. Nothing reached the payments server."
+expect "DENIED  approval_declined"
+expect "approval $APPROVAL2"
+case "$OUT" in *"APPROVAL REQUIRED"*) echo "!! the re-ask opened a new approval" >&2; exit 1 ;; esac
+BLOCKED="$(field decision)"
+note "The refusal's audit record names the declined approval and when the block ends."
+step 0 'attenuo audit show --id "$BLOCKED"'
+expect "declined    approval $APPROVAL2: asking again for this call is blocked until"
+note "No new approval was opened: the run has the used one and the declined one, nothing pending."
 step 0 'attenuo approval list --chain-id "$RUN"'
 expect declined
+case "$OUT" in *pending*) echo "!! expected no pending approval" >&2; exit 1 ;; esac
 
 say "6. The agent spends the rest of the budget in purchases that need no approval"
 step 0 'agent buy --merchant bookshop --item "atlas" --amount 2500'
@@ -206,7 +213,7 @@ step 0 'attenuo audit tail -n 50'
 expect 'reason=budget_exhausted'
 expect 'outcome=decline'
 step 0 'attenuo audit verify'
-expect "audit chain OK: 23 entries verified"
+expect "audit chain OK: 22 entries verified"
 note "One record in full: the approved purchase, with the approval it used and the budget it drew on."
 note "Arguments are kept as a digest, not in clear; used_after is what the run had spent after it."
 step 0 'attenuo audit show --id "$APPROVED" --json'
