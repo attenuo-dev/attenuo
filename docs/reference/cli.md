@@ -11,11 +11,16 @@ attenuo [--server URL] [--json] <command>
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `--server`, `--url` | `ATTENUO_SERVER` | `http://127.0.0.1:8080` | Base URL of the attenuo server. Goes before the subcommand. Every request goes here, except requests to `/admin/*` when `--admin-server` is set. Give the final URL: the CLI follows no redirect (SR-112), and a 3xx answer is an error (exit 1) naming the URL, the status and the `Location`, for example `error: http://attenuo.internal:8080/token answered 308 Permanent Redirect (Location https://attenuo.internal/token); attenuo does not follow redirects, so --server must be the final URL, the one that answers without a redirect`. The same holds for `--admin-server` and for an `approval verify --jwks` URL. |
-| `--admin-server URL` | `ATTENUO_ADMIN_SERVER` | `--server` | Base URL of the admin API, for a server with `[admin] listen` ([network exposure](../guides/deploying.md#network-exposure)): the main listener answers `/admin/*` as an unknown path. Every request to `/admin/*` goes here. Those are the requests of `token root`, `lease`, `audit` other than `audit verify --file`, `approval list`, `show`, `grant` and `decline`, `budget refund`, `policy reload`, `show`, `check` and `evaluate`, `policy test --via admin-evaluate`, `admin operator reload`, `admin agent reload` and `admin key reload`. Everything else, including `health` and the JWKS that `token inspect --verify`, `approval verify` and `audit verify --file` fetch, still goes to `--server`, so one invocation can use both. Unset or empty, `/admin/*` goes to `--server` as well, and a `404` without an error code from it (the main listener's answer to a path it does not serve) gets a second line, `hint: the server may serve its admin API on a separate listener ([admin] listen); pass --admin-server URL (or set ATTENUO_ADMIN_SERVER)`. A JSON `404` `not_found` (an unknown lease, approval or audit record) gets no hint. Goes before or after the subcommand. |
+| `--admin-server URL` | `ATTENUO_ADMIN_SERVER` | `--server` | Base URL of the admin API, for a server with `[admin] listen` ([network exposure](../guides/deploying.md#network-exposure)): the main listener answers `/admin/*` as an unknown path. Every request to `/admin/*` goes here. Those are the requests of `token root`, `lease`, `audit` other than `audit verify --file`, `approval list`, `show`, `grant` and `decline`, `budget refund`, `policy reload`, `show`, `check` and `evaluate`, `policy test --via admin-evaluate`, `admin operator reload`, `admin agent reload`, `admin key reload` and `admin tls reload`. Everything else, including `health` and the JWKS that `token inspect --verify`, `approval verify` and `audit verify --file` fetch, still goes to `--server`, so one invocation can use both. Unset or empty, `/admin/*` goes to `--server` as well, and a `404` without an error code from it (the main listener's answer to a path it does not serve) gets a second line, `hint: the server may serve its admin API on a separate listener ([admin] listen); pass --admin-server URL (or set ATTENUO_ADMIN_SERVER)`. A JSON `404` `not_found` (an unknown lease, approval or audit record) gets no hint. Goes before or after the subcommand. |
+| `--tls-ca-cert PATH` | `ATTENUO_TLS_CA_CERT` | the built-in roots | A PEM file with the CA certificates to trust for the server's TLS certificate, for a server whose certificate comes from a private CA ([TLS in attenuo itself](../guides/deploying.md#tls-in-attenuo-itself)). A self-signed server certificate works too, but only one made with `basicConstraints=critical,CA:FALSE`: a plain `openssl req -x509` certificate is a CA certificate, which the CLI refuses as a server certificate ([how to make one](../guides/deploying.md#health-checks-the-image-and-the-cli)). When it is set, the CLI trusts only these certificates for `--server`, `--admin-server` and an `approval verify --jwks` URL: the public web PKI roots built into the CLI are not trusted next to them. For a JWKS on a host with a public certificate, save it to a file and pass `--jwks <file>`, which `approval verify` reads without a connection. Unset, the CLI trusts the built-in roots, as before. With neither `--server` nor `--admin-server` an `https://` URL, it has no use, and the CLI prints a warning to stderr. Goes before or after the subcommand. |
+| `--tls-client-cert PATH` | `ATTENUO_TLS_CLIENT_CERT` | none | A PEM file with a TLS client certificate to present to `--server`, for an agent whose `[[agents]]` entry pins it with `tls_client_cert_sha256` ([TLS client certificates](../guides/identity-providers.md#tls-client-certificates)). Needs `--tls-client-key`, and an `https://` `--server`: with an `http://` one, a command that talks to the server stops with an error before it sends anything. Commands that send nothing to the server (`key gen`, `admin operator new`, `token inspect` without `--verify`, `policy lint`) do not check this, and print no warning about `--tls-ca-cert` either. The certificate goes only to the origin (scheme, host and port) of `--server`: never to an `--admin-server` or a `--jwks` URL on another origin, whatever path either URL has. The CLI follows no redirect, so it cannot be sent to a host named in a `Location` either. One exception: with an `https://` proxy (`HTTPS_PROXY=https://...`), the TLS connection to the proxy uses the same settings, so the proxy's certificate must chain to `--tls-ca-cert`, and the client certificate is offered to the proxy if it asks for one. With it, `token exchange` without a secret, `--client-key` or an actor token sends `client_id` (the `--client-id`, else `--actor`) and no secret, so the certificate authenticates the agent. |
+| `--tls-client-key PATH` | `ATTENUO_TLS_CLIENT_KEY` | none | The certificate's private key, as an unencrypted PEM file (`PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY`), and nothing else. Needs `--tls-client-cert`. |
 | `--admin-token-stdin` | | off | Read the admin token from the first line of standard input. The three admin token options go before or after the subcommand. |
 | `--admin-token-file PATH` | | none | Read the admin token from the first line of a file. |
 | `--admin-token TOKEN` | `ATTENUO_ADMIN_TOKEN` | none | Bearer for `/admin/*`. Prefer the environment variable, stdin or a file: an argument is readable by other local users (`ps`, `/proc/<pid>/cmdline`) and lands in shell history, so the CLI prints a warning to stderr when it is used. |
 | `--json` | | off | Print machine-readable JSON instead of text. Works after any subcommand. |
+
+The CLI reads the files of `--tls-ca-cert`, `--tls-client-cert` and `--tls-client-key` once, before it sends anything, whatever the command. It stops with exit 1 when `--tls-client-cert` comes without `--tls-client-key` (or the other way round), or when a file cannot be read, is empty, or does not hold what its option needs (for example a key that is not the certificate's). The error names the option and the path, and never quotes the file; for a path from an environment variable it names the variable instead, for example `error: cannot read ATTENUO_TLS_CA_CERT /etc/attenuo/ca.pem: No such file or directory (os error 2)`. An empty environment variable counts as unset; an empty value on the command line (`--tls-ca-cert ""`) is a usage error. A path that is not a regular file (a FIFO, a directory) is refused before it is read. The key may not be encrypted: an `ENCRYPTED PRIVATE KEY` file is refused with a message that says so. A `--tls-ca-cert` or `--tls-client-cert` file that holds a private key of any kind is refused. A connection that fails the certificate check is an error with exit 1, for example `error: could not reach the server at https://127.0.0.1:8443: error sending request for url (https://127.0.0.1:8443/healthz): client error (Connect): invalid peer certificate: UnknownIssuer`.
 
 The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy evaluate`, `audit tail`) is its `--upstream`, for example `github`. Those subcommands still accept the old spelling `--server <name>` after the subcommand, which is deprecated: it works as before, is hidden from `--help`, and prints a one-line warning to stderr. Giving both is an error.
 
@@ -23,12 +28,12 @@ The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan. |
+| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks. |
 | 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. |
-| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive. |
-| 3, 4 | `budget refund` only: already refunded, charge pruned (see [`budget refund`](#budget-refund-id---reason-text)). |
+| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed). |
+| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). |
 
-A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The one exception is `audit prune`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune)).
+A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The exceptions are `audit prune` and `audit compact`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune) and [`audit compact`](#audit-compact---db-path)).
 
 ## Secrets
 
@@ -109,6 +114,8 @@ Check that the server is up: `GET /healthz`, or with `--ready`, `GET /readyz` ([
 ```sh
 attenuo --server http://127.0.0.1:8080 health            # liveness
 attenuo --server http://127.0.0.1:8080 health --ready    # readiness, for a load balancer or readinessProbe
+# A server with [server.tls] and a certificate from a private CA:
+attenuo --server https://127.0.0.1:8443 --tls-ca-cert /etc/attenuo/tls/ca.pem health
 ```
 
 ### `token root`
@@ -159,6 +166,16 @@ RFC 8693 exchange: delegate a subset of a token's capabilities to a sub-agent. W
 ATTENUO_TOKEN="$PARENT" attenuo token exchange --actor coder \
   --cap github:read_file --actor-token-file /run/spiffe/coder.jwt --may-act reviewer
 ```
+
+An agent pinned by its TLS client certificate passes the global `--tls-client-cert` and `--tls-client-key` and no secret. The CLI then sends `client_id` with no secret, and the certificate authenticates it ([TLS client certificates](../guides/identity-providers.md#tls-client-certificates)):
+
+```sh
+ATTENUO_TOKEN="$PARENT" attenuo --server https://attenuo.example.com:8443 \
+  --tls-ca-cert server-ca.pem --tls-client-cert coder-client.crt --tls-client-key coder-client.key \
+  token exchange --actor coder --cap github:read_file
+```
+
+With an actor token, the CLI sends no `client_id` (the certificate would then count too; see the guide).
 
 #### Hop 0 from an ID token
 
@@ -309,6 +326,19 @@ audit checkpoints signed by: mQ3lMQcsS6m-yZ-a9pD1yQ
 Warnings go to stderr, one `warning:` line each, with `--json` too, and the exit status stays 0. A line `warning: still keyed by the startup key (restart to re-key)` names the DPoP nonces and the subject digests, when they are on: they keep the key the server started with until a restart.
 
 A refusal exits 1 with the server's code, and the keys in force stay as they were: `keys_config_invalid` (the file does not parse, or sets no `private_key_pem_path`), `key_file_unreadable`, `key_file_invalid` (not a regular file, over 64 KiB, or not an Ed25519 key of the kind wanted), `key_duplicate` (a key in two files), `keys_reload_drops_current`, `keys_reload_drops_audit_key` and `config_file_mismatch` (above), `reload_unavailable` (the server was not started from a config file), `config_unreadable` (the file cannot be read), or `admin_role_insufficient` (the token's role is below `admin`).
+
+### `admin tls reload`
+
+Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
+
+```console
+$ attenuo admin tls reload
+certificate (sha256): 5f1c...e2a0 -> 9b07...41cd
+valid from 2026-11-25T00:00:00Z until 2027-02-23T00:00:00Z
+chain: 2 certificate(s); new connections use it, open ones keep the old one
+```
+
+A refusal exits 1 with the server's code, and the certificate in force keeps serving: `tls_file_unreadable`, `tls_file_invalid`, `tls_key_mismatch`, `tls_certificate_expired` or `tls_certificate_not_yet_valid` ([TLS certificate reload](http-api.md#tls-certificate-reload)), `reload_unavailable` (the server has no `[server.tls]`), or `admin_role_insufficient` (the token's role is below `admin`).
 
 ### `token inspect <JWT>`
 
@@ -583,7 +613,45 @@ With `--json` every answer is one object on stdout with `ok`:
 - an archive that does not verify or does not fit: `{ok: false, archive_problems: [...]}` (with `plan` when there was one);
 - a committed prune whose anchor does not match: `{ok: false, committed: true, anchor_problems: [...], archive, prune}`.
 
-The database file does not shrink after a prune: SQLite reuses the freed pages for new entries. See [Bounding the audit log](../guides/deploying.md#bounding-the-audit-log).
+The database file does not shrink after a prune: SQLite reuses the freed pages for new entries. To make it smaller, stop the server and run [`audit compact`](#audit-compact---db-path). See [Bounding the audit log](../guides/deploying.md#bounding-the-audit-log).
+
+### `audit compact --db <PATH>`
+
+```sh
+attenuo audit compact --db /var/lib/attenuo/attenuo.sqlite --dry-run
+attenuo audit compact --db /var/lib/attenuo/attenuo.sqlite
+```
+
+Shrink the server's SQLite file after a prune. Offline: stop the server first and take a backup. It works on the file named by `--db` (the server's `[audit] sqlite_path`), talks to no server and needs no token. Use the same attenuo version as the server.
+
+The steps:
+
+1. Refuse a file on a network filesystem. It always refuses one, even when the server's config sets `[audit] allow_network_filesystem = true`. When the filesystem type cannot be read (the probe fails, or the platform is not Linux, Android, macOS or iOS), it goes ahead, as the server does.
+2. Take the server's lock file (`<PATH>.lock`) and SQLite's exclusive lock on the file, waiting at most 2 seconds. Either one held elsewhere is a refusal: `the database is in use; stop the server first`. A running server holds the lock file even when idle. In WAL mode any other connection that has read the file holds a SQLite lock until it closes, so a `sqlite3` shell with the file open is seen too. Not seen: a connection that was opened but has read nothing yet, and a connection opened with SQLite's `nolock=1` or `immutable=1`, which take no locks at all.
+3. Refuse a file that is not in WAL mode. The server always leaves its file in WAL mode, and the lock check of step 2 relies on it.
+4. Check the file: `PRAGMA integrity_check` must answer `ok`, the schema version must be the one this attenuo reads (nothing is migrated here), the hash chain must verify (walked from the newest anchor without keys, as the server's unsigned verify does), and no table may be one whose rowids `VACUUM` could change or that hides every name of its rowid. Record the size, the free pages, `application_id`, `auto_vacuum`, `encoding`, `journal_mode`, the page size, the entry count, the chain head, the prune marker, the newest anchor and a SHA-256 of every row of every table (with its rowid) and of the schema.
+5. Check the free space. `VACUUM` writes a copy of the live data (the file less its free pages) in SQLite's temporary directory (`SQLITE_TMPDIR`, else `TMPDIR`, else `/var/tmp`, `/usr/tmp` or `/tmp`) and again into the WAL next to the file. Each needs that much plus 2% and 16 MiB, twice that when both are on one filesystem.
+6. With `--dry-run`, print what would be freed and stop.
+7. Run `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`, which must copy every WAL frame into the file, so the size on disk drops.
+8. Check again: everything recorded in step 4, except the size and the free pages, must be the same.
+
+| Flag | Meaning |
+|---|---|
+| `--db <PATH>` | Required. The database file. It is never created. |
+| `--dry-run` | Steps 1 to 6 only. |
+
+"Changes nothing" (a dry run, a refusal) is about the database file and its `-wal` file: they keep every byte. The lock file `<PATH>.lock` may be created, and this command's pid written into it, as the server does when it starts.
+
+It prints the size before and after, the bytes given back, the entry count and the head seq, and the free space it asked for. A dry run prints `would return: at least N bytes (the free pages)`, plus the size of the `-wal` file, which a real run also empties. With `--json`: `{ok: true, dry_run, path, size_before, size_after, wal_bytes_before, bytes_returned, free_bytes_before, free_bytes_after, entries, head_seq, head_hash, pruned_through, schema_version, space}`, sizes in bytes (`size_before` and `size_after` count the database file and its `-wal`), `free_bytes_after` null for a dry run.
+
+Exit status:
+
+- 0 on success.
+- 2 on a refusal, printed as `compact refused: <code>: <detail>` on stderr (with `--json`, `{ok: false, refused: {code, detail}}` on stdout). The database and its WAL were not changed. The codes are `in_use`, `network_filesystem`, `not_wal`, `integrity`, `schema_version`, `not_attenuo`, `rowid_unsafe`, `chain_broken` and `disk_space`.
+- 3 when `VACUUM` rewrote the file and then the check failed: either something differs, printed as `COMPACTED, BUT THE CHECK AFTER VACUUM FAILED:` and the differences (`{ok: false, post_check_failed: [...]}`), or a step after `VACUUM` failed, so the file could not be checked, printed as `COMPACTED, BUT THE FILE COULD NOT BE CHECKED: ...` (`{ok: false, unverified: "..."}`). Do not start the server on the file; restore the backup.
+- 1 on any other error, such as a missing file. These happen before `VACUUM` commits; if `VACUUM` itself fails, SQLite rolls it back.
+
+It writes no audit entry: it changes no row, and the server is not running to write one. The archive, the checkpoints and the anchors are not affected.
 
 ### `policy reload`
 
@@ -773,6 +841,7 @@ What happens to each line from stdin:
 - A line that is not JSON gets `-32700` with `"id": null`. A JSON array (a batch) gets `-32600` with `"id": null`: MCP 2025-06-18 removed batching. A line over `--max-message-bytes` gets `-32600` with `"id": null`. An empty line is skipped.
 - A `404` to a request that carried the session id means the proxy no longer knows the session (it ended, or the proxy restarted). A desktop client does not send `initialize` again to a process that is still running, so the connector does it: it keeps the client's `initialize` and `notifications/initialized`, sends them again once to open a new session (the answer is not written to stdout), sends the request once more, and opens the listen stream again on the new session. stderr says so in one line. When the new session cannot be opened, that request gets `-32603` with `session_ended`, and the next request tries again; there is no loop. When the request gets a `404` on the new session too, the client gets the proxy's error.
 - No redirect is followed. A `3xx` answer is a JSON-RPC error, and nothing is sent to its `Location`.
+- `--tls-ca-cert`, `--tls-client-cert` and `--tls-client-key` ([global options](#global-options)) apply to every request it sends to `--server`. A desktop client that starts it passes them in its arguments or its `env` setting.
 
 **The listen stream.** After `notifications/initialized` is accepted, the connector opens `GET` on the endpoint for messages from the server. Its headers must come within 30 seconds; the stream itself may then stay quiet for as long as it likes. A `405` (the upstream has none) ends it quietly. A `404` ends it until the next request opens a new session. The requests and notifications it carries are written to stdout; responses on it (the proxy's end-of-stream error) are not, since they answer nothing the client sent. When it ends it is opened again after 1, 2, 4, ... seconds (at most 30), with `Last-Event-ID` when the stream gave event ids.
 

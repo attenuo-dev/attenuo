@@ -53,6 +53,8 @@ Two top-level fields let you filter and join an export without reading anything 
 | `admin` | any other admin action (policy reload, budget refund, dev root mint) | `admin.*` |
 | `search` | an AuthZEN action search was answered (one record per request; it decides nothing) | `authzen.search` |
 
+A record of a request made with a token bound to a DPoP key carries `"dpop_bound": true`, and one made with a token bound to a TLS client certificate carries `"cert_bound": true` ([binding tokens](../guides/binding-tokens-to-keys.md#binding-tokens-to-a-tls-client-certificate)). So does the record of an issuance that bound the new token. Each member is left out when false, so other records hash as before. A root token minted from an ID-JAG bound to a certificate (`cnf.x5t#S256`, [ADR-0025](../decisions/0025-id-jag-certificate-binding.md)) also has `"id_jag_cnf": "x5t#S256"` in the arguments its record digests; other records do not.
+
 Checkpoints are not records, so they have no kind: they sit in their own table and appear as `checkpoint` lines in an export.
 
 `chain_id` is the lease id of the chain's first hop. Every hop issued from a root token descends from it, so it is the same for the root token's issuance, each exchange, every call made with any token of the run, and each renewal, and it does not change as hops are added (`chain_digest` does). It is not a new token claim: the lease is already in the token. Admin records have no chain and no `chain_id`.
@@ -97,7 +99,7 @@ A repeated gated call while its approval is still pending gets a new `decision` 
 | `decision`, `reason` | `allow`, `search_answered` |
 | `server`, `tool` | the searched server, `authzen.search` |
 | `arguments_digest` | the digest of `context.input`, the same one an evaluation of that request records |
-| `session_id`, `dpop_bound` | as for an evaluation |
+| `session_id`, `dpop_bound`, `cert_bound` | as for an evaluation |
 | `search` | `{"evaluated": n, "permitted": m}`: the candidates this page evaluated and how many it returned |
 
 A `search` record is not a decision. It allows nothing, charges nothing and takes no approval, and `kind=decision` does not return it. A search refused before it evaluated anything (a 400, 401, 403 or a 429 from `[limits] authzen_search_requests_per_minute`) writes no record. If the record cannot be written, the search answers 500 and returns nothing.
@@ -246,7 +248,7 @@ The anchor is not shipped on a best-effort basis. It is never dropped from a ful
 
 Anchors, and the checkpoint at the newest B, are kept forever. Their signatures must keep verifying, so a key that signed one must stay in the JWKS after a key rotation (`[issuer] previous_key_paths`); without it `audit verify` reports the anchor as signed by an unknown key and the log as broken at B + 1.
 
-`audit_pruned_entries_total` counts the deleted rows, and `audit_db_size_bytes` and `audit_db_free_bytes` show the file's size and the part SQLite freed and reuses; the file does not shrink, since the server never runs `VACUUM`.
+`audit_pruned_entries_total` counts the deleted rows, and `audit_db_size_bytes` and `audit_db_free_bytes` show the file's size and the part SQLite freed and reuses. The server never shrinks the file. [`attenuo audit compact`](../reference/cli.md#audit-compact---db-path) does, offline, with the server stopped; it changes no entry and writes none ([deploying](../guides/deploying.md#bounding-the-audit-log), step 5).
 
 ### The automatic prune
 
@@ -267,7 +269,7 @@ Entries after the last checkpoint are protected by the hash chain only, and the 
 
 The checkpoint sink ships what the server signs; entries after the newest checkpoint are not covered until the next one is signed (at most `checkpoint_every` entries or `checkpoint_interval_seconds`).
 
-Rows of the log are never deleted unless an admin prunes them (`[audit.retention]`), and there is no rotation, so by default it grows without bound. With `[audit.retention] prune = "manual"` (and `[audit.sink]`, which it needs) the admin can prune the oldest entries behind a signed anchor ([ADR-0015](../decisions/0015-audit-retention.md)); see [Pruning the oldest entries](#pruning-the-oldest-entries). With `prune = "auto"` the server prunes on a timer (see [The automatic prune](#the-automatic-prune)). `VACUUM` is not built: the file does not shrink.
+Rows of the log are never deleted unless an admin prunes them (`[audit.retention]`), and there is no rotation, so by default it grows without bound. With `[audit.retention] prune = "manual"` (and `[audit.sink]`, which it needs) the admin can prune the oldest entries behind a signed anchor ([ADR-0015](../decisions/0015-audit-retention.md)); see [Pruning the oldest entries](#pruning-the-oldest-entries). With `prune = "auto"` the server prunes on a timer (see [The automatic prune](#the-automatic-prune)). The server does not shrink the file; `attenuo audit compact` does it offline, with the server stopped.
 
 Revocations, policy reloads, budget refunds (`admin.budget.refund`, naming the refunded decision) and dev root mints are appended to the log as admin actions (reason `admin_action`, server `attenuo`, subject `urn:attenuo:admin`, which no user can have). To pick out server events, filter on `kind` (anything but `decision`), or on `server = "attenuo"` and the tool (`token.*`, `lease.renew`, `admin.*`); no upstream or agent can use the name `attenuo`. The revoke response carries the `audit_id` of that record, or says that the append failed.
 

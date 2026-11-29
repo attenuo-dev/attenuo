@@ -53,7 +53,7 @@ use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::routes::admin::{self, require_admin};
 use crate::routes::extract::{Body, Path, Query};
-use crate::routes::{approvals, keys, policies, retention};
+use crate::routes::{approvals, keys, policies, retention, tls_reload};
 use crate::state::AppState;
 
 /// Where the console lives on its listener. Asset paths are relative to it.
@@ -292,6 +292,7 @@ pub fn write_routes() -> Router<Arc<AppState>> {
         .route("/admin/operators/reload", post(admin::reload_operators))
         .route("/admin/agents/reload", post(admin::reload_agents))
         .route("/admin/keys/reload", post(keys::reload_keys))
+        .route("/admin/tls/reload", post(tls_reload::reload_tls))
         .route("/admin/approvals/{id}", post(approvals::admin_decide))
         .route_layer(middleware::from_fn(require_json))
 }
@@ -312,6 +313,7 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
                 .route_layer(middleware::from_fn(require_json)),
         );
     }
+    let forwarded = state.forwarded.as_ref().map(|f| f.pki.clone());
     // `require_admin` is added last so it runs first: no bearer is 401 before anything else.
     let api = api
         .layer(axum::Extension(ConsoleSettings {
@@ -328,9 +330,16 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/admin/ui/{file}", get(asset))
         .with_state(asset_table());
 
-    api.merge(assets)
-        .fallback(not_found)
-        .layer(middleware::from_fn(security_headers))
+    let app = api.merge(assets).fallback(not_found);
+    // With `[server.forwarded_client_cert]`: a `Client-Cert` header here is refused (400).
+    let app = match forwarded {
+        Some(pki) => app.layer(middleware::from_fn_with_state(
+            pki,
+            crate::forwarded::headers,
+        )),
+        None => app,
+    };
+    app.layer(middleware::from_fn(security_headers))
         // The span records the route template, never the URI (SR-90).
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
         .layer(middleware::from_fn(crate::early_close::mark_early_refusal))
