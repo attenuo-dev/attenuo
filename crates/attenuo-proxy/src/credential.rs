@@ -12,9 +12,13 @@
 //!
 //! - it sets the header on every request it sends to that upstream, last, replacing any value
 //!   of the same name. The agent's own headers are not forwarded except `Accept`,
-//!   `Content-Type` and `Last-Event-ID`, which [`RESERVED_HEADERS`] keeps out of reach, and
-//!   the agent's `Authorization` never is. So nothing the agent sends can take the
-//!   credential's place or travel next to it;
+//!   `Content-Type` and `Last-Event-ID`, and the agent's `Authorization` never is. Next to
+//!   them go the `Mcp-Session-Id` the proxy checked and bound to the caller, and the
+//!   `Mcp-Protocol-Version` it checked (one header, `YYYY-MM-DD`). That is safe: all these
+//!   names are in [`RESERVED_HEADERS`], so no credential can use one of them, and the
+//!   credential is set last, so none of them can replace or shadow it. The session id is
+//!   one the upstream itself assigned to this caller, and the version is a ten-byte date,
+//!   so neither lets the agent choose a header for the upstream;
 //! - a denied call is answered by the proxy and sends nothing upstream;
 //! - redirects are never followed ([`crate::proxy`]'s client), so the credential goes only to
 //!   the configured URL;

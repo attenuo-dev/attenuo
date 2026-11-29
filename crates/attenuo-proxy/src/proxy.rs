@@ -85,6 +85,17 @@ pub const REASON_UPSTREAM_BODY_TOO_LARGE: &str = "upstream_body_too_large";
 /// transport error itself is only logged (SR-17).
 pub const REASON_UPSTREAM_UNREACHABLE: &str = "upstream_unreachable";
 
+/// Reason code (HTTP 502, JSON-RPC `data.reason`) when the upstream answered `401`, or a `407`
+/// reached the proxy as an answer (from the upstream, a reverse proxy in front of it, or a
+/// forward proxy before a plain `http://` upstream without a credential; a `407` to the
+/// `CONNECT` of an `https://` upstream is a transport error, [`REASON_UPSTREAM_UNREACHABLE`]):
+/// the request was refused for the
+/// credentials of attenuo's own hop to the upstream (its `[upstreams.credential]`: missing,
+/// wrong or expired), not for the agent's attenuo token. The agent gets `502` so that it does
+/// not start OAuth discovery against attenuo, or fetch a new attenuo token, which cannot help.
+/// The upstream's body and its challenge are not relayed.
+pub const REASON_UPSTREAM_AUTH_REFUSED: &str = "upstream_auth_refused";
+
 /// Reason code (HTTP 504, JSON-RPC `data.reason`) when the upstream accepted the request but
 /// did not send its response headers, or the rest of a body the proxy buffers, within
 /// [`ProxyConfig::upstream_response_timeout`]. Unlike [`REASON_UPSTREAM_UNREACHABLE`] the
@@ -122,19 +133,24 @@ const REASON_CAPABILITY_DENIED: &str = "capability_denied";
 /// bearer the proxy receives is attenuo's token, not an upstream credential, and an upstream
 /// with a configured credential gets that one instead ([`Upstream::headers`], ADR-0030). So is
 /// `Mcp-Session-Id`: the proxy inserts the one value it checked ([`session_id_of`],
-/// [`with_session_header`]), never the client's headers as sent (SR-27). Every other header
-/// of the client is dropped.
+/// [`with_session_header`]), never the client's headers as sent (SR-27). `Mcp-Protocol-Version`
+/// is not on the list either: it goes to the upstream only as the one value
+/// [`protocol_version_of`] accepts ([`upstream_request_headers`]). Every other header of the
+/// client is dropped.
 const FORWARD_REQUEST_HEADERS: &[&str] = &["accept", "content-type", "last-event-id"];
+
+const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
 /// Upstream response headers forwarded back to the client. `Content-Length` and hop-by-hop
 /// headers are recomputed by the server. Never `WWW-Authenticate`: the agent authenticates to
 /// attenuo, not to the upstream, and a challenge from the upstream could send it to a
 /// `resource_metadata` document, and an authorization server, of the upstream's choosing
-/// (ADR-0031). An upstream's `401` reaches the agent with no challenge.
+/// (ADR-0031). An upstream's `401` does not reach the agent at all: it gets `502`
+/// [`REASON_UPSTREAM_AUTH_REFUSED`] ([`upstream_auth_refused`]).
 const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     HEADER_MCP_SESSION_ID,
-    "mcp-protocol-version",
+    HEADER_MCP_PROTOCOL_VERSION,
     "cache-control",
 ];
 
@@ -1174,11 +1190,13 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// caller's principal already holds its share, by `429` `too_many_sessions` (SR-49). The
 /// client cannot use a session the proxy would not let it back into, and no other user's live
 /// binding is given up for it. In both refusals the session the upstream just created is
-/// deleted there ([`delete_upstream_session`]), so refused attempts leave nothing open.
+/// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
+/// refused attempts leave nothing open.
 async fn adopt_session(
     state: &AppState,
     upstream: &Upstream,
     owner: Option<&SessionOwner>,
+    protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
     if !response.status().is_success() {
@@ -1216,7 +1234,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid).await;
+            delete_upstream_session(upstream, &sid, protocol_version).await;
         }
         BindOutcome::PrincipalFull => {
             tracing::warn!(
@@ -1234,7 +1252,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid).await;
+            delete_upstream_session(upstream, &sid, protocol_version).await;
         }
     }
 }
@@ -1253,14 +1271,26 @@ fn new_session_digest(requested: Option<&str>, response: &Response) -> Option<St
 }
 
 /// End, at the upstream, a session the proxy refused to bind (SR-49): the MCP `DELETE` with
-/// its `Mcp-Session-Id`. Best effort: a failure or a timeout is logged, and the refusal stands.
-async fn delete_upstream_session(upstream: &Upstream, session_id: &str) {
+/// its `Mcp-Session-Id`, and the `Mcp-Protocol-Version` of the request whose answer opened the
+/// session when it carried a valid one ([`protocol_version_of`]). The proxy keeps no other
+/// record of a session's negotiated version, and a client usually sends none on `initialize`,
+/// so this `DELETE` then goes without the header, as before. Best effort: a failure or a
+/// timeout is logged, and the refusal stands.
+async fn delete_upstream_session(
+    upstream: &Upstream,
+    session_id: &str,
+    protocol_version: Option<&HeaderValue>,
+) {
     let tag = session_tag(session_id);
+    let mut headers = with_session_header(HeaderMap::new(), Some(session_id));
+    if let Some(v) = protocol_version {
+        headers.insert(
+            HeaderName::from_static(HEADER_MCP_PROTOCOL_VERSION),
+            v.clone(),
+        );
+    }
     let req = upstream
-        .request(
-            Method::DELETE,
-            with_session_header(HeaderMap::new(), Some(session_id)),
-        )
+        .request(Method::DELETE, headers)
         .timeout(UPSTREAM_DELETE_TIMEOUT);
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -1439,6 +1469,60 @@ fn sanitize_session_header(headers: &mut HeaderMap) {
     }
 }
 
+/// Is `value` a protocol version of the shape the MCP specification gives its revisions:
+/// `YYYY-MM-DD`, exactly ten bytes, ASCII digits and two hyphens? The date itself is not
+/// checked: which versions exist is the upstream's business, not the proxy's.
+fn is_valid_protocol_version(value: &[u8]) -> bool {
+    value.len() == 10
+        && value.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// The request's `Mcp-Protocol-Version`, when it has exactly one such header and its value is
+/// well formed ([`is_valid_protocol_version`]). Anything else (two or more headers, even equal
+/// ones; a value of another shape, length or charset) gives `None`: the header is dropped,
+/// as every value was before the proxy forwarded it, and the request goes on. It is not
+/// refused: the proxy does not negotiate the version, the upstream does, and a client that
+/// works today with a value of another shape (one copied from an upstream's `initialize`
+/// answer, say) keeps working.
+fn protocol_version_of(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all(HEADER_MCP_PROTOCOL_VERSION).iter();
+    let first = values.next()?;
+    let several = values.next().is_some();
+    if several || !is_valid_protocol_version(first.as_bytes()) {
+        tracing::debug!(
+            several,
+            "Mcp-Protocol-Version header repeated or not YYYY-MM-DD; not forwarded"
+        );
+        return None;
+    }
+    Some(first.clone())
+}
+
+/// The headers of the agent's request as they go to the upstream (before
+/// [`Upstream::headers`] adds its credential): [`FORWARD_REQUEST_HEADERS`], the checked
+/// session id ([`with_session_header`]) and the checked protocol version
+/// ([`protocol_version_of`] of the same headers).
+fn upstream_request_headers(
+    headers: &HeaderMap,
+    session_id: Option<&str>,
+    protocol_version: Option<&HeaderValue>,
+) -> HeaderMap {
+    let mut out = with_session_header(
+        forward_headers(headers, FORWARD_REQUEST_HEADERS),
+        session_id,
+    );
+    if let Some(v) = protocol_version {
+        out.insert(
+            HeaderName::from_static(HEADER_MCP_PROTOCOL_VERSION),
+            v.clone(),
+        );
+    }
+    out
+}
+
 fn forward_headers(headers: &HeaderMap, names: &[&'static str]) -> HeaderMap {
     let mut out = HeaderMap::new();
     for name in names {
@@ -1551,10 +1635,9 @@ async fn passthrough_request(
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
-        let mut req_headers = with_session_header(
-            forward_headers(&headers, FORWARD_REQUEST_HEADERS),
-            session_id.as_deref(),
-        );
+        let version = protocol_version_of(&headers);
+        let mut req_headers =
+            upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
         let req = upstream.request(method, req_headers).body(body);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
@@ -1562,6 +1645,11 @@ async fn passthrough_request(
         let mut response = match send_upstream(up, req, deadline).await {
             Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
+            }
+            // Refused for attenuo's own credentials, not the agent's token: `502`, the body
+            // unread, and the session left as it is (a `DELETE` did not end it).
+            Ok(resp) if refuses_proxy_auth(resp.status()) => {
+                return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
             // A body of an upstream with a credential is read whole and searched (ADR-0030).
             Ok(resp) if is_delete && upstream.credential.is_some() => {
@@ -1622,7 +1710,16 @@ async fn passthrough_request(
         match (is_delete, session_id.as_deref()) {
             (true, Some(sid)) if response.status().is_success() => state.sessions.remove(sid),
             (true, _) => {}
-            (false, _) => adopt_session(&state, &upstream, owner.as_ref(), &mut response).await,
+            (false, _) => {
+                adopt_session(
+                    &state,
+                    &upstream,
+                    owner.as_ref(),
+                    version.as_ref(),
+                    &mut response,
+                )
+                .await;
+            }
         }
         response
     }
@@ -1721,6 +1818,73 @@ fn upstream_error(failure: UpstreamFailure) -> Response {
         Some(serde_json::json!({ "reason": failure.reason() })),
     );
     json_response(status, &body)
+}
+
+/// Does an upstream answer with `status` refuse the proxy's request for the credentials of
+/// attenuo's hop to the upstream: `401`, or `407` as an answer (see
+/// [`REASON_UPSTREAM_AUTH_REFUSED`] for where one can come from)? Neither is about the agent's
+/// attenuo token, so neither is relayed
+/// ([`upstream_auth_refused`]). A `403` is: it is the upstream's answer to a request it could
+/// authenticate, and without a `WWW-Authenticate` challenge (never forwarded) it sends an MCP
+/// client to no authorization step.
+fn refuses_proxy_auth(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    )
+}
+
+/// `502` [`REASON_UPSTREAM_AUTH_REFUSED`] in place of an upstream's `401` or `407`
+/// ([`refuses_proxy_auth`]). An agent that got the `401` would read it as attenuo's own: an MCP
+/// client would start OAuth discovery against attenuo or fetch a new attenuo token, which
+/// cannot help. The upstream's body is dropped unread (it may describe the upstream's
+/// credential problem), and so is its challenge. The error log names the upstream, the status,
+/// the kind of credential configured for it (never a value), the run (`chain_id`) and the
+/// decisions of the request's allowed calls, whose ids also go in `X-Attenuo-Decision-Id`.
+/// Counted, like every answer, in `http_requests_total` under its `502`.
+fn upstream_auth_refused(
+    upstream: &Upstream,
+    server: &str,
+    status: StatusCode,
+    chain: &DelegationChain,
+    decision_ids: &[Uuid],
+) -> Response {
+    let credential = upstream.credential_kind().unwrap_or("none");
+    let chain_id = chain_id_of(chain);
+    let decisions: Vec<String> = decision_ids.iter().map(ToString::to_string).collect();
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        tracing::error!(
+            server = ?server,
+            status = status.as_u16(),
+            credential,
+            chain_id = ?chain_id,
+            decision_ids = ?decisions,
+            "the upstream, a reverse proxy in front of it, or a forward proxy before a plain \
+             http upstream answered 407 (proxy credentials asked for); the agent gets 502 \
+             upstream_auth_refused"
+        );
+    } else {
+        tracing::error!(
+            server = ?server,
+            status = status.as_u16(),
+            credential,
+            chain_id = ?chain_id,
+            decision_ids = ?decisions,
+            "the upstream refused the proxy's credential for it (missing, wrong or expired; \
+             see [upstreams.credential]); the agent gets 502 upstream_auth_refused"
+        );
+    }
+    let body = attenuo_error(
+        Value::Null,
+        CODE_UPSTREAM,
+        REASON_UPSTREAM_AUTH_REFUSED,
+        "attenuo: the upstream refused attenuo's credentials for it; the agent's token is not \
+         the cause",
+        Some(serde_json::json!({ "reason": REASON_UPSTREAM_AUTH_REFUSED })),
+    );
+    let mut resp = json_response(StatusCode::BAD_GATEWAY, &body);
+    add_decision_header(&mut resp, decision_ids);
+    resp
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1858,19 +2022,28 @@ async fn post_request(
             Err(resp) => return resp,
         };
         let mut timing = PostTiming::default();
+        let version = protocol_version_of(headers);
         let mut response = handle_post_inner(
             state,
             upstream,
             server,
             &who,
             session_id.as_deref(),
+            version.as_ref(),
             headers,
             body,
             now,
             &mut timing,
         )
         .await;
-        adopt_session(state, upstream, owner.as_ref(), &mut response).await;
+        adopt_session(
+            state,
+            upstream,
+            owner.as_ref(),
+            version.as_ref(),
+            &mut response,
+        )
+        .await;
         if let Some(digest) = new_session_digest(session_id.as_deref(), &response) {
             state
                 .authorizer
@@ -1893,6 +2066,7 @@ async fn handle_post_inner(
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
+    protocol_version: Option<&HeaderValue>,
     headers: &HeaderMap,
     body: Bytes,
     now: OffsetDateTime,
@@ -1996,10 +2170,7 @@ async fn handle_post_inner(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
-    let mut req_headers = with_session_header(
-        forward_headers(headers, FORWARD_REQUEST_HEADERS),
-        session_id,
-    );
+    let mut req_headers = upstream_request_headers(headers, session_id, protocol_version);
     if !req_headers.contains_key(header::CONTENT_TYPE) {
         req_headers.insert(
             header::CONTENT_TYPE,
@@ -2009,7 +2180,9 @@ async fn handle_post_inner(
     // The upstream may answer an allowed call on the `GET` listen stream instead (after a
     // `202`, or on a resumed stream), or in the body of a later `POST` of the session:
     // remember it before the upstream can see it. List requests likewise (SR-87), so their
-    // answer is filtered in a later `POST`'s body too.
+    // answer is filtered in a later `POST`'s body too. Both stay remembered when the request
+    // fails (unreachable, timed out, `401`/`407`): only an answer, or the entry's expiry,
+    // ends them, except for an answer withheld for holding the credential.
     let scope = ResultScope::new(server, session_id, chain);
     if !screened.results.is_empty() {
         state
@@ -2031,7 +2204,14 @@ async fn handle_post_inner(
         .body(upstream_body);
     let resp = match send_upstream(up, req, deadline).await {
         Ok(r) => r,
-        Err(f) => return upstream_error(f),
+        Err(f) => {
+            // The calls were decided and allowed: their ids go with the failure, so the agent
+            // can name them (a refund, say). They stay awaited: the request may have reached
+            // the upstream, which may still answer on the listen stream.
+            let mut resp = upstream_error(f);
+            add_decision_header(&mut resp, &screened.decision_ids);
+            return resp;
+        }
     };
     if upstream.echoes_secret_in_headers(resp.headers()) {
         // Withheld: the allowed calls of this request are not awaited any more.
@@ -2040,6 +2220,19 @@ async fn handle_post_inner(
             let _ = state.awaited.take(&scope, &p.id, now);
         }
         return secret_echo_response(server, state.authorizer.as_ref());
+    }
+    if refuses_proxy_auth(resp.status()) {
+        // Refused for attenuo's own credentials. The allowed calls and list requests stay
+        // awaited, as on a transport failure: an upstream that answered `401` here could still
+        // send their answers on the listen stream, and there they must be labelled and
+        // filtered like any late answer (fail safe). The entries expire on their own.
+        return upstream_auth_refused(
+            upstream,
+            server,
+            resp.status(),
+            chain,
+            &screened.decision_ids,
+        );
     }
     let headers_in = Instant::now();
     timing.upstream = Some(headers_in - sent);
@@ -3192,6 +3385,77 @@ mod tests {
         );
         sanitize_session_header(&mut h);
         assert!(h.get(HEADER_MCP_SESSION_ID).is_none());
+    }
+
+    #[test]
+    fn a_protocol_version_is_one_header_of_shape_yyyy_mm_dd() {
+        for good in ["2025-06-18", "2024-11-05", "0000-00-00", "9999-99-99"] {
+            assert!(is_valid_protocol_version(good.as_bytes()), "{good}");
+        }
+        for bad in [
+            &b""[..],
+            b"2025-06-1",
+            b"2025-06-188",
+            b"2025_06_18",
+            b"2025-06-1a",
+            b"-025-06-18",
+            b"2025-06--8",
+            b"20250-6-18",
+            b" 2025-06-18",
+            b"2025-06-1\xb8",
+            "２０２５-06-18".as_bytes(),
+        ] {
+            assert!(!is_valid_protocol_version(bad), "{bad:?}");
+        }
+
+        let with = |values: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in values {
+                h.append(
+                    HEADER_MCP_PROTOCOL_VERSION,
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+        assert_eq!(protocol_version_of(&HeaderMap::new()), None);
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18"])).unwrap(),
+            "2025-06-18"
+        );
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18", "2025-06-18"])),
+            None
+        );
+        assert_eq!(
+            protocol_version_of(&with(&["2025-06-18", "2025-03-26"])),
+            None
+        );
+        assert_eq!(protocol_version_of(&with(&["draft"])), None);
+
+        // Inserted after the forwarded headers, once; nothing else of the client's comes along.
+        let mut h = with(&["2025-06-18"]);
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        h.insert("x-other", HeaderValue::from_static("1"));
+        let v = protocol_version_of(&h);
+        let out = upstream_request_headers(&h, Some("s-1"), v.as_ref());
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[HEADER_MCP_PROTOCOL_VERSION], "2025-06-18");
+        assert_eq!(out[HEADER_MCP_SESSION_ID], "s-1");
+        let out = upstream_request_headers(&with(&["x", "y"]), None, None);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn upstream_auth_refusals_are_401_and_407_only() {
+        for code in 100..=599u16 {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                refuses_proxy_auth(status),
+                code == 401 || code == 407,
+                "{code}"
+            );
+        }
     }
 
     #[test]

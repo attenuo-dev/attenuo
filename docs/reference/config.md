@@ -332,7 +332,7 @@ One table per MCP server, using streamable HTTP.
 | `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. |
 | `url` | Upstream MCP endpoint. Do not put a secret in it (a query parameter or user info): the URL is not treated as a secret. Use `[upstreams.credential]`. |
 
-The proxy forwards only `Accept`, `Content-Type`, `Last-Event-ID` and the checked `Mcp-Session-Id` of the agent's request. The agent's `Authorization` header (its attenuo token) and every other header it sends are never forwarded.
+The proxy forwards only `Accept`, `Content-Type`, `Last-Event-ID`, the checked `Mcp-Session-Id` and a well-formed `Mcp-Protocol-Version` (one header, `YYYY-MM-DD`) of the agent's request. The agent's `Authorization` header (its attenuo token) and every other header it sends are never forwarded.
 
 ### `[upstreams.credential]`
 

@@ -812,9 +812,11 @@ async fn the_gateway_route_names_no_metadata_adr0031() {
     s.stop().await;
 }
 
-/// A `401` from the upstream is relayed as it is, without its `WWW-Authenticate`: the proxy
-/// forwards only a fixed list of response headers, so an upstream cannot send the agent to
-/// a metadata document of its choosing. The claim of ADR-0031 covers attenuo's own `401`s.
+/// A `401` from the upstream is not attenuo's: the agent gets `502` `upstream_auth_refused`,
+/// with no `WWW-Authenticate` at all and none of the upstream's body, on `GET`, `POST` and
+/// `DELETE`, so an upstream cannot send the agent to a metadata document of its choosing, and
+/// a client does not start OAuth discovery against attenuo for a credential attenuo holds. The
+/// claim of ADR-0031 covers attenuo's own `401`s, which keep their challenge: checked last.
 #[tokio::test]
 async fn an_upstream_401_carries_no_challenge_adr0031() {
     use axum::http::{header, StatusCode as S};
@@ -847,19 +849,37 @@ async fn an_upstream_401_carries_no_challenge_adr0031() {
     .await;
     let token = s.root_token(None).await;
     let auth = [("authorization", format!("Bearer {token}"))];
-    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::POST,
+        reqwest::Method::DELETE,
+    ] {
         let (status, challenges, _, body) = s.mcp(method.clone(), "github", &auth).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method}: not a 401");
+        assert_eq!(body["error"]["code"], -32005, "{method}: {body}");
         assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "{method}: relayed as it is"
-        );
-        assert_eq!(
-            body["error"]["message"], "upstream says no",
+            body["error"]["data"]["code"], "upstream_auth_refused",
             "{method}: {body}"
+        );
+        assert!(
+            !body.to_string().contains("upstream says no"),
+            "{method}: the upstream's body is relayed: {body}"
         );
         assert!(challenges.is_empty(), "{method}: {challenges:?}");
     }
+    // attenuo's own 401 on the same upstream still names attenuo's metadata.
+    let (status, challenges, _, _) = s.mcp(reqwest::Method::POST, "github", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        challenges
+            .iter()
+            .any(|c| c.contains(&format!("resource_metadata=\"{RM_GITHUB}\""))),
+        "{challenges:?}"
+    );
+    assert!(
+        challenges.iter().all(|c| !c.contains("evil.example")),
+        "{challenges:?}"
+    );
     s.stop().await;
 }
 

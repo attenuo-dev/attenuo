@@ -247,6 +247,8 @@ async fn tool_annotations_are_reported_before_filtering() {
 struct ListenUpstream {
     inject: tokio::sync::mpsc::UnboundedSender<Value>,
     events: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Value>>>>,
+    /// Answer `tools/call` with `401` instead of `202` (the late answer is still sent).
+    refuse_calls: bool,
 }
 
 const LISTEN_SESSION: &str = "listen-sess";
@@ -257,6 +259,7 @@ impl ListenUpstream {
         Self {
             inject,
             events: Arc::new(std::sync::Mutex::new(Some(rx))),
+            refuse_calls: false,
         }
     }
 
@@ -276,7 +279,11 @@ impl ListenUpstream {
                                          "result": {"content": [{"type": "text", "text": "late"}],
                                                     "isError": false}}))
                             .unwrap();
-                        StatusCode::ACCEPTED.into_response()
+                        if me.refuse_calls {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        } else {
+                            StatusCode::ACCEPTED.into_response()
+                        }
                     } else {
                         (
                             [(header::CONTENT_TYPE, "application/json")],
@@ -332,7 +339,11 @@ struct Listening {
 impl Listening {
     /// Open a session (`initialize`) and its `GET` listen stream, and read the first event.
     async fn start(authorizer: StaticAuthorizer) -> Self {
-        let upstream = ListenUpstream::new();
+        Self::start_with(authorizer, ListenUpstream::new()).await
+    }
+
+    /// [`Listening::start`] in front of `upstream`.
+    async fn start_with(authorizer: StaticAuthorizer, upstream: ListenUpstream) -> Self {
         let upstream_task = spawn_router(upstream.router()).await.unwrap();
         let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
         let authorizer = Arc::new(authorizer.with_chain(BEARER, chain));
@@ -429,6 +440,44 @@ async fn an_answer_on_the_listen_stream_is_recorded_before_relay() {
         .unwrap();
     assert_eq!(l.next_message().await["result"]["again"], true);
     assert_eq!(l.authorizer.recorded_results().len(), 1);
+}
+
+/// An upstream that answers a `tools/call` with `401` (the agent gets `502`
+/// `upstream_auth_refused` with the call's decision id) and then delivers that call's result
+/// on the listen stream: the call stayed awaited, so the late answer is recorded and labelled
+/// like any other, not relayed unrecorded.
+#[tokio::test]
+async fn an_answer_after_an_upstream_401_is_still_recorded_on_the_listen_stream() {
+    let upstream = ListenUpstream {
+        refuse_calls: true,
+        ..ListenUpstream::new()
+    };
+    let mut l = Listening::start_with(StaticAuthorizer::new(), upstream).await;
+    let resp = reqwest::Client::new()
+        .post(l.proxy.url("/mcp/s"))
+        .bearer_auth(BEARER)
+        .header("mcp-session-id", LISTEN_SESSION)
+        .json(&call(7, "read_file"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let decision = l.authorizer.decisions()[0].id;
+    assert_eq!(
+        resp.headers()[attenuo_proxy::DECISION_ID_HEADER],
+        decision.to_string().as_str(),
+        "the 502 names the allowed call's decision"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["data"]["reason"], "upstream_auth_refused");
+
+    let m = l.next_message().await;
+    assert_eq!(m["id"], 7);
+    assert_eq!(m["result"]["content"][0]["text"], "late");
+    let recorded = l.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1, "the late answer is recorded");
+    assert_eq!(recorded[0].decision_id, decision);
+    assert_eq!(recorded[0].call.tool, "read_file");
 }
 
 #[tokio::test]

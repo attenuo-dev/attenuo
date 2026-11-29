@@ -65,8 +65,9 @@
 //!    Metadata in `resource_metadata` (RFC 9728 §5.1) when [`ProxyConfig::resource_metadata`]
 //!    has its URL, and a request with no token also gets a `DPoP` challenge after the
 //!    `Bearer` one with [`ProxyConfig::offer_dpop`] (RFC 9449 §7.2). That is every `401` the
-//!    proxy answers itself; an upstream's `401` is relayed without its `WWW-Authenticate`,
-//!    which is never forwarded, so it carries no challenge.
+//!    proxy answers itself, and the only `401` there: an upstream's `401` is answered `502`
+//!    [`REASON_UPSTREAM_AUTH_REFUSED`], without the upstream's body or its
+//!    `WWW-Authenticate`, which is never forwarded.
 //!    A token bound to RFC 8707 resources ([`Authenticated::resources`]) is accepted on
 //!    `/mcp/{server}` only when [`ProxyConfig::resource_binding`] gives that server one of
 //!    them as its URL; otherwise `401` `resource_mismatch`, recorded, with the challenge
@@ -244,8 +245,9 @@ pub use proxy::ext_authz::{
 pub use proxy::{
     router, router_with_clock, serve, DECISION_ID_HEADER, REASON_INVALID_NAME,
     REASON_REQUEST_TOO_LARGE, REASON_SESSION_MISMATCH, REASON_SESSION_REGISTRY_FULL,
-    REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_BODY_TOO_LARGE,
-    REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
+    REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_AUTH_REFUSED,
+    REASON_UPSTREAM_BODY_TOO_LARGE, REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_TIMEOUT,
+    REASON_UPSTREAM_UNREACHABLE,
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
