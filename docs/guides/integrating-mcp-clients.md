@@ -104,7 +104,8 @@ The MCP authorization specification describes how a client finds out where to ge
 What works:
 
 - An agent that is an `[[agents]]` entry and holds a credential from the user's identity provider: an OIDC ID token, sent with the token exchange grant (as in [Getting the first token](#getting-the-first-token)), or an ID-JAG, sent with the token exchange or with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and `assertion=<ID-JAG>`. The second is the flow of the MCP "Enterprise-Managed Authorization" extension: the client gets an ID-JAG for attenuo from the identity provider (its `aud` is attenuo's issuer) and presents it at attenuo's token endpoint. The metadata advertises it with `authorization_grant_profiles_supported: ["urn:ietf:params:oauth:grant-profile:id-jag"]` when an `[[idps]]` entry accepts ID-JAGs. If the ID-JAG carries a `resource` claim, use the `resource` of the metadata (`https://attenuo.example.com/mcp/github`), and map it to upstreams with `[idps.id_jag_ceiling] resources`.
-- The SDKs and `attenuo connect`, as before. They do not read the metadata yet.
+- The SDKs. `discover_resource` (Python) and `discoverResource` (TypeScript) read the endpoint's `401` challenge and its metadata, check them, and return the `resource` to pass to `exchange`. They only read: when to get a new token is the caller's choice. They do not read the authorization server metadata; the SDKs are given the server URL. See the [Python](https://github.com/attenuo-dev/attenuo/blob/main/sdk/python/README.md#finding-the-resource-of-an-endpoint) and [TypeScript](https://github.com/attenuo-dev/attenuo/blob/main/sdk/typescript/README.md#finding-the-resource-of-an-endpoint) READMEs.
+- `attenuo connect`. With `--resource auto` it reads the `resource` of its endpoint's metadata and asks its token command for tokens bound to it ([below](#binding-the-connectors-tokens-to-the-endpoint)).
 - An audience per endpoint (RFC 8707, [ADR-0032](../decisions/0032-resource-indicators.md)). A client that sends `resource=https://attenuo.example.com/mcp/github` to `/token`, as the MCP specification asks, gets a token that only `/mcp/github` accepts. The value must be the `resource` of the endpoint's metadata exactly: no trailing `/`, the same letter case. At `/mcp/files` that token gets `401` with `resource_mismatch` and a challenge that names the metadata of `/mcp/files`, so the client can get a token for that endpoint. The SDKs take the same value as `resource=`.
 - A token with no `resource`, as before. It is accepted at every endpoint, and what limits it to `github` is its capabilities, checked on every call: at `/mcp/files` its `tools/list` is empty and every `tools/call` is denied (`-32003`, `capability_denied`). Set `[token] resource_indicators = "required"` to refuse such tokens at the endpoints (`401` `resource_required`).
 
@@ -130,6 +131,19 @@ attenuo --server http://127.0.0.1:8080 connect --upstream github --token-command
 The token command is one string, split into words like a shell would, but no shell runs it. Its first line of output is the token. A backslash is an escape in that string, so on Windows write paths with forward slashes or in single quotes. Instead of a command you can pass `--token-file PATH`, a file that something else keeps fresh, or set `ATTENUO_TOKEN`, which is used as it is and stops working when it expires. If no token can be had at start, or the token has expired, the connector exits 1 with a message on stderr before it reads anything.
 
 Two things a desktop client does not do for itself. When the proxy restarts and forgets the MCP session, the connector opens a new one with the client's own `initialize`, and the client carries on. When the lease is revoked (`attenuo lease revoke`), the connector answers what is in flight with an error and exits with status 3, so the client shows the server as stopped. It never gets a new token after a revocation.
+
+### Binding the connector's tokens to the endpoint
+
+With `--resource auto`, the connector asks for tokens that only its endpoint accepts (RFC 8707, [ADR-0032](../decisions/0032-resource-indicators.md)). At start it reads `<server>/.well-known/oauth-protected-resource/mcp/<upstream>` and takes its `resource`, but only when that is exactly the URL it calls, `<server>/mcp/<upstream>`. It does not get tokens itself, so it puts the value in `ATTENUO_RESOURCE` for the token command. `attenuo token exchange` reads that variable, so a token command that runs it needs no change:
+
+```sh
+attenuo --server https://attenuo.example.com connect --upstream github --resource auto \
+  --token-command '/usr/local/bin/get-attenuo-token alice'
+```
+
+The connector then checks each new token: one bound to other endpoints, to none, or that is not an attenuo token is refused. `--allow-unbound-token` uses a token bound to none (or not an attenuo token) with a warning on stderr instead, for a token command that gets its tokens another way. You can also pass the URL itself, `--resource https://attenuo.example.com/mcp/github`, for example when `--server` is a loopback address in front of the public name and `auto` therefore refuses the metadata.
+
+It is off by default, because the connector cannot tell whether the server binds tokens: a server with `[token] resource_indicators = "off"`, or without discovery, refuses every `resource` with `resource_unavailable`, and the metadata does not say which kind of server it is. Turn it on for a server you know binds tokens, and set `"required"` on the server to make every client do it. A connector without `--resource` that meets `"required"` says on stderr what to do (`resource_required`). The full rules are in the [CLI reference](../reference/cli.md#connect---upstream-name).
 
 ### A worked example on one machine
 
