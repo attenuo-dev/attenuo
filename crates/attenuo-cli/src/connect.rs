@@ -202,6 +202,8 @@ enum Source {
         program: String,
         args: Vec<String>,
         timeout: Duration,
+        /// `ATTENUO_RESOURCE` for the command, from `--resource`.
+        resources: Option<String>,
     },
     /// `--token-file`: the first line of the file.
     File(PathBuf),
@@ -214,12 +216,16 @@ impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Source::Command {
-                program, timeout, ..
+                program,
+                timeout,
+                resources,
+                ..
             } => f
                 .debug_struct("Command")
                 .field("program", program)
                 .field("args", &"<redacted>")
                 .field("timeout", timeout)
+                .field("resources", resources)
                 .finish(),
             Source::File(p) => f.debug_tuple("File").field(p).finish(),
             Source::Env => f.write_str("Env"),
@@ -245,12 +251,21 @@ impl Source {
                 program,
                 args: words,
                 timeout: Duration::from_secs(args.token_command_timeout),
+                resources: None,
             });
         }
         if let Some(path) = &args.token_file {
             return Ok(Source::File(path.clone()));
         }
         Ok(Source::Env)
+    }
+
+    /// Hand `resources` to the token command, in `ATTENUO_RESOURCE`. A token file or
+    /// `ATTENUO_TOKEN` cannot be asked for anything.
+    fn ask_for(&mut self, resources: &[String]) {
+        if let Source::Command { resources: r, .. } = self {
+            *r = (!resources.is_empty()).then(|| resources.join(" "));
+        }
     }
 
     /// Whether a new token can be had from it.
@@ -274,7 +289,8 @@ impl Source {
                 program,
                 args,
                 timeout,
-            } => run_token_command(program, args, *timeout).await?,
+                resources,
+            } => run_token_command(program, args, *timeout, resources.as_deref()).await?,
             Source::File(path) => {
                 let f = std::fs::File::open(path)
                     .with_context(|| format!("cannot open the token file {}", path.display()))?;
@@ -294,10 +310,19 @@ impl Source {
 }
 
 /// Run the token command and return its stdout. Its stdin is empty (ours carries MCP), its
-/// stderr is ours, its environment is ours. It runs in a process group of its own, and the
-/// whole group is killed on a timeout, or when the caller gives up (the future is dropped).
-async fn run_token_command(program: &str, args: &[String], timeout: Duration) -> Result<String> {
+/// stderr is ours, its environment is ours, with `ATTENUO_RESOURCE` set to `resources` when
+/// `--resource` was given. It runs in a process group of its own, and the whole group is
+/// killed on a timeout, or when the caller gives up (the future is dropped).
+async fn run_token_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    resources: Option<&str>,
+) -> Result<String> {
     let mut cmd = tokio::process::Command::new(program);
+    if let Some(resources) = resources {
+        cmd.env(crate::resource::RESOURCE_ENV, resources);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -419,6 +444,16 @@ pub(crate) fn judge_fetched(
         }
     }
     Ok(())
+}
+
+/// Whether a token that was just fetched is bound as `--resource` asked
+/// ([`crate::resource::judge`]): an error for a token bound to other endpoints, a warning to
+/// print for one bound to none.
+fn judge_resources(token: &str, wanted: &[String]) -> Result<Option<&'static str>, String> {
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    crate::resource::judge(crate::resource::of_token(token).as_deref(), wanted)
 }
 
 /// Seconds from `now_ms` to `exp`, for the log. Never overflows.
@@ -600,11 +635,14 @@ struct Tokens {
     revoked: watch::Sender<bool>,
     /// The "token has expired" line was written.
     expired_said: AtomicBool,
+    /// The `--resource` values: each new token must be bound to all of them, or be bound to
+    /// none (with a warning).
+    resources: Vec<String>,
 }
 
 impl Tokens {
     /// Get the first token. An error here ends the command before stdin is read.
-    async fn start(source: Source) -> Result<Self> {
+    async fn start(source: Source, resources: Vec<String>) -> Result<Self> {
         if matches!(source, Source::Env) && std::env::var_os(crate::secrets::TOKEN_ENV).is_none() {
             bail!(
                 "a delegation token is needed: pass --token-command CMD or --token-file PATH, or \
@@ -628,7 +666,11 @@ impl Tokens {
             }
             bail!("{} {why}; nothing was started", source.describe());
         }
-        let current = Self::describe_new(&source, token, 1);
+        let note = match judge_resources(&token, &resources) {
+            Ok(note) => note,
+            Err(why) => bail!("{} {why}; nothing was started", source.describe()),
+        };
+        let current = Self::describe_new(&source, token, 1, note);
         let (generation, _) = watch::channel(1);
         let (revoked, _) = watch::channel(false);
         Ok(Self {
@@ -639,14 +681,24 @@ impl Tokens {
             generation,
             revoked,
             expired_said: AtomicBool::new(false),
+            resources,
         })
     }
 
-    /// Wrap a new token, and say on stderr what matters about it.
-    fn describe_new(source: &Source, token: String, generation: u64) -> Current {
+    /// Wrap a new token, and say on stderr what matters about it: its binding, and `note`
+    /// about its resources ([`judge_resources`]).
+    fn describe_new(
+        source: &Source,
+        token: String,
+        generation: u64,
+        note: Option<&'static str>,
+    ) -> Current {
         let (exp, binding) = token_meta(&token);
         let fetched_ms = now_ms();
         if let Some(note) = binding_note(binding) {
+            errln!("{note}");
+        }
+        if let Some(note) = note {
             errln!("{note}");
         }
         match exp {
@@ -766,18 +818,20 @@ impl Tokens {
             Ok(token) => {
                 let (exp, _) = token_meta(&token);
                 judge_fetched(&token, Some(&cur.token), exp, now_ms())
-                    .map(|()| token)
+                    .map_err(str::to_owned)
+                    .and_then(|()| judge_resources(&token, &self.resources))
+                    .map(|note| (token, note))
                     .map_err(|why| format!("{} {why}", self.source.describe()))
             }
             Err(e) => Err(format!("{e:#}")),
         };
         match fetched {
-            Ok(token) => {
+            Ok((token, note)) => {
                 *self
                     .failures
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Failures::default();
-                let new = Self::describe_new(&self.source, token, cur.generation + 1);
+                let new = Self::describe_new(&self.source, token, cur.generation + 1, note);
                 let out = (new.token.clone(), new.generation);
                 *self
                     .current
@@ -1256,6 +1310,12 @@ impl Conn {
             if status == StatusCode::UNAUTHORIZED {
                 let bytes = self.read_bounded(resp, self.max_message).await?;
                 let refusal: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if let Some((reason, hint)) = resource_refusal(&refusal) {
+                    errln!(
+                        "attenuo connect: the proxy refused the token for {} ({reason})\n{hint}",
+                        self.url
+                    );
+                }
                 if says_revoked(&refusal) {
                     // Final: no new token. The client gets the proxy's answer, then the end.
                     let r = self.relay_json(status, &bytes, req, false).await;
@@ -1857,6 +1917,19 @@ async fn keep_fresh(conn: Arc<Conn>) {
 // The command
 // ---------------------------------------------------------------------------------------------
 
+/// What to say on stderr when the proxy refused a token for its resources (ADR-0032): the
+/// reason and its [`crate::resource::hint`] for `resource_mismatch` or `resource_required` in
+/// the JSON-RPC error's `data.reason`, else `None`. The answer's own string is only compared,
+/// never printed.
+pub(crate) fn resource_refusal(v: &Value) -> Option<(&'static str, &'static str)> {
+    let reason = match v["error"]["data"]["reason"].as_str()? {
+        "resource_mismatch" => "resource_mismatch",
+        "resource_required" => "resource_required",
+        _ => return None,
+    };
+    Some((reason, crate::resource::hint(reason)?))
+}
+
 /// `--server`, checked: `http://` or `https://`, a host, no user name or password, no query or
 /// fragment. Returned without a trailing `/`.
 pub(crate) fn check_server(server: &str) -> Result<String> {
@@ -2094,14 +2167,13 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
     }
     attenuo_core::names::check_server_name(&args.upstream)
         .map_err(|e| anyhow!("--upstream is not a valid upstream name: {e}"))?;
-    let source = Source::from_args(&args)?;
+    let mut source = Source::from_args(&args)?;
     if cleartext_to_remote(&base) {
         errln!(
             "attenuo connect: warning: --server is http:// to a host that is not loopback, so \
              the delegation token travels in cleartext for as long as this runs; use https://"
         );
     }
-    let tokens = Tokens::start(source).await?;
     // Every request goes to `--server`: its CA and the client certificate, when given.
     let http = tls.build(
         crate::tls::Target::Server,
@@ -2109,6 +2181,29 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT),
     )?;
+    let resources = if args.resources.is_empty() {
+        Vec::new()
+    } else {
+        crate::resource::for_connect(&args.resources, &base, &args.upstream, &http)
+            .await
+            .context("nothing was started")?
+    };
+    if !resources.is_empty() {
+        if !matches!(source, Source::Command { .. }) {
+            errln!(
+                "attenuo connect: note: --resource only checks the tokens from {}; only \
+                 --token-command can be asked for a bound token (in {})",
+                source.describe(),
+                crate::resource::RESOURCE_ENV
+            );
+        }
+        errln!(
+            "attenuo connect: asking for tokens bound to {}",
+            resources.join(" ")
+        );
+        source.ask_for(&resources);
+    }
+    let tokens = Tokens::start(source, resources).await?;
     let (out, out_rx) = mpsc::channel(OUT_QUEUE);
     tokio::spawn(write_stdout(out_rx));
     let max_message = usize::try_from(args.max_message_bytes).unwrap_or(usize::MAX);
@@ -2419,11 +2514,67 @@ mod tests {
             program: "get-token".into(),
             args: vec!["--secret".into(), "hunter2".into()],
             timeout: Duration::from_secs(1),
+            resources: None,
         };
         let printed = format!("{s:?}");
         assert!(printed.contains("get-token"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
         assert!(!printed.contains("hunter2"), "{printed}");
+    }
+
+    /// `--resource` reaches a token command only, in `ATTENUO_RESOURCE`, and only when given.
+    #[test]
+    fn resources_are_handed_to_a_token_command_only() {
+        let mut cmd = Source::Command {
+            program: "get-token".into(),
+            args: Vec::new(),
+            timeout: Duration::from_secs(1),
+            resources: None,
+        };
+        let two = vec![
+            "https://a.example/mcp/github".to_owned(),
+            "https://a.example/mcp/files".to_owned(),
+        ];
+        cmd.ask_for(&two);
+        assert!(matches!(&cmd, Source::Command { resources: Some(r), .. }
+            if r == "https://a.example/mcp/github https://a.example/mcp/files"));
+        cmd.ask_for(&[]);
+        assert!(matches!(
+            &cmd,
+            Source::Command {
+                resources: None,
+                ..
+            }
+        ));
+        let mut file = Source::File("t".into());
+        file.ask_for(&two);
+        assert!(matches!(file, Source::File(_)));
+    }
+
+    /// Only the two refusals of a token for its resources get a hint, and the answer's own
+    /// text is never what is printed.
+    #[test]
+    fn resource_refusals_from_the_proxy_get_a_hint() {
+        let rpc = |reason: &str| {
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32001,
+            "message":"attenuo: unauthorized","data":{"reason": reason}}})
+        };
+        let (reason, hint) = resource_refusal(&rpc("resource_mismatch")).unwrap();
+        assert_eq!(reason, "resource_mismatch");
+        assert!(hint.starts_with("hint: the token is bound to other MCP endpoints"));
+        let (reason, hint) = resource_refusal(&rpc("resource_required")).unwrap();
+        assert_eq!(reason, "resource_required");
+        assert!(hint.contains("resource_indicators = \"required\""));
+        for other in [
+            "invalid_token",
+            "lease_revoked",
+            "resource_unknown",
+            "\u{1b}[2J",
+        ] {
+            assert!(resource_refusal(&rpc(other)).is_none(), "{other}");
+        }
+        assert!(resource_refusal(&json!({"error": "resource_mismatch"})).is_none());
+        assert!(resource_refusal(&Value::Null).is_none());
     }
 
     #[test]

@@ -258,6 +258,16 @@ pub(crate) struct ConnectArgs {
     /// error at once and is not sent.
     #[arg(long, value_name = "N", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=4096))]
     pub max_in_flight: u64,
+    /// Ask for tokens bound to this MCP endpoint (RFC 8707, ADR-0032): `auto` for the
+    /// endpoint attenuo connect calls, its URL read from the `resource` of
+    /// `<--server>/.well-known/oauth-protected-resource/mcp/<--upstream>` at start, which must
+    /// be `<--server>/mcp/<--upstream>` exactly; or the endpoint's URL itself. Repeatable.
+    /// attenuo connect gets no token itself: it puts the values in `ATTENUO_RESOURCE`
+    /// (separated by spaces) for `--token-command`, which `attenuo token exchange` reads, and
+    /// it refuses a token bound to other endpoints. Off by default: a server with `[token]
+    /// resource_indicators = "off"` or without OAuth discovery refuses `resource`.
+    #[arg(long = "resource", value_name = "URL|auto")]
+    pub resources: Vec<String>,
 }
 
 impl std::fmt::Debug for ConnectArgs {
@@ -274,6 +284,7 @@ impl std::fmt::Debug for ConnectArgs {
             .field("max_message_bytes", &self.max_message_bytes)
             .field("max_stream_bytes", &self.max_stream_bytes)
             .field("max_in_flight", &self.max_in_flight)
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -563,7 +574,7 @@ pub(crate) enum TokenCmd {
     /// Mint a root (hop 0) token. Development endpoint; needs the admin token.
     Root(RootArgs),
     /// RFC 8693 exchange: delegate a subset of a token's capabilities to a sub-agent.
-    Exchange(ExchangeArgs),
+    Exchange(Box<ExchangeArgs>),
     /// Consent, as the holder of a DPoP-bound token, to one exchange of it that binds the new
     /// token to a sub-agent's own key. Prints the proof to pass as
     /// `token exchange --subject-token-dpop-file`; it names the key and the agent, is good for
@@ -804,6 +815,18 @@ pub(crate) struct ExchangeArgs {
     /// capabilities (`limit_split_at_root`): ask for one with a `one_of` constraint instead.
     #[arg(long = "cap", required = true)]
     pub caps: Vec<String>,
+    /// RFC 8707 `resource`: bind the new token to this MCP endpoint, so that the proxy refuses
+    /// it at every other one (ADR-0032). The value is the endpoint's URL exactly as its
+    /// Protected Resource Metadata names it (`resource`), `<public_url>/mcp/<name>`.
+    /// Repeatable, for a token bound to several endpoints. Without it, the words of
+    /// `ATTENUO_RESOURCE` (separated by spaces) are used when it is set and not empty, as
+    /// `attenuo connect --resource` sets it for its token command; else none is sent, and a
+    /// root token is bound to no endpoint while a child keeps its parent's. A child may name
+    /// fewer of its parent's endpoints, never another one. A server with `[token]
+    /// resource_indicators = "off"` or without OAuth discovery refuses it
+    /// (`resource_unavailable`).
+    #[arg(long = "resource", value_name = "URL")]
+    pub resources: Vec<String>,
     /// Requested lifetime in seconds (clamped to the parent's expiry; at hop 0, to the
     /// credential's).
     #[arg(long)]

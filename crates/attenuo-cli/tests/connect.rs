@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
+use attenuo_proxy::testing::{spawn_router, spawn_router_on, FakeMcpServer, Spawned};
 use attenuo_server::Config;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -78,6 +78,13 @@ impl Setup {
 }
 
 async fn setup(fake: FakeMcpServer, tweak: impl FnOnce(&mut Config)) -> Setup {
+    setup_on(fake, false, tweak).await
+}
+
+/// [`setup`], and with `discovery` the server's `public_url` and issuer are its own URL, so
+/// it serves OAuth discovery (ADR-0031) and its endpoints have canonical URLs that tokens can
+/// be bound to (ADR-0032).
+async fn setup_on(fake: FakeMcpServer, discovery: bool, tweak: impl FnOnce(&mut Config)) -> Setup {
     let fake = fake.with_tool_annotations("read_file", json!({"readOnlyHint": true}));
     let upstream = fake.spawn().await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -95,9 +102,15 @@ async fn setup(fake: FakeMcpServer, tweak: impl FnOnce(&mut Config)) -> Setup {
         .to_string_lossy()
         .into_owned();
     cfg.policy.policies_path = Some(dir.join("policy.cedar"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    if discovery {
+        let own = format!("http://{}", listener.local_addr().unwrap());
+        cfg.server.public_url = Some(own.clone());
+        cfg.issuer.issuer = own;
+    }
     tweak(&mut cfg);
     let (router, _state) = attenuo_server::build(&cfg).unwrap();
-    let server = spawn_router(router).await.unwrap();
+    let server = spawn_router_on(listener, router).await.unwrap();
     let url = server.url("").trim_end_matches('/').to_string();
     Setup {
         deleted_by_init: fake.deleted_sessions().len(),
@@ -1445,4 +1458,304 @@ async fn sigterm_ends_it_while_stdout_is_not_read() {
         "{stderr}"
     );
     flood.abort();
+}
+
+// ---------------------------------------------------------------------------------------------
+// `--resource` (RFC 8707, ADR-0032)
+// ---------------------------------------------------------------------------------------------
+
+/// A token command that writes the `ATTENUO_RESOURCE` it was given to `<dir>/resource`, mints
+/// a new root token (a token delegates to an agent once) and exchanges it for `coder`, as a
+/// real one would: `token exchange` reads `ATTENUO_RESOURCE` itself.
+fn exchange_script(dir: &Path) -> PathBuf {
+    let script = dir.join("exchange.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "printf '%s' \"$ATTENUO_RESOURCE\" > '{seen}'\n\
+             root=$(\"$ATTENUO_BIN\" token root --subject alice --agent planner --cap 'github:*' --print token) || exit 1\n\
+             ATTENUO_TOKEN=$root exec \"$ATTENUO_BIN\" token exchange --actor coder --cap 'github:*' --print token\n",
+            seen = dir.join("resource").display()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// `--resource auto`: the endpoint's URL comes from its metadata, goes to the token command in
+/// `ATTENUO_RESOURCE`, binds each token, and the proxy takes the bound token.
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_auto_binds_every_token_to_the_endpoint_adr0032() {
+    let s = setup_on(FakeMcpServer::new(&["read_file"]), true, |_| {}).await;
+    let endpoint = format!("{}/mcp/github", s.url);
+    let script = exchange_script(s.tmp.path());
+    let mut cmd = connect_with_script(&s, &script);
+    cmd.env(
+        "ATTENUO_CLIENT_SECRET",
+        env_value(&s.tmp.path().join("cfg"), "ATTENUO_CLIENT_SECRET"),
+    )
+    .args(["--resource", "auto"]);
+    let mut c = Connector::spawn(cmd);
+    c.initialize().await;
+    let allowed = c.call(json!(1), "read_file").await;
+    assert!(allowed["result"].is_object(), "{allowed}");
+    let stderr = c.stderr();
+    assert!(
+        stderr.contains(&format!("asking for tokens bound to {endpoint}\n")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(s.tmp.path().join("resource")).unwrap(),
+        endpoint
+    );
+    let (code, _, _) = c.finish().await;
+    assert_eq!(code, Some(0));
+}
+
+/// A token bound to no endpoint is used with a warning; under `"required"` the proxy refuses
+/// it, and attenuo connect says why and what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unbound_token_is_warned_about_and_a_required_binding_is_explained_adr0032() {
+    // `"optional"`: the root token of `mint_script` is bound to nothing, and works.
+    let s = setup_on(FakeMcpServer::new(&["read_file"]), true, |_| {}).await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut cmd = connect_with_script(&s, &script);
+    cmd.args(["--resource", &format!("{}/mcp/github", s.url)]);
+    let mut c = Connector::spawn(cmd);
+    c.initialize().await;
+    assert!(c.call(json!(1), "read_file").await["result"].is_object());
+    assert!(
+        c.stderr()
+            .contains("warning: --resource was given, but the token is bound to no MCP endpoint"),
+        "{}",
+        c.stderr()
+    );
+    c.finish().await;
+
+    // `"required"`, and no `--resource`: every unbound token is refused.
+    let s = setup_on(FakeMcpServer::new(&["read_file"]), true, |cfg| {
+        cfg.token.resource_indicators = attenuo_server::config::ResourceIndicatorsMode::Required;
+    })
+    .await;
+    let script = mint_script(s.tmp.path(), false);
+    let mut c = Connector::spawn(connect_with_script(&s, &script));
+    let v = c
+        .request(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "1"}}),
+        )
+        .await;
+    assert_eq!(v["error"]["data"]["reason"], "resource_required", "{v}");
+    c.wait_stderr("(resource_required)\nhint: this server takes only tokens bound")
+        .await;
+    c.finish().await;
+}
+
+/// The checks made before any token is fetched: a `--resource` that is not this endpoint's,
+/// and a token bound to other endpoints.
+#[tokio::test(flavor = "multi_thread")]
+async fn resources_for_another_endpoint_are_refused_before_anything_starts_adr0032() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = counting_script(tmp.path(), "echo t", "echo t");
+    let mut cmd = attenuo();
+    cmd.env("ATTENUO_SERVER", "http://127.0.0.1:9")
+        .args([
+            "connect",
+            "--upstream",
+            "github",
+            "--token-command",
+            &script,
+        ])
+        .args(["--resource", "https://attenuo.example/mcp/files"])
+        .stdin(Stdio::null());
+    let out = run(cmd).await;
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("no --resource is the URL of the endpoint"),
+        "{err}"
+    );
+    assert!(!tmp.path().join("count").exists(), "the token command ran");
+
+    // A token file whose token is bound to `files` only, for `--resource .../github`.
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.example".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(10),
+    });
+    let now = time::OffsetDateTime::now_utc();
+    let bound = issuer
+        .issue_root_with(
+            attenuo_core::OriginatingUser {
+                subject: "user:alice".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: now,
+                attributes: std::collections::BTreeMap::new(),
+            },
+            attenuo_core::AgentId::new("planner"),
+            attenuo_core::CapabilitySet::from_iter([attenuo_core::Capability::new("files", "*")]),
+            None,
+            now,
+            &attenuo_token::IssueOptions {
+                resources: vec!["https://attenuo.example/mcp/files".into()],
+                ..attenuo_token::IssueOptions::default()
+            },
+        )
+        .unwrap()
+        .token;
+    let file = tmp.path().join("token");
+    std::fs::write(&file, &bound).unwrap();
+    let mut cmd = attenuo();
+    cmd.env("ATTENUO_SERVER", "http://127.0.0.1:9")
+        .args(["connect", "--upstream", "github", "--token-file"])
+        .arg(&file)
+        .args(["--resource", "https://attenuo.example/mcp/github"])
+        .stdin(Stdio::null());
+    let out = run(cmd).await;
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("gave a token bound to other MCP endpoints: it is not bound to https://attenuo.example/mcp/github"),
+        "{err}"
+    );
+    assert!(
+        err.contains("only checks the tokens from the token file"),
+        "{err}"
+    );
+    assert!(!err.contains(&bound), "{err}");
+}
+
+/// A metadata server whose document at `/.well-known/oauth-protected-resource/mcp/github` is
+/// one of the answers `--resource auto` must not use. `base` is its own URL.
+async fn metadata_server(answer: &'static str) -> (Spawned, String) {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let own = base.clone();
+    let handler = move || {
+        let base = own.clone();
+        async move {
+            let json = |body: String| {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response()
+            };
+            let doc = |resource: &str| json!({"resource": resource}).to_string();
+            match answer {
+                "good" => json(doc(&format!("{base}/mcp/github"))),
+                "other-host" => json(doc("https://evil.example/mcp/github")),
+                "other-endpoint" => json(doc(&format!("{base}/mcp/files"))),
+                "trailing-slash" => json(doc(&format!("{base}/mcp/github/"))),
+                "controls" => json(doc("https://evil.example/\u{1b}[2J")),
+                "not-a-string" => json(r#"{"resource": 5}"#.to_owned()),
+                "not-json" => (StatusCode::OK, "<html>hello</html>").into_response(),
+                "huge" => json(format!(
+                    r#"{{"resource":"{base}/mcp/github","pad":"{}"}}"#,
+                    "x".repeat(100 * 1024)
+                )),
+                "redirect" => (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "https://evil.example/doc")],
+                )
+                    .into_response(),
+                "missing" => StatusCode::NOT_FOUND.into_response(),
+                _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+    };
+    let router = axum::Router::new().route(
+        "/.well-known/oauth-protected-resource/mcp/github",
+        axum::routing::get(handler),
+    );
+    (spawn_router_on(listener, router).await.unwrap(), base)
+}
+
+/// Everything in the metadata is the server's: a document that names another resource, is not
+/// JSON, is too large, redirects or is missing is not used, nothing is started and the token
+/// command never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_auto_uses_only_a_document_for_this_endpoint_adr0032() {
+    for (answer, says) in [
+        ("other-host", "not the URL attenuo connect calls"),
+        ("other-endpoint", "not the URL attenuo connect calls"),
+        ("trailing-slash", "not the URL attenuo connect calls"),
+        ("controls", "not the URL attenuo connect calls"),
+        ("not-a-string", "has no `resource` string"),
+        ("not-json", "did not answer a JSON document"),
+        ("huge", "larger than 65536 bytes"),
+        (
+            "redirect",
+            "answered with a redirect (HTTP 302 Found), which is not followed",
+        ),
+        (
+            "missing",
+            "serves no Protected Resource Metadata for /mcp/github",
+        ),
+        ("broken", "answered HTTP 500"),
+    ] {
+        let (_server, base) = metadata_server(answer).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = counting_script(tmp.path(), "echo t", "echo t");
+        let mut cmd = attenuo();
+        cmd.env("ATTENUO_SERVER", &base)
+            .args([
+                "connect",
+                "--upstream",
+                "github",
+                "--token-command",
+                &script,
+            ])
+            .args(["--resource", "auto"])
+            .stdin(Stdio::null());
+        let out = run(cmd).await;
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{answer}: {err}");
+        assert!(err.contains("--resource auto: "), "{answer}: {err}");
+        assert!(err.contains(says), "{answer}: {err}");
+        assert!(err.contains("nothing was started"), "{answer}: {err}");
+        assert!(!err.contains('\u{1b}'), "{answer}: {err}");
+        assert!(!err.contains("xxxxxxxx"), "{answer}: {err}");
+        assert!(
+            !tmp.path().join("count").exists(),
+            "{answer}: the token command ran"
+        );
+    }
+    // The same server with a good document: the token command runs, with the endpoint.
+    let (_server, base) = metadata_server("good").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = counting_script(
+        tmp.path(),
+        &format!(
+            "printf '%s' \"$ATTENUO_RESOURCE\" > '{}'; echo t",
+            tmp.path().join("resource").display()
+        ),
+        "echo t",
+    );
+    let mut cmd = attenuo();
+    cmd.env("ATTENUO_SERVER", &base)
+        .args([
+            "connect",
+            "--upstream",
+            "github",
+            "--token-command",
+            &script,
+        ])
+        .args(["--resource", "auto"])
+        .stdin(Stdio::null());
+    let out = run(cmd).await;
+    // `t` is not an attenuo token: used with a warning, then stdin ends at once.
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("resource")).unwrap(),
+        format!("{base}/mcp/github")
+    );
+    assert!(text(&out.stderr).contains("the token is not an attenuo token"));
 }

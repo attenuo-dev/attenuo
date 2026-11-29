@@ -31,6 +31,7 @@ mod operator_cmd;
 mod policy_cmd;
 mod prune_cmd;
 mod render;
+mod resource;
 mod secrets;
 mod sse;
 mod stdio_bridge;
@@ -303,6 +304,13 @@ async fn run(cli: Cli) -> Result<Outcome> {
             });
             if let Some(ttl) = a.ttl_seconds {
                 body["requested_ttl_seconds"] = ttl.into();
+            }
+            let resources = resource::resolve(
+                &a.resources,
+                std::env::var(resource::RESOURCE_ENV).ok().as_deref(),
+            )?;
+            if !resources.is_empty() {
+                body["resource"] = json!(resources);
             }
             if a.actor_token.as_deref() == Some("-") {
                 // Only one value can come from stdin.
@@ -1126,6 +1134,19 @@ fn print_token(resp: &Value, only: Option<Field>, json: bool) -> Result<()> {
                 "token       {}",
                 resp["access_token"].as_str().unwrap_or("-")
             )?;
+            // The MCP endpoints the token is bound to (ADR-0032), as the token says: read
+            // without checking its signature, for the reader only.
+            let resources = resp["access_token"]
+                .as_str()
+                .and_then(resource::of_token)
+                .unwrap_or_default();
+            if !resources.is_empty() {
+                let shown: Vec<String> = resources
+                    .iter()
+                    .map(|r| render::escape_controls(r))
+                    .collect();
+                outln!("resources   {}", shown.join(" "))?;
+            }
         }
     }
     Ok(())

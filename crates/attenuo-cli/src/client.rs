@@ -372,7 +372,8 @@ impl Client {
                 Ok(req)
             })
             .await?;
-        json_reply(reply)
+        // A refusal about `resource` (ADR-0032) says what to change.
+        json_reply(reply).map_err(crate::resource::with_hint)
     }
 
     /// `POST /access/v1/evaluation` with the delegation token as bearer.
@@ -558,6 +559,14 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+impl ApiError {
+    /// Add `line` to the message, on a line of its own (a hint the CLI writes itself).
+    pub(crate) fn push_line(&mut self, line: &str) {
+        self.message.push('\n');
+        self.message.push_str(line);
+    }
+}
 
 /// The stable code of a REST error body: `code`, or for a server that does not send one
 /// (before audit K-8), the `error_description` sub-code, or else `error`. Only the first is a

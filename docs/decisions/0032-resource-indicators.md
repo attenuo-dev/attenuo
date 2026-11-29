@@ -237,5 +237,5 @@ Related: [ADR-0031](0031-mcp-oauth-discovery.md) (the metadata and the challenge
 
 Follow-ups, not in this change:
 
-- `attenuo connect` and the CLI's token commands: a `--resource` option. (`attenuo token inspect` prints a bound token's resources.)
+- `attenuo connect` and the CLI's token commands: a `--resource` option. (`attenuo token inspect` prints a bound token's resources.) (Amended 2026-11-29: done. `attenuo token exchange --resource` sends `resource`, and reads `ATTENUO_RESOURCE` when no flag is given; `token root` takes none, as `POST /admin/root-token` does. `attenuo connect --resource URL|auto` cannot send `resource` itself, since it gets its tokens from `--token-command` or a file: it hands the values to the token command in `ATTENUO_RESOURCE` and refuses a token bound to other endpoints. `auto` reads the endpoint's metadata and uses its `resource` only when it is the URL the connector calls. It is opt-in, because the metadata does not say whether the server binds tokens, and a server with `"off"` or without discovery refuses `resource` with `resource_unavailable`. See the [CLI reference](../reference/cli.md#connect---upstream-name).)
 - The SDKs: read the challenge and the metadata to find the `resource` to send.
