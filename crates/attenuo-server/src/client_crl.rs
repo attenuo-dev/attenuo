@@ -327,22 +327,33 @@ impl CrlSet {
             .is_some_and(|keys| keys.iter().any(|(k, _)| k.as_slice() == spki))
     }
 
-    /// Under `tls_client_crl_missing = "refuse"`, with CA certificates of the entry's files that
-    /// may issue certificates and have no CRL: the warning, after `prefix` (the entry), that
-    /// their certificates are refused. A start logs it and a reload also answers it.
+    /// With CA certificates of the entry's files that may issue certificates and have no CRL:
+    /// the warning, after `prefix` (the entry), that says what `tls_client_crl_missing` does
+    /// with their certificates. One per entry, under either rule, so that two entries never
+    /// hide each other's warning. A start logs it; a reload logs it and answers it.
     pub(crate) fn missing_warning(&self, prefix: &str) -> Option<String> {
-        (self.missing == ClientCrlRule::Refuse && !self.uncovered.is_empty()).then(|| {
-            format!(
-                "{prefix}: no CRL in tls_client_crl_paths for the CA {}: with \
+        if self.uncovered.is_empty() {
+            return None;
+        }
+        let cas = self
+            .uncovered
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(match self.missing {
+            ClientCrlRule::Refuse => format!(
+                "{prefix}: no CRL in tls_client_crl_paths for the CA {cas}: with \
                  tls_client_crl_missing = \"refuse\" (the default), every certificate it issues \
                  is refused as client_certificate_revocation_unknown. List its CRL, or set \
-                 tls_client_crl_missing = \"allow\" to accept them with no revocation check",
-                self.uncovered
-                    .iter()
-                    .map(|n| format!("`{n}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+                 tls_client_crl_missing = \"allow\" to accept them with no revocation check"
+            ),
+            ClientCrlRule::Allow => format!(
+                "{prefix}: no CRL in tls_client_crl_paths for the CA {cas}: with \
+                 tls_client_crl_missing = \"allow\", every certificate it issues is accepted \
+                 with no revocation check, so a revoked one keeps working. List its CRL to \
+                 check them"
+            ),
         })
     }
 
@@ -1358,15 +1369,12 @@ pub(crate) fn check_not_older<'a>(
 /// size.
 ///
 /// Then, at warning level, once per name: each trust anchor of a CA file that a CRL of its
-/// entry lists as revoked (client certificates whose path ends at it are refused); each CA
-/// certificate of the files that may issue certificates and has no CRL in its entry (under
-/// `tls_client_crl_missing = "allow"` certificates it issues are accepted with no revocation
-/// check, under `"refuse"` they are refused); and each CA whose CRL was ignored (certificates
-/// it issues are refused).
-/// By subject name, never by path.
+/// entry lists as revoked (client certificates whose path ends at it are refused); and each CA
+/// whose CRL was ignored (certificates it issues are refused). By subject name, never by
+/// path. The CAs without a CRL are in the check's warnings instead
+/// ([`CrlSet::missing_warning`]).
 pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
     let mut revoked = HashSet::new();
-    let mut uncovered = HashSet::new();
     let mut ignored = HashSet::new();
     for set in sets.clone() {
         for (name, why) in &set.ignored_crls {
@@ -1399,21 +1407,9 @@ pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
                 );
             }
         }
-        for name in &set.uncovered {
-            if !uncovered.insert(name.as_str()) {
-                continue;
-            }
-            // Under "refuse" the warning is one of the check's warnings instead
-            // ([`CrlSet::missing_warning`]), which a reload also answers.
-            if set.missing == ClientCrlRule::Allow {
-                tracing::warn!(
-                    subject = %name,
-                    "a client certificate CA has no CRL in tls_client_crl_paths: with \
-                     tls_client_crl_missing = \"allow\", certificates it issues are accepted \
-                     with no revocation check"
-                );
-            }
-        }
+        // The CAs without a CRL are warned about per entry by the check of the lists
+        // ([`CrlSet::missing_warning`]): a start logs those warnings, and a reload logs and
+        // answers them.
     }
     for crls in in_force_by_ca(sets).values() {
         let c = crls[0];

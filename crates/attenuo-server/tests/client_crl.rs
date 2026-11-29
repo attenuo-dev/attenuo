@@ -1115,14 +1115,7 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
     // each entry.
     let r = h.reload(&pki.lists(only_root)).await;
     r.ok("the same lists");
-    let warned: Vec<String> = r.body["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|w| w.as_str())
-        .filter(|w| w.contains("CN=crl test intermediate CA"))
-        .map(str::to_owned)
-        .collect();
+    let warned = crl_warnings(&r, "CN=crl test intermediate CA");
     assert_eq!(warned.len(), 2, "{}", r.body);
     for (w, id) in warned.iter().zip(["coder", "reviewer"]) {
         assert!(w.starts_with(&format!("[[agents]] `{id}`")), "{w}");
@@ -1148,13 +1141,11 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
         .await;
     r.ok("reload");
     assert_eq!(r.body["agents"]["changed"], json!(["coder", "reviewer"]));
-    assert!(
-        !r.body["warnings"]
-            .to_string()
-            .contains("CN=crl test intermediate CA"),
-        "under allow, the warning is logged only: {}",
-        r.body
-    );
+    let warned = crl_warnings(&r, "CN=crl test intermediate CA");
+    assert_eq!(warned.len(), 2, "{}", r.body);
+    for w in &warned {
+        assert!(w.contains("is accepted with no revocation check"), "{w}");
+    }
     // Not listed anywhere the server reads: accepted.
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
@@ -1788,15 +1779,16 @@ async fn a_crl_dropped_then_restored_older_is_not_caught() {
         missing: Some("allow"),
         ..Rules::default()
     });
-    h.reload(&without)
-        .await
-        .ok("the intermediate's CRL dropped");
-    let warned = log_lines("has no CRL in tls_client_crl_paths");
+    let r = h.reload(&without).await;
+    r.ok("the intermediate's CRL dropped");
+    let warned = crl_warnings(&r, "CN=crl test intermediate CA");
+    assert_eq!(warned.len(), 2, "{}", r.body);
+    let logged = log_lines("agents reload");
     assert!(
-        warned
+        logged
             .iter()
-            .any(|l| l.contains("subject=CN=crl test intermediate CA")),
-        "{warned:#?}"
+            .any(|l| l.contains("CN=crl test intermediate CA") && l.contains("accepted with no")),
+        "{logged:#?}"
     );
     h.exchange(Via::Fwd(Some(&coder)), "coder")
         .await
@@ -1869,6 +1861,18 @@ fn builder_lists(pki: &Pki, extra: &str) -> String {
         spiffe("builder"),
         pki.path("root.crl").display(),
     )
+}
+
+/// The warnings of a reload's answer that name the CA `ca`.
+fn crl_warnings(r: &Answer, ca: &str) -> Vec<String> {
+    r.body["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .filter(|w| w.contains(ca))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The warnings of refusals through a client-sent intermediate without a CRL, for `client`.
@@ -2135,4 +2139,59 @@ async fn a_pep_through_an_intermediate_without_a_crl_is_warned_and_counted() {
         seen[0]
     );
     h.stop().await;
+}
+
+/// Two entries share a CA without a CRL (the intermediate in the issuer file, only the root's
+/// CRL listed), one under "refuse" and one under "allow": each gets its own warning, saying
+/// what its rule does, whichever comes first, at start (logged) and in a reload's answer.
+#[tokio::test]
+async fn entries_under_both_rules_each_warn_about_a_shared_ca_without_a_crl() {
+    capture_logs();
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let entry = |id: &str, rule: &str| {
+        format!(
+            "[[agents]]\nid = \"{id}\"\ntls_client_ca_pem_path = \"{}\"\n\
+             tls_client_auth_san_uri = \"{}\"\ntls_client_crl_paths = [\"{}\"]\n\
+             tls_client_crl_issuer_pem_path = \"{}\"\ntls_client_crl_missing = \"{rule}\"\n\n",
+            pki.path("ca.pem").display(),
+            spiffe(id),
+            pki.path("root.crl").display(),
+            pki.path("mid.pem").display(),
+        )
+    };
+    let planner = format!(
+        "[[agents]]\nid = \"planner\"\nsecret_sha256 = \"{}\"\n\n",
+        sha256_hex("planner-secret")
+    );
+    let (strict, lax) = (entry("strict", "refuse"), entry("lax", "allow"));
+    for lists in [
+        format!("{planner}{strict}{lax}"),
+        format!("{planner}{lax}{strict}"),
+    ] {
+        let h = Harness::start(&lists).await;
+        let r = h.reload(&lists).await;
+        r.ok("the same lists");
+        let warned = crl_warnings(&r, "CN=crl test intermediate CA");
+        assert_eq!(warned.len(), 2, "{}", r.body);
+        let of = |id: &str| {
+            warned
+                .iter()
+                .find(|w| w.starts_with(&format!("[[agents]] `{id}`")))
+                .unwrap_or_else(|| panic!("no warning for {id}: {warned:#?}"))
+        };
+        assert!(of("strict").contains("is refused as"), "{}", of("strict"));
+        assert!(
+            of("lax").contains("is accepted with no revocation check"),
+            "{}",
+            of("lax")
+        );
+        h.stop().await;
+    }
+    // The start logged both too.
+    for id in ["strict", "lax"] {
+        let started = log_lines(&format!(
+            "[[agents]] `{id}`: no CRL in tls_client_crl_paths"
+        ));
+        assert!(started.len() >= 4, "{id}: {started:#?}");
+    }
 }

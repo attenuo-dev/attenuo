@@ -504,9 +504,11 @@ const LOG_LIMIT_KEYS: usize = 256;
 
 /// A [`LogLimit`] per key, for at most [`LOG_LIMIT_KEYS`] keys. When the map is full, the
 /// slots whose window has passed are dropped first; a new key that still finds it full shares
-/// one overflow slot with every other such key. So at most `LOG_LIMIT_KEYS + 1` lines go out
-/// per [`BOUND_REFUSAL_LOG_SECS`], however many keys there are. Lines left out are never lost
-/// from the count: those of a dropped slot move to the overflow slot.
+/// one overflow slot with every other such key. The overflow slot's line is never written as
+/// any one key's: [`Admitted::overflow`] gives its count for a line of its own. So at most
+/// `LOG_LIMIT_KEYS + 1` lines go out per [`BOUND_REFUSAL_LOG_SECS`], however many keys there
+/// are. Lines left out are never lost from the count: those of a dropped slot move to the
+/// overflow slot, whose count is given on the next call after its window, whatever the key.
 #[derive(Debug)]
 struct KeyedLogLimit<K>(std::sync::Mutex<KeyedSlots<K>>);
 
@@ -525,19 +527,39 @@ impl<K> Default for KeyedLogLimit<K> {
     }
 }
 
+/// What [`KeyedLogLimit::admit`] lets through.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Admitted {
+    /// The key's own line may be written, with the number of its lines left out before it.
+    own: Option<u64>,
+    /// An overflow line may be written, with the number of lines of keys without a slot of
+    /// their own (or of dropped slots) left out, this call's included when it had no slot.
+    /// It names no key.
+    overflow: Option<u64>,
+}
+
 impl<K: std::hash::Hash + Eq> KeyedLogLimit<K> {
-    /// [`LogLimit::admit`] for `key`; for a key past the cap, [`LogLimit::admit`] of the shared
-    /// overflow slot (the number is then that of every overflowing key's lines left out).
-    fn admit(&self, key: K, now: i64) -> Option<u64> {
+    /// [`LogLimit::admit`] for `key`; for a key past the cap, the shared overflow slot's.
+    fn admit(&self, key: K, now: i64) -> Admitted {
         let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let KeyedSlots { slots, overflow } = &mut *s;
+        let live =
+            |at: Option<i64>| at.is_some_and(|at| now >= at && now - at < BOUND_REFUSAL_LOG_SECS);
+        // A count the overflow slot holds goes out once its window has passed, whatever key
+        // the call is for.
+        let pending = |overflow: &mut (Option<i64>, u64)| {
+            (overflow.1 > 0 && !live(overflow.0))
+                .then(|| admit_slot(overflow, now))
+                .flatten()
+        };
         if let Some(slot) = slots.get_mut(&key) {
-            return admit_slot(slot, now);
+            let own = admit_slot(slot, now);
+            return Admitted {
+                own,
+                overflow: pending(overflow),
+            };
         }
         if slots.len() >= LOG_LIMIT_KEYS {
-            let live = |at: Option<i64>| {
-                at.is_some_and(|at| now >= at && now - at < BOUND_REFUSAL_LOG_SECS)
-            };
             slots.retain(|_, (at, left_out)| {
                 let keep = live(*at);
                 if !keep {
@@ -546,10 +568,22 @@ impl<K: std::hash::Hash + Eq> KeyedLogLimit<K> {
                 keep
             });
             if slots.len() >= LOG_LIMIT_KEYS {
-                return admit_slot(overflow, now);
+                // This call's line is one of the overflow's: counted in, never written as its.
+                overflow.1 += 1;
+                let out = (!live(overflow.0))
+                    .then(|| admit_slot(overflow, now))
+                    .flatten();
+                return Admitted {
+                    own: None,
+                    overflow: out,
+                };
             }
         }
-        admit_slot(slots.entry(key).or_default(), now)
+        let own = admit_slot(slots.entry(key).or_default(), now);
+        Admitted {
+            own,
+            overflow: pending(overflow),
+        }
     }
 }
 
@@ -1202,7 +1236,8 @@ impl Clients {
             Err(why) if !why.uncovered.is_empty() => {
                 for issuer in &why.uncovered {
                     let key = (c.id.clone(), issuer.clone());
-                    let Some(suppressed) = self.pki_logs.missing.admit(key, now.unix_timestamp())
+                    let Some(suppressed) =
+                        self.pki_admit(&self.pki_logs.missing, key, now, "crl_missing_issuer")
                     else {
                         continue;
                     };
@@ -1226,7 +1261,9 @@ impl Clients {
             }
             Err(why) if crate::client_crl::revocation_reason(why.reason) => {
                 let key = (c.id.clone(), why.reason);
-                if let Some(suppressed) = self.pki_logs.refused.admit(key, now.unix_timestamp()) {
+                if let Some(suppressed) =
+                    self.pki_admit(&self.pki_logs.refused, key, now, "crl_refusal")
+                {
                     tracing::info!(
                         reason = why.reason,
                         client = ?c.id,
@@ -1254,6 +1291,30 @@ impl Clients {
         }
     }
 
+    /// [`KeyedLogLimit::admit`] of `limit` for `key`: the number of the key's lines left out
+    /// when its own line may be written. An overflow line, when one is due, is written here,
+    /// naming no client: `what` says which lines it counts.
+    fn pki_admit<K: std::hash::Hash + Eq>(
+        &self,
+        limit: &KeyedLogLimit<K>,
+        key: K,
+        now: OffsetDateTime,
+        what: &'static str,
+    ) -> Option<u64> {
+        let a = limit.admit(key, now.unix_timestamp());
+        if let Some(left_out) = a.overflow {
+            tracing::warn!(
+                list = self.kind.section(),
+                lines = what,
+                overflow = true,
+                left_out,
+                "TLS client certificate log lines of other clients left out: more clients or \
+                 issuers than the log limit keeps apart"
+            );
+        }
+        a.own
+    }
+
     /// A certificate of entry `c` was accepted through `issuers`, intermediate CAs the client
     /// sent that have no CRL in the entry, under `tls_client_crl_missing = "allow"`: counted
     /// once in `client_certificate_crl_unchecked_total`, and logged at warning level for each
@@ -1274,7 +1335,9 @@ impl Clients {
         }
         for issuer in issuers {
             let key = (c.id.clone(), issuer.clone());
-            let Some(suppressed) = self.pki_logs.unchecked.admit(key, now.unix_timestamp()) else {
+            let Some(suppressed) =
+                self.pki_admit(&self.pki_logs.unchecked, key, now, "crl_unchecked_issuer")
+            else {
                 continue;
             };
             tracing::warn!(
@@ -3344,27 +3407,54 @@ mod tests {
     fn the_keyed_log_limit_stays_bounded_past_its_key_cap() {
         let limit = KeyedLogLimit::<usize>::default();
         let keys = LOG_LIMIT_KEYS + 1;
-        // Ten rounds over 257 keys in one window: one line per key that has a slot, and one
-        // shared line for the key past the cap.
-        let mut logged = 0;
+        let lines = |a: &Admitted| usize::from(a.own.is_some()) + usize::from(a.overflow.is_some());
+        // Ten rounds over 257 keys in one window: one own line per key that has a slot, and
+        // one overflow line, owned by no key, for the key past the cap.
+        let (mut own, mut over) = (0, Vec::new());
         for _ in 0..10 {
             for k in 0..keys {
-                logged += usize::from(limit.admit(k, 100).is_some());
+                let a = limit.admit(k, 100);
+                own += usize::from(a.own.is_some());
+                over.extend(a.overflow);
             }
         }
-        assert_eq!(logged, LOG_LIMIT_KEYS + 1);
-        // Many more keys, still in the window: only the overflow slot, already used.
+        assert_eq!(own, LOG_LIMIT_KEYS);
+        assert_eq!(over, [1], "the overflow line counts the call that made it");
+        assert!(
+            limit.admit(keys - 1, 100).own.is_none(),
+            "never an own line past the cap"
+        );
+        // Many more keys, still in the window: nothing more is written.
         for k in keys..keys * 10 {
-            assert_eq!(limit.admit(k, 105), None);
+            assert_eq!(limit.admit(k, 105), Admitted::default());
         }
-        // The next window: the old slots have run out and make room; what the overflow left
-        // out is counted on its next line, and nothing was cleared in between.
-        assert_eq!(limit.admit(0, 110), Some(9));
+        // The next window: key 0's own line with its 9, and on the same call, though key 0 has
+        // a slot, the overflow's count of the other lines (9 + 1 + 2313).
+        let a = limit.admit(0, 110);
+        assert_eq!(a.own, Some(9));
+        assert_eq!(a.overflow, Some(9 + 1 + (keys * 10 - keys) as u64));
         let mut logged = 0;
         for k in 1..keys * 10 {
-            logged += usize::from(limit.admit(k, 110).is_some());
+            logged += lines(&limit.admit(k, 110));
         }
-        assert!(logged <= LOG_LIMIT_KEYS, "{logged}");
+        assert!(logged <= LOG_LIMIT_KEYS + 1, "{logged}");
+    }
+
+    /// A count carried into the overflow slot from a dropped slot is given later, also when
+    /// the map has room again and no key overflows any more.
+    #[test]
+    fn a_carried_overflow_count_is_given_with_room_in_the_map() {
+        let limit = KeyedLogLimit::<usize>::default();
+        for k in 0..LOG_LIMIT_KEYS {
+            assert_eq!(limit.admit(k, 100).own, Some(0));
+            assert_eq!(limit.admit(k, 101).own, None);
+        }
+        // A new key after the window drops every slot (each had 1 left out) and takes one.
+        let a = limit.admit(LOG_LIMIT_KEYS, 120);
+        assert_eq!(a.own, Some(0));
+        assert_eq!(a.overflow, Some(LOG_LIMIT_KEYS as u64));
+        // Nothing is left to give.
+        assert_eq!(limit.admit(LOG_LIMIT_KEYS, 140).overflow, None);
     }
 
     #[test]
