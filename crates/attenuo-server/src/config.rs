@@ -3173,8 +3173,10 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_crl_stale: Option<ClientCrlRule>,
     /// With `tls_client_crl_paths`: what a CA in a certificate's path without a CRL does.
-    /// `"allow"` (the default): that CA's certificates are not checked for revocation.
-    /// `"refuse"`: the certificate is refused, so every CA below the trust anchor needs a CRL.
+    /// `"refuse"` (the default): the certificate is refused, so every CA that issued a
+    /// certificate of the path needs a CRL (an intermediate the client sends needs its CRL
+    /// listed and its certificate in `tls_client_crl_issuer_pem_path`). `"allow"`: that CA's
+    /// certificates are not checked for revocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_crl_missing: Option<ClientCrlRule>,
 }
