@@ -8,7 +8,10 @@
 //! accepted; a revoked intermediate CA; a CRL of another CA, which revokes nothing here; the
 //! startup refusals (another key, an unknown issuer, a stale CRL, a bad file, a scoped CRL, the
 //! limits, settings on a pinned entry); a CRL that goes stale at its `nextUpdate` without a
-//! reload, under both `tls_client_crl_stale` values; `tls_client_crl_missing`; a reload that
+//! reload, under both `tls_client_crl_stale` values; `tls_client_crl_missing` ("refuse" by
+//! default), with an intermediate the client sends and only the root's CRL, its warning and
+//! metric under "allow", and the intermediate's CRL listed without the intermediate in the
+//! issuer file; the CRL refusal log of client authentication, limited; a reload that
 //! revokes a certificate on a connection kept open, and the reloads that keep the CRLs in force
 //! (a bad CRL, an older one), and a CRL removed then restored older, which is not caught;
 //! intermediate CAs in the CA file, checked as intermediates are; two CAs with one name;
@@ -792,8 +795,8 @@ async fn others_work(h: &Harness, coder: &ClientCert, outsider: &ClientCert) {
 /// intermediate's CRL is ignored, its certificates are refused, and the root's and the other
 /// CA's keep working. The same when the intermediate's certificate in
 /// `tls_client_crl_issuer_pem_path` has expired (the client still sends a valid one with the
-/// same name and key): its certificates are refused as unknown, under the default
-/// `tls_client_crl_missing = "allow"`, until the current certificate is listed again.
+/// same name and key): its certificates are refused as unknown, whatever
+/// `tls_client_crl_missing` says, until the current certificate is listed again.
 #[tokio::test]
 async fn a_reload_with_a_revoked_or_expired_crl_signer_goes_on() {
     let now = OffsetDateTime::now_utc();
@@ -1095,11 +1098,11 @@ async fn allow_keeps_using_a_stale_crl() {
     let _ = attenuo_server::build(&setup.config(&lists)).unwrap();
 }
 
-/// `tls_client_crl_missing`: by default a CA with no CRL listed is not checked; with
-/// "refuse", a certificate below a CA without a CRL gets `client_certificate_revocation_unknown`,
-/// and the root's own certificates (whose CA has a CRL) are accepted.
+/// `tls_client_crl_missing`: by default ("refuse") a certificate below a CA without a CRL gets
+/// `client_certificate_revocation_unknown`, and the root's own certificates (whose CA has a
+/// CRL) are accepted; with "allow", a CA with no CRL listed is not checked.
 #[tokio::test]
-async fn a_missing_crl_is_allowed_by_default_and_refused_when_asked() {
+async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
     let pki = Pki::new(OffsetDateTime::now_utc());
     let mid_leaf = pki.leaf(&pki.mid, MID_REVOKED, "coder");
     let root_leaf = pki.leaf(&pki.root, ROOT_OK, "coder");
@@ -1108,25 +1111,28 @@ async fn a_missing_crl_is_allowed_by_default_and_refused_when_asked() {
         ..Rules::default()
     };
     let h = Harness::start(&pki.lists(only_root)).await;
-    // Not listed anywhere the server reads: accepted.
-    h.exchange(Via::Native(Some(&mid_leaf)), "coder")
-        .await
-        .ok("no CRL for the intermediate, allowed");
+    // tls_client_crl_missing unset: "refuse".
+    for fwd in [false, true] {
+        h.exchange(via(fwd, &mid_leaf), "coder")
+            .await
+            .refused(UNKNOWN, "no CRL for the intermediate, refused by default");
+        h.exchange(via(fwd, &root_leaf), "coder")
+            .await
+            .ok("the root has its CRL");
+    }
     let r = h
         .reload(&pki.lists(Rules {
-            missing: Some("refuse"),
+            missing: Some("allow"),
             ..only_root
         }))
         .await;
     r.ok("reload");
     assert_eq!(r.body["agents"]["changed"], json!(["coder", "reviewer"]));
+    // Not listed anywhere the server reads: accepted.
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
             .await
-            .refused(UNKNOWN, "no CRL for the intermediate, refused");
-        h.exchange(via(fwd, &root_leaf), "coder")
-            .await
-            .ok("the root has its CRL");
+            .ok("no CRL for the intermediate, allowed when asked");
     }
     h.stop().await;
 }
@@ -1680,13 +1686,16 @@ async fn under_refuse_an_intermediate_in_the_ca_file_needs_its_issuers_crl() {
 /// Two CAs with one name and different keys in the CA file, the real root's CRL only: a
 /// certificate is looked up in the CRL of the key that signed it. The other CA's certificate
 /// with a serial number the CRL lists is accepted while a missing CRL is allowed, and unknown
-/// under "refuse"; the root's is revoked.
+/// under "refuse" (the default); the root's is revoked.
 #[tokio::test]
 async fn two_cas_with_one_name_are_told_apart_by_key() {
     let pki = Pki::new(OffsetDateTime::now_utc());
     let twin = Ca::new("crl test root CA");
     let lists = pki.with_ca_file(
-        &pki.lists(Rules::default()),
+        &pki.lists(Rules {
+            missing: Some("allow"),
+            ..Rules::default()
+        }),
         "twins.pem",
         &[&pki.root, &twin],
     );
@@ -1702,10 +1711,7 @@ async fn two_cas_with_one_name_are_told_apart_by_key() {
             .ok("the other key's, listed in the root's CRL only");
     }
     let strict = pki.with_ca_file(
-        &pki.lists(Rules {
-            missing: Some("refuse"),
-            ..Rules::default()
-        }),
+        &pki.lists(Rules::default()),
         "twins.pem",
         &[&pki.root, &twin],
     );
@@ -1724,7 +1730,7 @@ async fn two_cas_with_one_name_are_told_apart_by_key() {
 /// The rule that a reload never puts an older CRL in force compares with the CRLs in force
 /// only: a reload that drops a CA's CRL, then one that lists an older CRL of it, are both
 /// accepted (ADR-0024 says so), and so is a restart with the older one. A CA without a CRL
-/// under `tls_client_crl_missing = "allow"` is named in a warning.
+/// is named in a warning (here under `tls_client_crl_missing = "allow"`).
 #[tokio::test]
 async fn a_crl_dropped_then_restored_older_is_not_caught() {
     capture_logs();
@@ -1752,6 +1758,7 @@ async fn a_crl_dropped_then_restored_older_is_not_caught() {
     // Dropped, then the older one restored: both accepted.
     let without = pki.lists(Rules {
         mid_crl: false,
+        missing: Some("allow"),
         ..Rules::default()
     });
     h.reload(&without)
@@ -1775,4 +1782,202 @@ async fn a_crl_dropped_then_restored_older_is_not_caught() {
     // A restart with the older CRL: nothing of the CRLs in force before is kept.
     let setup = Setup::new().await;
     let _ = attenuo_server::build(&setup.config(&lists)).unwrap();
+}
+
+// --- log volume and coverage -------------------------------------------------------------
+
+/// A revoked certificate repeating `POST /token` is refused each time, but the info line
+/// about the CRL refusal is logged at most once per 10 seconds for its entry and reason, over
+/// TLS on one connection and through the forwarding listener alike; the next line counts the
+/// refusals left out.
+#[tokio::test]
+async fn the_crl_refusal_log_of_client_authentication_is_limited() {
+    capture_logs();
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let h = Harness::start(&pki.lists(Rules::default())).await;
+    let revoked = pki.leaf(&pki.root, ROOT_REVOKED, "coder");
+    let x5t = revoked.x5t_s256();
+    let lines = || {
+        log_lines(&x5t)
+            .into_iter()
+            .filter(|l| l.contains(" INFO ") && l.contains("refused by its CRLs"))
+            .collect::<Vec<_>>()
+    };
+    let mut conn = h.connect(&revoked).await;
+    for _ in 0..50 {
+        let answer = h.exchange_on(&mut conn, "coder").await;
+        assert_eq!(status_code(&answer), (401, REVOKED));
+    }
+    for _ in 0..50 {
+        h.exchange(Via::Fwd(Some(&revoked)), "coder")
+            .await
+            .refused(REVOKED, "forwarded");
+    }
+    let seen = lines();
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert!(seen[0].contains("suppressed=0"), "{}", seen[0]);
+    assert!(
+        seen[0].contains("reason=\"certificate_revoked\""),
+        "{}",
+        seen[0]
+    );
+    h.clock.advance(std::time::Duration::from_secs(10));
+    h.exchange(Via::Native(Some(&revoked)), "coder")
+        .await
+        .refused(REVOKED, "10 seconds later");
+    let seen = lines();
+    assert_eq!(seen.len(), 2, "{seen:#?}");
+    assert!(seen[1].contains("suppressed=99"), "{}", seen[1]);
+    h.stop().await;
+}
+
+/// `builder`'s entry: the root CA, the root's CRL only (no issuer file), and `extra` lines.
+fn builder_lists(pki: &Pki, extra: &str) -> String {
+    format!(
+        "[[agents]]\nid = \"planner\"\nsecret_sha256 = \"{}\"\n\n\
+         [[agents]]\nid = \"builder\"\ntls_client_ca_pem_path = \"{}\"\n\
+         tls_client_auth_san_uri = \"{}\"\ntls_client_crl_paths = [\"{}\"]\n{extra}",
+        sha256_hex("planner-secret"),
+        pki.path("ca.pem").display(),
+        spiffe("builder"),
+        pki.path("root.crl").display(),
+    )
+}
+
+/// The value of the `list="agents"` series of `client_certificate_crl_unchecked_total`.
+fn unchecked_count(h: &Harness) -> u64 {
+    let text = h.state.metrics.render();
+    let line = "attenuo_client_certificate_crl_unchecked_total{list=\"agents\"} ";
+    text.lines()
+        .find_map(|l| l.strip_prefix(line))
+        .unwrap_or_else(|| panic!("no {line}in {text}"))
+        .parse()
+        .unwrap()
+}
+
+/// The common layout: the root in the CA file, the intermediate sent by the clients, and only
+/// the root's CRL listed. Under the default `tls_client_crl_missing = "refuse"` every
+/// certificate of the intermediate is refused as unknown, so a revoked one never passes
+/// unchecked; the root's own certificates still work. Under an explicit "allow", the revoked
+/// leaf is accepted, as documented, and each such acceptance is counted and logged as a
+/// warning naming the intermediate, at most once per 10 seconds. Listing the intermediate's
+/// CRL without the intermediate in `tls_client_crl_issuer_pem_path` refuses to start, and the
+/// message says what to add. With both, the leaves of the intermediate are checked.
+#[tokio::test]
+async fn an_intermediate_the_client_sends_is_never_silently_unchecked() {
+    capture_logs();
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let mid_revoked = pki.leaf(&pki.mid, MID_REVOKED, "builder");
+    let mid_ok = pki.leaf(&pki.mid, MID_OK, "builder");
+    let root_ok = pki.leaf(&pki.root, ROOT_OK, "builder");
+    assert_eq!(
+        mid_revoked.chain.len(),
+        1,
+        "the leaf is sent with the intermediate"
+    );
+    let h = Harness::start(&builder_lists(&pki, "")).await;
+    for fwd in [false, true] {
+        for leaf in [&mid_revoked, &mid_ok] {
+            h.exchange(via(fwd, leaf), "builder")
+                .await
+                .refused(UNKNOWN, "no CRL for the intermediate, refused by default");
+        }
+        h.exchange(via(fwd, &root_ok), "builder")
+            .await
+            .ok("the root's certificate, checked against its CRL");
+    }
+    assert_eq!(unchecked_count(&h), 0);
+
+    // An explicit "allow": accepted, counted, and warned about once per 10 seconds.
+    h.reload(&builder_lists(&pki, "tls_client_crl_missing = \"allow\"\n"))
+        .await
+        .ok("reload with allow");
+    let warnings = || {
+        log_lines("accepted with no revocation check")
+            .into_iter()
+            .filter(|l| l.contains(" WARN ") && l.contains("client=\"builder\""))
+            .collect::<Vec<_>>()
+    };
+    for fwd in [false, true] {
+        let a = h.exchange(via(fwd, &mid_revoked), "builder").await;
+        a.ok("listed in mid.crl, which the entry does not list: accepted under allow");
+    }
+    assert_eq!(unchecked_count(&h), 2);
+    let seen = warnings();
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert!(
+        seen[0].contains("issuer=CN=crl test intermediate CA"),
+        "{}",
+        seen[0]
+    );
+    assert!(
+        seen[0].contains("tls_client_crl_issuer_pem_path"),
+        "{}",
+        seen[0]
+    );
+    h.clock.advance(std::time::Duration::from_secs(10));
+    h.exchange(Via::Native(Some(&mid_ok)), "builder")
+        .await
+        .ok("10 seconds later");
+    assert_eq!(unchecked_count(&h), 3);
+    let seen = warnings();
+    assert_eq!(seen.len(), 2, "{seen:#?}");
+    assert!(seen[1].contains("suppressed=1"), "{}", seen[1]);
+    // The root's certificates go through no intermediate: not counted.
+    h.exchange(Via::Native(Some(&root_ok)), "builder")
+        .await
+        .ok("the root's certificate");
+    assert_eq!(unchecked_count(&h), 3);
+
+    // The intermediate's CRL listed, but not the intermediate: no start, and the message says
+    // what to add. Another setup, so that the running server's database does not get in the
+    // way.
+    let mid_crl = format!(
+        "[\"{}\", \"{}\"]",
+        pki.path("root.crl").display(),
+        pki.path("mid.crl").display()
+    );
+    let only_crl = builder_lists(&pki, "").replace(
+        &format!("[\"{}\"]", pki.path("root.crl").display()),
+        &mid_crl,
+    );
+    assert!(only_crl.contains("mid.crl"));
+    let e = Setup::new().await.refusal(&only_crl);
+    assert!(e.contains("[[agents]] `builder`"), "{e}");
+    assert!(e.contains("mid.crl"), "{e}");
+    assert!(e.contains("its issuer is not a CA certificate"), "{e}");
+    assert!(
+        e.contains("add that intermediate's certificate to tls_client_crl_issuer_pem_path"),
+        "{e}"
+    );
+    // The same as a reload: refused, and the lists in force stay.
+    let a = h.reload(&only_crl).await;
+    assert_eq!(a.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", a.body);
+
+    // Fully configured, under the default: the intermediate's leaves are checked.
+    let full = format!(
+        "{}tls_client_crl_issuer_pem_path = \"{}\"\n",
+        only_crl,
+        pki.path("mid.pem").display()
+    );
+    h.reload(&full)
+        .await
+        .ok("reload with the intermediate and its CRL");
+    for fwd in [false, true] {
+        h.exchange(via(fwd, &mid_ok), "builder")
+            .await
+            .ok("a good leaf of the intermediate");
+        h.exchange(via(fwd, &mid_revoked), "builder")
+            .await
+            .refused(REVOKED, "listed in mid.crl");
+        h.exchange(via(fwd, &root_ok), "builder")
+            .await
+            .ok("the root's certificate");
+    }
+    assert_eq!(
+        unchecked_count(&h),
+        3,
+        "nothing unchecked once both CRLs are listed"
+    );
+    h.stop().await;
 }

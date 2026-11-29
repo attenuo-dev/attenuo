@@ -313,6 +313,16 @@ pub(crate) struct Refused {
     pub(crate) names: Vec<String>,
 }
 
+/// What [`verify_accepted`] tells about an accepted certificate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Accepted {
+    /// Under `tls_client_crl_missing = "allow"`: the subject name, as text
+    /// ([`crate::client_crl::name_text`]), of an intermediate CA that the client sent in the
+    /// accepted path and that has no CRL in the entry, so the certificate it issued was not
+    /// checked for revocation. `None` otherwise.
+    pub(crate) unchecked: Option<Arc<str>>,
+}
+
 impl Refused {
     fn because(reason: &'static str) -> Self {
         Self {
@@ -385,8 +395,12 @@ impl Cached {
 }
 
 enum Answer {
-    /// A path checked at `from`, good until `until` (Unix seconds).
-    Accepted { from: i64, until: i64 },
+    /// A path checked at `from`, good until `until` (Unix seconds), and what was said of it.
+    Accepted {
+        from: i64,
+        until: i64,
+        accepted: Accepted,
+    },
     /// A refusal of the name.
     Refused(Refused),
 }
@@ -408,18 +422,22 @@ impl PerConnection {
         }
     }
 
-    fn cached(&self, pki: &Pki, now: i64) -> Option<Result<(), Refused>> {
+    fn cached(&self, pki: &Pki, now: i64) -> Option<Result<Accepted, Refused>> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let hit = cache.iter().find(|c| c.is_for(pki))?;
         match &hit.answer {
-            Answer::Accepted { from, until } => (*from <= now && now <= *until).then_some(Ok(())),
+            Answer::Accepted {
+                from,
+                until,
+                accepted,
+            } => (*from <= now && now <= *until).then(|| Ok(accepted.clone())),
             Answer::Refused(r) => Some(Err(r.clone())),
         }
     }
 
-    fn remember(&self, pki: &Pki, now: i64, outcome: &Result<(), Refused>) {
+    fn remember(&self, pki: &Pki, now: i64, outcome: &Result<Accepted, Refused>) {
         let answer = match outcome {
-            Ok(()) => {
+            Ok(accepted) => {
                 let crl_until = pki.crls.as_ref().and_then(|c| c.cache_until());
                 match (self.not_after, crl_until) {
                     (Some(until), crl) => {
@@ -427,7 +445,11 @@ impl PerConnection {
                         if now > until {
                             return;
                         }
-                        Answer::Accepted { from: now, until }
+                        Answer::Accepted {
+                            from: now,
+                            until,
+                            accepted: accepted.clone(),
+                        }
                     }
                     (None, _) => return,
                 }
@@ -600,6 +622,16 @@ pub(crate) fn verify(
     cert: &ClientCertificate,
     now: OffsetDateTime,
 ) -> Result<(), Refused> {
+    verify_accepted(pki, cert, now).map(|_| ())
+}
+
+/// [`verify`], with what it tells about an accepted certificate ([`Accepted`]), from the
+/// cache too.
+pub(crate) fn verify_accepted(
+    pki: &Pki,
+    cert: &ClientCertificate,
+    now: OffsetDateTime,
+) -> Result<Accepted, Refused> {
     let secs = now.unix_timestamp();
     tracing::trace!(
         x5t_s256 = %cert.x5t_s256(),
@@ -618,8 +650,12 @@ pub(crate) fn verify(
 /// The check rustls-webpki runs on each path it builds.
 type PathCheck<'c> = dyn Fn(&webpki::VerifiedPath<'_>) -> Result<(), webpki::Error> + 'c;
 
-/// [`verify`] without the cache.
-fn verify_now(pki: &Pki, cert: &ClientCertificate, now: OffsetDateTime) -> Result<(), Refused> {
+/// [`verify_accepted`] without the cache.
+fn verify_now(
+    pki: &Pki,
+    cert: &ClientCertificate,
+    now: OffsetDateTime,
+) -> Result<Accepted, Refused> {
     let Some(intermediates) = cert.intermediates() else {
         return Err(Refused::because("too_many_intermediates"));
     };
@@ -631,12 +667,22 @@ fn verify_now(pki: &Pki, cert: &ClientCertificate, now: OffsetDateTime) -> Resul
     // refusal makes it try the next path, so a certificate is refused for revocation only when
     // no path avoids it. The worst refusal seen is kept for the answer.
     let revocation: std::cell::Cell<Option<Status>> = std::cell::Cell::new(None);
+    // The path accepted last is the one rustls-webpki answers with.
+    let unchecked: std::cell::Cell<Option<Arc<str>>> = std::cell::Cell::new(None);
     let crl_check = |path: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
         let Some(crls) = &pki.crls else {
             return Ok(());
         };
-        match path_status(crls, path, now.unix_timestamp()) {
-            Status::Good => Ok(()),
+        let (status, sent_without_crl) = path_status(crls, path, now.unix_timestamp());
+        match status {
+            Status::Good => {
+                unchecked.set(
+                    sent_without_crl
+                        .filter(|_| crls.missing == crate::config::ClientCrlRule::Allow)
+                        .map(|subject| crate::client_crl::name_text(subject).into()),
+                );
+                Ok(())
+            }
             bad => {
                 revocation.set(Some(revocation.get().map_or(bad, |seen| seen.worst(bad))));
                 Err(if bad == Status::Revoked {
@@ -670,18 +716,27 @@ fn verify_now(pki: &Pki, cert: &ClientCertificate, now: OffsetDateTime) -> Resul
             None => Refused::because(path_error(&e)),
         });
     }
-    check_name(pki, cert, &ee)
+    check_name(pki, cert, &ee).map(|()| Accepted {
+        unchecked: unchecked.take(),
+    })
 }
 
 /// The CRL status of a verified path: each certificate below the trust anchor (the client's,
 /// then each intermediate) is looked up in the CRL of the CA that issued it in this path, by
 /// that CA's name and key ([`CrlSet::status`]); then the trust anchor itself, when it is not
 /// self-issued and the entry's files hold its issuer, as an intermediate is
-/// ([`CrlSet::anchor_status`], precomputed at load). The worst status of the path.
-fn path_status(crls: &CrlSet, path: &webpki::VerifiedPath<'_>, now: i64) -> Status {
+/// ([`CrlSet::anchor_status`], precomputed at load). The worst status of the path, and the
+/// subject name contents of the first intermediate of the path (one the client sent) that has
+/// no CRL in the entry, if any.
+fn path_status<'p>(
+    crls: &CrlSet,
+    path: &'p webpki::VerifiedPath<'_>,
+    now: i64,
+) -> (Status, Option<&'p [u8]>) {
     let mids: Vec<&webpki::Cert<'_>> = path.intermediate_certificates().collect();
     let anchor = path.anchor();
     let mut worst = Status::Good;
+    let mut sent_without_crl = None;
     let serials =
         std::iter::once(path.end_entity().serial()).chain(mids.iter().map(|c| c.serial()));
     for (i, serial) in serials.enumerate() {
@@ -689,8 +744,11 @@ fn path_status(crls: &CrlSet, path: &webpki::VerifiedPath<'_>, now: i64) -> Stat
             Some(issuer) => {
                 let spki = issuer.subject_public_key_info();
                 let Some((spki, _)) = expect(spki.as_ref(), SEQUENCE) else {
-                    return Status::Missing.worst(worst);
+                    return (Status::Missing.worst(worst), None);
                 };
+                if sent_without_crl.is_none() && !crls.has_crl(issuer.subject(), spki) {
+                    sent_without_crl = Some(issuer.subject());
+                }
                 crls.status(issuer.subject(), spki, serial, now)
             }
             None => crls.status(
@@ -702,11 +760,12 @@ fn path_status(crls: &CrlSet, path: &webpki::VerifiedPath<'_>, now: i64) -> Stat
         };
         worst = worst.worst(status);
     }
-    worst.worst(crls.anchor_status(
+    let worst = worst.worst(crls.anchor_status(
         anchor.subject.as_ref(),
         anchor.subject_public_key_info.as_ref(),
         now,
-    ))
+    ));
+    (worst, sent_without_crl)
 }
 
 /// The name check of [`verify`], once the path is accepted.
@@ -1952,7 +2011,11 @@ mod tests {
             paths: crls,
             issuers: None,
             stale: None,
-            missing: strict.then_some(crate::config::ClientCrlRule::Refuse),
+            missing: Some(if strict {
+                crate::config::ClientCrlRule::Refuse
+            } else {
+                crate::config::ClientCrlRule::Allow
+            }),
         };
         let set =
             crate::client_crl::load(&s, ca, &mut crate::client_crl::Loading::new(at(CRL_NOW)))
@@ -2182,7 +2245,11 @@ mod tests {
             paths: crls,
             issuers,
             stale: None,
-            missing: strict.then_some(crate::config::ClientCrlRule::Refuse),
+            missing: Some(if strict {
+                crate::config::ClientCrlRule::Refuse
+            } else {
+                crate::config::ClientCrlRule::Allow
+            }),
         };
         let set =
             crate::client_crl::load(&s, ca, &mut crate::client_crl::Loading::new(at(CRL_NOW)))

@@ -447,6 +447,19 @@ pub struct Clients {
     has_crls: bool,
     /// The log of [`Clients::bound_certificate_refusal`].
     refusal_log: Arc<LogLimit>,
+    /// The logs of [`Clients::authenticate_pki`].
+    pki_logs: Arc<PkiLogs>,
+    /// Where [`Clients::authenticate_pki`] counts; `None` in tests that build a list alone.
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
+/// The limited logs of [`Clients::authenticate_pki`], each at most one line per
+/// [`BOUND_REFUSAL_LOG_SECS`] and key: a CRL refusal by entry id and reason, and a path
+/// through an intermediate without a CRL by entry id and the intermediate's subject.
+#[derive(Debug, Default)]
+struct PkiLogs {
+    refused: KeyedLogLimit<(String, &'static str)>,
+    unchecked: KeyedLogLimit<(String, Arc<str>)>,
 }
 
 /// How often, at most, [`Clients::bound_certificate_refusal`] logs a refusal, in seconds.
@@ -461,18 +474,51 @@ impl LogLimit {
     /// Whether a line may be logged at `now` (Unix seconds): with the number left out before
     /// it, or `None` when this one is left out.
     fn admit(&self, now: i64) -> Option<u64> {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match last.0 {
-            Some(at) if now >= at && now - at < BOUND_REFUSAL_LOG_SECS => {
-                last.1 += 1;
-                None
-            }
-            _ => {
-                let left_out = last.1;
-                *last = (Some(now), 0);
-                Some(left_out)
-            }
+        admit_slot(
+            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            now,
+        )
+    }
+}
+
+/// [`LogLimit::admit`] on one slot: the second of the last line, and how many were left out
+/// since.
+fn admit_slot(last: &mut (Option<i64>, u64), now: i64) -> Option<u64> {
+    match last.0 {
+        Some(at) if now >= at && now - at < BOUND_REFUSAL_LOG_SECS => {
+            last.1 += 1;
+            None
         }
+        _ => {
+            let left_out = last.1;
+            *last = (Some(now), 0);
+            Some(left_out)
+        }
+    }
+}
+
+/// Most keys a [`KeyedLogLimit`] holds. A new key past that starts it again empty, so the
+/// map stays small and a key is logged at least once per [`BOUND_REFUSAL_LOG_SECS`].
+const LOG_LIMIT_KEYS: usize = 256;
+
+/// A [`LogLimit`] per key.
+#[derive(Debug)]
+struct KeyedLogLimit<K>(std::sync::Mutex<HashMap<K, (Option<i64>, u64)>>);
+
+impl<K> Default for KeyedLogLimit<K> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: std::hash::Hash + Eq> KeyedLogLimit<K> {
+    /// [`LogLimit::admit`] for `key`.
+    fn admit(&self, key: K, now: i64) -> Option<u64> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots.len() >= LOG_LIMIT_KEYS && !slots.contains_key(&key) {
+            slots.clear();
+        }
+        admit_slot(slots.entry(key).or_default(), now)
     }
 }
 
@@ -678,6 +724,8 @@ impl Clients {
             pki_names,
             has_crls,
             refusal_log: Arc::default(),
+            pki_logs: Arc::default(),
+            metrics: None,
         })
     }
 
@@ -1081,7 +1129,7 @@ impl Clients {
         cert: &ClientCertificate,
         now: OffsetDateTime,
     ) -> Result<Authenticated, ApiError> {
-        let outcome = crate::client_pki::verify(pki, cert, now).and_then(|()| {
+        let outcome = crate::client_pki::verify_accepted(pki, cert, now).and_then(|accepted| {
             let names = crate::client_pki::names(cert);
             let keys = names
                 .uris
@@ -1098,27 +1146,38 @@ impl Clients {
                     }
                 }
             }
-            Ok(())
+            Ok(accepted)
         });
         match outcome {
-            Ok(()) => Ok(Authenticated {
-                id: c.id.clone(),
-                method: ClientMethod::Tls,
-                replay: None,
-                client_cert: Some(cert.clone()),
-            }),
+            Ok(accepted) => {
+                if let Some(issuer) = accepted.unchecked {
+                    self.note_unchecked(c, cert, issuer, now);
+                }
+                Ok(Authenticated {
+                    id: c.id.clone(),
+                    method: ClientMethod::Tls,
+                    replay: None,
+                    client_cert: Some(cert.clone()),
+                })
+            }
             // Told apart only for a certificate whose path and name are this entry's
             // (`crate::client_pki::verify`): the caller holds the key of this client's
             // certificate, so the answer tells it nothing about other clients.
+            // At most one line per entry and reason per BOUND_REFUSAL_LOG_SECS: a client can
+            // repeat a refused request at will.
             Err(why) if crate::client_crl::revocation_reason(why.reason) => {
-                tracing::info!(
-                    reason = why.reason,
-                    client = ?c.id,
-                    list = self.kind.section(),
-                    x5t_s256 = %cert.x5t_s256(),
-                    source = cert.source().as_str(),
-                    "TLS client certificate refused by its CRLs"
-                );
+                let key = (c.id.clone(), why.reason);
+                if let Some(suppressed) = self.pki_logs.refused.admit(key, now.unix_timestamp()) {
+                    tracing::info!(
+                        reason = why.reason,
+                        client = ?c.id,
+                        list = self.kind.section(),
+                        x5t_s256 = %cert.x5t_s256(),
+                        source = cert.source().as_str(),
+                        suppressed,
+                        "TLS client certificate refused by its CRLs"
+                    );
+                }
                 Err(crl_refusal(why.reason))
             }
             Err(why) => {
@@ -1133,6 +1192,36 @@ impl Clients {
                 );
                 Err(invalid_client("client_authentication_failed", CERT_REFUSED))
             }
+        }
+    }
+
+    /// A certificate of entry `c` was accepted through `issuer`, an intermediate CA the client
+    /// sent that has no CRL in the entry, under `tls_client_crl_missing = "allow"`: counted in
+    /// `client_certificate_crl_unchecked_total`, and logged at warning level at most once per
+    /// [`BOUND_REFUSAL_LOG_SECS`] for the entry and the issuer.
+    fn note_unchecked(
+        &self,
+        c: &Client,
+        cert: &ClientCertificate,
+        issuer: Arc<str>,
+        now: OffsetDateTime,
+    ) {
+        if let Some(m) = &self.metrics {
+            m.client_certificate_crl_unchecked(self.kind == ClientKind::Pep);
+        }
+        let key = (c.id.clone(), issuer.clone());
+        if let Some(suppressed) = self.pki_logs.unchecked.admit(key, now.unix_timestamp()) {
+            tracing::warn!(
+                client = ?c.id,
+                list = self.kind.section(),
+                issuer = %issuer,
+                source = cert.source().as_str(),
+                suppressed,
+                "TLS client certificate accepted with no revocation check: the intermediate CA \
+                 the client sent has no CRL in tls_client_crl_paths, and tls_client_crl_missing \
+                 = \"allow\", so certificates of that issuer are not checked for revocation. \
+                 List its CRL and add its certificate to tls_client_crl_issuer_pem_path"
+            );
         }
     }
 
@@ -1611,7 +1700,22 @@ pub(crate) struct ClientRules {
     /// certificates) or `[server.forwarded_client_cert]` (a proxy forwards them), so
     /// `tls_client_cert_sha256` and `tls_client_ca_pem_path` can be used.
     client_certificates: bool,
+    /// Where the lists [`check`](Self::check) builds count.
+    metrics: CountInto,
 }
+
+/// The metrics a list counts into ([`ClientRules::with_metrics`]). Not a rule: two are
+/// always equal, so a reload's comparison of rules ignores it.
+#[derive(Debug, Clone, Default)]
+struct CountInto(Option<Arc<crate::metrics::Metrics>>);
+
+impl PartialEq for CountInto {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CountInto {}
 
 /// An id as it is written into a warning or a refusal: escaped, so that one with a newline or
 /// another control character cannot forge a log line.
@@ -1643,7 +1747,14 @@ impl ClientRules {
                 .collect(),
             allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             client_certificates: config.server.takes_client_certificates(),
+            metrics: CountInto::default(),
         }
+    }
+
+    /// These rules, with the lists [`check`](Self::check) builds counting into `metrics`.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = CountInto(Some(metrics));
+        self
     }
 
     /// Check `agents` and `peps` as startup does and build them: the reserved id
@@ -1670,14 +1781,14 @@ impl ClientRules {
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);
-        let agent_list = Clients::from_config(
+        let mut agent_list = Clients::from_config(
             ClientKind::Agent,
             agents,
             self.policy.clone(),
             &mut ca_files,
             &mut crls,
         )?;
-        let pep_list = Clients::from_config(
+        let mut pep_list = Clients::from_config(
             ClientKind::Pep,
             peps,
             self.policy.clone(),
@@ -1685,6 +1796,8 @@ impl ClientRules {
             &mut crls,
         )?;
         drop(crls);
+        agent_list.metrics.clone_from(&self.metrics.0);
+        pep_list.metrics.clone_from(&self.metrics.0);
         crate::client_crl::check_consistent(agent_list.crl_sets().chain(pep_list.crl_sets()))
             .map_err(|e| anyhow::anyhow!("[[agents]] and [[peps]]: {e}"))?;
         if !self.client_certificates {
