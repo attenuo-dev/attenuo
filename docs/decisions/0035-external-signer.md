@@ -1,0 +1,230 @@
+---
+status: proposed
+date: 2026-11-29
+decision-makers: []
+consulted: []
+informed: []
+---
+
+# ADR-0035. The issuer key can be held by an external signer: Vault Transit first, asked for every signature
+
+## Context and Problem Statement
+
+The issuer's Ed25519 key lives in a PEM file (`[issuer] private_key_pem_path`) and, once read, in the server's memory. Whoever can read that file, a backup of it, or the process memory can mint any token for any user and sign audit checkpoints over a rewritten log, offline, for as long as the key is trusted. Security teams that adopt attenuo want that key in a KMS or an HSM, so that the private key never exists on the attenuo host, access to it is granted and revoked centrally, and every use of it is logged by the key service. Without that, attenuo is refused in places that already hold every other signing key that way.
+
+How should the issuer's signing be made pluggable, which external backend comes first, and what happens to latency and availability once a signature needs a network call?
+
+### What the issuer key signs today
+
+Read from the code (`attenuo-token`, `attenuo-audit`, `attenuo-server`) before this change:
+
+| What | Where | How often | Context |
+| --- | --- | --- | --- |
+| Access token JWS (`alg` EdDSA) | `Issuer::mint` (`jsonwebtoken::encode`) | Every root mint and every exchange | Sync, on a blocking thread (`AppState::blocking`) |
+| Originating-user signature `ou_sig` | `Issuer::issue_root_with` (detached) | Every root mint (exchanges copy it) | Same |
+| Approval token JWS | `Issuer::issue_approval` | Each time a granted approval is shown (`GET /approvals/{id}` and the decision answers) | Same |
+| Audit checkpoint | `Checkpoint::sign` via `DetachedSigner` | Every `[audit] checkpoint_every` entries (default 1000), every `checkpoint_interval_seconds`, `GET /admin/audit/checkpoint` on a new head | Sync, inside the audit writer's SQLite transaction, under its lock |
+| Prune anchor (and the two checkpoints of a prune) | `Anchor::sign` | Each prune | Same |
+| DPoP nonce key and subject digest key | `Dpop::with_nonce`, `SubjectDigest::derive` | Once at start, from the private key PEM bytes | Startup |
+
+Two things follow. Audit records are not signed one by one: the hash chain links them and a checkpoint signs the head, so a tool call does not sign anything unless its record lands on a checkpoint boundary. And the signing calls are synchronous but already run off the async workers (token routes, approval routes and audit appends go through `AppState::blocking`), so a blocking network call fits where they are.
+
+Verification never needs the private key: the server, the SDKs (`sdk/python`, `sdk/typescript`) and `attenuo audit verify` check Ed25519 signatures against the JWKS (`/.well-known/jwks.json`), whose `kid` is the first 16 bytes of the SHA-256 of the key's SubjectPublicKeyInfo, base64url. `POST /admin/keys/reload` swaps the signing key and the verifying set in one snapshot and refuses to drop the current key or a key that signed the audit log.
+
+## Decision Drivers
+
+- The private key never exists on the attenuo host when an external signer is configured.
+- With no external signer configured, behaviour is byte for byte what it was: the same tokens, checkpoints, nonces and digests from the same key file, the same errors.
+- Fail closed: no token is issued, and no decision is recorded past the signed checkpoint bound, without a signature that verifies.
+- Every signature an external backend returns is checked against the key's known public key before it is used.
+- No change for verifiers if at all possible: the token format, the JWKS, the SDKs and the audit verifier stay as they are.
+- No heavy SDK dependency tree. The workspace already has `reqwest` (rustls), `ring` and `tokio`.
+- Testable in CI without a cloud account, over real HTTP against a fake in the test tree.
+- Follow the repo's secret handling ([ADR-0030](0030-upstream-credentials.md)): no secret in the config file, `*_env` names a variable, `*_path` names a file with the TLS key file rule.
+- A reviewable change: the abstraction and one backend, with an honest list of the rest.
+
+## Considered Options
+
+How signing is split between the host and the external key:
+
+- A. Ask the external signer for every signature (tokens, `ou_sig`, approval tokens, checkpoints, anchors).
+- B. A subordinate key in memory, certified by the external key, signs everything; the external key signs only the certificates.
+- C. Sign only audit checkpoints externally; tokens keep the file key.
+
+Which backend first:
+
+- HashiCorp Vault Transit.
+- AWS KMS.
+- Google Cloud KMS.
+- Azure Key Vault.
+- PKCS#11 (an HSM through its vendor library).
+
+## Decision Outcome
+
+Chosen: option A with **HashiCorp Vault Transit** as the first backend, behind a signer trait in `attenuo-token` shaped so that a cloud KMS can follow.
+
+### Why A
+
+- It is the only option that keeps the private key off the host entirely. Option B puts a usable signing key back in process memory: a memory dump gives an attacker a key that signs offline, with no KMS log, until its certificate runs out. That is the exact thing the security teams want gone. Option C leaves the token key, the most valuable one, on the host.
+- Nothing changes for verifiers. The external key is an Ed25519 key, the JWS is the same bytes a file key holding the same private key would make (Ed25519 is deterministic, and the issuer puts the JWS together the way `jsonwebtoken` does; a unit test checks the two are equal), and the `kid` is computed from the public key as before. The SDKs and `audit verify` are untouched. Option B needs a certificate format, a new `kid` scheme or a chain in every token, and changes in both SDKs and the audit verifier.
+- Revocation is immediate: once Vault refuses the token, no new signature exists. With B, the subordinate key keeps signing until it expires.
+- Every signature is a Vault request, so Vault's audit device has one entry per token minted and per checkpoint. An operator can reconcile the two after an incident.
+- The cost is small where it lands. A tool call signs nothing (audit records are hash-chained, not signed one by one). A root mint signs twice (`ou_sig` and the JWS), an exchange once, a checkpoint once per `checkpoint_every` entries. Verification stays local and free.
+
+The cost of A is latency and availability on the mint path, handled below. Option B stays a possible follow-up for a deployment whose mint rate a network signature cannot carry, with its trade-off stated.
+
+### Why Vault Transit first
+
+| Backend | Ed25519 | API from the workspace | Fake for CI | Verdict |
+| --- | --- | --- | --- | --- |
+| Vault Transit | Yes, key type `ed25519`, pure Ed25519 over the input (from memory, see below) | Two JSON calls over HTTPS with a header token: `reqwest` is enough | Easy: two routes | First |
+| Google Cloud KMS | Probably yes (`EC_SIGN_ED25519`); not verified | JSON over HTTPS, but an OAuth2 access token is needed (metadata server or a service account JWT) | Moderate | Next; the trait fits |
+| AWS KMS | Ed25519 keys were probably added in late 2025 (`ECC_NIST_EDWARDS25519`, `ED25519_SHA_512`); not verified. RAW messages are limited to 4096 bytes, and a token's signing input can be longer (a deep chain), which would need the pre-hashed variant that pure Ed25519 verifiers do not accept | JSON with SigV4 request signing, doable by hand with `ring` HMAC, no SDK | Moderate | After the limit is checked |
+| Azure Key Vault | No Ed25519, from memory (EC P-256, P-384, P-521, P-256K, RSA) | JSON over HTTPS with Entra ID tokens | Moderate | Needs ES256 end to end (below) |
+| PKCS#11 | `CKM_EDDSA` in PKCS#11 3.0, HSM support varies | A C library through FFI: new dependency and `unsafe` | Needs SoftHSM in CI | Later |
+
+Vault Transit supports Ed25519, which keeps the token format, JWKS and every verifier as they are. Its API is two small JSON calls that the existing `reqwest` client makes; no SDK is added. It is widely deployed on premises, where the HSM question is often answered by Vault itself (Vault Enterprise can seal with an HSM and offers managed keys). And the fake is two routes over real HTTP.
+
+A backend that needs ES256 (P-256) is not a small step. The token `alg`, the JWKS key type, `ou_sig`, the checkpoint and anchor signatures, the verifiers in both SDKs and the audit verifier would all have to take a second algorithm. That is a follow-up of its own; this change does not start it, and a non-Ed25519 Vault key refuses to start.
+
+### The abstraction
+
+In `attenuo-token` (`src/signer.rs`):
+
+```rust
+pub trait ExternalSigner: Send + Sync {
+    fn backend(&self) -> &'static str;          // "vault"
+    fn public_key(&self) -> [u8; 32];            // raw Ed25519 key of the signing version
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError>;
+}
+```
+
+`SignerError` carries a fixed `kind` (`unavailable`, `timeout`, `denied`, `bad_response`, `bad_signature`) and a detail that never holds a credential. `Issuer::with_external_signer(config, signer)` builds an issuer whose key is `IssuerKey::External`; `Issuer::from_pem` and `Issuer::generate` build `IssuerKey::File` as before. Every signature of an external key goes through one function that checks it against the public key with `ring` before returning it, so a backend that returns a wrong signature (another key, a flipped bit, a wrong length) yields `TokenError::Signer`, never a token. A file key takes exactly the code path it took before, through `jsonwebtoken::encode` and the in-memory key.
+
+The trait is synchronous. Minting and audit appends already run on blocking threads, and a synchronous trait keeps `Issuer`, `DetachedSigner` and the audit log's API as they are, apart from `DetachedSigner::sign`, which now returns a `Result` (a file key never fails). The Vault backend runs its HTTP calls on a thread of its own with its own single-thread tokio runtime, and `sign` waits for the answer with a bound, so it works from a blocking thread, from startup and, through `block_in_place`, from a multi-thread runtime worker. A GCP or AWS backend implements the same three methods.
+
+Errors: `TokenError::Signer` and `AuditError::Signer` are new. The server answers both with `503 temporarily_unavailable`, `code` `signer_unavailable`, and logs the kind and detail.
+
+### The Vault backend
+
+Configuration, `[issuer.vault]`, exclusive with `private_key_pem_path` (both refuse to start):
+
+```toml
+[issuer.vault]
+address = "https://vault.internal.example:8200"   # http:// only to loopback
+mount = "transit"                                 # default
+key = "attenuo-issuer"
+# key_version = 3                                 # default: latest at start and reload
+# namespace = "team-a"                            # X-Vault-Namespace
+token_path = "/vault/secrets/token"               # or token_env = "VAULT_TOKEN"
+# ca_pem_path = "/etc/attenuo/vault-ca.pem"
+timeout_ms = 1000                                 # default
+max_attempts = 2                                  # default
+```
+
+At start (`vault_signer::connect`): check the section, read the token, build the client, read the key (`GET /v1/<mount>/keys/<key>`), refuse a key that is not `ed25519`, is derived, or lacks the version asked for, then run the self-test (below). Each signature is `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": <n>}`. The version is always sent, so a rotation in Vault never changes the signing key behind the server's back; the answer must be `vault:v<n>:<base64>` for that same `n`, and its 64 bytes must verify under version `n`'s public key, checked by the backend and again by the issuer.
+
+**Authentication: a token, from a file or a variable.** The minimum that is honest and secure is a Vault token that attenuo reads and never writes: `token_path` (the sink file of a Vault Agent that logs in with Kubernetes, AppRole or any other method and renews the token) or `token_env`. Exactly one, never in the file, with the ADR-0030 rules: `token_env` must look like a variable name and is never printed (`Debug` says `[redacted]`, the serialized config holds a digest), `token_path` must not be open to others. When Vault refuses the token (`401`, `403`), a token file is read again and the request is sent once more, so a token the agent replaced works without a restart. Native Kubernetes and AppRole login, with renewal, are follow-ups: they add a login flow, lease handling and a second secret to protect, and Vault Agent already does all of it well. The token's policy needs only `read` on `<mount>/keys/<key>` and `update` on `<mount>/sign/<key>`.
+
+**TLS.** `https://` is required, except `http://` to a loopback host (a Vault Agent listener on the same host). With `ca_pem_path` the client trusts only those CAs for Vault, not the built-in web PKI roots: for the service that holds the signing key, a public CA should not be able to stand in. Redirects are never followed, and a loopback Vault is never reached through a forward proxy.
+
+**Key versions, `kid`s and rotation.** The `kid` of a version is the existing `kid` of its public key, so a Vault version is an ordinary entry in the JWKS. The signing version is `key_version` when set, else the key's `latest_version`. Every version Vault lists is a verifying key, after the signing one, followed by `previous_key_paths`. Rotation is `vault write -f transit/keys/<key>/rotate` followed by `POST /admin/keys/reload`: the reload connects again (a new token file or CA is picked up), reads the versions, runs the self-test and swaps the keys in one snapshot, with the existing refusals (`keys_reload_drops_current`, `keys_reload_drops_audit_key`). A version is retired by trimming it in Vault and reloading. A reload that cannot use Vault is refused `422 keys_signer_failed` and changes nothing. Moving from a key file to Vault is: drop `private_key_pem_path`, add `[issuer.vault]`, list the old key file in `previous_key_paths`, reload or restart.
+
+**DPoP nonces and subject digests.** Both were keyed by the bytes of the private key PEM, which an external key does not have. For an external key the issuer signs a fixed message under the reserved context `attenuo-signer-secret-v1` once at start, and that 64-byte signature is the secret material in place of the PEM. It is the same on every replica and restart (Ed25519 is deterministic; the self-test checks that), it is never published, and only whoever can ask Vault to sign can compute it. A file key keeps using its PEM, so its nonces and digests are unchanged. The contexts that start with `attenuo-signer-` are reserved: `DetachedSigner::sign` refuses them as it refuses `attenuo-ou-`, so no other caller of the key can produce this signature. Vault's audit device HMACs response fields by default; an operator must not list `signature` in the mount's `audit_non_hmac_response_keys`, or this secret would be in the audit log in clear.
+
+### Latency, availability and failing closed
+
+**Where the time goes.** A root mint waits for two Vault round trips, an exchange for one, a granted approval's answer for one, an audit checkpoint for one. On a LAN a Transit signature should take a few milliseconds. That has not been measured, and a benchmark against a real Vault is a follow-up. A checkpoint is signed inside the audit writer's transaction, so every `checkpoint_every` entries the writer holds its lock for one Vault round trip and other appends wait that long.
+
+**Timeouts and retries.** Each request has `timeout_ms` (default 1000, connection included). A signature is asked up to `max_attempts` times (default 2) when Vault cannot be reached, times out, or answers `429` or `5xx`. A signature is idempotent (deterministic, no side effect in Vault but its audit entry), so retrying is safe. A `4xx` is not retried, a signature that does not verify is never retried, and a refused token gets one more try only after a token file changed. The worst case for one signature is about `max_attempts × (timeout_ms + 1 s)`; the second is a backstop on the wait for the signer thread.
+
+**What fails, exactly.**
+
+- Startup: Vault unreachable, the token refused, the key wrong, or the self-test failing stops the server with a message that says which, never the token.
+- A token request (`POST /token`, IdP intake, `POST /admin/root-token`) whose signature cannot be had answers `503 signer_unavailable`. No token is issued; nothing is half issued (the signature comes before the token exists).
+- An approval whose token cannot be signed is shown without `approval_token`, and the failure is logged. That was already the behaviour for a signing error; the call it approves cannot be made without the token, so this fails closed too.
+- An audit append whose batch reaches a checkpoint fails whole and rolls back, so the decisions in it are refused (`audit_error`, the existing fail-closed reason). Appends that do not reach a boundary are written. So while Vault is down, tool calls with valid tokens go on (verification is local) until the log is at the boundary, and then every decision is refused until Vault answers again. The log never holds more than `checkpoint_every` entries past its last signed checkpoint, the bound it has today. `GET /admin/audit/checkpoint` answers `503 signer_unavailable`. The timer behind `checkpoint_interval_seconds` logs the failure and tries again at its next tick.
+- In-flight requests when Vault goes down: a request waiting on a signature gets its answer within the bound above, as a `503` or `audit_error`. Requests already answered and tokens already issued are unaffected; tokens stay valid until they expire, since verification needs only the public key.
+- A keys reload while Vault is down is refused and keeps the keys in force.
+
+**Startup self-test.** The issuer signs `attenuo-signer-self-test-v1` (framed with the `kid`) twice, checks both signatures against the public key, and checks they are equal. That catches a wrong key, a wrong encoding, a non-pure Ed25519 variant and a backend that does not sign deterministically (which would break nonces across replicas), before the server serves anything.
+
+**Metrics.** `signer_requests_total{result}` with `ok`, `unavailable`, `timeout`, `denied`, `bad_response`, `bad_signature`, and `signer_request_duration_seconds` (retries included). Both are written at zero with a key file. Alert on any result but `ok`, and on the duration.
+
+### Threat model
+
+What this protects:
+
+- The private key cannot be copied from the attenuo host: not from disk, a backup, a container image, the config, a core dump or the process memory. A stolen disk or backup yields no signing key.
+- Access is revocable and central: revoking the Vault token or its policy ends the host's ability to sign at once, and no signature made after that exists.
+- Every use is logged at Vault: one audit entry per token minted and per checkpoint, with the token's accessor and the time, which can be reconciled with attenuo's own log.
+- A Vault that answers with a wrong signature (or a network path that changes one) cannot make attenuo issue or store it: every signature is checked against the version's public key first.
+
+What it does not protect:
+
+- A compromised attenuo host, or anyone who holds the Vault token, can ask Vault to sign anything while the token works: mint tokens for any user, sign approval tokens, sign checkpoints over a rewritten log. The protection is that this stops when the token is revoked and that each signature is in Vault's log, not that it cannot happen. Tokens minted meanwhile stay valid until they expire unless their leases are revoked.
+- The Vault token (in the file or variable, and in memory), the DPoP nonce key and the subject digest key (in memory) are still on the host.
+- The public keys come from Vault at start and at each reload. Whoever can rotate or replace the Transit key in Vault (Vault write access to `<mount>/keys/<key>`) can put a key of their choosing in the JWKS at the next reload. Pinning the expected `kid`s in the config is a follow-up.
+- Vault becomes part of the trusted base and of availability: Vault down means no new tokens, and decisions refused once the log reaches a checkpoint boundary.
+
+## Consequences
+
+- Good, because the issuer key can live in Vault with no change to tokens, the JWKS, the SDKs or the audit verifier, and the file key path is unchanged byte for byte.
+- Good, because every external signature is verified before use, by the backend and again by the issuer, and the self-test catches a wrong key or encoding at start.
+- Good, because the trait is three methods, and a GCP or AWS backend is a new module behind it.
+- Bad, because a root mint waits for two Vault round trips and an exchange for one, and a checkpoint holds the audit writer's lock for one.
+- Bad, because Vault becomes a dependency of availability for minting, and of the audit log at checkpoint boundaries.
+- Neutral, because `DetachedSigner::sign` now returns a `Result` and `TokenError` and `AuditError` have a new variant (`Signer`), which breaks code that matches them exhaustively.
+
+### Confirmation
+
+- `attenuo-token` unit tests: an external JWS is byte for byte the `jsonwebtoken` JWS of the same key; external tokens verify under the file key and exchange; another key's signature, a flipped bit, a short signature or a failing signer mint nothing; the self-test and the secret material; reserved contexts panic.
+- `attenuo-audit`: with an external signer that is down or answers with another key's signature, an append that reaches a checkpoint fails and writes nothing, appends before the boundary are written, and the log recovers and verifies when the signer does.
+- `attenuo-server` `tests/vault_signer.rs`, against `tests/fake_vault` over real HTTP and HTTPS (keys and tokens made at run time): signing of tokens and checkpoints with JWKS and checkpoint verification; Vault down and `503`; recovery; a slow Vault timing out within the bound; wrong signatures (another key, a flipped bit, another version) refused and counted; one retry; a refused token read again from its file; rotation and reload, a reload with Vault down refused, pinning back a version; a key file retired for Vault; HTTPS with a private CA, and no start without it; startup refusals (wrong token, both key sources, unknown version, non-Ed25519 key, failing self-test, unknown mount, nothing listening, a token file open to others, cleartext off loopback).
+- The existing tests pass unchanged, apart from one `.unwrap()` on `DetachedSigner::sign`, the new variant in the audit error classification test, and `[issuer.vault]` in the reference config; the guards for error codes, metrics and config keys cover the new ones.
+
+## Pros and Cons of the Options
+
+### A. Every signature from the external signer
+
+- Good, because the key never exists on the host, revocation is immediate, every use is logged, and verifiers do not change.
+- Bad, because each mint and checkpoint waits for the network, and an outage stops minting.
+
+### B. A subordinate key certified by the external key
+
+- Good, because signing stays local and fast, and the external key is needed only every few hours.
+- Bad, because a usable signing key is in process memory again, signs offline until its certificate expires, and leaves no trace at the KMS.
+- Bad, because verifiers must learn and check a certificate: a token or JWKS format change in the server, both SDKs and the audit verifier.
+
+### C. Only checkpoints signed externally
+
+- Good, because the hot paths do not change.
+- Bad, because the token key, the one that mints access for any user, stays on the host. It does not meet the goal.
+
+## More Information
+
+### Not done here (follow-ups)
+
+1. Native Vault auth (Kubernetes, AppRole) with token renewal, for deployments without Vault Agent.
+2. A Google Cloud KMS backend (Ed25519), then AWS KMS once its Ed25519 support and the 4096-byte RAW limit are checked against the token sizes attenuo can produce.
+3. ES256 (P-256) end to end, for Azure Key Vault and HSMs without EdDSA: token `alg`, JWKS EC keys, `ou_sig`, checkpoint and anchor signatures, both SDK verifiers and the audit verifier.
+4. PKCS#11.
+5. Pin the expected `kid`s of the Vault key in the config, so a key replaced in Vault is refused at reload.
+6. Fail fast for a while after repeated failures, and report the signer's health in `/readyz`.
+7. Sign checkpoints after the audit transaction commits instead of inside it, so a slow Vault does not hold the writer's lock (the checkpoint bound would then need a new argument).
+8. Cache an approval's token, so polling a granted approval does not ask Vault each time.
+9. Measure the latency of a mint and of an append at a checkpoint against a real Vault.
+
+### Vault API facts used from memory
+
+The vendor documentation could not be fetched while this was written. Everything below is from memory and should be checked against the Vault documentation for the Transit secrets engine and its HTTP API before this ADR is accepted:
+
+1. `GET /v1/<mount>/keys/<name>` returns `{"data": {"type": "ed25519", "derived": false, "latest_version": <n>, "min_available_version": <n>, "keys": {"1": {"public_key": "<base64>", "creation_time": "...", "name": "ed25519"}, ...}, ...}}`. For asymmetric keys each `keys` entry is an object whose `public_key` is the standard base64 of the 32 raw Ed25519 bytes (for symmetric keys the entries are Unix times). `derived: true` keys sign under a per-request `context`.
+2. `POST /v1/<mount>/sign/<name>` takes `{"input": "<standard base64 of the message>", "key_version": <n>}` (and optionally `hash_algorithm`, `prehashed`, `signature_algorithm`, `marshaling_algorithm`, `context`, none of which attenuo sends). It returns `{"data": {"signature": "vault:v<n>:<standard base64>", "key_version": <n>}}`; the `key_version` member may be missing on older versions, so attenuo reads only `signature`.
+3. For an `ed25519` key the signature is pure Ed25519 (RFC 8032) over the raw input: 64 bytes, deterministic, `hash_algorithm` and `prehashed` ignored. Newer Vault versions may have added Ed25519ph or Ed25519ctx options that must be asked for explicitly; attenuo asks for neither, and the self-test would catch a variant.
+4. Requests carry the token in `X-Vault-Token` and the namespace in `X-Vault-Namespace`. Errors are JSON `{"errors": ["..."]}`: `403 permission denied` for a bad, expired or under-privileged token, `404` for an unknown path, `429` when rate limited, `500`/`503` (sealed or standby problems) for server faults.
+5. A key is created with `vault write -f <mount>/keys/<name> type=ed25519` (not exportable unless asked), rotated with `vault write -f <mount>/keys/<name>/rotate`, and old versions removed with `vault write <mount>/keys/<name>/trim min_available_version=<n>` (which probably needs `min_decryption_version` raised first through `<mount>/keys/<name>/config`).
+6. The policy that signs is `path "<mount>/sign/<name>" { capabilities = ["update"] }` with `path "<mount>/keys/<name>" { capabilities = ["read"] }`.
+7. Vault Agent auto-auth logs in (Kubernetes, AppRole and others), renews the token and writes it to a sink file. Vault audit devices record each request and hash sensitive request and response values with HMAC-SHA256 by default, except keys listed in a mount's `audit_non_hmac_request_keys` and `audit_non_hmac_response_keys`.
+
+The cloud facts in the table above (Ed25519 in GCP and AWS KMS, the AWS 4096-byte RAW limit, Azure's key types) are from memory too and were not verified.
