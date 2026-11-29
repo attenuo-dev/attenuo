@@ -108,8 +108,13 @@ describe("parseChallenges", () => {
   it("does not let a parameter name reach the object prototype", () => {
     const [c] = parseChallenges('Bearer __proto__="x", constructor=y');
     expect(Object.keys(c!.params)).toEqual(["__proto__", "constructor"]);
-    expect(Object.getPrototypeOf(c!.params)).toBe(Object.prototype);
+    expect(c!.params["__proto__"]).toBe("x");
+    expect(Object.getPrototypeOf(c!.params)).toBeNull();
     expect(({} as Record<string, unknown>)["x"]).toBeUndefined();
+    // Without the parameter, nothing comes from a prototype.
+    const [plain] = parseChallenges('Bearer realm="a"');
+    expect(plain!.params["constructor"]).toBeUndefined();
+    expect(plain!.params["toString"]).toBeUndefined();
   });
 
   it.each([
@@ -339,6 +344,26 @@ describe("discoverResource", () => {
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
+  it("keeps one deadline even when fetch ignores its signal", async () => {
+    // One byte every 20 ms for 4 s, from a fetch that never looks at the signal.
+    let sent = 0;
+    const drip: FetchLike = () => {
+      const body = new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await new Promise((r) => setTimeout(r, 20));
+          if (++sent > 200) c.close();
+          else c.enqueue(new Uint8Array([0x20]));
+        },
+      });
+      return Promise.resolve(new Response(body));
+    };
+    const started = Date.now();
+    const e = await refusal(discoverResource(ENDPOINT, { fetch: drip, timeoutMs: 200 }));
+    expect(e.reason).toBe("metadata_unreachable");
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(sent).toBeLessThan(100);
+  });
+
   it("times out a body that stops arriving", async () => {
     const stalled: FetchLike = (_url, init) => {
       const body = new ReadableStream<Uint8Array>({
@@ -354,6 +379,7 @@ describe("discoverResource", () => {
   });
 
   it("cuts a streamed body without a length at the limit", async () => {
+    // 4 MiB at most, so a regression fails here instead of running out of memory.
     let sent = 0;
     const endless: FetchLike = () => {
       const enc = new TextEncoder();
@@ -362,8 +388,8 @@ describe("discoverResource", () => {
           c.enqueue(enc.encode(`{"resource":"${ENDPOINT}","pad":"`));
         },
         pull(c) {
-          sent++;
-          c.enqueue(enc.encode("x".repeat(4096)));
+          if (++sent > 1024) c.close();
+          else c.enqueue(enc.encode("x".repeat(4096)));
         },
       });
       return Promise.resolve(new Response(body));
@@ -398,6 +424,87 @@ describe("discoverResource", () => {
   });
 });
 
+describe("discoverResource and encodings", () => {
+  it("asks for no encoding and refuses a compressed body unread", async () => {
+    for (const encoding of ["gzip", "GZIP", "br", "deflate, gzip"]) {
+      let pulled = 0;
+      const rec = recorder(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(c) {
+                pulled++;
+                c.enqueue(new Uint8Array([0x1f, 0x8b]));
+                c.close();
+              },
+            }),
+            { headers: { "content-encoding": encoding } },
+          ),
+      );
+      const e = await refusal(discoverResource(ENDPOINT, { fetch: rec.fetch }));
+      expect(e.reason).toBe("metadata_encoded");
+      expect(new Headers(rec.requests[0]!.init.headers).get("accept-encoding")).toBe("identity");
+      expect(pulled).toBeLessThanOrEqual(1); // a stream may pull once on its own; nothing is read
+    }
+    const identity = recorder(
+      () =>
+        new Response(JSON.stringify({ resource: ENDPOINT }), {
+          headers: { "content-encoding": "identity" },
+        }),
+    );
+    expect(await discoverResource(ENDPOINT, { fetch: identity.fetch })).toBe(ENDPOINT);
+  });
+});
+
+describe("metadataUrl and hosts", () => {
+  it("allows http:// to loopback only on the endpoint's own loopback origin", () => {
+    for (const local of ["http://localhost:8080/admin", "http://127.0.0.1/x", "http://[::1]:9/x"]) {
+      const header = `Bearer resource_metadata="${local}"`;
+      expect(
+        syncRefusal(() => metadataUrl(ENDPOINT, header, { allowOtherOrigin: true })).reason,
+      ).toBe("insecure_metadata_url");
+      expect(metadataUrl(ENDPOINT, header, { allowOtherOrigin: true, allowHttp: true })).toBe(
+        local,
+      );
+    }
+    const other = 'Bearer resource_metadata="http://127.0.0.1:9090/m"';
+    expect(
+      syncRefusal(() =>
+        metadataUrl("http://127.0.0.1:8080/mcp/github", other, { allowOtherOrigin: true }),
+      ).reason,
+    ).toBe("insecure_metadata_url");
+    const own = 'Bearer resource_metadata="http://127.0.0.1:8080/m"';
+    expect(metadataUrl("http://127.0.0.1:8080/mcp/github", own)).toBe("http://127.0.0.1:8080/m");
+  });
+
+  it.each([
+    "127.1",
+    "0x7f000001",
+    "2130706433",
+    "0177.0.0.1",
+    "127.0.0.01",
+    "[0:0:0:0:0:0:0:1]",
+    "%61ttenuo.example",
+    "256.0.0.1",
+  ])("refuses the host %s, written another way", (host) => {
+    expect(syncRefusal(() => metadataUrl(`http://${host}/mcp/github`)).reason).toBe(
+      "invalid_endpoint",
+    );
+    const header = `Bearer resource_metadata="http://${host}/m"`;
+    expect(
+      syncRefusal(() => metadataUrl(ENDPOINT, header, { allowHttp: true, allowOtherOrigin: true }))
+        .reason,
+    ).toBe("invalid_metadata_url");
+  });
+
+  it("does not read port 0 as the default port", () => {
+    const header = 'Bearer resource_metadata="https://attenuo.example/m"';
+    expect(
+      syncRefusal(() => metadataUrl("https://attenuo.example:0/mcp/github", header)).reason,
+    ).toBe("cross_origin_metadata");
+  });
+});
+
 describe("AttenuoClient.discoverResource", () => {
   it("finds the resource, and the caller exchanges with it", async () => {
     const s = await Signer.create();
@@ -418,6 +525,39 @@ describe("AttenuoClient.discoverResource", () => {
     expect(body["resource"]).toEqual([ENDPOINT]);
     // An endpoint URL, and the 401 it answered.
     expect(await ob.discoverResource(ENDPOINT, { response: attenuo401() })).toBe(ENDPOINT);
+  });
+
+  it.each([false, true])("sends none of the client's headers (other server: %s)", async (cross) => {
+    const endpoint = cross ? "https://third.example/mcp/x" : ENDPOINT;
+    const rec = recorder(() => doc(endpoint));
+    const ob = new AttenuoClient(BASE, {
+      fetch: rec.fetch,
+      headers: { "x-api-key": "k-" + "3".repeat(20), cookie: "sid=1" },
+    });
+    expect(await ob.discoverResource(endpoint, { allowOtherServer: cross })).toBe(endpoint);
+    const headers = new Headers(rec.requests[0]!.init.headers);
+    const names: string[] = [];
+    headers.forEach((_v, k) => names.push(k));
+    expect(names.sort()).toEqual(["accept", "accept-encoding"]);
+    expect(rec.requests[0]!.init.credentials).toBe("omit");
+  });
+
+  it("refuses an endpoint of another server unless asked", async () => {
+    const rec = recorder(() => doc("https://third.example/mcp/x"));
+    const ob = new AttenuoClient(BASE, { fetch: rec.fetch });
+    for (const endpoint of [
+      "https://third.example/mcp/x",
+      "http://attenuo.example/mcp/github",
+      "https://attenuo.example:8443/mcp/github",
+    ]) {
+      expect((await refusal(ob.discoverResource(endpoint))).reason).toBe("cross_origin_endpoint");
+    }
+    expect(rec.requests).toEqual([]);
+    const own = recorder(() => doc("https://attenuo.example:443/mcp/github"));
+    const ob2 = new AttenuoClient(BASE, { fetch: own.fetch });
+    expect(await ob2.discoverResource("https://attenuo.example:443/mcp/github")).toBe(
+      "https://attenuo.example:443/mcp/github",
+    );
   });
 
   it("treats a redirect as a discovery error", async () => {

@@ -10,8 +10,9 @@
  * `discoverResource` reads the challenge, fetches the document and checks it, and returns that
  * value. Everything it reads from the network is treated as untrusted: the challenge is parsed
  * as RFC 9110 §11.6.1 says, the metadata URL must be `https://` (or `http://` to a loopback
- * address) on the endpoint's origin unless the caller allows otherwise, no redirect is
- * followed, the body is read up to a limit within a timeout, and its `resource` must be the
+ * address that is the endpoint's own origin) on the endpoint's origin unless the caller
+ * allows otherwise, no redirect is followed, a compressed body is refused, the body is read
+ * up to a limit within one deadline, and its `resource` must be the
  * endpoint, byte for byte (RFC 9728 §3.3). It is a helper the caller invokes: no client of the
  * SDK calls it on its own, and nothing here mints, exchanges or replaces a token.
  */
@@ -33,9 +34,10 @@ const TOKEN68 = /[-._~+/0-9A-Za-z]/;
 
 /**
  * The resource could not be found, or what the network said was not used. `reason` is a stable
- * code: `invalid_endpoint`, `malformed_challenge`, `conflicting_metadata`,
- * `invalid_metadata_url`, `insecure_metadata_url`, `cross_origin_metadata`,
- * `metadata_unreachable`, `metadata_redirect`, `metadata_status`, `metadata_too_large`,
+ * code: `invalid_endpoint`, `cross_origin_endpoint` (from `AttenuoClient.discoverResource`
+ * only), `malformed_challenge`, `conflicting_metadata`, `invalid_metadata_url`,
+ * `insecure_metadata_url`, `cross_origin_metadata`, `metadata_unreachable`,
+ * `metadata_redirect`, `metadata_status`, `metadata_encoded`, `metadata_too_large`,
  * `metadata_not_json`, `metadata_invalid` or `metadata_resource_mismatch`. The message never
  * quotes the document, and quotes from a challenge or a `resource` only a short, escaped part.
  */
@@ -49,7 +51,7 @@ export class ResourceDiscoveryError extends AttenuoError {
 }
 
 /** One challenge of a `WWW-Authenticate` field: its scheme as sent, its parameters with names
- * in lower case and values unquoted, or its token68. */
+ * in lower case and values unquoted (an object with no prototype), or its token68. */
 export interface Challenge {
   scheme: string;
   params: Record<string, string>;
@@ -144,7 +146,8 @@ class Parser {
     while (this.i < this.s.length) {
       const scheme = this.token();
       if (!scheme) throw this.fail("has no auth-scheme");
-      const params: Record<string, string> = {};
+      // No prototype: a parameter named `constructor` or `__proto__` is only a parameter.
+      const params = Object.create(null) as Record<string, string>;
       let token68: string | undefined;
       const hadSpace = this.peek() === " " || this.peek() === "\t";
       this.ws();
@@ -160,13 +163,7 @@ class Parser {
             if (Object.prototype.hasOwnProperty.call(params, name)) {
               throw this.fail(`repeats the parameter ${JSON.stringify(name)}`);
             }
-            // Defined, not assigned: a parameter named `__proto__` stays a parameter.
-            Object.defineProperty(params, name, {
-              value,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+            params[name] = value;
             const save = this.i;
             if (!this.comma()) {
               if (this.i < this.s.length) throw this.fail("has text after a parameter");
@@ -270,6 +267,23 @@ function split(url: string, what: string, reason: string): Split {
   }
   // The path as written (the WHATWG parser would resolve `..` and add a `/`).
   const afterScheme = url.indexOf("//") + 2;
+  // The host as written. The WHATWG parser rewrites `127.1`, `0x7f000001`, `2130706433`,
+  // `%61` and long IPv6 forms; such a host is refused, as the Python SDK refuses it.
+  const authorityEnd = url.slice(afterScheme).search(/[/?#]/);
+  const authority = url.slice(
+    afterScheme,
+    authorityEnd < 0 ? url.length : afterScheme + authorityEnd,
+  );
+  const written = (
+    authority.startsWith("[")
+      ? authority.slice(0, authority.indexOf("]") + 1)
+      : authority.replace(/:[^:]*$/, "")
+  ).toLowerCase();
+  const bare = written.replace(/^\[|\]$/g, "");
+  const problem = written !== u.hostname ? "is not written the one plain way" : hostProblem(bare);
+  if (problem !== undefined) {
+    throw new ResourceDiscoveryError(reason, `the host of ${what} ${shown(url)} ${problem}`);
+  }
   const slash = url.indexOf("/", afterScheme);
   const queryAt = url.indexOf("?", afterScheme);
   const end = queryAt < 0 ? url.length : queryAt;
@@ -283,16 +297,45 @@ function split(url: string, what: string, reason: string): Split {
   };
 }
 
+const OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+const QUAD = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
+
+/** Why `host` (lower case, without brackets) is not written the one plain way, as in the
+ * Python SDK: a name of letters, digits, `.`, `-` and `_`, a dotted quad when its last label
+ * is a number, or an IPv6 address (the URL parser has checked its form). */
+function hostProblem(host: string): string | undefined {
+  if (host.includes(":")) return undefined;
+  if (!/^[a-z0-9._-]+$/.test(host)) {
+    return "holds a character that is not a letter, a digit, '.', '-' or '_'";
+  }
+  const last = host.replace(/\.$/, "").split(".").pop() ?? "";
+  if (/^[0-9]+$/.test(last) || last.startsWith("0x")) {
+    return QUAD.test(host) ? undefined : "is a number that is not a dotted quad";
+  }
+  return undefined;
+}
+
+/** The loopback hosts, as written: `localhost`, `127.x.y.z` and `::1`. */
+/** The origin of `url`, checked as an endpoint is (not exported from the package). */
+export function originOf(url: string): string {
+  return split(url, "the URL", "invalid_endpoint").origin;
+}
+
 function isLoopback(host: string): boolean {
-  if (host === "localhost" || host === "::1") return true;
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  return host === "localhost" || host === "::1" || (host.startsWith("127.") && QUAD.test(host));
 }
 
 /** What the metadata URL may be. */
 export interface MetadataUrlOptions {
-  /** Accept a metadata URL on another origin than the endpoint's. Default false. */
+  /**
+   * Accept a metadata URL on another origin than the endpoint's. Default false. With it the
+   * endpoint's challenge chooses the host: any `https://` host, internal names included.
+   */
   allowOtherOrigin?: boolean;
-  /** Accept an `http://` metadata URL to a host that is not loopback. Default false. */
+  /**
+   * Accept any `http://` metadata URL. Default false: plain HTTP only to a loopback host
+   * that is the endpoint's own origin.
+   */
   allowHttp?: boolean;
 }
 
@@ -300,8 +343,8 @@ export interface MetadataUrlOptions {
  * The URL of `endpoint`'s Protected Resource Metadata: the `resource_metadata` of its `Bearer`
  * or `DPoP` challenge when `wwwAuthenticate` names one, else the RFC 9728 §3.1 well-known URL
  * built from the endpoint (`https://host/.well-known/oauth-protected-resource/mcp/github`).
- * It must be `https://`, or `http://` to a loopback host, and on the endpoint's origin, unless
- * `opts` allows otherwise. Throws `ResourceDiscoveryError`.
+ * It must be on the endpoint's origin, and `https://` or `http://` to the endpoint's own
+ * loopback origin, unless `opts` allows otherwise. Throws `ResourceDiscoveryError`.
  */
 export function metadataUrl(
   endpoint: string,
@@ -324,10 +367,12 @@ export function metadataUrl(
     named = `${base}${WELL_KNOWN}${ep.path === "/" ? "" : ep.path}`;
   }
   const meta = split(named, "the metadata URL", "invalid_metadata_url");
-  if (meta.scheme !== "https" && !opts.allowHttp && !isLoopback(meta.host)) {
+  const ownLoopback = isLoopback(meta.host) && meta.origin === ep.origin;
+  if (meta.scheme !== "https" && !opts.allowHttp && !ownLoopback) {
     throw new ResourceDiscoveryError(
       "insecure_metadata_url",
-      `the metadata URL ${shown(named)} is not https:// and not on a loopback address`,
+      `the metadata URL ${shown(named)} is not https://, and not http:// to the endpoint's ` +
+        "own loopback origin",
     );
   }
   if (meta.origin !== ep.origin && !opts.allowOtherOrigin) {
@@ -353,7 +398,31 @@ export interface DiscoverResourceOptions extends MetadataUrlOptions {
   maxBytes?: number;
 }
 
-async function readCapped(res: Response, url: string, maxBytes: number): Promise<Uint8Array> {
+/** `p`, or a rejection once `signal` aborts (a fetch whose body ignores its signal). */
+function orAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason as Error);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason as Error);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e as Error);
+      },
+    );
+  });
+}
+
+async function readCapped(
+  res: Response,
+  url: string,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
   const tooLarge = () =>
     new ResourceDiscoveryError(
       "metadata_too_large",
@@ -369,7 +438,7 @@ async function readCapped(res: Response, url: string, maxBytes: number): Promise
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await orAbort(reader.read(), signal);
     if (done) break;
     total += value.byteLength;
     if (total > maxBytes) {
@@ -427,9 +496,12 @@ function checkDocument(body: Uint8Array, url: string, endpoint: string): string 
  *
  * The metadata URL is the one the `Bearer` or `DPoP` challenge of `opts.response` (or
  * `opts.wwwAuthenticate`) names, else the endpoint's well-known URL; see `metadataUrl` for what
- * it must be. The document is fetched with no redirect followed, no credentials, at most
- * `maxBytes` read, within `timeoutMs`. Its `resource` must be `endpoint` byte for byte. Throws
- * `ResourceDiscoveryError` with a `reason` for each failure.
+ * it must be. The document is fetched with only `Accept` and `Accept-Encoding: identity`
+ * sent, no redirect followed and no credentials; a compressed body is refused, at most
+ * `maxBytes` are read, and the whole request, its body included, takes at most `timeoutMs`
+ * (the body is read against that deadline even when `fetch` ignores its signal). Its
+ * `resource` must be `endpoint` byte for byte. Throws `ResourceDiscoveryError` with a
+ * `reason` for each failure.
  */
 export async function discoverResource(
   endpoint: string,
@@ -457,7 +529,7 @@ export async function discoverResource(
   try {
     res = await doFetch(url, {
       method: "GET",
-      headers: { accept: "application/json" },
+      headers: { accept: "application/json", "accept-encoding": "identity" },
       redirect: "manual",
       credentials: "omit",
       signal,
@@ -479,12 +551,24 @@ export async function discoverResource(
     if (res.status !== 200) {
       throw new ResourceDiscoveryError("metadata_status", `${url} answered ${res.status}`);
     }
+    const encoding = (res.headers.get("content-encoding") ?? "").trim().toLowerCase();
+    if (encoding !== "" && encoding !== "identity") {
+      throw new ResourceDiscoveryError(
+        "metadata_encoded",
+        `${url} answered a body with Content-Encoding ${shown(encoding, 40)}; it was asked ` +
+          "for none",
+      );
+    }
     let body: Uint8Array;
     try {
-      body = await readCapped(res, url, maxBytes);
+      body = await readCapped(res, url, maxBytes, signal);
     } catch (e) {
       if (e instanceof ResourceDiscoveryError) throw e;
-      throw new ResourceDiscoveryError("metadata_unreachable", `reading ${url} failed`);
+      const name = (e as { name?: unknown } | null)?.name;
+      throw new ResourceDiscoveryError(
+        "metadata_unreachable",
+        `reading ${url} failed: ${typeof name === "string" ? name : "error"}`,
+      );
     }
     return checkDocument(body, url, endpoint);
   } finally {

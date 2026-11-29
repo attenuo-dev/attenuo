@@ -21,7 +21,12 @@ import {
   TransportTimeoutError,
 } from "./errors.js";
 import { Http, type HttpOptions } from "./http.js";
-import { discoverResource, type DiscoverResourceOptions } from "./discovery.js";
+import {
+  ResourceDiscoveryError,
+  discoverResource,
+  originOf,
+  type DiscoverResourceOptions,
+} from "./discovery.js";
 import { RetryPolicy, retryHooks } from "./retry.js";
 import {
   bearer,
@@ -718,16 +723,31 @@ export class AttenuoClient {
    * endpoint `<serverUrl>/mcp/github`) or an endpoint URL. Reads the metadata named by
    * `opts.response` (the endpoint's `401`) or `opts.wwwAuthenticate`, else the endpoint's
    * well-known metadata URL, with this client's fetch and TLS settings but none of its
-   * headers. See `discoverResource`; nothing is exchanged here.
+   * headers. An endpoint URL must be on this client's server origin unless
+   * `opts.allowOtherServer` (`cross_origin_endpoint` otherwise); use the free
+   * `discoverResource` for endpoints of other servers. Nothing is exchanged here.
    */
   discoverResource(
     serverOrEndpoint: string,
-    opts: Omit<DiscoverResourceOptions, "fetch"> = {},
+    opts: Omit<DiscoverResourceOptions, "fetch"> & { allowOtherServer?: boolean } = {},
   ): Promise<string> {
-    const endpoint = serverOrEndpoint.includes("://")
-      ? serverOrEndpoint
-      : `${this.serverUrl}/mcp/${pathSegment(serverOrEndpoint, "server")}`;
-    return discoverResource(endpoint, { ...opts, fetch: this.http.fetcher });
+    const { allowOtherServer, ...rest } = opts;
+    let endpoint: string;
+    if (serverOrEndpoint.includes("://")) {
+      endpoint = serverOrEndpoint;
+      if (!allowOtherServer && originOf(endpoint) !== originOf(this.serverUrl)) {
+        return Promise.reject(
+          new ResourceDiscoveryError(
+            "cross_origin_endpoint",
+            `the endpoint ${JSON.stringify(endpoint.slice(0, 120))} is not on this client's ` +
+              `server ${this.serverUrl}; pass allowOtherServer, or use discoverResource()`,
+          ),
+        );
+      }
+    } else {
+      endpoint = `${this.serverUrl}/mcp/${pathSegment(serverOrEndpoint, "server")}`;
+    }
+    return discoverResource(endpoint, { ...rest, fetch: this.http.fetcher });
   }
 
   /** `GET /.well-known/jwks.json`. */
