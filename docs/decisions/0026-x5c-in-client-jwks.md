@@ -70,7 +70,7 @@ In an inline `jwks`, any error refuses to start or refuses the reload. The messa
 
 **Forwarded certificates.** A certificate from a trusted proxy (ADR-0021) is checked the same way. The record says `"source": "forwarded"`.
 
-**Certificate-bound tokens.** With `[token] tls_client_certificate_bound_access_tokens` (ADR-0022), the token is bound to the certificate, as for a pin. When the certificate later leaves the set, it can no longer authenticate the agent at `POST /token`. A token already bound to it keeps working with that certificate until the token expires: the binding is checked against the token's `cnf.x5t#S256`, not against the set. This is the same as removing a pin and reloading. To stop such tokens at once, revoke the lease.
+**Certificate-bound tokens.** With `[token] tls_client_certificate_bound_access_tokens` (ADR-0022), the token is bound to the certificate, as for a pin. When the certificate later leaves the set, it can no longer authenticate the agent at `POST /token`. A token already bound to it keeps working with that certificate until the token expires: the binding is checked against the token's `cnf.x5t#S256`, not against the set. This is the same as removing a pin and reloading. To stop such tokens at once, revoke the lease. Like every certificate-bound token, it also never outlives the certificate: its `exp` is capped at the certificate's `notAfter` (ADR-0022).
 
 **ID-JAG.** At hop 0 an ID-JAG with `cnf.x5t#S256` (ADR-0025) is accepted when the agent authenticated with that certificate, also when the certificate came from its key set.
 

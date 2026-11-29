@@ -472,6 +472,17 @@ impl Harness {
             .and_then(|c| c.cert_thumbprint().map(str::to_owned))
     }
 
+    /// The `exp` of a token this server issued.
+    fn exp(&self, token: &str) -> i64 {
+        self.state
+            .keys()
+            .verifier
+            .verify(token, now())
+            .unwrap()
+            .claims
+            .exp
+    }
+
     /// A raw TLS 1.3 connection presenting `cert`, kept open across requests.
     async fn connect(
         &self,
@@ -1000,6 +1011,23 @@ async fn a_bound_token_outlives_its_certificate_in_the_set() {
     let a = h.intake(Via::Native(Some(&c.inline)), "inline").await;
     a.ok("bound at hop 0");
     assert_eq!(h.x5t(a.access_token()), Some(c.inline.x5t_s256()));
+    // A bound token never outlives its certificate, also one registered in a key set: a
+    // certificate of the set that ends in ten minutes caps the token's `exp` there.
+    let ends = now() + time::Duration::minutes(10);
+    let short = ClientCert::with_dates("remote", now() - time::Duration::days(1), ends);
+    h.keys
+        .serve("/remote", set(&[c.remote.jwk("r1"), short.jwk("short")]));
+    let a = h.exchange(Via::Native(Some(&short)), "remote").await;
+    a.ok("a certificate that ends soon");
+    assert_eq!(h.x5t(a.access_token()), Some(short.x5t_s256()));
+    let exp = h.exp(a.access_token());
+    assert!(
+        exp <= ends.unix_timestamp(),
+        "exp {exp} after notAfter {ends}"
+    );
+    assert!(exp > now().unix_timestamp() + 60, "exp {exp}");
+    // Without the cap it would have run to its parent's `exp`, later than that.
+    assert!(h.exp(&h.root().await) > ends.unix_timestamp());
     macro_rules! call {
         ($cert:expr) => {
             h.send(
