@@ -45,8 +45,8 @@
 //!
 //! An entry may hold a secret, keys and certificate settings, in any mix, except that it
 //! checks certificates one way: `tls_client_cert_sha256`, `tls_client_cert_from_jwks` or
-//! `tls_client_ca_pem_path`, only one of them. It can only be authenticated by what it holds. Sending a secret and an assertion
-//! together is `multiple_client_auth`.
+//! `tls_client_ca_pem_path`, only one of them. It can only be authenticated by what it
+//! holds. Sending a secret and an assertion together is `multiple_client_auth`.
 //!
 //! # Keys from a URL (`jwks_url`)
 //!
@@ -539,6 +539,9 @@ pub struct Clients {
     cert_index: HashMap<[u8; 32], usize>,
     /// The log of [`Clients::bound_certificate_refusal`].
     refusal_log: Arc<LogLimit>,
+    /// The log of a check that finds no fetch for an entry with `jwks_url`, a caller's bug
+    /// ([`Clients::verify_assertion`], [`Clients::authenticate_certificate`]).
+    unfetched_log: Arc<LogLimit>,
 }
 
 /// How often, at most, [`Clients::bound_certificate_refusal`] logs a refusal, in seconds.
@@ -582,6 +585,13 @@ fn pki_name_key(name: &crate::client_pki::SanName) -> PkiNameKey {
 pub(crate) const MAX_CLIENT_KEYS: usize = 8;
 /// Most thumbprints one entry's `tls_client_cert_sha256` may hold, as for keys.
 pub(crate) const MAX_CLIENT_CERTS: usize = 8;
+/// Most key-set lookups of a certificate one request makes ([`Clients::fetch_certificate`]).
+/// One certificate authenticates one client, so a request that authenticates needs one; an
+/// AuthZEN batch can name more PEPs, and each lookup may wait for a fetch of up to 5 seconds.
+pub(crate) const MAX_CERTIFICATE_LOOKUPS: usize = 2;
+// An inline `jwks` registers at most one certificate per key, and the certificate check has
+// `MAX_CLIENT_CERTS` slots for them.
+const _: () = assert!(MAX_CLIENT_KEYS <= MAX_CLIENT_CERTS);
 /// What a presented certificate's thumbprint is compared with in the slots an entry does not
 /// fill, and for an unknown id: every check makes [`MAX_CLIENT_CERTS`] comparisons, so timing
 /// does not tell which ids exist or how many certificates an entry lists. Never a real
@@ -660,8 +670,8 @@ impl Clients {
     /// certificate settings, one of `tls_client_cert_sha256` (see [`client_cert_pins`]),
     /// `tls_client_cert_from_jwks` (see [`jwks_cert_settings`]; with `jwks`, a key with `x5c`)
     /// and `tls_client_ca_pem_path` with one name (see [`client_pki_settings`]); no
-    /// certificate (a thumbprint or an inline `x5c`) and no name on two entries. A CA file is read once per path: `ca_files`
-    /// holds the files already read, by path, and is shared by the agents and PEPs of one
+    /// certificate (a thumbprint or an inline `x5c`) and no name on two entries. A CA file is
+    /// read once per path: `ca_files` holds the files already read, by path, and is shared by the agents and PEPs of one
     /// start or reload, so both lists see the same bytes. CRL files likewise, in `crls`, which
     /// also holds the time the CRLs are checked at ([`crate::client_crl`]).
     pub(crate) fn from_config(
@@ -678,6 +688,8 @@ impl Clients {
         let mut shared_client: Option<reqwest::Client> = None;
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
+        // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
+        let mut cert_urls: HashMap<String, usize> = HashMap::new();
         for a in entries {
             if a.id.is_empty() {
                 anyhow::bail!("{section}: id must not be empty");
@@ -719,6 +731,24 @@ impl Clients {
                 Some((cache, ca)) => (Some(Arc::new(cache)), ca),
                 None => (None, None),
             };
+            // One key set, one client: two entries that read their certificates from one URL
+            // would each accept every certificate of it.
+            if let Some(url) = a
+                .jwks_url
+                .as_deref()
+                .filter(|_| a.tls_client_cert_from_jwks)
+            {
+                let key = normalised_url(url);
+                if let Some(&other) = cert_urls.get(&key) {
+                    anyhow::bail!(
+                        "{section} `{}`: its jwks_url is also the jwks_url of `{}`, and both \
+                         have tls_client_cert_from_jwks; use one key set per entry",
+                        a.id,
+                        list[other].id
+                    );
+                }
+                cert_urls.insert(key, list.len());
+            }
             let cert_sha256 = client_cert_pins(section, a)?;
             let pki = client_pki_settings(section, a, ca_files, crls)?.map(Arc::new);
             if secret_sha256.is_none()
@@ -799,6 +829,7 @@ impl Clients {
             has_crls,
             cert_index,
             refusal_log: Arc::default(),
+            unfetched_log: Arc::default(),
         })
     }
 
@@ -908,8 +939,9 @@ impl Clients {
         self.list.iter().any(|c| c.remote.is_some())
     }
 
-    /// Whether `id` names an entry whose certificates [`fetch_certificate`](Self::fetch_certificate)
-    /// looks up: one with `jwks_url` and `tls_client_cert_from_jwks`.
+    /// Whether `id` names an entry whose certificates
+    /// [`fetch_certificate`](Self::fetch_certificate) looks up: one with `jwks_url` and
+    /// `tls_client_cert_from_jwks`.
     pub(crate) fn fetches_certificates_of(&self, id: &str) -> bool {
         self.find(id)
             .is_some_and(|c| c.cert_from_jwks && c.remote.is_some())
@@ -982,15 +1014,24 @@ impl Clients {
     /// fresh keys do not register makes one refetch, at most once per 30 seconds for the
     /// entry, so a client that publishes a new certificate can use it at once, and a caller
     /// with a certificate no set holds cannot make the server fetch more often than that.
+    ///
+    /// Two bounds on top: a certificate that is not usable at `now` (expired, a CA
+    /// certificate, one a CA issued: [`ClientCertificate::check_usable`]) is never looked up,
+    /// and one request makes at most [`MAX_CERTIFICATE_LOOKUPS`] lookups, so a request waits
+    /// for at most that many fetches one after another. Both are recorded as refused, with
+    /// the reason the check logs; the answer is the usual one.
     pub(crate) async fn fetch_certificate(
         &self,
         fetched: &mut FetchedKey,
         ids: &[&str],
         cert: Option<&ClientCertificate>,
+        now: OffsetDateTime,
     ) {
         let Some(cert) = cert else {
             return;
         };
+        // Checked once, and only when an id needs a lookup.
+        let mut usable: Option<Result<(), &'static str>> = None;
         for id in ids {
             let Some((client, cache)) = self
                 .find(id)
@@ -1000,6 +1041,26 @@ impl Clients {
                 continue;
             };
             if fetched.cert_for(&client.id, cache, cert.sha256()).is_some() {
+                continue;
+            }
+            let usable = *usable.get_or_insert_with(|| {
+                cert.check_usable(now)
+                    .map_err(crate::client_cert::NotUsable::reason)
+            });
+            let refused = match usable {
+                Err(why) => Some(why),
+                Ok(()) if fetched.certs.len() >= MAX_CERTIFICATE_LOOKUPS => {
+                    Some("too_many_certificate_lookups")
+                }
+                Ok(()) => None,
+            };
+            if let Some(why) = refused {
+                fetched.certs.push(FetchedCert {
+                    client: client.id.clone(),
+                    cache: Arc::clone(cache),
+                    sha256: *cert.sha256(),
+                    outcome: Err(why),
+                });
                 continue;
             }
             let found = cache
@@ -1282,10 +1343,15 @@ impl Clients {
                     match fetched.cert_for(&c.id, cache, cert.sha256()) {
                         None => {
                             // A caller that did not run `fetch_certificate` first: fail closed.
-                            tracing::warn!(
-                                client = ?c.id,
-                                "TLS client certificate checked without fetching the client's keys"
-                            );
+                            if let Some(suppressed) = self.unfetched_log.admit(now.unix_timestamp())
+                            {
+                                tracing::warn!(
+                                    client = ?c.id,
+                                    suppressed,
+                                    "TLS client certificate checked without fetching the \
+                                     client's keys"
+                                );
+                            }
                             Err("jwks_not_fetched")
                         }
                         Some(Err(why)) => Err(why),
@@ -1463,10 +1529,13 @@ impl Clients {
                 Some(Err(why)) => return Err(refuse(*why)),
                 None => {
                     // A caller that did not run `fetch_key` first: fail closed.
-                    tracing::warn!(
-                        client = ?client.id,
-                        "client assertion checked without fetching the client's keys"
-                    );
+                    if let Some(suppressed) = self.unfetched_log.admit(now.unix_timestamp()) {
+                        tracing::warn!(
+                            client = ?client.id,
+                            suppressed,
+                            "client assertion checked without fetching the client's keys"
+                        );
+                    }
                     return Err(refuse(Unverified::KeysUnavailable));
                 }
             },
@@ -1529,6 +1598,19 @@ impl Clients {
     }
 }
 
+/// `url` as the URL parser writes it, without a fragment: scheme and host in lower case, no
+/// default port, `.` and `..` segments resolved. A URL that does not parse (refused elsewhere)
+/// is kept as written.
+fn normalised_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => url.to_owned(),
+    }
+}
+
 /// The rules of `tls_client_cert_from_jwks = true`: the entry has `jwks` or `jwks_url` (the
 /// key set that registers its certificates), and neither `tls_client_cert_sha256` nor
 /// `tls_client_ca_pem_path`, so that one place says which certificates are in force. Nothing
@@ -1560,8 +1642,21 @@ fn jwks_cert_settings(section: &str, a: &AgentConfig) -> anyhow::Result<()> {
              certificates one way",
         ));
     }
+    // Removing a certificate from the set is how it is revoked, and the set is kept this long.
+    if a.jwks_ttl_seconds
+        .is_some_and(|t| t > MAX_CERT_JWKS_TTL_SECONDS)
+    {
+        return Err(fail(&format!(
+            "jwks_ttl_seconds may be at most {MAX_CERT_JWKS_TTL_SECONDS} (one day) with \
+             tls_client_cert_from_jwks = true: a certificate removed from the set works until \
+             the set is fetched again"
+        )));
+    }
     Ok(())
 }
+
+/// The longest `jwks_ttl_seconds` of an entry with `tls_client_cert_from_jwks`: one day.
+pub(crate) const MAX_CERT_JWKS_TTL_SECONDS: u64 = 86_400;
 
 /// The entry's `tls_client_cert_sha256`, decoded: 1 to [`MAX_CLIENT_CERTS`] values, each
 /// exactly 64 lowercase hex characters (the SHA-256 of a certificate's DER bytes, as
@@ -2030,8 +2125,8 @@ impl ClientRules {
         {
             warnings.push(
                 "[[agents]] entries have tls_client_cert_sha256, tls_client_cert_from_jwks or \
-                 tls_client_ca_pem_path but [token] actor_auth = \"actor_token\": TLS client certificates, like client \
-                 secrets, are refused at POST /token"
+                 tls_client_ca_pem_path but [token] actor_auth = \"actor_token\": TLS client \
+                 certificates, like client secrets, are refused at POST /token"
                     .into(),
             );
         }
@@ -2633,6 +2728,17 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), AssertionError> {
     ))
 }
 
+/// For the fuzz targets ([`crate::fuzzing`]): [`parse_client_jwks`], with the SHA-256 of the
+/// certificate each key's `x5c` registers.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn x5c_of_jwks(text: &str, certs: bool) -> Result<Vec<Option<[u8; 32]>>, String> {
+    parse_client_jwks(text, certs).map(|keys| {
+        keys.iter()
+            .map(|k| k.x5c.as_ref().map(|x| *x.sha256()))
+            .collect()
+    })
+}
+
 /// Parse and check a client's `jwks` (a JWK Set as JSON text) at startup. Refused: text that
 /// is not a JSON object with a `keys` array, an empty set, more than [`MAX_CLIENT_KEYS`] keys,
 /// a key with a private or symmetric member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`; the
@@ -2729,8 +2835,19 @@ fn parse_client_jwk_set(
             )?;
             continue;
         }
-        let jwk: Jwk = serde_json::from_value(raw.clone())
-            .map_err(|e| format!("{label} is not a JWK ({e})"))?;
+        // With `certs`, `x5c` and `x5t#S256` are read by `client_x5c::parse`, whose refusals
+        // are fixed texts; the JWK parser would quote a member of the wrong type.
+        let jwk_value = match (certs, raw) {
+            (true, Value::Object(o)) => {
+                let mut o = o.clone();
+                o.remove("x5c");
+                o.remove("x5t#S256");
+                Value::Object(o)
+            }
+            _ => raw.clone(),
+        };
+        let jwk: Jwk =
+            serde_json::from_value(jwk_value).map_err(|e| format!("{label} is not a JWK ({e})"))?;
         match obj.get("use") {
             None => {}
             Some(Value::String(u)) if u == "sig" => {}
@@ -3760,6 +3877,21 @@ mod tests {
         )
         .unwrap();
         assert!(!c.iter().next().unwrap().has_certificates());
+        // An x5c or x5t#S256 of the wrong type is a fixed text that quotes nothing.
+        for (member, value) in [
+            ("x5c", json!("SECRET-LOOKING-TEXT")),
+            ("x5c", json!(["SECRET-LOOKING-TEXT"])),
+            ("x5t#S256", json!(["SECRET-LOOKING-TEXT"])),
+        ] {
+            let mut key = k1.clone();
+            key[member] = value;
+            let e = refused(&[from_jwks("coder", &[key])]);
+            assert!(
+                e.starts_with("[[agents]] `coder`: jwks: key 0 (kid `k1`): "),
+                "{e}"
+            );
+            assert!(!e.contains("SECRET"), "{e}");
+        }
         // Needs jwks or jwks_url.
         let bare = AgentConfig {
             tls_client_cert_from_jwks: true,
@@ -4130,18 +4262,126 @@ mod tests {
         assert!(!c.fetches_certificates_of("planner"));
         assert!(!c.fetches_certificates_of("nobody"));
         let mut f = FetchedKey::none();
-        c.fetch_certificate(&mut f, &["coder"], None).await;
+        c.fetch_certificate(&mut f, &["coder"], None, now()).await;
         assert!(f.certs.is_empty());
-        c.fetch_certificate(&mut f, &["planner", "nobody"], Some(&cert))
+        c.fetch_certificate(&mut f, &["planner", "nobody"], Some(&cert), now())
             .await;
         assert!(f.certs.is_empty());
-        c.fetch_certificate(&mut f, &["coder", "coder"], Some(&cert))
+        c.fetch_certificate(&mut f, &["coder", "coder"], Some(&cert), now())
             .await;
         assert_eq!(f.certs.len(), 1);
         assert_eq!(f.certs[0].outcome, Err("jwks_unavailable"));
         // Asked again with the same certificate: nothing new.
-        c.fetch_certificate(&mut f, &["coder"], Some(&cert)).await;
+        c.fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
         assert_eq!(f.certs.len(), 1);
+    }
+
+    /// A certificate that is not usable is never looked up, and one request makes at most
+    /// `MAX_CERTIFICATE_LOOKUPS` lookups: the others are refused without one.
+    #[tokio::test]
+    async fn fetch_certificate_is_bounded() {
+        let entry = |id: &str| AgentConfig {
+            tls_client_cert_from_jwks: true,
+            ..AgentConfig::with_jwks_url(id, &format!("http://127.0.0.1:9/{id}"))
+        };
+        let c = Clients::agents(&[entry("a"), entry("b"), entry("c")], policy()).unwrap();
+        let (expired, _) = x5c_key("k1", |p| {
+            p.not_before = now() - time::Duration::days(2);
+            p.not_after = now() - time::Duration::days(1);
+        });
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(&mut f, &["a", "b", "c"], Some(&expired), now())
+            .await;
+        let outcomes: Vec<_> = f.certs.iter().map(|c| c.outcome).collect();
+        assert_eq!(outcomes, [Err("certificate_expired"); 3]);
+        // No lookup was made, so none failed: nothing started a backoff either.
+        let (cert, _) = x5c_key("k1", |_| {});
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(&mut f, &["a", "b", "c"], Some(&cert), now())
+            .await;
+        let outcomes: Vec<_> = f.certs.iter().map(|c| c.outcome).collect();
+        assert_eq!(MAX_CERTIFICATE_LOOKUPS, 2);
+        assert_eq!(
+            outcomes,
+            [
+                Err("jwks_unavailable"),
+                Err("jwks_unavailable"),
+                Err("too_many_certificate_lookups")
+            ]
+        );
+        // The check refuses the third with the one answer.
+        let refused = c.authenticate_with(
+            &HeaderMap::new(),
+            Some("c"),
+            None,
+            None,
+            &f,
+            Some(&cert),
+            now(),
+        );
+        assert_eq!(code(refused), "client_authentication_failed");
+    }
+
+    /// Two entries that read their certificates from one key set are refused, also when the
+    /// URLs differ only in how they are written; without the setting on both they are not.
+    #[test]
+    fn one_key_set_url_per_certificate_entry() {
+        let entry = |id: &str, url: &str, on: bool| AgentConfig {
+            tls_client_cert_from_jwks: on,
+            ..AgentConfig::with_jwks_url(id, url)
+        };
+        let e = Clients::agents(
+            &[
+                entry("a", "https://keys.example/a/jwks.json", true),
+                entry("b", "HTTPS://Keys.Example:443/a/./x/../jwks.json#k", true),
+            ],
+            policy(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            e,
+            "[[agents]] `b`: its jwks_url is also the jwks_url of `a`, and both have \
+             tls_client_cert_from_jwks; use one key set per entry"
+        );
+        for (on_a, on_b) in [(true, false), (false, true), (false, false)] {
+            Clients::agents(
+                &[
+                    entry("a", "https://keys.example/jwks.json", on_a),
+                    entry("b", "https://keys.example/jwks.json", on_b),
+                ],
+                policy(),
+            )
+            .unwrap();
+        }
+        Clients::agents(
+            &[
+                entry("a", "https://keys.example/a.json", true),
+                entry("b", "https://keys.example/b.json", true),
+            ],
+            policy(),
+        )
+        .unwrap();
+    }
+
+    /// With the setting, `jwks_ttl_seconds` is at most a day.
+    #[test]
+    fn the_key_set_ttl_of_a_certificate_entry_is_bounded() {
+        let entry = |ttl: u64, on: bool| AgentConfig {
+            tls_client_cert_from_jwks: on,
+            jwks_ttl_seconds: Some(ttl),
+            ..AgentConfig::with_jwks_url("a", "https://keys.example/jwks.json")
+        };
+        Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS, true)], policy()).unwrap();
+        Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS + 1, false)], policy()).unwrap();
+        let e = Clients::agents(&[entry(MAX_CERT_JWKS_TTL_SECONDS + 1, true)], policy())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("[[agents]] `a`: jwks_ttl_seconds may be at most 86400 (one day)"),
+            "{e}"
+        );
     }
 
     /// The certificate path is taken only for a client id and a certificate with nothing else.

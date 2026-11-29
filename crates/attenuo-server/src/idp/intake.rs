@@ -169,7 +169,7 @@ pub(crate) async fn handle(
             ) {
                 clients
                     .agents
-                    .fetch_certificate(&mut fetched, &[id], cert)
+                    .fetch_certificate(&mut fetched, &[id], cert, now)
                     .await;
             }
             fetched

@@ -197,7 +197,7 @@ pub async fn exchange(
         ) {
             clients
                 .agents
-                .fetch_certificate(&mut fetched, &[id], cert.as_ref())
+                .fetch_certificate(&mut fetched, &[id], cert.as_ref(), now)
                 .await;
         }
     }

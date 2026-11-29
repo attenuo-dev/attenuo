@@ -122,8 +122,9 @@ pub(crate) mod tls;
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client
 /// certificate check (`client_pki`) for `client_pki_der`, the CRL file reads (`client_crl`)
-/// for `client_crl_der`, and the RFC 9440 header reads (`forwarded`) for
-/// `forwarded_client_cert`. **Not a public API**: behind the
+/// for `client_crl_der`, the RFC 9440 header reads (`forwarded`) for
+/// `forwarded_client_cert`, and the `x5c` reads of a client's JWK Set (`client_x5c`) for
+/// `client_x5c`. **Not a public API**: behind the
 /// `fuzzing` feature, which only `fuzz/Cargo.toml` enables, hidden from the docs, and free to
 /// change or go with any release.
 /// Each wrapper calls the server's own function; none holds logic of its own.
@@ -248,6 +249,24 @@ pub mod fuzzing {
         }
         crate::forwarded::parse(&headers, &crate::client_pki::SharedStates::new())
             .map(|c| c.is_some())
+    }
+
+    /// `clientauth::parse_client_jwks` with `tls_client_cert_from_jwks` (and so
+    /// `client_x5c::parse` on each key): the SHA-256 of the certificate each key's `x5c`
+    /// registers (`None`: no `x5c`), or the refusal.
+    pub fn x5c_jwks(text: &str) -> Result<Vec<Option<[u8; 32]>>, String> {
+        crate::clientauth::x5c_of_jwks(text, true)
+    }
+
+    /// `clientauth::parse_client_jwks` without the setting: no key's `x5c` is read.
+    pub fn x5c_jwks_off(text: &str) -> Result<Vec<Option<[u8; 32]>>, String> {
+        crate::clientauth::x5c_of_jwks(text, false)
+    }
+
+    /// `client_x5c::spki_is_jwk`, with the JWK given as JSON text (`None`: not a JWK).
+    pub fn x5c_spki_is_jwk(spki: &[u8], jwk: &str) -> Option<bool> {
+        let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(jwk).ok()?;
+        Some(crate::client_x5c::spki_is_jwk(spki, &jwk))
     }
 
     /// What `client_crl::parse` reads from a CRL file's bytes (PEM or DER), up to its

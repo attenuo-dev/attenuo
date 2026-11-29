@@ -168,6 +168,8 @@ struct Opts {
     remote_path: &'static str,
     /// More sections, as TOML.
     extra: String,
+    /// `[token] actor_auth`, when set.
+    actor_auth: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -177,6 +179,7 @@ impl Default for Opts {
             inline_on: true,
             remote_path: "/remote",
             extra: String::new(),
+            actor_auth: None,
         }
     }
 }
@@ -240,7 +243,7 @@ fn write_config(
              [audit]\nsqlite_path = \"{}\"\n\n\
              [admin]\ntoken = \"{ADMIN}\"\n\n\
              [dev]\nallow_root_mint = true\n\n{}\
-             [token]\ntls_client_certificate_bound_access_tokens = {}\n\n\
+             [token]\ntls_client_certificate_bound_access_tokens = {}\n{}\n\
              [[idps]]\nissuer = \"{IDP}\"\njwks_url = \"{}\"\nallowed_algs = [\"EdDSA\"]\n\
              client_ids = {{ inline = \"{CLIENT_AUD}\", remote = \"{CLIENT_AUD}\" }}\n\n\
              [[root_grants]]\nissuer = \"{IDP}\"\nagent = \"planner\"\ncapabilities = [\"github:*\"]\n\n\
@@ -253,6 +256,9 @@ fn write_config(
             dir.join("audit.sqlite").display(),
             opts.extra,
             opts.bound,
+            opts.actor_auth
+                .map(|m| format!("actor_auth = \"{m}\"\n"))
+                .unwrap_or_default(),
             idp.server.url("/jwks"),
         ),
     )
@@ -672,6 +678,17 @@ async fn every_refusal_is_the_one_answer() {
         set(&[c.remote.jwk("r1"), c.expired.jwk("old"), c.pinned.jwk("p1")]),
     );
     let before = h.audit().await.len();
+    // A certificate that is not usable is refused before any lookup: no fetch at all.
+    for via in [Via::Native(Some(&c.expired)), Via::Fwd(Some(&c.expired))] {
+        h.exchange(via, "remote")
+            .await
+            .refused(FAILED, "an expired certificate, first");
+    }
+    assert_eq!(
+        h.keys.hits("/remote"),
+        0,
+        "no fetch for an expired certificate"
+    );
     for (via_cert, agent, what) in [
         (&c.stranger, "inline", "a certificate in no key set"),
         (&c.stranger, "remote", "a certificate in no fetched set"),
@@ -851,6 +868,45 @@ async fn a_key_with_x5c_still_signs_client_assertions() {
             "the exchange is the agent's"
         );
     }
+    h.stop().await;
+}
+
+/// Under `[token] actor_auth = "actor_token"` client credentials are refused, a certificate
+/// in a key set too: 400 `client_auth_not_accepted`, at hop 0 and at an exchange, and the key
+/// set is never fetched for it.
+#[tokio::test]
+async fn actor_token_mode_refuses_a_certificate_in_the_key_set_without_a_fetch() {
+    let h = Harness::start(Opts {
+        actor_auth: Some("actor_token"),
+        extra: format!(
+            "[[actor_trust]]\nissuer = \"https://workload.test\"\njwks_url = \"{}\"\n\
+             audience = \"{ISSUER}\"\nsubject_to_agent = \"sub\"\nallowed_algs = [\"EdDSA\"]\n\n",
+            "http://127.0.0.1:9/jwks"
+        ),
+        ..Opts::default()
+    })
+    .await;
+    let c = &h.certs;
+    for via in [Via::Native(Some(&c.remote)), Via::Fwd(Some(&c.remote))] {
+        for (a, what) in [
+            (h.exchange(via, "remote").await, "exchange"),
+            (h.intake(via, "remote").await, "hop 0"),
+        ] {
+            assert_eq!(
+                a.status,
+                StatusCode::BAD_REQUEST,
+                "{what} {via:?}: {}",
+                a.body
+            );
+            assert_eq!(
+                a.code(),
+                "client_auth_not_accepted",
+                "{what} {via:?}: {}",
+                a.body
+            );
+        }
+    }
+    assert_eq!(h.keys.hits("/remote"), 0, "no fetch for a refused method");
     h.stop().await;
 }
 
@@ -1075,6 +1131,18 @@ async fn a_pep_authenticates_with_a_certificate_in_its_set() {
     post!(&c.gateway, "/access/v1/evaluation", evaluation.clone())
         .await
         .ok("the PEP's certificate");
+    assert_eq!(h.keys.hits("/pep"), 1);
+    // With a pep_secret, at the top level or in an evaluation, the PEP authenticates with the
+    // secret, so the certificate is not looked up: no refetch for a certificate not in the set.
+    let mut with_secret = evaluation.clone();
+    with_secret["pep_secret"] = json!("not-a-secret");
+    let a = post!(&c.stranger, "/access/v1/evaluation", with_secret.clone()).await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
+    let mut entry_secret = evaluation.clone();
+    entry_secret["evaluations"] = json!([{"pep_id": "gateway", "pep_secret": "not-a-secret"}]);
+    let a = post!(&c.stranger, "/access/v1/evaluations", entry_secret).await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
+    assert_eq!(h.keys.hits("/pep"), 1, "no lookup next to a pep_secret");
     let mut batch = evaluation.clone();
     batch["evaluations"] = json!([{}, {"pep_id": "gateway"}]);
     let a = post!(&c.gateway, "/access/v1/evaluations", batch.clone()).await;
