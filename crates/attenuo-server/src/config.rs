@@ -3190,6 +3190,23 @@ pub struct AgentConfig {
     /// certificates are not checked for revocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_crl_missing: Option<ClientCrlRule>,
+    /// RFC 8705 `tls_client_auth` with the CAs of a SPIFFE bundle (ADR-0028), instead of
+    /// `tls_client_ca_pem_path`: the bundle endpoint of the trust domain of
+    /// `tls_client_auth_san_uri`, which must then be a SPIFFE ID. An `https://` URL (plain
+    /// `http://` only to a loopback host) serving the SPIFFE bundle, a JWK Set whose
+    /// `x509-svid` keys each carry one CA certificate in `x5c`. Those certificates are the
+    /// CAs. Fetched on first use, again by the bundle's `spiffe_refresh_hint` (30 to 300
+    /// seconds; 300 without one), and used for at most 3600 seconds after a good fetch, so a
+    /// rotation needs no reload. Not with `tls_client_ca_pem_path`, `tls_client_auth_san_dns`,
+    /// `tls_client_cert_sha256`, `tls_client_cert_from_jwks` or the CRL keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_url: Option<String>,
+    /// PEM file of CA certificates trusted, for the TLS certificate of
+    /// `tls_client_spiffe_bundle_url` only, in addition to the built-in web PKI roots, as
+    /// [`IdpConfig::ca_pem_path`]. Read at start and by an agents reload; only with
+    /// `tls_client_spiffe_bundle_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_spiffe_bundle_ca_pem_path: Option<PathBuf>,
 }
 
 /// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
@@ -3221,6 +3238,8 @@ impl AgentConfig {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         }
     }
 
@@ -3242,6 +3261,8 @@ impl AgentConfig {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         }
     }
 
@@ -3274,6 +3295,12 @@ impl AgentConfig {
         }
     }
 
+    /// An entry with an id and no credential, for tests that set the rest.
+    #[cfg(test)]
+    pub(crate) fn bare_for_tests(id: &str) -> Self {
+        Self::bare(id.to_owned())
+    }
+
     /// An entry with an id and no credential.
     fn bare(id: String) -> Self {
         Self {
@@ -3292,6 +3319,8 @@ impl AgentConfig {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         }
     }
 
@@ -3317,6 +3346,8 @@ impl AgentConfig {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         }
     }
 
@@ -3339,6 +3370,8 @@ impl AgentConfig {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         }
     }
 }

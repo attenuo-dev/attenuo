@@ -39,7 +39,8 @@ listen = "127.0.0.1:8080"
 # # "off" (default): ask for no client certificate. "optional": ask for one, never require
 # # one, so agents and PEPs with tls_client_cert_sha256 (a self-signed certificate),
 # # tls_client_cert_from_jwks (a self-signed certificate in their key set) or
-# # tls_client_ca_pem_path (a certificate from a CA) can authenticate with it (RFC 8705).
+# # tls_client_ca_pem_path (a certificate from a CA) or tls_client_spiffe_bundle_url (an
+# # X.509-SVID) can authenticate with it (RFC 8705).
 # # A proxy that ends TLS in front hides it: needs a direct connection or TCP pass-through,
 # # or [server.forwarded_client_cert] below.
 # # There is no "required".
@@ -299,6 +300,14 @@ secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7
 # tls_client_crl_issuer_pem_path = "/etc/attenuo/agents-int.pem"
 # tls_client_crl_stale = "refuse"     # the default; "allow" keeps using a CRL past nextUpdate
 # tls_client_crl_missing = "refuse"   # the default; "allow" accepts a CA's certificates unchecked
+# Or the CAs of an X.509-SVID from a SPIFFE bundle endpoint (SPIRE's, https_web profile):
+# the x509-svid roots of the bundle, fetched on first use and refreshed (every
+# spiffe_refresh_hint seconds, kept between 30 and 300), so a CA rotation needs no reload.
+# tls_client_auth_san_uri must then be a SPIFFE ID, whose trust domain is the bundle's. Not
+# with tls_client_ca_pem_path, tls_client_cert_sha256, tls_client_cert_from_jwks,
+# tls_client_auth_san_dns or the CRL keys. Optional CA file for the endpoint's own certificate.
+# tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
+# tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
 
 # Agents also authenticate on every token exchange (hop n to n+1) as the `actor` they name.
 [[agents]]

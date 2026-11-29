@@ -245,7 +245,7 @@ pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 
 /// `url` as the fetch error names it: a password in its user info is replaced by `***`, so
 /// a `https://user:secret@host/jwks` cannot put the secret in the log.
-fn url_for_log(url: &str) -> String {
+pub(crate) fn url_for_log(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) if u.password().is_some() => {
             let _ = u.set_password(Some("***"));
@@ -661,49 +661,65 @@ impl<K> Inner<K> {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, JwksError> {
-        let shown = url_for_log(url);
-        let fail = |e: String| JwksError::Unavailable(format!("{shown}: {e}"));
-        // The transport error with its causes (the TLS error under "error sending request"),
-        // without reqwest's copy of the URL, which `fail` already names.
-        let transport = |e: reqwest::Error| fail(error_chain(&e.without_url()));
-        check_fetch_url(url).map_err(fail)?;
-        let mut resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+        fetch_json(&self.client, url, MAX_JWKS_BYTES)
             .await
-            .map_err(transport)?;
-        if resp.status().is_redirection() {
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("(no Location)");
-            return Err(fail(format!(
-                "answered with a redirect (HTTP {} to {location:?}); redirects are not \
-                 followed for key fetches, configure the final https:// URL",
-                resp.status()
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(fail(format!("HTTP {}", resp.status())));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|n| n > MAX_JWKS_BYTES as u64)
-        {
+            .map_err(JwksError::Unavailable)
+    }
+}
+
+/// `GET url` with `client` (a [`fetch_client`]) under the key-fetch rules (S-8): the URL must
+/// pass [`check_fetch_url`], a redirect fails the fetch, any status but 2xx fails it, and a
+/// body over `max_bytes` (by `Content-Length` or as it arrives) fails it before it is read
+/// whole. The body must be JSON. The timeout is the client's. Also the fetch of the SPIFFE
+/// bundles of `[[agents]]` and `[[peps]]` entries ([`crate::client_spiffe`]).
+///
+/// # Errors
+///
+/// A message for the log that names the URL (a password in it replaced by `***`) and the
+/// cause. Never an HTTP answer (SR-17).
+pub(crate) async fn fetch_json(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let shown = url_for_log(url);
+    let fail = |e: String| format!("{shown}: {e}");
+    // The transport error with its causes (the TLS error under "error sending request"),
+    // without reqwest's copy of the URL, which `fail` already names.
+    let transport = |e: reqwest::Error| fail(error_chain(&e.without_url()));
+    check_fetch_url(url).map_err(fail)?;
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(transport)?;
+    if resp.status().is_redirection() {
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("(no Location)");
+        return Err(fail(format!(
+            "answered with a redirect (HTTP {} to {location:?}); redirects are not \
+             followed for key fetches, configure the final https:// URL",
+            resp.status()
+        )));
+    }
+    if !resp.status().is_success() {
+        return Err(fail(format!("HTTP {}", resp.status())));
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(fail("document too large".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > max_bytes {
             return Err(fail("document too large".into()));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-            if body.len() + chunk.len() > MAX_JWKS_BYTES {
-                return Err(fail("document too large".into()));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))
+        body.extend_from_slice(&chunk);
     }
+    serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))
 }
 
 /// Keep the usable signature keys of a JWKS document.

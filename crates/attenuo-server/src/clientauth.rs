@@ -42,10 +42,14 @@
 //!   time, and carry the entry's `tls_client_auth_san_uri` or `tls_client_auth_san_dns`
 //!   ([`crate::client_pki`]). With `tls_client_crl_paths`, no certificate in its path may be
 //!   listed by the entry's CRL files ([`crate::client_crl`]); no OCSP, and nothing is fetched.
+//!   With `tls_client_spiffe_bundle_url` instead of `tls_client_ca_pem_path`, the CAs are the
+//!   X.509 roots of the SPIFFE bundle of the trust domain of `tls_client_auth_san_uri`,
+//!   fetched on the async side ([`Clients::fetch_certificate`], [`crate::client_spiffe`]), and
+//!   refreshed with no reload.
 //!
 //! An entry may hold a secret, keys and certificate settings, in any mix, except that it
-//! checks certificates one way: `tls_client_cert_sha256`, `tls_client_cert_from_jwks` or
-//! `tls_client_ca_pem_path`, only one of them. It can only be authenticated by what it
+//! checks certificates one way: `tls_client_cert_sha256`, `tls_client_cert_from_jwks`,
+//! `tls_client_ca_pem_path` or `tls_client_spiffe_bundle_url`, only one of them. It can only be authenticated by what it
 //! holds. Sending a secret and an assertion together is `multiple_client_auth`.
 //!
 //! # Keys from a URL (`jwks_url`)
@@ -327,6 +331,26 @@ pub struct Client {
     /// With `cert_from_jwks` and `jwks`: the SHA-256 of each certificate the keys register,
     /// compared like `cert_sha256`; empty otherwise.
     x5c_sha256: Vec<[u8; 32]>,
+    /// The entry's `tls_client_spiffe_bundle_url` settings: `tls_client_auth` with the CAs of a
+    /// SPIFFE bundle. Never with `pki`, `cert_sha256` or `cert_from_jwks`.
+    spiffe: Option<Arc<Spiffe>>,
+}
+
+/// The `tls_client_spiffe_bundle_url` settings of an entry: where its CAs come from, and the
+/// SPIFFE ID its certificate must carry.
+pub(crate) struct Spiffe {
+    /// The bundle of the trust domain of `name`, shared by the entries that name its URL.
+    pub(crate) source: crate::client_spiffe::BundleSource,
+    /// `tls_client_auth_san_uri`, a SPIFFE ID.
+    pub(crate) name: crate::client_pki::SanName,
+}
+
+impl std::fmt::Debug for Spiffe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spiffe")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Client {
@@ -339,6 +363,7 @@ impl std::fmt::Debug for Client {
             .field("certificates", &self.cert_sha256.len())
             .field("pki", &self.pki)
             .field("cert_from_jwks", &self.cert_from_jwks)
+            .field("spiffe", &self.spiffe)
             .finish()
     }
 }
@@ -355,15 +380,21 @@ impl Client {
     }
 
     /// Whether the entry accepts client certificates (`tls_client_cert_sha256`,
-    /// `tls_client_cert_from_jwks` or `tls_client_ca_pem_path`).
+    /// `tls_client_cert_from_jwks`, `tls_client_ca_pem_path` or
+    /// `tls_client_spiffe_bundle_url`).
     pub fn has_certificates(&self) -> bool {
-        !self.cert_sha256.is_empty() || self.pki.is_some() || self.cert_from_jwks
+        !self.cert_sha256.is_empty()
+            || self.pki.is_some()
+            || self.cert_from_jwks
+            || self.spiffe.is_some()
     }
 
     /// The key that gives the entry its certificate settings, for a message.
     fn certificate_key(&self) -> &'static str {
         if self.pki.is_some() {
             "tls_client_ca_pem_path"
+        } else if self.spiffe.is_some() {
+            "tls_client_spiffe_bundle_url"
         } else if self.cert_from_jwks {
             "tls_client_cert_from_jwks"
         } else {
@@ -389,6 +420,21 @@ pub(crate) const CLIENT_JWKS_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 pub(crate) struct FetchedKey {
     assertion: Option<Fetched>,
     certs: Vec<FetchedCert>,
+    bundles: Vec<FetchedBundle>,
+}
+
+/// The SPIFFE bundle one entry with `tls_client_spiffe_bundle_url` checks the request's
+/// certificate against ([`Clients::fetch_certificate`]).
+struct FetchedBundle {
+    /// The entry the request named.
+    client: String,
+    /// That entry's source, so that a bundle of another list is never used.
+    source: crate::client_spiffe::BundleSource,
+    /// The bundle, or the reason for the log (`spiffe_bundle_unavailable`,
+    /// `spiffe_bundle_expired`, `san_mismatch`, `too_many_certificate_lookups`).
+    outcome: Result<Arc<crate::client_spiffe::Bundle>, &'static str>,
+    /// Whether the source was asked (it may have fetched); not for a refusal made before.
+    looked_up: bool,
 }
 
 /// Whether one entry's fetched key set registers one certificate.
@@ -428,6 +474,23 @@ impl FetchedKey {
             .as_ref()
             .filter(|f| f.client == client && Arc::ptr_eq(&f.cache, cache))
             .map(|f| &f.outcome)
+    }
+
+    /// The bundle fetched for `client`, whose source is `source`; `None` when none was.
+    fn bundle_for(
+        &self,
+        client: &str,
+        source: &crate::client_spiffe::BundleSource,
+    ) -> Option<&Result<Arc<crate::client_spiffe::Bundle>, &'static str>> {
+        self.bundles
+            .iter()
+            .find(|f| f.client == client && f.source.is(source))
+            .map(|f| &f.outcome)
+    }
+
+    /// How many lookups of a certificate were made: key sets and bundles.
+    fn lookups(&self) -> usize {
+        self.certs.len() + self.bundles.iter().filter(|b| b.looked_up).count()
     }
 
     /// The outcome of the lookup of the certificate with SHA-256 `sha256` in the key set of
@@ -757,6 +820,11 @@ impl Clients {
             policy,
             &mut Vec::new(),
             &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
+            &mut crate::client_spiffe::Sources::new(
+                attenuo_core::clock::system_clock(),
+                None,
+                Vec::new(),
+            ),
         )
     }
 
@@ -772,6 +840,11 @@ impl Clients {
             policy,
             &mut Vec::new(),
             &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
+            &mut crate::client_spiffe::Sources::new(
+                attenuo_core::clock::system_clock(),
+                None,
+                Vec::new(),
+            ),
         )
     }
 
@@ -784,13 +857,15 @@ impl Clients {
     /// certificate (a thumbprint or an inline `x5c`) and no name on two entries. A CA file is
     /// read once per path: `ca_files` holds the files already read, by path, and is shared by the agents and PEPs of one
     /// start or reload, so both lists see the same bytes. CRL files likewise, in `crls`, which
-    /// also holds the time the CRLs are checked at ([`crate::client_crl`]).
+    /// also holds the time the CRLs are checked at ([`crate::client_crl`]). The SPIFFE bundle
+    /// sources likewise, in `sources`, one per bundle URL ([`client_spiffe_settings`]).
     pub(crate) fn from_config(
         kind: ClientKind,
         entries: &[AgentConfig],
         policy: AssertionPolicy,
         ca_files: &mut crate::client_pki::CaFiles,
         crls: &mut crate::client_crl::Loading,
+        sources: &mut crate::client_spiffe::Sources,
     ) -> anyhow::Result<Self> {
         let section = kind.section();
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
@@ -861,33 +936,43 @@ impl Clients {
                 cert_urls.insert(key, list.len());
             }
             let cert_sha256 = client_cert_pins(section, a)?;
-            let pki = client_pki_settings(section, a, ca_files, crls)?.map(Arc::new);
+            let spiffe = client_spiffe_settings(section, a, sources)?.map(Arc::new);
+            let pki = match spiffe {
+                Some(_) => None,
+                None => client_pki_settings(section, a, ca_files, crls)?.map(Arc::new),
+            };
             if secret_sha256.is_none()
                 && keys.is_empty()
                 && remote.is_none()
                 && cert_sha256.is_empty()
                 && pki.is_none()
+                && spiffe.is_none()
             {
                 anyhow::bail!(
                     "{section} `{}`: set secret_sha256, jwks or jwks_url (private_key_jwt), or \
-                     tls_client_cert_sha256 or tls_client_ca_pem_path (a TLS client \
-                     certificate); several may be set together",
+                     tls_client_cert_sha256, tls_client_ca_pem_path or \
+                     tls_client_spiffe_bundle_url (a TLS client certificate); several may be \
+                     set together",
                     a.id
                 );
             }
             // One name, one client: a certificate from a shared CA would otherwise
-            // authenticate both entries.
-            if let Some(p) = &pki {
-                if let Some(&other) = pki_names.get(&pki_name_key(&p.name)) {
+            // authenticate both entries. Names from a CA file and from a bundle count alike.
+            let name = pki
+                .as_ref()
+                .map(|p| &p.name)
+                .or(spiffe.as_ref().map(|s| &s.name));
+            if let Some(name) = name {
+                if let Some(&other) = pki_names.get(&pki_name_key(name)) {
                     anyhow::bail!(
                         "{section} `{}`: its {} is also the name of `{}`; one certificate name \
                          may authenticate only one client",
                         a.id,
-                        p.name.key(),
+                        name.key(),
                         list[other].id
                     );
                 }
-                pki_names.insert(pki_name_key(&p.name), list.len());
+                pki_names.insert(pki_name_key(name), list.len());
             }
             // One certificate, one client: the certificate alone would otherwise not say
             // which entry it stands for. A pinned thumbprint and a certificate in `jwks` count
@@ -924,6 +1009,7 @@ impl Clients {
                 pki,
                 cert_from_jwks: a.tls_client_cert_from_jwks,
                 x5c_sha256,
+                spiffe,
             });
         }
         let decoys = parse_client_jwks(DECOY_JWKS, false)
@@ -1052,12 +1138,21 @@ impl Clients {
         self.list.iter().any(|c| c.remote.is_some())
     }
 
+    /// Whether an entry has certificates that
+    /// [`fetch_certificate`](Self::fetch_certificate) looks up (see
+    /// [`fetches_certificates_of`](Self::fetches_certificates_of)).
+    pub(crate) fn fetches_certificates(&self) -> bool {
+        self.list
+            .iter()
+            .any(|c| (c.cert_from_jwks && c.remote.is_some()) || c.spiffe.is_some())
+    }
+
     /// Whether `id` names an entry whose certificates
     /// [`fetch_certificate`](Self::fetch_certificate) looks up: one with `jwks_url` and
-    /// `tls_client_cert_from_jwks`.
+    /// `tls_client_cert_from_jwks`, or one with `tls_client_spiffe_bundle_url`.
     pub(crate) fn fetches_certificates_of(&self, id: &str) -> bool {
         self.find(id)
-            .is_some_and(|c| c.cert_from_jwks && c.remote.is_some())
+            .is_some_and(|c| (c.cert_from_jwks && c.remote.is_some()) || c.spiffe.is_some())
     }
 
     /// Fetch, on the async side, the key `assertion` will be checked with, when its `sub`
@@ -1113,6 +1208,7 @@ impl Clients {
                 outcome,
             }),
             certs: Vec::new(),
+            bundles: Vec::new(),
         }
     }
 
@@ -1133,6 +1229,14 @@ impl Clients {
     /// and one request makes at most [`MAX_CERTIFICATE_LOOKUPS`] lookups, so a request waits
     /// for at most that many fetches one after another. Both are recorded as refused, with
     /// the reason the check logs; the answer is the usual one.
+    ///
+    /// For an entry with `tls_client_spiffe_bundle_url`, the lookup is of the bundle to check
+    /// `cert` against ([`crate::client_spiffe::BundleSource::bundle`]): fetched when it is due,
+    /// and once more, at most once per 30 seconds for the source, when the certificate's issuer
+    /// is not a root of the bundle in force. A certificate that does not carry the entry's
+    /// `tls_client_auth_san_uri` is refused without a lookup, so it makes no fetch; nor does a
+    /// certificate outside its dates make a refetch for an unknown issuer. The bundle lookups
+    /// count towards [`MAX_CERTIFICATE_LOOKUPS`] with the key-set lookups.
     pub(crate) async fn fetch_certificate(
         &self,
         fetched: &mut FetchedKey,
@@ -1146,6 +1250,39 @@ impl Clients {
         // Checked once, and only when an id needs a lookup.
         let mut usable: Option<Result<(), &'static str>> = None;
         for id in ids {
+            if let Some((client, sp)) = self
+                .find(id)
+                .and_then(|c| c.spiffe.as_ref().map(|s| (c, s)))
+            {
+                if fetched.bundle_for(&client.id, &sp.source).is_some() {
+                    continue;
+                }
+                let carries = crate::client_pki::names(cert)
+                    .uris
+                    .iter()
+                    .any(|n| n == sp.name.value());
+                let (outcome, looked_up) = if !carries {
+                    (Err("san_mismatch"), false)
+                } else if fetched.lookups() >= MAX_CERTIFICATE_LOOKUPS {
+                    (Err("too_many_certificate_lookups"), false)
+                } else {
+                    let t = now.unix_timestamp();
+                    let dated = crate::client_pki::validity(cert.der().as_ref())
+                        .is_some_and(|(nb, na)| nb <= t && t <= na);
+                    let found = sp
+                        .source
+                        .bundle(t, |b| !dated || b.roots.knows_issuer(cert))
+                        .await;
+                    (found, true)
+                };
+                fetched.bundles.push(FetchedBundle {
+                    client: client.id.clone(),
+                    source: sp.source.clone(),
+                    outcome,
+                    looked_up,
+                });
+                continue;
+            }
             let Some((client, cache)) = self
                 .find(id)
                 .filter(|c| c.cert_from_jwks)
@@ -1162,7 +1299,7 @@ impl Clients {
             });
             let refused = match usable {
                 Err(why) => Some(why),
-                Ok(()) if fetched.certs.len() >= MAX_CERTIFICATE_LOOKUPS => {
+                Ok(()) if fetched.lookups() >= MAX_CERTIFICATE_LOOKUPS => {
                     Some("too_many_certificate_lookups")
                 }
                 Ok(()) => None,
@@ -1294,6 +1431,7 @@ impl Clients {
                 replay: Some((v.replay_key, v.replay_until)),
                 client_cert: None,
                 cert_registered: None,
+                spiffe_bundle: None,
             });
         }
         let (id, secret) = match (basic, body_secret) {
@@ -1355,6 +1493,7 @@ impl Clients {
                 replay: None,
                 client_cert: None,
                 cert_registered: None,
+                spiffe_bundle: None,
             }),
             _ => Err(invalid_client(
                 "client_authentication_failed",
@@ -1405,6 +1544,9 @@ impl Clients {
         let known = self.find(id);
         if let Some((c, pki)) = known.and_then(|c| c.pki.as_ref().map(|p| (c, p))) {
             return self.authenticate_pki(c, pki, cert, now);
+        }
+        if let Some((c, sp)) = known.and_then(|c| c.spiffe.as_ref().map(|s| (c, s))) {
+            return self.authenticate_spiffe(c, sp, cert, fetched, now);
         }
         let usable = cert.check_usable(now);
         // An entry has pins or certificates in `jwks`, never both.
@@ -1491,6 +1633,7 @@ impl Clients {
                 replay: None,
                 client_cert: Some(cert.clone()),
                 cert_registered: registered,
+                spiffe_bundle: None,
             }),
             (why, _) => {
                 tracing::debug!(
@@ -1556,6 +1699,7 @@ impl Clients {
                     replay: None,
                     client_cert: Some(cert.clone()),
                     cert_registered: None,
+                    spiffe_bundle: None,
                 })
             }
             // Told apart only for a certificate whose path and name are this entry's
@@ -1621,6 +1765,73 @@ impl Clients {
                 Err(invalid_client("client_authentication_failed", CERT_REFUSED))
             }
         }
+    }
+
+    /// Authenticate entry `c`, with `tls_client_spiffe_bundle_url`, by the TLS client
+    /// certificate `cert`: [`authenticate_pki`](Self::authenticate_pki) with the roots of the
+    /// bundle `fetched` holds for the entry ([`Clients::fetch_certificate`]) as its CAs, after
+    /// one more name rule: the certificate's one URI name, when it is a SPIFFE ID, is in the
+    /// bundle's trust domain. Without a bundle that may be used (none fetched yet, the last
+    /// good one past its maximum age, or no lookup made) the certificate is refused. Every
+    /// refusal is the one answer; the reason (`spiffe_bundle_unavailable`,
+    /// `spiffe_bundle_expired`, `spiffe_bundle_not_fetched`, `spiffe_trust_domain_mismatch`,
+    /// and those of `authenticate_pki`) goes to the debug log only.
+    fn authenticate_spiffe(
+        &self,
+        c: &Client,
+        sp: &Spiffe,
+        cert: &ClientCertificate,
+        fetched: &FetchedKey,
+        now: OffsetDateTime,
+    ) -> Result<Authenticated, ApiError> {
+        let td = &sp.source.inner.trust_domain;
+        let bundle = match fetched.bundle_for(&c.id, &sp.source) {
+            None => {
+                // A caller that did not run `fetch_certificate` first: fail closed.
+                if let Some(suppressed) = self.unfetched_log.admit(now.unix_timestamp()) {
+                    tracing::warn!(
+                        client = ?c.id,
+                        suppressed,
+                        "TLS client certificate checked without fetching the SPIFFE bundle"
+                    );
+                }
+                Err("spiffe_bundle_not_fetched")
+            }
+            Some(Err(why)) => Err(*why),
+            Some(Ok(b)) => {
+                let uris = &crate::client_pki::names(cert).uris;
+                match uris.as_slice() {
+                    [one] if crate::actor::parse_spiffe_id(one).is_some_and(|(t, _)| t != *td) => {
+                        Err("spiffe_trust_domain_mismatch")
+                    }
+                    _ => Ok(b.clone()),
+                }
+            }
+        };
+        let bundle = match bundle {
+            Ok(b) => b,
+            Err(why) => {
+                tracing::debug!(
+                    reason = why,
+                    client = ?c.id,
+                    list = self.kind.section(),
+                    trust_domain = %td,
+                    x5t_s256 = %cert.x5t_s256(),
+                    source = cert.source().as_str(),
+                    "TLS client certificate refused"
+                );
+                return Err(invalid_client("client_authentication_failed", CERT_REFUSED));
+            }
+        };
+        let pki = Pki {
+            ca_path: std::path::PathBuf::from(format!("spiffe bundle of {td}")),
+            ca: bundle.roots.ca.clone(),
+            name: sp.name.clone(),
+            crls: None,
+        };
+        let mut ok = self.authenticate_pki(c, &pki, cert, now)?;
+        ok.spiffe_bundle = Some((bundle.roots.ca.sha256().to_owned(), bundle.sequence));
+        Ok(ok)
     }
 
     /// [`KeyedLogLimit::admit`] of `limit` for `key`: the number of the key's lines left out
@@ -1821,7 +2032,7 @@ impl Clients {
 /// `url` as the URL parser writes it, without a fragment: scheme and host in lower case, no
 /// default port, `.` and `..` segments resolved. A URL that does not parse (refused elsewhere)
 /// is kept as written.
-fn normalised_url(url: &str) -> String {
+pub(crate) fn normalised_url(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) => {
             u.set_fragment(None);
@@ -2031,6 +2242,89 @@ fn client_pki_settings(
     }))
 }
 
+/// The entry's `tls_client_spiffe_bundle_url` settings: `None` when it has neither that key
+/// nor `tls_client_spiffe_bundle_ca_pem_path`. Otherwise the URL passes the key-fetch rules
+/// ([`crate::idp::jwks::check_fetch_url`]), `tls_client_auth_san_uri` is a SPIFFE ID (its
+/// trust domain is the bundle's), and none of `tls_client_ca_pem_path`,
+/// `tls_client_auth_san_dns`, `tls_client_cert_sha256`, `tls_client_cert_from_jwks` and the
+/// CRL keys is set: an entry checks certificates one way, and a SPIFFE bundle has no CRLs.
+/// The source comes from `sources`, which gives one per URL and refuses a URL named for two
+/// trust domains ([`crate::client_spiffe::Sources::source`]). A refusal names the entry and the
+/// key, never the SAN's value.
+fn client_spiffe_settings(
+    section: &str,
+    a: &AgentConfig,
+    sources: &mut crate::client_spiffe::Sources,
+) -> anyhow::Result<Option<Spiffe>> {
+    let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
+    let Some(url) = &a.tls_client_spiffe_bundle_url else {
+        if a.tls_client_spiffe_bundle_ca_pem_path.is_some() {
+            return Err(fail(
+                "tls_client_spiffe_bundle_ca_pem_path needs tls_client_spiffe_bundle_url".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let one_way = "an entry checks client certificates one way";
+    if a.tls_client_ca_pem_path.is_some() {
+        return Err(fail(format!(
+            "set tls_client_spiffe_bundle_url (the CAs of a SPIFFE bundle) or \
+             tls_client_ca_pem_path (the CAs of a file), not both: {one_way}"
+        )));
+    }
+    if a.tls_client_cert_sha256.is_some() || a.tls_client_cert_from_jwks {
+        return Err(fail(format!(
+            "tls_client_spiffe_bundle_url does not go with tls_client_cert_sha256 or \
+             tls_client_cert_from_jwks (self-signed certificates): {one_way}"
+        )));
+    }
+    if a.tls_client_crl_paths.is_some()
+        || a.tls_client_crl_issuer_pem_path.is_some()
+        || a.tls_client_crl_stale.is_some()
+        || a.tls_client_crl_missing.is_some()
+    {
+        return Err(fail(
+            "the tls_client_crl_* keys do not go with tls_client_spiffe_bundle_url: a SPIFFE \
+             bundle has no CRLs. X.509-SVIDs are short-lived; to stop trusting a CA, remove its \
+             root from the bundle"
+                .into(),
+        ));
+    }
+    if a.tls_client_auth_san_dns.is_some() {
+        return Err(fail(
+            "tls_client_spiffe_bundle_url needs tls_client_auth_san_uri (a SPIFFE ID), not \
+             tls_client_auth_san_dns"
+                .into(),
+        ));
+    }
+    let Some(uri) = &a.tls_client_auth_san_uri else {
+        return Err(fail(
+            "tls_client_spiffe_bundle_url needs tls_client_auth_san_uri: the SPIFFE ID the \
+             client's X.509-SVID must carry, whose trust domain is the bundle's"
+                .into(),
+        ));
+    };
+    let name = crate::client_pki::san_uri(uri)
+        .map_err(|e| fail(format!("tls_client_auth_san_uri {e}")))?;
+    let trust_domain =
+        match (&name, crate::actor::parse_spiffe_id(uri)) {
+            (crate::client_pki::SanName::Uri { spiffe: true, .. }, Some((td, _))) => td,
+            _ => return Err(fail(
+                "tls_client_spiffe_bundle_url needs a tls_client_auth_san_uri that is a SPIFFE \
+                 ID (spiffe://<trust domain>/<path>): the bundle is that trust domain's"
+                    .into(),
+            )),
+        };
+    let source = sources
+        .source(
+            url,
+            &trust_domain,
+            a.tls_client_spiffe_bundle_ca_pem_path.as_deref(),
+        )
+        .map_err(fail)?;
+    Ok(Some(Spiffe { source, name }))
+}
+
 /// The key cache of an entry with `jwks_url`, checked as the `[[idps]]` key URLs are: the
 /// URL is `https://` (plain `http://` only to a loopback host), `jwks_ttl_seconds` is
 /// positive, and `ca_pem_path` names a readable PEM file of CA certificates. `jwks_url` and
@@ -2138,6 +2432,32 @@ pub struct ClientChanges {
 }
 
 impl ClientSets {
+    /// Give the SPIFFE bundle sources of these lists the bundles of `old`'s sources of the same
+    /// URL, trust domain and endpoint CA file, before these lists go in force by a reload
+    /// ([`crate::client_spiffe::BundleSource::inherit`]): a reload does not drop a good bundle,
+    /// and its age goes on.
+    pub(crate) fn inherit_bundles(&self, old: &Self) {
+        let sources = |sets: &Self| -> Vec<crate::client_spiffe::BundleSource> {
+            sets.agents
+                .iter()
+                .chain(sets.peps.iter())
+                .filter_map(|c| c.spiffe.as_ref().map(|s| s.source.clone()))
+                .collect()
+        };
+        let old_sources = sources(old);
+        for new in sources(self) {
+            let n = &new.inner;
+            if let Some(o) = old_sources.iter().find(|o| {
+                let o = &o.inner;
+                o.key == n.key
+                    && o.trust_domain == n.trust_domain
+                    && o.ca_pem_sha256 == n.ca_pem_sha256
+            }) {
+                new.inherit(o);
+            }
+        }
+    }
+
     /// The CRLs of every entry of both lists.
     pub(crate) fn crl_sets(&self) -> impl Iterator<Item = &crate::client_crl::CrlSet> + Clone {
         self.agents.crl_sets().chain(self.peps.crl_sets())
@@ -2190,7 +2510,8 @@ fn entry_changes(
                     || remote_row(o, old_built) != remote_row(n, new_built)
                     || cert_row(o) != cert_row(n)
                     || pki_row(o, old_built) != pki_row(n, new_built)
-                    || jwks_cert_row(o, old_built) != jwks_cert_row(n, new_built) =>
+                    || jwks_cert_row(o, old_built) != jwks_cert_row(n, new_built)
+                    || spiffe_row(o, old_built) != spiffe_row(n, new_built) =>
             {
                 out.changed.push(n.id.clone());
             }
@@ -2232,7 +2553,30 @@ pub(crate) struct ClientRules {
     client_certificates: bool,
     /// Where the lists [`check`](Self::check) builds count.
     metrics: CountInto,
+    /// Each `[[actor_trust]]` SPIFFE bundle URL (normalised) and its trust domain: an entry's
+    /// `tls_client_spiffe_bundle_url` that is one of them must be for the same trust domain.
+    spiffe_bundles: Vec<(String, String)>,
+    /// The clock the SPIFFE bundle sources of the lists read.
+    clock: ClockInto,
 }
+
+/// The clock the lists read ([`ClientRules::with_clock`]). Not a rule: two are always equal.
+#[derive(Debug, Clone)]
+struct ClockInto(Arc<dyn attenuo_core::Clock>);
+
+impl Default for ClockInto {
+    fn default() -> Self {
+        Self(attenuo_core::clock::system_clock())
+    }
+}
+
+impl PartialEq for ClockInto {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ClockInto {}
 
 /// The metrics a list counts into ([`ClientRules::with_metrics`]). Not a rule: two are
 /// always equal, so a reload's comparison of rules ignores it.
@@ -2278,7 +2622,23 @@ impl ClientRules {
             allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             client_certificates: config.server.takes_client_certificates(),
             metrics: CountInto::default(),
+            spiffe_bundles: config
+                .actor_trust
+                .iter()
+                .filter_map(|t| match (&t.spiffe_bundle_url, &t.spiffe_trust_domain) {
+                    (Some(u), Some(td)) => Some((normalised_url(u), td.to_ascii_lowercase())),
+                    _ => None,
+                })
+                .collect(),
+            clock: ClockInto::default(),
         }
+    }
+
+    /// These rules, with the SPIFFE bundle sources of the lists [`check`](Self::check) builds
+    /// reading the time from `clock`.
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn attenuo_core::Clock>) -> Self {
+        self.clock = ClockInto(clock);
+        self
     }
 
     /// These rules, with the lists [`check`](Self::check) builds counting into `metrics`.
@@ -2311,12 +2671,19 @@ impl ClientRules {
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);
+        // One source per SPIFFE bundle URL for both lists.
+        let mut sources = crate::client_spiffe::Sources::new(
+            self.clock.0.clone(),
+            self.metrics.0.clone(),
+            self.spiffe_bundles.clone(),
+        );
         let mut agent_list = Clients::from_config(
             ClientKind::Agent,
             agents,
             self.policy.clone(),
             &mut ca_files,
             &mut crls,
+            &mut sources,
         )?;
         let mut pep_list = Clients::from_config(
             ClientKind::Pep,
@@ -2324,6 +2691,7 @@ impl ClientRules {
             self.policy.clone(),
             &mut ca_files,
             &mut crls,
+            &mut sources,
         )?;
         drop(crls);
         agent_list.metrics.clone_from(&self.metrics.0);
@@ -2467,7 +2835,9 @@ impl ClientRules {
 /// entry with `tls_client_ca_pem_path` has one more member instead, [`pki_row`]; an entry
 /// without it has none, so lists without it keep their digest as well. An entry with
 /// `tls_client_cert_from_jwks` has one more member after those, [`jwks_cert_row`]; lists
-/// without the setting keep their digest. The keys
+/// without the setting keep their digest. An entry with `tls_client_spiffe_bundle_url` has one
+/// more member after those, [`spiffe_row`]; lists without it keep their digest, and the
+/// bundle's content is not in it: it changes without a reload. The keys
 /// at a URL are not in it: they change without a reload. `built` is the list as built from `entries`, which holds the digest of
 /// each `ca_pem_path` file as it was read. Recorded in the reload's audit record, so that a
 /// config file can be shown to hold the lists that were put in force; no secret or key
@@ -2497,6 +2867,7 @@ pub(crate) fn list_sha256(entries: &[AgentConfig], built: &Clients) -> String {
             row.extend(cert_row(a));
             row.extend(pki_row(a, built));
             row.extend(jwks_cert_row(a, built));
+            row.extend(spiffe_row(a, built));
             Value::Array(row)
         })
         .collect();
@@ -2581,6 +2952,25 @@ fn jwks_cert_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
         row.insert("x5c_sha256".into(), Value::from(certs));
     }
     Some(Value::Object(row))
+}
+
+/// The `tls_client_spiffe_bundle_url` settings of an entry, `None` without them: the object
+/// `{"tls_client_spiffe_bundle_url": <URL as written>, "tls_client_spiffe_bundle_ca_pem_path":
+/// <path as written, or null>, "tls_client_spiffe_bundle_ca_pem_sha256": <the lowercase hex
+/// SHA-256 of that file's bytes as built read them, or null>, "tls_client_auth_san_uri":
+/// <the SPIFFE ID as written>}`.
+fn spiffe_row(a: &AgentConfig, built: &Clients) -> Option<Value> {
+    let sp = built.find(&a.id)?.spiffe.as_ref()?;
+    let s = &sp.source.inner;
+    Some(serde_json::json!({
+        "tls_client_spiffe_bundle_url": a.tls_client_spiffe_bundle_url.clone(),
+        "tls_client_spiffe_bundle_ca_pem_path": s
+            .ca_pem_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        "tls_client_spiffe_bundle_ca_pem_sha256": s.ca_pem_sha256.clone(),
+        "tls_client_auth_san_uri": sp.name.value(),
+    }))
 }
 
 /// The RFC 7638 SHA-256 thumbprint (base64url) of a public JWK: the required members of its
@@ -2697,6 +3087,10 @@ pub(crate) struct Authenticated {
     /// For a certificate registered in the entry's key set (`tls_client_cert_from_jwks`):
     /// `"jwks"` or `"jwks_url"`, the `x5c` member of the audit record's `client_cert`.
     cert_registered: Option<&'static str>,
+    /// For a certificate checked against a SPIFFE bundle (`tls_client_spiffe_bundle_url`):
+    /// the SHA-256 of the bundle's roots and its `spiffe_sequence`, the `spiffe_bundle` member
+    /// of the audit record's `client_cert`.
+    spiffe_bundle: Option<(String, Option<u64>)>,
 }
 
 impl Authenticated {
@@ -2719,7 +3113,9 @@ impl Authenticated {
     /// the audit record's arguments ([`ClientCertificate::audit_value`]); `None` otherwise, so
     /// the records of other requests digest as before. For a certificate registered in the
     /// entry's key set it has one more member, `"x5c": "jwks"` or `"x5c": "jwks_url"`, so the
-    /// records of pinned and CA-issued certificates digest as before too.
+    /// records of pinned and CA-issued certificates digest as before too. For a certificate
+    /// checked against a SPIFFE bundle it has the member `"spiffe_bundle": {"roots_sha256":
+    /// <hex>, "sequence": <n>}` (`sequence` only when the bundle has one) instead.
     pub(crate) fn client_cert_audit(&self) -> Option<Value> {
         let mut value = self
             .client_cert
@@ -2727,6 +3123,15 @@ impl Authenticated {
             .map(ClientCertificate::audit_value)?;
         if let (Some(from), Some(obj)) = (self.cert_registered, value.as_object_mut()) {
             obj.insert("x5c".into(), Value::from(from));
+        }
+        if let (Some((sha256, sequence)), Some(obj)) = (&self.spiffe_bundle, value.as_object_mut())
+        {
+            let mut b = Map::new();
+            b.insert("roots_sha256".into(), Value::from(sha256.clone()));
+            if let Some(n) = sequence {
+                b.insert("sequence".into(), Value::from(*n));
+            }
+            obj.insert("spiffe_bundle".into(), Value::Object(b));
         }
         Some(value)
     }
@@ -3621,6 +4026,8 @@ mod tests {
             tls_client_crl_stale: None,
             tls_client_crl_missing: None,
             tls_client_cert_from_jwks: false,
+            tls_client_spiffe_bundle_url: None,
+            tls_client_spiffe_bundle_ca_pem_path: None,
         };
         let e = Clients::agents(&[neither], policy())
             .unwrap_err()
@@ -4104,6 +4511,7 @@ mod tests {
         params: rcgen::CertificateParams,
         key: rcgen::KeyPair,
         pem: String,
+        der: Vec<u8>,
     }
 
     impl TestCa {
@@ -4114,8 +4522,14 @@ mod tests {
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
-            let pem = params.self_signed(&key).unwrap().pem();
-            Self { params, key, pem }
+            let cert = params.self_signed(&key).unwrap();
+            let (pem, der) = (cert.pem(), cert.der().to_vec());
+            Self {
+                params,
+                key,
+                pem,
+                der,
+            }
         }
 
         fn write(&self, dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -4483,6 +4897,7 @@ mod tests {
                         sha256: *crt.sha256(),
                         outcome,
                     }],
+                    bundles: Vec::new(),
                 }
             };
         let auth = |id: &str, f: &FetchedKey, crt: &ClientCertificate| {
@@ -5409,6 +5824,8 @@ mod tests {
                     tls_client_crl_stale: None,
                     tls_client_crl_missing: None,
                     tls_client_cert_from_jwks: false,
+                    tls_client_spiffe_bundle_url: None,
+                    tls_client_spiffe_bundle_ca_pem_path: None,
                 },
             ],
             policy(),
@@ -5971,5 +6388,527 @@ mod tests {
             "{}",
             e.detail
         );
+    }
+
+    // --- tls_client_spiffe_bundle_url (CAs from a SPIFFE bundle) ---------------------------
+
+    const BUNDLE_URL: &str = "https://spire.example.org/bundle";
+
+    /// An entry that takes its CAs from the bundle at `url`, for the SPIFFE ID `id`.
+    fn from_bundle(entry: &str, url: &str, id: &str) -> AgentConfig {
+        AgentConfig {
+            tls_client_spiffe_bundle_url: Some(url.into()),
+            tls_client_auth_san_uri: Some(id.into()),
+            ..AgentConfig::bare_for_tests(entry)
+        }
+    }
+
+    /// The clock of [`now`], for the bundle sources.
+    #[derive(Debug)]
+    struct AtNow;
+
+    impl attenuo_core::Clock for AtNow {
+        fn now_utc(&self) -> OffsetDateTime {
+            now()
+        }
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+    }
+
+    /// The rules of a server with a listener that takes client certificates, its bundle
+    /// sources on the clock of [`now`].
+    fn bundle_rules() -> ClientRules {
+        ClientRules::from_config(&tls_config()).with_clock(Arc::new(AtNow))
+    }
+
+    /// The bundle document of `roots`.
+    fn bundle_doc(roots: &[&TestCa], sequence: u64) -> Value {
+        let keys: Vec<Value> = roots
+            .iter()
+            .map(|r| json!({"use": "x509-svid", "kty": "EC", "x5c": [STANDARD.encode(&r.der)]}))
+            .collect();
+        json!({"keys": keys, "spiffe_sequence": sequence})
+    }
+
+    /// Make the bundle source of entry `id` of `c` answer with `doc`, and count its fetches.
+    fn fake_bundle(
+        c: &Clients,
+        id: &str,
+        doc: Value,
+    ) -> (
+        Arc<std::sync::Mutex<Value>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let doc = Arc::new(std::sync::Mutex::new(doc));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (d, n) = (doc.clone(), calls.clone());
+        c.find(id)
+            .unwrap()
+            .spiffe
+            .as_ref()
+            .unwrap()
+            .source
+            .set_fake(Arc::new(move || {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let d = d.lock().unwrap().clone();
+                Box::pin(async move { Ok(d) })
+            }));
+        (doc, calls)
+    }
+
+    #[test]
+    fn tls_client_spiffe_bundle_url_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = TestCa::new("agents CA").write(dir.path(), "ca.pem");
+        let refused =
+            |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap_err().to_string();
+        let entry = from_bundle("coder", BUNDLE_URL, CODER_ID);
+        let c = Clients::agents(std::slice::from_ref(&entry), policy()).unwrap();
+        let built = c.iter().next().unwrap();
+        assert!(built.has_certificates() && !built.has_secret() && !built.has_keys());
+        assert_eq!(built.certificate_key(), "tls_client_spiffe_bundle_url");
+        assert_eq!(
+            built.spiffe.as_ref().unwrap().source.inner.trust_domain,
+            "example.org"
+        );
+        assert!(c.fetches_certificates_of("coder"));
+
+        for (bad, want) in [
+            (
+                AgentConfig {
+                    tls_client_ca_pem_path: Some(ca_file.clone()),
+                    ..entry.clone()
+                },
+                "set tls_client_spiffe_bundle_url (the CAs of a SPIFFE bundle) or \
+                 tls_client_ca_pem_path (the CAs of a file), not both",
+            ),
+            (
+                AgentConfig {
+                    tls_client_cert_sha256: Some(vec!["ab".repeat(32)]),
+                    ..entry.clone()
+                },
+                "does not go with tls_client_cert_sha256 or tls_client_cert_from_jwks",
+            ),
+            (
+                AgentConfig {
+                    tls_client_crl_paths: Some(vec!["a.crl".into()]),
+                    ..entry.clone()
+                },
+                "the tls_client_crl_* keys do not go with tls_client_spiffe_bundle_url",
+            ),
+            (
+                AgentConfig {
+                    tls_client_crl_missing: Some(crate::config::ClientCrlRule::Allow),
+                    ..entry.clone()
+                },
+                "the tls_client_crl_* keys do not go with tls_client_spiffe_bundle_url",
+            ),
+            (
+                AgentConfig {
+                    tls_client_auth_san_uri: None,
+                    tls_client_auth_san_dns: Some("coder.agents".into()),
+                    ..entry.clone()
+                },
+                "needs tls_client_auth_san_uri (a SPIFFE ID), not tls_client_auth_san_dns",
+            ),
+            (
+                AgentConfig {
+                    tls_client_auth_san_uri: None,
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_url needs tls_client_auth_san_uri",
+            ),
+            (
+                AgentConfig {
+                    tls_client_auth_san_uri: Some("https://example.org/coder".into()),
+                    ..entry.clone()
+                },
+                "needs a tls_client_auth_san_uri that is a SPIFFE ID",
+            ),
+            (
+                AgentConfig {
+                    tls_client_auth_san_uri: Some("spiffe://Example.org/coder".into()),
+                    ..entry.clone()
+                },
+                "tls_client_auth_san_uri is not a valid SPIFFE ID",
+            ),
+            (
+                from_bundle("coder", "http://spire.example.org/bundle", CODER_ID),
+                "must be https://",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_url: None,
+                    tls_client_spiffe_bundle_ca_pem_path: Some(ca_file.clone()),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_ca_pem_path needs tls_client_spiffe_bundle_url",
+            ),
+            (
+                AgentConfig {
+                    tls_client_spiffe_bundle_ca_pem_path: Some(dir.path().join("missing.pem")),
+                    ..entry.clone()
+                },
+                "tls_client_spiffe_bundle_ca_pem_path",
+            ),
+        ] {
+            let e = refused(&[bad]);
+            assert!(e.starts_with("[[agents]] `coder`: "), "{e}");
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        // With tls_client_cert_from_jwks the x5c rules refuse first.
+        let e = refused(&[AgentConfig {
+            tls_client_cert_from_jwks: true,
+            jwks_url: Some("https://keys.example/a".into()),
+            ..entry.clone()
+        }]);
+        assert!(e.contains("not both"), "{e}");
+
+        // One URL, one trust domain: in one list, and across the agents and the PEPs.
+        let other_td = from_bundle("other", BUNDLE_URL, "spiffe://other.org/x");
+        let e = refused(&[entry.clone(), other_td.clone()]);
+        assert!(
+            e.contains(
+                "is also the bundle URL of an entry whose tls_client_auth_san_uri is in \
+                        trust domain \"example.org\", not \"other.org\""
+            ),
+            "{e}"
+        );
+        let rules = ClientRules::from_config(&tls_config());
+        let e = rules
+            .check(
+                std::slice::from_ref(&entry),
+                std::slice::from_ref(&other_td),
+                now(),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("[[peps]] `other`: "), "{e}");
+        // The same URL written differently is the same URL.
+        let e = refused(&[
+            entry.clone(),
+            from_bundle(
+                "other",
+                "HTTPS://Spire.Example.org:443/bundle",
+                "spiffe://other.org/x",
+            ),
+        ]);
+        assert!(e.contains("not \"other.org\""), "{e}");
+        // One URL, one endpoint CA file.
+        let e = refused(&[
+            entry.clone(),
+            AgentConfig {
+                tls_client_spiffe_bundle_ca_pem_path: Some(ca_file.clone()),
+                ..from_bundle("reviewer", BUNDLE_URL, REVIEWER_ID)
+            },
+        ]);
+        assert!(e.contains("must name the same file, or none"), "{e}");
+        // Entries of one trust domain share one source.
+        let c = Clients::agents(
+            &[
+                entry.clone(),
+                from_bundle("reviewer", BUNDLE_URL, REVIEWER_ID),
+            ],
+            policy(),
+        )
+        .unwrap();
+        let src = |id: &str| c.find(id).unwrap().spiffe.as_ref().unwrap().source.clone();
+        assert!(src("coder").is(&src("reviewer")));
+        // One name, one client: with a CA file entry too.
+        let e = refused(&[
+            entry.clone(),
+            AgentConfig::with_tls_client_auth_san_uri("filed", &ca_file, CODER_ID),
+        ]);
+        assert!(e.contains("is also the name of `coder`"), "{e}");
+        let e = refused(&[entry.clone(), from_bundle("twice", BUNDLE_URL, CODER_ID)]);
+        assert!(e.contains("is also the name of `coder`"), "{e}");
+
+        // An [[actor_trust]] entry that reads this URL for another trust domain.
+        let mut config = tls_config();
+        config.actor_trust = vec![crate::config::ActorTrustConfig {
+            issuer: None,
+            jwks_url: None,
+            spiffe_trust_domain: Some("Other.org".into()),
+            spiffe_bundle_url: Some("https://spire.example.org/bundle".into()),
+            ca_pem_path: None,
+            audience: "attenuo".into(),
+            subject_to_agent: crate::config::SubjectToAgent::SpiffePath,
+            allowed_algs: vec!["ES256".into()],
+            jwks_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+        }];
+        let e = ClientRules::from_config(&config)
+            .check(std::slice::from_ref(&entry), &[], now())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains(
+                "is the spiffe_bundle_url of the [[actor_trust]] entry of trust domain \
+                        \"other.org\""
+            ),
+            "{e}"
+        );
+        config.actor_trust[0].spiffe_trust_domain = Some("example.org".into());
+        ClientRules::from_config(&config)
+            .check(std::slice::from_ref(&entry), &[], now())
+            .unwrap();
+        // Needs a listener that takes client certificates.
+        let e = ClientRules::from_config(&crate::config::Config::default())
+            .check(std::slice::from_ref(&entry), &[], now())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.starts_with("[[agents]] `coder`: tls_client_spiffe_bundle_url needs [server.tls]"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_list_digest_and_the_changes_cover_tls_client_spiffe_bundle_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = TestCa::new("endpoint CA");
+        let ca = first.write(dir.path(), "endpoint-ca.pem");
+        let built = |list: &[AgentConfig]| Clients::agents(list, policy()).unwrap();
+        let s = AgentConfig::with_secret_sha256("planner", sha("p"));
+        let coder = AgentConfig {
+            tls_client_spiffe_bundle_ca_pem_path: Some(ca.clone()),
+            ..from_bundle("coder", BUNDLE_URL, CODER_ID)
+        };
+        let list = [s.clone(), coder.clone()];
+        let old = built(&list);
+        let digest = |rows: Value| hex::encode(Sha256::digest(rows.to_string().as_bytes()));
+        assert_eq!(
+            list_sha256(&list, &old),
+            digest(json!([
+                ["coder", null, [], {
+                    "tls_client_spiffe_bundle_url": BUNDLE_URL,
+                    "tls_client_spiffe_bundle_ca_pem_path": ca.display().to_string(),
+                    "tls_client_spiffe_bundle_ca_pem_sha256":
+                        hex::encode(Sha256::digest(first.pem.as_bytes())),
+                    "tls_client_auth_san_uri": CODER_ID,
+                }],
+                ["planner", sha("p"), []]
+            ]))
+        );
+        // A list without the setting keeps its digest.
+        assert_eq!(
+            list_sha256(std::slice::from_ref(&s), &built(std::slice::from_ref(&s))),
+            "2344eebf03579c4299b82a1cbadce9f3e3c2dbc0fa2758e713d38b3353821746"
+        );
+        let changed = |old: (&[AgentConfig], &Clients), new: (&[AgentConfig], &Clients)| {
+            entry_changes(old, new).changed
+        };
+        let again = built(&list);
+        assert!(changed((&list, &old), (&list, &again)).is_empty());
+        // A new endpoint CA file content, another URL, another name, no endpoint CA file.
+        std::fs::write(&ca, TestCa::new("second").pem).unwrap();
+        let rotated = built(&list);
+        assert_eq!(changed((&list, &old), (&list, &rotated)), ["coder"]);
+        for other in [
+            AgentConfig {
+                tls_client_spiffe_bundle_url: Some("https://spire.example.org/other".into()),
+                ..coder.clone()
+            },
+            AgentConfig {
+                tls_client_auth_san_uri: Some(REVIEWER_ID.into()),
+                ..coder.clone()
+            },
+            from_bundle("coder", BUNDLE_URL, CODER_ID),
+        ] {
+            let l = [s.clone(), other];
+            assert_eq!(changed((&list, &rotated), (&l, &built(&l))), ["coder"]);
+            assert_ne!(list_sha256(&list, &rotated), list_sha256(&l, &built(&l)));
+        }
+    }
+
+    /// The bundle roots decide, with every rule of `tls_client_auth`, and the one answer.
+    #[tokio::test]
+    async fn a_certificate_from_a_bundle_root_authenticates_its_client_by_spiffe_id() {
+        let (td_root, other_root) = (
+            TestCa::new("example.org root"),
+            TestCa::new("other.org root"),
+        );
+        let (sets, _) = bundle_rules()
+            .check(
+                &[
+                    from_bundle("coder", BUNDLE_URL, CODER_ID),
+                    from_bundle("reviewer", BUNDLE_URL, REVIEWER_ID),
+                    from_bundle(
+                        "stranger",
+                        "https://spire.other.org/",
+                        "spiffe://other.org/x",
+                    ),
+                    AgentConfig::with_secret_sha256("planner", sha("p")),
+                ],
+                &[],
+                now(),
+            )
+            .unwrap();
+        let c = sets.agents;
+        let (_, calls) = fake_bundle(&c, "coder", bundle_doc(&[&td_root], 4));
+        let (_, other_calls) = fake_bundle(&c, "stranger", bundle_doc(&[&other_root], 1));
+        let h = HeaderMap::new();
+        let check = |id: &'static str, cert: ClientCertificate| {
+            let c = &c;
+            let h = &h;
+            async move {
+                let mut f = FetchedKey::none();
+                c.fetch_certificate(&mut f, &[id], Some(&cert), now()).await;
+                c.authenticate_with(h, Some(id), None, None, &f, Some(&cert), now())
+            }
+        };
+        let good = td_root.client(vec![uri(CODER_ID)]);
+        let ok = check("coder", good.clone()).await.unwrap();
+        assert_eq!((ok.id(), ok.method()), ("coder", ClientMethod::Tls));
+        assert_eq!(
+            ok.client_cert_audit(),
+            Some(
+                json!({"x5t#S256": good.x5t_s256(), "source": "tls", "spiffe_bundle": {
+                    "roots_sha256": crate::client_spiffe::roots_sha256(&[
+                        rustls::pki_types::CertificateDer::from(td_root.der.clone())
+                    ]),
+                    "sequence": 4,
+                }})
+            )
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let one_answer = |r: Result<Authenticated, ApiError>, what: &str| {
+            let e = r.expect_err(what);
+            assert_eq!(e.stable_code(), "client_authentication_failed", "{what}");
+            assert_eq!(e.detail, CERT_REFUSED, "{what}");
+        };
+        // Another entry's SPIFFE ID; the right ID in another trust domain; two URI names;
+        // a certificate of the other trust domain's root, with this entry's ID; a DNS name.
+        one_answer(check("reviewer", good.clone()).await, "another entry's ID");
+        one_answer(
+            check(
+                "coder",
+                td_root.client(vec![uri("spiffe://other.org/ns/agents/sa/coder")]),
+            )
+            .await,
+            "another trust domain",
+        );
+        one_answer(
+            check(
+                "coder",
+                td_root.client(vec![uri(CODER_ID), uri("spiffe://example.org/extra")]),
+            )
+            .await,
+            "two URI names",
+        );
+        one_answer(
+            check("coder", other_root.client(vec![uri(CODER_ID)])).await,
+            "another bundle's root",
+        );
+        one_answer(
+            check(
+                "stranger",
+                td_root.client(vec![uri("spiffe://other.org/x")]),
+            )
+            .await,
+            "a root of trust domain A for an ID of trust domain B",
+        );
+        assert!(check(
+            "stranger",
+            other_root.client(vec![uri("spiffe://other.org/x")])
+        )
+        .await
+        .is_ok());
+        // Without the lookup: refused.
+        one_answer(
+            c.authenticate(&h, Some("coder"), None, None, Some(&good), now()),
+            "not fetched",
+        );
+        // A certificate without the entry's ID makes no fetch; a refetch for the root of
+        // another trust domain is held back by the cooldown.
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..20 {
+            one_answer(
+                check("coder", td_root.client(vec![uri(REVIEWER_ID)])).await,
+                "no fetch",
+            );
+            one_answer(
+                check("coder", other_root.client(vec![uri(CODER_ID)])).await,
+                "cooldown",
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
+        assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // At most MAX_CERTIFICATE_LOOKUPS bundles per request.
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(
+            &mut f,
+            &["coder", "reviewer", "stranger"],
+            Some(&good),
+            now(),
+        )
+        .await;
+        assert_eq!(
+            f.lookups(),
+            1,
+            "a certificate without the name is not looked up"
+        );
+        let all = td_root.client(vec![
+            uri(CODER_ID),
+            uri(REVIEWER_ID),
+            uri("spiffe://other.org/x"),
+        ]);
+        let mut f = FetchedKey::none();
+        c.fetch_certificate(
+            &mut f,
+            &["coder", "reviewer", "stranger"],
+            Some(&all),
+            now(),
+        )
+        .await;
+        assert_eq!(f.lookups(), MAX_CERTIFICATE_LOOKUPS);
+        assert!(matches!(
+            f.bundles[2].outcome,
+            Err("too_many_certificate_lookups")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reload_keeps_the_bundle_in_force() {
+        let root = TestCa::new("example.org root");
+        let list = [from_bundle("coder", BUNDLE_URL, CODER_ID)];
+        let rules = bundle_rules();
+        let (old, _) = rules.check(&list, &[], now()).unwrap();
+        let (_, calls) = fake_bundle(&old.agents, "coder", bundle_doc(&[&root], 1));
+        let cert = root.client(vec![uri(CODER_ID)]);
+        let mut f = FetchedKey::none();
+        old.agents
+            .fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
+        assert!(f.bundles[0].outcome.is_ok());
+        let (new, _) = rules.check(&list, &[], now()).unwrap();
+        let (_, new_calls) = fake_bundle(&new.agents, "coder", bundle_doc(&[&root], 1));
+        new.inherit_bundles(&old);
+        let mut f = FetchedKey::none();
+        new.agents
+            .fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
+        assert!(f.bundles[0].outcome.is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Another trust domain or URL is not inherited.
+        let moved = [from_bundle(
+            "coder",
+            "https://spire.example.org/v2",
+            CODER_ID,
+        )];
+        let (other, _) = rules.check(&moved, &[], now()).unwrap();
+        let (_, other_calls) = fake_bundle(&other.agents, "coder", bundle_doc(&[&root], 1));
+        other.inherit_bundles(&old);
+        let mut f = FetchedKey::none();
+        other
+            .agents
+            .fetch_certificate(&mut f, &["coder"], Some(&cert), now())
+            .await;
+        assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

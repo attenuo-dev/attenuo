@@ -977,7 +977,7 @@ impl PepKeys {
         // `client_assertion` (the only place it may be), `pep_id`, `pep_secret` and
         // `evaluations` are read from it. A body that does not parse is refused later, by the
         // check that parses it.
-        let top = (wanted && clients.peps.fetches_keys())
+        let top = (wanted && (clients.peps.fetches_keys() || clients.peps.fetches_certificates()))
             .then(|| serde_json::from_slice::<Map<String, Value>>(body).ok())
             .flatten();
         let assertion = top

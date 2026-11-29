@@ -376,7 +376,9 @@ impl AppState {
             );
         }
         // `[[agents]]` and `[[peps]]`, with the check `POST /admin/agents/reload` makes too.
-        let client_rules = ClientRules::from_config(config).with_metrics(metrics.clone());
+        let client_rules = ClientRules::from_config(config)
+            .with_metrics(metrics.clone())
+            .with_clock(clock.clone());
         let (clients, warnings) =
             client_rules.check(&config.agents, &config.peps, clock.now_utc())?;
         crate::client_crl::log_in_force(clients.crl_sets());

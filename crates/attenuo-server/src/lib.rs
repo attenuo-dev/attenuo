@@ -89,6 +89,7 @@ pub(crate) mod client_cert;
 pub(crate) mod client_cert_verifier;
 pub(crate) mod client_crl;
 pub(crate) mod client_pki;
+pub(crate) mod client_spiffe;
 pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
 pub mod config;
@@ -123,8 +124,9 @@ pub(crate) mod tls;
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client
 /// certificate check (`client_pki`) for `client_pki_der`, the CRL file reads (`client_crl`)
 /// for `client_crl_der`, the RFC 9440 header reads (`forwarded`) for
-/// `forwarded_client_cert`, and the `x5c` reads of a client's JWK Set (`client_x5c`) for
-/// `client_x5c`. **Not a public API**: behind the
+/// `forwarded_client_cert`, the `x5c` reads of a client's JWK Set (`client_x5c`) for
+/// `client_x5c`, and the SPIFFE bundle reads (`client_spiffe`) for `client_spiffe_bundle`.
+/// **Not a public API**: behind the
 /// `fuzzing` feature, which only `fuzz/Cargo.toml` enables, hidden from the docs, and free to
 /// change or go with any release.
 /// Each wrapper calls the server's own function; none holds logic of its own.
@@ -267,6 +269,33 @@ pub mod fuzzing {
     pub fn x5c_spki_is_jwk(spki: &[u8], jwk: &str) -> Option<bool> {
         let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(jwk).ok()?;
         Some(crate::client_x5c::spki_is_jwk(spki, &jwk))
+    }
+
+    /// What a fetched SPIFFE bundle document goes through before it is put in force:
+    /// `client_spiffe::parse` and the roots as trust anchors (`client_spiffe::Roots::new`).
+    /// The SHA-256 of each root in the order kept, `client_spiffe::roots_sha256` of them,
+    /// `spiffe_sequence` and `spiffe_refresh_hint`; or the refusal. A text that is not JSON is
+    /// refused as the fetch refuses it.
+    #[allow(clippy::type_complexity)]
+    pub fn spiffe_bundle(
+        text: &str,
+    ) -> Result<(Vec<[u8; 32]>, String, Option<u64>, Option<u64>), String> {
+        use sha2::Digest as _;
+        let doc: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| "not JSON".to_owned())?;
+        let parsed = crate::client_spiffe::parse(&doc)?;
+        crate::client_spiffe::Roots::new(parsed.roots.clone())?;
+        let shas = parsed
+            .roots
+            .iter()
+            .map(|c| sha2::Sha256::digest(c.as_ref()).into())
+            .collect();
+        Ok((
+            shas,
+            crate::client_spiffe::roots_sha256(&parsed.roots),
+            parsed.sequence,
+            parsed.refresh_hint,
+        ))
     }
 
     /// What `client_crl::parse` reads from a CRL file's bytes (PEM or DER), up to its
