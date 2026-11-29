@@ -1,0 +1,134 @@
+---
+status: proposed
+date: 2026-11-29
+decision-makers: []
+consulted: []
+informed: []
+---
+
+# ADR-0030. The proxy adds the upstream's credential after the policy allows the call
+
+## Context and Problem Statement
+
+An `[[upstreams]]` entry has a name and a URL. A real MCP server (GitHub, Slack, a company API) also wants a credential: a bearer token or an API key header. The proxy never forwards the agent's `Authorization` header, because that is the agent's attenuo token, and it forwards no other header of the agent except `Accept`, `Content-Type` and `Last-Event-ID`. So today an upstream that checks a credential cannot be used through attenuo at all, unless it trusts the proxy by network placement. The only way out is to give the agent the upstream's credential, and then the agent could call the upstream directly, around attenuo. That defeats the point: the agent should hold only its narrow attenuo token, and the proxy should add the upstream's credential once the policy has allowed the call.
+
+This was one of the main things stopping adoption. How should the proxy hold and send an upstream's credential, without the secret leaking into the places attenuo writes things (logs, audit, metrics, traces, admin answers), and without sending it anywhere but the upstream?
+
+## Decision Drivers
+
+- The agent never holds the upstream's credential, and the upstream never sees the agent's attenuo token.
+- Nothing the agent sends can replace the credential, or travel next to it in the same header.
+- A call the policy denies sends nothing upstream.
+- The credential goes only to the configured URL: no redirect carries it elsewhere, and it does not cross the network in cleartext unless the operator says so.
+- The secret is not in the config file, and it is in no log line, error message, audit record, metric, trace, admin answer or `Debug` output.
+- Follow the repo's existing secret handling: `secret_env` names an environment variable (`[approvals.notify]`), files with a secret follow the TLS private key rule, `allow_insecure_http` is the opt-in for plain `http://` (`[server]`).
+- No new dependency. The hash of every existing audit record stays the same.
+
+## Considered Options
+
+- A. Forward the agent's own `Authorization` (or a second header) to the upstream.
+- B. A static credential per upstream, from an environment variable or a file, added by the proxy to every request it sends to that upstream.
+- C. B, and also an inline `secret` key in the config file.
+- D. Per-user upstream tokens, or an OAuth token exchange to the upstream for each call.
+
+## Decision Outcome
+
+Chosen option: B.
+
+**The configuration.** A table under the upstream:
+
+```toml
+[[upstreams]]
+name = "github"
+url = "https://api.githubcopilot.com/mcp/"
+
+[upstreams.credential]
+kind = "bearer"                                  # Authorization: Bearer <secret>
+secret_path = "/run/secrets/github-mcp-token"    # or secret_env = "GITHUB_MCP_TOKEN"
+```
+
+`kind = "header"` with `header = "X-Api-Key"` sends `X-Api-Key: <secret>`; with `header = "Authorization"` it sends an `Authorization` value in another scheme (`token ...`, `Basic ...`). Exactly one of `secret_env` and `secret_path`. A table rather than flat keys on the upstream, because it groups what belongs to the credential and leaves room for other kinds later without more keys on `[[upstreams]]`. `secret_env` is the name `[approvals.notify]` and `[leases.notify]` already use. `secret_path` follows the `*_path` names of the other files (`key_pem_path`, `ca_pem_path`).
+
+**No inline secret (option C rejected).** The older `[audit.sink] bearer_token` and `[admin] token` take a value in the file, but the newer sections (`[approvals.notify]`, `[leases.notify]` with `headers` naming variables, `[[ext_authz]]` with a `secret_sha256`) do not. An upstream token is usually a long-lived, broad credential (a GitHub token, say), the most valuable thing in the file. A config file is copied, committed, pasted into issues and backed up; a variable or a mounted file is not. So there is no key for the value. A `secret = "..."` written by mistake is an unknown key and refuses to start. The start-up error then names its line and key and no longer quotes the line: `Config::load` and `Config::load_with_env` now report a TOML error as a reload already does (`toml_error_text`). This changes the text of every start-up TOML error (the line is no longer shown under it); the line number and key are still there.
+
+**Reading the secret.** Once, at start, in `AppState::from_config` (`crates/attenuo-server/src/upstream_credentials.rs`), before storage is opened. The variable must be set, non-empty and UTF-8. The file is read with the TLS key reader (`tls::read_file` with the secret rule): a regular file, bounded in size, opened without blocking, and on Unix owned by the server's user with no bit for group or others, or by root with group read at most (PostgreSQL's `ssl_key_file` rule, as `[server.tls] key_pem_path`). The repo refuses a key file open to others rather than warn, so this refuses too. One trailing newline is dropped, because `echo` and editors leave one. The secret must then be 1 to 4096 bytes of printable ASCII, with no space at either end and none at all for a bearer; a second line, a control character or a non-ASCII byte is refused. Every refusal names the upstream and the variable or file, never the value. The buffers the secret is read into are zeroed when dropped (`zeroize`, already in the tree for the CLI). The one long-lived copy is the `HeaderValue` the proxy sends; it is marked sensitive (HTTP/2 does not put it in a compression table, and its `Debug` prints `Sensitive`), and it cannot be zeroed.
+
+**What the proxy does.** The resolved credentials reach the proxy as `ProxyConfig::credentials`, each with the URL it was configured for. The proxy holds one `Upstream { url, credential }` per mount, and every request it sends there goes through one function, `Upstream::request`, which sets the credential header last with `HeaderMap::insert`, replacing any header of that name. That covers `initialize`, list requests, allowed calls, notifications, the `GET` listen stream, the session `DELETE` and the `DELETE` the proxy sends for a session it refused (all of which a real upstream checks). A credential resolved for another URL is not used, and an upstream whose configuration names a credential without a resolved one is not mounted (its path answers `404 unknown_server`), so a library caller that forgets to resolve does not send calls without the credential the configuration asks for.
+
+**The agent's headers, before and after.** Before: the proxy forwarded `Accept`, `Content-Type`, `Last-Event-ID` and its own checked `Mcp-Session-Id`, and dropped every other header, `Authorization` included. After: the same, plus the configured credential. A header name the proxy forwards or sets itself, one HTTP owns, `DPoP`, `Proxy-Authorization` and `X-Attenuo-*` cannot be a credential header, so no header of the agent can share a name with the credential. Tests check that the agent's attenuo token reaches no upstream, with and without a credential, and that an agent's `X-Api-Key` loses to the configured one.
+
+**Only to the configured URL.** The upstream client never follows redirects (SR-02), so a `307` to another host carries nothing there; a test checks the redirect target receives no request. The URL must be `https://`, or `http://` to a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`), the rule the JWKS and SPIFFE bundle fetches use. Plain `http://` to any other host refuses to start unless `allow_insecure_http = true` in the credential's table, which logs a warning at start; set on an `https://` or loopback URL it refuses, since it would do nothing (as `[server] allow_insecure_http` with `[server.tls]`). A URL with user info refuses too: it would be a second credential, sent by the HTTP client as Basic auth.
+
+**Reload.** No reload route reads `[[upstreams]]`, so the credential does not reload: a new secret, a changed file or a changed table takes a restart. The agent and key reloads already list `[[upstreams]]` under `restart_needed` when that section of the file changed. A changed secret file or variable does not show there, because the file only names it.
+
+**The audit record.** An allowed decision on a call to an upstream with a credential gets `"upstream_credential": "bearer"` (or `"header"`): the kind, never the value or the header name. The proxy sets `ToolCall::upstream_credential`, which is not serialized and not read from input; `DecisionRecord::new` copies it on an allow only, and `with_kind` drops it for any kind but `decision`, so a `tool_result`, an approval record or a deny never has it. A decision asked by an external gateway (`/ext-authz/v1/mcp/{server}`) never has it either, because the gateway forwards the call, not the proxy. The member is omitted when absent, so every existing record keeps its bytes and hash; `crates/attenuo-audit/tests/audit.rs` pins the golden record's hash unchanged and the hash of a record with the member (checked by hand against the hash construction).
+
+### Consequences
+
+- Good, because an agent can use an upstream that checks a credential without ever holding it, and the upstream sees only the proxy's credential.
+- Good, because the secret is never in the config file, and a mistyped inline one does not reach the start-up error.
+- Good, because the audit log shows which allowed calls went out with the proxy's credential.
+- Bad, because a new long-lived secret now lives in the server's process and on its disk or in its environment. Whoever can read the server's files, environment or memory gets the upstream credential, with all the access it carries, for every user; see the [threat model](../spec/threat-model.md).
+- Bad, because every caller of an upstream uses the same credential: the upstream cannot tell users apart, and its own audit names the proxy's account. attenuo's audit log is the one that names the user.
+- Bad, because a changed secret takes a restart, and nothing warns that the file or variable changed.
+- Bad, because an older build cannot verify a log that holds a record with `upstream_credential`: it reads the record without the member, so the hash it computes does not match. This happens only once a credential is configured. Readers of the log are upgraded with the server.
+- Neutral, because the public Rust API gains `UpstreamConfig::credential`, `ProxyConfig::credentials`, the `credential` module, `ToolCall::upstream_credential` and `DecisionRecord::upstream_credential`; code that builds those structs with literals must add the field.
+- Neutral, because the start-up error of a malformed config file no longer quotes the line it refused.
+
+### What this does not cover
+
+- If `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set in the server's environment, the upstream client sends its requests through that forward proxy (reqwest's default). For an `https://` upstream the forward proxy sees the host only. For an `http://` upstream, loopback included, it sees the credential. Set `NO_PROXY` for loopback upstreams, or leave those variables unset for the server.
+- `localhost` counts as loopback by name, as for the JWKS fetch, but the upstream client resolves it with the system resolver. A resolver that sends `localhost` elsewhere would get the credential over plain HTTP. Use `127.0.0.1` or `[::1]` in an `http://` upstream URL with a credential.
+- A compromised or hostile upstream gets the credential it was configured with, as any client of it would. The credential should be one that upstream issued, for that upstream only.
+
+### Follow-ups (out of scope)
+
+- Per-user upstream tokens: the user's own token for the upstream, so the upstream can tell users apart.
+- OAuth token exchange to the upstream (RFC 8693, or the MCP authorization flow) per call or per run.
+- Token refresh: a short-lived upstream token renewed by the server.
+- Secret managers: Vault, cloud KMS and secret stores, read directly rather than through a file or variable.
+- Reloading a credential without a restart.
+
+### Confirmation
+
+- `crates/attenuo-proxy/tests/upstream_credentials.rs`, over real sockets with a fake upstream that records every header it receives:
+  - `an_allowed_call_carries_the_bearer_and_never_the_agents_token`, with `initialize` and `tools/list`, and the record naming `bearer`;
+  - `a_denied_call_sends_nothing_and_records_no_credential`;
+  - `an_agents_header_of_the_same_name_does_not_win`;
+  - `without_a_credential_no_authorization_reaches_the_upstream`;
+  - `get_delete_and_the_proxys_own_delete_carry_it`;
+  - `a_redirect_does_not_carry_the_credential`;
+  - `a_credential_resolved_for_another_url_is_never_sent`;
+  - `the_configs_debug_never_shows_the_secret`.
+- `crates/attenuo-proxy/tests/upstream_credential_logs.rs`: no log line, of any crate at `TRACE`, holds the secret.
+- `crates/attenuo-server/tests/upstream_credentials.rs`, a server started from its TOML file: a file secret and an environment secret each reach their own upstream on allowed calls only; a missing variable, an empty or oversized file, a second line, a file open to others, a missing source, an inline `secret` key and plain `http://` off loopback each refuse to start without echoing the secret; `allow_insecure_http` lets the last start.
+- `crates/attenuo-server/tests/upstream_credentials_redaction.rs`: the secret is in no log line, in no answer of `GET /admin/audit`, `/admin/audit/records/{id}`, `/admin/whoami`, `/admin/audit/verify`, `/readyz` or `/healthz`, in no metric, in no byte of the audit database file, and in no `Debug`, serialization or section digest of the configuration; the audit log names `bearer` and `header` on the allowed calls and nothing on the denied one.
+- Unit tests in `crates/attenuo-proxy/src/credential.rs`, `crates/attenuo-server/src/upstream_credentials.rs` and `crates/attenuo-core/src/decision.rs`; the golden hashes in `crates/attenuo-audit/tests/audit.rs`.
+- The guide's `curl` against `fake_mcp --require-header` ([Integrating MCP clients](../guides/integrating-mcp-clients.md#giving-the-upstream-its-own-credential)).
+
+## Pros and Cons of the Options
+
+### A. Forward the agent's credential
+
+- Good, because it needs no configuration in attenuo.
+- Bad, because the agent then holds the upstream credential and can call the upstream around attenuo, which is what attenuo exists to prevent.
+
+### B. A static credential per upstream, from a variable or a file
+
+- Good, because the agent never holds it, and it fits how the repo already handles secrets.
+- Good, because it covers the common case: one service account or API key per upstream.
+- Bad, because it is the same for every user, and changing it takes a restart.
+
+### C. B with an inline secret
+
+- Good, because it is the easiest to try.
+- Bad, because the most valuable secret of the deployment would sit in a file that is copied and committed.
+
+### D. Per-user tokens or token exchange to the upstream
+
+- Good, because the upstream could tell users apart and each token could be narrow.
+- Bad, because it needs a token store, a refresh path and a per-upstream OAuth flow; it is the follow-up, not the first step.
+
+## More Information
+
+Related: [ADR-0001](0001-separate-enforcement-layer.md) (the separate enforcement layer), the redirect rule of the [threat model](../spec/threat-model.md) (SR-02), and the TLS key file rule of [ADR-0018](0018-native-tls-listener.md). The keys are in the [configuration reference](../reference/config.md#upstreamscredential), and the record member in the [audit log](../concepts/audit-log.md#what-a-record-holds).
