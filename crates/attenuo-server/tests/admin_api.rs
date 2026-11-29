@@ -934,6 +934,7 @@ fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec
             decided_at: None,
             consumed_by: None,
             jkt: None,
+            x5t_s256: None,
         };
         let (a, created) = h.state.leases.create_approval(&a).unwrap();
         assert!(created);

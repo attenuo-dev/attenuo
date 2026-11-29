@@ -44,7 +44,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -91,6 +91,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       (the last seq pruned, its hash, the prune record, the archive digest, the \
                       deletion state); empty until the first prune",
         apply: v5_audit_anchors,
+    },
+    Migration {
+        version: 6,
+        description: "approvals get `x5t_s256` (nullable text): the certificate thumbprint the \
+                      request that asked for an approval showed, so only that certificate can \
+                      consume it; existing approvals have none",
+        apply: v6_approval_certificate,
     },
 ];
 
@@ -314,6 +321,14 @@ fn v4_lease_subject_issuer(conn: &Connection) -> Result<(), AuditError> {
 /// that is never pruned keeps its chain and checkpoints exactly as they were.
 fn v5_audit_anchors(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(ANCHOR_SCHEMA)?;
+    Ok(())
+}
+
+/// Migration 6: `approvals.x5t_s256`, the holder binding of an approval asked for with a
+/// certificate-bound token (ADR-0027), next to `jkt`. Nullable text: an approval stored before
+/// reads as one asked for without a certificate, which is what it was. No row changes.
+fn v6_approval_certificate(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch("ALTER TABLE approvals ADD COLUMN x5t_s256 TEXT NULL;")?;
     Ok(())
 }
 
@@ -551,16 +566,14 @@ mod tests {
         assert!(!object_exists(&conn, "a"));
     }
 
-    /// A build from before migration 5 (its list ends at 4) refuses a file this build
-    /// migrated, before reading or writing anything; this build finds it current. So a build
-    /// that does not know anchors never opens, and never reports as broken, a pruned log.
-    #[test]
-    fn a_build_before_migration_5_refuses_a_migrated_file() {
+    /// A build whose list ends before `last` refuses a file this build migrated, before
+    /// reading or writing anything; this build finds it current.
+    fn a_build_ending_at_refuses_a_migrated_file(last: u32) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v5.sqlite");
+        let path = dir.path().join("current.sqlite");
         let mut conn = Connection::open(&path).unwrap();
-        assert_eq!(migrate(&mut conn).unwrap().version, 5);
-        let older: Vec<Migration> = MIGRATIONS[..4]
+        assert_eq!(migrate(&mut conn).unwrap().version, SCHEMA_VERSION);
+        let older: Vec<Migration> = MIGRATIONS[..last as usize]
             .iter()
             .map(|m| Migration {
                 version: m.version,
@@ -570,13 +583,28 @@ mod tests {
             .collect();
         match run(&mut conn, &older).unwrap_err() {
             AuditError::SchemaTooNew { found, supported } => {
-                assert_eq!((found, supported), (5, 4));
+                assert_eq!((found, supported), (SCHEMA_VERSION, last));
             }
             other => panic!("expected SchemaTooNew, got {other:?}"),
         }
-        assert_eq!(version(&conn), 5);
+        assert_eq!(version(&conn), SCHEMA_VERSION);
         let mut second = Connection::open(&path).unwrap();
         assert_eq!(migrate(&mut second).unwrap().migrated_from, None);
+    }
+
+    /// A build from before migration 5 (its list ends at 4) refuses a migrated file. So a
+    /// build that does not know anchors never opens, and never reports as broken, a pruned log.
+    #[test]
+    fn a_build_before_migration_5_refuses_a_migrated_file() {
+        a_build_ending_at_refuses_a_migrated_file(4);
+    }
+
+    /// A build from before migration 6 (its list ends at 5) refuses a migrated file. So a
+    /// build that does not check an approval's certificate never consumes one with another
+    /// certificate, or with none (ADR-0027).
+    #[test]
+    fn a_build_before_migration_6_refuses_a_migrated_file() {
+        a_build_ending_at_refuses_a_migrated_file(5);
     }
 
     /// A negative `user_version` was not written by attenuo.

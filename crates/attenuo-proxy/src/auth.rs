@@ -57,6 +57,10 @@ pub struct CallContext {
     /// `cnf.jkt` of the calling hop's token when the request proved possession of its key
     /// ([`Authenticated::jkt`]).
     pub jkt: Option<String>,
+    /// `cnf.x5t#S256` of the calling hop's token when the request showed that TLS client
+    /// certificate ([`Authenticated::x5t_s256`]). With `jkt`, the holder binding a pending
+    /// approval is stored with and a granted one must be consumed with (ADR-0027).
+    pub x5t_s256: Option<String>,
 }
 
 /// The pending approval behind an `approval_required` decision.
@@ -293,6 +297,9 @@ pub struct Authenticated {
     pub jkt: Option<String>,
     /// The token is bound to a TLS client certificate and the request showed it.
     pub cert_bound: bool,
+    /// The token's `cnf.x5t#S256` when `cert_bound`: the certificate an approval for this hop
+    /// is bound to.
+    pub x5t_s256: Option<String>,
 }
 
 /// Authentication and authorization, as the proxy sees it.
@@ -320,6 +327,7 @@ pub trait Authorizer: Send + Sync {
             dpop_bound: false,
             jkt: None,
             cert_bound: false,
+            x5t_s256: None,
         })
     }
 

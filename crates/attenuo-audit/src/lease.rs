@@ -12,7 +12,7 @@ use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{rules, Approval, ApprovalState, Approver};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder};
 use crate::budget::{
     plan, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     DISTINCT_VALUE_KIND, USAGE_KINDS,
@@ -1448,39 +1448,54 @@ impl ApprovalStore for MemoryLeaseStore {
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
+    ) -> Result<ApprovalTake, AuditError> {
         let rows = self.rows.lock()?;
         if rules::live_lease(lease, rows.get(lease), now).is_err() {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
-        let Some(a) = approvals
-            .values_mut()
+        let usable: Vec<String> = approvals
+            .values()
             .map(|(_, a)| a)
             .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-            .min_by(|a, b| a.created_at.cmp(&b.created_at))
-        else {
-            return Ok(None);
+            .map(|a| a.id.clone())
+            .collect();
+        let picked = rules::pick(
+            usable
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| approvals.get(id).map(|(_, a)| (i, a))),
+            holder,
+        );
+        let id = match picked {
+            Ok(i) => &usable[i],
+            Err(other) => return Ok(other),
+        };
+        let Some((_, a)) = approvals.get_mut(id) else {
+            return Ok(ApprovalTake::Nothing);
         };
         a.state = ApprovalState::Consumed;
         a.consumed_by = Some(decision_id.to_owned());
-        Ok(Some(a.clone()))
+        Ok(ApprovalTake::Consumed(Box::new(a.clone())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
         &self,
         id: &str,
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
+    ) -> Result<ApprovalTake, AuditError> {
         let rows = self.rows.lock()?;
         if rules::live_lease(lease, rows.get(lease), now).is_err() {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
         let Some(a) = approvals
@@ -1488,11 +1503,14 @@ impl ApprovalStore for MemoryLeaseStore {
             .map(|(_, a)| a)
             .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
         else {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         };
+        if !holder.satisfies(a) {
+            return Ok(ApprovalTake::OtherHolder(a.id.clone()));
+        }
         a.state = ApprovalState::Consumed;
         a.consumed_by = Some(decision_id.to_owned());
-        Ok(Some(a.clone()))
+        Ok(ApprovalTake::Consumed(Box::new(a.clone())))
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {

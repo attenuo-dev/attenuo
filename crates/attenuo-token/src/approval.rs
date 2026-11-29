@@ -15,7 +15,10 @@
 //! | `iat` | when the approval was granted |
 //! | `exp` | the approval's `expires_at` |
 //! | `jti` | the approval id |
-//! | `cnf.jkt` | the calling hop's key thumbprint, when that hop's token is DPoP-bound |
+//! | `cnf.jkt` | the calling hop's key thumbprint, when the request that asked for the approval proved possession of that hop's DPoP key |
+//! | `cnf.x5t#S256` | the calling hop's certificate thumbprint, when the request that asked for the approval showed that hop's TLS client certificate |
+//!
+//! `cnf` holds at most one of the two (ADR-0027).
 //!
 //! Every claim comes from the stored approval, so the token for one grant is always the same
 //! bytes (Ed25519 signatures are deterministic). The token is a portable proof of the grant,
@@ -58,7 +61,8 @@ pub struct ApprovalClaims {
     pub exp: i64,
     /// The approval id.
     pub jti: String,
-    /// The calling hop's key, when its token is DPoP-bound.
+    /// The holder binding the request that asked for the approval proved: the calling hop's
+    /// DPoP key or TLS client certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cnf: Option<Confirmation>,
 }
@@ -83,8 +87,12 @@ pub struct ApprovalGrant<'a> {
     pub granted_at: OffsetDateTime,
     /// When the approval expires (`exp`).
     pub expires_at: OffsetDateTime,
-    /// `cnf.jkt` of the calling hop's token, if it is bound.
+    /// `cnf.jkt`: the calling hop's key thumbprint, when the request that asked for the
+    /// approval proved possession of that key.
     pub jkt: Option<&'a str>,
+    /// `cnf.x5t#S256`: the calling hop's certificate thumbprint, when the request that asked
+    /// for the approval showed that certificate. At most one of `jkt` and `x5t_s256`.
+    pub x5t_s256: Option<&'a str>,
 }
 
 /// Which binding claim of an approval token did not match the call it was presented with.
@@ -99,30 +107,34 @@ pub enum ApprovalMismatch {
     /// `ch` is the hash of another call.
     #[error("the approval token is for another call (`ch`)")]
     CallHash,
-    /// `cnf.jkt` does not match the calling hop's key binding.
+    /// `cnf` (`jkt` or `x5t#S256`) does not match the holder binding the call proved.
     #[error(
-        "the approval token is bound to another key, or the call's binding differs (`cnf.jkt`)"
+        "the approval token is bound to another key or certificate, or the call's binding \
+         differs (`cnf`)"
     )]
     Key,
 }
 
 impl ApprovalClaims {
     /// Check the binding claims against a call: the call's run, the calling hop's lease, the
-    /// call hash, and the calling hop's key thumbprint (`None` for a bearer hop). The key must
-    /// match exactly: a token minted for a bound hop is refused without that hop's key, and a
-    /// token with no `cnf` is refused for a bound hop.
+    /// call hash, and the holder binding the call proved (`holder`: the key thumbprint of a
+    /// DPoP-bound hop, the certificate thumbprint of a certificate-bound hop, `None` for a
+    /// bearer hop or a call that proved neither). The binding must match exactly, compared in
+    /// constant time: a token minted for a bound hop is refused without that hop's key or
+    /// certificate, and a token with no `cnf` is refused for a call that proved a binding.
     ///
     /// # Errors
     ///
     /// The first claim that differs, checked in this order: [`ApprovalMismatch::ChainId`],
     /// [`ApprovalMismatch::Lease`], [`ApprovalMismatch::CallHash`], [`ApprovalMismatch::Key`]
-    /// (also when only one of the token and the hop has a key).
+    /// (also when only one of the token and the call has a binding, or the two are of
+    /// different kinds).
     pub fn check_binding(
         &self,
         chain_id: &str,
         lease: &str,
         call_hash: &str,
-        jkt: Option<&str>,
+        holder: Option<&Confirmation>,
     ) -> Result<(), ApprovalMismatch> {
         if self.chain_id != chain_id {
             return Err(ApprovalMismatch::ChainId);
@@ -133,16 +145,16 @@ impl ApprovalClaims {
         if self.ch != call_hash {
             return Err(ApprovalMismatch::CallHash);
         }
-        // An approval is bound to a key only, never to a certificate.
-        let bound = match &self.cnf {
-            None => None,
-            Some(Confirmation::Jkt(k)) => Some(k.as_str()),
-            Some(Confirmation::X5tS256(_)) => return Err(ApprovalMismatch::Key),
+        let same = match (&self.cnf, holder) {
+            (None, None) => true,
+            (Some(bound), Some(proved)) => bound.same_as(proved),
+            _ => false,
         };
-        if bound != jkt {
-            return Err(ApprovalMismatch::Key);
+        if same {
+            Ok(())
+        } else {
+            Err(ApprovalMismatch::Key)
         }
-        Ok(())
     }
 
     /// `exp` as a time.
@@ -158,8 +170,19 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::Key`] or [`TokenError::Malformed`] if `jsonwebtoken` cannot encode or sign
-    /// the claims, which does not happen with the issuer's Ed25519 key.
+    /// the claims, which does not happen with the issuer's Ed25519 key;
+    /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`.
     pub fn issue_approval(&self, grant: &ApprovalGrant<'_>) -> Result<String, TokenError> {
+        let cnf = match (grant.jkt, grant.x5t_s256) {
+            (Some(_), Some(_)) => {
+                return Err(TokenError::Malformed(
+                    "an approval is bound to a key or to a certificate, not both".into(),
+                ))
+            }
+            (Some(k), None) => Some(Confirmation::jkt(k)),
+            (None, Some(t)) => Some(Confirmation::x5t_s256(t)),
+            (None, None) => None,
+        };
         let claims = ApprovalClaims {
             iss: self.config().issuer.clone(),
             aud: self.config().audience.clone(),
@@ -171,7 +194,7 @@ impl Issuer {
             iat: grant.granted_at.unix_timestamp(),
             exp: grant.expires_at.unix_timestamp(),
             jti: grant.approval_id.to_owned(),
-            cnf: grant.jkt.map(Confirmation::jkt),
+            cnf,
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
@@ -192,7 +215,7 @@ impl Verifier {
     /// [`TokenError::UnknownKeyId`] for a `kid` no trusted key has,
     /// [`TokenError::InvalidSignature`] for a signature no candidate key verifies,
     /// [`TokenError::Malformed`] for a token that is not a JWT of approval claims or has a
-    /// malformed `cnf.jkt`, [`TokenError::WrongType`], [`TokenError::WrongIssuer`],
+    /// malformed `cnf.jkt` or `cnf.x5t#S256`, [`TokenError::WrongType`], [`TokenError::WrongIssuer`],
     /// [`TokenError::WrongAudience`], and [`TokenError::Expired`] when `exp` is at or before
     /// `now`.
     pub fn verify_approval(
@@ -213,19 +236,13 @@ impl Verifier {
         if claims.exp <= now.unix_timestamp() {
             return Err(TokenError::Expired);
         }
-        match &claims.cnf {
-            Some(c @ Confirmation::Jkt(_)) if !c.is_well_formed() => {
-                return Err(TokenError::Malformed(
-                    "`cnf.jkt` is not a SHA-256 thumbprint".into(),
-                ));
+        if let Some(c) = &claims.cnf {
+            if !c.is_well_formed() {
+                return Err(TokenError::Malformed(format!(
+                    "`cnf.{}` is not a SHA-256 thumbprint",
+                    c.member()
+                )));
             }
-            // This server never binds an approval to a certificate.
-            Some(Confirmation::X5tS256(_)) => {
-                return Err(TokenError::Malformed(
-                    "an approval token is never bound to a certificate (`cnf.x5t#S256`)".into(),
-                ));
-            }
-            _ => {}
         }
         Ok(claims)
     }
@@ -239,6 +256,7 @@ mod tests {
     use time::{macros::datetime, Duration};
 
     const JKT: &str = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I";
+    const OTHER: &str = "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0";
 
     fn issuer() -> Issuer {
         Issuer::generate(IssuerConfig {
@@ -264,6 +282,7 @@ mod tests {
             granted_at: t0(),
             expires_at: t0() + Duration::seconds(120),
             jkt,
+            x5t_s256: None,
         }
     }
 
@@ -282,17 +301,18 @@ mod tests {
         assert_eq!(c.aud, "attenuo");
         assert_eq!(c.by, "user");
         assert_eq!(c.cnf.as_ref().unwrap().key_thumbprint(), Some(JKT));
-        assert_eq!(c.check_binding("L0", "L1", "ch1", Some(JKT)), Ok(()));
+        let key = Confirmation::jkt(JKT);
+        assert_eq!(c.check_binding("L0", "L1", "ch1", Some(&key)), Ok(()));
         assert_eq!(
-            c.check_binding("L9", "L1", "ch1", Some(JKT)),
+            c.check_binding("L9", "L1", "ch1", Some(&key)),
             Err(ApprovalMismatch::ChainId)
         );
         assert_eq!(
-            c.check_binding("L0", "L2", "ch1", Some(JKT)),
+            c.check_binding("L0", "L2", "ch1", Some(&key)),
             Err(ApprovalMismatch::Lease)
         );
         assert_eq!(
-            c.check_binding("L0", "L1", "ch2", Some(JKT)),
+            c.check_binding("L0", "L1", "ch2", Some(&key)),
             Err(ApprovalMismatch::CallHash)
         );
         assert_eq!(
@@ -305,18 +325,48 @@ mod tests {
             .unwrap();
         assert!(bearer.cnf.is_none());
         assert_eq!(
-            bearer.check_binding("L0", "L1", "ch1", Some(JKT)),
+            bearer.check_binding("L0", "L1", "ch1", Some(&key)),
             Err(ApprovalMismatch::Key)
         );
-        // An approval bound to a certificate matches no call, with a key or without one.
-        let mut cert = bearer.clone();
-        cert.cnf = Some(Confirmation::x5t_s256(JKT));
-        for jkt in [None, Some(JKT)] {
+        assert_eq!(bearer.check_binding("L0", "L1", "ch1", None), Ok(()));
+        // An approval bound to a certificate (ADR-0027) matches only a call that showed that
+        // certificate: not a key with the same thumbprint, not another certificate, not none.
+        let cert_token = i
+            .issue_approval(&ApprovalGrant {
+                jkt: None,
+                x5t_s256: Some(JKT),
+                ..grant(None)
+            })
+            .unwrap();
+        let cert = i.verifier().verify_approval(&cert_token, t0()).unwrap();
+        assert_eq!(cert.cnf, Some(Confirmation::x5t_s256(JKT)));
+        let same_cert = Confirmation::x5t_s256(JKT);
+        let other_cert = Confirmation::x5t_s256(OTHER);
+        assert_eq!(
+            cert.check_binding("L0", "L1", "ch1", Some(&same_cert)),
+            Ok(())
+        );
+        for wrong in [None, Some(&key), Some(&other_cert)] {
             assert_eq!(
-                cert.check_binding("L0", "L1", "ch1", jkt),
-                Err(ApprovalMismatch::Key)
+                cert.check_binding("L0", "L1", "ch1", wrong),
+                Err(ApprovalMismatch::Key),
+                "{wrong:?}"
             );
         }
+        // And a key-bound token is not satisfied by a certificate with the same thumbprint.
+        assert_eq!(
+            c.check_binding("L0", "L1", "ch1", Some(&same_cert)),
+            Err(ApprovalMismatch::Key)
+        );
+        // Never both.
+        assert!(matches!(
+            i.issue_approval(&ApprovalGrant {
+                jkt: Some(JKT),
+                x5t_s256: Some(JKT),
+                ..grant(None)
+            }),
+            Err(TokenError::Malformed(_))
+        ));
     }
 
     #[test]
@@ -398,6 +448,7 @@ mod tests {
                 granted_at: t0(),
                 expires_at: t0() + Duration::seconds(120),
                 jkt: Some(JKT),
+                x5t_s256: None,
             })
             .unwrap();
         let jwk_x = {

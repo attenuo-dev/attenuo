@@ -7,7 +7,9 @@
  * (same `kid`, same JWKS). Its claims bind it to one call of one hop of one run: `iss`, `aud`;
  * `sub` (the approver) and `by` (`user` or `operator`); `chain_id` and `lease` (the run and the
  * calling hop); `ch` (the call hash, {@link callHash}); `iat`, `exp`, `jti` (the approval id);
- * and `cnf.jkt` when the calling hop's token is DPoP-bound.
+ * and `cnf.jkt` when the request that asked for the approval proved the hop's DPoP key, or
+ * `cnf.x5t#S256` when it showed the TLS client certificate the hop's token is bound to
+ * (ADR-0027); never both.
  *
  * An agent retries the call with the token in `params._meta["dev.attenuo/approval"]`
  * ({@link META_APPROVAL_KEY}); `AttenuoClient.callToolWithApproval` does this. The server's
@@ -39,8 +41,10 @@ export interface ApprovalClaims {
   callHash: string;
   issuedAt: Date;
   expiresAt: Date;
-  /** `cnf.jkt`, or `undefined` for a bearer hop. */
+  /** `cnf.jkt`, or `undefined` unless the hop's token is DPoP-bound. */
   jkt: string | undefined;
+  /** `cnf.x5t#S256`, or `undefined` unless the hop's token is certificate-bound. */
+  x5tS256: string | undefined;
   issuer: string;
   audience: string;
   raw: Record<string, unknown>;
@@ -59,6 +63,11 @@ export interface ApprovalVerifyOptions {
    * leave it out to skip the check.
    */
   jkt?: string | null;
+  /**
+   * The calling hop's TLS client certificate thumbprint (`cnf.x5t#S256`), with the rules of
+   * `jkt`. Give at most one of `jkt` and `x5tS256`.
+   */
+  x5tS256?: string | null;
   issuer?: string;
   audience?: string;
   /** Seconds since the epoch (default: the clock). */
@@ -103,13 +112,17 @@ function seconds(v: unknown, claim: string): Date {
 /**
  * Verify an approval token offline against the issuer's JWKS and return its claims: the EdDSA
  * signature (key chosen by `kid`), header `typ`, `exp` against `now`, and each option that is
- * given. Throws `VerificationError` on any failure.
+ * given. `cnf` must hold exactly one of `jkt` and `x5t#S256`. Throws `VerificationError` on
+ * any failure, and `TypeError` when both `jkt` and `x5tS256` are given.
  */
 export async function verifyApprovalToken(
   token: string,
   jwks: Jwks,
   opts: ApprovalVerifyOptions = {},
 ): Promise<ApprovalClaims> {
+  if (opts.jkt !== undefined && opts.x5tS256 !== undefined) {
+    throw new TypeError("pass at most one of jkt and x5tS256");
+  }
   const jwt = token.trim();
   const parts = jwt.split(".");
   if (parts.length !== 3) {
@@ -135,10 +148,22 @@ export async function verifyApprovalToken(
   }
   const cnf = claims.cnf;
   let jkt: string | undefined;
+  let x5tS256: string | undefined;
   if (cnf !== undefined) {
-    const j = typeof cnf === "object" && cnf !== null ? (cnf as { jkt?: unknown }).jkt : undefined;
-    if (typeof j !== "string") throw new VerificationError("cnf has no jkt");
-    jkt = j;
+    const obj =
+      typeof cnf === "object" && cnf !== null && !Array.isArray(cnf)
+        ? (cnf as Record<string, unknown>)
+        : {};
+    const members = Object.keys(obj);
+    const only = members.length === 1 ? members[0] : undefined;
+    const value = only === undefined ? undefined : obj[only];
+    if (only === "jkt" && typeof value === "string") {
+      jkt = value;
+    } else if (only === "x5t#S256" && typeof value === "string") {
+      x5tS256 = value;
+    } else {
+      throw new VerificationError("cnf must hold exactly one of jkt and x5t#S256");
+    }
   }
   const checks: [string, string | undefined][] = [
     ["iss", opts.issuer],
@@ -154,10 +179,20 @@ export async function verifyApprovalToken(
       );
     }
   }
-  if (opts.jkt !== undefined && (jkt ?? null) !== opts.jkt) {
-    throw new VerificationError(
-      `cnf.jkt is ${JSON.stringify(jkt ?? null)}, expected ${JSON.stringify(opts.jkt)}`,
-    );
+  // Exact kind and value: `null` expects no `cnf` at all.
+  for (const [member, want, got] of [
+    ["jkt", opts.jkt, jkt],
+    ["x5t#S256", opts.x5tS256, x5tS256],
+  ] as const) {
+    if (want === undefined) continue;
+    if (want === null && cnf !== undefined) {
+      throw new VerificationError(`cnf is ${JSON.stringify(cnf)}, expected none`);
+    }
+    if (want !== null && got !== want) {
+      throw new VerificationError(
+        `cnf.${member} is ${JSON.stringify(got ?? null)}, expected ${JSON.stringify(want)}`,
+      );
+    }
   }
   return {
     approvalId: s.jti as string,
@@ -169,6 +204,7 @@ export async function verifyApprovalToken(
     issuedAt: seconds(claims.iat, "iat"),
     expiresAt,
     jkt,
+    x5tS256,
     issuer: s.iss as string,
     audience: s.aud as string,
     raw: claims,

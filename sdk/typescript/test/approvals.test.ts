@@ -342,6 +342,40 @@ describe("approval tokens", () => {
     expect(await callHash("mail", "send")).toBe(await callHash("mail", "send", {}));
   });
 
+  it("checks a certificate binding (cnf.x5t#S256, ADR-0027)", async () => {
+    const signer = await Signer.create();
+    const x5t = "BimEMugGayniIjvMI6qVBLVq5Qj6vzQ1UIhpucMZDiI";
+    const token = await approvalToken(signer, { claims: { cnf: { "x5t#S256": x5t } } });
+    const c = await verifyApprovalToken(token, signer.jwks, { x5tS256: x5t });
+    expect(c.x5tS256).toBe(x5t);
+    expect(c.jkt).toBeUndefined();
+    expect((await verifyApprovalToken(token, signer.jwks)).x5tS256).toBe(x5t);
+    for (const opts of [{ x5tS256: "other" }, { x5tS256: null }, { jkt: x5t }, { jkt: null }]) {
+      await expect(verifyApprovalToken(token, signer.jwks, opts)).rejects.toBeInstanceOf(
+        VerificationError,
+      );
+    }
+    const keyed = await approvalToken(signer, { claims: { cnf: { jkt: JKT } } });
+    await expect(verifyApprovalToken(keyed, signer.jwks, { x5tS256: JKT })).rejects.toThrow(
+      "cnf.x5t#S256",
+    );
+    const bearer = await approvalToken(signer);
+    expect(
+      (await verifyApprovalToken(bearer, signer.jwks, { x5tS256: null })).x5tS256,
+    ).toBeUndefined();
+    await expect(verifyApprovalToken(bearer, signer.jwks, { x5tS256: x5t })).rejects.toThrow(
+      "cnf.x5t#S256",
+    );
+    for (const cnf of [{ jkt: JKT, "x5t#S256": x5t }, {}, { jwk: {} }, { "x5t#S256": 1 }]) {
+      await expect(
+        verifyApprovalToken(await approvalToken(signer, { claims: { cnf } }), signer.jwks),
+      ).rejects.toThrow("exactly one");
+    }
+    await expect(
+      verifyApprovalToken(token, signer.jwks, { jkt: null, x5tS256: x5t }),
+    ).rejects.toBeInstanceOf(TypeError);
+  });
+
   it("verifies signature, typ, expiry and the binding", async () => {
     const signer = await Signer.create();
     const token = await approvalToken(signer, { claims: { cnf: { jkt: JKT } } });

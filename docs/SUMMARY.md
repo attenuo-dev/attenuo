@@ -98,6 +98,7 @@
   - [ADR-0024: CRL files for client certificates](decisions/0024-client-certificate-crls.md)
   - [ADR-0025: ID-JAG bound to a TLS client certificate](decisions/0025-id-jag-certificate-binding.md)
   - [ADR-0026: TLS client certificates in a client's JWK Set](decisions/0026-x5c-in-client-jwks.md)
+  - [ADR-0027: An approval is bound to the holder that asked for it](decisions/0027-approval-holder-binding.md)
   - [ADR-0028: SPIFFE X.509 bundles for TLS client certificates](decisions/0028-spiffe-x509-bundles.md)
 
 # Research

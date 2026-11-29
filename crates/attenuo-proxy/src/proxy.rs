@@ -1986,6 +1986,7 @@ async fn screen_message(
     let ctx = CallContext {
         approval_token,
         jkt: who.jkt.clone(),
+        x5t_s256: who.x5t_s256.clone(),
     };
     let verdict = state
         .authorizer

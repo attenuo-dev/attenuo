@@ -22,7 +22,7 @@ use super::connection::{
 };
 use super::migrations::{migrate, SchemaState};
 use super::{fmt_time, parse_time};
-use crate::approval::{rules, Approval, ApprovalState, Approver};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder};
 use crate::budget::{
     kind_static, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     USAGE_KINDS,
@@ -1174,8 +1174,9 @@ impl ApprovalStore for SqliteLeaseStore {
         stored.expires_at = stored.expires_at.min(lease_expiry);
         tx.prepare_cached(
             "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
-             labels, decision_id, chain, created_at, expires_at, state, jkt, untrusted_args) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             labels, decision_id, chain, created_at, expires_at, state, jkt, untrusted_args, \
+             x5t_s256) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?
         .execute(params![
             stored.id,
@@ -1195,6 +1196,7 @@ impl ApprovalStore for SqliteLeaseStore {
             (!stored.untrusted_args.is_empty())
                 .then(|| serde_json::to_string(&stored.untrusted_args))
                 .transpose()?,
+            stored.x5t_s256,
         ])?;
         tx.commit()?;
         Ok((stored, true))
@@ -1203,6 +1205,16 @@ impl ApprovalStore for SqliteLeaseStore {
     fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
         let conn = self.conn.lock()?;
         approval_in(&conn, id)
+    }
+
+    fn approvals_for_call(
+        &self,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        let conn = self.conn.lock()?;
+        approvals_for_call(&conn, chain_id, call_hash, state)
     }
 
     fn approvals(
@@ -1280,9 +1292,10 @@ impl ApprovalStore for SqliteLeaseStore {
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
+    ) -> Result<ApprovalTake, AuditError> {
         // Read first, without the write gate or a write transaction (A-4): almost every call
         // has no granted approval, and then there is nothing to consume. The read can only
         // answer "nothing to consume": a row it finds is taken, or not, by the write
@@ -1300,7 +1313,7 @@ impl ApprovalStore for SqliteLeaseStore {
                     drop(conn);
                     self.run_after_approval_read()?;
                 }
-                return Ok(None);
+                return Ok(ApprovalTake::Nothing);
             }
         }
         #[cfg(any(test, feature = "testing"))]
@@ -1309,14 +1322,17 @@ impl ApprovalStore for SqliteLeaseStore {
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if rules::live_lease(lease, get_in(&tx, lease)?.as_ref(), now).is_err() {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
-        let Some(mut a) = approvals_for_call(&tx, chain_id, call_hash, ApprovalState::Granted)?
-            .into_iter()
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-            .min_by(|a, b| a.created_at.cmp(&b.created_at))
-        else {
-            return Ok(None);
+        let mut usable: Vec<Approval> =
+            approvals_for_call(&tx, chain_id, call_hash, ApprovalState::Granted)?
+                .into_iter()
+                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+                .collect();
+        // A request without the binding an approval was asked for with consumes nothing.
+        let mut a = match rules::pick(usable.iter().enumerate(), holder) {
+            Ok(i) => usable.swap_remove(i),
+            Err(other) => return Ok(other),
         };
         let changed = tx.execute(
             "UPDATE approvals SET state = 'consumed', consumed_by = ?2 \
@@ -1324,46 +1340,51 @@ impl ApprovalStore for SqliteLeaseStore {
             params![a.id, decision_id],
         )?;
         if changed != 1 {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
         tx.commit()?;
         a.state = ApprovalState::Consumed;
         a.consumed_by = Some(decision_id.to_owned());
-        Ok(Some(a))
+        Ok(ApprovalTake::Consumed(Box::new(a)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
         &self,
         id: &str,
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
+        holder: Holder<'_>,
         decision_id: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<Approval>, AuditError> {
+    ) -> Result<ApprovalTake, AuditError> {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if rules::live_lease(lease, get_in(&tx, lease)?.as_ref(), now).is_err() {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
         let Some(mut a) =
             approval_in(&tx, id)?.filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
         else {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         };
+        if !holder.satisfies(&a) {
+            return Ok(ApprovalTake::OtherHolder(a.id));
+        }
         let changed = tx.execute(
             "UPDATE approvals SET state = 'consumed', consumed_by = ?2 \
              WHERE id = ?1 AND state = 'granted'",
             params![a.id, decision_id],
         )?;
         if changed != 1 {
-            return Ok(None);
+            return Ok(ApprovalTake::Nothing);
         }
         tx.commit()?;
         a.state = ApprovalState::Consumed;
         a.consumed_by = Some(decision_id.to_owned());
-        Ok(Some(a))
+        Ok(ApprovalTake::Consumed(Box::new(a)))
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {

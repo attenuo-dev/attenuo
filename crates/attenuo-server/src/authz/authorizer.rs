@@ -325,11 +325,22 @@ impl Authorizer for ServerAuthorizer {
                 limits.admit_mcp(run).map_err(AuthError::RateLimited)?;
             }
         }
+        // The certificate an approval for this hop is bound to: only when the request showed it.
+        let x5t_s256 = binding
+            .cert()
+            .then(|| {
+                v.claims
+                    .cnf
+                    .as_ref()
+                    .and_then(|c| c.cert_thumbprint().map(str::to_owned))
+            })
+            .flatten();
         Ok(Authenticated {
             chain: v.into_chain(),
             dpop_bound,
             jkt,
             cert_bound: binding.cert(),
+            x5t_s256,
         })
     }
 
