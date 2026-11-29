@@ -228,6 +228,9 @@ pub enum AuthError {
 pub const REASON_MISSING_TOKEN: &str = "missing_token";
 /// Reason code of [`AuthError::InvalidToken`].
 pub const REASON_INVALID_TOKEN: &str = "invalid_token";
+/// Reason code of an [`AuthError::LeaseInactive`] whose lease store could not be read: a
+/// fault of the server, so its challenge names no `error`.
+const LEASE_ERROR: &str = "lease_error";
 /// Reason code of [`AuthError::TokenExpired`].
 pub const REASON_TOKEN_EXPIRED: &str = "token_expired";
 /// Reason code of [`AuthError::DpopRequired`].
@@ -287,7 +290,33 @@ impl AuthError {
             AuthError::Resource { reason, dpop: false } => format!(
                 "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"{reason}\""
             ),
+            // RFC 6750 §3.1: a token was presented and it is expired, does not verify, has a
+            // lease that is no longer live, or (RFC 8705 §3) lacks its certificate. The
+            // description is the stable reason code, never the verifier's detail (SR-17).
+            AuthError::TokenExpired
+            | AuthError::InvalidToken(_)
+            | AuthError::CertificateBinding(_) => self.invalid_token_challenge(),
+            AuthError::LeaseInactive(reason) if reason != LEASE_ERROR => {
+                self.invalid_token_challenge()
+            }
+            // No token (RFC 6750 §3.1: no error code when the request has no credentials), a
+            // lease store that could not be read (a fault of the server, not of the token),
+            // and the refusals that are not answered with a `401`.
             _ => "Bearer realm=\"attenuo\"".to_string(),
+        }
+    }
+
+    /// `Bearer realm="attenuo", error="invalid_token", error_description="<reason>"`. Only
+    /// for reason codes, which are visible ASCII with no quote or backslash.
+    fn invalid_token_challenge(&self) -> String {
+        let reason = self.reason();
+        // The quoting rule of a challenge URL holds for a reason code too.
+        if is_challenge_url(reason) {
+            format!(
+                "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"{reason}\""
+            )
+        } else {
+            "Bearer realm=\"attenuo\", error=\"invalid_token\"".to_string()
         }
     }
 
@@ -661,6 +690,66 @@ mod challenge_tests {
                 assert!(axum::http::HeaderValue::from_str(&challenge).is_ok());
             }
         }
+    }
+
+    /// RFC 6750 §3.1: `error="invalid_token"` when a token was presented and is not good,
+    /// never when none was presented, and not for a lease store fault (RFC 6750 §3.1 leaves
+    /// out the code when the request is not at fault).
+    #[test]
+    fn a_presented_token_that_is_not_good_names_invalid_token() {
+        let rm = "https://a.example/m";
+        let invalid = |reason: &str| {
+            format!(
+                "Bearer realm=\"attenuo\", error=\"invalid_token\", \
+                 error_description=\"{reason}\", resource_metadata=\"{rm}\""
+            )
+        };
+        for (err, reason) in [
+            (AuthError::TokenExpired, "token_expired"),
+            (
+                AuthError::InvalidToken("bad kid \"x\"".into()),
+                "invalid_token",
+            ),
+            (
+                AuthError::LeaseInactive("lease_revoked".into()),
+                "lease_revoked",
+            ),
+            (
+                AuthError::LeaseInactive("lease_expired".into()),
+                "lease_expired",
+            ),
+            (
+                AuthError::LeaseInactive("lease_unknown".into()),
+                "lease_unknown",
+            ),
+            (
+                AuthError::CertificateBinding("client_certificate_required".into()),
+                "client_certificate_required",
+            ),
+        ] {
+            // One challenge only, even with DPoP offered: the second is for a request with
+            // no token.
+            assert_eq!(err.challenges(Some(rm), true), [invalid(reason)], "{err:?}");
+        }
+        // The verifier's detail never reaches the header (SR-17).
+        assert!(!AuthError::InvalidToken("bad kid".into())
+            .challenge()
+            .contains("kid"));
+        // No token: no error code (RFC 6750 §3.1), as before.
+        assert_eq!(
+            AuthError::MissingToken.challenge(),
+            "Bearer realm=\"attenuo\""
+        );
+        // A lease store that could not be read is the server's fault, not the token's.
+        assert_eq!(
+            AuthError::LeaseInactive("lease_error".into()).challenge(),
+            "Bearer realm=\"attenuo\""
+        );
+        // A reason that could not be quoted is left out, never put in the header.
+        assert_eq!(
+            AuthError::LeaseInactive("a \"b\"".into()).challenge(),
+            "Bearer realm=\"attenuo\", error=\"invalid_token\""
+        );
     }
 
     #[test]
