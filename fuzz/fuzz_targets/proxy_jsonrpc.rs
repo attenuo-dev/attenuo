@@ -347,6 +347,7 @@ fn world() -> &'static World {
                     credentials: Default::default(),
                     resource_metadata: Default::default(),
                     offer_dpop: false,
+                    resource_binding: Default::default(),
                 };
                 attenuo_proxy::router(config, auth.clone())
             })
