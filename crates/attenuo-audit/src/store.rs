@@ -26,7 +26,7 @@ use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::{Charge, LeaseId, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder};
+use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{
@@ -171,6 +171,40 @@ pub trait LeaseRegistry: Send + Sync {
     ///
     /// Only a store fault (see [`LeaseStore`]).
     fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError>;
+
+    /// Record the proof-of-possession binding (`cnf`) of the token `lease` was issued for
+    /// (ADR-0033): the DPoP key thumbprint (`jkt`), the TLS client certificate thumbprint
+    /// (`x5t#S256`), or `None` for a bearer token. Only the thumbprint is stored, never key
+    /// material. The issuer records it for every lease it registers, `None` included, before
+    /// it binds the lease to its chain, so that a decision for a chain presented without its
+    /// token (an AuthZEN body chain from a PEP) knows whether the hop's token is bound.
+    /// Write-once, like [`bind`](Self::bind): the same value again is a no-op, another one
+    /// (also `None` after a binding, or the other way round) an error.
+    ///
+    /// Required, with no default: a store that kept nothing would let such a chain open an
+    /// approval no request of the bound hop can tell from its own.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::UnknownLease`] when the store has no row for `lease`,
+    /// [`AuditError::BindingConflict`] when another value is already recorded,
+    /// [`AuditError::Storage`] when the thumbprint is not a SHA-256 (43 base64url
+    /// characters), or a store fault (see [`LeaseStore`]).
+    fn record_cnf(
+        &self,
+        lease: &LeaseId,
+        cnf: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError>;
+
+    /// What [`record_cnf`](Self::record_cnf) recorded for `lease`:
+    /// [`LeaseCnf::Unrecorded`] when nothing was (a lease issued before schema version 8, or
+    /// an unknown lease), never "bound to nothing".
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`LeaseStore`]), also for a row that does not read back as a value
+    /// `record_cnf` writes.
+    fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError>;
 
     /// Record the originating user's subject (`sub` of the chain's originating-user block) of
     /// the token `lease` was issued for, so [`LeaseSelector::Subject`] can find it. The issuer

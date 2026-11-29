@@ -22,7 +22,7 @@ use super::connection::{
 };
 use super::migrations::{migrate, SchemaState};
 use super::{fmt_time, parse_time};
-use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{
     kind_static, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     USAGE_KINDS,
@@ -427,6 +427,7 @@ impl PruneOps for SqlitePrune<'_> {
             ("lease_sessions", "chain_id"),
             ("hop_limits", "lease"),
             ("lease_resources", "id"),
+            ("lease_cnf", "id"),
             ("run_labels", "chain_id"),
             ("run_spans", "chain_id"),
         ] {
@@ -950,6 +951,72 @@ impl LeaseRegistry for SqliteLeaseStore {
                 ))),
             },
         }
+    }
+
+    fn record_cnf(
+        &self,
+        lease: &LeaseId,
+        cnf: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError> {
+        crate::approval::check_cnf(cnf)?;
+        let (member, thumbprint) = match cnf {
+            Some(c) => (Some(c.member()), Some(c.value())),
+            None => (None, None),
+        };
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if get_in(&tx, lease)?.is_none() {
+            return Err(AuditError::UnknownLease(lease.0.clone()));
+        }
+        let have: Option<(Option<String>, Option<String>)> = tx
+            .prepare_cached("SELECT member, thumbprint FROM lease_cnf WHERE id = ?1")?
+            .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        match have {
+            Some((m, t)) if m.as_deref() == member && t.as_deref() == thumbprint => {}
+            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+            None => {
+                tx.execute(
+                    "INSERT INTO lease_cnf (id, member, thumbprint) VALUES (?1, ?2, ?3)",
+                    params![lease.0, member, thumbprint],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+        let conn = self.conn.lock()?;
+        let have: Option<(Option<String>, Option<String>)> = conn
+            .prepare_cached("SELECT member, thumbprint FROM lease_cnf WHERE id = ?1")?
+            .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        // A row that does not read back as a value `record_cnf` writes is a fault, never
+        // "bound to nothing".
+        let fault = |what: &str| AuditError::Storage(format!("lease_cnf of {}: {what}", lease.0));
+        let cnf = match have {
+            None => return Ok(LeaseCnf::Unrecorded),
+            Some((None, None)) => None,
+            Some((Some(m), Some(t))) => {
+                let c = match m.as_str() {
+                    attenuo_token::dpop::CNF_JKT => attenuo_token::Confirmation::Jkt(t),
+                    attenuo_token::dpop::CNF_X5T_S256 => attenuo_token::Confirmation::X5tS256(t),
+                    _ => return Err(fault("an unknown cnf member")),
+                };
+                if !c.is_well_formed() {
+                    return Err(fault("not a SHA-256 thumbprint"));
+                }
+                Some(c)
+            }
+            Some(_) => {
+                return Err(fault(
+                    "a member without a thumbprint, or the other way round",
+                ))
+            }
+        };
+        Ok(LeaseCnf::Recorded(cnf))
     }
 
     fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {

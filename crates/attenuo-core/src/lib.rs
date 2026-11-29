@@ -61,8 +61,8 @@ pub use decision::{
     chain_id_of, ApprovalInfo, BudgetCharge, BudgetRefused, CeilingInfo, Decision, DecisionRecord,
     OutputLabel, RecordBudget, RecordKind, RecordLabels, RecordUsage, RecordUserWindow,
     RecordWindow, ResultInfo, SearchInfo, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
-    REASON_APPROVAL_GRANTED, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
-    REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT,
+    REASON_APPROVAL_GRANTED, REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID,
+    REASON_APPROVAL_REQUESTED, REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT,
 };
 pub use error::{AttenuationError, ChainError, SizeError};
 pub use limits::{ArgLimit, Charge, Derive, LimitKind, Limits};

@@ -44,7 +44,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -105,6 +105,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       bound to some (JSON list), so an AuthZEN body chain is held to them \
                       (ADR-0032); empty for every lease issued before",
         apply: v7_lease_resources,
+    },
+    Migration {
+        version: 8,
+        description: "`lease_cnf`: the proof-of-possession binding (`cnf` member and \
+                      thumbprint, or none) of the token each lease was issued for, so a \
+                      PEP's unsigned chain cannot open an unbound twin of a bound hop's \
+                      approval (ADR-0033); no row for a lease issued before",
+        apply: v8_lease_cnf,
     },
 ];
 
@@ -347,6 +355,22 @@ fn v7_lease_resources(conn: &Connection) -> Result<(), AuditError> {
         "CREATE TABLE lease_resources (
              id        TEXT PRIMARY KEY,
              resources TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+/// Migration 8: `lease_cnf`, keyed by lease id like `lease_resources`. A row for every lease
+/// issued from now on, a bearer token's too (`member` and `thumbprint` both NULL); a lease
+/// issued before has no row, which reads as "binding unknown", never as "bound to nothing"
+/// (ADR-0033). No row changes.
+fn v8_lease_cnf(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(
+        "CREATE TABLE lease_cnf (
+             id         TEXT PRIMARY KEY,
+             member     TEXT,
+             thumbprint TEXT,
+             CHECK ((member IS NULL) = (thumbprint IS NULL))
          );",
     )?;
     Ok(())
@@ -633,6 +657,14 @@ mod tests {
     #[test]
     fn a_build_before_migration_7_refuses_a_migrated_file() {
         a_build_ending_at_refuses_a_migrated_file(6);
+    }
+
+    /// A build from before migration 8 (its list ends at 7) refuses a migrated file. So a
+    /// build that does not record a lease's `cnf` never lets a PEP's unsigned chain open an
+    /// unbound twin of a bound hop's approval (ADR-0033).
+    #[test]
+    fn a_build_before_migration_8_refuses_a_migrated_file() {
+        a_build_ending_at_refuses_a_migrated_file(7);
     }
 
     /// A negative `user_version` was not written by attenuo.

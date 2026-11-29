@@ -81,7 +81,7 @@ An untrusted result taints the run (see [Writing policies](../guides/writing-pol
 
 ## Approvals
 
-A call that a policy gates with `@obligation("approval")` gets a `decision` record with reason `approval_required`. Three more records follow its approval:
+A call that a policy gates with `@obligation("approval")` gets a `decision` record with reason `approval_required`, and an approval is opened for it. Two exceptions get a `deny` record and no approval: `approval_declined` (below), and `approval_holder_required`, when a PEP's unsigned AuthZEN chain asks for a hop whose token is bound to a DPoP key or TLS client certificate, or whose lease predates the record of token bindings ([ADR-0033](../decisions/0033-refusing-twin-approvals.md)); that record has no `approval` member. Three more records follow an opened approval:
 
 | Record | `kind` | Decision and reason | `approval` member |
 | --- | --- | --- | --- |

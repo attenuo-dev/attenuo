@@ -678,6 +678,13 @@ pub const REASON_APPROVAL_DECLINED: &str = "approval_declined";
 /// does not verify, it is bound to another run, hop, call or key, or the approval it names is
 /// not granted any more (consumed, declined, expired, or its lease revoked). A deny.
 pub const REASON_APPROVAL_INVALID: &str = "approval_invalid";
+/// `reason` of a decision that refused to open (or join) an approval because the request did
+/// not prove the proof-of-possession binding of the calling hop's token (ADR-0033): a PEP's
+/// unsigned AuthZEN chain for a hop whose token is bound to a DPoP key or TLS client
+/// certificate, or whose lease was issued before the server recorded token bindings. The
+/// policy gates the call; no approval is opened, so no unbound twin of the hop's own approval
+/// exists. A deny.
+pub const REASON_APPROVAL_HOLDER_REQUIRED: &str = "approval_holder_required";
 
 /// `reason` of every [`RecordKind::ToolResult`] record.
 pub const REASON_TOOL_RESULT: &str = "tool_result";

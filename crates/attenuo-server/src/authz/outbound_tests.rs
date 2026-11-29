@@ -70,6 +70,8 @@ fn chain(leases: &dyn LeaseStore, now: OffsetDateTime) -> DelegationChain {
     leases
         .register(&LeaseId::new("run"), None, now + Duration::hours(1))
         .unwrap();
+    // A bearer token issued by this build (ADR-0033): gated calls open approvals.
+    leases.record_cnf(&LeaseId::new("run"), None).unwrap();
     DelegationChain::root(
         OriginatingUser {
             subject: "alice".into(),

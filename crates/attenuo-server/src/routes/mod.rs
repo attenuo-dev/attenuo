@@ -76,7 +76,9 @@ pub(crate) fn no_store(headers: &mut HeaderMap) {
 /// The lease expiry is [`AppState::initial_lease_expiry`]. The binding is the digest of the
 /// chain exactly as the signed token carries it (`LeaseRegistry::bind`), so an AuthZEN body chain
 /// can later be matched against what was issued (SR-08), and the token's resources are kept with
-/// the lease (`LeaseRegistry::record_resources`), so such a chain is held to them (ADR-0032).
+/// the lease (`LeaseRegistry::record_resources`), so such a chain is held to them (ADR-0032),
+/// with the token's `cnf` thumbprint (`LeaseRegistry::record_cnf`), so such a chain cannot open
+/// an approval for a bound hop (ADR-0033).
 pub(crate) fn register_issued(
     state: &AppState,
     verifier: &attenuo_token::Verifier,
@@ -98,6 +100,12 @@ pub(crate) fn register_issued(
     state
         .leases
         .record_resources(lease, &verified.claims.resources)?;
+    // The token's proof-of-possession binding (ADR-0033), a bearer token's `None` too, before
+    // the binding: a PEP's unsigned body chain matches only once the lease is bound, and by
+    // then the pipeline knows whether the hop's token is bound (`Pipeline::holder_refusal`).
+    state
+        .leases
+        .record_cnf(lease, verified.claims.cnf.as_ref())?;
     state.leases.bind(lease, &chain.digest())?;
     // So that `POST /admin/leases/revoke` with `{"user": ...}` finds this lease, and the admin
     // lease tree finds the run's per-user windows (keyed by issuer and subject).
