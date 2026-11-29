@@ -106,6 +106,7 @@
   - [ADR-0032: Resource indicators](decisions/0032-resource-indicators.md)
   - [ADR-0033: Refusing twin approvals](decisions/0033-refusing-twin-approvals.md)
   - [ADR-0034: The https_spiffe bundle endpoint profile](decisions/0034-https-spiffe-bundle-endpoint.md)
+  - [ADR-0036: Audit records to a SIEM](decisions/0036-audit-export-to-siem.md)
 
 # Research
 
