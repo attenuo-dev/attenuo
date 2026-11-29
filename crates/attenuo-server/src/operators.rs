@@ -541,6 +541,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/audit/checkpoints", AdminRole::Viewer),
     ("GET", "/admin/audit/checkpoint", AdminRole::Viewer),
     ("GET", "/admin/audit/export", AdminRole::Viewer),
+    ("GET", "/admin/audit/export/sinks", AdminRole::Viewer),
     ("GET", "/admin/policies", AdminRole::Viewer),
     ("GET", "/admin/policies/check", AdminRole::Viewer),
     ("POST", "/admin/policies/evaluate", AdminRole::Viewer),

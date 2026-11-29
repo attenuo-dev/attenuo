@@ -135,6 +135,39 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         body["degraded"] = json!(degraded);
         body["checks"][check] = json!(if status.degraded { "degraded" } else { "ok" });
     }
+    // `[[audit.export]]` (ADR-0036): shown, and it sets `degraded`, but it never fails
+    // readiness: a SIEM outage is no reason to take the authorization plane out of service.
+    if let Some(export) = &state.audit_export {
+        let sinks = export.status();
+        let any = sinks.iter().any(|s| s.degraded);
+        for s in sinks.iter().filter(|s| s.degraded) {
+            tracing::warn!(
+                sink = %s.name,
+                state = ?s.state,
+                lag_records = s.lag_records,
+                lag_seconds = s.lag_seconds,
+                "readiness: [[audit.export]] is degraded"
+            );
+        }
+        let degraded = any || body["degraded"].as_bool().unwrap_or(false);
+        body["degraded"] = json!(degraded);
+        body["checks"]["audit_export"] = json!(if any { "degraded" } else { "ok" });
+        body["audit_export"] = sinks
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    json!({
+                        "state": s.state,
+                        "degraded": s.degraded,
+                        "lag_records": s.lag_records,
+                        "lag_seconds": s.lag_seconds,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     let code = if ready {
         StatusCode::OK
     } else {

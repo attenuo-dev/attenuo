@@ -19,7 +19,7 @@
 //! | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata of the issuer and its token endpoint, with `[oauth_discovery]` on |
 //! | `GET /healthz` | none | liveness |
 //! | `GET /metrics` | none | Prometheus metrics, on `[metrics] listen` only (separate port) |
-//! | `GET /readyz` | none | readiness: audit store and lease store answer; `[audit.sink]` health ([`sink`]) |
+//! | `GET /readyz` | none | readiness: audit store and lease store answer; `[audit.sink]` health ([`sink`]); `[[audit.export]]` state, which never fails readiness ([`audit_export`]) |
 //! | `POST/GET/DELETE /mcp/{server}` | delegation token | MCP proxy |
 //! | `POST/GET/DELETE /ext-authz/v1/mcp/{server}` | gateway secret, then the delegation token it forwards | the proxy's decision for a gateway's `extAuthz` check, mounted only with an `[[ext_authz]]` entry |
 //! | `POST /admin/root-token` | admin | dev-only hop-0 mint ([`routes::dev_root`]), mounted only with `[dev] allow_root_mint = true` |
@@ -30,6 +30,7 @@
 //! | `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` | admin | audit |
 //! | `GET /admin/audit/entries/{seq}`, `/admin/audit/records/{id}`, `/admin/audit/checkpoints` | admin | one entry with its context; stored checkpoints (read-only) |
 //! | `GET /admin/audit/export?from&to` | admin | stream a verifiable slice of the log as JSON Lines |
+//! | `GET /admin/audit/export/sinks` | admin | each `[[audit.export]]` sink's cursor, lag and state, and the cursor rows of sinks no longer configured ([`audit_export`]) |
 //! | `GET /admin/audit/prune/plan?through` or `?before`, `POST /admin/audit/prune` | admin | plan and commit a prune of the oldest entries behind a signed anchor, with `[audit.retention] prune = "manual"` or `"auto"` ([`routes::retention`]; the automatic prune is [`auto_prune`]) |
 //! | `GET /admin/audit/anchors` | admin | the signed anchors of past prunes, newest first (read-only) |
 //! | `POST /admin/policies/reload` | admin | hot-reload the Cedar policy file |
@@ -82,6 +83,7 @@
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
+pub mod audit_export;
 // Used by the integration tests.
 pub mod auto_prune;
 // Used by the benches (`result_digest`).
@@ -678,6 +680,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/audit/checkpoints", get(admin::audit_checkpoints))
         .route("/admin/audit/checkpoint", get(admin::audit_checkpoint))
         .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
         .route("/admin/audit/prune/plan", get(retention::prune_plan))
         .route("/admin/audit/prune", post(retention::prune))
         .route("/admin/audit/anchors", get(retention::anchors))
@@ -1017,9 +1020,9 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
     }
 }
 
-/// How long `[audit.sink]`, `[approvals.notify]` and `[leases.notify]` keep delivering what
-/// they have queued after a shutdown signal. The three share this one grace: [`run`] stops
-/// them side by side, by the same deadline.
+/// How long `[audit.sink]`, `[approvals.notify]`, `[leases.notify]` and `[[audit.export]]`
+/// keep delivering what they have queued after a shutdown signal. They share this one grace:
+/// [`run`] stops them side by side, by the same deadline.
 pub const SINK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long in-flight requests get to finish after a shutdown signal.
@@ -1275,6 +1278,16 @@ pub async fn run(
         stopping.push(tokio::task::spawn_blocking(move || {
             if let Some(n) = &s.lease_notifier {
                 n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }));
+    }
+    // `[[audit.export]]`: each sink delivers what was committed before the signal, by the
+    // same deadline; what it does not reach goes out from its cursor after the next start.
+    if state.audit_export.is_some() {
+        let s = state.clone();
+        stopping.push(tokio::task::spawn_blocking(move || {
+            if let Some(e) = &s.audit_export {
+                e.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
             }
         }));
     }

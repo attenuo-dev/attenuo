@@ -246,6 +246,7 @@ pub fn read_routes() -> Router<Arc<AppState>> {
         .route("/admin/audit/entries/{seq}", get(admin::audit_entry))
         .route("/admin/audit/records/{id}", get(admin::audit_record))
         .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/audit/export/sinks", get(admin::audit_export_sinks))
         // Reads only; role `admin` (ROUTE_ROLES). `POST /admin/audit/prune` is never here.
         .route("/admin/audit/prune/plan", get(retention::prune_plan))
         .route("/admin/leases/{lease_id}", get(admin::lease_status))

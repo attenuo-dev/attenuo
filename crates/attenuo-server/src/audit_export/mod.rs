@@ -1,0 +1,1048 @@
+//! `[[audit.export]]` (ADR-0036): audit records streamed to a SIEM, one follower per sink.
+//!
+//! **Where it runs.** Each sink has one thread with its own single-threaded Tokio runtime, as
+//! `[audit.sink]` has. It holds a weak reference to the log. Nothing on the request path calls
+//! it or waits for it: it reads committed records through the log's read connection, by seq,
+//! after its cursor, every `poll_interval_ms`, and writes only its own cursor row.
+//!
+//! **One batch.** Read up to `max_batch_records` records after the cursor; check that the
+//! first links to the cursor (seq and hash) and each to the one before; keep those `kinds`
+//! allows, as lines ([`wire`]), while the body stays under `max_batch_bytes` (a record larger
+//! than that goes alone). Mark the batch in flight in a synced commit
+//! ([`attenuo_audit::SqliteAudit::export_mark_inflight`], which makes the records durable
+//! first), send it, and retry the same bytes after a jittered, capped exponential backoff
+//! until the receiver accepts it. Then commit the cursor
+//! ([`attenuo_audit::SqliteAudit::export_commit`]). A batch whose records the filter left
+//! out entirely moves the cursor without a request.
+//!
+//! **What stops it.** A shutdown ([`AuditExport::shutdown`]) lets each sink deliver what is
+//! committed until the grace runs out, then cuts the request in flight. A sink whose log does
+//! not continue from its cursor (the first record's seq or `prev_hash` is not the cursor's, or
+//! the cursor is ahead of the head) is `halted`: it sends nothing more and says why, until the
+//! operator renames the sink or restores the file the cursor belongs to.
+//!
+//! **Drops.** A prune that `max_lag_records` let past the cursor moved the cursor itself, in
+//! its transaction, and counted the records ([`attenuo_audit::ExportCursor::dropped_total`]).
+//! The sink notices the count grow, logs an error naming the range, and the next record it
+//! sends carries `stream.dropped`. A batch being retried when such a prune lands is given up
+//! before its next attempt, and the next batch is built from the moved cursor. A cursor left below the log's start while the sink was not
+//! configured is moved and counted the same way before anything is sent.
+//!
+//! **Secrets.** Read once here, at start, from a variable or a secret file
+//! ([`crate::upstream_credentials::read_secret`]); kept in memory that is zeroed on drop, and
+//! sent in a header marked sensitive. No log line, error, status or metric holds one, nor the
+//! URL beyond its host.
+
+pub mod config;
+pub mod http;
+pub mod wire;
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use attenuo_audit::{
+    AuditEntry, AuditSink, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart, SqliteAudit,
+};
+use attenuo_core::{Clock, RecordKind};
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use crate::config::NOTIFY_SECRET_MIN_LEN;
+use crate::metrics::{ExportCounters, Metrics};
+use crate::sink::{Backoff, Jitter};
+use config::{ExportFormat, ExportSinkConfig, StartAt};
+use http::{Batch, Transport, TransportParts};
+use wire::{HecFields, StreamInfo};
+
+/// Most bytes of a CA or client certificate file.
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+/// One sink, ready to start: its configuration, its client and its secrets.
+struct PreparedSink {
+    cfg: ExportSinkConfig,
+    transport: Transport,
+    kinds: Option<HashSet<RecordKind>>,
+    hec: HecFields,
+}
+
+/// Every `[[audit.export]]` sink checked, with its secrets read and its client built, before
+/// the log is opened, so that a sink that cannot work stops the server before anything
+/// starts.
+pub struct Prepared {
+    sinks: Vec<PreparedSink>,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("sinks", &self.sinks.len())
+            .finish()
+    }
+}
+
+/// A secret: one trailing newline dropped, printable ASCII, 1 to 4096 bytes.
+fn secret_text(
+    at: &str,
+    source: &str,
+    raw: &Zeroizing<String>,
+) -> anyhow::Result<Zeroizing<String>> {
+    let text = crate::upstream_credentials::strip_one_newline(raw);
+    if text.is_empty() {
+        anyhow::bail!("{at}: {source}: the secret is empty");
+    }
+    if text.len() > attenuo_proxy::credential::MAX_SECRET_BYTES {
+        anyhow::bail!(
+            "{at}: {source}: the secret is longer than {} bytes",
+            attenuo_proxy::credential::MAX_SECRET_BYTES
+        );
+    }
+    if !text.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        anyhow::bail!(
+            "{at}: {source}: the secret holds a byte that is not printable ASCII (a space, a \
+             control character or a second line)"
+        );
+    }
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+impl Prepared {
+    /// Check every sink, read its secrets (through `env`, [`std::env::var_os`] at start) and
+    /// files, and build its client.
+    ///
+    /// # Errors
+    ///
+    /// A rule of [`config::check`]; a secret that is missing, empty, too long, not printable
+    /// ASCII, shorter than 32 bytes for an HMAC key, or in a file open to others; a CA file or
+    /// client certificate that cannot be read or used. No message holds a secret or the URL.
+    pub fn from_config(
+        sinks: &[ExportSinkConfig],
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> anyhow::Result<Self> {
+        config::check(sinks)?;
+        let mut out = Vec::new();
+        for cfg in sinks {
+            let at = cfg.at();
+            let token = if cfg.token_env.is_some() || cfg.token_path.is_some() {
+                let (source, raw) = crate::upstream_credentials::read_secret(
+                    &at,
+                    "token",
+                    cfg.token_env.as_deref(),
+                    cfg.token_path.as_deref(),
+                    &env,
+                )?;
+                Some(secret_text(&at, &source, &raw)?)
+            } else {
+                None
+            };
+            let hmac_key = if cfg.hmac_secret_env.is_some() || cfg.hmac_secret_path.is_some() {
+                let (source, raw) = crate::upstream_credentials::read_secret(
+                    &at,
+                    "hmac_secret",
+                    cfg.hmac_secret_env.as_deref(),
+                    cfg.hmac_secret_path.as_deref(),
+                    &env,
+                )?;
+                let key = secret_text(&at, &source, &raw)?;
+                if key.len() < NOTIFY_SECRET_MIN_LEN {
+                    anyhow::bail!(
+                        "{at}: {source}: the HMAC key must be at least {NOTIFY_SECRET_MIN_LEN} \
+                         bytes"
+                    );
+                }
+                Some(Zeroizing::new(key.as_bytes().to_vec()))
+            } else {
+                None
+            };
+            let roots = match &cfg.ca_pem_path {
+                None => Vec::new(),
+                Some(p) => crate::idp::jwks::read_ca_pem(p)
+                    .map_err(|e| anyhow::anyhow!("{at}: ca_pem_path {}: {e}", p.display()))?,
+            };
+            let identity_pem = match (&cfg.client_cert_pem_path, &cfg.client_key_pem_path) {
+                (Some(c), Some(k)) => {
+                    let cert = crate::tls::read_file(c, MAX_PEM_BYTES, false).map_err(|e| {
+                        anyhow::anyhow!("{at}: client_cert_pem_path {}: {e}", c.display())
+                    })?;
+                    let key =
+                        Zeroizing::new(crate::tls::read_file(k, MAX_PEM_BYTES, true).map_err(
+                            |e| anyhow::anyhow!("{at}: client_key_pem_path {}: {e}", k.display()),
+                        )?);
+                    let mut pem = Zeroizing::new(Vec::with_capacity(cert.len() + key.len() + 1));
+                    pem.extend_from_slice(&cert);
+                    pem.push(b'\n');
+                    pem.extend_from_slice(&key);
+                    Some(pem)
+                }
+                _ => None,
+            };
+            let transport = Transport::new(TransportParts {
+                sink: cfg.name.clone(),
+                url: cfg.url.clone(),
+                host: config::url_host(&cfg.url),
+                format: cfg.format,
+                token,
+                hmac_key,
+                roots,
+                identity_pem,
+                timeout: Duration::from_secs(cfg.timeout_seconds),
+            })?;
+            out.push(PreparedSink {
+                kinds: cfg.kinds.as_ref().map(|k| k.iter().copied().collect()),
+                hec: HecFields {
+                    index: cfg.splunk_index.clone(),
+                    source: cfg
+                        .splunk_source
+                        .clone()
+                        .unwrap_or_else(|| wire::DEFAULT_SPLUNK_SOURCE.into()),
+                    sourcetype: cfg
+                        .splunk_sourcetype
+                        .clone()
+                        .unwrap_or_else(|| wire::DEFAULT_SPLUNK_SOURCETYPE.into()),
+                    host: cfg.splunk_host.clone(),
+                },
+                transport,
+                cfg: cfg.clone(),
+            });
+        }
+        Ok(Self { sinks: out })
+    }
+
+    /// Register the sinks' cursors in `audit` (and mark every other row inactive), and start
+    /// one thread per sink. `None` when no sink is configured; the rows of earlier sinks are
+    /// still marked inactive then, so they hold back no prune.
+    ///
+    /// # Errors
+    ///
+    /// The cursors cannot be registered, or a thread cannot be started.
+    pub fn start(
+        self,
+        audit: &Arc<SqliteAudit>,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn Clock>,
+    ) -> anyhow::Result<Option<AuditExport>> {
+        let specs: Vec<ExportSinkSpec> = self
+            .sinks
+            .iter()
+            .map(|s| ExportSinkSpec {
+                name: s.cfg.name.clone(),
+                max_lag_records: s.cfg.max_lag_records,
+                start: match s.cfg.start {
+                    StartAt::Beginning => ExportStart::Beginning,
+                    StartAt::Now => ExportStart::Now,
+                },
+            })
+            .collect();
+        let rows = audit.export_register(&specs, clock.now_utc())?;
+        for r in rows.iter().filter(|r| !r.active) {
+            tracing::info!(
+                sink = %r.name,
+                delivered_seq = r.delivered_seq,
+                "[[audit.export]]: a cursor row of a sink that is not configured is kept, \
+                 inactive; it holds back no prune"
+            );
+        }
+        if self.sinks.is_empty() {
+            return Ok(None);
+        }
+        let mut handles = Vec::new();
+        for s in self.sinks {
+            let cursor = rows.iter().find(|r| r.name == s.cfg.name).cloned();
+            handles.push(SinkHandle::spawn(
+                s,
+                Arc::downgrade(audit),
+                metrics.clone(),
+                clock.clone(),
+                cursor,
+            )?);
+        }
+        Ok(Some(AuditExport { sinks: handles }))
+    }
+}
+
+/// What a sink is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkState {
+    /// Started, nothing tried yet.
+    Starting,
+    /// Delivering, or caught up.
+    Ok,
+    /// The last attempt failed; the batch is sent again after a backoff.
+    Retrying,
+    /// The log does not continue from the cursor; nothing is sent (see the module docs).
+    Halted,
+    /// The sink's thread has ended (shutdown).
+    Stopped,
+}
+
+/// What a sink's thread reports, for `/readyz`, the admin route and the metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SinkStatus {
+    /// The sink's name.
+    pub name: String,
+    /// `webhook` or `splunk_hec`.
+    pub format: &'static str,
+    /// The URL's host (never the path or query).
+    pub host: String,
+    /// What it is doing.
+    pub state: SinkState,
+    /// Halted, or its lag in seconds above `degraded_lag_seconds`.
+    pub degraded: bool,
+    /// Records after the cursor.
+    pub lag_records: u64,
+    /// Age of the oldest record not delivered, in seconds.
+    pub lag_seconds: u64,
+    /// Failed attempts in a row; 0 after a success.
+    pub consecutive_failures: u32,
+    /// Why the last attempt failed, or why the sink is halted. Never a secret or the URL.
+    pub last_error: Option<String>,
+    /// Records delivered since start.
+    pub delivered_since_start: u64,
+    /// After a restart: the records from just after the cursor through this seq were in a
+    /// batch that may have arrived before the stop, and are sent again.
+    pub possible_duplicates_through: Option<u64>,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    /// Set by a shutdown: deliver until then.
+    flush_until: Mutex<Option<Instant>>,
+    wake: tokio::sync::Notify,
+    status: Mutex<SinkStatus>,
+    degraded_lag: u64,
+}
+
+impl Shared {
+    fn update(&self, f: impl FnOnce(&mut SinkStatus)) {
+        let mut s = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut s);
+        s.degraded = s.state == SinkState::Halted || s.lag_seconds > self.degraded_lag;
+    }
+
+    fn snapshot(&self) -> SinkStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Time left before the shutdown's deadline; `None` while not stopping.
+    fn left(&self) -> Option<Duration> {
+        if !self.stopping() {
+            return None;
+        }
+        let until = *self
+            .flush_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(until.map_or(Duration::ZERO, |u| {
+            u.saturating_duration_since(Instant::now())
+        }))
+    }
+
+    /// Resolves when a shutdown's deadline has passed; never while not stopping.
+    async fn deadline(&self) {
+        loop {
+            match self.left() {
+                Some(l) if l.is_zero() => return,
+                Some(l) => tokio::time::sleep(l).await,
+                None => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    /// Wait `d`, or less when stopped meanwhile.
+    async fn pause(&self, d: Duration) {
+        let d = self.left().map_or(d, |left| d.min(left));
+        tokio::select! {
+            () = tokio::time::sleep(d) => {}
+            () = self.wake.notified() => {}
+        }
+    }
+}
+
+struct SinkHandle {
+    name: String,
+    shared: Arc<Shared>,
+    done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl SinkHandle {
+    fn spawn(
+        s: PreparedSink,
+        audit: Weak<SqliteAudit>,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn Clock>,
+        cursor: Option<ExportCursor>,
+    ) -> anyhow::Result<Self> {
+        let name = s.cfg.name.clone();
+        let counters = metrics.audit_export_sink(&name);
+        let possible = cursor
+            .as_ref()
+            .and_then(|c| c.inflight_through.filter(|t| *t > c.delivered_seq));
+        if let (Some(c), Some(t)) = (&cursor, possible) {
+            tracing::warn!(
+                sink = %name,
+                from = c.delivered_seq + 1,
+                through = t,
+                "[[audit.export]]: the server stopped while a batch was in flight; its records \
+                 are sent again and the receiver may see them twice (it drops a seq it has)"
+            );
+        }
+        if let Some(c) = &cursor {
+            counters.dropped.store(c.dropped_total, Ordering::Relaxed);
+            counters
+                .delivered_seq
+                .store(c.delivered_seq, Ordering::Relaxed);
+        }
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            flush_until: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
+            degraded_lag: s.cfg.degraded_lag_seconds,
+            status: Mutex::new(SinkStatus {
+                name: name.clone(),
+                format: s.cfg.format.as_str(),
+                host: s.transport.host().to_owned(),
+                state: SinkState::Starting,
+                degraded: false,
+                lag_records: 0,
+                lag_seconds: 0,
+                consecutive_failures: 0,
+                last_error: None,
+                delivered_since_start: 0,
+                possible_duplicates_through: possible,
+            }),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker {
+            seen_dropped: cursor.as_ref().map_or(0, |c| c.dropped_total),
+            sink: s,
+            audit,
+            counters,
+            clock,
+            shared: shared.clone(),
+            jitter: Jitter::new(),
+        };
+        std::thread::Builder::new()
+            .name(format!("audit-export-{name}"))
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(worker.run()),
+                    Err(e) => tracing::error!(
+                        error = %e,
+                        "[[audit.export]]: the sink's runtime could not start"
+                    ),
+                }
+                let _ = tx.send(());
+            })?;
+        Ok(Self {
+            name,
+            shared,
+            done: Mutex::new(Some(rx)),
+        })
+    }
+
+    fn stop(&self, until: Instant) {
+        *self
+            .shared
+            .flush_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(until);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.wake.notify_one();
+    }
+}
+
+/// The running sinks.
+pub struct AuditExport {
+    sinks: Vec<SinkHandle>,
+}
+
+impl std::fmt::Debug for AuditExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditExport")
+            .field(
+                "sinks",
+                &self.sinks.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl AuditExport {
+    /// Each sink's status, in configuration order.
+    pub fn status(&self) -> Vec<SinkStatus> {
+        self.sinks.iter().map(|s| s.shared.snapshot()).collect()
+    }
+
+    /// Stop every sink: each delivers what was committed until `grace` has passed, then its
+    /// request in flight is cut. Returns once every sink's thread has ended, or soon after
+    /// `grace` (a thread still finishing its last statement is not waited for longer).
+    pub fn shutdown(&self, grace: Duration) {
+        let until = Instant::now() + grace;
+        for s in &self.sinks {
+            s.stop(until);
+        }
+        let end = until + Duration::from_millis(500);
+        for s in &self.sinks {
+            let rx = s
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(rx) = rx {
+                let _ = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+}
+
+impl Drop for AuditExport {
+    fn drop(&mut self) {
+        // No flush: a shutdown that wants one calls `shutdown` first.
+        let now = Instant::now();
+        for s in &self.sinks {
+            s.stop(now);
+        }
+    }
+}
+
+/// What one step of a sink did.
+enum Step {
+    /// Nothing to send now.
+    Idle,
+    /// The cursor moved; look again at once.
+    Progress,
+    /// The log does not continue from the cursor.
+    Halted(String),
+    /// A store error; look again after the poll interval.
+    Store(String),
+    /// Stopped (shutdown, or the store is gone).
+    Stopped,
+}
+
+/// How [`Worker::deliver`] ended.
+enum Delivery {
+    /// The receiver accepted the batch.
+    Accepted,
+    /// A prune moved the cursor while the batch was being retried.
+    Superseded,
+    /// Stopped first.
+    Stopped,
+}
+
+struct Worker {
+    sink: PreparedSink,
+    audit: Weak<SqliteAudit>,
+    counters: Arc<ExportCounters>,
+    clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
+    jitter: Jitter,
+    /// `dropped_total` as last reported.
+    seen_dropped: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Worker {
+    fn name(&self) -> &str {
+        &self.sink.cfg.name
+    }
+
+    async fn run(mut self) {
+        let poll = Duration::from_millis(self.sink.cfg.poll_interval_ms);
+        let mut halted_logged: Option<String> = None;
+        loop {
+            if self.shared.left().is_some_and(|l| l.is_zero()) {
+                break;
+            }
+            match self.step().await {
+                Step::Progress => {
+                    halted_logged = None;
+                }
+                Step::Idle => {
+                    halted_logged = None;
+                    if self.shared.stopping() {
+                        break;
+                    }
+                    self.shared.pause(poll).await;
+                }
+                Step::Halted(why) => {
+                    if halted_logged.as_deref() != Some(why.as_str()) {
+                        tracing::error!(
+                            sink = %self.name(),
+                            "[[audit.export]]: halted, nothing more is sent: {why}. Rename the \
+                             sink to start a new cursor, or restore the database file the \
+                             cursor belongs to"
+                        );
+                        halted_logged = Some(why.clone());
+                    }
+                    self.shared.update(|s| {
+                        s.state = SinkState::Halted;
+                        s.last_error = Some(why);
+                    });
+                    if self.shared.stopping() {
+                        break;
+                    }
+                    self.shared.pause(poll.max(Duration::from_secs(5))).await;
+                }
+                Step::Store(e) => {
+                    tracing::warn!(sink = %self.name(), error = %e, "[[audit.export]]: the audit store failed; trying again");
+                    if self.shared.stopping() {
+                        break;
+                    }
+                    self.shared.pause(poll).await;
+                }
+                Step::Stopped => break,
+            }
+        }
+        self.shared.update(|s| s.state = SinkState::Stopped);
+    }
+
+    /// Report a growth of `dropped_total`, once.
+    fn report_drops(&mut self, c: &ExportCursor) {
+        if c.dropped_total <= self.seen_dropped {
+            return;
+        }
+        let new = c.dropped_total - self.seen_dropped;
+        self.seen_dropped = c.dropped_total;
+        self.counters
+            .dropped
+            .store(c.dropped_total, Ordering::Relaxed);
+        let (from, through) = c.last_drop.as_ref().map_or((0, 0), |d| (d.from, d.through));
+        tracing::error!(
+            sink = %self.name(),
+            dropped = new,
+            dropped_total = c.dropped_total,
+            from,
+            through,
+            "[[audit.export]]: audit records were pruned before this sink delivered them \
+             (max_lag_records); the receiver does not get them. The next record sent \
+             carries stream.dropped"
+        );
+    }
+
+    async fn step(&mut self) -> Step {
+        let Some(audit) = self.audit.upgrade() else {
+            return Step::Stopped;
+        };
+        let now = self.clock.now_utc();
+        let cursor = match audit.export_cursor(self.name()) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Step::Halted("the sink has no cursor row".into()),
+            Err(e) => return Step::Store(e.to_string()),
+        };
+        self.report_drops(&cursor);
+        match audit.export_skip_pruned(self.name(), now) {
+            Ok(Some(_)) => return Step::Progress,
+            Ok(None) => {}
+            Err(e) => return Step::Store(e.to_string()),
+        }
+        let head = match audit.export_head() {
+            Ok(h) => h,
+            Err(e) => return Step::Store(e.to_string()),
+        };
+        let delivered = cursor.delivered_seq;
+        self.counters
+            .delivered_seq
+            .store(delivered, Ordering::Relaxed);
+        if delivered > head {
+            return Step::Halted(format!(
+                "the cursor (seq {delivered}) is ahead of the log's head (seq {head})"
+            ));
+        }
+        let lag_records = head - delivered;
+        self.counters
+            .lag_records
+            .store(lag_records, Ordering::Relaxed);
+        if lag_records == 0 {
+            self.counters.lag_seconds.store(0, Ordering::Relaxed);
+            self.shared.update(|s| {
+                if s.state != SinkState::Retrying {
+                    s.state = SinkState::Ok;
+                }
+                s.lag_records = 0;
+                s.lag_seconds = 0;
+            });
+            return Step::Idle;
+        }
+        let entries = match audit.range(delivered + 1, self.sink.cfg.max_batch_records) {
+            Ok(e) => e,
+            Err(e) => return Step::Store(e.to_string()),
+        };
+        let Some(first) = entries.first() else {
+            return Step::Idle;
+        };
+        if let Some(why) = continuity(&cursor, &entries) {
+            return Step::Halted(why);
+        }
+        let lag_seconds = u64::try_from((now - first.record.at).whole_seconds()).unwrap_or(0);
+        self.counters
+            .lag_seconds
+            .store(lag_seconds, Ordering::Relaxed);
+        self.shared.update(|s| {
+            s.lag_records = lag_records;
+            s.lag_seconds = lag_seconds;
+        });
+        let (batch, progress) = build(
+            &self.sink.cfg,
+            self.sink.kinds.as_ref(),
+            &self.sink.hec,
+            &cursor,
+            &entries,
+        );
+        let Some(batch) = batch else {
+            // Nothing in this range is for the sink: move past it.
+            return match audit.export_commit(self.name(), &progress, now) {
+                Ok(_) => Step::Progress,
+                Err(e) => Step::Store(e.to_string()),
+            };
+        };
+        if let Err(e) = audit.export_mark_inflight(self.name(), progress.through) {
+            return Step::Store(e.to_string());
+        }
+        // Not held across the network: a stopped server's store closes meanwhile.
+        drop(audit);
+        match self.deliver(&batch, progress.after).await {
+            Delivery::Accepted => {}
+            Delivery::Superseded => return Step::Progress,
+            Delivery::Stopped => return Step::Stopped,
+        }
+        let Some(audit) = self.audit.upgrade() else {
+            return Step::Stopped;
+        };
+        match audit.export_commit(self.name(), &progress, self.clock.now_utc()) {
+            Ok(c) => {
+                self.counters
+                    .delivered
+                    .fetch_add(batch.records as u64, Ordering::Relaxed);
+                self.counters
+                    .delivered_seq
+                    .store(c.delivered_seq, Ordering::Relaxed);
+                self.shared.update(|s| {
+                    s.state = SinkState::Ok;
+                    s.consecutive_failures = 0;
+                    s.delivered_since_start += batch.records as u64;
+                    if s.possible_duplicates_through
+                        .is_some_and(|t| t <= c.delivered_seq)
+                    {
+                        s.possible_duplicates_through = None;
+                    }
+                });
+                Step::Progress
+            }
+            Err(e) => Step::Store(e.to_string()),
+        }
+    }
+
+    /// Send `batch` (built after the cursor at `after`) until the receiver accepts it.
+    /// [`Delivery::Stopped`] when the shutdown's grace ran out first (the batch stays in
+    /// flight and is sent again after the next start); [`Delivery::Superseded`] when, between
+    /// two attempts, a prune moved the cursor past `after` (the batch holds pruned records, so
+    /// the next one is built from the new cursor and carries `stream.dropped`).
+    async fn deliver(&mut self, batch: &Batch, after: u64) -> Delivery {
+        let cfg = &self.sink.cfg;
+        let backoff = Backoff {
+            initial: Duration::from_millis(cfg.initial_backoff_ms),
+            max: Duration::from_secs(cfg.max_backoff_seconds),
+        };
+        let mut attempt: u32 = 0;
+        loop {
+            if self.shared.left().is_some_and(|l| l.is_zero()) {
+                return Delivery::Stopped;
+            }
+            // A shutdown that begins while the request is in flight cuts it at its deadline.
+            let result = tokio::select! {
+                r = self.sink.transport.send(batch, unix_now()) => r,
+                () = self.shared.deadline() => return Delivery::Stopped,
+            };
+            match result {
+                Ok(()) => return Delivery::Accepted,
+                Err(f) => {
+                    self.counters.failures.fetch_add(1, Ordering::Relaxed);
+                    let wait = backoff.delay(attempt, self.jitter.unit());
+                    attempt = attempt.saturating_add(1);
+                    let msg = f.to_string();
+                    tracing::warn!(
+                        sink = %cfg.name,
+                        host = %self.sink.transport.host(),
+                        first_seq = batch.first_seq,
+                        last_seq = batch.last_seq,
+                        attempt,
+                        retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        error = %msg,
+                        "[[audit.export]]: delivery failed; the same batch is sent again"
+                    );
+                    self.shared.update(|s| {
+                        s.state = SinkState::Retrying;
+                        s.consecutive_failures = attempt;
+                        s.last_error = Some(msg);
+                    });
+                    if self.shared.left().is_some_and(|l| l.is_zero()) {
+                        return Delivery::Stopped;
+                    }
+                    self.shared.pause(wait).await;
+                    let Some(audit) = self.audit.upgrade() else {
+                        return Delivery::Stopped;
+                    };
+                    if let Ok(Some(c)) = audit.export_cursor(&cfg.name) {
+                        if c.delivered_seq != after {
+                            return Delivery::Superseded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The batch of `entries` (read after `cursor`) for sink `cfg`, and the progress it makes:
+/// the records `kinds` keeps, as lines, while the body stays within `max_batch_bytes` (a
+/// first record larger than that goes alone). `None` for the batch when the filter keeps none
+/// of them; the progress then still moves past them.
+fn build(
+    cfg: &ExportSinkConfig,
+    kinds: Option<&HashSet<RecordKind>>,
+    hec: &HecFields,
+    cursor: &ExportCursor,
+    entries: &[AuditEntry],
+) -> (Option<Batch>, ExportProgress) {
+    let mut body: Vec<u8> = Vec::new();
+    let mut records = 0usize;
+    let mut first_seq = 0;
+    let mut prev_seq = cursor.last_sent_seq;
+    let mut dropped = cursor.pending_dropped;
+    let mut through = cursor.delivered_seq;
+    let mut through_hash = String::new();
+    for e in entries {
+        if kinds.is_none_or(|k| k.contains(&e.record.kind)) {
+            let info = StreamInfo {
+                sink: &cfg.name,
+                prev_seq,
+                dropped,
+                omit_arguments: cfg.omit_arguments,
+            };
+            let line = match cfg.format {
+                ExportFormat::Webhook => wire::webhook_line(e, &info),
+                ExportFormat::SplunkHec => wire::hec_event(e, &info, hec),
+            };
+            if records > 0 && body.len() + line.len() + 1 > cfg.max_batch_bytes {
+                break;
+            }
+            body.extend_from_slice(line.as_bytes());
+            body.push(b'\n');
+            if records == 0 {
+                first_seq = e.seq;
+            }
+            records += 1;
+            prev_seq = e.seq;
+            dropped = 0;
+        }
+        through = e.seq;
+        through_hash.clone_from(&e.entry_hash);
+    }
+    let progress = ExportProgress {
+        after: cursor.delivered_seq,
+        through,
+        through_hash,
+        last_sent: (records > 0).then_some(prev_seq),
+    };
+    let batch = (records > 0).then_some(Batch {
+        body,
+        first_seq,
+        last_seq: prev_seq,
+        records,
+    });
+    (batch, progress)
+}
+
+/// Why `entries` (read after `cursor`) do not continue the cursor's log, if they do not: the
+/// first must be the next seq with `prev_hash` the cursor's hash (when it knows it), and each
+/// must link to the one before.
+fn continuity(cursor: &ExportCursor, entries: &[AuditEntry]) -> Option<String> {
+    let first = entries.first()?;
+    if first.seq != cursor.delivered_seq + 1 {
+        return Some(format!(
+            "the record after the cursor (seq {}) is seq {}",
+            cursor.delivered_seq, first.seq
+        ));
+    }
+    if let Some(h) = cursor.delivered_hash.as_deref() {
+        if h != first.prev_hash {
+            return Some(format!(
+                "the record at seq {} does not link to the hash the cursor delivered at seq {}",
+                first.seq, cursor.delivered_seq
+            ));
+        }
+    }
+    for w in entries.windows(2) {
+        if w[1].seq != w[0].seq + 1 || w[1].prev_hash != w[0].entry_hash {
+            return Some(format!(
+                "the record at seq {} does not link to the one before it",
+                w[1].seq
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use attenuo_core::{DecisionRecord, ToolCall};
+    use serde_json::json;
+
+    fn entries(n: usize, pad: usize) -> Vec<AuditEntry> {
+        let mut out: Vec<AuditEntry> = Vec::new();
+        for i in 0..n {
+            let call = ToolCall::new("bank", "send", json!({"i": i}));
+            let kind = if i % 2 == 0 { "decision" } else { "admin" };
+            let r: DecisionRecord = serde_json::from_value(json!({
+                "id": format!("00000000-0000-4000-8000-{:012}", i + 1),
+                "at": "2026-11-29T10:00:00Z",
+                "kind": kind,
+                "decision": "allow",
+                "reason": "x".repeat(pad),
+                "originating_subject": "alice",
+                "agents": [],
+                "chain_depth": 0,
+                "chain_digest": "0".repeat(64),
+                "leases": [],
+                "server": "bank",
+                "tool": "send",
+                "arguments_digest": call.arguments_digest(),
+            }))
+            .unwrap();
+            let next = AuditEntry::next(out.last(), r);
+            out.push(next);
+        }
+        out
+    }
+
+    fn cursor(delivered: u64, last_sent: u64, pending: u64) -> ExportCursor {
+        ExportCursor {
+            name: "siem".into(),
+            delivered_seq: delivered,
+            delivered_hash: None,
+            last_sent_seq: last_sent,
+            inflight_through: None,
+            pending_dropped: pending,
+            dropped_total: pending,
+            last_drop: None,
+            max_lag_records: None,
+            active: true,
+            delivered_at: None,
+            created_at: "2026-11-29T10:00:00Z".into(),
+        }
+    }
+
+    fn hec() -> HecFields {
+        HecFields {
+            index: None,
+            source: wire::DEFAULT_SPLUNK_SOURCE.into(),
+            sourcetype: wire::DEFAULT_SPLUNK_SOURCETYPE.into(),
+            host: None,
+        }
+    }
+
+    /// The body stops before the line that would pass `max_batch_bytes`, the progress ends at
+    /// the last line taken, a first line larger than the bound goes alone, and `kinds` skips
+    /// records while the progress moves past them.
+    #[test]
+    fn a_batch_keeps_to_its_byte_bound_and_its_filter() {
+        let es = entries(10, 1000);
+        let mut cfg = ExportSinkConfig::new("siem", ExportFormat::Webhook, "https://s.example/");
+        let one = wire::webhook_line(
+            &es[0],
+            &StreamInfo {
+                sink: "siem",
+                prev_seq: 0,
+                dropped: 0,
+                omit_arguments: false,
+            },
+        )
+        .len()
+            + 1;
+        cfg.max_batch_bytes = one * 3 + one / 2;
+        let (batch, progress) = build(&cfg, None, &hec(), &cursor(0, 0, 0), &es);
+        let batch = batch.unwrap();
+        assert_eq!(batch.records, 3);
+        assert!(batch.body.len() <= cfg.max_batch_bytes);
+        assert_eq!((batch.first_seq, batch.last_seq), (1, 3));
+        assert_eq!((progress.after, progress.through), (0, 3));
+        assert_eq!(progress.through_hash, es[2].entry_hash);
+        assert_eq!(progress.last_sent, Some(3));
+
+        cfg.max_batch_bytes = one / 2;
+        let (batch, progress) = build(&cfg, None, &hec(), &cursor(0, 0, 0), &es);
+        assert_eq!(batch.unwrap().records, 1, "a large first line goes alone");
+        assert_eq!(progress.through, 1);
+
+        // Only decisions (odd seqs); the progress reaches the last record read.
+        cfg.max_batch_bytes = 1 << 20;
+        let kinds: HashSet<RecordKind> = [RecordKind::Decision].into_iter().collect();
+        let (batch, progress) = build(&cfg, Some(&kinds), &hec(), &cursor(0, 0, 4), &es);
+        let batch = batch.unwrap();
+        assert_eq!(batch.records, 5);
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&batch.body)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let prevs: Vec<u64> = lines
+            .iter()
+            .map(|l| l["stream"]["prev_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(prevs, [0, 1, 3, 5, 7]);
+        assert_eq!(lines[0]["stream"]["dropped"], 4, "on the first line only");
+        assert!(lines[1..]
+            .iter()
+            .all(|l| l["stream"].get("dropped").is_none()));
+        assert_eq!(progress.through, 10);
+
+        // Nothing kept: no batch, and the progress still moves.
+        let only_search: HashSet<RecordKind> = [RecordKind::Search].into_iter().collect();
+        let (batch, progress) = build(&cfg, Some(&only_search), &hec(), &cursor(0, 0, 0), &es);
+        assert!(batch.is_none());
+        assert_eq!((progress.through, progress.last_sent), (10, None));
+    }
+
+    /// A gap, a wrong link to the cursor, or a broken link inside the range each halt.
+    #[test]
+    fn continuity_names_the_break() {
+        let es = entries(4, 1);
+        let mut c = cursor(0, 0, 0);
+        assert_eq!(continuity(&c, &es), None);
+        assert!(continuity(&c, &es[1..]).unwrap().contains("is seq 2"));
+        c = cursor(1, 1, 0);
+        c.delivered_hash = Some("f".repeat(64));
+        assert!(continuity(&c, &es[1..])
+            .unwrap()
+            .contains("does not link to the hash"));
+        c.delivered_hash = Some(es[0].entry_hash.clone());
+        assert_eq!(continuity(&c, &es[1..]), None);
+        let mut broken = es[1..].to_vec();
+        broken[1].prev_hash = "e".repeat(64);
+        assert!(continuity(&c, &broken)
+            .unwrap()
+            .contains("seq 3 does not link"));
+    }
+}

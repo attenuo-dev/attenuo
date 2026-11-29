@@ -2228,6 +2228,55 @@ pub async fn reload_agents(
     })))
 }
 
+/// `GET /admin/audit/export/sinks` (role `viewer`, ADR-0036): each configured
+/// `[[audit.export]]` sink, with its cursor row (how far it has delivered, what a prune
+/// dropped, a batch left in flight by a stop) and what its thread reports (state, lag, last
+/// error), and the cursor rows of sinks no longer configured (`inactive`, which hold back no
+/// prune). `head_seq` is the newest record. No secret and no URL beyond its host is shown.
+///
+/// # Errors
+///
+/// 500 `server_error` when the cursors or the head cannot be read.
+pub async fn audit_export_sinks(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let (head, cursors) = state
+        .blocking(|s| Ok::<_, AuditError>((s.audit.export_head()?, s.audit.export_cursors()?)))
+        .await?;
+    let live = state
+        .audit_export
+        .as_ref()
+        .map(crate::audit_export::AuditExport::status)
+        .unwrap_or_default();
+    let sinks: Vec<Value> = live
+        .iter()
+        .map(|st| {
+            let cursor = cursors.iter().find(|c| c.name == st.name);
+            json!({
+                "name": st.name,
+                "format": st.format,
+                "host": st.host,
+                "state": st.state,
+                "degraded": st.degraded,
+                "lag_records": st.lag_records,
+                "lag_seconds": st.lag_seconds,
+                "consecutive_failures": st.consecutive_failures,
+                "last_error": st.last_error,
+                "delivered_since_start": st.delivered_since_start,
+                "possible_duplicates_through": st.possible_duplicates_through,
+                "cursor": cursor,
+            })
+        })
+        .collect();
+    let inactive: Vec<&attenuo_audit::ExportCursor> =
+        cursors.iter().filter(|c| !c.active).collect();
+    Ok(Json(json!({
+        "head_seq": head,
+        "sinks": sinks,
+        "inactive": inactive,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{constant_time_eq, run_user_windows};

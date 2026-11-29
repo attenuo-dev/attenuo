@@ -1034,6 +1034,10 @@ pub struct AuditSection {
     /// behind a signed anchor (ADR-0015). Off by default: the log is never pruned.
     #[serde(default)]
     pub retention: RetentionSection,
+    /// `[[audit.export]]`: stream audit records to a SIEM, one table per sink (ADR-0036).
+    /// None by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export: Vec<crate::audit_export::config::ExportSinkConfig>,
 }
 
 /// `[audit.retention] prune`: who may prune the audit log.
@@ -1460,6 +1464,7 @@ impl Default for AuditSection {
             allow_network_filesystem: false,
             sink: None,
             retention: RetentionSection::default(),
+            export: Vec::new(),
         }
     }
 }
