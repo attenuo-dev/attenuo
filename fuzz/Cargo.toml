@@ -221,3 +221,10 @@ path = "fuzz_targets/forwarded_client_cert.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "client_x5c"
+path = "fuzz_targets/client_x5c.rs"
+test = false
+doc = false
+bench = false

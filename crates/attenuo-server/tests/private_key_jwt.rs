@@ -787,6 +787,7 @@ async fn startup_refuses_unusable_client_keys() {
                 tls_client_crl_issuer_pem_path: None,
                 tls_client_crl_stale: None,
                 tls_client_crl_missing: None,
+                tls_client_cert_from_jwks: false,
             },
             "set secret_sha256, jwks",
         ),

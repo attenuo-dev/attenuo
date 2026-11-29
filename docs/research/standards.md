@@ -164,6 +164,25 @@ RFC 5280 §5 defines the X.509 CRL, and §6.3 how a relying party uses one. atte
 - **Gives us:** revocation for certificates that live longer than SPIRE's, from a format every CA produces.
 - **Gap:** no OCSP (RFC 6960) and no fetch. The CRL is as fresh as the operator's copy job.
 
+## RFC 8705 §2.2.2 and RFC 7517 `x5c`, certificates in a client's JWK Set (added 2026-11-29)
+
+RFC 8705 §2.2.2 lets a client register its self-signed certificate for `self_signed_tls_client_auth` in its JWK Set (`jwks` or `jwks_uri`): the certificate is the first one in the `x5c` member of a key (RFC 7517 §4.7). attenuo supports this per entry with `tls_client_cert_from_jwks` ([ADR-0026](../decisions/0026-x5c-in-client-jwks.md), [config](../reference/config.md#tls-client-certificates-in-the-key-set)).
+
+| Text | attenuo | Status |
+| --- | --- | --- |
+| RFC 8705 §2.2.2: the certificate is registered in `jwks` or at `jwks_uri` | inline `jwks` or `jwks_url`, only with `tls_client_cert_from_jwks = true` | supported, opt in |
+| RFC 8705 §2.2.2: the client's certificate matches the first certificate of an `x5c` | compared byte for byte (DER), through the pinned-certificate check | supported |
+| RFC 8705 §2.2.2: the AS may refresh the set when the certificate is not found | one refetch, at most once per 30 seconds per entry, shared with unknown `kid`s | supported, bounded |
+| RFC 7517 §4.7: `x5c` is an array of base64 (not base64url) DER certificates | standard base64 with padding only; 1 to 4 certificates of at most 16 KiB | supported, stricter |
+| RFC 7517 §4.7: the key in the first certificate MUST match the JWK's public key | checked for RSA, P-256 and Ed25519; a mismatch refuses the key | supported |
+| RFC 7517 §4.7: the other certificates are a chain | parsed and ignored; the certificate must be self-signed | not used, by design |
+| RFC 7517 §4.9: `x5t#S256` | must match the first certificate when present | supported |
+| RFC 7517 §4.6, §4.8: `x5u`, `x5t` | not read; nothing is fetched for a key | not supported, by design |
+| RFC 8705 §2.1: `tls_client_auth` with a chain in `x5c` | not done; a CA file and a SAN instead (ADR-0020) | not supported |
+
+- **Gives us:** a client that publishes its keys can rotate its certificate itself, with no reload.
+- **Gap:** no CRL or OCSP for these certificates; a certificate removed from a set works until the cached set expires.
+
 ## SPIFFE / SPIRE
 
 Workload identity: each workload gets a SPIFFE ID and an X.509 or JWT SVID from a local agent. Named at QCon as a candidate piece for agent attribution ([QCon London](https://qconlondon.com/presentation/mar2026/your-agent-sandbox-doesnt-know-my-authz-model-standard-shaped-hole)); Descope's gateway uses SPIFFE workload identity and mTLS ([Forkast](https://forkast.news/six-vendors-are-shipping-agent-identity-products-the-ietf-has-not-finished-the-standard/)).

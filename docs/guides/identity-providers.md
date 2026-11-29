@@ -262,6 +262,47 @@ Notes:
 
 The full rules are in the [config reference](../reference/config.md#tls-client-certificates).
 
+#### The certificate in the agent's key set
+
+Instead of a thumbprint in the config, the agent can publish its self-signed certificate in its own JWK Set (RFC 8705 §2.2.2). The certificate goes in the `x5c` member of the key with the same public key. With `jwks_url` the agent then rotates its certificate by publishing a new set, with no reload.
+
+Make the key and the certificate as in step 1 above. Then write the set. For a P-256 key:
+
+```sh
+b64url() { base64 | tr '+/' '-_' | tr -d '=\n'; }
+# The public point is the last 64 bytes of the public key in DER form: x, then y.
+openssl pkey -in planner-client.key -pubout -outform DER | tail -c 64 > point.bin
+X=$(head -c 32 point.bin | b64url)
+Y=$(tail -c 32 point.bin | b64url)
+# x5c is standard base64 with padding, not base64url.
+X5C=$(openssl x509 -in planner-client.crt -outform DER | base64 | tr -d '\n')
+cat > planner-jwks.json <<JSON
+{"keys":[{"kty":"EC","crv":"P-256","x":"$X","y":"$Y","kid":"planner-cert-1",
+          "use":"sig","alg":"ES256","x5c":["$X5C"]}]}
+JSON
+```
+
+Publish `planner-jwks.json` at a URL only the agent's owner can change, and turn the setting on:
+
+```toml
+[[agents]]
+id = "planner"
+jwks_url = "https://planner.example.com/jwks.json"
+tls_client_cert_from_jwks = true
+```
+
+The client sends the certificate and `client_id` exactly as above. An inline `jwks` works too, but then a new certificate needs a reload, as a thumbprint does. Use one key set per entry: two entries with the setting and the same `jwks_url` refuse to start.
+
+Notes:
+
+- Without `tls_client_cert_from_jwks`, `x5c` is ignored. A set that carries `x5c` for other reasons does not authenticate anyone by its certificates.
+- Only the first certificate of `x5c` counts, and the client must present that one. It must be self-signed, as in step 1. A certificate from a CA is refused: use [`tls_client_auth`](#tls-client-certificates-from-a-ca-spiffe) for those.
+- To rotate, publish a set with both certificates, at least 30 seconds before the client first uses the new one. Switch the client. Then publish a set without the old one. The old one stops working at the latest `jwks_ttl_seconds` after the server's last fetch. With this setting `jwks_ttl_seconds` may be at most one day.
+- The key can still sign client assertions (`private_key_jwt`).
+- There is no CRL check. To revoke the certificate, remove its key from the set. A token already bound to it with `[token] tls_client_certificate_bound_access_tokens` keeps working with it until the token expires. Revoke the lease to stop it sooner.
+
+The full rules are in the [config reference](../reference/config.md#tls-client-certificates-in-the-key-set).
+
 ### TLS client certificates from a CA (SPIFFE)
 
 Instead of pinning each certificate, an entry can trust a CA and one name (RFC 8705 `tls_client_auth`). The CA issues and renews certificates, and attenuo's config does not change. This fits SPIFFE: SPIRE gives each workload an X.509-SVID whose only URI name is its SPIFFE ID.
