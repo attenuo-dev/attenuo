@@ -251,9 +251,13 @@ impl Authorizer for ServerAuthorizer {
         // Without the request there is no server to hold a resource-bound token to
         // (ADR-0032): refused, as a bound token without its proof is.
         if v.claims.is_resource_bound() {
-            return Err(AuthError::Resource(
-                attenuo_proxy::REASON_RESOURCE_MISMATCH.to_owned(),
-            ));
+            return Err(AuthError::Resource {
+                reason: attenuo_proxy::REASON_RESOURCE_MISMATCH,
+                dpop: matches!(
+                    crate::cert_binding::Binding::of(v.claims.cnf.as_ref()),
+                    crate::cert_binding::Binding::Dpop
+                ),
+            });
         }
         match crate::cert_binding::Binding::of(v.claims.cnf.as_ref()) {
             crate::cert_binding::Binding::None => Ok(v.into_chain()),

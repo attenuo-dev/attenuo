@@ -159,7 +159,7 @@ pub(super) async fn handle(
     };
     if let Err((e, id)) = super::resource_gate::check(&state, &who, &server, tool, None, now).await
     {
-        return unauthorized_recorded(e, Some(id));
+        return unauthorized_recorded(e, id);
     }
     if method != Method::POST {
         // As `GET`/`DELETE /mcp/{server}` before it is forwarded: a live lease, recorded when

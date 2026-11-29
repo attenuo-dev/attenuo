@@ -329,7 +329,12 @@ fn load(path: &Path, dir: &Path, upstream: &Spawned) -> anyhow::Result<Config> {
             ("delete_repo".to_string(), repo()),
         ]),
     )]);
-    cfg.upstreams = vec![UpstreamConfig::new("github", upstream.url("/mcp"))];
+    // `files` has no root grant and no catalog entry: it is only an endpoint whose URL a
+    // token can name without holding a capability there (ADR-0032).
+    cfg.upstreams = vec![
+        UpstreamConfig::new("github", upstream.url("/mcp")),
+        UpstreamConfig::new("files", upstream.url("/mcp")),
+    ];
     cfg.ext_authz = vec![ExtAuthzRoute {
         server: "github".into(),
         secret_sha256: sha256_hex(GATEWAY_SECRET),
@@ -3658,5 +3663,40 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
     assert_eq!(a.body["error"], "invalid_target", "{}", a.body);
     assert_eq!(a.code(), "resource_unknown", "{}", a.body);
     assert_eq!(h.count("token.root").await, before);
+
+    // An endpoint here, but the root grant holds nothing there: refused at hop 0 with
+    // `resource_without_capability`, after the ID token verified, and nothing minted or
+    // recorded.
+    let files = format!("{PUBLIC_URL}/mcp/files");
+    for resource in [json!(files), json!([github, files])] {
+        let a = h
+            .token(
+                Via::Native(Some(&c.planner)),
+                &intake_body(
+                    &h.idp.id_token("alice"),
+                    json!({"client_id": "planner", "resource": resource}),
+                ),
+                &[],
+            )
+            .await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+        assert_eq!(a.body["error"], "invalid_target", "{}", a.body);
+        assert_eq!(a.code(), "resource_without_capability", "{}", a.body);
+        assert!(a.body.get("decision_id").is_none(), "{}", a.body);
+    }
+    assert_eq!(h.count("token.root").await, before);
+    // A bad ID token with the same resource is refused for the token: the capability check
+    // needs the root's capabilities, so it comes after the IdP's credential is verified.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &intake_body(
+                "not-a-jwt",
+                json!({"client_id": "planner", "resource": files}),
+            ),
+            &[],
+        )
+        .await;
+    assert_ne!(a.code(), "resource_without_capability", "{}", a.body);
     h.stop().await;
 }

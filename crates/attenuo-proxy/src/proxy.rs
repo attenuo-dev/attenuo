@@ -1592,7 +1592,7 @@ async fn passthrough_request(
     if let Err((e, id)) =
         resource_gate::check(&state, &who, &server, tool, sid.as_deref(), now).await
     {
-        return unauthorized_with(e, Some(id), state.challenge_extras(&server));
+        return unauthorized_with(e, id, state.challenge_extras(&server));
     }
     let chain = who.chain.clone();
     if let Err(e) = state.authorizer.check_active(&chain, now).await {
@@ -1978,7 +1978,7 @@ async fn post_request(
     if let Err((e, id)) =
         resource_gate::check(state, &who, server, "http.POST", sid.as_deref(), now).await
     {
-        return unauthorized_with(e, Some(id), state.challenge_extras(server));
+        return unauthorized_with(e, id, state.challenge_extras(server));
     }
     let chain = &who.chain;
     let session_id = match session_id_of(headers) {

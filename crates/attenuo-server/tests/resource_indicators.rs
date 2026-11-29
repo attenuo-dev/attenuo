@@ -248,6 +248,26 @@ impl Server {
         resp.json::<Value>().await.unwrap()["entry"]["record"].clone()
     }
 
+    /// Every audit record with `reason`.
+    async fn records_with(&self, reason: &str) -> Vec<Value> {
+        let resp = self
+            .client
+            .get(self.url("/admin/audit?from=1&limit=1000"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["record"].clone())
+            .filter(|r| r["reason"] == reason)
+            .collect()
+    }
+
     /// `POST /access/v1/evaluation` with `token` as the bearer for `server/read_file`.
     async fn authzen(&self, token: &str, server: &str) -> Value {
         let resp = self
@@ -338,6 +358,49 @@ async fn a_bound_token_for_one_server_is_refused_at_another_adr0032() {
         assert_eq!(record["server"], "files");
         assert_eq!(record["tool"], format!("http.{method}"));
     }
+    s.stop().await;
+}
+
+/// Resource refusals are bounded as lease refusals are: within `[proxy] record_window_seconds`
+/// one record per delegation chain, tool and reason. Every repeat is still refused with a
+/// `401`, and names the window's record. Another tool, or another token's chain, is recorded
+/// on its own.
+#[tokio::test]
+async fn resource_refusals_are_recorded_once_per_window_adr0032() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), ON).await;
+    let root = s.root().await;
+    let token = s
+        .exchange(
+            &root,
+            "coder",
+            &["github:read_file", "files:read_file"],
+            json!(GITHUB),
+        )
+        .await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (status, challenges, id, body) =
+            s.mcp(reqwest::Method::POST, "files", &token, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_refused(&challenges, &body, "resource_mismatch", "files");
+        ids.push(id.expect("X-Attenuo-Decision-Id"));
+    }
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    let records = s.records_with("resource_mismatch").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["tool"], "http.POST");
+
+    // Another tool, and another chain, each get their own record.
+    let (status, _, _, _) = s.mcp(reqwest::Method::GET, "files", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let other = s
+        .exchange(&root, "reviewer", &["github:read_file"], json!(GITHUB))
+        .await;
+    let (status, _, id, _) = s.mcp(reqwest::Method::POST, "files", &other, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_ne!(id.unwrap(), ids[0]);
+    assert_eq!(s.records_with("resource_mismatch").await.len(), 3);
     s.stop().await;
 }
 
@@ -589,14 +652,37 @@ async fn required_without_discovery_does_not_start_adr0032() {
             "{err}"
         );
     }
-    // An audience that is an endpoint's URL could not be told from a resource.
-    let mut cfg = Config::from_toml(&ON.replace("attenuo-test", GITHUB)).unwrap();
-    cfg.audit.sqlite_path = ":memory:".into();
-    cfg.upstreams = vec![UpstreamConfig::new("github", "http://127.0.0.1:9/mcp")];
-    let Err(err) = attenuo_server::build(&cfg) else {
-        panic!("started");
+}
+
+/// An `[issuer] audience` that is the URL of any endpoint could not be told from a resource:
+/// the server does not start, and the error names the upstream. The URL of an upstream that
+/// is not configured, or a URL near one, is an ordinary audience.
+#[test]
+fn an_audience_that_is_an_endpoint_url_does_not_start_adr0032() {
+    let build = |audience: &str| {
+        let mut cfg = Config::from_toml(&ON.replace("attenuo-test", audience)).unwrap();
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.upstreams = vec![
+            UpstreamConfig::new("files", "http://127.0.0.1:9/mcp"),
+            UpstreamConfig::new("github", "http://127.0.0.1:9/mcp"),
+        ];
+        attenuo_server::build(&cfg).map(|_| ())
     };
-    assert!(err.to_string().contains("[issuer] audience"), "{err}");
+    for (audience, server) in [(GITHUB, "github"), (FILES, "files")] {
+        let Err(err) = build(audience) else {
+            panic!("{audience}: started");
+        };
+        let text = err.to_string();
+        assert!(text.contains("[issuer] audience"), "{text}");
+        assert!(text.contains(&format!("{server:?}")), "{text}");
+    }
+    for audience in [
+        "https://attenuo.example/mcp/other".to_string(),
+        format!("{GITHUB}/"),
+        BASE.to_string(),
+    ] {
+        build(&audience).unwrap_or_else(|e| panic!("{audience}: {e}"));
+    }
 }
 
 /// Discovery off (no `public_url`), or `resource_indicators = "off"`: `resource` is refused
@@ -677,7 +763,19 @@ async fn dpop_bound_tokens_with_resources_adr0032() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_refused(&challenges, &body, "resource_mismatch", "files");
+    // A DPoP-bound token gets a `DPoP` challenge (RFC 9449 §7.1), as its other refusals do.
+    assert_eq!(
+        body["error"]["data"]["reason"], "resource_mismatch",
+        "{body}"
+    );
+    assert_eq!(
+        challenges,
+        [format!(
+            "DPoP error=\"invalid_token\", error_description=\"resource_mismatch\", \
+             algs=\"EdDSA ES256\", \
+             resource_metadata=\"{BASE}/.well-known/oauth-protected-resource/mcp/files\""
+        )]
+    );
     // Without a proof the DPoP refusal comes first: the token is not verified for anyone.
     let (status, _, _, body) = s.mcp(reqwest::Method::POST, "files", &token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

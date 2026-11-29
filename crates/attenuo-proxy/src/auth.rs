@@ -213,10 +213,15 @@ pub enum AuthError {
     #[error("certificate-bound token refused: {0}")]
     CertificateBinding(String),
     /// The token's RFC 8707 resources do not allow this endpoint (ADR-0032,
-    /// [`crate::resource::ResourceBinding::check`]). The string is the reason code
-    /// (`resource_mismatch`, `resource_required`).
-    #[error("token not issued for this resource: {0}")]
-    Resource(String),
+    /// [`crate::resource::ResourceBinding::check`]).
+    #[error("token not issued for this resource: {reason}")]
+    Resource {
+        /// The reason code: `resource_mismatch` or `resource_required`.
+        reason: &'static str,
+        /// The token is DPoP-bound, so the challenge is a `DPoP` one (RFC 9449 §7.1), as for
+        /// the other refusals of a DPoP-bound token.
+        dpop: bool,
+    },
 }
 
 /// Reason code of [`AuthError::MissingToken`].
@@ -256,7 +261,8 @@ impl AuthError {
             AuthError::UseDpopNonce(_) => REASON_USE_DPOP_NONCE,
             AuthError::Unavailable(reason) | AuthError::UnavailableFor { reason, .. } => reason,
             AuthError::RateLimited(_) => REASON_RATE_LIMITED,
-            AuthError::CertificateBinding(reason) | AuthError::Resource(reason) => reason,
+            AuthError::CertificateBinding(reason) => reason,
+            AuthError::Resource { reason, .. } => reason,
         }
     }
 
@@ -273,8 +279,12 @@ impl AuthError {
             AuthError::UseDpopNonce(_) => format!(
                 "DPoP error=\"{REASON_USE_DPOP_NONCE}\", error_description=\"Resource server requires nonce in DPoP proof\", algs=\"{DPOP_ALGS}\""
             ),
-            // RFC 6750 §3.1: a token that is not valid for this resource.
-            AuthError::Resource(reason) => format!(
+            // RFC 6750 §3.1 (RFC 9449 §7.1 for a DPoP-bound token): a token that is not valid
+            // for this resource.
+            AuthError::Resource { reason, dpop: true } => format!(
+                "DPoP error=\"invalid_token\", error_description=\"{reason}\", algs=\"{DPOP_ALGS}\""
+            ),
+            AuthError::Resource { reason, dpop: false } => format!(
                 "Bearer realm=\"attenuo\", error=\"invalid_token\", error_description=\"{reason}\""
             ),
             _ => "Bearer realm=\"attenuo\"".to_string(),

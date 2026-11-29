@@ -4,7 +4,7 @@ use attenuo_audit::{LeaseRegistry, MemoryAudit, MemoryLeaseStore};
 use attenuo_core::{AgentId, Capability, CapabilitySet, LeaseId, OriginatingUser};
 use attenuo_core::{Decision, DelegationChain, ToolCall};
 use attenuo_policy::PolicyEngineBuilder;
-use attenuo_proxy::Authorizer;
+use attenuo_proxy::{AuthError, Authorizer};
 use serde_json::json;
 use std::sync::Arc;
 use time::Duration;
@@ -376,4 +376,78 @@ fn an_allowed_call_without_an_approval_writes_only_its_record() {
         assert!(p.decide(&chain, &call, now).is_allow());
         assert_eq!(leases.write_turns() - before, 1, "the audit append alone");
     }
+}
+
+/// ADR-0032: `authenticate` sees a token and no request, so there is no endpoint to hold a
+/// resource-bound token to. It refuses one (`resource_mismatch`, with a `DPoP` challenge for a
+/// DPoP-bound one), and still accepts the same token unbound.
+#[tokio::test]
+async fn authenticate_refuses_resource_bound_tokens() {
+    let (p, _leases, _audit, _chain) = setup();
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: Duration::minutes(5),
+    });
+    let now = OffsetDateTime::now_utc();
+    let user = OriginatingUser {
+        subject: "alice".into(),
+        issuer: "idp".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+    let mint = |options: &attenuo_token::IssueOptions| {
+        issuer
+            .issue_root_with(
+                user.clone(),
+                AgentId::new("planner"),
+                caps.clone(),
+                None,
+                now,
+                options,
+            )
+            .unwrap()
+    };
+    let resources = vec!["https://attenuo.test/mcp/github".to_string()];
+    let bound = mint(&attenuo_token::IssueOptions {
+        resources: resources.clone(),
+        ..Default::default()
+    });
+    let key = attenuo_token::DpopKey::generate().unwrap();
+    let dpop_bound = mint(&attenuo_token::IssueOptions {
+        resources,
+        cnf: Some(attenuo_token::Confirmation::jkt(key.thumbprint())),
+        ..Default::default()
+    });
+    let unbound = mint(&attenuo_token::IssueOptions::default());
+    let auth = ServerAuthorizer::new(issuer.verifier(), Arc::new(p));
+
+    let err = auth.authenticate(&bound.token, now).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AuthError::Resource {
+                reason: attenuo_proxy::REASON_RESOURCE_MISMATCH,
+                dpop: false
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.challenge().starts_with("Bearer "),
+        "{}",
+        err.challenge()
+    );
+    let err = auth.authenticate(&dpop_bound.token, now).await.unwrap_err();
+    assert!(
+        matches!(err, AuthError::Resource { dpop: true, .. }),
+        "{err:?}"
+    );
+    assert!(err.challenge().starts_with("DPoP "), "{}", err.challenge());
+    assert_eq!(
+        auth.authenticate(&unbound.token, now).await.unwrap(),
+        unbound.chain
+    );
 }
