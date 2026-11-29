@@ -50,6 +50,8 @@ Chosen option: B, with C's wording in the docs: under `allow_unsigned_chain` a P
 
 **Not done: refusing the twin.** The stronger fix would be to refuse to create an unbound approval for a hop whose token is bound, so that a PEP's call for a bound hop is denied instead of opening a twin. The lease store does not know a hop's `cnf`: `leases` and `lease_bindings` hold the lease, its parent, its expiry and revocation, and the chain digest, and the hops of a chain carry no `cnf`. It would need a new `cnf` column on `leases`, written by every mint path (hop 0, every exchange, the dev mint), and leases issued before the upgrade would have none, so the rule could not hold for runs that were live at the upgrade. That is a larger change than this one. It is left for later.
 
+*Amended 2026-11-29:* done in [ADR-0033](0033-refusing-twin-approvals.md). The lease store now records the `cnf` thumbprint of every lease's token (table `lease_cnf`, schema version 8), and a PEP's unsigned call that the policy gates is refused `approval_holder_required` for a bound hop, and for any hop whose lease predates the upgrade, instead of opening a twin. The table below is updated there.
+
 What a PEP on the unsigned path can do now:
 
 | Approval asked for by | PEP's unsigned retry (identical) | PEP presents the approval token |

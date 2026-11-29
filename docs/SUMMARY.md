@@ -104,6 +104,7 @@
   - [ADR-0030: The proxy sends an upstream's credential](decisions/0030-upstream-credentials.md)
   - [ADR-0031: OAuth discovery for MCP clients](decisions/0031-mcp-oauth-discovery.md)
   - [ADR-0032: Resource indicators](decisions/0032-resource-indicators.md)
+  - [ADR-0033: Refusing twin approvals](decisions/0033-refusing-twin-approvals.md)
 
 # Research
 
