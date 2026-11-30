@@ -5,8 +5,9 @@
 mod common;
 
 use attenuo_audit::{
-    AuditError, AuditLog, AuditSink, Holder, LeaseNode, LeasePrune, LeaseRegistry, LeaseSelector,
-    LeaseStore, LeaseSubtree, LeaseTree, MemoryLeaseStore, RunState, SqliteAudit, SqliteLeaseStore,
+    AuditError, AuditLog, AuditSink, Holder, IssuedLease, LeaseCnf, LeaseNode, LeasePrune,
+    LeaseRegistry, LeaseSelector, LeaseStore, LeaseSubtree, LeaseTree, MemoryLeaseStore, RunState,
+    SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
 use attenuo_core::{Decision, DelegationChain, RecordKind};
@@ -1218,4 +1219,215 @@ fn sqlite_register_waits_for_a_revocation_in_flight_and_sees_it() {
         })
         .unwrap();
     assert_eq!(rows, 0, "no child row");
+}
+
+// -- Issuing a lease with its records in one write (`LeaseRegistry::register_issued`) --
+
+/// A root (or a child of `parent`) issued for `subject`, with a DPoP key and one resource.
+fn issued_for(lease: &str, parent: Option<&str>, subject: &str) -> IssuedLease {
+    IssuedLease {
+        lease: id(lease),
+        parent: parent.map(id),
+        expires_at: t0() + Duration::hours(1),
+        binding: format!("d-{lease}"),
+        resources: vec!["https://mcp.example/github".into()],
+        cnf: Some(attenuo_token::Confirmation::Jkt(thumbprint(1))),
+        issuer: "https://idp.example".into(),
+        subject: subject.into(),
+    }
+}
+
+/// Nothing of `lease` is in `s`: no row and no record.
+fn nothing_of(s: &dyn LeaseRegistry, lease: &str, name: &str) {
+    let l = id(lease);
+    assert_eq!(
+        s.check_all(&[&l], t0()).unwrap().unknown,
+        vec![l.clone()],
+        "{name}: no row"
+    );
+    assert_eq!(s.binding(&l).unwrap(), None, "{name}");
+    assert!(s.resources(&l).unwrap().is_empty(), "{name}");
+    assert_eq!(s.lease_cnf(&l).unwrap(), LeaseCnf::Unrecorded, "{name}");
+    assert_eq!(s.subject(&l).unwrap(), None, "{name}");
+    assert_eq!(s.originating_user(&l).unwrap(), None, "{name}");
+}
+
+/// What a revocation started on another thread answered.
+type Answer = std::sync::mpsc::Receiver<Result<attenuo_audit::SelectorRevocation, AuditError>>;
+
+/// Start `revoke` on a thread of its own and return where its answer arrives. Nothing waits
+/// for it here: the caller holds the store's write lock and the thread must queue behind it.
+fn revoke_on_a_thread(
+    revoke: impl FnOnce() -> Result<attenuo_audit::SelectorRevocation, AuditError> + Send + 'static,
+) -> Answer {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(revoke()).unwrap());
+    rx
+}
+
+fn answer_of(rx: &std::sync::Mutex<Option<Answer>>) -> attenuo_audit::SelectorRevocation {
+    rx.lock()
+        .unwrap()
+        .take()
+        .expect("the hook ran")
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the revocation answered")
+        .unwrap()
+}
+
+/// SQLite on a file, two handles. A revocation by user (and one by chain) arrives on the
+/// second handle while the first is inside `register_issued` of a new root for that user,
+/// after the lease row and before its subject: the hook starts the revocation then, so the
+/// interleaving is forced. The second handle cannot see the lease yet (the row, the subject
+/// and the binding commit together), the revocation waits for the issue's commit, then finds
+/// the root by its subject and revokes it. Before the fix the subject was a later write of
+/// its own, so a revocation in that gap matched nothing and the root's token went out live.
+#[test]
+fn sqlite_a_revocation_during_an_issue_finds_the_new_root() {
+    for selector in [user("alice"), chain("root")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leases.sqlite");
+        let a = SqliteLeaseStore::open(&path).unwrap();
+        let b = std::sync::Arc::new(SqliteLeaseStore::open(&path).unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let (b, seen, answer, selector) =
+                (b.clone(), seen.clone(), answer.clone(), selector.clone());
+            a.in_next_issue(move || {
+                // What another handle can read now: the lease, its subject, a preview.
+                let root = id("root");
+                let known = b.check_all(&[&root], t0())?.unknown.is_empty();
+                let subject = b.subject(&root)?;
+                let previewed = b.preview_selected(&selector)?.matched;
+                *seen.lock().unwrap() = Some((known, subject, previewed));
+                let b = b.clone();
+                *answer.lock().unwrap() = Some(revoke_on_a_thread(move || {
+                    b.revoke_selected(&selector, "incident", t0())
+                }));
+                Ok(())
+            });
+        }
+        a.register_issued(&issued_for("root", None, "alice"))
+            .unwrap();
+        let (known, subject, previewed) = seen.lock().unwrap().take().expect("the hook ran");
+        assert!(
+            !known && subject.is_none() && previewed.is_empty(),
+            "{selector:?}: another handle saw part of an issue in flight: known {known}, \
+             subject {subject:?}, preview {previewed:?}"
+        );
+        let out = answer_of(&answer);
+        assert_eq!(out.matched, vec![id("root")], "{selector:?}");
+        for s in [&a, &*b] {
+            assert!(!s.is_active(&id("root"), t0()).unwrap(), "{selector:?}");
+        }
+    }
+}
+
+/// The memory store: a revocation by user started while `register_issued` of a new root
+/// holds the store's locks (after the lease row, before its subject) queues behind it, then
+/// finds the root by its subject and revokes it. Many rounds, each with a root of its own: a
+/// store that let go of its locks before the records would let some revocation in between.
+#[test]
+fn memory_a_revocation_by_user_during_an_issue_finds_the_new_root() {
+    let store = std::sync::Arc::new(MemoryLeaseStore::new());
+    for round in 0..200 {
+        let subject = format!("user{round}");
+        let root = format!("root{round}");
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let (s, answer, subject) = (store.clone(), answer.clone(), subject.clone());
+            store.in_next_issue(move || {
+                *answer.lock().unwrap() = Some(revoke_on_a_thread(move || {
+                    s.revoke_selected(&user(&subject), "incident", t0())
+                }));
+                Ok(())
+            });
+        }
+        store
+            .register_issued(&issued_for(&root, None, &subject))
+            .unwrap();
+        let out = answer_of(&answer);
+        assert_eq!(out.matched, vec![id(&root)], "round {round}");
+        assert!(!store.is_active(&id(&root), t0()).unwrap(), "round {round}");
+    }
+}
+
+/// The other order: a revocation by user that commits before the issue of a new root for
+/// that user starts (the register hook runs it before the issue takes any lock). It revokes
+/// the user's older root and does not cover the new one, which is a grant made after it, as
+/// the docs say (a user's next root token is stopped at the IdP). The new root is live with
+/// its subject, so the next revocation by user takes it.
+#[test]
+fn sqlite_a_revocation_by_user_before_an_issue_leaves_the_new_root_to_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leases.sqlite");
+    let a = SqliteLeaseStore::open(&path).unwrap();
+    let b = std::sync::Arc::new(SqliteLeaseStore::open(&path).unwrap());
+    a.register_issued(&issued_for("old", None, "alice"))
+        .unwrap();
+    let first = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let (b, first) = (b.clone(), first.clone());
+        a.before_next_register(move || {
+            *first.lock().unwrap() = Some(b.revoke_selected(&user("alice"), "incident", t0()));
+        });
+    }
+    a.register_issued(&issued_for("new", None, "alice"))
+        .unwrap();
+    let first = first.lock().unwrap().take().expect("the hook ran").unwrap();
+    assert_eq!(first.matched, vec![id("old")]);
+    assert!(a.is_active(&id("new"), t0()).unwrap());
+    assert_eq!(b.subject(&id("new")).unwrap().as_deref(), Some("alice"));
+    let next = b.revoke_selected(&user("alice"), "again", t0()).unwrap();
+    assert_eq!(next.matched, vec![id("new")]);
+}
+
+/// An error after the lease row is written (injected by the hook) leaves nothing of the
+/// issue: no row, no record, on every store; and for a lease issued before, the row as it
+/// was (its expiry is not moved to the failed issue's, already past).
+#[test]
+fn an_error_after_the_lease_row_leaves_nothing_of_the_issue() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = SqliteLeaseStore::open(dir.path().join("leases.sqlite")).unwrap();
+    let in_memory = SqliteLeaseStore::open_in_memory().unwrap();
+    let memory = MemoryLeaseStore::new();
+    type Hook = Box<dyn FnOnce() -> Result<(), AuditError> + Send>;
+    type SetHook<'a> = &'a dyn Fn(Hook);
+    let backends: [(&str, &dyn LeaseRegistry, SetHook); 3] = [
+        ("sqlite", &file, &|h: Hook| file.in_next_issue(h)),
+        ("sqlite-memory", &in_memory, &|h: Hook| {
+            in_memory.in_next_issue(h)
+        }),
+        ("memory", &memory, &|h: Hook| memory.in_next_issue(h)),
+    ];
+    let injected = || -> Hook { Box::new(|| Err(AuditError::Storage("injected".into()))) };
+    for (name, s, hook) in backends {
+        s.register_issued(&issued_for("p", None, "alice")).unwrap();
+        hook(injected());
+        let answer = s.register_issued(&issued_for("c", Some("p"), "alice"));
+        assert!(
+            matches!(&answer, Err(AuditError::Storage(m)) if m == "injected"),
+            "{name}: {answer:?}"
+        );
+        nothing_of(s, "c", name);
+        assert_eq!(
+            s.preview_selected(&user("alice")).unwrap().matched,
+            vec![id("p")],
+            "{name}"
+        );
+        // A lease issued before: a failed re-issue with an expiry already past.
+        let mut again = issued_for("p", None, "alice");
+        again.expires_at = t0() - Duration::minutes(1);
+        hook(injected());
+        assert!(s.register_issued(&again).is_err(), "{name}");
+        assert!(
+            s.is_active(&id("p"), t0()).unwrap(),
+            "{name}: the row is as it was"
+        );
+        // The hook ran once: the next issue goes through whole.
+        s.register_issued(&issued_for("c", Some("p"), "alice"))
+            .unwrap();
+        assert_eq!(s.subject(&id("c")).unwrap().as_deref(), Some("alice"));
+    }
 }

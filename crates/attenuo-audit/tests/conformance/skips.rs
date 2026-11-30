@@ -51,6 +51,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "leases_issued_lease_is_seen_whole_from_a_second_handle",
+        reason: NO_SECOND_HANDLE,
+    },
+    Skip {
+        backend: "memory",
         case: "two_handles_one_after_the_other",
         reason: NO_SECOND_HANDLE,
     },
@@ -206,6 +211,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "sqlite-memory",
+        case: "leases_issued_lease_is_seen_whole_from_a_second_handle",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
         case: "two_handles_one_after_the_other",
         reason: NO_SECOND_HANDLE_IN_MEMORY,
     },
@@ -278,11 +288,11 @@ fn skip_counts_per_backend() {
     ];
     assert_eq!(
         counts,
-        [("memory", 30), ("sqlite", 1), ("sqlite-memory", 7)],
+        [("memory", 31), ("sqlite", 1), ("sqlite-memory", 8)],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 38);
+    assert_eq!(SKIPS.len(), 40);
 }
 
 /// The list is exact for every backend here: a case is listed for a backend exactly when the

@@ -91,6 +91,7 @@ Postgres, READ COMMITTED. Terms:
 | `register` | fence; root lease of the run `FOR UPDATE`; parent active; `lease_prune_runs` check; upsert that never clears a revocation | yes |
 | `revoke`, `revoke_selected` | fence; root lease row(s) `FOR UPDATE` in id order; then one recursive `UPDATE ... WHERE revoked_at IS NULL RETURNING`; `audit_pending` insert (PR 6) | yes |
 | `renew` | fence; `lease_prune_runs` check; `UPDATE ... WHERE revoked_at IS NULL` | yes |
+| `register_issued` | as `register`, then the records of `record_resources`, `record_cnf`, `record_originating_user` and `bind` in the same transaction, so a selector revocation never sees the lease without them. Under `READ COMMITTED` a revocation by user reads a snapshot that may not hold an issue committing meanwhile, so both take one lock (for example a transaction advisory lock on the subject) to keep the SQLite answer: the revocation commits first or finds the lease | yes |
 | `bind`, `record_resources`, `record_cnf`, `record_subject`, `record_originating_user` | fence; `INSERT ... ON CONFLICT DO NOTHING`, then compare (write-once) | yes |
 | `record_session`, `add_label` | fence; `INSERT ... ON CONFLICT DO NOTHING` (first label per source kept by key) | yes |
 | `add_spans` | fence; root lease `FOR UPDATE`; evict oldest beyond `MAX_SPANS_PER_RUN`; insert | yes |

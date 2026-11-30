@@ -118,17 +118,23 @@ impl From<attenuo_audit::AuditError> for IssueError {
     }
 }
 
-/// Register the lease of a token this server just minted, bind it to the token's chain, and
-/// record the chain's originating user (`LeaseRegistry::record_subject`) so the lease can be
-/// revoked by user. `verifier` is that of the keys the token was signed with (the request's
-/// snapshot, [`AppState::keys`]), so a key reload meanwhile cannot make it fail.
+/// Register the lease of a token this server just minted, with everything recorded with it,
+/// in one store transaction (`LeaseRegistry::register_issued`). `verifier` is that of the keys
+/// the token was signed with (the request's snapshot, [`AppState::keys`]), so a key reload
+/// meanwhile cannot make it fail. Every mint path (token exchange, dev root, IdP intake) comes
+/// through here.
 ///
-/// The lease expiry is [`AppState::initial_lease_expiry`]. The binding is the digest of the
-/// chain exactly as the signed token carries it (`LeaseRegistry::bind`), so an AuthZEN body chain
-/// can later be matched against what was issued (SR-08), and the token's resources are kept with
-/// the lease (`LeaseRegistry::record_resources`), so such a chain is held to them (ADR-0032),
-/// with the token's `cnf` thumbprint (`LeaseRegistry::record_cnf`), so such a chain cannot open
-/// an approval for a bound hop (ADR-0033).
+/// The lease expiry is [`AppState::initial_lease_expiry`]. What goes with the lease: the
+/// binding, the digest of the chain exactly as the signed token carries it
+/// (`LeaseRegistry::bind`), so an AuthZEN body chain can later be matched against what was
+/// issued (SR-08); the token's resources (`LeaseRegistry::record_resources`), so such a chain
+/// is held to them (ADR-0032); the token's `cnf` thumbprint (`LeaseRegistry::record_cnf`), so
+/// such a chain cannot open an approval for a bound hop (ADR-0033); and the chain's
+/// originating user (`LeaseRegistry::record_originating_user`), so `POST /admin/leases/revoke`
+/// with `{"user": ...}` finds the lease and the admin lease tree finds the run's per-user
+/// windows. Written together, a revocation by user either commits first (and this lease is a
+/// grant made after it) or finds the lease and revokes it: it cannot land between the lease
+/// and its subject and miss a token that is then handed out.
 pub(crate) fn register_issued(
     state: &AppState,
     verifier: &attenuo_token::Verifier,
@@ -142,39 +148,27 @@ pub(crate) fn register_issued(
         .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::internal(format!("cannot re-verify an issued token: {e}")))?;
     let chain = verified.chain;
+    let issued = attenuo_audit::IssuedLease {
+        lease: lease.clone(),
+        parent: parent.cloned(),
+        expires_at: state.initial_lease_expiry(now, token_exp),
+        binding: chain.digest(),
+        resources: verified.claims.resources.clone(),
+        cnf: verified.claims.cnf.clone(),
+        issuer: chain.originating_user.issuer.clone(),
+        subject: chain.originating_user.subject.clone(),
+    };
     // The store refuses a parent revoked since the caller's chain check (or any lease above
     // it): the same answer as that check gives, so the race changes nothing a client sees.
-    state
-        .leases
-        .register(lease, parent, state.initial_lease_expiry(now, token_exp))
-        .map_err(|e| match e {
-            attenuo_audit::AuditError::LeaseRevoked(id) => {
-                IssueError::AncestorRevoked(cannot_delegate(
-                    crate::authz::REASON_LEASE_REVOKED,
-                    &[format!("revoked leases: {id}")],
-                ))
-            }
-            e => e.into(),
-        })?;
-    // The token's RFC 8707 resources (ADR-0032), before the binding: a body chain matches
-    // only once the lease is bound, and by then it is held to these (`authzen::admit`).
-    state
-        .leases
-        .record_resources(lease, &verified.claims.resources)?;
-    // The token's proof-of-possession binding (ADR-0033), a bearer token's `None` too, before
-    // the binding: a PEP's unsigned body chain matches only once the lease is bound, and by
-    // then the pipeline knows whether the hop's token is bound (`Pipeline::holder_refusal`).
-    state
-        .leases
-        .record_cnf(lease, verified.claims.cnf.as_ref())?;
-    state.leases.bind(lease, &chain.digest())?;
-    // So that `POST /admin/leases/revoke` with `{"user": ...}` finds this lease, and the admin
-    // lease tree finds the run's per-user windows (keyed by issuer and subject).
-    state.leases.record_originating_user(
-        lease,
-        &chain.originating_user.issuer,
-        &chain.originating_user.subject,
-    )?;
+    state.leases.register_issued(&issued).map_err(|e| match e {
+        attenuo_audit::AuditError::LeaseRevoked(id) => {
+            IssueError::AncestorRevoked(cannot_delegate(
+                crate::authz::REASON_LEASE_REVOKED,
+                &[format!("revoked leases: {id}")],
+            ))
+        }
+        e => e.into(),
+    })?;
     // Run limits (ADR-0010): keep the hop's limits as issued (after clamping), for the admin
     // console. Display only, so a failure is logged and the issuance stands.
     if let Some(hop) = chain.hops.last() {

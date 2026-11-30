@@ -511,6 +511,71 @@ impl SelectorRevocation {
     }
 }
 
+/// A lease as the issuer registers it, with everything recorded with it: what
+/// [`LeaseRegistry::register_issued`] writes, all of it or none of it. Plain data, so that any
+/// backend can take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedLease {
+    /// The new lease.
+    pub lease: LeaseId,
+    /// The lease it was delegated from; `None` for a run's root.
+    pub parent: Option<LeaseId>,
+    /// When it stops being active (the server's initial lease expiry).
+    pub expires_at: OffsetDateTime,
+    /// The digest of the chain the lease was issued for, as
+    /// [`bind`](LeaseRegistry::bind) records it.
+    pub binding: String,
+    /// The RFC 8707 resources of its token (ADR-0032), as
+    /// [`record_resources`](LeaseRegistry::record_resources) records them: empty records
+    /// nothing.
+    pub resources: Vec<String>,
+    /// The proof-of-possession binding of its token (ADR-0033), `None` for a bearer token, as
+    /// [`record_cnf`](LeaseRegistry::record_cnf) records it.
+    pub cnf: Option<attenuo_token::Confirmation>,
+    /// The originating user's IdP issuer, as
+    /// [`record_originating_user`](LeaseRegistry::record_originating_user) records it.
+    pub issuer: String,
+    /// The originating user's subject, which [`LeaseSelector::Subject`] matches.
+    pub subject: String,
+}
+
+/// Tests: a hook run once by the next [`LeaseRegistry::register_issued`], after the lease row
+/// is written and before the records that go with it, with the store's locks held (on SQLite,
+/// inside the write transaction). An `Err` fails the call at that point, as a store fault
+/// would.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct IssueHook(Mutex<Option<IssueFn>>);
+
+/// What an [`IssueHook`] runs.
+#[cfg(any(test, feature = "testing"))]
+type IssueFn = Box<dyn FnOnce() -> Result<(), AuditError> + Send>;
+
+#[cfg(any(test, feature = "testing"))]
+impl std::fmt::Debug for IssueHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IssueHook")
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl IssueHook {
+    pub(crate) fn set(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    pub(crate) fn run(&self) -> Result<(), AuditError> {
+        let hook = self.0.lock()?.take();
+        match hook {
+            Some(f) => f(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// One logged charge: the counter and what was added to it.
 #[derive(Debug, Clone)]
 struct LoggedCharge {
@@ -790,6 +855,9 @@ pub struct MemoryLeaseStore {
     cnf: Mutex<BTreeMap<LeaseId, Option<attenuo_token::Confirmation>>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
+    /// Tests: run once by `register_issued` after the lease row is written.
+    #[cfg(any(test, feature = "testing"))]
+    issue_hook: IssueHook,
 }
 
 /// Where a memory store's `prune_run_state` pass resumes: the table, and the last key a pass
@@ -1053,6 +1121,18 @@ impl MemoryLeaseStore {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl MemoryLeaseStore {
+    /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued), after
+    /// the lease row is written and before the records that go with it, with every lock of
+    /// the write held: `f` must not call this store (start a thread that does, and do not
+    /// wait for it). An `Err` from `f` fails the call there. For tests.
+    #[doc(hidden)]
+    pub fn in_next_issue(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
+        self.issue_hook.set(f);
+    }
+}
+
 /// The memory store's side of [`prune_pass`], with its rows lock held.
 struct MemoryPrune<'a> {
     store: &'a MemoryLeaseStore,
@@ -1152,6 +1232,93 @@ impl LeaseRegistry for MemoryLeaseStore {
             revoke_reason: existing.and_then(|r| r.revoke_reason.clone()),
         };
         rows.insert(lease.clone(), row);
+        Ok(())
+    }
+
+    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+        crate::approval::check_cnf(issued.cnf.as_ref())?;
+        let lease = &issued.lease;
+        let parent = issued.parent.as_ref();
+        // Every lock the write needs, taken up front in the store's order (rows first,
+        // subjects before issuers) and held to the end: a revocation by selector, which reads
+        // under the rows lock, sees the lease with all of its records or not at all, and so
+        // does a reader of any one record.
+        let mut rows = self.rows.lock()?;
+        {
+            let mut prune = self.lease_prune.lock()?;
+            prune.before_revival(lease)?;
+            if let Some(p) = parent {
+                prune.after_write(p);
+            }
+        }
+        let mut bindings = self.bindings.lock()?;
+        let mut resources = self.resources.lock()?;
+        let mut cnfs = self.cnf.lock()?;
+        let mut subjects = self.subjects.lock()?;
+        let mut issuers = self.issuers.lock()?;
+        if let Some(revoked) = revoked_ancestor(parent, |id| Ok(rows.get(id).cloned()))? {
+            return Err(AuditError::LeaseRevoked(revoked.0));
+        }
+        // The write-once rules of `bind`, `record_resources`, `record_cnf` and
+        // `record_originating_user`, all checked before anything is written.
+        let conflict = || AuditError::BindingConflict(lease.0.clone());
+        let new_binding = match bindings.get(lease) {
+            Some(b) if *b == issued.binding => false,
+            Some(_) => return Err(conflict()),
+            None => true,
+        };
+        let new_resources = match resources.get(lease) {
+            _ if issued.resources.is_empty() => false,
+            Some(r) if *r == issued.resources => false,
+            Some(_) => return Err(conflict()),
+            None => true,
+        };
+        let new_cnf = match cnfs.get(lease) {
+            Some(c) if *c == issued.cnf => false,
+            Some(_) => return Err(conflict()),
+            None => true,
+        };
+        let new_user = match subjects.get(lease) {
+            Some(s)
+                if *s == issued.subject
+                    && issuers.get(lease).is_none_or(|i| *i == issued.issuer) =>
+            {
+                false
+            }
+            Some(_) => return Err(conflict()),
+            None => true,
+        };
+        let existing = rows.get(lease).cloned();
+        let row = LeaseRow {
+            parent: parent.cloned(),
+            expires_at: issued.expires_at,
+            revoked_at: existing.as_ref().and_then(|r| r.revoked_at),
+            revoke_reason: existing.as_ref().and_then(|r| r.revoke_reason.clone()),
+        };
+        rows.insert(lease.clone(), row);
+        #[cfg(any(test, feature = "testing"))]
+        if let Err(e) = self.issue_hook.run() {
+            // Put the row back as it was: nothing of a failed call stays.
+            match existing {
+                Some(r) => rows.insert(lease.clone(), r),
+                None => rows.remove(lease),
+            };
+            return Err(e);
+        }
+        // Nothing below can fail: every lock is held and every rule was checked.
+        if new_resources {
+            resources.insert(lease.clone(), issued.resources.clone());
+        }
+        if new_cnf {
+            cnfs.insert(lease.clone(), issued.cnf.clone());
+        }
+        if new_user {
+            subjects.insert(lease.clone(), issued.subject.clone());
+            issuers.insert(lease.clone(), issued.issuer.clone());
+        }
+        if new_binding {
+            bindings.insert(lease.clone(), issued.binding.clone());
+        }
         Ok(())
     }
 

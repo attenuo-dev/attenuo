@@ -31,8 +31,8 @@ use crate::budget::{
 use crate::error::AuditError;
 use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, run_state_prunable, session_prunable,
-    LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, PruneOps,
-    RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
+    PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 use crate::spans::{
     distinct_hashes, evictions, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
@@ -97,9 +97,13 @@ pub struct SqliteLeaseStore {
     /// count was found wrong, before (`.0`) and after (`.1`) it counts the run's rows.
     #[cfg(any(test, feature = "testing"))]
     span_redo: (RedoHook, RedoHook),
-    /// Tests: run once by `register` before it takes any lock of this store.
+    /// Tests: run once by `register` or `register_issued` before it takes any lock of this
+    /// store.
     #[cfg(any(test, feature = "testing"))]
     before_register: AfterRead,
+    /// Tests: run once by `register_issued` inside its transaction, after the lease row.
+    #[cfg(any(test, feature = "testing"))]
+    issue_hook: crate::lease::IssueHook,
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -246,6 +250,8 @@ impl SqliteLeaseStore {
             span_redo: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             before_register: AfterRead::default(),
+            #[cfg(any(test, feature = "testing"))]
+            issue_hook: Default::default(),
         })
     }
 
@@ -791,27 +797,143 @@ impl SqliteLeaseStore {
         if get_in(&tx, lease)?.is_none() {
             return Err(AuditError::UnknownLease(lease.0.clone()));
         }
-        let recorded: Option<(String, Option<String>)> = tx
-            .prepare_cached("SELECT subject, issuer FROM lease_subjects WHERE id = ?1")?
-            .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        match recorded {
-            // A row without an issuer is a lease from before issuers were kept: the same subject
-            // is accepted and the row is left as it is (never filled in), so re-registering
-            // such a lease after an upgrade is not a conflict.
-            Some((s, i))
-                if s == subject && (issuer.is_none() || i.is_none() || i.as_deref() == issuer) => {}
-            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
-            None => {
-                tx.prepare_cached(
-                    "INSERT INTO lease_subjects (id, subject, issuer) VALUES (?1, ?2, ?3)",
-                )?
-                .execute(params![lease.0, subject, issuer])?;
-            }
-        }
+        user_in(&tx, lease, issuer, subject)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+/// The ancestor check and the upsert of [`LeaseRegistry::register`], inside the caller's
+/// `BEGIN IMMEDIATE` transaction, so a revocation by another handle commits wholly before
+/// (and is seen here) or wholly after (and its cascade reaches this lease). One lookup by
+/// primary key per ancestor.
+fn register_in(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &LeaseId,
+    parent: Option<&LeaseId>,
+    expires_at: OffsetDateTime,
+) -> Result<(), AuditError> {
+    if let Some(revoked) = crate::lease::revoked_ancestor(parent, |id| get_in(tx, id))? {
+        return Err(AuditError::LeaseRevoked(revoked.0));
+    }
+    tx.prepare_cached(
+        "INSERT INTO leases (id, parent, expires_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, \
+         expires_at = excluded.expires_at",
+    )?
+    .execute(params![
+        lease.0,
+        parent.map(|p| p.0.as_str()),
+        fmt_time(expires_at)?
+    ])?;
+    Ok(())
+}
+
+/// The write-once write of [`LeaseRegistry::bind`] inside the caller's transaction, for a
+/// lease the caller knows exists.
+fn bind_in(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &LeaseId,
+    binding: &str,
+) -> Result<(), AuditError> {
+    match binding_in(tx, lease)? {
+        Some(b) if b == binding => {}
+        Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+        None => {
+            tx.execute(
+                "INSERT INTO lease_bindings (id, binding) VALUES (?1, ?2)",
+                params![lease.0, binding],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The write-once write of [`LeaseRegistry::record_resources`] inside the caller's
+/// transaction, for a lease the caller knows exists. An empty list writes nothing.
+fn resources_in(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &LeaseId,
+    resources: &[String],
+) -> Result<(), AuditError> {
+    if resources.is_empty() {
+        return Ok(());
+    }
+    let json = serde_json::to_string(resources)
+        .map_err(|e| AuditError::Storage(format!("resources: {e}")))?;
+    let have: Option<String> = tx
+        .prepare_cached("SELECT resources FROM lease_resources WHERE id = ?1")?
+        .query_row([&lease.0], |row| row.get(0))
+        .optional()?;
+    match have {
+        Some(h) if h == json => {}
+        Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+        None => {
+            tx.execute(
+                "INSERT INTO lease_resources (id, resources) VALUES (?1, ?2)",
+                params![lease.0, json],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The write-once write of [`LeaseRegistry::record_cnf`] inside the caller's transaction, for
+/// a lease the caller knows exists and a `cnf` it has checked (`check_cnf`).
+fn cnf_in(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &LeaseId,
+    cnf: Option<&attenuo_token::Confirmation>,
+) -> Result<(), AuditError> {
+    let (member, thumbprint) = match cnf {
+        Some(c) => (Some(c.member()), Some(c.value())),
+        None => (None, None),
+    };
+    let have: Option<(Option<String>, Option<String>)> = tx
+        .prepare_cached("SELECT member, thumbprint FROM lease_cnf WHERE id = ?1")?
+        .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match have {
+        Some((m, t)) if m.as_deref() == member && t.as_deref() == thumbprint => {}
+        Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+        None => {
+            tx.execute(
+                "INSERT INTO lease_cnf (id, member, thumbprint) VALUES (?1, ?2, ?3)",
+                params![lease.0, member, thumbprint],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The write-once write of [`LeaseRegistry::record_subject`] (`issuer` `None`) or
+/// [`LeaseRegistry::record_originating_user`] inside the caller's transaction, for a lease the
+/// caller knows exists.
+fn user_in(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &LeaseId,
+    issuer: Option<&str>,
+    subject: &str,
+) -> Result<(), AuditError> {
+    let recorded: Option<(String, Option<String>)> = tx
+        .prepare_cached("SELECT subject, issuer FROM lease_subjects WHERE id = ?1")?
+        .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match recorded {
+        // A row without an issuer is a lease from before issuers were kept: the same subject
+        // is accepted and the row is left as it is (never filled in), so re-registering
+        // such a lease after an upgrade is not a conflict.
+        Some((s, i))
+            if s == subject && (issuer.is_none() || i.is_none() || i.as_deref() == issuer) => {}
+        Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
+        None => {
+            tx.prepare_cached(
+                "INSERT INTO lease_subjects (id, subject, issuer) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![lease.0, subject, issuer])?;
+        }
+    }
+    Ok(())
 }
 
 fn subject_in(conn: &Connection, lease: &LeaseId) -> Result<Option<String>, AuditError> {
@@ -951,23 +1073,39 @@ impl LeaseRegistry for SqliteLeaseStore {
                 prune.after_write(p);
             }
         }
-        // One `BEGIN IMMEDIATE` transaction for the ancestors' read and the insert, so a
-        // revocation by another handle commits wholly before (and is seen here) or wholly
-        // after (and its cascade reaches this lease). One lookup by primary key per ancestor.
+        // One `BEGIN IMMEDIATE` transaction for the ancestors' read and the insert.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(revoked) = crate::lease::revoked_ancestor(parent, |id| get_in(&tx, id))? {
-            return Err(AuditError::LeaseRevoked(revoked.0));
+        register_in(&tx, lease, parent, expires_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+        crate::approval::check_cnf(issued.cnf.as_ref())?;
+        #[cfg(any(test, feature = "testing"))]
+        self.run_before_register()?;
+        let lease = &issued.lease;
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        {
+            let mut prune = self.lease_prune.lock()?;
+            prune.before_revival(lease)?;
+            if let Some(p) = issued.parent.as_ref() {
+                prune.after_write(p);
+            }
         }
-        tx.prepare_cached(
-            "INSERT INTO leases (id, parent, expires_at) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, \
-             expires_at = excluded.expires_at",
-        )?
-        .execute(params![
-            lease.0,
-            parent.map(|p| p.0.as_str()),
-            fmt_time(expires_at)?
-        ])?;
+        // One `BEGIN IMMEDIATE` transaction for the ancestors' read, the lease and every
+        // record that goes with it: a revocation by selector on any handle commits wholly
+        // before this (and the lease is a later grant) or wholly after (and finds the lease
+        // with its subject). An error anywhere drops the transaction, which rolls it all back.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        register_in(&tx, lease, issued.parent.as_ref(), issued.expires_at)?;
+        #[cfg(any(test, feature = "testing"))]
+        self.issue_hook.run()?;
+        resources_in(&tx, lease, &issued.resources)?;
+        cnf_in(&tx, lease, issued.cnf.as_ref())?;
+        user_in(&tx, lease, Some(&issued.issuer), &issued.subject)?;
+        bind_in(&tx, lease, &issued.binding)?;
         tx.commit()?;
         Ok(())
     }
@@ -1030,16 +1168,7 @@ impl LeaseRegistry for SqliteLeaseStore {
         if get_in(&tx, lease)?.is_none() {
             return Err(AuditError::UnknownLease(lease.0.clone()));
         }
-        match binding_in(&tx, lease)? {
-            Some(b) if b == binding => {}
-            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
-            None => {
-                tx.execute(
-                    "INSERT INTO lease_bindings (id, binding) VALUES (?1, ?2)",
-                    params![lease.0, binding],
-                )?;
-            }
-        }
+        bind_in(&tx, lease, binding)?;
         tx.commit()?;
         Ok(())
     }
@@ -1053,28 +1182,13 @@ impl LeaseRegistry for SqliteLeaseStore {
         if resources.is_empty() {
             return Ok(());
         }
-        let json = serde_json::to_string(resources)
-            .map_err(|e| AuditError::Storage(format!("resources: {e}")))?;
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if get_in(&tx, lease)?.is_none() {
             return Err(AuditError::UnknownLease(lease.0.clone()));
         }
-        let have: Option<String> = tx
-            .prepare_cached("SELECT resources FROM lease_resources WHERE id = ?1")?
-            .query_row([&lease.0], |row| row.get(0))
-            .optional()?;
-        match have {
-            Some(h) if h == json => {}
-            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
-            None => {
-                tx.execute(
-                    "INSERT INTO lease_resources (id, resources) VALUES (?1, ?2)",
-                    params![lease.0, json],
-                )?;
-            }
-        }
+        resources_in(&tx, lease, resources)?;
         tx.commit()?;
         Ok(())
     }
@@ -1109,30 +1223,13 @@ impl LeaseRegistry for SqliteLeaseStore {
         cnf: Option<&attenuo_token::Confirmation>,
     ) -> Result<(), AuditError> {
         crate::approval::check_cnf(cnf)?;
-        let (member, thumbprint) = match cnf {
-            Some(c) => (Some(c.member()), Some(c.value())),
-            None => (None, None),
-        };
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if get_in(&tx, lease)?.is_none() {
             return Err(AuditError::UnknownLease(lease.0.clone()));
         }
-        let have: Option<(Option<String>, Option<String>)> = tx
-            .prepare_cached("SELECT member, thumbprint FROM lease_cnf WHERE id = ?1")?
-            .query_row([&lease.0], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        match have {
-            Some((m, t)) if m.as_deref() == member && t.as_deref() == thumbprint => {}
-            Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
-            None => {
-                tx.execute(
-                    "INSERT INTO lease_cnf (id, member, thumbprint) VALUES (?1, ?2, ?3)",
-                    params![lease.0, member, thumbprint],
-                )?;
-            }
-        }
+        cnf_in(&tx, lease, cnf)?;
         tx.commit()?;
         Ok(())
     }
@@ -2151,9 +2248,10 @@ impl SqliteLeaseStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
-    /// Run `f` once, at the start of the next [`register`](LeaseRegistry::register), before
-    /// it takes any lock of this store: what another request (a revocation, say) does between
-    /// a caller's checks and its register. For tests.
+    /// Run `f` once, at the start of the next [`register`](LeaseRegistry::register) or
+    /// [`register_issued`](LeaseRegistry::register_issued), before it takes any lock of this
+    /// store: what another request (a revocation, say) does between a caller's checks and its
+    /// register. For tests.
     #[doc(hidden)]
     pub fn before_next_register(&self, f: impl FnOnce() + Send + 'static) {
         *self
@@ -2161,6 +2259,16 @@ impl SqliteLeaseStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued), inside
+    /// its transaction after the lease row is written and before the records that go with it,
+    /// with this store's write gate and connection held: `f` must not call this store (start a
+    /// thread that does, and do not wait for it; another handle on the same file may read). An
+    /// `Err` from `f` fails the call there, and the transaction rolls back. For tests.
+    #[doc(hidden)]
+    pub fn in_next_issue(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
+        self.issue_hook.set(f);
     }
 
     fn run_before_register(&self) -> Result<(), AuditError> {

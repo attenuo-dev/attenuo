@@ -36,8 +36,8 @@ use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, L
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{
-    LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel, RunStatePrune,
-    SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
+    RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 use crate::replay::ReplayStore;
 use crate::spans::SpanHit;
@@ -85,7 +85,9 @@ impl<T> LeaseStore for T where
 /// Store faults are listed on [`LeaseStore`].
 pub trait LeaseRegistry: Send + Sync {
     /// Record a lease. Registering an id that already exists overwrites its parent and expiry
-    /// but never clears a revocation.
+    /// but never clears a revocation. Issuing a token uses
+    /// [`register_issued`](Self::register_issued) instead, which writes the lease with its
+    /// records in one transaction.
     ///
     /// Refused when `parent` or any lease above it is revoked, checked in the same transaction
     /// (or under the same lock) as the write, so a lease is never left unrevoked under a
@@ -107,6 +109,34 @@ pub trait LeaseRegistry: Send + Sync {
         parent: Option<&LeaseId>,
         expires_at: OffsetDateTime,
     ) -> Result<(), AuditError>;
+
+    /// Register the lease of a token the server just issued together with everything recorded
+    /// with it, in one transaction (one lock hold in memory): what
+    /// [`register`](Self::register), [`record_resources`](Self::record_resources),
+    /// [`record_cnf`](Self::record_cnf), [`record_originating_user`](Self::record_originating_user)
+    /// and [`bind`](Self::bind) would write one by one, with the same rules (a revoked
+    /// ancestor refuses, the records are write-once). Every issuing path uses this, never
+    /// the single methods.
+    ///
+    /// Nothing is written unless everything is. So a lease never exists, not even for a
+    /// moment, without its records: a revocation by user
+    /// ([`revoke_selected`](Self::revoke_selected) with [`LeaseSelector::Subject`]) either
+    /// commits before this call, and the lease is a grant made after it, or after it, and
+    /// finds the lease with its subject and revokes it. A failure at any point, the refusals
+    /// below included, leaves the store as it was.
+    ///
+    /// Required, with no default: a default made of the single methods would leave a lease
+    /// without its subject between two of them, which a revocation by user would miss.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::LeaseRevoked`] naming the nearest revoked ancestor (as
+    /// [`register`](Self::register)); [`AuditError::UnknownLease`] when the lease belongs to a
+    /// tree that [`prune_leases`](StoreRetention::prune_leases) has started deleting;
+    /// [`AuditError::BindingConflict`] when the lease is already known with another binding,
+    /// other resources, another `cnf` or another originating user; [`AuditError::Storage`]
+    /// when the `cnf` thumbprint is not a SHA-256; or a store fault (see [`LeaseStore`]).
+    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError>;
 
     /// Revoke `lease` and every lease descended from it. Returns how many leases changed from
     /// unrevoked to revoked (already-revoked ones are not counted again).
@@ -146,7 +176,8 @@ pub trait LeaseRegistry: Send + Sync {
     /// the hop that holds the lease (`DelegationChain::prefix_digest`). Write-once: binding a
     /// lease again to the same value is a no-op, to a different value an error.
     ///
-    /// The issuer binds every lease it registers. A chain presented without its signed token
+    /// The issuer binds every lease it registers, through
+    /// [`register_issued`](Self::register_issued). A chain presented without its signed token
     /// (an AuthZEN body chain) is accepted only if every hop's prefix digest equals its lease's
     /// binding, so lease ids alone, which are not secret, cannot be stitched into a forged
     /// chain.
@@ -167,8 +198,9 @@ pub trait LeaseRegistry: Send + Sync {
 
     /// Record the RFC 8707 resources the token `lease` was issued for is bound to (ADR-0032),
     /// so that a chain presented without its token (an AuthZEN body chain from a PEP) is held
-    /// to them as the token would be. The issuer records them, before it binds the lease, for
-    /// every lease whose token is bound; an empty list records nothing. Write-once, like
+    /// to them as the token would be. The issuer records them for every lease whose token is
+    /// bound, with the lease ([`register_issued`](Self::register_issued)); an empty list
+    /// records nothing. Write-once, like
     /// [`bind`](Self::bind): the same list again is a no-op, a different one an error.
     ///
     /// Required, with no default: a store that kept no resources would make a bound token's
@@ -192,8 +224,8 @@ pub trait LeaseRegistry: Send + Sync {
     /// Record the proof-of-possession binding (`cnf`) of the token `lease` was issued for
     /// (ADR-0033): the DPoP key thumbprint (`jkt`), the TLS client certificate thumbprint
     /// (`x5t#S256`), or `None` for a bearer token. Only the thumbprint is stored, never key
-    /// material. The issuer records it for every lease it registers, `None` included, before
-    /// it binds the lease to its chain, so that a decision for a chain presented without its
+    /// material. The issuer records it for every lease it registers, `None` included, with the
+    /// lease ([`register_issued`](Self::register_issued)), so that a decision for a chain presented without its
     /// token (an AuthZEN body chain from a PEP) knows whether the hop's token is bound.
     /// Write-once, like [`bind`](Self::bind): the same value again is a no-op, another one
     /// (also `None` after a binding, or the other way round) an error.
@@ -225,7 +257,8 @@ pub trait LeaseRegistry: Send + Sync {
 
     /// Record the originating user's subject (`sub` of the chain's originating-user block) of
     /// the token `lease` was issued for, so [`LeaseSelector::Subject`] can find it. The issuer
-    /// records it for every lease it registers. Write-once, like [`bind`](Self::bind):
+    /// records it for every lease it registers, with the lease
+    /// ([`register_issued`](Self::register_issued)). Write-once, like [`bind`](Self::bind):
     /// recording the same subject again is a no-op, a different one an error.
     /// Leases registered before the store kept subjects have none and are never matched by a
     /// subject selector.
@@ -1159,6 +1192,12 @@ impl dyn ServerStore {
     /// [`before_next_register`](crate::SqliteLeaseStore::before_next_register).
     pub fn before_next_register(&self, f: impl FnOnce() + Send + 'static) {
         self.sqlite().before_next_register(f);
+    }
+
+    /// Tests: the SQLite store's
+    /// [`in_next_issue`](crate::SqliteLeaseStore::in_next_issue).
+    pub fn in_next_issue(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
+        self.sqlite().in_next_issue(f);
     }
 
     fn sqlite(&self) -> &crate::SqliteLeaseStore {

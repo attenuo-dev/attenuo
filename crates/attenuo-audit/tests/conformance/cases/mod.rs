@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod audit_chain;
 pub mod audit_reads;
 pub mod export;
+pub mod issued;
 pub mod labels;
 pub mod leases;
 pub mod limits;
