@@ -25,7 +25,6 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use super::connection::file_of;
 use super::log::head_link;
 use super::{fmt_time, seq_to_i64, SqliteAudit};
 use crate::error::AuditError;
@@ -126,7 +125,8 @@ CREATE TABLE audit_export_cursors (
     max_lag_records   INTEGER NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
     active            INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     delivered_at      TEXT NULL,
-    created_at        TEXT NOT NULL
+    created_at        TEXT NOT NULL,
+    blind_key         BLOB NOT NULL CHECK (length(blind_key) = 32)
 );";
 
 const COLUMNS: &str = "name, delivered_seq, delivered_hash, last_sent_seq, inflight_through, \
@@ -235,22 +235,23 @@ pub(super) fn check_prune(conn: &Connection, through: u64) -> Result<(), AuditEr
     Ok(())
 }
 
-/// In the prune's transaction, after its guards passed (`floor` is the boundary of the prune
-/// before, 0 for none): move every active sink still below `through` to it and count the records skipped as dropped. The exporter of each such sink
-/// finds the drop in its row and reports it.
+/// In the prune's transaction, after its guards passed: move every active sink still below
+/// `through` to it and count every record after its cursor through `through` as dropped.
+/// That includes records an earlier prune removed while the sink was not active and that
+/// the sink has not counted yet (it was put back, and this prune came before its first
+/// step): no such prune moved an inactive cursor, so nothing was counted for them then. The
+/// exporter of each such sink finds the drop in its row and reports it.
 pub(super) fn record_prune_drops(
     conn: &Connection,
     through: u64,
     through_hash: &str,
-    floor: u64,
     now: OffsetDateTime,
 ) -> Result<(), AuditError> {
     for c in active_cursors(conn)? {
         if c.delivered_seq >= through {
             continue;
         }
-        // Records at or below the earlier floor were gone already and were counted then.
-        let from = c.delivered_seq.max(floor) + 1;
+        let from = c.delivered_seq + 1;
         drop_through(conn, &c, from, through, Some(through_hash), now)?;
     }
     Ok(())
@@ -284,9 +285,14 @@ fn drop_through(
 }
 
 /// Tests: how many times [`SqliteAudit::export_mark_inflight`] synced the WAL, in this
-/// process.
+/// process: only syncs that were made and succeeded count.
 #[cfg(any(test, feature = "testing"))]
 pub static EXPORT_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests: the database files whose export syncs fail ([`SqliteAudit::fail_export_syncs`]).
+#[cfg(any(test, feature = "testing"))]
+static EXPORT_SYNC_FAILS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 impl SqliteAudit {
     /// Register the configured sinks: create a row for each new one (at the first retained
@@ -319,11 +325,19 @@ impl SqliteAudit {
                     ExportStart::Beginning => (floor, floor_hash.clone()),
                     ExportStart::Now => (head, (head > 0).then(|| head_hash.clone())),
                 };
-                tx.execute(
+                let mut key = [0u8; 32];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
+                    .map_err(|_| {
+                        AuditError::Storage("no random bytes for an export blind key".into())
+                    })?;
+                let inserted = tx.execute(
                     "INSERT INTO audit_export_cursors (name, delivered_seq, delivered_hash, \
-                     max_lag_records, active, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
-                    params![s.name, seq_to_i64(seq)?, hash, lag, at],
-                )?;
+                     max_lag_records, active, created_at, blind_key) \
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                    params![s.name, seq_to_i64(seq)?, hash, lag, at, &key[..]],
+                );
+                key.fill(0);
+                inserted?;
             } else {
                 tx.execute(
                     "UPDATE audit_export_cursors SET active = 1, max_lag_records = ?2 \
@@ -401,33 +415,82 @@ impl SqliteAudit {
     /// which SQLite synced before it reused the WAL. Nothing to do when every commit is synced
     /// already (`durability = "full"`) or the store is not a file. Never opens the database
     /// file itself, whose locks a close would drop.
+    ///
+    /// Fails closed: with relaxed commits on a file, a store whose file is not known, a WAL
+    /// file that is missing (an open store in WAL mode always has one) or that cannot be
+    /// opened or synced is an error, and the batch is not sent.
     fn export_sync(&self) -> Result<(), AuditError> {
         if self.inner.relaxed_sync.is_none() {
             return Ok(());
         }
-        let Some(db) = file_of(&*self.read_conn()?) else {
-            return Ok(());
+        let fail = |why: String| {
+            AuditError::Storage(format!("cannot sync the WAL before an export batch: {why}"))
         };
+        let Some(db) = self.inner.file.clone() else {
+            return Err(fail("the database file is not known".into()));
+        };
+        #[cfg(any(test, feature = "testing"))]
+        if EXPORT_SYNC_FAILS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&db)
+        {
+            return Err(fail("failed on purpose (test hook)".into()));
+        }
         let mut wal = db.into_os_string();
         wal.push("-wal");
-        let synced = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&wal)
-            .and_then(|f| f.sync_data());
-        match synced {
-            Ok(()) => {}
-            // No WAL file: every frame is in the database file already.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(AuditError::Storage(format!(
-                    "cannot sync the WAL before an export batch: {e}"
-                )))
-            }
-        }
+            .and_then(|f| f.sync_data())
+            .map_err(|e| fail(e.to_string()))?;
         #[cfg(any(test, feature = "testing"))]
         EXPORT_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Tests: make every WAL sync before an export batch of this store fail (`true`), or
+    /// succeed again (`false`). Keyed by the database file, so other stores of the process
+    /// are not affected.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_export_syncs(&self, fail: bool) {
+        let Some(db) = self.inner.file.clone() else {
+            return;
+        };
+        let mut set = EXPORT_SYNC_FAILS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.retain(|p| *p != db);
+        if fail {
+            set.push(db);
+        }
+    }
+
+    /// The blind key of sink `name`: 32 random bytes made when its row was created, kept in
+    /// the row and never shown (not in [`ExportCursor`], the status or a log). With
+    /// `omit_arguments` the sink sends HMAC-SHA256 of each hash under it instead of the hash,
+    /// so a receiver cannot test guesses at the omitted members against `entry_hash`. `None`
+    /// when the sink has no row.
+    ///
+    /// # Errors
+    ///
+    /// As [`export_cursor`](Self::export_cursor), and [`AuditError::Storage`] for a stored key
+    /// that is not 32 bytes.
+    pub fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
+        let conn = self.read_conn()?;
+        let v: Option<Vec<u8>> = conn
+            .prepare_cached("SELECT blind_key FROM audit_export_cursors WHERE name = ?1")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
+        v.map(|mut v| {
+            let key = <[u8; 32]>::try_from(v.as_slice()).map_err(|_| {
+                AuditError::Storage(format!("audit export sink `{name}`: bad blind key"))
+            });
+            v.fill(0);
+            key
+        })
+        .transpose()
     }
 
     /// The sink that holds a prune back most with the log as it is now, and the seq it lets a

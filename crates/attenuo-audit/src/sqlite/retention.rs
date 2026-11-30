@@ -936,13 +936,7 @@ impl SqliteAudit {
                 "the log",
             )?;
             // ADR-0036: a sink whose max_lag_records let the prune past it drops records.
-            super::export_cursor::record_prune_drops(
-                &tx,
-                through,
-                &cp_b.head_hash,
-                previous.unwrap_or(0),
-                now,
-            )?;
+            super::export_cursor::record_prune_drops(&tx, through, &cp_b.head_hash, now)?;
             self.fail_prune_at(1)?;
             // 2. The "before" checkpoint of the head, if it has none.
             let (head, head_hash) = head_link(&tx)?;

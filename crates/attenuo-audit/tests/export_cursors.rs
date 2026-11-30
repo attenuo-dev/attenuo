@@ -225,6 +225,74 @@ fn marking_a_batch_in_flight_syncs_the_wal() {
     assert!(log.export_mark_inflight("nope", 3).is_err());
 }
 
+/// The sync fails closed, and only a sync that was made counts: a sync that fails (the test
+/// hook) is an error from the mark, so the batch is not sent, and so is a WAL file that is
+/// missing, which an open store in WAL mode always has.
+#[test]
+fn a_sync_that_cannot_be_made_is_an_error_and_is_not_counted() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let log = SqliteAudit::open(&path).unwrap();
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    log.export_register(&[spec("s", None, ExportStart::Beginning)], now())
+        .unwrap();
+    log.fail_export_syncs(true);
+    let before = attenuo_audit::EXPORT_SYNCS.load(Ordering::SeqCst);
+    let e = log.export_mark_inflight("s", 3).unwrap_err();
+    assert!(e.to_string().contains("cannot sync the WAL"), "{e}");
+    log.fail_export_syncs(false);
+    log.export_mark_inflight("s", 3).unwrap();
+    // Other tests of this binary may sync meanwhile; this one made exactly one more.
+    assert!(attenuo_audit::EXPORT_SYNCS.load(Ordering::SeqCst) > before);
+
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    std::fs::remove_file(&wal).unwrap();
+    let e = log.export_mark_inflight("s", 3).unwrap_err();
+    assert!(e.to_string().contains("cannot sync the WAL"), "{e}");
+}
+
+/// Each sink's blind key is 32 random bytes made with its row: kept across a reopen, not the
+/// same for two sinks, and in no field of the cursor row the status shows.
+#[test]
+fn the_blind_key_is_made_once_per_sink_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let (a, b) = {
+        let log = SqliteAudit::open(&path).unwrap();
+        log.export_register(
+            &[
+                spec("a", None, ExportStart::Beginning),
+                spec("b", None, ExportStart::Now),
+            ],
+            now(),
+        )
+        .unwrap();
+        let a = log.export_blind_key("a").unwrap().unwrap();
+        let b = log.export_blind_key("b").unwrap().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, [0; 32]);
+        assert!(log.export_blind_key("ghost").unwrap().is_none());
+        let shown = serde_json::to_string(&log.export_cursors().unwrap()).unwrap();
+        assert!(!shown.contains("blind"), "{shown}");
+        (a, b)
+    };
+    let log = SqliteAudit::open(&path).unwrap();
+    log.export_register(
+        &[
+            spec("a", None, ExportStart::Beginning),
+            spec("b", None, ExportStart::Now),
+        ],
+        now(),
+    )
+    .unwrap();
+    assert_eq!(log.export_blind_key("a").unwrap(), Some(a));
+    assert_eq!(log.export_blind_key("b").unwrap(), Some(b));
+}
+
 #[test]
 fn a_prune_waits_for_every_active_sink_and_the_plan_says_so() {
     let issuer = issuer();
@@ -360,4 +428,32 @@ fn an_inactive_sink_finds_its_gap_after_a_prune() {
     assert_eq!((late.delivered_seq, late.dropped_total), (15, 0));
     let first = log.range(16, 1).unwrap();
     assert_eq!(late.delivered_hash, Some(first[0].prev_hash.clone()));
+}
+
+/// A sink taken out of the configuration while a prune passes its cursor, put back, and
+/// pruned past again before its first step: the second prune counts every record after its
+/// cursor, those the first prune removed included.
+#[test]
+fn a_sink_put_back_and_pruned_again_before_its_first_step_counts_the_whole_gap() {
+    let issuer = issuer();
+    let log = log_of(&issuer, 5, 20);
+    log.export_register(&[spec("s", Some(0), ExportStart::Beginning)], now())
+        .unwrap();
+    commit(&log, "s", 0, 2);
+    log.export_register(&[], now()).unwrap();
+    log.prune_through(10, None, &limits(), prune_record)
+        .unwrap();
+    log.prune_step(1000).unwrap();
+    log.export_register(&[spec("s", Some(0), ExportStart::Beginning)], now())
+        .unwrap();
+    log.prune_through(15, None, &limits(), prune_record)
+        .unwrap();
+    let c = log.export_cursor("s").unwrap().unwrap();
+    assert_eq!(
+        (c.delivered_seq, c.dropped_total, c.pending_dropped),
+        (15, 13, 13)
+    );
+    let drop = c.last_drop.unwrap();
+    assert_eq!((drop.from, drop.through), (3, 15));
+    assert_eq!(log.export_skip_pruned("s", now()).unwrap(), None);
 }
