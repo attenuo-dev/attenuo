@@ -1,29 +1,16 @@
-//! The span index of a run (ADR-0009 phase 2): fingerprints stored under the run and found by
-//! a later lookup, the per-run cap with oldest-first eviction, the index ending with a revoked
-//! run, an unknown run refused, and no fingerprint stored in the clear. Every behaviour test
-//! runs against both stores.
+//! The span index of a run (ADR-0009 phase 2) in the SQLite file: no fingerprint stored in the
+//! clear, and the index added to a store from before it. The behaviour every backend shares
+//! (spans found by run, the per-run cap with oldest-first eviction, the index ending with a
+//! revoked run, an unknown run refused) is in the conformance suite (`tests/conformance/`).
 
 mod common;
 
-use attenuo_audit::{
-    AuditError, LeaseStore, MemoryLeaseStore, RunState, SpanHit, SqliteLeaseStore,
-    MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
-};
+use attenuo_audit::{LeaseStore, RunState, SqliteLeaseStore};
 use attenuo_core::fingerprint::{fingerprints, Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use common::t0;
 use serde_json::json;
 use time::Duration;
-
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
-    vec![
-        ("memory", Box::new(MemoryLeaseStore::new())),
-        (
-            "sqlite",
-            Box::new(SqliteLeaseStore::open_in_memory().unwrap()),
-        ),
-    ]
-}
 
 fn fp(text: &str) -> Fingerprint {
     Fingerprint::of(FingerprintKind::Leaf, text)
@@ -35,147 +22,6 @@ fn run(store: &dyn LeaseStore, id: &str) -> LeaseId {
         .register(&lease, None, t0() + Duration::hours(1))
         .unwrap();
     lease
-}
-
-#[test]
-fn spans_are_found_by_run_and_name_their_result() {
-    for (name, store) in stores() {
-        let r1 = run(store.as_ref(), "run-1");
-        let r2 = run(store.as_ref(), "run-2");
-        store
-            .add_spans(&r1, 7, &[fp("pay xx00evil"), fp("shared value")])
-            .unwrap();
-        store.add_spans(&r1, 9, &[fp("shared value")]).unwrap();
-        store.add_spans(&r2, 11, &[fp("other run only")]).unwrap();
-
-        let hits = store
-            .find_spans(
-                &r1,
-                &[fp("nothing"), fp("shared value"), fp("pay xx00evil")],
-            )
-            .unwrap();
-        assert_eq!(
-            hits,
-            vec![
-                SpanHit { probe: 1, seq: 7 },
-                SpanHit { probe: 1, seq: 9 },
-                SpanHit { probe: 2, seq: 7 },
-            ],
-            "{name}"
-        );
-        assert!(
-            store
-                .find_spans(&r1, &[fp("other run only")])
-                .unwrap()
-                .is_empty(),
-            "{name}: another run's index"
-        );
-        assert!(
-            store
-                .find_spans(&LeaseId::new("no-such-run"), &[fp("shared value")])
-                .unwrap()
-                .is_empty(),
-            "{name}"
-        );
-        // The kind is part of the fingerprint.
-        let entity = Fingerprint::of(FingerprintKind::Entity, "shared value");
-        assert!(
-            store.find_spans(&r1, &[entity]).unwrap().is_empty(),
-            "{name}"
-        );
-    }
-}
-
-/// SR-91: a fingerprint that many results share returns only the lowest `seq`s, so one probe
-/// cannot make a lookup return a hit per result.
-#[test]
-fn a_probe_returns_at_most_the_lowest_seqs_sr91() {
-    for (name, store) in stores() {
-        let r = run(store.as_ref(), "run-many");
-        // 1,000 results that all hold the same string, stored out of `seq` order.
-        for i in 0..1_000u64 {
-            let seq = (i * 7_919) % 1_000 + 1;
-            store
-                .add_spans(&r, seq, &[fp("xxxxxxxx"), fp(&format!("own-{seq}"))])
-                .unwrap();
-        }
-        let hits = store
-            .find_spans(&r, &[fp("own-500"), fp("xxxxxxxx"), fp("nothing")])
-            .unwrap();
-        let mut expected = vec![SpanHit { probe: 0, seq: 500 }];
-        expected.extend((1..=MAX_SEQS_PER_PROBE as u64).map(|seq| SpanHit { probe: 1, seq }));
-        assert_eq!(hits, expected, "{name}");
-    }
-}
-
-#[test]
-fn unknown_run_is_refused() {
-    for (name, store) in stores() {
-        let err = store
-            .add_spans(&LeaseId::new("ghost"), 1, &[fp("abc defgh")])
-            .unwrap_err();
-        assert!(
-            matches!(err, AuditError::UnknownLease(_)),
-            "{name}: {err:?}"
-        );
-    }
-}
-
-#[test]
-fn run_is_capped_and_oldest_results_go_first() {
-    for (name, store) in stores() {
-        let r = run(store.as_ref(), "run-cap");
-        let set = |prefix: &str, n: usize| -> Vec<Fingerprint> {
-            (0..n).map(|i| fp(&format!("{prefix}-{i}"))).collect()
-        };
-        let half = MAX_SPANS_PER_RUN / 2;
-        store.add_spans(&r, 1, &set("a", half)).unwrap();
-        store.add_spans(&r, 2, &set("b", half)).unwrap();
-        // Full: one more result pushes out the whole oldest set, and only that one.
-        store.add_spans(&r, 3, &set("c", 10)).unwrap();
-        assert!(
-            store.find_spans(&r, &[fp("a-0")]).unwrap().is_empty(),
-            "{name}"
-        );
-        assert!(
-            store.find_spans(&r, &[fp("a-17")]).unwrap().is_empty(),
-            "{name}"
-        );
-        assert_eq!(
-            store.find_spans(&r, &[fp("b-0"), fp("c-9")]).unwrap().len(),
-            2,
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn revoking_the_run_ends_its_index_and_a_child_does_not() {
-    for (name, store) in stores() {
-        let root = run(store.as_ref(), "root");
-        let child = LeaseId::new("child");
-        store
-            .register(&child, Some(&root), t0() + Duration::hours(1))
-            .unwrap();
-        store.add_spans(&root, 3, &[fp("from a result")]).unwrap();
-        store.revoke(&child, "test", t0()).unwrap();
-        assert_eq!(
-            store
-                .find_spans(&root, &[fp("from a result")])
-                .unwrap()
-                .len(),
-            1,
-            "{name}: revoking a hop below the root keeps the run's index"
-        );
-        store.revoke(&root, "test", t0()).unwrap();
-        assert!(
-            store
-                .find_spans(&root, &[fp("from a result")])
-                .unwrap()
-                .is_empty(),
-            "{name}"
-        );
-    }
 }
 
 #[test]

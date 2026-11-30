@@ -97,7 +97,7 @@ use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 
 use super::extract::Body;
-use super::{audit_issuance, no_store, register_issued};
+use super::{audit_issuance, cannot_delegate, no_store, register_issued, IssueError};
 use crate::actor::{VerifiedActor, ACTOR_TOKEN_TYPE};
 use crate::client_cert::ClientCertificate;
 use crate::clientauth;
@@ -646,17 +646,7 @@ fn exchange_verified(
                 detail.join("; ")
             ))));
         }
-        return Err(Failure::Refused(
-            reason,
-            ApiError::bad_request(
-                "invalid_grant",
-                format!(
-                    "subject token cannot delegate: {reason} ({})",
-                    detail.join("; ")
-                ),
-            )
-            .with_code(reason),
-        ));
+        return Err(Failure::Refused(reason, cannot_delegate(reason, &detail)));
     }
 
     if req.actor.0 == super::AUDIT_SERVER {
@@ -749,6 +739,8 @@ fn exchange_verified(
         .last()
         .ok_or_else(|| ApiError::internal("issued token has no hops"))?;
     let parent_lease = parent.chain.hops.last().map(|h| &h.lease);
+    // A revocation of an ancestor that landed after the chain check above is refused here,
+    // as that check refuses it: the token just minted is dropped with its lease unregistered.
     register_issued(
         state,
         &issuer_keys.verifier,
@@ -757,7 +749,11 @@ fn exchange_verified(
         parent_lease,
         hop.expires_at,
         now,
-    )?;
+    )
+    .map_err(|e| match e {
+        IssueError::AncestorRevoked(e) => Failure::Refused(crate::authz::REASON_LEASE_REVOKED, e),
+        IssueError::Other(e) => Failure::Other(e),
+    })?;
 
     let mut args = json!({
         "actor": req.actor,

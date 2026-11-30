@@ -1,6 +1,7 @@
 //! Run-state retention (`LeaseStore::prune_run_state`): run-limit counters, the charge log and
 //! approvals of a run are deleted only once the run's leases are gone from the registry and
-//! the state is older than the retention. Every test runs against both stores.
+//! the state is older than the retention. The bounded passes and a registered run's state are
+//! in the conformance suite (`tests/conformance/`); these are the rest, against both stores.
 
 mod common;
 
@@ -153,34 +154,6 @@ fn approval_ids(s: &dyn LeaseStore, ns: &[u32]) -> Vec<u32> {
                 .is_some()
         })
         .collect()
-}
-
-/// Nothing of a run whose leases are still in the registry is deleted, however old it is:
-/// live, revoked or long expired, its counters, charge log and approvals stay, and its
-/// charges can still be refunded.
-#[test]
-fn state_of_a_run_still_in_the_registry_is_kept_whatever_its_age() {
-    for (name, s) in stores() {
-        let s = s.as_ref();
-        alice_run(s);
-        // Live (as of t0), then revoked, then far past everything: never touched.
-        assert_eq!(sweep(s, t0()), (0, 0, 0), "{name}");
-        s.revoke(&id("r"), "done", t0() + Duration::minutes(20))
-            .unwrap();
-        assert_eq!(sweep(s, t0() + Duration::weeks(1000)), (0, 0, 0), "{name}");
-        assert_eq!(approval_ids(s, &[1, 2, 3]), [1, 2, 3], "{name}");
-        assert_eq!(
-            s.budget_used(&[calls("r"), calls("c"), sum("c", 0)])
-                .unwrap(),
-            [1, 1, 5],
-            "{name}"
-        );
-        assert_eq!(
-            s.refund("d2", t0() + Duration::weeks(1000)).unwrap(),
-            1,
-            "{name}"
-        );
-    }
 }
 
 /// Once a run's leases are pruned, its state is kept for the retention past its newest event
@@ -336,52 +309,6 @@ fn a_refund_of_a_pruned_charge_is_refused_as_unknown() {
         assert_eq!(
             s.budget_used(&[calls("gone"), sum("gone", 0)]).unwrap(),
             [0, 0],
-            "{name}"
-        );
-    }
-}
-
-/// Passes look at no more than their batch, resume where the previous one stopped, walk the
-/// charge log, the counters and the approvals in turn, and report `wrapped` only after the
-/// approvals; a full sweep reaches every row.
-#[test]
-fn run_state_passes_are_bounded_and_resume() {
-    for (name, s) in stores() {
-        let s = s.as_ref();
-        for i in 0..40 {
-            s.charge(&format!("d{i:02}"), &[calls(&format!("g{i:02}"))], t0())
-                .unwrap();
-        }
-        let now = t0() + RETAIN + Duration::seconds(1);
-        let mut passes = 0;
-        let mut total = RunStatePrune::default();
-        loop {
-            let p = s.prune_run_state(now, RETAIN, 7).unwrap();
-            passes += 1;
-            assert!(p.examined <= 7, "{name}: {p:?}");
-            total.examined += p.examined;
-            total.pruned_charges += p.pruned_charges;
-            total.pruned_counters += p.pruned_counters;
-            if p.wrapped {
-                break;
-            }
-            assert_eq!(p.examined, 7, "{name}: only the last pass is short");
-        }
-        // 40 log entries and 40 counters: eleven full passes and a short twelfth.
-        assert_eq!(passes, 12, "{name}");
-        assert_eq!(total.examined, 80, "{name}");
-        assert_eq!(
-            (total.pruned_charges, total.pruned_counters),
-            (40, 40),
-            "{name}"
-        );
-        let next = s.prune_run_state(now, RETAIN, 7).unwrap();
-        assert_eq!(
-            next,
-            RunStatePrune {
-                wrapped: true,
-                ..Default::default()
-            },
             "{name}"
         );
     }

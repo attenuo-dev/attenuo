@@ -242,6 +242,10 @@ impl ApprovalStore for Rendezvous {
     fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
         self.inner.remove_approval(id)
     }
+
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        self.inner.pending_approvals(limit)
+    }
 }
 
 impl RunLimits for Rendezvous {

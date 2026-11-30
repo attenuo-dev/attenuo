@@ -133,7 +133,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # The test, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
+  # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
   test:
     name: test (ubuntu-latest, stable)
@@ -157,6 +157,49 @@ jobs:
       # Build first, in its own step, so the log shows compile time and test time apart.
       - run: cargo test --workspace --locked --no-run
       - run: cargo test --workspace --locked
+
+  # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
+  # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach into a failure,
+  # not a skip, so this job cannot pass with the Postgres cases quietly not run. Until the
+  # Postgres backend exists (PR 5 of docs/design/postgres-ha-plan.md) the build has none: the
+  # suite runs its memory and SQLite cases and prints that no Postgres case ran. PR 5 builds the
+  # backend's factory in the suite's postgres.rs and adds its feature to the command here.
+  test-postgres:
+    name: test-postgres
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 # 17-alpine
+        env:
+          # A throwaway database that lives only as long as this job.
+          POSTGRES_USER: attenuo
+          POSTGRES_PASSWORD: attenuo-ci
+          POSTGRES_DB: attenuo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U attenuo -d attenuo_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ATTENUO_REQUIRE_POSTGRES: "1"
+      # No password in the URL: the backend refuses one there (PR 5). The password of this
+      # throwaway database comes from the environment, as libpq reads it.
+      ATTENUO_TEST_POSTGRES_URL: postgres://attenuo@localhost:5432/attenuo_test
+      PGPASSWORD: attenuo-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      - run: cargo test -p attenuo-audit --test conformance --locked --no-run
+      - run: cargo test -p attenuo-audit --test conformance --locked -- --nocapture
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or
@@ -547,7 +590,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, docs]
+    needs: [changes, fmt, clippy, test, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

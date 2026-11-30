@@ -209,6 +209,7 @@ Needs PR 1 only. Its own security review.
 - **Files.** `crates/attenuo-audit/src/postgres/{mod.rs,pool.rs,tls.rs,migrations.rs,roles.sql,leases.rs,budgets.rs,approvals.rs,replay.rs,outbox.rs}`, `crates/attenuo-audit/Cargo.toml`, `Cargo.toml`, `deny.toml`.
 - **Tests.** The conformance suite on Postgres. Pool exhaustion fails within the timeout. `40P01` retried. TLS with a wrong CA or host refused. Both migration lists have the same versions.
 - **Security focus.** Parameterized SQL only; no password in logs or errors; the lock order of section 2.
+- **Left from PR 3.** Flip the conformance suite's `not_built_plus_required_must_fail_once_a_factory_exists` (`tests/conformance/postgres.rs`): with the backend built, `ATTENUO_REQUIRE_POSTGRES=1` and no backend must fail, not skip. The `test-postgres` job passes no password in `ATTENUO_TEST_POSTGRES_URL` and sets `PGPASSWORD`; read it from there or rename it to the variable this PR chooses. Keep the lease-prune sweep state in the database (`known_gap_sqlite_lease_prune_state_is_per_handle`), and choose Postgres's answer to each difference in `differences.rs`. No store method is owed a case (`coverage.rs`); `export_commit` past the head is not refused by SQLite today, so decide whether Postgres refuses it.
 
 ### PR 6. Postgres audit log, pending records, triggers and roles (feature `postgres`)
 

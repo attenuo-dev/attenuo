@@ -27,7 +27,8 @@ use time::Duration;
 
 use super::extract::Body;
 use super::{
-    audit_admin, audit_issuance, no_store, parse_json, register_issued, REASON_ADMIN_ACTION,
+    audit_admin, audit_issuance, no_store, parse_json, register_issued, IssueError,
+    REASON_ADMIN_ACTION,
 };
 use crate::config::{capability_set, CapSpec, RootGrant};
 use crate::error::{
@@ -154,7 +155,9 @@ fn mint_root_sync(
         None,
         issued.expires_at,
         now,
-    )?;
+    )
+    // No parent (a root): nothing above it can be revoked.
+    .map_err(IssueError::of_root)?;
     let args = json!({ "agent": req.agent, "requested": issued.chain.hops[0].capabilities });
     let admin_args = json!({
         "subject": req.subject,

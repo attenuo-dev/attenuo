@@ -87,11 +87,20 @@ pub trait LeaseRegistry: Send + Sync {
     /// Record a lease. Registering an id that already exists overwrites its parent and expiry
     /// but never clears a revocation.
     ///
+    /// Refused when `parent` or any lease above it is revoked, checked in the same transaction
+    /// (or under the same lock) as the write, so a lease is never left unrevoked under a
+    /// revoked ancestor, whichever of the register and a revocation of an ancestor comes
+    /// first. The walk up the parent links reads one lease by id per step and stops at a root
+    /// or at a lease the store does not know. An unknown or expired ancestor is not refused
+    /// here: the caller checks the whole chain at its own `now` before it registers (the
+    /// server does, before it mints), and the store is not stricter than that.
+    ///
     /// # Errors
     ///
+    /// [`AuditError::LeaseRevoked`] naming the nearest revoked ancestor;
     /// [`AuditError::UnknownLease`] when `lease` belongs to a tree that
-    /// [`prune_leases`](StoreRetention::prune_leases) has started deleting, or a store fault (see
-    /// [`LeaseStore`]).
+    /// [`prune_leases`](StoreRetention::prune_leases) has started deleting; or a store fault
+    /// (see [`LeaseStore`]).
     fn register(
         &self,
         lease: &LeaseId,
@@ -596,22 +605,19 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Approvals still in state `pending` (expired or not), oldest first (in the order they
     /// were created), at most `limit`. The server's notifier reads them at start to watch for
-    /// their expiry again. The default takes the oldest of
-    /// [`approvals`](Self::approvals) in state `pending`; the SQLite store reads them in one
-    /// query.
+    /// their expiry again. The read must be bounded by `limit`, not by the number of pending
+    /// approvals: the SQLite store reads them in one query with `LIMIT`, the memory store
+    /// keeps at most `limit` of them while it scans.
+    ///
+    /// Required, with no default: [`approvals`](Self::approvals) lists newest first, so a
+    /// default built on it would read every pending approval to find the oldest.
     ///
     /// # Errors
     ///
     /// A store fault (see [`LeaseStore`]), including a row that cannot be read back as an
     /// approval ([`AuditError::Storage`] for an unknown state or method,
     /// [`AuditError::TimeParse`] for a bad timestamp).
-    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
-        let mut pending = self.approvals(None, Some(ApprovalState::Pending), None, usize::MAX)?;
-        // Newest first: the oldest are at the end.
-        pending.reverse();
-        pending.truncate(limit);
-        Ok(pending.into_iter().map(|(_, a)| a).collect())
-    }
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError>;
 }
 
 /// Run limits (ADR-0010): the counters a decision charges and refunds, with the charge log,
@@ -1147,6 +1153,12 @@ impl dyn ServerStore {
     /// As the SQLite store's [`outbox_open_count`](crate::SqliteLeaseStore::outbox_open_count).
     pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
         self.sqlite().outbox_open_count()
+    }
+
+    /// Tests: the SQLite store's
+    /// [`before_next_register`](crate::SqliteLeaseStore::before_next_register).
+    pub fn before_next_register(&self, f: impl FnOnce() + Send + 'static) {
+        self.sqlite().before_next_register(f);
     }
 
     fn sqlite(&self) -> &crate::SqliteLeaseStore {

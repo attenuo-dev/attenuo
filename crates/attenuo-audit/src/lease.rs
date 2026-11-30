@@ -703,6 +703,34 @@ fn chain_matches(rows: &mut BTreeMap<LeaseId, LeaseRow>, root: &LeaseId) -> Vec<
     }
 }
 
+/// The register rule (both stores): the nearest revoked lease met walking up the parent links
+/// from `parent`, or `None`. Each step is one lookup by id (`get`); the walk stops at a root,
+/// at a lease the store does not know, and at a lease it has seen already (a cycle written
+/// behind the store's back).
+///
+/// Only a revocation refuses. An unknown or expired ancestor does not: the server refuses
+/// those before it mints ([`LeaseStatus`] of the subject token's whole chain, read at the
+/// request's `now`), and the store must not be stricter than that check. What the check
+/// cannot see is a revocation that lands after it and before the register; this closes that.
+pub(crate) fn revoked_ancestor(
+    parent: Option<&LeaseId>,
+    mut get: impl FnMut(&LeaseId) -> Result<Option<LeaseRow>, AuditError>,
+) -> Result<Option<LeaseId>, AuditError> {
+    let mut seen = BTreeSet::new();
+    let mut next = parent.cloned();
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) {
+            return Ok(None);
+        }
+        match get(&id)? {
+            None => return Ok(None),
+            Some(row) if row.revoked_at.is_some() => return Ok(Some(id)),
+            Some(row) => next = row.parent,
+        }
+    }
+    Ok(None)
+}
+
 /// Fold per-lease lookups into a [`LeaseStatus`].
 pub(crate) fn classify(
     leases: &[&LeaseId],
@@ -1110,6 +1138,11 @@ impl LeaseRegistry for MemoryLeaseStore {
             if let Some(p) = parent {
                 prune.after_write(p);
             }
+        }
+        // Under the rows lock, so a revocation lands wholly before (and is seen here) or
+        // wholly after (and its cascade reaches this lease).
+        if let Some(revoked) = revoked_ancestor(parent, |id| Ok(rows.get(id).cloned()))? {
+            return Err(AuditError::LeaseRevoked(revoked.0));
         }
         let existing = rows.get(lease);
         let row = LeaseRow {
@@ -1591,6 +1624,28 @@ impl ApprovalStore for MemoryLeaseStore {
     fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
         self.approvals.lock()?.remove(id);
         Ok(())
+    }
+
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        // The `limit` oldest by position, kept in a max-heap of at most `limit` while the map
+        // is scanned, so the read holds no more than `limit` copies.
+        let mut oldest: std::collections::BinaryHeap<(u64, String)> =
+            std::collections::BinaryHeap::new();
+        let approvals = self.approvals.lock()?;
+        for (pos, a) in approvals.values() {
+            if a.state != ApprovalState::Pending {
+                continue;
+            }
+            oldest.push((*pos, a.id.clone()));
+            if oldest.len() > limit {
+                oldest.pop();
+            }
+        }
+        Ok(oldest
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|(_, id)| approvals.get(&id).map(|(_, a)| a.clone()))
+            .collect())
     }
 }
 

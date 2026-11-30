@@ -48,10 +48,11 @@ use sha2::{Digest, Sha256};
 use super::filesystem::{self, Filesystem};
 use super::log::{entry_from_row, ENTRY_COLUMNS};
 use super::migrations::{check_entry_hash, user_version, SCHEMA_VERSION};
-use super::retention::{all_anchors, StoredAnchor};
+use super::retention::all_anchors;
 use super::WriterFence;
 use crate::error::AuditError;
 use crate::log::VerifyReport;
+use crate::prune::StoredAnchor;
 
 /// How long [`compact`] waits for SQLite's exclusive lock by default before it refuses.
 pub const COMPACT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);

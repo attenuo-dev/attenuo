@@ -36,6 +36,7 @@ pub mod fsutil;
 pub mod lease;
 pub mod log;
 pub mod memory;
+mod prune;
 pub mod query;
 pub mod replay;
 pub mod shipped;
@@ -70,6 +71,10 @@ pub use log::{
     AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
 };
 pub use memory::MemoryAudit;
+pub use prune::{
+    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
+};
 pub use query::{EntryFilter, Order};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use shipped::{
@@ -87,10 +92,6 @@ pub use sqlite::{
 };
 pub use sqlite::{
     checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
-};
-pub use sqlite::{
-    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
-    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
 };
 pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SpanCountMismatch,

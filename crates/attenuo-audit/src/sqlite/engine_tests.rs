@@ -25,13 +25,13 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 
 use super::log::SqliteAudit;
-use super::retention::{AnchorState, PruneLimits, StoredAnchor};
 use crate::audit_store::AuditRetention;
 use crate::chain_engine::memory::MemoryChain;
 use crate::chain_engine::CheckpointRule;
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::AuditEntry;
+use crate::prune::{AnchorState, PruneLimits, StoredAnchor};
 
 #[path = "../../tests/proptest_seed/mod.rs"]
 #[allow(dead_code, unreachable_pub)]

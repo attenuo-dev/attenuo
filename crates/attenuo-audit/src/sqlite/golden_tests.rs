@@ -21,10 +21,10 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 
 use super::log::SqliteAudit;
-use super::retention::{PruneExpect, PruneLimits, SinkProgress};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::error::AuditError;
 use crate::log::AuditEntry;
+use crate::prune::{PruneExpect, PruneLimits, SinkProgress};
 
 type Events = Arc<Mutex<Vec<String>>>;
 

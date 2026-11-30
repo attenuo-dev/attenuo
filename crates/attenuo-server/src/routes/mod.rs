@@ -68,6 +68,56 @@ pub(crate) fn no_store(headers: &mut HeaderMap) {
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
+/// The answer to a token exchange whose subject token's chain cannot delegate (`reason` is
+/// one of the lease reasons of [`Pipeline::check_leases`](crate::authz::Pipeline::check_leases),
+/// `detail` what it found): 400 `invalid_grant` with `reason` as its code.
+pub(crate) fn cannot_delegate(reason: &'static str, detail: &[String]) -> ApiError {
+    ApiError::bad_request(
+        "invalid_grant",
+        format!(
+            "subject token cannot delegate: {reason} ({})",
+            detail.join("; ")
+        ),
+    )
+    .with_code(reason)
+}
+
+/// Why [`register_issued`] failed.
+pub(crate) enum IssueError {
+    /// The new lease's parent, or a lease above it, was revoked after the caller's chain
+    /// check: [`cannot_delegate`]'s answer for a revoked chain, which a token exchange records
+    /// as a refusal like the chain check's.
+    AncestorRevoked(ApiError),
+    /// Anything else, a server fault.
+    Other(ApiError),
+}
+
+impl IssueError {
+    /// The answer of a lease registered with no parent: a root has no ancestor to be
+    /// revoked, so [`IssueError::AncestorRevoked`] cannot happen there, and is a server fault
+    /// if it ever does.
+    pub(crate) fn of_root(self) -> ApiError {
+        match self {
+            IssueError::AncestorRevoked(_) => {
+                ApiError::internal("a root lease was refused for a revoked ancestor")
+            }
+            IssueError::Other(e) => e,
+        }
+    }
+}
+
+impl From<ApiError> for IssueError {
+    fn from(e: ApiError) -> Self {
+        IssueError::Other(e)
+    }
+}
+
+impl From<attenuo_audit::AuditError> for IssueError {
+    fn from(e: attenuo_audit::AuditError) -> Self {
+        IssueError::Other(e.into())
+    }
+}
+
 /// Register the lease of a token this server just minted, bind it to the token's chain, and
 /// record the chain's originating user (`LeaseRegistry::record_subject`) so the lease can be
 /// revoked by user. `verifier` is that of the keys the token was signed with (the request's
@@ -87,14 +137,25 @@ pub(crate) fn register_issued(
     parent: Option<&LeaseId>,
     token_exp: OffsetDateTime,
     now: OffsetDateTime,
-) -> Result<(), ApiError> {
+) -> Result<(), IssueError> {
     let verified = verifier
         .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::internal(format!("cannot re-verify an issued token: {e}")))?;
     let chain = verified.chain;
+    // The store refuses a parent revoked since the caller's chain check (or any lease above
+    // it): the same answer as that check gives, so the race changes nothing a client sees.
     state
         .leases
-        .register(lease, parent, state.initial_lease_expiry(now, token_exp))?;
+        .register(lease, parent, state.initial_lease_expiry(now, token_exp))
+        .map_err(|e| match e {
+            attenuo_audit::AuditError::LeaseRevoked(id) => {
+                IssueError::AncestorRevoked(cannot_delegate(
+                    crate::authz::REASON_LEASE_REVOKED,
+                    &[format!("revoked leases: {id}")],
+                ))
+            }
+            e => e.into(),
+        })?;
     // The token's RFC 8707 resources (ADR-0032), before the binding: a body chain matches
     // only once the lease is bound, and by then it is held to these (`authzen::admit`).
     state
