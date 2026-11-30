@@ -45,6 +45,7 @@
 - [Run limits](design/run-limits.md)
 - [Cedar-aware list filtering (built, opt-in)](design/cedar-aware-list-filtering.md)
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
+- [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -109,6 +110,7 @@
   - [ADR-0034: The https_spiffe bundle endpoint profile](decisions/0034-https-spiffe-bundle-endpoint.md)
   - [ADR-0035: External signer](decisions/0035-external-signer.md)
   - [ADR-0036: Audit records to a SIEM](decisions/0036-audit-export-to-siem.md)
+  - [ADR-0037: Postgres and high availability](decisions/0037-postgres-and-high-availability.md)
 
 # Research
 
