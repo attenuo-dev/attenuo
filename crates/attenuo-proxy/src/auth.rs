@@ -541,7 +541,9 @@ pub trait Authorizer: Send + Sync {
     /// forwards nothing of the batch. Implementations that keep an audit log must append, for
     /// each call, a `deny` record whose `decision_id` names the allow. The default calls
     /// [`Authorizer::check_active`] and records nothing, so it fails closed; the server's
-    /// authorizer overrides it.
+    /// authorizer overrides it. An `Err` with fewer denials than calls still stops every
+    /// call: those without a denial are refused under a lease refusal record the proxy writes
+    /// ([`Authorizer::record_rejection_checked`]), or with no id when it cannot be written.
     async fn recheck_allowed(
         &self,
         chain: &DelegationChain,

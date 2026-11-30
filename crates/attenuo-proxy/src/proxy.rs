@@ -2077,7 +2077,6 @@ async fn post_request(
             version.as_ref(),
             headers,
             body,
-            now,
             &mut timing,
         )
         .await;
@@ -2114,7 +2113,6 @@ async fn handle_post_inner(
     protocol_version: Option<&HeaderValue>,
     headers: &HeaderMap,
     body: Bytes,
-    now: OffsetDateTime,
     timing: &mut PostTiming,
 ) -> Response {
     let chain = &who.chain;
@@ -2169,7 +2167,10 @@ async fn handle_post_inner(
         // that check is no longer the last one before the forward.
         let checked = matches!(screened.lease_check, Some(Ok(())));
         let decided = screened.decision_ids.len();
-        screen_message(state, who, server, session_id, msg, now, &mut screened).await;
+        // At the time it is screened: the decisions before it in the batch took time, and a
+        // lease may have expired meanwhile.
+        let at = state.clock.now_utc();
+        screen_message(state, who, server, session_id, msg, at, &mut screened).await;
         screened.recheck |= checked && screened.decision_ids.len() > decided;
     }
     timing.decided = !screened.decision_ids.is_empty();
@@ -2775,16 +2776,22 @@ async fn recheck_before_forward(
     let forward = std::mem::take(&mut out.forward);
     let decided: std::collections::HashSet<usize> = allowed.iter().map(|a| a.forward_at).collect();
     // One record for the undecided messages, under the method of the first, as for a failed
-    // cached check.
-    let undecided = forward
+    // cached check. An authorizer that answered fewer denials than calls leaves the calls
+    // after the last denial with no record that stops them: they share that record too.
+    let short = allowed.get(stops.len()).map(|a| a.forward_at);
+    let refused = forward
         .iter()
         .enumerate()
         .find(|(i, _)| !decided.contains(i))
-        .map(|(_, m)| refused_tool_name(method_of(m)));
-    let refusal = match undecided {
+        .map(|(_, m)| m)
+        .or_else(|| short.map(|i| &forward[i]))
+        .map(|m| refused_tool_name(method_of(m)));
+    let refusal = match refused {
         Some(tool) => record_lease_refusal(state, who, server, session_id, tool, &err, now).await,
         None => None,
     };
+    // Calls left with no record id at all (the refusal could not be written).
+    let mut unnamed = Vec::new();
     let mut stops = stops.into_iter();
     let mut by_forward: HashMap<usize, (AllowedCall, Option<AuthDecision>)> = allowed
         .into_iter()
@@ -2793,14 +2800,26 @@ async fn recheck_before_forward(
     for (i, msg) in forward.into_iter().enumerate() {
         match by_forward.remove(&i) {
             Some((a, stop)) => {
-                // An authorizer that answered too few denials fails closed with the reason.
+                // An authorizer that answered too few denials fails closed with the reason,
+                // naming the lease refusal record, or no record when it could not be written.
                 let (stop_reason, stop_id) = match &stop {
-                    Some(s) => (s.reason.as_str(), s.decision_id),
-                    None => (err.reason(), refusal.unwrap_or_default()),
+                    Some(s) => (s.reason.as_str(), Some(s.decision_id)),
+                    None => (err.reason(), refusal),
                 };
-                out.decision_ids[a.decision_at] = stop_id;
-                out.replies
-                    .push(denied_response(a.id, stop_reason, stop_id));
+                match stop_id {
+                    Some(id) => {
+                        out.decision_ids[a.decision_at] = id;
+                        out.replies.push(denied_response(a.id, stop_reason, id));
+                    }
+                    None => {
+                        unnamed.push(a.decision_at);
+                        let mut reply = denied_response(a.id, stop_reason, Uuid::nil());
+                        if let Some(data) = reply["error"]["data"].as_object_mut() {
+                            data.remove("decision_id");
+                        }
+                        out.replies.push(reply);
+                    }
+                }
             }
             None if is_request(&msg) => {
                 out.replies
@@ -2808,6 +2827,12 @@ async fn recheck_before_forward(
             }
             None => {}
         }
+    }
+    // The allow ids of calls that name no record are not answered either: the call was
+    // stopped, and its allow does not say so.
+    unnamed.sort_unstable();
+    for at in unnamed.into_iter().rev() {
+        out.decision_ids.remove(at);
     }
     out.lease_refusal = refusal;
     out.results.clear();
@@ -2896,6 +2921,8 @@ async fn lease_live(
     out: &mut Screened,
 ) -> bool {
     if out.lease_check.is_none() {
+        // `now` is the time this message is screened, not the request's: in a batch, the
+        // decisions before it took time, and a lease may have expired meanwhile.
         let check = state.authorizer.check_active(&who.chain, now).await;
         if let Err(e) = &check {
             let tool = refused_tool_name(method_of(msg));

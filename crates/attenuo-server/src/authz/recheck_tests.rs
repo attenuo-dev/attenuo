@@ -579,6 +579,18 @@ impl Server {
         });
     }
 
+    /// Move the server's clock forward by `by` once the `n`th decision (counting from 1) is
+    /// written.
+    fn advance_at_decision(&self, n: usize, by: std::time::Duration) {
+        let clock = self.clock.clone();
+        let seen = AtomicUsize::new(0);
+        self.state.pipeline.set_after_append_hook(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) + 1 == n {
+                clock.advance(by);
+            }
+        });
+    }
+
     /// `POST /mcp/github`: the status, the decision ids header and the JSON body (or the
     /// first `data:` line of an SSE answer).
     async fn post(&self, token: &str, body: Value) -> (u16, Option<String>, Value) {
@@ -922,6 +934,63 @@ async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
     assert_eq!(records.last().map(|r| r.tool.as_str()), Some("http.GET"));
 }
 
+/// `GET /mcp/github` whose lease expires while the client sends the body: the check just
+/// before the send is made at the time of the send, and refuses it.
+#[tokio::test]
+async fn a_get_whose_lease_expires_during_its_body_is_not_forwarded() {
+    let s = Server::start(FakeMcpServer::new(&["read_file"])).await;
+    let (token, lease) = s.mint().await;
+    s.expire_in_a_minute(&lease);
+    let bearer = format!("Bearer {token}");
+    let (status, answer) = s
+        .paced(
+            "GET",
+            "/mcp/github",
+            &[("authorization", bearer.as_str())],
+            "{}",
+            || s.clock.advance(std::time::Duration::from_secs(120)),
+        )
+        .await;
+    assert_eq!(status, 401, "{answer}");
+    assert!(answer.contains("lease_expired"), "{answer}");
+    assert!(
+        !s.upstream
+            .recorded_requests()
+            .iter()
+            .any(|r| r.method == "GET"),
+        "the refused request reached the upstream"
+    );
+}
+
+/// A batch whose lease expires while an earlier message is decided: each message is screened
+/// at its own time, so the `ping` after the decision is refused for the expired lease, and
+/// nothing reaches the upstream.
+#[tokio::test]
+async fn a_message_after_a_decision_is_checked_at_its_own_time() {
+    let s = Server::start(FakeMcpServer::new(&["delete_repo"])).await;
+    let (token, lease) = s.mint().await;
+    s.expire_in_a_minute(&lease);
+    s.advance_at_decision(1, std::time::Duration::from_secs(120));
+    let batch = json!([
+        call(1, "delete_repo"),
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+    ]);
+    let (_, _, body) = s.post(&token, batch).await;
+    let replies = body.as_array().unwrap_or_else(|| panic!("{body}"));
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(
+        by_id(1)["error"]["data"]["reason"],
+        attenuo_policy::REASON_POLICY_DENY
+    );
+    assert_eq!(by_id(2)["error"]["code"], json!(-32001), "{body}");
+    assert_eq!(
+        by_id(2)["error"]["data"]["reason"],
+        "lease_expired",
+        "{body}"
+    );
+    s.upstream_saw_nothing();
+}
+
 /// A call whose lease expires while the client sends the body is decided at the time the
 /// body arrived: refused, and nothing reaches the upstream.
 #[tokio::test]
@@ -1014,13 +1083,6 @@ async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
         v["access_token"].as_str().unwrap(),
         v["lease"].as_str().unwrap(),
     );
-    s.revoke_at_decision(1, lease);
-    let (_, _, body) = s.post(token, call(1, "read_file")).await;
-    let records = s.decisions();
-    let follow = stopped(&records);
-    assert_eq!(follow.len(), 1);
-    assert_lease_denial(&body, follow[0].id);
-    let allow = follow[0].decision_id.unwrap();
     let refund = |id: Uuid| {
         let s = &s;
         async move {
@@ -1035,6 +1097,31 @@ async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
             (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
         }
     };
+    // A forwarded call: its `tool_result` record names its allow in `decision_id` too, but
+    // is no follow-up. A refund by its id refunds nothing, and the allow keeps its charge.
+    let (_, _, body) = s.post(token, call(1, "read_file")).await;
+    assert!(body.get("result").is_some(), "{body}");
+    let result = s
+        .state
+        .audit
+        .range(1, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record)
+        .find(|r| r.kind == RecordKind::ToolResult)
+        .expect("a tool_result record");
+    let (status, v) = refund(result.id).await;
+    assert_eq!(status, 404, "{v}");
+    let (status, v) = refund(result.decision_id.unwrap()).await;
+    assert_eq!((status, &v["refunded"]), (200, &json!(1)), "{v}");
+
+    s.revoke_at_decision(1, lease);
+    let (_, _, body) = s.post(token, call(2, "read_file")).await;
+    let records = s.decisions();
+    let follow = stopped(&records);
+    assert_eq!(follow.len(), 1);
+    assert_lease_denial(&body, follow[0].id);
+    let allow = follow[0].decision_id.unwrap();
     let (status, v) = refund(follow[0].id).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["decision_id"], json!(allow), "{v}");
@@ -1055,7 +1142,9 @@ async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
         json!({"decision_id": allow.to_string(), "reason": v["reason"], "refunded": 1}),
     );
     assert_eq!(record.arguments_digest, named.arguments_digest());
-    // Once: the allow's own id is now refused as refunded.
+    // Once: the follow-up's id and the allow's own id are now refused as refunded.
+    let (status, v) = refund(follow[0].id).await;
+    assert_eq!(status, 409, "{v}");
     let (status, v) = refund(allow).await;
     assert_eq!(status, 409, "{v}");
 }
