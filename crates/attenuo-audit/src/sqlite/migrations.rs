@@ -160,7 +160,7 @@ pub struct SchemaState {
 ///
 /// [`AuditError::SchemaTooNew`] for a file above [`SCHEMA_VERSION`]; [`AuditError::Storage`]
 /// for a file this version refuses to adopt (see [`adopt_pre_versioning`]), a step that failed,
-/// or a `user_version` that is not one this crate writes; [`AuditError::Sqlite`] when the
+/// or a `user_version` that is not one this crate writes; [`AuditError::Database`] when the
 /// version cannot be read or a transaction cannot be started or committed.
 pub(super) fn migrate(conn: &mut Connection) -> Result<SchemaState, AuditError> {
     run(conn, MIGRATIONS)

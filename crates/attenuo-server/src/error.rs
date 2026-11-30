@@ -350,7 +350,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             }
             E::Signer(e) => signer_unavailable(&e),
             // Listed one by one so that a new variant needs a decision here.
-            e @ (E::Sqlite(_)
+            e @ (E::Database(_)
             | E::Serde(_)
             | E::TimeFormat(_)
             | E::TimeParse(_)
@@ -775,7 +775,7 @@ mod tests {
         )
         .unwrap_err();
         vec![
-            E::Sqlite(rusqlite::Error::QueryReturnedNoRows),
+            E::from(rusqlite::Error::QueryReturnedNoRows),
             E::Serde(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
             E::TimeFormat(time::error::Format::InvalidComponent("offset")),
             E::TimeParse(parse),
@@ -839,7 +839,7 @@ mod tests {
         // (position in declaration order, is a store fault)
         fn class(e: &E) -> (usize, bool) {
             match e {
-                E::Sqlite(_) => (0, true),
+                E::Database(_) => (0, true),
                 E::Serde(_) => (1, true),
                 E::TimeFormat(_) => (2, true),
                 E::TimeParse(_) => (3, true),
@@ -968,7 +968,7 @@ mod tests {
                 Some("the run already has 32 pending approvals"),
             ),
             (
-                E::Sqlite(rusqlite::Error::QueryReturnedNoRows),
+                E::from(rusqlite::Error::QueryReturnedNoRows),
                 S::INTERNAL_SERVER_ERROR,
                 "server_error",
                 None,

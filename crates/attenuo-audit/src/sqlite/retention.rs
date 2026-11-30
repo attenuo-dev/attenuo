@@ -11,6 +11,10 @@
 //! transaction under the gate; the last one deletes the checkpoints below `B` and sets the
 //! anchor `done`. The batches run on the server's maintenance ticker, so a restart resumes them.
 //!
+//! The guards and the steps of the prune transaction are the chain engine's
+//! (`chain_engine::prune_in`), run over that transaction; this file opens it, commits it at
+//! `synchronous=FULL` and calls the hooks after the commit.
+//!
 //! From the commit on, every read clamps its lower bound to the newest anchor
 //! ([`RETAINED`](super::log::RETAINED)), and verification reads the anchors in the same
 //! snapshot as the head and the checkpoints. A prune therefore has two states only, before and
@@ -23,15 +27,15 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::connection::with_full_sync;
-use super::log::{checkpoint_at, checkpoint_from_row, head_link, insert_checkpoint, insert_entry};
+use super::log::{checkpoint_at, checkpoint_from_row, head_link, SqliteTx};
 use super::{parse_time, seq_to_i64, usize_to_i64, SqliteAudit};
 use crate::audit_store::{AuditLog, AuditRetention};
+use crate::chain_engine::{self, age_cutoff, fmt_utc, PruneTx};
 use crate::checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
 };
 use crate::error::AuditError;
-use crate::log::{canonical_record_json, entry_hash_from_json, AuditEntry};
 
 /// Where a prune's batched deletes are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,150 +370,52 @@ fn live_run_seq(conn: &Connection) -> Result<Option<u64>, AuditError> {
     Ok(min.map(u64_of))
 }
 
-/// `now - min_age`, or the earliest time there is when that does not fit (a `min_age` of
-/// centuries), so that nothing is old enough rather than a panic under the writer's lock.
-fn age_cutoff(limits: &PruneLimits) -> OffsetDateTime {
-    limits
-        .now
-        .checked_sub(limits.min_age)
-        .unwrap_or(time::PrimitiveDateTime::MIN.assume_utc())
-}
+/// The chain engine's view of a prune's transaction on the SQLite file.
+impl PruneTx for SqliteTx<'_> {
+    fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
+        anchor_at(self.conn, through)
+    }
 
-fn refused(guard: PruneGuard, detail: impl Into<String>) -> AuditError {
-    AuditError::PruneRefused {
-        guard,
-        detail: detail.into(),
+    fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
+        newest_anchor(self.conn)
     }
-}
 
-fn fmt_utc(t: OffsetDateTime) -> String {
-    t.to_offset(time::UtcOffset::UTC)
-        .replace_nanosecond(0)
-        .unwrap_or(t)
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
-}
+    fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
+        deleting_anchor(self.conn)
+    }
 
-/// Check every guard on `through` that the file decides, plus the sink, inside the caller's
-/// transaction. `Ok` carries the checkpoint at `through`.
-/// Refuse with [`PruneGuard::ArchiveMismatch`] when `expect` names another first seq than
-/// `first` or another hash at `through` than `hash`; `what` names what was compared.
-fn check_expect(
-    expect: &PruneExpect,
-    first: u64,
-    through: u64,
-    hash: &str,
-    what: &str,
-) -> Result<(), AuditError> {
-    if let Some(from) = expect.from.filter(|f| *f != first) {
-        return Err(refused(
-            PruneGuard::ArchiveMismatch,
-            format!(
-                "the archive starts at seq {from}, but {what} starts at seq {first}: the \
-                 entries before seq {from} would be pruned without being archived"
-            ),
-        ));
+    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+        checkpoint_at(self.conn, seq)
     }
-    if let Some(h) = expect.through_hash.as_deref().filter(|h| *h != hash) {
-        return Err(refused(
-            PruneGuard::ArchiveMismatch,
-            format!(
-                "the archive's last entry hash {h} is not the entry hash at seq {through} in \
-                 {what} ({hash})"
-            ),
-        ));
-    }
-    Ok(())
-}
 
-fn check_guards(
-    conn: &Connection,
-    through: u64,
-    floor: u64,
-    limits: &PruneLimits,
-) -> Result<Checkpoint, AuditError> {
-    // Below the boundary is gone whatever else holds, so it is answered first.
-    if through <= floor {
-        return Err(refused(
-            PruneGuard::AlreadyPruned,
-            format!(
-                "the log is already pruned through seq {floor}; its first retained seq is {}",
-                floor + 1
-            ),
-        ));
+    fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
+        entry_link(self.conn, seq)
     }
-    if let Some(a) = deleting_anchor(conn)? {
-        return Err(refused(
-            PruneGuard::InProgress,
-            format!(
-                "the prune through seq {} is still deleting its rows; try again once it is done",
-                a.anchor.through_seq
-            ),
-        ));
+
+    fn live_run_seq(&mut self) -> Result<Option<u64>, AuditError> {
+        live_run_seq(self.conn)
     }
-    let cp = checkpoint_at(conn, through)?;
-    let link = entry_link(conn, through)?;
-    let (cp, at) = match (cp, link) {
-        (Some(cp), Some((hash, at))) if cp.head_hash == hash => (cp, at),
-        _ => {
-            return Err(refused(
-                PruneGuard::NotAtCheckpoint,
-                format!(
-                    "seq {through} has no signed checkpoint that matches its entry; ask \
-                     GET /admin/audit/prune/plan for a boundary at a checkpoint"
-                ),
-            ))
-        }
-    };
-    let at = parse_time(&at)?;
-    if at > age_cutoff(limits) {
-        return Err(refused(
-            PruneGuard::TooRecent,
-            format!(
-                "the entry at seq {through} was written at {}, less than [audit.retention] \
-                 min_age_seconds ({}) ago",
-                fmt_utc(at),
-                limits.min_age.whole_seconds()
-            ),
-        ));
+
+    fn export_prune_bound(&mut self, head: u64) -> Result<Option<(u64, String)>, AuditError> {
+        super::export_cursor::prune_bound(self.conn, head)
     }
-    if let Some(live) = live_run_seq(conn)?.filter(|&l| l <= through) {
-        return Err(refused(
-            PruneGuard::LiveRun,
-            format!(
-                "seq {live} belongs to a delegation chain whose root lease is still in the \
-                 registry; prune below it"
-            ),
-        ));
+
+    fn record_prune_drops(
+        &mut self,
+        through: u64,
+        through_hash: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        super::export_cursor::record_prune_drops(self.conn, through, through_hash, now)
     }
-    if let Some(sink) = limits.sink {
-        // The anchor of the prune before must be off the host before another prune: it is
-        // the only record of where the log starts that is not in this file.
-        if let Some(prev) = newest_anchor(conn)?.filter(|a| a.shipped_at.is_none()) {
-            return Err(refused(
-                PruneGuard::SinkBehind,
-                format!(
-                    "[audit.sink] has not delivered the anchor of the prune through seq {} yet; \
-                     try again once it has",
-                    prev.anchor.through_seq
-                ),
-            ));
-        }
-        if sink.degraded || sink.delivered_through.is_none_or(|d| d < through) {
-            return Err(refused(
-                PruneGuard::SinkBehind,
-                format!(
-                    "[audit.sink] has not delivered a checkpoint at or after seq {through} \
-                     (delivered through {}{}); try again once it has",
-                    sink.delivered_through
-                        .map_or_else(|| "none".to_string(), |d| d.to_string()),
-                    if sink.degraded { ", degraded" } else { "" }
-                ),
-            ));
-        }
+
+    fn insert_anchor(&mut self, anchor: &Anchor, state: AnchorState) -> Result<(), AuditError> {
+        insert_anchor(self.conn, anchor, state)
     }
-    super::export_cursor::check_prune(conn, through)?;
-    Ok(cp)
+
+    fn after_prune_step(&mut self, step: u8) -> Result<(), AuditError> {
+        self.log.map_or(Ok(()), |log| log.fail_prune_at(step))
+    }
 }
 
 impl AuditRetention for SqliteAudit {
@@ -705,7 +611,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when a pragma cannot be read.
+    /// [`AuditError::Database`] when a pragma cannot be read.
     pub fn db_size(&self) -> Result<(u64, u64), AuditError> {
         let conn = self.read_conn()?;
         db_size_of(&conn)
@@ -916,7 +822,7 @@ impl SqliteAudit {
     /// [`AuditError::PruneRefused`] naming the guard that refused it (nothing is written);
     /// [`AuditError::NoCheckpointSigner`] without [`with_checkpointing`](Self::with_checkpointing);
     /// [`AuditError::Corrupt`] when a stored checkpoint at the head disagrees with the log;
-    /// [`AuditError::Poisoned`], [`AuditError::Sqlite`], [`AuditError::TimeFormat`] or
+    /// [`AuditError::Poisoned`], [`AuditError::Database`], [`AuditError::TimeFormat`] or
     /// [`AuditError::TimeParse`] when the store fails (the transaction rolls back).
     pub fn prune_through(
         &self,
@@ -968,125 +874,25 @@ impl SqliteAudit {
         // One key for the prune's two checkpoints and its anchor, even if the key is swapped
         // meanwhile ([`SqliteAudit::set_checkpoint_signer`]).
         let signer = c.signer();
-        let now = limits.now;
         let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // One budget for the up to three signatures below (ADR-0035): a slow external
-            // signer fails the prune rather than hold the write lock a revocation waits for.
-            let signer = signer.within(std::time::Instant::now() + super::log::SIGNING_BUDGET);
-            // A repeat of a request that succeeded.
-            if let Some(existing) = anchor_at(&tx, through)? {
-                let a = &existing.anchor;
-                check_expect(
-                    expect,
-                    a.previous_through_seq.map_or(1, |p| p + 1),
-                    through,
-                    &a.through_hash,
-                    "the stored prune through this seq",
-                )?;
-                if existing.anchor.archive_sha256 == archive_sha256 {
-                    let p = existing.anchor.prune_seq;
-                    let out = PruneOutcome {
-                        checkpoint_before: checkpoint_at(&tx, p.saturating_sub(1))?,
-                        checkpoint_after: checkpoint_at(&tx, p)?,
-                        anchor: existing,
-                        already: true,
-                    };
-                    return Ok::<_, AuditError>((out, None, None));
-                }
-                return Err(refused(
-                    PruneGuard::Conflict,
-                    format!(
-                        "the log was already pruned through seq {through} with another \
-                         archive_sha256"
-                    ),
-                ));
-            }
-            // 1. The guards, again, inside the transaction.
-            let previous = newest_anchor(&tx)?.map(|a| a.anchor.through_seq);
-            let cp_b = check_guards(&tx, through, previous.unwrap_or(0), limits)?;
-            check_expect(
-                expect,
-                previous.map_or(1, |p| p + 1),
-                through,
-                &cp_b.head_hash,
-                "the log",
-            )?;
-            // ADR-0036: a sink whose max_lag_records let the prune past it drops records.
-            super::export_cursor::record_prune_drops(&tx, through, &cp_b.head_hash, now)?;
-            self.fail_prune_at(1)?;
-            // 2. The "before" checkpoint of the head, if it has none.
-            let (head, head_hash) = head_link(&tx)?;
-            let before = match checkpoint_at(&tx, head)? {
-                Some(cp) if cp.head_hash == head_hash => (cp, false),
-                Some(_) => {
-                    return Err(AuditError::Corrupt {
-                        seq: head,
-                        detail: "a stored checkpoint disagrees with the log at its seq".into(),
-                    })
-                }
-                None => {
-                    let cp = Checkpoint::sign(&signer, head, &head_hash, now)?;
-                    insert_checkpoint(&tx, &cp)?;
-                    (cp, true)
-                }
-            };
-            self.fail_prune_at(2)?;
-            // 3. The prune record at P = H + 1.
-            let arguments = Anchor::prune_arguments(
-                through,
-                &cp_b.head_hash,
-                previous,
-                archive_sha256.as_deref(),
-            );
-            let record = record(&arguments);
-            let json = canonical_record_json(&record);
-            let prune_seq = head + 1;
-            let entry = AuditEntry {
-                seq: prune_seq,
-                entry_hash: entry_hash_from_json(prune_seq, &head_hash, &json),
-                prev_hash: head_hash,
-                record,
-            };
-            insert_entry(&tx, &entry, &json)?;
-            self.fail_prune_at(3)?;
-            // 4. The anchor, naming P and its hash.
-            let anchor = Anchor::sign(
+            let pruned = chain_engine::prune_in(
+                &mut SqliteTx {
+                    conn: &tx,
+                    log: Some(self),
+                },
                 &signer,
                 through,
-                &cp_b.head_hash,
-                prune_seq,
-                &entry.entry_hash,
-                previous,
-                archive_sha256.clone(),
-                now,
+                archive_sha256,
+                expect,
+                limits,
+                record,
             )?;
-            if anchor.check_prune_record(&entry).is_err() {
-                return Err(AuditError::Storage(
-                    "the prune record does not carry the digest of the prune's arguments".into(),
-                ));
+            // A repeat only read: it rolls back.
+            if pruned.wrote() {
+                tx.commit()?;
             }
-            self.fail_prune_at(4)?;
-            // 5. The "after" checkpoint at P.
-            let after = Checkpoint::sign(&signer, prune_seq, &entry.entry_hash, now)?;
-            insert_checkpoint(&tx, &after)?;
-            self.fail_prune_at(5)?;
-            // 6. The anchor row, deleting.
-            insert_anchor(&tx, &anchor, AnchorState::Deleting)?;
-            self.fail_prune_at(6)?;
-            tx.commit()?;
-            let created_before = before.1.then(|| before.0.clone());
-            let out = PruneOutcome {
-                anchor: StoredAnchor {
-                    anchor: anchor.clone(),
-                    state: AnchorState::Deleting,
-                    shipped_at: None,
-                },
-                checkpoint_before: Some(before.0),
-                checkpoint_after: Some(after.clone()),
-                already: false,
-            };
-            Ok((out, created_before, Some((anchor, after))))
+            Ok::<_, AuditError>((pruned.outcome, pruned.created_before, pruned.created))
         })?;
         drop(gate);
         drop(conn);
@@ -1259,7 +1065,7 @@ impl SqliteAudit {
     }
 
     #[doc(hidden)]
-    pub fn raw_entry(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+    pub fn raw_entry(&self, seq: u64) -> Result<Option<crate::log::AuditEntry>, AuditError> {
         let conn = self.inner.conn.lock()?;
         let sql = format!(
             "SELECT {} FROM audit WHERE seq = ?1",

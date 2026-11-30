@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditLog, AuditSink, Durability, SqliteAudit, SqliteLeaseStore,
-    DEFAULT_WAL_CHECKPOINT_INTERVAL, WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
+    AuditSink, Durability, SqliteAudit, SqliteLeaseStore, DEFAULT_WAL_CHECKPOINT_INTERVAL,
+    WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
 use common::{record, wait_for};
 use rusqlite::{Connection, OpenFlags};

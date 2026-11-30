@@ -219,23 +219,6 @@ pub(super) fn prune_bound(
         .min())
 }
 
-/// The prune guard (inside the prune's transaction): refuse `through` when an active sink
-/// has not delivered it and its `max_lag_records` does not let the prune go that far.
-pub(super) fn check_prune(conn: &Connection, through: u64) -> Result<(), AuditError> {
-    let (head, _) = head_link(conn)?;
-    if let Some((bound, name)) = prune_bound(conn, head)?.filter(|(b, _)| *b < through) {
-        return Err(AuditError::PruneRefused {
-            guard: super::PruneGuard::ExportBehind,
-            detail: format!(
-                "[[audit.export]] `{name}` has not delivered the records through seq \
-                 {through}: it lets a prune reach seq {bound}; try again once it has \
-                 delivered them, or set its max_lag_records"
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// In the prune's transaction, after its guards passed: move every active sink still below
 /// `through` to it and count every record after its cursor through `through` as dropped.
 /// That includes records an earlier prune removed while the sink was not active and that

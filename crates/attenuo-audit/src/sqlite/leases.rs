@@ -154,7 +154,7 @@ impl SqliteLeaseStore {
     ///
     /// # Errors
     ///
-    /// [`AuditError::Sqlite`] when the file cannot be opened or the schema cannot be created or
+    /// [`AuditError::Database`] when the file cannot be opened or the schema cannot be created or
     /// upgraded, and [`AuditError::Storage`] when the file cannot be switched to WAL mode or a
     /// stored budget or span key is not hex.
     pub fn open_with(path: impl AsRef<Path>, durability: Durability) -> Result<Self, AuditError> {
@@ -186,7 +186,7 @@ impl SqliteLeaseStore {
     /// [`AuditError::SchemaTooNew`] when a newer attenuo wrote the file;
     /// [`AuditError::Storage`] when a migration fails or the file holds an audit log this
     /// version refuses to adopt, or a stored budget or span key is not hex;
-    /// [`AuditError::Sqlite`] when the schema cannot be read or written on `conn` (a read-only
+    /// [`AuditError::Database`] when the schema cannot be read or written on `conn` (a read-only
     /// or foreign database, for example).
     pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
@@ -275,7 +275,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the pragma is refused.
+    /// [`AuditError::Database`] when the pragma is refused.
     pub fn without_wal_autocheckpoint(self) -> Result<Self, AuditError> {
         self.conn
             .lock()?
@@ -1461,6 +1461,21 @@ fn reader_file(conn: &Connection) -> Result<Option<PathBuf>, AuditError> {
 }
 
 impl ApprovalStore for SqliteLeaseStore {
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        let conn = self.conn.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' \
+             ORDER BY rowid LIMIT ?1"
+        ))?;
+        let mut rows = stmt.query([limit])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(approval_from_row(r)?);
+        }
+        Ok(out)
+    }
+
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;

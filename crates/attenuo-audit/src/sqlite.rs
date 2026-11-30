@@ -26,6 +26,8 @@ mod backup;
 mod budgets;
 mod compact;
 mod connection;
+#[cfg(test)]
+mod engine_tests;
 mod export_cursor;
 mod fence;
 pub mod filesystem;
@@ -44,7 +46,6 @@ mod span_counts;
 mod tests;
 mod wal;
 
-use approvals::{approval_from_row, APPROVAL_COLUMNS};
 pub use backup::{backup, backup_with_timeout, BackupError, BackupReport, BACKUP_BUSY_TIMEOUT};
 pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
@@ -74,6 +75,14 @@ pub use wal::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use wal::{WalRound, WalTimings};
+
+/// A failed SQLite call is the store's database fault: [`AuditError::Database`], whose text
+/// is `sqlite error: ` and `rusqlite`'s.
+impl From<rusqlite::Error> for AuditError {
+    fn from(e: rusqlite::Error) -> Self {
+        AuditError::Database(crate::error::DatabaseError::new("sqlite", e))
+    }
+}
 
 fn fmt_time(t: OffsetDateTime) -> Result<String, AuditError> {
     Ok(t.format(&Rfc3339)?)

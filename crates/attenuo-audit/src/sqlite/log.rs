@@ -25,15 +25,15 @@ use super::wal::{
     WAL_PAGES, WAL_WRITER_BACKSTOP_FRAMES,
 };
 use super::{fmt_time, seq_to_i64, usize_to_i64};
-use crate::audit_store::AuditLog;
+use crate::audit_store::{AuditLog, StorageFlush};
+use crate::chain_engine::{self, ChainTx};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
 use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::log::{
-    canonical_record_json, entry_hash_from_json, verify_entries, AuditEntry, AuditSink,
-    VerifyReport, GENESIS_HASH,
+    canonical_record_json, verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH,
 };
 use crate::query::{like_contains, EntryFilter, Order};
 
@@ -59,13 +59,6 @@ pub(super) const LEN_SQL: &str =
 /// anchor refers to it); older ones are pruned with the entries they cover.
 pub(super) const RETAINED_CHECKPOINT: &str =
     "seq >= (SELECT COALESCE(MAX(through_seq), 0) FROM audit_anchors)";
-
-/// A commit of one record handed back no entry. `commit` returns one entry per record, so this
-/// does not happen; if it ever did, the caller gets a storage error instead of a panic on the
-/// request path.
-fn no_entry_for_record() -> AuditError {
-    AuditError::Storage("an append of one record returned no entry".into())
-}
 
 /// Rebuild an entry from a row and cross-check the indexed columns against `record_json`.
 ///
@@ -309,88 +302,11 @@ impl Checkpointing {
 /// Most appends committed in one transaction by the writer thread.
 pub const MAX_BATCH: usize = 256;
 
-/// The budget one write transaction has for all the signatures it makes (ADR-0035): an append
-/// batch's checkpoint, a prune's two checkpoints and anchor, a checkpoint of the head. It
-/// starts once the transaction holds the write lock, and every signature in the transaction
-/// shares it ([`attenuo_token::DetachedSigner::within`]): when it is spent the transaction
-/// fails as a signer failure does and rolls back. Half the busy timeout the lease store waits
-/// behind the lock for, so that a revocation made while a slow external signer is asked still
-/// gets the lock. A key file signs at once and never comes near it.
-pub const SIGNING_BUDGET: Duration = Duration::from_millis(2500);
-
-/// The most [`checkpoint_slack`] can be.
-pub const CHECKPOINT_SLACK_MAX: u64 = 64;
-
-/// How many entries the log takes anyway from a checkpoint boundary that cannot be signed
-/// (the boundary's own entry included), for records appended with
-/// [`SqliteAudit::append_with_slack`] alone: `min(64, every)`. Fixed, not configurable. With it
-/// the log holds fewer than `every + checkpoint_slack(every)` entries past its newest signed
-/// checkpoint.
-pub fn checkpoint_slack(every: u64) -> u64 {
-    every.min(CHECKPOINT_SLACK_MAX)
-}
-
-/// The tools of the records [`SqliteAudit::append_with_slack`] takes past a checkpoint that
-/// cannot be signed: an operator's lease revocation, keys reload, and an operators or agents
-/// reload that only removes or narrows entries. All are defensive or recovery actions that
-/// have taken effect before their record is written. Only allowed records of server `attenuo`
-/// (the server's own) of these tools and kinds, made by an operator, qualify.
-pub const SLACK_TOOLS: [&str; 4] = [
-    "admin.lease.revoke",
-    "admin.keys.reload",
-    "admin.operators.reload",
-    "admin.agents.reload",
-];
-
-/// The subject of `[admin] token` in the audit log; a named operator's is this, `:`, and its
-/// name. Under the reserved `urn:attenuo:` prefix, which no user can have.
-const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
-
-/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo`, with
-/// reason `admin_action`, made by an operator (subject `urn:attenuo:admin` or
-/// `urn:attenuo:admin:<name>`), that is a lease revocation (kind `lease_revoke`, tool
-/// `admin.lease.revoke`) or one of the reloads of [`SLACK_TOOLS`] (kind `admin`). A check on
-/// the record itself, behind the choice of [`SqliteAudit::append_with_slack`] by the caller.
-pub fn slack_eligible(record: &DecisionRecord) -> bool {
-    use attenuo_core::{Decision, RecordKind};
-    let by_operator = record
-        .originating_subject
-        .strip_prefix(ADMIN_SUBJECT)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
-    record.server == "attenuo"
-        && record.decision == Decision::Allow
-        && record.reason == "admin_action"
-        && by_operator
-        && match record.kind {
-            RecordKind::LeaseRevoke => record.tool == SLACK_TOOLS[0],
-            RecordKind::Admin => SLACK_TOOLS[1..].contains(&record.tool.as_str()),
-            _ => false,
-        }
-}
-
-/// The seq an append transaction must sign a checkpoint at, if any, when it takes the log
-/// from head `before` to head `head`, the newest checkpoint being at `last` (0 for none). A
-/// checkpoint is owed whenever a multiple of `every` in `(last, head]` has none: the last
-/// multiple the batch reaches when it reaches one, or else the new head (a boundary was
-/// missed before the batch, by slack or a change of `every`). One signature per transaction
-/// at most. `None` with `every` 0. A checkpoint at the head made between boundaries (by the
-/// timer or an admin call) covers the multiples before it, not the next one.
-pub(super) fn checkpoint_owed(before: u64, head: u64, last: u64, every: u64) -> Option<u64> {
-    if every == 0 || head <= before {
-        return None;
-    }
-    let multiple = head - head % every;
-    if multiple <= last {
-        return None;
-    }
-    Some(if multiple > before { multiple } else { head })
-}
-
-/// The first multiple of `every` past the newest checkpoint `last`: the boundary a log whose
-/// signer fails stops at, and where its [`checkpoint_slack`] is counted from. `every` is not 0.
-pub(super) fn first_boundary_after(last: u64, every: u64) -> u64 {
-    (last / every + 1) * every
-}
+#[cfg(test)]
+pub(super) use crate::chain_engine::checkpoint_owed;
+pub use crate::chain_engine::{
+    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+};
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the
 /// writer at once. Above the tokio blocking pool's default of 512 threads, so a server under
@@ -831,7 +747,8 @@ impl Inner {
 
     /// [`append_locked`](Self::append_locked), `slack[i]` saying whether `records[i]` was
     /// appended with [`SqliteAudit::append_with_slack`]. The batch uses the slack only when
-    /// every record in it may.
+    /// every record in it may; a batch that fails is retried one record at a time
+    /// ([`chain_engine::append_batch`]).
     pub(super) fn append_locked_with(
         &self,
         conn: &mut Connection,
@@ -839,22 +756,9 @@ impl Inner {
         sync: bool,
         slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
-        let n = records.len();
-        let all_slack = !slack.is_empty() && slack.iter().all(|s| *s);
-        match self.commit(conn, records, sync, all_slack) {
-            Ok(entries) => entries.into_iter().map(Ok).collect(),
-            Err((e, _)) if n == 1 => vec![Err(e)],
-            // Something in the batch failed and the transaction rolled back. Find out which
-            // record it was by committing them one at a time, in the same order.
-            Err((_, records)) => records
-                .into_iter()
-                .zip(slack.iter().copied().chain(std::iter::repeat(false)))
-                .map(|(r, slack)| match self.commit(conn, vec![r], sync, slack) {
-                    Ok(mut one) => one.pop().ok_or_else(no_entry_for_record),
-                    Err((e, _)) => Err(e),
-                })
-                .collect(),
-        }
+        chain_engine::append_batch(records, slack, |records, slack| {
+            self.commit(conn, records, sync, slack)
+        })
     }
 
     /// One transaction: read the head, chain and insert every record, sign the checkpoints
@@ -895,17 +799,15 @@ impl Inner {
         })
     }
 
-    /// [`commit`](Self::commit)'s transaction. With `synced` false, a batch that would write a
-    /// signed checkpoint on a relaxed connection is rolled back before anything is inserted
-    /// and comes back as [`CommitFailure::NeedsSync`].
+    /// [`commit`](Self::commit)'s transaction: [`chain_engine::append_in`] on one
+    /// `IMMEDIATE` transaction under the write gate, then the commit. With `synced` false, a
+    /// batch that would write a signed checkpoint on a relaxed connection is rolled back
+    /// before anything is inserted and comes back as [`CommitFailure::NeedsSync`].
     ///
-    /// The batch signs one checkpoint at most ([`checkpoint_owed`]), within
-    /// [`SIGNING_BUDGET`]. When that signature cannot be had the batch fails whole, unless
-    /// `slack` is set, every record in it is [`slack_eligible`], and its head is within
-    /// `checkpoint_slack(every)` entries from the first boundary past the newest checkpoint
-    /// ([`first_boundary_after`], that entry included): then it commits without the
-    /// checkpoint. Until one is signed every other batch owes it and fails, and the next batch
-    /// that can sign checkpoints its head.
+    /// The batch signs one checkpoint at most, within [`SIGNING_BUDGET`], or is kept without
+    /// it in the checkpoint slack (see [`chain_engine::append_in`] for the rules). After the
+    /// commit, with the gate released: the WAL checkpointer is told about the commit, and the
+    /// checkpoint hook sees the checkpoint the batch signed.
     fn commit_tx(
         &self,
         conn: &mut Connection,
@@ -919,100 +821,60 @@ impl Inner {
             Ok(tx) => tx,
             Err(e) => return Err(CommitFailure::Error(e.into(), records)),
         };
-        let deadline = std::time::Instant::now() + SIGNING_BUDGET;
-        let (mut seq, mut prev_hash) = match head_link(&tx) {
-            Ok(h) => h,
-            Err(e) => return Err(CommitFailure::Error(e, records)),
+        // The signer is read when the batch signs, as the one in force then.
+        let signer;
+        let rule = match &self.checkpointing {
+            Some(c) => {
+                signer = || c.signer();
+                Some(chain_engine::CheckpointRule {
+                    every: c.every,
+                    signer: &signer,
+                })
+            }
+            None => None,
         };
-        let before = seq;
-        // The newest checkpoint, for a checkpoint missed before this batch and for the slack.
-        let checkpointing = self.checkpointing.as_ref().filter(|c| c.every > 0);
-        let last = match checkpointing
-            .map(|_| newest_checkpoint_seq(&tx))
-            .transpose()
-        {
-            Ok(last) => last.unwrap_or(0),
-            Err(e) => return Err(CommitFailure::Error(e, records)),
-        };
-        // Serialize each record once, canonically: the same text is hashed and stored as
-        // `record_json`.
-        let jsons: Vec<String> = records.iter().map(canonical_record_json).collect();
-        let mut entries: Vec<AuditEntry> = Vec::with_capacity(records.len());
-        for (record, json) in records.into_iter().zip(&jsons) {
-            seq += 1;
-            let entry_hash = entry_hash_from_json(seq, &prev_hash, json);
-            let entry = AuditEntry {
-                seq,
-                prev_hash: std::mem::replace(&mut prev_hash, entry_hash.clone()),
-                record,
-                entry_hash,
-            };
-            entries.push(entry);
-        }
-        let owed = checkpointing
-            .and_then(|c| checkpoint_owed(before, seq, last, c.every).map(|at| (c, at)));
-        if owed.is_some() && !synced && self.relaxed_sync.is_some() {
-            // `synchronous` cannot change inside a transaction: roll back (nothing is written
-            // yet) and let `commit` run the batch again at `FULL`.
-            drop(tx);
-            return Err(CommitFailure::NeedsSync(
-                entries.into_iter().map(|e| e.record).collect(),
-            ));
-        }
-        let mut created = Vec::new();
-        let written = entries
-            .iter()
-            .zip(&jsons)
-            .try_for_each(|(entry, json)| insert_entry(&tx, entry, json))
-            .and_then(|()| {
-                let Some((c, at)) = owed else {
-                    return Ok(());
-                };
-                let Some(entry) = entries.iter().find(|e| e.seq == at) else {
-                    return Err(AuditError::Storage(
-                        "the checkpoint owed is not in the batch".into(),
-                    ));
-                };
-                let signer = c.signer().within(deadline);
-                match Checkpoint::sign(&signer, entry.seq, &entry.entry_hash, entry.record.at) {
-                    Ok(cp) => {
-                        insert_checkpoint(&tx, &cp)?;
-                        created.push(cp);
-                        Ok(())
-                    }
-                    Err(AuditError::Signer(e))
-                        if slack
-                            && entries.iter().all(|e| slack_eligible(&e.record))
-                            && seq
-                                < first_boundary_after(last, c.every)
-                                    + checkpoint_slack(c.every) =>
-                    {
-                        // The audit crate has no logging of its own (no `tracing` or `log`):
-                        // this goes to stderr like its other notices.
-                        eprintln!(
-                            "attenuo-audit: checkpoint at seq {at} not signed ({e}); seq {}..={seq} \
-                             written in the checkpoint slack (up to seq {} at most)",
-                            before + 1,
-                            first_boundary_after(last, c.every) + checkpoint_slack(c.every) - 1,
-                        );
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .and_then(|()| {
+        // A relaxed connection cannot sign in this transaction: `synchronous` cannot change
+        // inside a transaction, and a signed checkpoint commits at `FULL` (SR-50).
+        let can_sign = synced || self.relaxed_sync.is_none();
+        let written = match chain_engine::append_in(
+            &mut SqliteTx {
+                conn: &tx,
+                log: None,
+            },
+            records,
+            rule,
+            slack,
+            can_sign,
+        ) {
+            Ok(appended) => {
                 #[cfg(test)]
-                self.probe_commit(&tx, format!("commit {}", seq));
-                Ok(tx.commit()?)
-            });
+                self.probe_commit(&tx, format!("commit {}", appended.head));
+                match tx.commit() {
+                    Ok(()) => Ok(appended),
+                    Err(e) => Err(CommitFailure::Error(
+                        e.into(),
+                        appended.entries.into_iter().map(|e| e.record).collect(),
+                    )),
+                }
+            }
+            Err(chain_engine::AppendFailure::NeedsSync(records)) => {
+                // Nothing is written yet: roll back and let `commit` run the batch again at
+                // `FULL`.
+                drop(tx);
+                return Err(CommitFailure::NeedsSync(records));
+            }
+            Err(chain_engine::AppendFailure::Error(e, records)) => {
+                drop(tx);
+                Err(CommitFailure::Error(e, records))
+            }
+        };
         // Before the backstop and the hook: neither may run under the gate.
         drop(gate);
-        if let Err(e) = written {
-            return Err(CommitFailure::Error(
-                e,
-                entries.into_iter().map(|e| e.record).collect(),
-            ));
-        }
+        let chain_engine::Appended {
+            entries,
+            created,
+            head: seq,
+        } = written?;
         let n = entries.len() as u64;
         let activity = &self.activity;
         activity.committed.fetch_add(n, Ordering::AcqRel);
@@ -1100,7 +962,7 @@ impl Inner {
 
 /// Insert `entry`, whose record serializes to `record_json`.
 pub(super) fn insert_entry(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     entry: &AuditEntry,
     record_json: &str,
 ) -> Result<(), AuditError> {
@@ -1136,6 +998,32 @@ pub(super) fn insert_entry(
     Ok(())
 }
 
+/// The chain engine's view of one SQLite write transaction: the connection it is open on.
+pub(super) struct SqliteTx<'a> {
+    pub(super) conn: &'a Connection,
+    /// The log, for the test hook that fails a prune step on purpose
+    /// (`SqliteAudit::fail_prune_at_step`); `None` for an append.
+    pub(super) log: Option<&'a SqliteAudit>,
+}
+
+impl ChainTx for SqliteTx<'_> {
+    fn head_link(&mut self) -> Result<(u64, String), AuditError> {
+        head_link(self.conn)
+    }
+
+    fn newest_checkpoint_seq(&mut self) -> Result<u64, AuditError> {
+        newest_checkpoint_seq(self.conn)
+    }
+
+    fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
+        insert_entry(self.conn, entry, record_json)
+    }
+
+    fn insert_checkpoint(&mut self, cp: &Checkpoint) -> Result<(), AuditError> {
+        insert_checkpoint(self.conn, cp)
+    }
+}
+
 impl SqliteAudit {
     /// Open (or create) the log at `path` with [`Durability::Normal`]. Pass `":memory:"` for a
     /// private in-memory log.
@@ -1151,7 +1039,7 @@ impl SqliteAudit {
     ///
     /// # Errors
     ///
-    /// [`AuditError::Sqlite`] when the file cannot be opened or the schema cannot be created, and
+    /// [`AuditError::Database`] when the file cannot be opened or the schema cannot be created, and
     /// [`AuditError::Storage`] when the file cannot be switched to WAL mode or holds a log this
     /// version refuses (see [`from_connection`](Self::from_connection)).
     pub fn open_with(path: impl AsRef<Path>, durability: Durability) -> Result<Self, AuditError> {
@@ -1182,7 +1070,7 @@ impl SqliteAudit {
     /// entry hash construction than [`ENTRY_HASH_VERSION`](crate::log::ENTRY_HASH_VERSION),
     /// such as one written before RFC 8785 canonical JSON (SR-20): there is no migration for
     /// those, start a new file; or when a migration fails (the file stays at the version
-    /// before it). [`AuditError::Sqlite`] when the schema cannot be read or written (a
+    /// before it). [`AuditError::Database`] when the schema cannot be read or written (a
     /// read-only or foreign database, for example).
     pub fn from_connection(mut conn: Connection) -> Result<Self, AuditError> {
         let schema = migrate(&mut conn)?;
@@ -1331,7 +1219,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the pragmas cannot be read or set or the checkpointer's own
+    /// [`AuditError::Database`] when the pragmas cannot be read or set or the checkpointer's own
     /// connection cannot be opened, and [`AuditError::Storage`] when its thread cannot be started.
     /// A zero interval or a store that is not a WAL file is `Ok`, unchanged.
     pub fn with_wal_checkpoints(mut self, interval: Duration) -> Result<Self, AuditError> {
@@ -1387,8 +1275,17 @@ impl SqliteAudit {
     }
 }
 
-impl AuditLog for SqliteAudit {
-    fn checkpoint_wal(&self) -> Result<Option<WalCheckpoint>, AuditError> {
+impl SqliteAudit {
+    /// Checkpoint the WAL into the database file now and truncate it (`TRUNCATE`), waiting
+    /// up to the busy timeout for the locks that takes. `None` for a store that is not a
+    /// file in WAL mode. [`AuditLog::flush_storage`] is this; dropping the store does it too.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
+    /// [`AuditError::Database`] when the checkpoint fails, including when its locks are not
+    /// free within the busy timeout. A store that is not a WAL file is `Ok(None)`.
+    pub fn checkpoint_wal(&self) -> Result<Option<WalCheckpoint>, AuditError> {
         if let Some(wal) = &self.wal {
             return wal.truncate().map(Some);
         }
@@ -1398,6 +1295,14 @@ impl AuditLog for SqliteAudit {
             return Ok(None);
         }
         wal_checkpoint(&conn, "TRUNCATE").map(Some)
+    }
+}
+
+impl AuditLog for SqliteAudit {
+    fn flush_storage(&self) -> Result<Option<StorageFlush>, AuditError> {
+        Ok(self
+            .checkpoint_wal()?
+            .map(|done| StorageFlush::new(done.complete(), format!("{done:?}"))))
     }
 
     fn set_checkpoint_signer(
@@ -1749,7 +1654,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the count query fails.
+    /// [`AuditError::Database`] when the count query fails.
     pub fn len(&self) -> Result<u64, AuditError> {
         let conn = self.read_conn()?;
         // Every row, counted on the smallest covering index as before retention, less the
@@ -1849,7 +1754,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     pub fn last_checkpoint(&self) -> Result<Option<Checkpoint>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
@@ -1902,7 +1807,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
     /// decoded.
     pub fn by_subject(&self, subject: &str, limit: usize) -> Result<Vec<AuditEntry>, AuditError> {
         let sql = format!(
@@ -1918,7 +1823,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
     /// decoded.
     pub fn by_chain(&self, chain_digest: &str) -> Result<Vec<AuditEntry>, AuditError> {
         let sql = format!(
@@ -1937,7 +1842,7 @@ impl SqliteAudit {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a candidate row
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when a candidate row
     /// cannot be decoded.
     pub fn by_lease(&self, lease: &LeaseId) -> Result<Vec<AuditEntry>, AuditError> {
         let pattern = like_contains(&serde_json::to_string(&lease.0)?);
@@ -1971,7 +1876,9 @@ impl SqliteAudit {
                     let mut out =
                         self.inner
                             .append_locked_with(&mut conn, vec![record], sync, &[slack]);
-                    return out.pop().unwrap_or_else(|| Err(no_entry_for_record()));
+                    return out
+                        .pop()
+                        .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
                 }
                 Err(TryLockError::Poisoned(_)) => return Err(AuditError::Poisoned),
                 Err(TryLockError::WouldBlock) => {}
