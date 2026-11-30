@@ -450,7 +450,8 @@ pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), Appen
 ///   race for the slot is never an error of its own.
 /// - When a transaction fails (a bad record, a store fault), its records are committed again
 ///   one transaction each, in the same order, so one record that cannot be written fails only
-///   its own append. A batch of one is not retried.
+///   its own append. A batch of one is not retried, and neither is a transaction refused with
+///   [`AuditError::SignerLatched`]: every record of it fails with that error.
 pub(crate) fn append_batch(
     records: Vec<DecisionRecord>,
     slack: &[bool],
@@ -470,6 +471,10 @@ pub(crate) fn append_batch(
             rest
         }
         Err((e, _)) if n == 1 => return vec![Err(e)],
+        Err((e, records)) if is_latched(&e) => {
+            refuse_all(&e, records.len(), &mut out);
+            return out;
+        }
         Err((_, records)) => {
             one_by_one(records, 0, &flag, &mut commit, &mut gate, &mut out);
             return out;
@@ -506,6 +511,10 @@ pub(crate) fn append_batch(
                 out.push(Err(e));
                 break;
             }
+            Err((e, records)) if is_latched(&e) => {
+                refuse_all(&e, records.len(), &mut out);
+                break;
+            }
             Err((_, records)) => {
                 one_by_one(records, from, &flag, &mut commit, &mut gate, &mut out);
                 break;
@@ -513,6 +522,18 @@ pub(crate) fn append_batch(
         }
     }
     out
+}
+
+/// A transaction refused because a row this process committed was changed: the whole batch
+/// is refused, not tried again one record at a time (a retry would find the store latched
+/// and write the records over the changed row).
+fn is_latched(e: &AuditError) -> bool {
+    matches!(e, AuditError::SignerLatched { .. })
+}
+
+/// Refuse `k` records with `e`.
+fn refuse_all(e: &AuditError, k: usize, out: &mut Vec<Result<AuditEntry, AuditError>>) {
+    out.extend((0..k).map(|_| Err(copy_error(e))));
 }
 
 /// The wait of [`append_batch`]: called while it succeeds, never again once it failed; its
@@ -549,6 +570,7 @@ fn copy_error(e: &AuditError) -> AuditError {
     match e {
         AuditError::Signer(s) => AuditError::Signer(s.clone()),
         AuditError::Storage(s) => AuditError::Storage(s.clone()),
+        AuditError::SignerLatched { seq } => AuditError::SignerLatched { seq: *seq },
         other => AuditError::Storage(other.to_string()),
     }
 }

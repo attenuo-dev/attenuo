@@ -2009,18 +2009,6 @@ fn row_of(log: &SqliteAudit, seq: u64) -> (String, String, String, String) {
     .unwrap()
 }
 
-fn put_row(log: &SqliteAudit, seq: u64, row: &(String, String, String, String)) {
-    log.with_connection(|c| {
-        c.execute(
-            "UPDATE audit SET record_json = ?1, tool = ?2, prev_hash = ?3, entry_hash = ?4 \
-             WHERE seq = ?5",
-            rusqlite::params![row.0, row.1, row.2, row.3, i64::try_from(seq).unwrap()],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-}
-
 /// Review 3 M-1 (a): the head this process committed, rewritten consistently, and then
 /// appended past before any pass looks at it. The append compares the head it chains onto
 /// with the one it handed over, in its own transaction: it latches and writes nothing, so no
@@ -2093,9 +2081,11 @@ fn a_head_rewritten_while_the_prune_signs_latches_in_its_transaction() {
     assert_eq!(log.signer_stats().latched_at, Some(6));
 }
 
-/// Review 3 M-1 (d): the latch is read under the connection's lock. A pass latches after the
-/// prune's own check could have run had it come before the lock, and the row is then put
-/// back as it was: only the latch can refuse the prune now, and it does.
+/// Review 3 M-1 (d), and review 4 N7: the latch is read under the connection's lock. Another
+/// thread holds the lock while the prune runs its hook and goes for the lock; with the prune
+/// waiting, that thread latches the store (an append over the head, its hash changed) and
+/// puts the row back as it was. A read of the latch before the lock would have missed it, and the rows
+/// hold again: only the latch, read under the lock, refuses the prune now, and it does.
 #[test]
 fn a_prune_reads_the_latch_after_it_takes_the_lock() {
     let issuer = issuer();
@@ -2108,17 +2098,37 @@ fn a_prune_reads_the_latch_after_it_takes_the_lock() {
     for i in 0..6 {
         log.append(record(i)).unwrap();
     }
-    let l = log.clone();
-    log.on_next_prune(move || {
-        let row = row_of(&l, 6);
-        rewrite(&l, 6, None, true);
-        let r = l
-            .checkpoint_signed(datetime!(2026-11-01 00:00 UTC))
-            .map(|_| ());
-        assert!(is_latched_at(&r, 6), "{r:?}");
-        put_row(&l, 6, &row);
-    });
+    let row = row_of(&log, 6);
+    let (locked_tx, locked) = mpsc::channel::<()>();
+    let (go_tx, go) = mpsc::channel::<()>();
+    let holder = {
+        let l = log.clone();
+        std::thread::spawn(move || {
+            let mut conn = l.inner.conn.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            go.recv().unwrap();
+            // The prune has run its hook and is on its way to the lock (or waiting for it).
+            std::thread::sleep(Duration::from_millis(200));
+            conn.execute(
+                "UPDATE audit SET entry_hash = ?1 WHERE seq = 6",
+                ["ab".repeat(32)],
+            )
+            .unwrap();
+            let r = l
+                .inner
+                .append_locked_with(&mut conn, vec![record(6)], false, &[false]);
+            assert!(
+                matches!(r.as_slice(), [Err(AuditError::SignerLatched { seq: 6 })]),
+                "{r:?}"
+            );
+            conn.execute("UPDATE audit SET entry_hash = ?1 WHERE seq = 6", [&row.3])
+                .unwrap();
+        })
+    };
+    locked.recv().unwrap();
+    log.on_next_prune(move || go_tx.send(()).unwrap());
     let r = log.prune_through(4, None, &limits(), prune_record);
+    holder.join().unwrap();
     assert!(is_latched_at(&r, 6), "{r:?}");
     assert_eq!(checkpoint_seqs(&log), [4]);
     assert_eq!(log.len().unwrap(), 6);
@@ -2330,4 +2340,212 @@ fn a_new_boundary_checks_the_unsigned_boundary_it_replaces() {
     let r = log.settle_checkpoints();
     assert!(is_latched_at(&r, 4), "{r:?}");
     assert!(checkpoint_seqs(&log).is_empty());
+}
+
+/// Plant a prune anchor row over `through` with `kid` and `signature` as given.
+fn plant_anchor(log: &SqliteAudit, through: u64, kid: &str, signature: &str) {
+    log.with_connection(|c| {
+        c.execute(
+            "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+             previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) \
+             VALUES (?1, ?2, ?1, ?2, NULL, NULL, '2026-11-01T00:00:00Z', ?3, ?4, 'done', NULL)",
+            rusqlite::params![
+                i64::try_from(through).unwrap(),
+                "cd".repeat(32),
+                kid,
+                signature
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn delete_row(log: &SqliteAudit, seq: u64) {
+    log.with_connection(|c| {
+        c.execute(
+            "DELETE FROM audit WHERE seq = ?1",
+            [i64::try_from(seq).unwrap()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review 4 L-B: a batch whose transaction finds a row this process wrote changed is refused
+/// whole: every record of it fails with `SignerLatched` and nothing is written (it is not
+/// tried again one record at a time, which would find the store latched and write the
+/// records over the changed row). Appends after it go on to the bound, as designed.
+#[test]
+fn a_batch_that_finds_a_changed_row_is_refused_whole() {
+    let issuer = issuer();
+    for n in [2_i64, 5] {
+        let log = SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_inline_signer();
+        for i in 0..6 {
+            log.append(record(i)).unwrap();
+        }
+        rewrite(&log, 6, None, true);
+        let out = log
+            .inner
+            .append_batch((6..6 + n).map(record).collect(), false);
+        assert_eq!(out.len(), usize::try_from(n).unwrap());
+        for r in &out {
+            assert!(
+                matches!(r, Err(AuditError::SignerLatched { seq: 6 })),
+                "{n}: {out:?}"
+            );
+        }
+        assert_eq!(log.len().unwrap(), 6, "{n}: the refused batch wrote a row");
+        assert_eq!(log.append(record(20)).unwrap().seq, 7);
+    }
+}
+
+/// Review 4 L-A: once latched, an append refused at the bound fails with `SignerLatched`,
+/// the store's error, not a storage error that loses the code.
+#[test]
+fn an_append_refused_at_the_bound_while_latched_says_so() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer();
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    rewrite(&log, 6, None, true);
+    let r = log.append(record(6)).map(|_| ());
+    assert!(is_latched_at(&r, 6), "{r:?}");
+    // The bound: 7 unsigned entries past the checkpoint at 4.
+    for i in 6..11 {
+        log.append(record(i)).unwrap();
+    }
+    let r = log.append(record(11)).map(|_| ());
+    assert!(is_latched_at(&r, 6), "{r:?}");
+    let out = log.inner.append_batch(vec![record(11), record(12)], false);
+    assert!(
+        out.iter()
+            .all(|r| matches!(r, Err(AuditError::SignerLatched { seq: 6 }))),
+        "{out:?}"
+    );
+}
+
+/// Review 4 L-C: a handed-over row that is gone is excused only by a verified prune anchor
+/// over it, never by a checkpoint: a genuine checkpoint copied in from another history of
+/// the log (signed by this store's key, or by an older key it still knows) does not hide a
+/// truncated head. The store latches at once.
+#[test]
+fn a_signed_checkpoint_does_not_excuse_a_missing_row() {
+    let at = datetime!(2026-11-01 00:00 UTC);
+    for rotated in [false, true] {
+        let old = issuer();
+        let log = SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(old.detached_signer(), 4)
+            .with_inline_signer();
+        for i in 0..6 {
+            log.append(record(i)).unwrap();
+        }
+        if rotated {
+            log.set_checkpoint_signer(issuer().detached_signer())
+                .unwrap();
+        }
+        delete_row(&log, 6);
+        let other = Checkpoint::sign(&old.detached_signer(), 6, &"ab".repeat(32), at).unwrap();
+        log.with_connection(|c| {
+            super::log::insert_checkpoint_if_absent(c, &other)?;
+            Ok(())
+        })
+        .unwrap();
+        let r = log.checkpoint_signed(at).map(|_| ());
+        assert!(is_latched_at(&r, 6), "rotated {rotated}: {r:?}");
+        assert_eq!(log.signer_stats().latched_at, Some(6));
+    }
+}
+
+/// Review 4 N6: a prune anchor over a missing row excuses it only when its signature
+/// verifies under a key this store has signed with.
+#[test]
+fn an_anchor_that_does_not_verify_does_not_excuse_a_missing_row() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer();
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    delete_row(&log, 6);
+    let kid = issuer.detached_signer().kid();
+    plant_anchor(&log, 6, &kid, &"A".repeat(86));
+    let r = log
+        .checkpoint_signed(datetime!(2026-11-01 00:00 UTC))
+        .map(|_| ());
+    assert!(is_latched_at(&r, 6), "{r:?}");
+}
+
+/// Review 4 L-C: a genuine prune by another handle on the same file, through a row this
+/// handle handed over and never signed, is excused by its anchor: no false latch.
+#[test]
+fn a_row_pruned_by_another_handle_is_excused_by_its_anchor() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sqlite");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_inline_signer()
+    };
+    let a = open();
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+    }
+    let b = open();
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert_eq!(b.checkpoint_signed(at).unwrap().seq, 6);
+    let out = b.prune_through(6, None, &limits(), prune_record).unwrap();
+    // The rows go in batches after the prune commits: delete them all.
+    while !b.prune_step(200).unwrap().done {}
+    let left: i64 = a
+        .with_connection(|c| {
+            Ok(
+                c.query_row("SELECT COUNT(*) FROM audit WHERE seq <= 6", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(left, 0, "rows 1 to 6 are deleted");
+    let e = a.append(record(6)).unwrap();
+    assert_eq!(e.seq, out.anchor.anchor.prune_seq + 1);
+    a.checkpoint_signed(at).unwrap();
+    assert_eq!(a.signer_stats().latched_at, None);
+}
+
+/// Review 4 N10: the remembered head is read when another handle appended past it. The
+/// second handle appends, the first handle's remembered row is then rewritten, and the first
+/// handle's next append latches.
+#[test]
+fn a_remembered_head_is_read_after_another_handle_appended() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.sqlite");
+    let a = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer();
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+    }
+    let b = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer();
+    assert_eq!(b.append(record(6)).unwrap().seq, 7);
+    rewrite(&a, 6, None, true);
+    let r = a.append(record(7)).map(|_| ());
+    assert!(is_latched_at(&r, 6), "{r:?}");
 }

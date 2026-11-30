@@ -951,9 +951,8 @@ fn signer_loop(inner: &Inner) {
 impl Inner {
     /// The rows this process handed over (the head and the newest boundary its commits wrote,
     /// past [`HandedOver::floor`]) are still what it wrote. A row that is
-    /// gone passes only when a checkpoint at or past it verifies under a key this store has
-    /// signed with (a prune of another handle deleted it); a checkpoint row this process did
-    /// not store is used for nothing else. Called under the connection's lock, inside the
+    /// gone passes only under a verified prune anchor that covers it (`Inner::row_holds`); a
+    /// checkpoint row this process did not store is used for nothing. Called under the connection's lock, inside the
     /// transaction of a pass, a prune, or a commit.
     ///
     /// # Errors
@@ -1036,32 +1035,32 @@ impl Inner {
         }
     }
 
-    /// The row at `seq` still has `hash`, or is gone under a checkpoint at or past it that
-    /// verifies under a key this store has signed with.
+    /// The row at `seq` still has `hash`, or is gone under a prune: the newest prune anchor
+    /// has a `through_seq` at or past it and verifies under a key this store has signed with
+    /// (a prune of another handle deleted it). A checkpoint never excuses a missing row: a
+    /// genuine one copied from another history of the log would.
     fn row_holds(&self, conn: &Connection, seq: u64, hash: &str) -> Result<bool, AuditError> {
         let mut tx = SqliteTx { conn, log: None };
         if let Some((held, _)) = tx.entry_link(seq)? {
             return Ok(held == hash);
         }
-        let covering: Option<i64> = conn
-            .prepare_cached("SELECT MIN(seq) FROM checkpoints WHERE seq >= ?1")?
-            .query_row([super::seq_to_i64(seq)?], |r| r.get(0))?;
-        let Some(c) = covering.and_then(|c| u64::try_from(c).ok()) else {
+        let Some(stored) = super::retention::newest_anchor(conn)? else {
             return Ok(false);
         };
-        let Some(cp) = super::log::checkpoint_at(conn, c)? else {
+        let anchor = &stored.anchor;
+        if anchor.through_seq < seq {
             return Ok(false);
-        };
+        }
         let Some(c) = &self.checkpointing else {
             return Ok(false);
         };
         let known = c.known.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(known.get(&cp.kid).is_some_and(|key| {
+        Ok(known.get(&anchor.kid).is_some_and(|key| {
             attenuo_token::verify_detached(
                 key,
-                crate::checkpoint::CHECKPOINT_CONTEXT,
-                &cp.signing_payload(),
-                &cp.signature,
+                crate::checkpoint::ANCHOR_CONTEXT,
+                &anchor.signing_payload(),
+                &anchor.signature,
             )
         }))
     }
