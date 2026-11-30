@@ -1483,3 +1483,22 @@ pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
         created: Some(s.anchor.clone()),
     })
 }
+
+#[cfg(test)]
+mod copy_tests {
+    use super::{copy_error, AuditError};
+
+    /// A copy of [`AuditError::OutcomeUnknown`] stays one: as text it would read as a failure
+    /// its caller may undo (a refund of a charge whose record may be in the log).
+    #[test]
+    fn a_copy_of_outcome_unknown_may_still_be_in_the_log() {
+        for found in [true, false] {
+            let copy = copy_error(&AuditError::OutcomeUnknown { found });
+            assert!(
+                matches!(copy, AuditError::OutcomeUnknown { found: f } if f == found),
+                "{copy:?}"
+            );
+            assert!(copy.may_be_in_log());
+        }
+    }
+}
