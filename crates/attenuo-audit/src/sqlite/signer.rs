@@ -166,6 +166,12 @@ struct Want {
 /// The longest an append yields to a woken signer that has not asked for the connection yet.
 pub(super) const WOKEN_YIELD: Duration = Duration::from_millis(5);
 
+/// The longest an append yields to a pass waiting for the connection's lock. The lock is
+/// normally held for one commit; when it is held longer (a hung disk), appends stop yielding
+/// and go their usual way, whose waits are bounded (the append timeout), instead of waiting
+/// on the signer without a bound.
+pub(super) const YIELD_MAX: Duration = Duration::from_millis(100);
+
 /// The signer's claim on the connection ([`SignerState::want_conn`]); dropping it lets the
 /// appends that yielded go on.
 pub(super) struct WantConn<'a>(&'a SignerState);
@@ -199,18 +205,22 @@ impl SignerState {
 
     /// An append is about to lock the connection: wait, holding nothing, while the signer
     /// wants it. A pass holds its claim only while it waits for the lock, so that wait is at
-    /// most for whoever holds the connection now; the claim of a commit that woke the thread
-    /// ([`Self::wake_first`]) is waited for at most [`WOKEN_YIELD`].
+    /// most for whoever holds the connection now, and never more than [`YIELD_MAX`] (a hung
+    /// commit holds no append here without a bound); the claim of a commit that woke the
+    /// thread ([`Self::wake_first`]) is waited for at most [`WOKEN_YIELD`].
     pub(super) fn yield_to_signer(&self) {
-        let until = Instant::now() + WOKEN_YIELD;
+        let start = Instant::now();
         let mut w = self.want.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if w.waiting > 0 {
-                w = self.yielded.wait(w).unwrap_or_else(PoisonError::into_inner);
-                continue;
-            }
+            let until = if w.waiting > 0 {
+                start + YIELD_MAX
+            } else if w.woken {
+                start + WOKEN_YIELD
+            } else {
+                return;
+            };
             let left = until.saturating_duration_since(Instant::now());
-            if !w.woken || left.is_zero() {
+            if left.is_zero() {
                 return;
             }
             w = self
@@ -219,6 +229,16 @@ impl SignerState {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Tests: a pass is waiting for the connection's lock now.
+    #[cfg(test)]
+    pub(super) fn waiting_for_conn(&self) -> bool {
+        self.want
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting
+            > 0
     }
 
     /// A commit owes a checkpoint: wake the thread, and when it is running and idle, let

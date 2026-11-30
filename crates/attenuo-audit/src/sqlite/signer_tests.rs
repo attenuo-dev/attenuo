@@ -1310,3 +1310,64 @@ fn a_checkpoint_whose_commit_fails_reaches_no_hook() {
     log.settle_checkpoints().unwrap();
     assert_eq!(created.try_recv().unwrap().seq, 4);
 }
+
+/// Review M2, requirement 10: appends yield to a pass that waits for the connection, but not
+/// without a bound. With the connection held (a hung commit, here a test holding it) and the
+/// signer waiting for it, an append still fails within its append timeout instead of
+/// waiting on the signer for as long as the connection is held.
+#[test]
+fn an_append_does_not_yield_to_the_signer_without_a_bound() {
+    let issuer = issuer();
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_append_limits(16, Duration::from_secs(1)),
+    );
+    log.start_checkpoint_signer();
+    log.settle_checkpoints().unwrap();
+    // Something holds the connection until told to let go.
+    let (release, held) = mpsc::channel::<()>();
+    let (taken, is_taken) = mpsc::channel::<()>();
+    let holder = {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            log.with_connection(|_| {
+                taken.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    is_taken.recv_timeout(WAIT).unwrap();
+    // The signer asks for the connection and waits for it.
+    let asker = {
+        let log = log.clone();
+        std::thread::spawn(move || log.settle_checkpoints())
+    };
+    let by = Instant::now() + WAIT;
+    while !log.inner.signer.waiting_for_conn() {
+        assert!(
+            Instant::now() < by,
+            "the signer never asked for the connection"
+        );
+        std::thread::yield_now();
+    }
+    // An append fails within its timeout, while the connection is still held.
+    let (answer, answered) = mpsc::channel();
+    {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            let _ = answer.send(log.append(record(1)));
+        });
+    }
+    let r = answered
+        .recv_timeout(WAIT)
+        .expect("the append waited on the signer without a bound");
+    assert!(matches!(r, Err(AuditError::Overloaded(_))), "{r:?}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    asker.join().unwrap().unwrap();
+    log.append(record(2)).unwrap();
+}
