@@ -26,22 +26,34 @@ fn ensure_binaries(dir: &Path) {
             return;
         }
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = Command::new(cargo)
-            .args([
+        // Two builds: `--example` alone in one command would build only the example, and one
+        // command for both would build the server with the proxy's `testing` feature.
+        for args in [
+            &[
                 "build",
                 "-q",
                 "-p",
                 "attenuo-server",
+                "--bin",
+                "attenuo-server",
+            ][..],
+            &[
+                "build",
+                "-q",
                 "-p",
                 "attenuo-proxy",
                 "--features",
-                "attenuo-proxy/testing",
+                "testing",
                 "--example",
                 "fake_mcp",
-            ])
-            .status()
-            .expect("run cargo build");
-        assert!(status.success(), "building the server and fake_mcp failed");
+            ][..],
+        ] {
+            let status = Command::new(&cargo)
+                .args(args)
+                .status()
+                .expect("run cargo build");
+            assert!(status.success(), "building the server and fake_mcp failed");
+        }
     });
 }
 

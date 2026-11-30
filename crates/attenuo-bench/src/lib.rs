@@ -38,6 +38,7 @@ use tokio::process::{Child, Command};
 
 pub mod exchange;
 pub mod hotpath;
+mod start;
 
 const ADMIN_TOKEN: &str = "bench-admin-token";
 /// `printf %s bench-secret | sha256sum`; every bench agent uses this secret.
@@ -387,8 +388,8 @@ fn find_bin(dir: &Path, name: &str) -> Result<PathBuf> {
         }
     }
     bail!(
-        "{name} not found in {} (build it: cargo build --release -p attenuo-server \
-         -p attenuo-proxy --features attenuo-proxy/testing --example fake_mcp)",
+        "{name} not found in {} (build them: cargo build --release -p attenuo-server, then \
+         cargo build --release -p attenuo-proxy --features testing --example fake_mcp)",
         dir.display()
     )
 }
@@ -483,37 +484,17 @@ allow_root_mint = true
     s
 }
 
-/// How long a server or upstream gets to come up. Generous because the smoke tests start
-/// several debug-build servers at once, and a loaded CI runner (macOS most of all) can take
-/// well over ten seconds to get one listening.
-const START_BUDGET: Duration = Duration::from_secs(60);
-const START_POLL: Duration = Duration::from_millis(50);
-
+/// Wait for an external server's `/healthz` (no child to watch).
 async fn wait_http(client: &reqwest::Client, url: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + START_BUDGET;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(r) = client.get(url).send().await {
-            if r.status().is_success() {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(START_POLL).await;
-    }
-    bail!("{url} did not come up within {START_BUDGET:?}")
-}
-
-async fn wait_tcp(port: u16) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + START_BUDGET;
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-        tokio::time::sleep(START_POLL).await;
-    }
-    bail!("port {port} did not open within {START_BUDGET:?}")
+    start::wait_up(&start::Probe::Http(client, url), None, start::START_BUDGET)
+        .await
+        .map_err(|n| {
+            anyhow!(
+                "{url} did not come up within {:?}; last check: {}",
+                n.budget,
+                n.last_error.as_deref().unwrap_or("none ran")
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1418,46 +1399,79 @@ pub async fn run(opts: Opts) -> Result<()> {
             }
             seen.push(mode);
             let label = mode.label();
-            let (sqlite, durability) = mode.settings(&work.0);
-            let (ob_port, up_port, metrics_port) = (free_port()?, free_port()?, free_port()?);
-            let cfg_path = work.0.join(format!("config-{label}.toml"));
-            std::fs::write(
-                &cfg_path,
-                render_config(ob_port, up_port, &policy, &sqlite, durability, metrics_port),
-            )?;
+            let (_fake, _server, ep) = start::with_fresh_ports(label, |attempt| {
+                let (work, fake_bin, server_bin) = (&work.0, &fake_bin, &server_bin);
+                let (policy, http) = (&policy, &http);
+                async move {
+                    let dir = start::attempt_dir(work, attempt)?;
+                    let (sqlite, durability) = mode.settings(&dir);
+                    let (ob_port, up_port, metrics_port) =
+                        (free_port()?, free_port()?, free_port()?);
+                    let ports = start::ports_text(ob_port, metrics_port, up_port);
+                    let cfg_path = dir.join(format!("config-{label}.toml"));
+                    std::fs::write(
+                        &cfg_path,
+                        render_config(ob_port, up_port, policy, &sqlite, durability, metrics_port),
+                    )?;
 
-            let _fake = Proc {
-                child: Command::new(&fake_bin)
-                    .args(["--port", &up_port.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .context("start fake_mcp")?,
-            };
-            let log = std::fs::File::create(work.0.join(format!("server-{label}.log")))?;
-            let _server = Proc {
-                child: Command::new(&server_bin)
-                    .arg("--config")
-                    .arg(&cfg_path)
-                    .env("RUST_LOG", "warn")
-                    .stdout(Stdio::null())
-                    .stderr(log)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .context("start attenuo-server")?,
-            };
-            wait_tcp(up_port).await?;
-            let ep = Endpoints {
-                attenuo: format!("http://127.0.0.1:{ob_port}"),
-                upstream_mcp: format!("http://127.0.0.1:{up_port}/mcp"),
-                metrics: Some(format!("http://127.0.0.1:{metrics_port}/metrics")),
-            };
-            if let Err(e) = wait_http(&http, &format!("{}/healthz", ep.attenuo)).await {
-                let log = std::fs::read_to_string(work.0.join(format!("server-{label}.log")))
-                    .unwrap_or_default();
-                bail!("{e}; server log:\n{log}");
-            }
+                    let mut fake = Proc {
+                        child: Command::new(fake_bin)
+                            .args(["--port", &up_port.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .context("start fake_mcp")?,
+                    };
+                    let log_path = dir.join(format!("server-{label}.log"));
+                    let mut server = Proc {
+                        child: Command::new(server_bin)
+                            .arg("--config")
+                            .arg(&cfg_path)
+                            .env("RUST_LOG", "warn")
+                            .stdout(Stdio::null())
+                            .stderr(std::fs::File::create(&log_path)?)
+                            .kill_on_drop(true)
+                            .spawn()
+                            .context("start attenuo-server")?,
+                    };
+                    let up = start::Probe::Tcp(up_port);
+                    start::wait_started(
+                        "fake_mcp",
+                        &mut fake.child,
+                        up,
+                        &ports,
+                        start::Log::Dropped(up_port),
+                        start::START_BUDGET,
+                    )
+                    .await?;
+                    let ep = Endpoints {
+                        attenuo: format!("http://127.0.0.1:{ob_port}"),
+                        upstream_mcp: format!("http://127.0.0.1:{up_port}/mcp"),
+                        metrics: Some(format!("http://127.0.0.1:{metrics_port}/metrics")),
+                    };
+                    let health = format!("{}/healthz", ep.attenuo);
+                    let probe = start::Probe::Http(http, &health);
+                    start::wait_started(
+                        "attenuo-server",
+                        &mut server.child,
+                        probe,
+                        &ports,
+                        start::Log::File(&log_path),
+                        start::START_BUDGET,
+                    )
+                    .await?;
+                    start::still_running(
+                        "fake_mcp",
+                        &mut fake.child,
+                        up_port,
+                        &ports,
+                        start::Log::Dropped(up_port),
+                    )?;
+                    Ok((fake, server, ep))
+                }
+            })
+            .await?;
             run_group(&opts, label, &ep, &http, &mut report).await?;
         }
     }
