@@ -424,9 +424,10 @@ pub trait RunState: Send + Sync {
 
     /// Every run whose recorded span count differs from the rows of its span index, ordered by
     /// run. A store that keeps no separate count (the memory store) has none, the default. The
-    /// SQLite store compares `run_span_counts` with `run_spans` in one read
-    /// (`crates/attenuo-audit/src/sqlite/span_counts.rs`); `GET /admin/audit/verify` reports
-    /// any as a failure.
+    /// SQLite store compares `run_span_counts` with `run_spans` in one read, on a read-only
+    /// connection of its own for a file in WAL mode, so the store's other calls do not wait
+    /// for it (`crates/attenuo-audit/src/sqlite/span_counts.rs`). `GET /admin/audit/verify`
+    /// reports any as `span_counts_ok: false`, a verdict apart from the chain's `ok`.
     ///
     /// # Errors
     ///

@@ -7,6 +7,7 @@
 //! code into a scratch file and copied row for row into the old tables, so the rows are real.
 
 mod common;
+mod logs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1310,10 +1311,12 @@ fn a_version_8_file_gains_the_export_cursors() {
 }
 
 /// A version 9 file (log, checkpoints, leases, and the span index of two runs, one at the
-/// cap): every row is kept, the file gains `run_span_counts` filled with each run's row count
-/// and the trigger that refuses an update of an index row, the chain still verifies, the run at
-/// the cap evicts at the same threshold as before the upgrade, and the counts stay right after
-/// that write.
+/// cap), opened as the server opens it (audit store, then lease store): every row is kept, the
+/// file gains `run_span_counts` filled by the migration with each run's row count (read before
+/// the lease store's repair at open could write it) and the trigger that refuses an update of
+/// an index row, the lease store opens with no error logged, the chain still verifies, the run
+/// at the cap evicts at the same threshold as before the upgrade, and the counts stay right
+/// after that write.
 #[test]
 fn a_version_9_file_gains_the_span_counts() {
     use attenuo_audit::MAX_SPANS_PER_RUN;
@@ -1355,11 +1358,10 @@ fn a_version_9_file_gains_the_span_counts() {
     assert_eq!(rows["run_spans"].1.len(), MAX_SPANS_PER_RUN + 3);
     let head_before = head(&path);
 
-    let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(store.schema().migrated_from, Some(9));
+    // Opened as the server opens it: the audit store first, which migrates the file.
     let log = SqliteAudit::open(&path).unwrap();
-    assert_eq!(log.schema().migrated_from, None);
+    assert_eq!(log.schema().version, SCHEMA_VERSION);
+    assert_eq!(log.schema().migrated_from, Some(9));
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -1367,13 +1369,20 @@ fn a_version_9_file_gains_the_span_counts() {
     for (table, content) in &rows {
         assert_eq!(&after[table], content, "{table} is untouched");
     }
-    assert_eq!(
-        after["run_span_counts"].1,
-        vec![
-            format!("t:{}|i:{MAX_SPANS_PER_RUN}", hex::encode("l1")),
-            format!("t:{}|i:3", hex::encode("r2")),
-        ]
-    );
+    // The migration's own fill, read before the lease store opens (whose repair at open would
+    // write the same counts, with errors logged).
+    let filled = vec![
+        format!("t:{}|i:{MAX_SPANS_PER_RUN}", hex::encode("l1")),
+        format!("t:{}|i:3", hex::encode("r2")),
+    ];
+    assert_eq!(after["run_span_counts"].1, filled);
+    // Then the lease store: the file is current and its counts right, so it repairs nothing
+    // and logs no error.
+    let (store, opened) = logs::logged(|| SqliteLeaseStore::open(&path).unwrap());
+    assert!(!opened.contains("ERROR"), "{opened}");
+    assert!(!opened.contains("span count"), "{opened}");
+    assert_eq!(store.schema().migrated_from, None);
+    assert_eq!(dump(&path)["run_span_counts"].1, filled);
     assert_eq!(head(&path), head_before);
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 

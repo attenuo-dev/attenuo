@@ -639,6 +639,7 @@ test('verify panel: chain ok, then sign a checkpoint of the head', async () => {
   assert.equal(await kvValue(out, 'Pruned through'), 'not pruned');
   assert.equal(await kvValue(out, 'Anchors'), '0');
   assert.equal(await kvValue(out, 'Bad anchors'), 'none');
+  assert.equal(await kvValue(out, 'Span counts'), 'all right');
   assert.match(await kvValue(headPanel, 'First retained seq'), /^1 not pruned$/);
 
   await c.page.getByRole('button', { name: 'Sign head now…' }).click();
@@ -1032,6 +1033,34 @@ test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the p
     assert.match(await out.locator('p.callout.bad').innerText(), /no prune anchor verified/);
     assert.deepEqual(await out.locator('table tbody tr td').allInnerTexts(), ['20', 'the anchor signature does not verify']);
     await bothThemes('verify-pruned-bad-anchor', probe);
+
+    // A wrong span count is lease-store state: the chain pill still says the chain is ok, and
+    // the runs are listed apart, under their own pill.
+    stub.verify = {
+      ok: true, entries: 230, first_bad_seq: null, checkpoints: 1, last_signed_seq: 250, unsigned_tail: 0,
+      bad_checkpoints: [], pruned_through: FIRST - 1, anchors: 1, bad_anchors: [],
+      span_counts_ok: false,
+      span_count_mismatches: [
+        { chain_id: 'run-a', counted: 7, recorded: 9 },
+        { chain_id: 'run-b', counted: 2, recorded: 0, recorded_unreadable: true },
+      ],
+    };
+    await button('Verify now').click();
+    await out.locator('#span-counts').waitFor();
+    assert.deepEqual(await out.locator('.pill.big').allTextContents(), ['chain ok', 'span counts wrong']);
+    assert.equal(await kvValue(out, 'First bad seq'), 'none');
+    assert.match(await kvValue(out, 'Span counts'), /^2 runs wrong$/);
+    assert.deepEqual(await out.locator('#span-counts table tbody tr td').allInnerTexts(), ['run-a', '9', '7', 'run-b', 'no valid count', '2']);
+    assert.match(await out.locator('#span-counts p.callout.bad').innerText(), /not the audit chain/);
+    await bothThemes('verify-span-counts', probe);
+
+    // And a broken chain with right counts shows only the chain pill.
+    stub.verify = { ...stub.verify, ok: false, first_bad_seq: FIRST, span_counts_ok: true, span_count_mismatches: [] };
+    await button('Verify now').click();
+    await out.locator('dl.kv dt', { hasText: 'First bad seq' }).locator('xpath=following-sibling::dd[1]', { hasText: '21' }).waitFor();
+    assert.deepEqual(await out.locator('.pill.big').allTextContents(), ['chain broken']);
+    assert.equal(await kvValue(out, 'Span counts'), 'all right');
+    assert.equal(await out.locator('#span-counts').count(), 0);
 
     await onlyPruned410s(probe);
   } finally {

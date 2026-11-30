@@ -6,18 +6,20 @@
 //! open (repaired and logged).
 
 mod common;
+mod logs;
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration as StdDuration;
 
 use attenuo_audit::{
-    backup, LeaseRegistry, RunState, SpanCountMismatch, SqliteLeaseStore, StoreRetention,
-    MAX_SPANS_PER_RUN,
+    backup, AuditError, LeaseRegistry, LeaseTree, RunState, SpanCountMismatch, SqliteLeaseStore,
+    StoreRetention, MAX_SPANS_PER_RUN,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use common::t0;
+use logs::logged;
 use time::Duration;
 
 const MAX: usize = MAX_SPANS_PER_RUN;
@@ -86,31 +88,6 @@ fn seqs(store: &SqliteLeaseStore, r: &LeaseId) -> Vec<i64> {
             Ok(rows)
         })
         .unwrap()
-}
-
-/// The text the code under `f` logged, at every level.
-fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
-    #[derive(Clone)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf(Arc::default());
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    (out, text)
 }
 
 // --- each writer keeps the count ---------------------------------------------------------
@@ -224,11 +201,7 @@ fn a_missing_count_row_is_recounted_by_add_spans() {
     sql(&store, "DELETE FROM run_span_counts");
     assert_eq!(
         store.span_count_mismatches().unwrap(),
-        vec![SpanCountMismatch {
-            chain_id: "run-a".into(),
-            counted: MAX as u64,
-            recorded: 0
-        }]
+        vec![mismatch("run-a", MAX as u64, 0)]
     );
     let ((), log) = logged(|| store.add_spans(&a, 3, &fps("c", 1)).unwrap());
     assert!(log.contains("ERROR"), "{log}");
@@ -295,11 +268,11 @@ fn a_count_too_low_is_recounted_when_a_call_deletes_more() {
 }
 
 /// A count that is wrong in a way `add_spans` cannot see for free (a little low, or a little
-/// high) is reported by the whole-file check and repaired, with an error logged, at the next
-/// open. Two runs wrong by the same amount in opposite directions keep the sums equal: the
-/// open does not see them, the whole-file check does.
+/// high) is reported by the whole-file check and the backup check, and repaired, with an error
+/// logged for each run, at the next open. That holds for two runs wrong by the same amount in
+/// opposite directions too, whose counts still add up to the number of rows.
 #[test]
-fn counts_add_spans_cannot_see_are_found_by_the_file_check_and_at_open() {
+fn counts_add_spans_cannot_see_are_found_by_the_file_check_and_repaired_at_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.sqlite");
     {
@@ -318,46 +291,35 @@ fn counts_add_spans_cannot_see_are_found_by_the_file_check_and_at_open() {
         let wrong = store.span_count_mismatches().unwrap();
         assert_eq!(
             wrong,
-            vec![
-                SpanCountMismatch {
-                    chain_id: "run-a".into(),
-                    counted: 51,
-                    recorded: 48
-                },
-                SpanCountMismatch {
-                    chain_id: "run-b".into(),
-                    counted: 50,
-                    recorded: 53
-                },
-            ]
+            vec![mismatch("run-a", 51, 48), mismatch("run-b", 50, 53),]
         );
+        // The sums agree (101 rows, 48 + 53 recorded): only a per-run check sees these.
         // The copy check of `audit backup` reports the same runs.
         let report = backup(&path, &dir.path().join("copy.sqlite")).unwrap();
         assert!(!report.consistent());
         assert_eq!(report.span_count_problems, wrong);
     }
-    // Equal sums: the open leaves them, and the whole-file check still reports them.
-    let (store, log) = logged(|| SqliteLeaseStore::open(&path).unwrap());
-    assert!(!log.contains("ERROR"), "{log}");
-    assert_eq!(store.span_count_mismatches().unwrap().len(), 2);
-    drop(store);
-
-    // Unequal sums: the open recounts every run that differs, in one go, and logs each.
-    sql_file(
-        &path,
-        "UPDATE run_span_counts SET spans = 40 WHERE chain_id = 'run-b'",
-    );
     let (store, log) = logged(|| SqliteLeaseStore::open(&path).unwrap());
     assert!(log.contains("ERROR"), "{log}");
     assert!(log.contains("chain_id=run-a"), "{log}");
     assert!(log.contains("recorded=48"), "{log}");
     assert!(log.contains("counted=51"), "{log}");
     assert!(log.contains("chain_id=run-b"), "{log}");
+    assert!(log.contains("recorded=53"), "{log}");
     assert_counts_right(&store, "repaired at open");
     // And the copy of a repaired file is consistent.
     let report = backup(&path, &dir.path().join("copy2.sqlite")).unwrap();
     assert!(report.consistent());
     assert!(report.span_count_problems.is_empty());
+}
+
+fn mismatch(chain_id: &str, counted: u64, recorded: u64) -> SpanCountMismatch {
+    SpanCountMismatch {
+        chain_id: chain_id.into(),
+        counted,
+        recorded,
+        recorded_unreadable: false,
+    }
 }
 
 /// A count row for a run with no rows left, and rows of a run with no count row, both seen by
@@ -377,18 +339,7 @@ fn orphan_counts_and_uncounted_runs_are_found_and_repaired_at_open() {
         );
         assert_eq!(
             store.span_count_mismatches().unwrap(),
-            vec![
-                SpanCountMismatch {
-                    chain_id: "run-a".into(),
-                    counted: 3,
-                    recorded: 0
-                },
-                SpanCountMismatch {
-                    chain_id: "run-gone".into(),
-                    counted: 0,
-                    recorded: 9
-                },
-            ]
+            vec![mismatch("run-a", 3, 0), mismatch("run-gone", 0, 9)]
         );
     }
     let (store, log) = logged(|| SqliteLeaseStore::open(&path).unwrap());
@@ -419,4 +370,308 @@ fn sql_file(path: &Path, batch: &str) {
         .unwrap()
         .execute_batch(batch)
         .unwrap();
+}
+
+/// `n` index rows of `run` at `seq`, written straight with SQL (random hashes).
+fn rows_sql(run: &str, seq: i64, n: usize) -> String {
+    format!(
+        "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n}) \
+         INSERT INTO run_spans (chain_id, hash, seq) SELECT '{run}', randomblob(32), {seq} FROM k"
+    )
+}
+
+// --- revocation of a subtree --------------------------------------------------------------
+
+/// Spans stored under a descendant's id (the store takes any registered lease as a chain id;
+/// the server only ever passes the root): revoking the root deletes that run's rows and count
+/// too, and revoking only the child deletes only its own. Without the subtree in the count
+/// delete of `revoke_subtree` this fails.
+#[test]
+fn revocation_deletes_the_counts_of_runs_keyed_by_a_descendant() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let a = run(&store, "run-a");
+    let child = LeaseId::new("child");
+    let grandchild = LeaseId::new("grandchild");
+    store
+        .register(&child, Some(&a), t0() + Duration::hours(1))
+        .unwrap();
+    store
+        .register(&grandchild, Some(&child), t0() + Duration::hours(1))
+        .unwrap();
+    store.add_spans(&a, 1, &fps("a", 5)).unwrap();
+    store.add_spans(&child, 1, &fps("c", 4)).unwrap();
+    store.add_spans(&grandchild, 1, &fps("g", 3)).unwrap();
+    store.revoke(&grandchild, "test", t0()).unwrap();
+    assert_counts_right(&store, "the grandchild revoked");
+    assert_eq!(
+        recorded_and_counted(&store).0,
+        vec![("child".to_string(), 4), ("run-a".to_string(), 5)]
+    );
+    store.revoke(&a, "test", t0()).unwrap();
+    assert_counts_right(&store, "the root revoked");
+    assert_eq!(recorded_and_counted(&store).0, Vec::new());
+}
+
+// --- the redo of add_spans ----------------------------------------------------------------
+
+/// The redo counts the run inside its own transaction: rows that appear after the first try
+/// was rolled back (here written in the redo's transaction, before its count) are in the
+/// count it writes. A redo that used a count made before (outside its transaction) would write
+/// 7 too few.
+#[test]
+fn the_redo_writes_from_the_count_made_in_its_own_transaction() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let a = run(&store, "run-a");
+    store.add_spans(&a, 1, &fps("a", 100)).unwrap();
+    store.add_spans(&a, 2, &fps("b", 100)).unwrap();
+    sql(
+        &store,
+        "UPDATE run_span_counts SET spans = 5 WHERE chain_id = 'run-a'",
+    );
+    let extra = rows_sql("run-a", 3, 7);
+    store.in_next_span_redo(true, move |c| c.execute_batch(&extra).unwrap());
+    // Seq 2 again: deletes its 100 rows, more than the 5 recorded, so the call is redone.
+    let ((), log) = logged(|| store.add_spans(&a, 2, &fps("b2", 6)).unwrap());
+    assert!(log.contains("counted=207"), "{log}");
+    assert_eq!(seqs(&store, &a), [1, 2, 3]);
+    assert_eq!(
+        recorded_and_counted(&store).0,
+        vec![("run-a".to_string(), 100 + 6 + 7)]
+    );
+    assert_counts_right(&store, "redone");
+}
+
+/// A count still wrong after the redo's recount (here the rows change inside the redo, after
+/// its count) fails the call with a storage error and writes nothing: neither try commits.
+#[test]
+fn a_second_disagreement_fails_closed() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let a = run(&store, "run-a");
+    store.add_spans(&a, 1, &fps("a", 100)).unwrap();
+    store.add_spans(&a, 2, &fps("b", 100)).unwrap();
+    sql(
+        &store,
+        "UPDATE run_span_counts SET spans = 5 WHERE chain_id = 'run-a'",
+    );
+    // After the redo counts 200 rows, seq 2 grows to 250: adding seq 2 again deletes more
+    // rows than the count just made.
+    let extra = rows_sql("run-a", 2, 150);
+    store.in_next_span_redo(false, move |c| c.execute_batch(&extra).unwrap());
+    let (res, log) = logged(|| store.add_spans(&a, 2, &fps("b2", 6)));
+    match res {
+        Err(AuditError::Storage(m)) => {
+            assert!(m.contains("run-a"), "{m}");
+            assert!(m.contains("after a recount"), "{m}");
+            assert!(m.contains("lower than the rows deleted"), "{m}");
+        }
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+    assert!(log.contains("ERROR"), "{log}");
+    // Nothing of either try stayed: the rows and the wrong count are as they were.
+    assert_eq!(
+        recorded_and_counted(&store),
+        (
+            vec![("run-a".to_string(), 5)],
+            vec![("run-a".to_string(), 200)]
+        )
+    );
+}
+
+// --- values the table cannot hold ---------------------------------------------------------
+
+/// The table refuses a count that is not a positive integer, though it is not `STRICT`: text,
+/// a real, zero and a negative number.
+#[test]
+fn the_table_refuses_a_count_that_is_not_a_positive_integer() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    for v in ["'abc'", "99.5", "0", "-3", "NULL", "x'01'"] {
+        let err = store
+            .with_connection(|c| {
+                Ok(c.execute(
+                    &format!("INSERT INTO run_span_counts VALUES ('run-x', {v})"),
+                    [],
+                )?)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("constraint failed"), "{v}: {err}");
+    }
+    // A text that is a whole number takes the column's integer affinity, and is kept.
+    sql(&store, "INSERT INTO run_span_counts VALUES ('run-x', '7')");
+    assert_eq!(
+        recorded_and_counted(&store).0,
+        vec![("run-x".to_string(), 7)]
+    );
+}
+
+/// Counts written with the checks off (a file edited by hand): the whole-file check reports
+/// each as a mismatch with no valid count, never as an error; `add_spans` recounts such a run;
+/// and the open repairs the rest, logging each, instead of refusing to start.
+#[test]
+fn unreadable_counts_are_mismatches_repaired_not_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        for (i, id) in ["run-a", "run-b", "run-c", "run-d", "run-e"]
+            .iter()
+            .enumerate()
+        {
+            let r = run(&store, id);
+            store.add_spans(&r, 1, &fps(id, i + 1)).unwrap();
+        }
+        sql(
+            &store,
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE run_span_counts SET spans = 'abc' WHERE chain_id = 'run-a';
+             UPDATE run_span_counts SET spans = 99.5 WHERE chain_id = 'run-b';
+             UPDATE run_span_counts SET spans = 0 WHERE chain_id = 'run-c';
+             UPDATE run_span_counts SET spans = -4 WHERE chain_id = 'run-d';
+             UPDATE run_span_counts SET spans = 5.0 WHERE chain_id = 'run-e';
+             PRAGMA ignore_check_constraints = OFF;",
+        );
+        let unreadable = |id: &str, counted| SpanCountMismatch {
+            chain_id: id.into(),
+            counted,
+            recorded: 0,
+            recorded_unreadable: true,
+        };
+        let wrong = store.span_count_mismatches().unwrap();
+        // 5.0 is stored as the integer 5 (the column's affinity), which is run-e's true count
+        // and so no mismatch.
+        assert_eq!(
+            wrong,
+            vec![
+                unreadable("run-a", 1),
+                unreadable("run-b", 2),
+                unreadable("run-c", 3),
+                unreadable("run-d", 4),
+            ]
+        );
+        // The backup's integrity check of the copy already refuses values that break the
+        // table's check.
+        let err = backup(&path, &dir.path().join("copy.sqlite")).unwrap_err();
+        assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+        // add_spans sees run-a's row holds no count, recounts and goes on.
+        let ((), log) = logged(|| {
+            store
+                .add_spans(&LeaseId::new("run-a"), 2, &fps("a2", 2))
+                .unwrap()
+        });
+        assert!(log.contains("holds no valid count"), "{log}");
+        assert!(log.contains("counted=1"), "{log}");
+        assert_eq!(store.span_count_mismatches().unwrap().len(), 3);
+    }
+    let (store, log) = logged(|| SqliteLeaseStore::open(&path).unwrap());
+    for id in ["run-b", "run-c", "run-d"] {
+        assert!(log.contains(&format!("chain_id={id}")), "{log}");
+    }
+    assert!(log.contains("recorded_unreadable=true"), "{log}");
+    assert_counts_right(&store, "repaired at open");
+    let report = backup(&path, &dir.path().join("copy2.sqlite")).unwrap();
+    assert!(report.consistent());
+}
+
+/// A file whose count table was dropped (by hand: the schema version still says 10) opens:
+/// the table is made again and filled from the index, the trigger too, and an error is
+/// logged. Choice: the counts can always be rebuilt from the index, so the store repairs
+/// rather than refusing to start.
+#[test]
+fn a_dropped_count_table_is_made_again_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        let a = run(&store, "run-a");
+        let b = run(&store, "run-b");
+        store.add_spans(&a, 1, &fps("a", 12)).unwrap();
+        store.add_spans(&b, 1, &fps("b", 3)).unwrap();
+    }
+    sql_file(
+        &path,
+        "DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update;",
+    );
+    let (store, log) = logged(|| SqliteLeaseStore::open(&path).unwrap());
+    assert!(log.contains("ERROR"), "{log}");
+    assert!(log.contains("run_span_counts was missing at open"), "{log}");
+    assert!(
+        log.contains("run_spans_no_update was missing at open"),
+        "{log}"
+    );
+    // Filled from the index, so no run is reported as wrong.
+    assert!(!log.contains("differed from its span index"), "{log}");
+    assert_eq!(
+        recorded_and_counted(&store).0,
+        vec![("run-a".to_string(), 12), ("run-b".to_string(), 3)]
+    );
+    assert_counts_right(&store, "made again");
+    let err = store
+        .with_connection(|c| Ok(c.execute("UPDATE run_spans SET seq = 9", [])?))
+        .unwrap_err();
+    assert!(err.to_string().contains("never updated"), "{err}");
+    // And the check is back too.
+    let err = store
+        .with_connection(|c| Ok(c.execute("INSERT INTO run_span_counts VALUES ('z', 'abc')", [])?))
+        .unwrap_err();
+    assert!(err.to_string().contains("constraint failed"), "{err}");
+}
+
+// --- the comparison does not hold the store ----------------------------------------------
+
+/// On a file store the whole-file comparison reads on a connection of its own: while it is in
+/// the middle of its read (held there by the hook), a `get` and an `add_spans` on the same
+/// store finish. With the comparison on the store's connection they would wait for it, and the
+/// hook would never be released.
+#[test]
+fn a_span_count_check_on_a_file_does_not_hold_up_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteLeaseStore::open(dir.path().join("a.sqlite")).unwrap());
+    let a = run(&store, "run-a");
+    store.add_spans(&a, 1, &fps("a", 3)).unwrap();
+    let (inside, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    store.during_next_span_count_check(move || {
+        inside.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let checking = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.span_count_mismatches().unwrap())
+    };
+    entered.recv().unwrap();
+    // The comparison is mid-read. Store calls on another thread must finish meanwhile.
+    let (done, finished) = mpsc::channel();
+    let working = {
+        let store = Arc::clone(&store);
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let got = store.get(&a).unwrap().is_some();
+            store.add_spans(&a, 2, &fps("b", 2)).unwrap();
+            done.send(got).unwrap();
+        })
+    };
+    let got = finished.recv_timeout(StdDuration::from_secs(30));
+    release.send(()).unwrap();
+    assert_eq!(
+        got,
+        Ok(true),
+        "a get and an add_spans waited for the span count check"
+    );
+    // The comparison read its snapshot from before the write: nothing is wrong either way.
+    assert_eq!(checking.join().unwrap(), Vec::new());
+    working.join().unwrap();
+    assert_counts_right(&store, "after the check");
+}
+
+/// In memory there is no second connection: the comparison runs on the store's own, hook
+/// included, and answers as on a file.
+#[test]
+fn a_span_count_check_in_memory_runs_on_the_stores_connection() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let a = run(&store, "run-a");
+    store.add_spans(&a, 1, &fps("a", 3)).unwrap();
+    let ran = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&ran);
+    store.during_next_span_count_check(move || *seen.lock().unwrap() = true);
+    assert_eq!(store.span_count_mismatches().unwrap(), Vec::new());
+    assert!(*ran.lock().unwrap());
 }

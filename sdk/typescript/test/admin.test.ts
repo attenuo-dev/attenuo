@@ -328,7 +328,51 @@ describe("AdminClient", () => {
     );
     const admin = new AdminClient(URL_, "adm", { fetch });
     expect(await admin.auditCheckpoint()).toEqual({ seq: 4, hash: "abc" });
-    expect(await admin.auditVerify()).toEqual({ ok: false, entries: 4, firstBadSeq: 3 });
+    expect(await admin.auditVerify()).toEqual({
+      ok: false,
+      entries: 4,
+      firstBadSeq: 3,
+      spanCountsOk: true,
+      spanCountMismatches: [],
+    });
+  });
+
+  it("reads the span counts of the verify report apart from the chain", async () => {
+    const answer = (body: Record<string, unknown>) =>
+      new AdminClient(URL_, "adm", { fetch: mockFetch(() => jsonResponse(body)).fetch });
+    const bad = await answer({
+      ok: true,
+      entries: 5,
+      first_bad_seq: null,
+      span_counts_ok: false,
+      span_count_mismatches: [
+        { chain_id: "run-a", counted: 7, recorded: 9 },
+        { chain_id: "run-b", counted: 2, recorded: 0, recorded_unreadable: true },
+        "not an object",
+        { chain_id: "run-c", counted: "x", recorded: null, later: 1 },
+      ],
+    }).auditVerify();
+    expect(bad.ok).toBe(true);
+    expect(bad.spanCountsOk).toBe(false);
+    expect(bad.spanCountMismatches).toEqual([
+      { chainId: "run-a", counted: 7, recorded: 9, recordedUnreadable: false },
+      { chainId: "run-b", counted: 2, recorded: 0, recordedUnreadable: true },
+      { chainId: "run-c", counted: 0, recorded: 0, recordedUnreadable: false },
+    ]);
+    const good = await answer({
+      ok: true,
+      entries: 5,
+      span_counts_ok: true,
+      span_count_mismatches: [],
+    }).auditVerify();
+    expect([good.ok, good.spanCountsOk, good.spanCountMismatches]).toEqual([true, true, []]);
+    // A list of runs with no flag still fails the span counts.
+    const listed = await answer({
+      ok: true,
+      entries: 5,
+      span_count_mismatches: [{ chain_id: "r", counted: 1, recorded: 2 }],
+    }).auditVerify();
+    expect(listed.spanCountsOk).toBe(false);
   });
 
   it("reloads policy and surfaces a 422 as ApiError", async () => {

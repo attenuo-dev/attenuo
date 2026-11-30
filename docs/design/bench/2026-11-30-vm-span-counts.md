@@ -42,7 +42,7 @@ The run holds 20,000 spans, so every call drops the oldest result. Median per ca
 | 2,000 | memory | 5.76, 5.92 ms | 5.76, 6.20 ms | 4.94, 4.92 ms |
 | 2,000 | file | 7.12, 7.21 ms | 10.44, 6.82 ms | 5.99, 5.84 ms |
 
-2,000 is `MAX_FINGERPRINTS_PER_VALUE`, which a text result of about 9 KB reaches. After the change a large result is faster than before, not slower: the call no longer reads the run's 20,000 rows, and what is left is the result's own rows, deleted and inserted. On this machine the trigger version was about as fast as before for large results, slower in one file pass; the review saw it slower than that. The file's p90 is 11 to 23 ms for 500 and 2,000 spans in all three trees.
+2,000 is `MAX_FINGERPRINTS_PER_VALUE`, which a text result of about 9 KB reaches. The call no longer reads the run's 20,000 rows; what is left is the result's own rows, deleted and inserted. In memory a 2,000-span result was faster after. On a file it is not slower beyond noise, and this note does not claim it is faster: these two passes gave 5.99 and 5.84 ms against 7.12 and 7.21 ms, but a review on the same machine got 8.1, 6.0 and 6.3 ms after against 6.4, 6.8 and 7.4 ms before, so the two overlap. On this machine the trigger version was about as fast as before for large results, slower in one file pass; the review saw it slower than that. The file's p90 is 11 to 23 ms for 500 and 2,000 spans in all three trees.
 
 ### Proxied `tools/call`, allow, one hop, calls per second
 
@@ -72,7 +72,7 @@ Before, throughput did not grow with clients, as in the capacity note. After, it
 | RSS peak / median of the second half, MiB | 41.1 / 35.5 | 41.4 / 34.4 |
 | `audit backup` of the idle file | 0.99 s (58 MiB) | 4.01 s (262 MiB) |
 
-`audit verify` passed after both runs, with no `audit_error`. The slowest call was slower after (350 ms against 174 ms), in one run each; the cause was not looked into. The backup took longer after because the file was 4.5 times larger.
+`audit verify` passed after both runs, with no `audit_error`. The slowest call was slower after (350 ms against 174 ms), in one run each. A review's runs gave 181 to 238 ms after against 154 ms before; it was not the recount path (no error line was logged), and the WAL was checkpointed about 5 times as often after, at about 5 times the writes, which is the likely cause but was not isolated. The backup took longer after because the file was 4.5 times larger.
 
 ### Where the time goes now
 
@@ -103,4 +103,4 @@ After, the only extra work on the full run is deleting the result that goes.
 
 ## Not measured
 
-Other hardware, more than two passes, open-loop load, runs that each have their own run (several agents), large tool results end to end, and the time of the migration on a large file (it reads `run_spans` once, grouped by run), and of the comparison `audit verify` and `audit backup` now make (one read of `run_spans` and `run_span_counts`).
+Other hardware, more than two passes, open-loop load, runs that each have their own run (several agents), large tool results end to end, and the time of the migration on a large file (it reads `run_spans` once, grouped by run), and of the comparison of every run's count with its rows that each open, `audit verify` and `audit backup` now make (one read of `run_spans` and `run_span_counts`). A review timed that comparison at 0.2 s for 3 million index rows and 0.55 s for 10 million (against 0.05 s and 0.16 s for comparing the two sums only); it was not measured for this note. `audit verify` runs it on a read-only connection of its own, so the lease store's other calls do not wait for it; an open runs it before the server serves.

@@ -296,3 +296,64 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
         "{report}"
     );
 }
+
+/// Only a span count differs in the file: exit 2 and the report names the run, as documented,
+/// but the advice is the truth for that case: the copy is usable, and a server that opens it
+/// recounts. A server started on the copy then passes `audit verify` with right counts.
+#[tokio::test]
+async fn a_span_count_only_mismatch_says_the_copy_is_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    for i in 0..7 {
+        state.audit.append(audit_common::record(i)).unwrap();
+    }
+    stop(server, state).await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO run_span_counts VALUES ('run-ghost', 5)", [])
+        .unwrap();
+    let copy = dir.path().join("copy.sqlite");
+    let t = assert_exit(&backup(&db, &copy, false).await, 2);
+    assert!(
+        t.contains("SPAN COUNT DOES NOT FIT: run run-ghost records 5, its span index holds 0"),
+        "{t}"
+    );
+    assert!(t.contains("the copy is usable"), "{t}");
+    assert!(!t.contains("kept as evidence"), "{t}");
+    assert!(copy.is_file());
+    let copy2 = dir.path().join("copy2.sqlite");
+    let out = backup(&db, &copy2, true).await;
+    assert_exit(&out, 2);
+    let report = json_of(&out);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["chain"]["ok"], true, "{report}");
+    assert_eq!(
+        report["span_count_problems"],
+        serde_json::json!([{"chain_id": "run-ghost", "counted": 0, "recorded": 5,
+                            "recorded_unreadable": false}])
+    );
+
+    // A server on the copy recounts at open: verify finds the chain and the counts right.
+    let restored = tempfile::tempdir().unwrap();
+    std::fs::copy(&copy, restored.path().join("audit.sqlite")).unwrap();
+    std::fs::copy(
+        dir.path().join("issuer.pem"),
+        restored.path().join("issuer.pem"),
+    )
+    .unwrap();
+    let (server, state) = start(restored.path()).await;
+    let v: Value = reqwest::Client::new()
+        .get(server.url("/admin/audit/verify"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["span_counts_ok"], true, "{v}");
+    assert_eq!(v["span_count_mismatches"], serde_json::json!([]), "{v}");
+    stop(server, state).await;
+}

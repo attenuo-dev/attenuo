@@ -21,7 +21,7 @@ use super::connection::{
     file_of, open_connection, open_memory_connection, with_full_sync, Durability, WriteGate,
 };
 use super::migrations::{migrate, SchemaState};
-use super::span_counts::{self, SpanCountMismatch};
+use super::span_counts::{self, Recorded, SpanCountMismatch};
 use super::{fmt_time, parse_time};
 use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{
@@ -86,6 +86,44 @@ pub struct SqliteLeaseStore {
     /// Tests: run once by `take_approval` after its read, with no lock held.
     #[cfg(any(test, feature = "testing"))]
     after_approval_read: AfterRead,
+    /// The file a span-count comparison reads on a read-only connection of its own (a store
+    /// on a file in WAL mode); `None` for an in-memory database or another journal mode, where
+    /// the comparison runs on `conn`.
+    count_check_file: Option<PathBuf>,
+    /// Tests: run once by `span_count_mismatches` inside its read, before the comparison.
+    #[cfg(any(test, feature = "testing"))]
+    during_count_check: AfterRead,
+    /// Tests: run once by `add_spans` inside the transaction that redoes a write after the
+    /// count was found wrong, before (`.0`) and after (`.1`) it counts the run's rows.
+    #[cfg(any(test, feature = "testing"))]
+    span_redo: (RedoHook, RedoHook),
+}
+
+/// A test hook run inside `add_spans`'s redo transaction, on its connection.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+struct RedoHook(Mutex<Option<RedoFn>>);
+
+/// What a [`RedoHook`] runs.
+#[cfg(any(test, feature = "testing"))]
+type RedoFn = Box<dyn FnOnce(&Connection) + Send>;
+
+#[cfg(any(test, feature = "testing"))]
+impl std::fmt::Debug for RedoHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedoHook")
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl RedoHook {
+    fn run(&self, conn: &Connection) -> Result<(), AuditError> {
+        let hook = self.0.lock()?.take();
+        if let Some(f) = hook {
+            f(conn);
+        }
+        Ok(())
+    }
 }
 
 /// A test hook run between `take_approval`'s read and its write transaction.
@@ -174,12 +212,14 @@ impl SqliteLeaseStore {
         let user_key = hex::decode(&user_key)
             .map_err(|e| AuditError::Storage(format!("user window key is not hex: {e}")))?;
         let gate = WriteGate::for_file(file_of(&conn).as_deref());
-        // A span count that disagrees with the index is recounted here and logged; the store
-        // opens either way (`span_counts`). The gate is taken only to repair.
-        if !span_counts::sums_agree(&conn)? {
+        // Every run's span count is compared with its index here, and one that differs is
+        // recounted and logged; a missing count table is made again. The store opens either
+        // way (`span_counts`). The gate is taken only to repair.
+        if !span_counts::check_at_open(&conn)?.is_clean() {
             let _turn = gate.hold();
             span_counts::repair_at_open(&mut conn)?;
         }
+        let count_check_file = reader_file(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             durability: None,
@@ -196,6 +236,11 @@ impl SqliteLeaseStore {
             probe: None,
             #[cfg(any(test, feature = "testing"))]
             after_approval_read: AfterRead::default(),
+            count_check_file,
+            #[cfg(any(test, feature = "testing"))]
+            during_count_check: AfterRead::default(),
+            #[cfg(any(test, feature = "testing"))]
+            span_redo: Default::default(),
         })
     }
 
@@ -453,14 +498,20 @@ fn add_spans_in(
     let total = match counted {
         Some(n) => n,
         None => match span_counts::read_count(tx, chain_id)? {
-            Some(n) => n,
-            None if span_counts::has_rows(tx, chain_id)? => {
+            Recorded::Count(n) => n,
+            Recorded::Absent if span_counts::has_rows(tx, chain_id)? => {
                 return Ok(Err(SpanCountDrift {
                     recorded: None,
                     found: "the run has index rows but no count row",
                 }));
             }
-            None => 0,
+            Recorded::Absent => 0,
+            Recorded::Invalid => {
+                return Ok(Err(SpanCountDrift {
+                    recorded: None,
+                    found: "the run's count row holds no valid count",
+                }));
+            }
         },
     };
     let as_usize = |n: u64| {
@@ -1282,8 +1333,9 @@ impl RunState for SqliteLeaseStore {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         // The first try trusts the run's count. A try that finds the count wrong is rolled
-        // back, and the second one counts the run's rows and writes from that (`span_counts`).
-        let mut counted = None;
+        // back, and the second one counts the run's rows inside its own transaction and writes
+        // from that (`span_counts`). A second disagreement fails closed: nothing is written.
+        let mut drift: Option<SpanCountDrift> = None;
         loop {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if get_in(&tx, chain_id)?.is_none() {
@@ -1292,32 +1344,37 @@ impl RunState for SqliteLeaseStore {
             if hashes.is_empty() {
                 return Ok(());
             }
-            if counted.is_some() {
-                counted = Some(span_counts::recount(&tx, &chain_id.0)?);
-            }
+            let counted = match &drift {
+                None => None,
+                Some(first) => {
+                    #[cfg(any(test, feature = "testing"))]
+                    self.span_redo.0.run(&tx)?;
+                    let rows = span_counts::recount(&tx, &chain_id.0)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    self.span_redo.1.run(&tx)?;
+                    tracing::error!(
+                        chain_id = %chain_id.0,
+                        recorded = ?first.recorded,
+                        counted = rows,
+                        found = first.found,
+                        "span count of a run differs from its span index; recounted"
+                    );
+                    Some(rows)
+                }
+            };
             match add_spans_in(&tx, &chain_id.0, seq, &hashes, counted)? {
                 Ok(()) => {
                     tx.commit()?;
                     return Ok(());
                 }
-                Err(_) if counted.is_some() => {
+                Err(again) if drift.is_some() => {
                     return Err(AuditError::Storage(format!(
-                        "the span count of run {} disagrees with its span index after a recount",
-                        chain_id.0
+                        "the span count of run {} disagrees with its span index after a \
+                         recount ({})",
+                        chain_id.0, again.found
                     )));
                 }
-                Err(drift) => {
-                    drop(tx);
-                    let rows = span_counts::recount(&conn, &chain_id.0)?;
-                    tracing::error!(
-                        chain_id = %chain_id.0,
-                        recorded = ?drift.recorded,
-                        counted = rows,
-                        found = drift.found,
-                        "span count of a run differs from its span index; recounted"
-                    );
-                    counted = Some(rows);
-                }
+                Err(first) => drift = Some(first),
             }
         }
     }
@@ -1352,12 +1409,55 @@ impl RunState for SqliteLeaseStore {
     }
 
     fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction()?;
+        // On a file in WAL mode the comparison reads on a read-only connection of its own: it
+        // reads both tables whole, and on `conn` it would hold up every lease read and write
+        // for as long (an admin with the viewer role can ask for it). The connection is opened
+        // per call: verify is rare, and nothing is kept open between calls. In memory there is
+        // no second connection, and the comparison takes `conn`'s lock.
+        if let Some(file) = &self.count_check_file {
+            let reader = rusqlite::Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            reader.busy_timeout(super::connection::BUSY_TIMEOUT)?;
+            return self.compare_span_counts(&reader);
+        }
+        let conn = self.conn.lock()?;
+        self.compare_span_counts(&conn)
+    }
+}
+
+impl SqliteLeaseStore {
+    /// [`span_counts::mismatches`] in one read transaction on `conn`.
+    fn compare_span_counts(&self, conn: &Connection) -> Result<Vec<SpanCountMismatch>, AuditError> {
+        let tx = conn.unchecked_transaction()?;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let hook = self.during_count_check.0.lock()?.take();
+            if let Some(f) = hook {
+                // Take the snapshot first, so the hook runs inside the read.
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM run_span_counts)", [], |_| {
+                    Ok(())
+                })?;
+                f();
+            }
+        }
         let out = span_counts::mismatches(&tx)?;
         tx.commit()?;
         Ok(out)
     }
+}
+
+/// The file of `conn` when it is a file in WAL mode, where a second, read-only connection can
+/// read while `conn` writes; `None` otherwise (in memory, or another journal mode, where a
+/// reader would block the writer or see another database).
+fn reader_file(conn: &Connection) -> Result<Option<PathBuf>, AuditError> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    Ok(mode.eq_ignore_ascii_case("wal").then_some(path))
 }
 
 impl ApprovalStore for SqliteLeaseStore {
@@ -1988,6 +2088,34 @@ impl SqliteLeaseStore {
     pub fn after_next_approval_read(&self, f: impl FnOnce() + Send + 'static) {
         *self
             .after_approval_read
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Run `f` once, in the next [`span_count_mismatches`](RunState::span_count_mismatches),
+    /// inside its read and before the comparison: on a file store with no lock of this store
+    /// held, in memory with the connection's lock held. For tests.
+    #[doc(hidden)]
+    pub fn during_next_span_count_check(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .during_count_check
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Run `f` once, in the next redo of an `add_spans` whose count was found wrong, inside
+    /// the redo's transaction and on its connection: `before` the run's rows are counted, or
+    /// after. For tests.
+    #[doc(hidden)]
+    pub fn in_next_span_redo(&self, before: bool, f: impl FnOnce(&Connection) + Send + 'static) {
+        let hook = if before {
+            &self.span_redo.0
+        } else {
+            &self.span_redo.1
+        };
+        *hook
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));

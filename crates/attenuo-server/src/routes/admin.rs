@@ -1246,20 +1246,24 @@ fn seq_range(from: Option<u64>, to: Option<u64>) -> Result<(u64, u64), ApiError>
 /// count differs from their span index.
 #[derive(Debug, serde::Serialize)]
 pub struct VerifyAnswer {
-    /// The chain, checkpoint and anchor report. Its `ok` is also false when
-    /// `span_count_mismatches` is not empty.
+    /// The chain, checkpoint and anchor report. Its `ok` says whether the audit chain
+    /// verifies, and nothing else: a wrong span count does not change it.
     #[serde(flatten)]
     pub report: SignedVerifyReport,
+    /// Whether every run's recorded span count equals the rows of its span index
+    /// (`span_count_mismatches` is empty).
+    pub span_counts_ok: bool,
     /// Every run whose recorded span count (`run_span_counts`) differs from the rows of its
-    /// span index, ordered by run; empty when they all agree. A restart recounts them.
+    /// span index, ordered by run; empty when they all agree. The next start of the server
+    /// recounts them.
     pub span_count_mismatches: Vec<attenuo_audit::SpanCountMismatch>,
 }
 
 /// `GET /admin/audit/verify`: walk the whole chain and verify every stored checkpoint
 /// signature against the JWKS keys. Besides `entries`, `ok` and `first_bad_seq` the report has
-/// `checkpoints`, `last_signed_seq`, `unsigned_tail` and `bad_checkpoints`, and
-/// `span_count_mismatches`: the runs whose span count disagrees with their span index, which
-/// also make `ok` false.
+/// `checkpoints`, `last_signed_seq`, `unsigned_tail` and `bad_checkpoints`, and, apart from
+/// the chain, `span_counts_ok` and `span_count_mismatches`: the runs whose span count
+/// disagrees with their span index. A wrong span count leaves `ok` as the chain has it.
 ///
 /// # Errors
 ///
@@ -1280,11 +1284,9 @@ pub async fn audit_verify(
                 report = s.audit.verify_chain_signed(&now.checkpoint_keys)?;
             }
             let span_count_mismatches = s.leases.span_count_mismatches()?;
-            if !span_count_mismatches.is_empty() {
-                report.ok = false;
-            }
             Ok::<_, attenuo_audit::AuditError>(VerifyAnswer {
                 report,
+                span_counts_ok: span_count_mismatches.is_empty(),
                 span_count_mismatches,
             })
         })

@@ -1,5 +1,6 @@
 // Verify panel (#/verify): the head of the log, stored checkpoints, a full chain verification
-// and, as a separate deliberate action, signing a checkpoint of the head. With
+// (with the lease store's span counts shown apart from the chain verdict) and, as a separate
+// deliberate action, signing a checkpoint of the head. With
 // `[audit.retention] prune = "auto"`, and for the admin role only, the state of the automatic
 // prune: its settings and its last run, from the `auto` member of the prune plan.
 'use strict';
@@ -78,9 +79,14 @@ async function runVerify(btn, out, first) {
     const badAnchors = r.bad_anchors || [];
     const pruned = r.pruned_through !== null && r.pruned_through !== undefined;
     const unverified = !pruned && ((r.anchors ?? 0) > 0 || first > 1);
+    // Span counts are lease-store state, not part of the chain: their own verdict, never the
+    // chain's pill. A server from before span counts sends neither member.
+    const wrongCounts = Array.isArray(r.span_count_mismatches) ? r.span_count_mismatches : [];
+    const countsOk = r.span_counts_ok !== false && !wrongCounts.length;
     replace(out,
       h('div', { class: 'row' },
         pill(r.ok ? 'chain ok' : 'chain broken', r.ok ? 'ok' : 'bad', true),
+        countsOk ? null : pill('span counts wrong', 'bad', true),
         h('span', { class: 'small muted' }, `checked at ${new Date().toLocaleTimeString()}`)),
       kv([
         ['Entries', mono(r.entries)],
@@ -96,6 +102,9 @@ async function runVerify(btn, out, first) {
             : h('span', { class: 'muted' }, 'not pruned')],
         ['Anchors', mono(r.anchors ?? 0)],
         ['Bad anchors', badAnchors.length ? h('span', null, pill(String(badAnchors.length), 'bad')) : h('span', { class: 'muted' }, 'none')],
+        ['Span counts', countsOk
+          ? h('span', { class: 'muted' }, 'all right')
+          : h('span', null, pill(String(wrongCounts.length), 'bad'), ` run${wrongCounts.length === 1 ? '' : 's'} wrong`)],
       ]),
       bad.length
         ? table(['Checkpoint seq', 'Problem'], bad.map((b) => h('tr', null, h('td', { class: 'num' }, mono(b.seq)), h('td', { class: 'wrap' }, b.reason))), { short: true })
@@ -103,6 +112,16 @@ async function runVerify(btn, out, first) {
       badAnchors.length
         ? table(['Anchor through seq', 'Problem'], badAnchors.map((b) => h('tr', null, h('td', { class: 'num' }, mono(b.through_seq)), h('td', { class: 'wrap' }, b.reason))), { short: true })
         : null,
+      countsOk
+        ? null
+        : h('div', { class: 'stack', id: 'span-counts' },
+          h('p', { class: 'callout bad' }, 'The span count of these runs differs from the rows of their span index. This is lease-store state, not the audit chain. The server recounts them at its next start.'),
+          wrongCounts.length
+            ? table(['Run', 'Recorded', 'Rows in span index'], wrongCounts.map((m) => h('tr', null,
+              h('td', null, mono(String(m.chain_id))),
+              h('td', { class: 'num' }, m.recorded_unreadable === true ? h('span', { class: 'muted' }, 'no valid count') : mono(String(m.recorded))),
+              h('td', { class: 'num' }, mono(String(m.counted))))), { short: true })
+            : null),
       pruned
         ? h('p', { class: 'small muted' }, `Entries counts the retained entries only. The walk started at the prune anchor through seq ${r.pruned_through}, whose signature was checked; the pruned entries are in the archives.`)
         : null,

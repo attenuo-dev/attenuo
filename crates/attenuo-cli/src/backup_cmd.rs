@@ -5,8 +5,9 @@
 //! checkpoints and anchors fit its entries (checked without keys: the signatures are checked
 //! only by `audit verify`); 2 when a check refused (nothing written) or the copy did not match
 //! (deleted), and also 2 when the copy was written but its chain or its checkpoints do not
-//! fit (kept as evidence); 1 on any other error, including one after the copy was placed (the
-//! message says the copy is there).
+//! fit (kept as evidence), or when only span counts differ (the copy is usable: the server
+//! recounts them when it opens the file); 1 on any other error, including one after the copy
+//! was placed (the message says the copy is there).
 
 use std::path::Path;
 
@@ -53,10 +54,7 @@ pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome>
                             m.counted
                         );
                     }
-                    errln!(
-                        "The copy was kept as evidence; do not restore it as a good state. Run \
-                         `attenuo audit verify` against the server."
-                    );
+                    errln!("{}", advice(&report));
                 }
                 Ok(Outcome::No)
             }
@@ -89,6 +87,21 @@ pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome>
         Err(BackupError::Failed(e)) => {
             Err(anyhow::Error::new(e).context(format!("backing up {}", db.display())))
         }
+    }
+}
+
+/// What to do with a copy that is not [`consistent`](BackupReport::consistent). A span count
+/// that differs is lease-store state the server recounts from the copy's own span index when it
+/// opens the file, so a copy whose only problem it is can be restored; a chain or checkpoint
+/// problem cannot be repaired that way.
+fn advice(r: &BackupReport) -> &'static str {
+    if r.state.chain.ok && r.checkpoint_problems.is_empty() {
+        "Only span counts differ: the copy is usable. A server that opens it (a restore \
+         included) recounts them from the copy's span index, and logs an error for each run. \
+         Restart the server to recount its own file."
+    } else {
+        "The copy was kept as evidence; do not restore it as a good state. Run \
+         `attenuo audit verify` against the server."
     }
 }
 

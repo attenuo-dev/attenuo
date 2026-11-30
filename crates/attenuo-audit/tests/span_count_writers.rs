@@ -1,20 +1,24 @@
-//! Every piece of SQL in this crate's code that names `run_spans` is one this test knows, so a
-//! new writer of the span index cannot forget the run's span count (`run_span_counts`,
-//! `src/sqlite/span_counts.rs`). Each writer writes the count in the same transaction; the
-//! tests of `tests/span_counts.rs` fail when one of the known writers stops doing so.
+//! Every piece of SQL in the workspace's code that names `run_spans` is one this test knows,
+//! so a new writer of the span index cannot forget the run's span count (`run_span_counts`,
+//! `attenuo-audit/src/sqlite/span_counts.rs`). Each writer writes the count in the same
+//! transaction; the tests of `tests/span_counts.rs` fail when one of the known writers stops
+//! doing so.
 //!
-//! The sources under `src` are read as text and every string literal (plain, raw and byte) is
-//! taken out, with comments and char literals skipped, so that a quote in a comment or a
-//! `'"'` cannot hide or fake one. Test code is left out: a module file declared under
-//! `#[cfg(test)]` and an inline `#[cfg(test)] mod ... { ... }`. Each literal in which the word
-//! `run_spans` appears must contain the snippet of exactly one entry of [`KNOWN`], in that
-//! file, and each entry must be found exactly once. A literal that is new fails: if it writes
+//! The sources under every `crates/*/src` are read as text and every string literal (plain,
+//! raw and byte) is taken out, with comments and char literals skipped, so that a quote in a
+//! comment or a `'"'` cannot hide or fake one. Test code is left out: a module file declared
+//! under `#[cfg(test)]` and an inline `#[cfg(test)] mod ... { ... }`. Each literal in which
+//! the word `run_spans` appears, in any case (SQL names are not case-sensitive), must contain
+//! the snippet of exactly one entry of [`KNOWN`], in that file, and each entry must be found
+//! exactly once. A literal that is new fails: if it writes
 //! the index (`INSERT`, `DELETE`, `UPDATE`, `REPLACE`, or a table name for SQL built at run
 //! time), write the count with it, add a test of that writer to `tests/span_counts.rs`, and
 //! add it here as a writer; if it only reads, add it as a read.
 //!
-//! What it cannot see: SQL that names the table without the word `run_spans` in a literal
-//! (built from pieces, or a loop over every table), and code outside this crate.
+//! What it cannot see: SQL that names the table without the word `run_spans` whole in one
+//! literal: a name built from pieces with `format!` or `concat!` (`concat!("run_", "spans")`),
+//! read from the database (a loop over `sqlite_master`), or taken from outside the code. And
+//! code outside `crates/*/src`: tests, benches, examples, the fuzz crate and scripts.
 
 use std::path::{Path, PathBuf};
 
@@ -26,85 +30,85 @@ enum Kind {
     Other,
 }
 
-/// `(file under src, snippet, kind, the writer or what it is)`.
+/// `(file under crates, snippet, kind, the writer or what it is)`.
 const KNOWN: &[(&str, &str, Kind, &str)] = &[
     // The writers.
     (
-        "sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
         "DELETE FROM run_spans WHERE chain_id = ?1 AND seq = ?2",
         Kind::Writer,
         "add_spans (span_counts::DELETE_RESULT)",
     ),
     (
-        "sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
         "INSERT OR IGNORE INTO run_spans (chain_id, hash, seq)",
         Kind::Writer,
         "add_spans (span_counts::INSERT_SPAN)",
     ),
     (
-        "sqlite/leases.rs",
+        "attenuo-audit/src/sqlite/leases.rs",
         "DELETE FROM run_spans WHERE chain_id IN (",
         Kind::Writer,
         "revoke_subtree",
     ),
     (
-        "sqlite/leases.rs",
+        "attenuo-audit/src/sqlite/leases.rs",
         "run_spans",
         Kind::Writer,
         "the registry prune's delete (a table name in its list)",
     ),
     // Reads.
     (
-        "sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
         "SELECT EXISTS (SELECT 1 FROM run_spans WHERE chain_id = ?1)",
         Kind::Other,
         "span_counts::HAS_ROWS",
     ),
     (
-        "sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
         "SELECT COUNT(*) FROM run_spans WHERE chain_id = ?1",
         Kind::Other,
         "span_counts::RECOUNT",
     ),
     (
-        "sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
         "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq ORDER BY seq",
         Kind::Other,
         "span_counts::OLDEST_RESULTS",
     ),
     (
-        "sqlite/span_counts.rs",
-        "SELECT chain_id, COUNT(*) AS counted, 0 AS recorded FROM run_spans GROUP BY chain_id",
+        "attenuo-audit/src/sqlite/span_counts.rs",
+        "SELECT chain_id, COUNT(*) AS counted, 0 AS recorded, 0 AS bad FROM run_spans",
         Kind::Other,
         "span_counts::MISMATCHES",
     ),
     (
-        "sqlite/span_counts.rs",
-        "SELECT (SELECT COUNT(*) FROM run_spans) =",
-        Kind::Other,
-        "span_counts::sums_agree",
-    ),
-    (
-        "sqlite/leases.rs",
+        "attenuo-audit/src/sqlite/leases.rs",
         "SELECT seq FROM run_spans WHERE chain_id = ?1 AND hash = ?2",
         Kind::Other,
         "find_spans",
     ),
     // The schema.
     (
-        "sqlite/schema.rs",
+        "attenuo-audit/src/sqlite/schema.rs",
         "CREATE TABLE IF NOT EXISTS run_spans (",
         Kind::Other,
         "LEASE_SCHEMA",
     ),
     (
-        "sqlite/migrations.rs",
+        "attenuo-audit/src/sqlite/migrations.rs",
         "CREATE TABLE run_span_counts (",
         Kind::Other,
-        "migration 10 (fills the counts; the no-update trigger)",
+        "migration 10's table, filled from the index (SPAN_COUNT_TABLE)",
     ),
     (
-        "sqlite/migrations.rs",
+        "attenuo-audit/src/sqlite/migrations.rs",
+        "CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans",
+        Kind::Other,
+        "migration 10's trigger (SPAN_COUNT_TRIGGER)",
+    ),
+    (
+        "attenuo-audit/src/sqlite/migrations.rs",
         "`run_span_counts`: how many span-index rows each run holds",
         Kind::Other,
         "migration 10's description",
@@ -302,9 +306,10 @@ fn test_code(code: &[u8]) -> (Vec<(usize, usize)>, Vec<String>) {
 }
 
 fn mentions_table(s: &str) -> bool {
-    let b = s.as_bytes();
+    let lower = s.to_ascii_lowercase();
+    let b = lower.as_bytes();
     let word = "run_spans";
-    s.match_indices(word).any(|(at, _)| {
+    lower.match_indices(word).any(|(at, _)| {
         let before = at == 0 || !ident_byte(b[at - 1]);
         let after = b.get(at + word.len()).is_none_or(|&c| !ident_byte(c));
         before && after
@@ -419,12 +424,39 @@ fn sources(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Every `crates/*/src` of the workspace, as `(path under crates, text)`.
+fn workspace_sources() -> Vec<(String, String)> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate sits in crates/")
+        .to_path_buf();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&crates)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("src"))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    let mut files = Vec::new();
+    for dir in dirs {
+        sources(&dir, &crates, &mut files);
+    }
+    files
+}
+
 #[test]
 fn every_sql_that_names_run_spans_is_known() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    sources(&root, &root, &mut files);
-    assert!(files.len() > 20, "found only {} sources", files.len());
+    let files = workspace_sources();
+    assert!(files.len() > 100, "found only {} sources", files.len());
+    for krate in [
+        "attenuo-audit/src/",
+        "attenuo-server/src/",
+        "attenuo-cli/src/",
+    ] {
+        assert!(
+            files.iter().any(|(name, _)| name.starts_with(krate)),
+            "no source under {krate}"
+        );
+    }
     let found = mentions(&files).unwrap();
     let problems = check(&found, KNOWN);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -496,12 +528,12 @@ const B: &str = "UPDATE run_spans SET seq = 2";
             "const T: &str = \"DELETE FROM run_spans\";".to_string(),
         ),
         (
-            "sqlite/leases.rs".to_string(),
+            "attenuo-audit/src/sqlite/leases.rs".to_string(),
             "const L: &str = \"DELETE FROM run_spans\";".to_string(),
         ),
     ];
     let found: Vec<String> = mentions(&files).unwrap().into_iter().map(|f| f.0).collect();
-    assert_eq!(found, ["sqlite/leases.rs"]);
+    assert_eq!(found, ["attenuo-audit/src/sqlite/leases.rs"]);
 }
 
 #[test]
@@ -544,6 +576,70 @@ fn a_new_writer_and_a_stale_entry_fail() {
     // A bare table name matches only itself.
     assert!(literal_matches("run_spans", "run_spans"));
     assert!(!literal_matches("DELETE FROM run_spans", "run_spans"));
+}
+
+#[test]
+fn the_name_is_found_in_any_case() {
+    let text = r#"
+const A: &str = "DELETE FROM RUN_SPANS WHERE 1";
+const B: &str = "delete from Run_Spans";
+const C: &str = "INSERT INTO \"run_SPANS\" VALUES (1)";
+const D: &str = "RUN_SPAN_COUNTS and RUN_SPANS_NO_UPDATE are other names";
+"#;
+    let found: Vec<String> = one("x.rs", text).into_iter().map(|f| f.2).collect();
+    assert_eq!(
+        found,
+        [
+            "DELETE FROM RUN_SPANS WHERE 1",
+            "delete from Run_Spans",
+            r#"INSERT INTO \"run_SPANS\" VALUES (1)"#,
+        ]
+    );
+    // A known writer written in upper case is not the known one.
+    let known = &[(
+        "a.rs",
+        "DELETE FROM run_spans WHERE chain_id = ?1",
+        Kind::Writer,
+        "w",
+    )];
+    let upper = one(
+        "a.rs",
+        "const A: &str = \"DELETE FROM RUN_SPANS WHERE chain_id = ?1\";",
+    );
+    let p = check(&upper, known);
+    assert!(p.iter().any(|p| p.contains("not known")), "{p:?}");
+}
+
+#[test]
+fn a_writer_in_another_crate_fails() {
+    // Paths as the workspace scan names them: under `crates/`.
+    let files = vec![
+        (
+            "attenuo-audit/src/sqlite/leases.rs".to_string(),
+            "const L: &str = \"DELETE FROM run_spans WHERE chain_id = ?1\";".to_string(),
+        ),
+        (
+            "attenuo-server/src/routes/admin.rs".to_string(),
+            "fn f(c: &Connection) { c.execute(\"DELETE FROM run_spans\", []); }".to_string(),
+        ),
+    ];
+    let found = mentions(&files).unwrap();
+    let known = &[(
+        "attenuo-audit/src/sqlite/leases.rs",
+        "DELETE FROM run_spans WHERE chain_id = ?1",
+        Kind::Writer,
+        "w",
+    )];
+    let p = check(&found, known);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].starts_with("attenuo-server/src/routes/admin.rs:1") && p[0].contains("not known"),
+        "{p:?}"
+    );
+    // The real scan reads other crates: a file of attenuo-server is in it.
+    assert!(workspace_sources()
+        .iter()
+        .any(|(name, _)| name == "attenuo-server/src/routes/admin.rs"));
 }
 
 #[test]

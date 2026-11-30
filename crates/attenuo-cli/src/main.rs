@@ -709,7 +709,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
         }
         Command::Audit(AuditCmd::Verify { .. }) => {
             let resp = client?.admin_get("/admin/audit/verify").await?;
-            let ok = resp["ok"] == true;
+            let ok = verify_passed(&resp);
             if json {
                 print_json(&resp)?;
             } else {
@@ -1548,6 +1548,13 @@ fn tools_text(resp: &Value) -> PrintedText {
     out
 }
 
+/// Whether `audit verify` exits 0: the chain verifies (`ok`) and every span count is right
+/// (`span_counts_ok`). They are two verdicts, and either one failing fails the command. A
+/// server from before span counts sends no `span_counts_ok`.
+fn verify_passed(resp: &Value) -> bool {
+    resp["ok"] == true && resp["span_counts_ok"] != false
+}
+
 /// Human-readable lines for a `/admin/audit/verify` report: the chain verdict, then the
 /// checkpoint status (how many, the last signed seq, how many entries are not yet covered, and
 /// any checkpoint that failed).
@@ -1607,21 +1614,29 @@ fn verify_lines(resp: &Value) -> Vec<String> {
             bad["reason"].as_str().unwrap_or("unknown")
         ));
     }
-    // A server from before span counts sends no such member.
+    // Not part of the chain verdict above: a span count is lease-store state. A server from
+    // before span counts sends neither member.
     let wrong = resp["span_count_mismatches"].as_array();
     for m in wrong.into_iter().flatten().take(20) {
+        let recorded = if m["recorded_unreadable"] == true {
+            "no valid count".to_string()
+        } else {
+            format!("{} recorded", m["recorded"])
+        };
         out.push(format!(
-            "span count of run {} WRONG: {} recorded, {} rows in its span index",
+            "span count of run {} WRONG: {recorded}, {} rows in its span index",
             render::escape_controls(m["chain_id"].as_str().unwrap_or("-")),
-            m["recorded"],
             m["counted"]
         ));
     }
     match wrong.map_or(0, Vec::len) {
+        0 if resp["span_counts_ok"] == false => out.push(
+            "span counts: WRONG (the server named no run; --json shows its answer)".to_string(),
+        ),
         0 => {}
         n => out.push(format!(
-            "span counts: {n} runs differ from their span index (restart the server to recount \
-             them; --json lists all)"
+            "span counts: WRONG for {n} runs, which differ from their span index (the audit \
+             chain is not affected; the next server start recounts them; --json lists all)"
         )),
     }
     out
@@ -2390,9 +2405,9 @@ mod tests {
 
     #[test]
     fn verify_output_names_runs_whose_span_count_differs() {
-        let bad = json!({"entries": 4, "ok": false, "first_bad_seq": null, "checkpoints": 0,
+        let bad = json!({"entries": 4, "ok": true, "first_bad_seq": null, "checkpoints": 0,
                          "last_signed_seq": null, "unsigned_tail": 4, "bad_checkpoints": [],
-                         "span_count_mismatches": [
+                         "span_counts_ok": false, "span_count_mismatches": [
                              {"chain_id": "run-a", "counted": 7, "recorded": 9},
                              {"chain_id": "run-b", "counted": 3, "recorded": 0}]});
         let lines = verify_lines(&bad);
@@ -2405,14 +2420,35 @@ mod tests {
             "span count of run run-b WRONG: 0 recorded, 3 rows in its span index"
         );
         assert!(
-            lines[4].starts_with("span counts: 2 runs differ"),
+            lines[4].starts_with("span counts: WRONG for 2 runs"),
             "{lines:?}"
+        );
+        assert!(lines[4].contains("next server start recounts"), "{lines:?}");
+        // The chain line still reads as a chain that verifies: the two failures differ.
+        assert_eq!(lines[0], "audit chain OK: 4 entries verified");
+        let unreadable = json!({"entries": 1, "ok": true, "first_bad_seq": null,
+                         "checkpoints": 0, "last_signed_seq": null, "unsigned_tail": 1,
+                         "bad_checkpoints": [], "span_counts_ok": false,
+                         "span_count_mismatches": [
+                             {"chain_id": "run-c", "counted": 2, "recorded": 0,
+                              "recorded_unreadable": true}]});
+        assert_eq!(
+            verify_lines(&unreadable)[2],
+            "span count of run run-c WRONG: no valid count, 2 rows in its span index"
         );
         // An empty list, and a server that sends none, add nothing.
         let ok = json!({"entries": 1, "ok": true, "first_bad_seq": null, "checkpoints": 0,
                         "last_signed_seq": null, "unsigned_tail": 1, "bad_checkpoints": [],
                         "span_count_mismatches": []});
         assert_eq!(verify_lines(&ok).len(), 2);
+        // Either verdict failing fails the command; a server that sends no
+        // `span_counts_ok` is judged on the chain alone.
+        assert!(!verify_passed(&bad));
+        assert!(verify_passed(&ok));
+        assert!(!verify_passed(
+            &json!({"ok": false, "span_counts_ok": true})
+        ));
+        assert!(verify_passed(&json!({"ok": true, "span_counts_ok": true})));
     }
 
     #[test]

@@ -1041,3 +1041,65 @@ async fn every_approval_is_reachable_past_500() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_cursor");
 }
+
+/// `GET /admin/audit/verify` keeps two verdicts apart: `ok` is the chain's, and a wrong span
+/// count (here a count row for a run with no index rows) sets only `span_counts_ok` false and
+/// is listed in `span_count_mismatches`. A route that stopped asking the lease store, or that
+/// let a count flip `ok`, fails here.
+#[tokio::test]
+async fn verify_reports_wrong_span_counts_apart_from_the_chain() {
+    let h = Harness::with_fixture().await;
+    let (status, body) = h.get("/admin/audit/verify", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["span_counts_ok"], true, "{body}");
+    assert_eq!(
+        body["span_count_mismatches"],
+        serde_json::json!([]),
+        "{body}"
+    );
+
+    h.state
+        .leases
+        .with_connection(|c| {
+            c.execute("INSERT INTO run_span_counts VALUES ('run-ghost', 5)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) = h.get("/admin/audit/verify", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "the chain still verifies: {body}");
+    assert_eq!(body["first_bad_seq"], Value::Null, "{body}");
+    assert_eq!(body["entries"], 12, "{body}");
+    assert_eq!(body["span_counts_ok"], false, "{body}");
+    assert_eq!(
+        body["span_count_mismatches"],
+        serde_json::json!([{"chain_id": "run-ghost", "counted": 0, "recorded": 5,
+                            "recorded_unreadable": false}]),
+        "{body}"
+    );
+
+    // A broken chain with right counts: `ok` false, `span_counts_ok` true.
+    h.state
+        .leases
+        .with_connection(|c| {
+            c.execute("DELETE FROM run_span_counts", [])?;
+            Ok(())
+        })
+        .unwrap();
+    h.state
+        .audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit SET record_json = replace(record_json, 'tool', 'TOOL') \
+                 WHERE seq = 3",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, body) = h.get("/admin/audit/verify", &[]).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(body["first_bad_seq"].is_u64(), "{body}");
+    assert_eq!(body["span_counts_ok"], true, "{body}");
+}

@@ -408,18 +408,41 @@ fn v9_audit_export_cursors(conn: &Connection) -> Result<(), AuditError> {
 /// index row (no code updates one; a changed `chain_id` would move a row between counts); it
 /// fires on `UPDATE` only, so inserts and deletes cost what they did. No other row changes.
 fn v10_run_span_counts(conn: &Connection) -> Result<(), AuditError> {
-    conn.execute_batch(SPAN_COUNT_SCHEMA)?;
+    conn.execute_batch(SPAN_COUNT_TABLE)?;
+    conn.execute_batch(SPAN_COUNT_TRIGGER)?;
     Ok(())
 }
 
-/// The DDL of migration 10.
-const SPAN_COUNT_SCHEMA: &str = "
+/// Migration 10's objects created again on a current file that lost them (a table dropped by
+/// hand), inside the caller's transaction: the table filled from the index, and the trigger.
+/// The store does this at open ([`super::span_counts::repair_at_open`]).
+pub(super) fn restore_span_counts(
+    conn: &Connection,
+    table: bool,
+    trigger: bool,
+) -> Result<(), AuditError> {
+    if table {
+        conn.execute_batch(SPAN_COUNT_TABLE)?;
+    }
+    if trigger {
+        conn.execute_batch(SPAN_COUNT_TRIGGER)?;
+    }
+    Ok(())
+}
+
+/// The table of migration 10, filled from the index. The check refuses a count that is not a
+/// positive integer: the table is not `STRICT`, so `INTEGER` alone would keep `'abc'` or 99.5.
+const SPAN_COUNT_TABLE: &str = "
 CREATE TABLE run_span_counts (
     chain_id TEXT    PRIMARY KEY,
-    spans    INTEGER NOT NULL CHECK (spans > 0)
+    spans    INTEGER NOT NULL CHECK (typeof(spans) = 'integer' AND spans > 0)
 ) WITHOUT ROWID;
 INSERT INTO run_span_counts (chain_id, spans)
     SELECT chain_id, COUNT(*) FROM run_spans GROUP BY chain_id;
+";
+
+/// The trigger of migration 10.
+const SPAN_COUNT_TRIGGER: &str = "
 CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans BEGIN
     SELECT RAISE(ABORT, 'run_spans rows are never updated (run_span_counts counts them)');
 END;
