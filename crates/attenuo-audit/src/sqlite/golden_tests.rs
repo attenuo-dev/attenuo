@@ -4,9 +4,11 @@
 //! every step, the `synchronous` level of the commit of every batch, checkpoint of the head
 //! and prune (a refused or repeated prune commits nothing; the steps that delete the pruned
 //! rows are not probed), every hook call and every call of the signer (with the budget it was
-//! asked under) are compared with the values recorded on the code from before the chain
-//! engine (`chain_engine.rs`) was split out, so that the move is shown to change no byte and
-//! no step. `golden_edge_tests.rs` covers the edges this run does not reach.
+//! asked under) are compared with recorded values, so that a change to any byte or step shows.
+//! They were recorded on the code from before the chain engine (`chain_engine.rs`) was split
+//! out, and again when the checkpoints moved out of the append's transaction (ADR-0037
+//! section 6; see [`GOLDEN_EVENTS`] for what changed). `golden_edge_tests.rs` covers the
+//! edges this run does not reach.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -231,7 +233,8 @@ fn golden_run() -> (String, String) {
                 an.through_seq, an.prune_seq
             ))
         })
-        .with_probe(events.clone());
+        .with_probe(events.clone())
+        .with_inline_signer();
     let set = |m: Mode| *signer.mode.lock().unwrap() = m;
     let note = |what: &str, out: String| {
         events.lock().unwrap().push(format!("{what}: {out}"));
@@ -259,41 +262,51 @@ fn golden_run() -> (String, String) {
         false,
         &[false; 3],
     );
-    // The signer is down at the boundary 8: a batch with one ordinary record fails whole and
-    // is retried record by record; the revocation gets through in the slack.
+    // The signer is down from the boundary 8 on. The ordinary bound is 4 + 4 + 4 = 12
+    // unsigned entries past the checkpoint at 4: seq 8 to 11 are written, and the pass after
+    // their commit fails.
     set(Mode::Down);
     batch(
-        "mixed at 8",
-        vec![record(8), revocation(9)],
+        "eight to eleven",
+        vec![record(8), record(9), record(10), record(11)],
+        false,
+        &[false; 4],
+    );
+    // At the ordinary bound: a batch with one ordinary record waits once for the signer
+    // (down) and is retried record by record; the revocation gets through in the slack.
+    batch(
+        "mixed at 12",
+        vec![record(12), revocation(13)],
         false,
         &[false, true],
     );
     batch(
-        "slack 9 to 11",
-        vec![revocation(10), revocation(11), revocation(12)],
+        "slack 13 to 15",
+        vec![revocation(14), revocation(15), revocation(16)],
         false,
         &[true; 3],
     );
-    batch("slack spent", vec![revocation(13)], false, &[true]);
+    batch("slack spent", vec![revocation(17)], false, &[true]);
     batch(
         "not eligible",
-        vec![own(14, RecordKind::Admin, "admin.policies.reload")],
+        vec![own(18, RecordKind::Admin, "admin.policies.reload")],
         false,
         &[true],
     );
-    batch("synced, down", vec![record(15)], true, &[false]);
+    batch("synced, down", vec![record(19)], true, &[false]);
     let cp = log.checkpoint_signed(NOW);
     note("checkpoint, down", format!("{:?}", cp.map(|c| c.seq)));
-    // Back: the next batch checkpoints the head it reaches.
+    // Back: the next batch at the bound waits for the signer, which checkpoints the head
+    // (the boundaries 8 and 12 were missed), and is written.
     set(Mode::Good);
-    batch("back at 12", vec![record(16)], false, &[false]);
+    batch("back at 16", vec![record(20)], false, &[false]);
     batch(
-        "13 to 17",
-        (17..22).map(record).collect(),
+        "17 to 21",
+        (21..26).map(record).collect(),
         false,
         &[false; 5],
     );
-    batch("synced 18", vec![record(22)], true, &[false]);
+    batch("synced 22", vec![record(26)], true, &[false]);
     let cp = log.checkpoint_signed(NOW);
     note("checkpoint head", format!("{:?}", cp.map(|c| c.seq)));
     let cp = log.checkpoint_if_new(NOW);
@@ -363,7 +376,7 @@ fn golden_run() -> (String, String) {
     prune("signer down", 4, Some("aa"), &limits());
     set(Mode::Good);
     prune("first prune", 4, Some("aa"), &limits());
-    prune("in progress", 12, Some("bb"), &limits());
+    prune("in progress", 16, Some("bb"), &limits());
     loop {
         let step = log.prune_step(3).unwrap();
         note("step", format!("{step:?}"));
@@ -376,96 +389,125 @@ fn golden_run() -> (String, String) {
     prune("already pruned", 3, Some("aa"), &limits());
     batch(
         "after the prune",
-        vec![record(23), record(24)],
+        vec![record(27), record(28)],
         false,
         &[false; 2],
     );
-    // A prune whose head has no checkpoint signs three times in one budget.
-    prune("second prune", 12, None, &limits());
-    batch("last", vec![record(25)], false, &[false]);
+    // A prune whose head has no checkpoint signs twice before its transaction, each within
+    // its own budget; the signer signs the "after" checkpoint after the commit.
+    prune("second prune", 16, None, &limits());
+    batch("last", vec![record(29)], false, &[false]);
 
     let events = events.lock().unwrap().join("\n");
     (events, rows(&log))
 }
 
-/// Recorded on the code from before the chain engine was split out.
+/// Recorded on the code from before the chain engine was split out, and recorded again when
+/// the checkpoints moved out of the append's transaction (ADR-0037 section 6), with the run
+/// changed to reach the same rules under the new bounds. What changed, by kind of line:
+///
+/// - `commit N synchronous=1` for a batch that crosses a boundary (it was `=2`): the batch
+///   commits at the store's level; the signer's `checkpoint N synchronous=2` follows, before
+///   the hook, and syncs the batch's entries with it (SR-50).
+/// - `sign ...` after the commit it signs for, not before it; each signature has its own
+///   budget, so the `budget` indices count signatures.
+/// - The answers at the bound: an ordinary record is refused at 12 unsigned entries past
+///   the checkpoint at 4 (it was the boundary 8), a slack record at 16 (it was 11).
+/// - A prune signs its "before" checkpoint and its anchor before `prune N`, and the signer
+///   signs the "after" checkpoint after it (`sign`, `checkpoint P synchronous=2`, its hook).
+///
+/// The bytes of a checkpoint signed at a boundary did not change: `sign cdddb507ff967f97`
+/// (the boundary 4) and `sign 82d16b627180fe7d` (the boundary 8, signer down) sign the same
+/// messages as before, and the anchor and the checkpoints of a prune sign the prune's time.
 const GOLDEN_EVENTS: &[&str] = &[
     "commit 3 synchronous=1",
     "three: ok 1, ok 2, ok 3",
+    "commit 4 synchronous=1",
     "sign cdddb507ff967f97 budget 0 good",
-    "commit 4 synchronous=2",
+    "checkpoint 4 synchronous=2",
     "hook checkpoint 4 at 2026-10-23T12:00:04Z",
     "boundary 4: ok 4",
     "commit 7 synchronous=1",
     "five to seven: ok 5, ok 6, ok 7",
+    "commit 11 synchronous=1",
     "sign 82d16b627180fe7d budget 1 down",
-    "sign 82d16b627180fe7d budget 2 down",
-    "sign 2d60b547f5364aa8 budget 3 down",
-    "commit 8 synchronous=2",
-    "mixed at 8: err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 8",
-    "sign f66d69427efd2efa budget 4 down",
-    "commit 11 synchronous=2",
-    "slack 9 to 11: ok 9, ok 10, ok 11",
-    "sign 0c71390f399d77a6 budget 5 down",
+    "eight to eleven: ok 8, ok 9, ok 10, ok 11",
+    "sign 526b1447cc1d2f9d budget 2 down",
+    "commit 12 synchronous=1",
+    "sign 91c775f7d3fb3943 budget 3 down",
+    "mixed at 12: err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 12",
+    "commit 15 synchronous=1",
+    "sign 434f8543655750a3 budget 4 down",
+    "slack 13 to 15: ok 13, ok 14, ok 15",
+    "sign 434f8543655750a3 budget 5 down",
     "slack spent: err checkpoint not signed: golden signer: the backend is unavailable: switched off",
-    "sign 0f98d64180383bab budget 6 down",
+    "sign 434f8543655750a3 budget 6 down",
     "not eligible: err checkpoint not signed: golden signer: the backend is unavailable: switched off",
-    "sign 8bbeb9e1afbaa093 budget 7 down",
+    "sign 434f8543655750a3 budget 7 down",
     "synced, down: err checkpoint not signed: golden signer: the backend is unavailable: switched off",
-    "sign 1f11cf2c5c23d10d budget 8 down",
+    "sign 434f8543655750a3 budget 8 down",
     "checkpoint, down: Err(Signer(SignerError { backend: \"golden\", kind: Unavailable, detail: \"switched off\" }))",
-    "sign f6b7fb6bcb7e558e budget 9 good",
-    "commit 12 synchronous=2",
-    "hook checkpoint 12 at 2026-10-23T12:00:16Z",
-    "back at 12: ok 12",
-    "sign 295b73e7960bbeb0 budget 10 good",
-    "commit 17 synchronous=2",
+    "sign 434f8543655750a3 budget 9 good",
+    "checkpoint 15 synchronous=2",
+    "hook checkpoint 15 at 2026-10-23T12:00:16Z",
+    "commit 16 synchronous=1",
+    "sign ce1a815d82b9df7f budget 10 good",
+    "checkpoint 16 synchronous=2",
     "hook checkpoint 16 at 2026-10-23T12:00:20Z",
-    "13 to 17: ok 13, ok 14, ok 15, ok 16, ok 17",
-    "commit 18 synchronous=2",
-    "synced 18: ok 18",
-    "sign 14d0d64f9fa01a16 budget 11 good",
-    "checkpoint 18 synchronous=2",
-    "hook checkpoint 18 at 2026-10-24T00:00:00Z",
-    "checkpoint head: Ok(18)",
+    "back at 16: ok 16",
+    "commit 21 synchronous=1",
+    "sign 0535839f11f76e9b budget 11 good",
+    "checkpoint 20 synchronous=2",
+    "hook checkpoint 20 at 2026-10-23T12:00:24Z",
+    "17 to 21: ok 17, ok 18, ok 19, ok 20, ok 21",
+    "commit 22 synchronous=2",
+    "synced 22: ok 22",
+    "sign 1201d0d9c39bf2ae budget 12 good",
+    "checkpoint 22 synchronous=2",
+    "hook checkpoint 22 at 2026-10-24T00:00:00Z",
+    "checkpoint head: Ok(22)",
     "checkpoint if new: Ok(None)",
     "not at a checkpoint: err prune refused (prune_not_at_checkpoint): seq 5 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint",
     "too recent: err prune refused (prune_too_recent): the entry at seq 4 was written at 2026-10-23T12:00:04Z, less than [audit.retention] min_age_seconds (315360000) ago",
     "sink behind: err prune refused (sink_behind): [audit.sink] has not delivered a checkpoint at or after seq 4 (delivered through 3); try again once it has",
     "archive mismatch: Err(PruneRefused { guard: ArchiveMismatch, detail: \"the archive starts at seq 2, but the log starts at seq 1: the entries before seq 2 would be pruned without being archived\" })",
+    "sign 3222946327e3a67d budget 13 good",
     "fails at step 3: err audit storage error: prune step 3 failed on purpose",
-    "sign d81816178c439f8e budget 12 down",
+    "sign 3222946327e3a67d budget 14 down",
     "signer down: err checkpoint not signed: golden signer: the backend is unavailable: switched off",
-    "sign d81816178c439f8e budget 13 good",
-    "sign e5698c30a5d78f09 budget 13 good",
+    "sign 3222946327e3a67d budget 15 good",
     "prune 4 synchronous=2",
-    "hook anchor 4 prune 19",
-    "hook checkpoint 19 at 2026-10-24T00:00:00Z",
-    "first prune: anchor 4 prune 19 before Some(18) after Some(19) already false",
+    "hook anchor 4 prune 23",
+    "sign faa70b1a199d5062 budget 16 good",
+    "checkpoint 23 synchronous=2",
+    "hook checkpoint 23 at 2026-10-24T00:00:00Z",
+    "first prune: anchor 4 prune 23 before Some(22) after Some(23) already false",
     "in progress: err prune refused (prune_in_progress): the prune through seq 4 is still deleting its rows; try again once it is done",
     "step: PruneStep { through_seq: Some(4), deleted: 3, done: false }",
     "step: PruneStep { through_seq: Some(4), deleted: 1, done: true }",
-    "repeat: anchor 4 prune 19 before Some(18) after Some(19) already true",
+    "repeat: anchor 4 prune 23 before Some(22) after Some(23) already true",
     "conflict: err prune refused (prune_conflict): the log was already pruned through seq 4 with another archive_sha256",
     "already pruned: err prune refused (audit_pruned): the log is already pruned through seq 4; its first retained seq is 5",
-    "sign bcb24f32024b95bb budget 14 good",
-    "commit 21 synchronous=2",
-    "hook checkpoint 20 at 2026-10-23T12:00:23Z",
-    "after the prune: ok 20, ok 21",
-    "sign 0c39ec681a0b90bb budget 15 good",
-    "sign c627008f85c84982 budget 15 good",
-    "sign 496cdafbb07fbfa0 budget 15 good",
-    "prune 12 synchronous=2",
-    "hook checkpoint 21 at 2026-10-24T00:00:00Z",
-    "hook anchor 12 prune 22",
-    "hook checkpoint 22 at 2026-10-24T00:00:00Z",
-    "second prune: anchor 12 prune 22 before Some(21) after Some(22) already false",
-    "commit 23 synchronous=1",
-    "last: ok 23",
+    "commit 25 synchronous=1",
+    "sign f5de16012a4398d4 budget 17 good",
+    "checkpoint 24 synchronous=2",
+    "hook checkpoint 24 at 2026-10-23T12:00:27Z",
+    "after the prune: ok 24, ok 25",
+    "sign 0ba1246236e24092 budget 18 good",
+    "sign 71b0a244ea408f71 budget 19 good",
+    "prune 16 synchronous=2",
+    "hook checkpoint 25 at 2026-10-24T00:00:00Z",
+    "hook anchor 16 prune 26",
+    "sign 9a53d7b1c7959ff2 budget 20 good",
+    "checkpoint 26 synchronous=2",
+    "hook checkpoint 26 at 2026-10-24T00:00:00Z",
+    "second prune: anchor 16 prune 26 before Some(25) after Some(26) already false",
+    "commit 27 synchronous=1",
+    "last: ok 27",
 ];
 
 /// SHA-256 of [`rows`] at the end of the run, recorded on the same code.
-const GOLDEN_ROWS_SHA256: &str = "61dcf26776852665d615cbdfca26f2e654d2e90e8495b603081bce5fa8a81a6e";
+const GOLDEN_ROWS_SHA256: &str = "69c9b0861b5cb7e5b48968a1c23771737123cf8795ea37f55143f04d559cdf38";
 
 #[test]
 fn the_append_and_prune_paths_write_the_golden_bytes() {

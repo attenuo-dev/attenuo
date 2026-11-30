@@ -1046,6 +1046,7 @@ fn open_storage(
                 .with_checkpoint_hook(count)
                 .with_anchor_hook(ship_anchor),
         );
+        audit.start_checkpoint_signer();
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
@@ -1082,6 +1083,9 @@ fn open_storage(
             .with_wal_checkpoints(wal_interval)
             .with_context(|| format!("starting the WAL checkpointer for {path}"))?,
     );
+    // After the builders: its first pass signs what the file owes from before (a stop between
+    // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
+    audit.start_checkpoint_signer();
     // Weak: the store's checkpoint hook holds the metrics, so a strong reference back would
     // keep the store (and its final WAL checkpoint on drop) alive forever.
     let weak = Arc::downgrade(&audit);

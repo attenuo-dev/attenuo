@@ -86,7 +86,8 @@ pub use sqlite::{
     BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
-    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,
+    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

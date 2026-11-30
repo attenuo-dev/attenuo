@@ -41,11 +41,14 @@ use crate::sqlite::{
 pub trait AuditLog: AuditSink {
     /// [`AuditSink::append_synced`] of the record of a defensive or recovery action that has
     /// already taken effect (an operator's lease revocation, keys reload, or a reload that only
-    /// removes or narrows entries, [`slack_eligible`]). When the log is at a checkpoint that
-    /// cannot be signed (the external signer is down), up to `checkpoint_slack(every)` such
-    /// records are written anyway from the missed boundary on, without the checkpoint; the
-    /// next batch that can sign checkpoints the head. Any other record, and any record past the
-    /// slack, fails as with [`AuditSink::append`]. Only the server's admin routes of those
+    /// removes or narrows entries, [`slack_eligible`]). Checkpoints are signed after the
+    /// commit, off the write lock. An ordinary record is refused once the log holds
+    /// [`ordinary_tail_limit`](crate::ordinary_tail_limit)`(every) - 1` entries past its newest
+    /// checkpoint and the signer cannot catch up within the signing budget; such a record is
+    /// still written up to [`slack_tail_limit`](crate::slack_tail_limit)`(every) - 1` entries
+    /// past it. The signer checkpoints the head as soon as it answers again. Any other record,
+    /// and any record past the slack, fails as with [`AuditSink::append`]. Only the server's
+    /// admin routes of those
     /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
     /// slack.
     ///
@@ -84,15 +87,20 @@ pub trait AuditLog: AuditSink {
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError>;
 
     /// The signed checkpoint of the current head, creating it if the head has none yet. Asking
-    /// twice without an append in between returns the same checkpoint.
+    /// twice without an append in between returns the same checkpoint. The request goes to the
+    /// checkpoint signer's thread and waits at most [`SIGNING_BUDGET`](crate::SIGNING_BUDGET)
+    /// for its pass; no write waits on it. When appends move the head meanwhile, the
+    /// checkpoint returned may be of a later head.
     ///
     /// # Errors
     ///
     /// [`AuditError::NoCheckpointSigner`] when [`SqliteAudit::with_checkpointing`] was not
-    /// called, [`AuditError::Corrupt`] when a stored checkpoint at the head's seq disagrees
+    /// called, [`AuditError::Signer`] when the signer gave no usable signature or none within
+    /// the budget, [`AuditError::Corrupt`] when a stored checkpoint at the head's seq disagrees
     /// with the log (nothing is signed over a conflict), [`AuditError::TimeFormat`] when `now`
     /// cannot be written as RFC 3339, or [`AuditError::Poisoned`] when a writer panicked holding
-    /// the log's lock, [`AuditError::Database`] when the transaction or its synced commit fails.
+    /// the log's lock, [`AuditError::Storage`] or [`AuditError::Database`] when the signed
+    /// checkpoint cannot be stored.
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError>;
 
     /// Checkpoint the head only if it has advanced past the newest checkpoint; `None` when
@@ -617,6 +625,15 @@ impl dyn AuditStore {
     /// As [`SqliteAudit::is_empty`].
     pub fn is_empty(&self) -> Result<bool, AuditError> {
         self.sqlite().is_empty()
+    }
+
+    /// Tests: [`SqliteAudit::settle_checkpoints`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteAudit::settle_checkpoints`].
+    pub fn settle_checkpoints(&self) -> Result<(), AuditError> {
+        self.sqlite().settle_checkpoints()
     }
 
     /// Tests: [`SqliteAudit::fail_prune_at_step`].

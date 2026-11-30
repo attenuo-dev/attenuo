@@ -1308,8 +1308,8 @@ mod tests {
         check(&c).unwrap();
     }
 
-    /// One signature waits at most 2.5 s in all, below the 5 s SQLite busy timeout that a
-    /// lease revocation waits behind a checkpoint for.
+    /// One signature waits at most 2.5 s in all, the audit log's signing budget, and half the
+    /// 5 s SQLite busy timeout: a prune asks two signatures while appends wait for it.
     #[test]
     fn the_longest_wait_is_bounded_below_the_busy_timeout() {
         let c = section();

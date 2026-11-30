@@ -1,17 +1,27 @@
 //! The rules of the hash chain that do not depend on the store: how a batch of records is
-//! chained, which checkpoint it owes and when it may go without one (ADR-0035), and how a
-//! prune checks its guards and writes its record, anchor and checkpoints (ADR-0015). A store
-//! runs them over its own transaction through the small traits [`ChainTx`] and [`PruneTx`];
-//! the SQLite store implements them on one `BEGIN IMMEDIATE` transaction (`sqlite/log.rs`,
-//! `sqlite/retention.rs`).
+//! chained and how far the log may run past its newest signed checkpoint (ADR-0035, as
+//! amended by ADR-0037 section 6), what the checkpoint signer owes and how a signed checkpoint
+//! is stored, and how a prune checks its guards and writes its record and anchor (ADR-0015). A
+//! store runs them over its own transactions through the small traits [`ChainTx`],
+//! [`CheckpointTx`] and [`PruneTx`]; the SQLite store implements them on `BEGIN IMMEDIATE`
+//! transactions (`sqlite/log.rs`, `sqlite/retention.rs`).
 //!
-//! The engine opens and commits nothing. The store opens the transaction, hands it to
-//! [`append_in`] or [`prune_in`], and commits what they leave in it, so the transaction scope
-//! and the durability of the commit stay the store's: the SQLite store keeps its write gate,
-//! its `synchronous=FULL` commits for signed checkpoints (SR-50) and its hooks after the
-//! commit. What the engine decides, it decides the same way for every store: the entries and
-//! their hashes, which checkpoint is signed and when, the signing budget, the slack, the order
-//! of the prune's guards and their errors.
+//! **No signature is made inside a transaction.** An append batch signs nothing: it chains and
+//! inserts the records that fit under the bound ([`append_in`]) and the store commits them.
+//! The checkpoints are signed after the commit, by the store's signer, which derives what is
+//! owed from the store alone ([`owed_in`]), signs with no lock held, and stores each signature
+//! with [`store_signed`] in a transaction of its own. A prune signs its "before" checkpoint and
+//! its anchor before its transaction ([`prune_prepare`], [`prune_sign`]) and checks every
+//! guard and every signed value again inside it ([`prune_commit`]); its "after" checkpoint is
+//! signed afterwards, by the signer, like any other.
+//!
+//! The engine opens and commits nothing. The store opens the transactions and commits what
+//! the engine leaves in them, so the transaction scope and the durability of the commit stay
+//! the store's: the SQLite store keeps its write gate, commits every signed checkpoint at
+//! `synchronous=FULL` (SR-50), and calls its hooks after that commit. What the engine decides,
+//! it decides the same way for every store: the entries and their hashes, the bound and the
+//! slack, which checkpoint is owed and with which bytes, the order of the prune's guards and
+//! their errors.
 
 use std::time::{Duration, Instant};
 
@@ -29,49 +39,87 @@ use crate::sqlite::{
 #[cfg(test)]
 pub(crate) mod memory;
 
-/// The budget one write transaction has for all the signatures it makes (ADR-0035): an append
-/// batch's checkpoint, a prune's two checkpoints and anchor, a checkpoint of the head. It
-/// starts once the transaction holds the write lock, and every signature in the transaction
-/// shares it ([`attenuo_token::DetachedSigner::within`]): when it is spent the transaction
-/// fails as a signer failure does and rolls back. Half the busy timeout the lease store waits
-/// behind the lock for, so that a revocation made while a slow external signer is asked still
-/// gets the lock. A key file signs at once and never comes near it.
+/// The longest one signature may take (a checkpoint or an anchor), and the longest an append
+/// at the bound waits for the signer (ADR-0035, as amended by ADR-0037 section 6). Every
+/// signature is asked with this budget from the moment it is asked
+/// ([`attenuo_token::DetachedSigner::within`]), and none is asked inside a transaction or
+/// under the write gate, so a slow external signer holds no lock a revocation waits for. A
+/// prune asks two signatures before its transaction, so the appends queued behind it wait for
+/// at most twice this. A key file signs at once and never comes near it.
 pub const SIGNING_BUDGET: Duration = Duration::from_millis(2500);
 
 /// The most [`checkpoint_slack`] can be.
 pub const CHECKPOINT_SLACK_MAX: u64 = 64;
 
-/// How many entries the log takes anyway from a checkpoint boundary that cannot be signed
-/// (the boundary's own entry included), for records appended with
-/// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) alone: `min(64, every)`.
-/// Fixed, not configurable. With it the log holds fewer than `every + checkpoint_slack(every)`
-/// entries past its newest signed checkpoint.
+/// `min(64, every)`: how far past the ordinary bound the log takes the records appended with
+/// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) that are
+/// [`slack_eligible`], and how far past `every` the ordinary bound is. Fixed, not
+/// configurable. See [`ordinary_tail_limit`] and [`slack_tail_limit`].
 pub fn checkpoint_slack(every: u64) -> u64 {
     every.min(CHECKPOINT_SLACK_MAX)
 }
 
-/// The tools of the records [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack)
-/// takes past a checkpoint that cannot be signed: an operator's lease revocation, keys reload,
-/// and an operators or agents reload that only removes or narrows entries. All are defensive
-/// or recovery actions that have taken effect before their record is written. Only allowed
+/// With automatic checkpoints every `every` entries (not 0), an ordinary append never leaves
+/// this many or more entries past the newest checkpoint: `every + min(64, every)`. The records
+/// that would are refused, after one wait for the signer of at most [`SIGNING_BUDGET`]. At
+/// the default `every` of 1000 an ordinary append stops at 1,063 unsigned entries.
+pub fn ordinary_tail_limit(every: u64) -> u64 {
+    every.saturating_add(checkpoint_slack(every))
+}
+
+/// With automatic checkpoints every `every` entries (not 0), the log never holds this many or
+/// more entries past its newest checkpoint: `every + 2 x min(64, every)`. Only a batch made of
+/// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
+/// only up to this. At the default `every` of 1000 that is at most 1,127 unsigned entries.
+pub fn slack_tail_limit(every: u64) -> u64 {
+    ordinary_tail_limit(every).saturating_add(checkpoint_slack(every))
+}
+
+/// The tools of the records
+/// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) takes past the
+/// ordinary bound: an operator's lease revocation, keys reload, and an operators or agents
+/// reload that only removes or narrows entries, all defensive or recovery actions that have
+/// taken effect before their record is written; and a new leader's promotion record when its
+/// configuration is the old leader's ([`PROMOTE_TOOL`], ADR-0037 section 2). Only allowed
 /// records of server `attenuo` (the server's own) of these tools and kinds, made by an
-/// operator, qualify.
-pub const SLACK_TOOLS: [&str; 4] = [
+/// operator, qualify ([`slack_eligible`]).
+pub const SLACK_TOOLS: [&str; 5] = [
     "admin.lease.revoke",
     "admin.keys.reload",
     "admin.operators.reload",
     "admin.agents.reload",
+    PROMOTE_TOOL,
 ];
+
+/// The tool of a new leader's promotion record (ADR-0037 section 2, takeover step 4). Nothing
+/// writes it yet (PR 7 will). It may use the slack only when the record says that no
+/// configuration digest differs from the old leader's ([`PROMOTE_NO_DRIFT`]).
+pub const PROMOTE_TOOL: &str = "cluster.promote";
+
+/// The `reason` of a promotion record ([`PROMOTE_TOOL`]) whose new leader found every
+/// configuration digest equal to the old leader's, so that it enforces exactly what the old
+/// one did. Only such a record may use the checkpoint slack; a promotion with a digest that
+/// differs is recorded with reason `admin_action`, is record first, and never uses the slack.
+pub const PROMOTE_NO_DRIFT: &str = "promote_no_config_drift";
+
+/// The reason of every other slack-eligible record.
+const ADMIN_ACTION: &str = "admin_action";
 
 /// The subject of `[admin] token` in the audit log; a named operator's is this, `:`, and its
 /// name. Under the reserved `urn:attenuo:` prefix, which no user can have.
 const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 
-/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo`, with
-/// reason `admin_action`, made by an operator (subject `urn:attenuo:admin` or
-/// `urn:attenuo:admin:<name>`), that is a lease revocation (kind `lease_revoke`, tool
-/// `admin.lease.revoke`) or one of the reloads of [`SLACK_TOOLS`] (kind `admin`). A check on
-/// the record itself, behind the choice of
+/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo`, made
+/// by an operator (subject `urn:attenuo:admin` or `urn:attenuo:admin:<name>`), that is
+///
+/// - a lease revocation: kind `lease_revoke`, tool `admin.lease.revoke`, reason
+///   `admin_action`;
+/// - a keys, operators or agents reload: kind `admin`, its tool in [`SLACK_TOOLS`], reason
+///   `admin_action`;
+/// - a promotion: kind `admin`, tool [`PROMOTE_TOOL`], reason [`PROMOTE_NO_DRIFT`] and no
+///   other (a promotion recorded with `admin_action` had a configuration digest that differs).
+///
+/// A check on the record itself, behind the choice of
 /// [`AuditLog::append_with_slack`](crate::AuditLog::append_with_slack) by the caller.
 pub fn slack_eligible(record: &DecisionRecord) -> bool {
     use attenuo_core::{Decision, RecordKind};
@@ -79,44 +127,22 @@ pub fn slack_eligible(record: &DecisionRecord) -> bool {
         .originating_subject
         .strip_prefix(ADMIN_SUBJECT)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
+    let tool = record.tool.as_str();
     record.server == "attenuo"
         && record.decision == Decision::Allow
-        && record.reason == "admin_action"
         && by_operator
         && match record.kind {
-            RecordKind::LeaseRevoke => record.tool == SLACK_TOOLS[0],
-            RecordKind::Admin => SLACK_TOOLS[1..].contains(&record.tool.as_str()),
+            RecordKind::LeaseRevoke => tool == SLACK_TOOLS[0] && record.reason == ADMIN_ACTION,
+            RecordKind::Admin if tool == PROMOTE_TOOL => record.reason == PROMOTE_NO_DRIFT,
+            RecordKind::Admin => SLACK_TOOLS[1..4].contains(&tool) && record.reason == ADMIN_ACTION,
             _ => false,
         }
 }
 
-/// The seq an append transaction must sign a checkpoint at, if any, when it takes the log
-/// from head `before` to head `head`, the newest checkpoint being at `last` (0 for none). A
-/// checkpoint is owed whenever a multiple of `every` in `(last, head]` has none: the last
-/// multiple the batch reaches when it reaches one, or else the new head (a boundary was
-/// missed before the batch, by slack or a change of `every`). One signature per transaction
-/// at most. `None` with `every` 0. A checkpoint at the head made between boundaries (by the
-/// timer or an admin call) covers the multiples before it, not the next one.
-pub(crate) fn checkpoint_owed(before: u64, head: u64, last: u64, every: u64) -> Option<u64> {
-    if every == 0 || head <= before {
-        return None;
-    }
-    let multiple = head - head % every;
-    if multiple <= last {
-        return None;
-    }
-    Some(if multiple > before { multiple } else { head })
-}
-
-/// The first multiple of `every` past the newest checkpoint `last`: the boundary a log whose
-/// signer fails stops at, and where its [`checkpoint_slack`] is counted from. `every` is not 0.
-pub(crate) fn first_boundary_after(last: u64, every: u64) -> u64 {
-    (last / every + 1) * every
-}
-
-/// What [`append_in`] and [`prune_in`] need of one write transaction on the chain. Every call
-/// reads or writes inside that transaction; nothing is visible to others until the store
-/// commits it, and nothing of it is kept when the store rolls it back.
+/// What [`append_in`] needs of one write transaction on the chain, and what the signer needs
+/// to store a checkpoint ([`store_checkpoint`]). Every call reads or writes inside that
+/// transaction; nothing is visible to others until the store commits it, and nothing of it is
+/// kept when the store rolls it back.
 pub(crate) trait ChainTx {
     /// `(seq, entry_hash)` of the newest entry, for chaining the next one. With no entry,
     /// the largest seq the store still names (a prune's record, or the newest checkpoint,
@@ -142,22 +168,31 @@ pub(crate) trait ChainTx {
     /// A store fault, including a seq or an entry hash that is stored already.
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError>;
 
-    /// Insert a signed checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// A store fault, including a seq that has a checkpoint already.
-    fn insert_checkpoint(&mut self, cp: &Checkpoint) -> Result<(), AuditError>;
-}
-
-/// What [`prune_in`] needs beyond [`ChainTx`].
-pub(crate) trait PruneTx: ChainTx {
-    /// The anchor of the prune through `through`, if there is one.
+    /// The checkpoint stored at `seq`, if any.
     ///
     /// # Errors
     ///
     /// A store fault.
-    fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError>;
+    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError>;
+
+    /// Insert `cp` unless a checkpoint at its seq is stored already (SQLite `INSERT OR
+    /// IGNORE`, Postgres `ON CONFLICT (seq) DO NOTHING`): `true` when this call inserted it.
+    /// [`store_checkpoint`] reads the stored row when it did not.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError>;
+}
+
+/// What the signer needs beyond [`ChainTx`]: the entries it signs and the newest anchor.
+pub(crate) trait CheckpointTx: ChainTx {
+    /// The entry at `seq`, decoded and checked against its columns, if it is stored.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or [`AuditError::Corrupt`] for a row that does not decode.
+    fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError>;
 
     /// The newest anchor (the largest `through_seq`), if any.
     ///
@@ -165,6 +200,16 @@ pub(crate) trait PruneTx: ChainTx {
     ///
     /// A store fault.
     fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError>;
+}
+
+/// What a prune needs beyond [`CheckpointTx`].
+pub(crate) trait PruneTx: CheckpointTx {
+    /// The anchor of the prune through `through`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError>;
 
     /// The oldest anchor whose prune is still [`AnchorState::Deleting`], if any.
     ///
@@ -172,13 +217,6 @@ pub(crate) trait PruneTx: ChainTx {
     ///
     /// A store fault.
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError>;
-
-    /// The checkpoint stored at `seq`, if any.
-    ///
-    /// # Errors
-    ///
-    /// A store fault.
-    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError>;
 
     /// `(entry_hash, at)` of the entry at `seq` as stored (`at` as RFC 3339 text), read
     /// without decoding the record.
@@ -224,8 +262,9 @@ pub(crate) trait PruneTx: ChainTx {
     /// A store fault, including an anchor through that seq that is stored already.
     fn insert_anchor(&mut self, anchor: &Anchor, state: AnchorState) -> Result<(), AuditError>;
 
-    /// Called after each of the prune's steps 1 to 6 (guards, "before" checkpoint, record,
-    /// anchor, "after" checkpoint, anchor row), so that a test can fail the transaction there.
+    /// Called after each of the steps 1 to 6 of the prune's transaction (guards, "before"
+    /// checkpoint, record, anchor check, an empty step where the "after" checkpoint was
+    /// signed before ADR-0037, anchor row), so that a test can fail the transaction there.
     ///
     /// # Errors
     ///
@@ -236,35 +275,131 @@ pub(crate) trait PruneTx: ChainTx {
     }
 }
 
-/// Automatic checkpoints, for [`append_in`]: one every `every` entries, signed by the signer
-/// `signer` returns when the batch signs (a key rotation takes effect at the next batch).
-#[derive(Clone, Copy)]
-pub(crate) struct CheckpointRule<'a> {
-    /// Sign a checkpoint every this many entries; 0 signs none.
-    pub(crate) every: u64,
-    /// The signer in force now.
-    pub(crate) signer: &'a dyn Fn() -> attenuo_token::DetachedSigner,
+/// Store `cp`, signed outside the transaction, or find the checkpoint stored at its seq:
+/// `(stored, true)` when this call inserted it, `(stored, false)` when another caller had
+/// (the stored row is used and its hook has run already).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] when a checkpoint stored at that seq names another head hash: the
+/// two cannot both be right, so neither is used. A store fault otherwise.
+pub(crate) fn store_checkpoint<T: ChainTx + ?Sized>(
+    tx: &mut T,
+    cp: &Checkpoint,
+) -> Result<(Checkpoint, bool), AuditError> {
+    if tx.insert_checkpoint_if_absent(cp)? {
+        return Ok((cp.clone(), true));
+    }
+    match tx.checkpoint_at(cp.seq)? {
+        Some(stored) if stored.head_hash == cp.head_hash => Ok((stored, false)),
+        Some(_) => Err(AuditError::Corrupt {
+            seq: cp.seq,
+            detail: "a stored checkpoint names another head hash than the one signed for its \
+                     seq"
+            .into(),
+        }),
+        // `INSERT OR IGNORE` ignores more than a taken key; nothing stored is a failure.
+        None => Err(AuditError::Storage(format!(
+            "the checkpoint at seq {} was neither inserted nor found",
+            cp.seq
+        ))),
+    }
 }
 
 /// A batch [`append_in`] left in the transaction, ready to commit.
 pub(crate) struct Appended {
-    /// One entry per record, in order.
+    /// One entry per record taken, in order: the longest prefix of the batch that fits under
+    /// the bound.
     pub(crate) entries: Vec<AuditEntry>,
-    /// The checkpoint the batch signed, if it signed one: for the store's hook, after the
-    /// commit.
-    pub(crate) created: Vec<Checkpoint>,
-    /// The seq of the head after the batch (the head before it for an empty batch).
+    /// The records past that prefix, in order, of which nothing was written: they would have
+    /// taken the log to its bound ([`ordinary_tail_limit`], [`slack_tail_limit`]).
+    pub(crate) rest: Vec<DecisionRecord>,
+    /// The seq of the head after the batch (the head before it when nothing was taken).
     pub(crate) head: u64,
+    /// A checkpoint is owed after this commit (a multiple of `every` past the newest
+    /// checkpoint is at or below the head): the store wakes its signer.
+    pub(crate) owes: bool,
 }
 
-/// Why [`append_in`] left nothing to commit. Either way the records come back, in order.
-pub(crate) enum AppendFailure {
-    /// The batch failed; the store rolls the transaction back.
-    Error(AuditError, Vec<DecisionRecord>),
-    /// The batch owes a checkpoint and the store said it could not sign one in this
-    /// transaction (`can_sign` false): nothing was written; the store rolls back and runs the
-    /// batch again in a transaction that can.
-    NeedsSync(Vec<DecisionRecord>),
+/// Why [`append_in`] left nothing to commit: the error, and the records back, in order. The
+/// store rolls the transaction back.
+pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
+
+/// Chain onto the head of `tx` and insert the longest prefix of `records` that keeps the log
+/// under its bound; the store then commits. Signs nothing.
+///
+/// With automatic checkpoints (`every` set and not 0) the bound is counted from the newest
+/// checkpoint `last`: a record that would be entry `s` is taken only while `s - last` is below
+/// [`ordinary_tail_limit`], or below [`slack_tail_limit`] when `slack` is set and every record
+/// of the batch is [`slack_eligible`] (a batch uses the slack whole or not at all). The records
+/// past the prefix come back in [`Appended::rest`], unwritten. Without `every` nothing is
+/// bounded.
+///
+/// In order: the head link is read, then the newest checkpoint seq (only with `every`); each
+/// record taken is serialized once, canonically (the same text is hashed and stored), chained
+/// and inserted. The first error ends the batch.
+pub(crate) fn append_in<T: ChainTx + ?Sized>(
+    tx: &mut T,
+    mut records: Vec<DecisionRecord>,
+    every: Option<u64>,
+    slack: bool,
+) -> Result<Appended, AppendFailure> {
+    let (mut seq, mut prev_hash) = match tx.head_link() {
+        Ok(h) => h,
+        Err(e) => return Err((e, records)),
+    };
+    let every = every.filter(|e| *e > 0);
+    let last = match every.map(|_| tx.newest_checkpoint_seq()).transpose() {
+        Ok(last) => last.unwrap_or(0),
+        Err(e) => return Err((e, records)),
+    };
+    // How many records fit: entry `s` is taken while `s - last < limit`.
+    let take = match every {
+        None => records.len(),
+        Some(every) => {
+            let slack = slack && records.iter().all(slack_eligible);
+            let limit = if slack {
+                slack_tail_limit(every)
+            } else {
+                ordinary_tail_limit(every)
+            };
+            let highest = last.saturating_add(limit).saturating_sub(1);
+            usize::try_from(highest.saturating_sub(seq))
+                .unwrap_or(usize::MAX)
+                .min(records.len())
+        }
+    };
+    let rest = records.split_off(take);
+    // Serialize each record once, canonically: the same text is hashed and stored as
+    // `record_json`.
+    let jsons: Vec<String> = records.iter().map(canonical_record_json).collect();
+    let mut entries: Vec<AuditEntry> = Vec::with_capacity(records.len());
+    for (record, json) in records.into_iter().zip(&jsons) {
+        seq += 1;
+        let entry_hash = entry_hash_from_json(seq, &prev_hash, json);
+        entries.push(AuditEntry {
+            seq,
+            prev_hash: std::mem::replace(&mut prev_hash, entry_hash.clone()),
+            record,
+            entry_hash,
+        });
+    }
+    let written = entries
+        .iter()
+        .zip(&jsons)
+        .try_for_each(|(entry, json)| tx.insert_entry(entry, json));
+    if let Err(e) = written {
+        let mut back = records_of(entries);
+        back.extend(rest);
+        return Err((e, back));
+    }
+    let owes = every.is_some_and(|every| seq - seq % every > last);
+    Ok(Appended {
+        entries,
+        rest,
+        head: seq,
+        owes,
+    })
 }
 
 fn records_of(entries: Vec<AuditEntry>) -> Vec<DecisionRecord> {
@@ -278,157 +413,349 @@ pub(crate) fn no_entry_for_record() -> AuditError {
     AuditError::Storage("an append of one record returned no entry".into())
 }
 
-/// Chain `records` onto the head of `tx`, insert them, and sign the checkpoint they owe, if
-/// any; the store then commits. With `can_sign` false, a batch that owes a checkpoint comes
-/// back as [`AppendFailure::NeedsSync`] before anything is inserted.
-///
-/// In order: the signing budget ([`SIGNING_BUDGET`]) starts; the head link is read, then the
-/// newest checkpoint seq (only with `rule`); each record is serialized once, canonically (the
-/// same text is hashed and stored), and chained; every entry is inserted; then the one
-/// checkpoint owed ([`checkpoint_owed`]) is signed within the budget and inserted. When that
-/// signature cannot be had the batch fails whole, unless `slack` is set, every record in it is
-/// [`slack_eligible`], and its head is within `checkpoint_slack(every)` entries from the first
-/// boundary past the newest checkpoint ([`first_boundary_after`], that entry included): then
-/// it is kept without the checkpoint. Until one is signed every other batch owes it and fails,
-/// and the next batch that can sign checkpoints its head. The first error ends the batch.
-pub(crate) fn append_in<T: ChainTx + ?Sized>(
-    tx: &mut T,
-    records: Vec<DecisionRecord>,
-    rule: Option<CheckpointRule<'_>>,
-    slack: bool,
-    can_sign: bool,
-) -> Result<Appended, AppendFailure> {
-    let deadline = Instant::now() + SIGNING_BUDGET;
-    let (mut seq, mut prev_hash) = match tx.head_link() {
-        Ok(h) => h,
-        Err(e) => return Err(AppendFailure::Error(e, records)),
-    };
-    let before = seq;
-    // The newest checkpoint, for a checkpoint missed before this batch and for the slack.
-    let rule = rule.filter(|c| c.every > 0);
-    let last = match rule.map(|_| tx.newest_checkpoint_seq()).transpose() {
-        Ok(last) => last.unwrap_or(0),
-        Err(e) => return Err(AppendFailure::Error(e, records)),
-    };
-    // Serialize each record once, canonically: the same text is hashed and stored as
-    // `record_json`.
-    let jsons: Vec<String> = records.iter().map(canonical_record_json).collect();
-    let mut entries: Vec<AuditEntry> = Vec::with_capacity(records.len());
-    for (record, json) in records.into_iter().zip(&jsons) {
-        seq += 1;
-        let entry_hash = entry_hash_from_json(seq, &prev_hash, json);
-        let entry = AuditEntry {
-            seq,
-            prev_hash: std::mem::replace(&mut prev_hash, entry_hash.clone()),
-            record,
-            entry_hash,
-        };
-        entries.push(entry);
-    }
-    let owed = rule.and_then(|c| checkpoint_owed(before, seq, last, c.every).map(|at| (c, at)));
-    if owed.is_some() && !can_sign {
-        return Err(AppendFailure::NeedsSync(records_of(entries)));
-    }
-    let mut created = Vec::new();
-    let written = entries
-        .iter()
-        .zip(&jsons)
-        .try_for_each(|(entry, json)| tx.insert_entry(entry, json))
-        .and_then(|()| {
-            let Some((c, at)) = owed else {
-                return Ok(());
-            };
-            let Some(entry) = entries.iter().find(|e| e.seq == at) else {
-                return Err(AuditError::Storage(
-                    "the checkpoint owed is not in the batch".into(),
-                ));
-            };
-            let signer = (c.signer)().within(deadline);
-            match Checkpoint::sign(&signer, entry.seq, &entry.entry_hash, entry.record.at) {
-                Ok(cp) => {
-                    tx.insert_checkpoint(&cp)?;
-                    created.push(cp);
-                    Ok(())
-                }
-                Err(AuditError::Signer(e))
-                    if slack
-                        && entries.iter().all(|e| slack_eligible(&e.record))
-                        && seq
-                            < first_boundary_after(last, c.every) + checkpoint_slack(c.every) =>
-                {
-                    // The audit crate has no logging of its own (no `tracing` or `log`):
-                    // this goes to stderr like its other notices.
-                    eprintln!(
-                        "attenuo-audit: checkpoint at seq {at} not signed ({e}); seq {}..={seq} \
-                         written in the checkpoint slack (up to seq {} at most)",
-                        before + 1,
-                        first_boundary_after(last, c.every) + checkpoint_slack(c.every) - 1,
-                    );
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        });
-    match written {
-        Ok(()) => Ok(Appended {
-            entries,
-            created,
-            head: seq,
-        }),
-        Err(e) => Err(AppendFailure::Error(e, records_of(entries))),
-    }
-}
+/// What one transaction of [`append_batch`] commits: the entries of the prefix it wrote and
+/// the records refused at the bound (see [`append_in`]), or the error and every record back.
+pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), AppendFailure>;
 
 /// Commit `records` in order, as one transaction when possible; one result per record.
-/// `commit` runs one transaction (the store's, over [`append_in`]) of the records it is
-/// given, the flag saying whether that transaction may use the checkpoint slack, and on
-/// failure hands the records back. The whole batch may use the slack only when every record
-/// in it may (`slack[i]` for `records[i]`). When the batch fails, its records are committed
-/// again one transaction each, in the same order, each with its own `slack` flag, so one
-/// record that cannot be written (a bad record, or one that may not use the slack while the
-/// signer is down) fails only its own append. A batch of one is not retried.
+///
+/// `commit` runs one transaction (the store's, over [`append_in`]) of the records it is given,
+/// the flag saying whether that transaction may use the checkpoint slack. The whole batch may
+/// use the slack only when every record in it may (`slack[i]` for `records[i]`).
+///
+/// - The prefix under the bound commits. While records are left over (the log is at its
+///   bound), `wait` is called (the store asks its signer for the checkpoints owed and waits
+///   for them, holding no lock, within one [`SIGNING_BUDGET`] for the whole batch) and the
+///   rest is committed again as one transaction.
+/// - Once `wait` fails (the signer gave nothing, or the budget is spent), what is left is
+///   tried one record at a time with its own `slack` flag, so that slack records still get
+///   through up to [`slack_tail_limit`]; every record that does not fit fails with the wait's
+///   error. One record already tried with its own flag is not tried again. `wait` is not
+///   called again after it failed.
+/// - When a transaction fails (a bad record, a store fault), its records are committed again
+///   one transaction each, in the same order, so one record that cannot be written fails only
+///   its own append. A batch of one is not retried.
 pub(crate) fn append_batch(
     records: Vec<DecisionRecord>,
     slack: &[bool],
-    mut commit: impl FnMut(
-        Vec<DecisionRecord>,
-        bool,
-    ) -> Result<Vec<AuditEntry>, (AuditError, Vec<DecisionRecord>)>,
+    mut commit: impl FnMut(Vec<DecisionRecord>, bool) -> Committed,
+    wait: impl FnMut() -> Result<(), AuditError>,
 ) -> Vec<Result<AuditEntry, AuditError>> {
     let n = records.len();
-    let all_slack = !slack.is_empty() && slack.iter().all(|s| *s);
-    match commit(records, all_slack) {
-        Ok(entries) => entries.into_iter().map(Ok).collect(),
-        Err((e, _)) if n == 1 => vec![Err(e)],
-        // Something in the batch failed and the transaction rolled back. Find out which
-        // record it was by committing them one at a time, in the same order.
-        Err((_, records)) => records
-            .into_iter()
-            .zip(slack.iter().copied().chain(std::iter::repeat(false)))
-            .map(|(r, slack)| match commit(vec![r], slack) {
-                Ok(mut one) => one.pop().ok_or_else(no_entry_for_record),
-                Err((e, _)) => Err(e),
-            })
-            .collect(),
+    let flag = |i: usize| slack.get(i).copied().unwrap_or(false);
+    let all = |from: usize| from < n && (from..n).all(flag);
+    let mut gate = WaitGate::new(wait);
+    let mut out = Vec::with_capacity(n);
+    // 1. The whole batch.
+    let mut tried = all(0);
+    let mut rest = match commit(records, tried) {
+        Ok((entries, rest)) => {
+            out.extend(entries.into_iter().map(Ok));
+            rest
+        }
+        Err((e, _)) if n == 1 => return vec![Err(e)],
+        Err((_, records)) => {
+            one_by_one(records, 0, &flag, &mut commit, &mut gate, &mut out);
+            return out;
+        }
+    };
+    // 2. At the bound: wait for the signer, then the rest again, while the signer answers.
+    while !rest.is_empty() {
+        let from = n - rest.len();
+        let k = rest.len();
+        let flag_now = all(from);
+        if let Err(e) = gate.wait() {
+            // 3. The signer gave nothing: what is left goes as far as its own flags take it.
+            if k == 1 && tried == flag_now {
+                // Tried with the only flag it has already: refused.
+                out.push(Err(e));
+            } else {
+                one_by_one(rest, from, &flag, &mut commit, &mut gate, &mut out);
+            }
+            break;
+        }
+        tried = flag_now;
+        match commit(rest, flag_now) {
+            Ok((entries, still)) if entries.is_empty() => {
+                // The signer answered and still nothing fits: one at a time, each waiting
+                // once more at most.
+                one_by_one(still, from, &flag, &mut commit, &mut gate, &mut out);
+                break;
+            }
+            Ok((entries, still)) => {
+                out.extend(entries.into_iter().map(Ok));
+                rest = still;
+            }
+            Err((e, _)) if k == 1 => {
+                out.push(Err(e));
+                break;
+            }
+            Err((_, records)) => {
+                one_by_one(records, from, &flag, &mut commit, &mut gate, &mut out);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The wait of [`append_batch`]: called while it succeeds, never again once it failed; its
+/// error is repeated for every record it refuses.
+struct WaitGate<F: FnMut() -> Result<(), AuditError>> {
+    wait: F,
+    failed: Option<AuditError>,
+}
+
+impl<F: FnMut() -> Result<(), AuditError>> WaitGate<F> {
+    fn new(wait: F) -> Self {
+        Self { wait, failed: None }
+    }
+
+    /// Wait for the signer, or the error of the wait that failed already.
+    fn wait(&mut self) -> Result<(), AuditError> {
+        if let Some(e) = &self.failed {
+            return Err(copy_error(e));
+        }
+        match (self.wait)() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let copy = copy_error(&e);
+                self.failed = Some(e);
+                Err(copy)
+            }
+        }
     }
 }
 
-/// A prune [`prune_in`] left in the transaction.
-pub(crate) struct Pruned {
-    /// What the prune answers.
-    pub(crate) outcome: PruneOutcome,
-    /// The "before" checkpoint, when this prune signed it: for the store's hook.
-    pub(crate) created_before: Option<Checkpoint>,
-    /// The anchor and the "after" checkpoint this prune signed: for the store's hooks.
-    pub(crate) created: Option<(Anchor, Checkpoint)>,
+/// `e` again, for a second record it refuses. [`AuditError`] is not `Clone` (it wraps database
+/// errors); the errors a wait returns are a signer's, which are, or a store's, kept as text.
+fn copy_error(e: &AuditError) -> AuditError {
+    match e {
+        AuditError::Signer(s) => AuditError::Signer(s.clone()),
+        AuditError::Storage(s) => AuditError::Storage(s.clone()),
+        other => AuditError::Storage(other.to_string()),
+    }
 }
 
-impl Pruned {
-    /// Whether there is something to commit: `false` for a repeat of a prune that was made
-    /// already, which only read (the store rolls back).
-    pub(crate) fn wrote(&self) -> bool {
-        !self.outcome.already
+/// The signer answered, and a record of one still does not fit under the bound.
+fn still_at_bound() -> AuditError {
+    AuditError::Storage(
+        "the audit log is at its bound of unsigned entries although the signer answered".into(),
+    )
+}
+
+/// Commit `records` one transaction each, in order, each with its own slack flag (`flag(from
+/// + i)` for `records[i]`). A record refused at the bound waits for the signer ([`WaitGate`])
+/// and is tried once more; it fails with the wait's error, or with [`still_at_bound`].
+fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
+    records: Vec<DecisionRecord>,
+    from: usize,
+    flag: &dyn Fn(usize) -> bool,
+    commit: &mut impl FnMut(Vec<DecisionRecord>, bool) -> Committed,
+    gate: &mut WaitGate<F>,
+    out: &mut Vec<Result<AuditEntry, AuditError>>,
+) {
+    for (i, r) in records.into_iter().enumerate() {
+        let mut record = r;
+        let mut waited = false;
+        out.push(loop {
+            match commit(vec![record], flag(from + i)) {
+                Ok((mut one, mut rest)) => match (one.pop(), rest.pop()) {
+                    (Some(entry), _) => break Ok(entry),
+                    (None, Some(_)) if waited => break Err(still_at_bound()),
+                    (None, Some(back)) => match gate.wait() {
+                        Ok(()) => {
+                            waited = true;
+                            record = back;
+                        }
+                        Err(e) => break Err(e),
+                    },
+                    (None, None) => break Err(no_entry_for_record()),
+                },
+                Err((e, _)) => break Err(e),
+            }
+        });
     }
+}
+
+/// Why a checkpoint is owed ([`owed_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owed {
+    /// The newest prune's record has no checkpoint at or past it: its "after" checkpoint,
+    /// with the anchor's time.
+    PruneRecord,
+    /// A multiple of `every` past the newest checkpoint is at or below the head: the
+    /// boundary, or the head when the boundary was there already when the signer last looked
+    /// (it was missed, during an outage or before a restart), with that entry's time.
+    Boundary,
+    /// A checkpoint of the head was asked for (the timer, `GET /admin/audit/checkpoint`),
+    /// with the time it was asked at.
+    Head,
+}
+
+/// A checkpoint the signer owes: what it signs, `(seq, head_hash, at)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) seq: u64,
+    pub(crate) head_hash: String,
+    pub(crate) at: OffsetDateTime,
+    pub(crate) why: Owed,
+}
+
+/// What the signer owes now, read from the store in one transaction, in seq order: the head's
+/// seq and the targets.
+///
+/// 1. [`Owed::PruneRecord`]: the newest anchor's `prune_seq` is past the newest checkpoint.
+///    The entry there must hash to the anchor's `prune_entry_hash`.
+/// 2. [`Owed::Boundary`], with automatic checkpoints (`every` not 0): the largest multiple `m`
+///    of `every` at or below the head is past the newest checkpoint (counting the target of
+///    step 1). The target is `m` when the signer had not seen the head reach `m` yet
+///    (`observed`, the head it read last; at its first look the head now), and the head
+///    otherwise: a boundary that was missed is covered by a checkpoint of the head as soon as
+///    the signer answers, which is how ADR-0035 recovers from a gap.
+/// 3. [`Owed::Head`], when `head_request` is set: the head has no checkpoint (counting the
+///    targets above), signed with the time asked.
+///
+/// A boundary checkpoint signs `(seq, entry_hash, at)` of a committed entry, `at` being that
+/// entry's own time, so it is the same bytes a signature inside the append's transaction made.
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] when an entry it would sign is missing or names another hash than
+/// the anchor, or a stored checkpoint at the head disagrees with the log; a store fault.
+pub(crate) fn owed_in<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    every: u64,
+    observed: Option<u64>,
+    head_request: Option<OffsetDateTime>,
+) -> Result<(u64, Vec<Target>), AuditError> {
+    let (head, head_hash) = tx.head_link()?;
+    let mut last = tx.newest_checkpoint_seq()?;
+    let mut targets = Vec::new();
+    if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
+        let p = a.anchor.prune_seq;
+        let entry = tx.entry(p)?.ok_or_else(|| AuditError::Corrupt {
+            seq: p,
+            detail: "the newest anchor's prune record is missing".into(),
+        })?;
+        if entry.entry_hash != a.anchor.prune_entry_hash {
+            return Err(AuditError::Corrupt {
+                seq: p,
+                detail: "the newest anchor names another hash than its prune record's".into(),
+            });
+        }
+        targets.push(Target {
+            seq: p,
+            head_hash: entry.entry_hash,
+            at: parse_time(&a.anchor.at)?,
+            why: Owed::PruneRecord,
+        });
+        last = p;
+    }
+    if every > 0 {
+        let m = head - head % every;
+        if m > last {
+            let seq = if m > observed.unwrap_or(head) {
+                m
+            } else {
+                head
+            };
+            let entry = tx.entry(seq)?.ok_or_else(|| AuditError::Corrupt {
+                seq,
+                detail: "the entry a checkpoint is owed at is missing".into(),
+            })?;
+            targets.push(Target {
+                seq,
+                head_hash: entry.entry_hash,
+                at: entry.record.at,
+                why: Owed::Boundary,
+            });
+        }
+    }
+    if let Some(now) = head_request {
+        let signed = targets.last().is_some_and(|t| t.seq == head);
+        if !signed {
+            match tx.checkpoint_at(head)? {
+                Some(cp) if cp.head_hash == head_hash => {}
+                // Never sign over a conflict: the log and an earlier checkpoint disagree.
+                Some(_) => {
+                    return Err(AuditError::Corrupt {
+                        seq: head,
+                        detail: "a stored checkpoint disagrees with the log at its seq".into(),
+                    })
+                }
+                None => targets.push(Target {
+                    seq: head,
+                    head_hash,
+                    at: now,
+                    why: Owed::Head,
+                }),
+            }
+        }
+    }
+    Ok((head, targets))
+}
+
+/// Sign `target` with `signer`, within [`SIGNING_BUDGET`] from now or by `deadline` when that
+/// comes first. Called with no transaction open and no lock held.
+///
+/// # Errors
+///
+/// [`AuditError::Signer`] when the signer gives no usable signature in time,
+/// [`AuditError::TimeFormat`] for a time that cannot be written.
+pub(crate) fn sign_target(
+    signer: &attenuo_token::DetachedSigner,
+    target: &Target,
+    deadline: Option<Instant>,
+) -> Result<Checkpoint, AuditError> {
+    let budget = Instant::now() + SIGNING_BUDGET;
+    let by = deadline.map_or(budget, |d| d.min(budget));
+    Checkpoint::sign(&signer.within(by), target.seq, &target.head_hash, target.at)
+}
+
+/// Store a checkpoint the signer made outside the transaction, inside `tx`: the values it
+/// signed are checked against the store as it is now first.
+///
+/// 1. `cp.kid` must be `current_kid`, the key that signs checkpoints now: a signature made
+///    with a key that was swapped out meanwhile (a keys reload) is not stored; the next pass
+///    signs again with the key in force.
+/// 2. The entry at `cp.seq` must still hash to `cp.head_hash` (for a seq with no entry, the
+///    head link must be `(seq, head_hash)`: the genesis of an empty log, or a pruned log's
+///    prune record).
+/// 3. [`store_checkpoint`].
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] when the entry or a stored checkpoint disagrees,
+/// [`AuditError::Storage`] when the key was swapped, a store fault otherwise.
+pub(crate) fn store_signed<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    cp: &Checkpoint,
+    current_kid: &str,
+) -> Result<(Checkpoint, bool), AuditError> {
+    if cp.kid != current_kid {
+        return Err(AuditError::Storage(format!(
+            "the checkpoint at seq {} was signed by kid `{}`, but kid `{current_kid}` signs \
+             checkpoints now; it is not stored and is signed again",
+            cp.seq, cp.kid
+        )));
+    }
+    let names_it = match tx.entry(cp.seq)? {
+        Some(e) => e.entry_hash == cp.head_hash,
+        None => {
+            let link = tx.head_link()?;
+            link.0 == cp.seq && link.1 == cp.head_hash
+        }
+    };
+    if !names_it {
+        return Err(AuditError::Corrupt {
+            seq: cp.seq,
+            detail: "the entry changed between the read the checkpoint was signed from and its \
+                     insert"
+                .into(),
+        });
+    }
+    store_checkpoint(tx, cp)
 }
 
 /// `now - min_age`, or the earliest time there is when that does not fit (a `min_age` of
@@ -600,64 +927,85 @@ fn check_guards<T: PruneTx + ?Sized>(
     Ok(cp)
 }
 
-/// The prune through `through` inside `tx` (ADR-0015); the store then commits when
-/// [`Pruned::wrote`]. `signer` signs its checkpoints and anchor, all within one
-/// [`SIGNING_BUDGET`] that starts here.
-///
-/// In order: a repeat of a prune made already (an anchor through `through`) answers that
-/// anchor when `archive_sha256` is the same and [`PruneGuard::Conflict`] when not, after
-/// checking `expect` against it; otherwise the guards are checked again inside the
-/// transaction ([`check_guards`]) and `expect` against the log, the export cursors' drops are
-/// recorded (step 1); the "before" checkpoint of the head `H` is signed and inserted when the
-/// head has none (step 2; a stored one that disagrees with the head is
-/// [`AuditError::Corrupt`]); the prune record that `record` builds from
-/// [`Anchor::prune_arguments`] is chained and inserted at `P = H + 1` (step 3); the anchor is
-/// signed over the boundary and `P` and checked against the record (step 4); the "after"
-/// checkpoint at `P` is signed and inserted (step 5); the anchor row is inserted as
-/// [`AnchorState::Deleting`] (step 6). The first error ends the prune.
-///
-/// # Errors
-///
-/// [`AuditError::PruneRefused`] naming the guard that refused it, [`AuditError::Corrupt`],
-/// [`AuditError::Signer`], [`AuditError::TimeFormat`] or [`AuditError::TimeParse`], or a store
-/// fault. The store rolls back.
-pub(crate) fn prune_in<T: PruneTx + ?Sized>(
+/// A prune checked and built by [`prune_prepare`], with the values its signatures cover.
+#[derive(Debug, Clone)]
+pub(crate) struct PrunePrepared {
+    /// The boundary B.
+    pub(crate) through: u64,
+    /// The entry hash at B (the checkpoint's there).
+    pub(crate) through_hash: String,
+    /// The boundary of the prune before, if any.
+    pub(crate) previous: Option<u64>,
+    /// The operator's archive digest.
+    pub(crate) archive_sha256: Option<String>,
+    /// The head H and its hash: the "before" checkpoint signs them.
+    pub(crate) head: u64,
+    pub(crate) head_hash: String,
+    /// The checkpoint stored at H already, if any (then none is signed).
+    pub(crate) before: Option<Checkpoint>,
+    /// The prune record at P = H + 1, chained onto H, and its canonical JSON.
+    pub(crate) entry: AuditEntry,
+    pub(crate) json: String,
+}
+
+/// What [`prune_prepare`] found.
+pub(crate) enum PruneStart {
+    /// A repeat of a prune made already, with the same digest: its outcome; nothing to write.
+    Already(Box<PruneOutcome>),
+    /// A prune to sign and then commit.
+    Prepared(Box<PrunePrepared>),
+}
+
+/// The signatures of a prune, made by [`prune_sign`] before its transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct PruneSigned {
+    /// The "before" checkpoint of H, and whether it was signed now (not stored yet).
+    pub(crate) before: Checkpoint,
+    pub(crate) before_new: bool,
+    /// The anchor over B, H + 1 and its hash.
+    pub(crate) anchor: Anchor,
+}
+
+/// A prune [`prune_commit`] left in the transaction.
+pub(crate) struct Pruned {
+    /// What the prune answers. `checkpoint_after` is `None`: the "after" checkpoint is signed
+    /// after the commit, by the signer.
+    pub(crate) outcome: PruneOutcome,
+    /// The "before" checkpoint, when this prune inserted it: for the store's hook.
+    pub(crate) created_before: Option<Checkpoint>,
+    /// The anchor this prune inserted: for the store's hook.
+    pub(crate) created: Option<Anchor>,
+}
+
+impl Pruned {
+    /// Whether there is something to commit: `false` for a repeat of a prune that was made
+    /// already, which only read (the store rolls back).
+    pub(crate) fn wrote(&self) -> bool {
+        !self.outcome.already
+    }
+}
+
+/// A repeat of a prune through `through` made already (an anchor through it): its outcome
+/// when `archive_sha256` is the same, [`PruneGuard::Conflict`] when not, after checking
+/// `expect` against it. `None` when no prune through `through` was made.
+fn repeat_of<T: PruneTx + ?Sized>(
     tx: &mut T,
-    signer: &attenuo_token::DetachedSigner,
     through: u64,
-    archive_sha256: Option<String>,
+    archive_sha256: Option<&String>,
     expect: &PruneExpect,
-    limits: &PruneLimits,
-    record: impl FnOnce(&Value) -> DecisionRecord,
-) -> Result<Pruned, AuditError> {
-    let now = limits.now;
-    // One budget for the up to three signatures below (ADR-0035): a slow external signer
-    // fails the prune rather than hold the write lock a revocation waits for.
-    let signer = signer.within(Instant::now() + SIGNING_BUDGET);
-    // A repeat of a request that succeeded.
-    if let Some(existing) = tx.anchor_at(through)? {
-        let a = &existing.anchor;
-        check_expect(
-            expect,
-            a.previous_through_seq.map_or(1, |p| p + 1),
-            through,
-            &a.through_hash,
-            "the stored prune through this seq",
-        )?;
-        if existing.anchor.archive_sha256 == archive_sha256 {
-            let p = existing.anchor.prune_seq;
-            let outcome = PruneOutcome {
-                checkpoint_before: tx.checkpoint_at(p.saturating_sub(1))?,
-                checkpoint_after: tx.checkpoint_at(p)?,
-                anchor: existing,
-                already: true,
-            };
-            return Ok(Pruned {
-                outcome,
-                created_before: None,
-                created: None,
-            });
-        }
+) -> Result<Option<PruneOutcome>, AuditError> {
+    let Some(existing) = tx.anchor_at(through)? else {
+        return Ok(None);
+    };
+    let a = &existing.anchor;
+    check_expect(
+        expect,
+        a.previous_through_seq.map_or(1, |p| p + 1),
+        through,
+        &a.through_hash,
+        "the stored prune through this seq",
+    )?;
+    if existing.anchor.archive_sha256.as_ref() != archive_sha256 {
         return Err(refused(
             PruneGuard::Conflict,
             format!(
@@ -666,7 +1014,23 @@ pub(crate) fn prune_in<T: PruneTx + ?Sized>(
             ),
         ));
     }
-    // 1. The guards, again, inside the transaction.
+    let p = existing.anchor.prune_seq;
+    Ok(Some(PruneOutcome {
+        checkpoint_before: tx.checkpoint_at(p.saturating_sub(1))?,
+        checkpoint_after: tx.checkpoint_at(p)?,
+        anchor: existing,
+        already: true,
+    }))
+}
+
+/// The guards of a prune through `through` and `expect` against the log, in `tx`: `(previous
+/// boundary, the checkpoint at through)`.
+fn guards_and_expect<T: PruneTx + ?Sized>(
+    tx: &mut T,
+    through: u64,
+    expect: &PruneExpect,
+    limits: &PruneLimits,
+) -> Result<(Option<u64>, Checkpoint), AuditError> {
     let previous = tx.newest_anchor()?.map(|a| a.anchor.through_seq);
     let cp_b = check_guards(tx, through, previous.unwrap_or(0), limits)?;
     check_expect(
@@ -676,27 +1040,43 @@ pub(crate) fn prune_in<T: PruneTx + ?Sized>(
         &cp_b.head_hash,
         "the log",
     )?;
-    // ADR-0036: a sink whose max_lag_records let the prune past it drops records.
-    tx.record_prune_drops(through, &cp_b.head_hash, now)?;
-    tx.after_prune_step(1)?;
-    // 2. The "before" checkpoint of the head, if it has none.
+    Ok((previous, cp_b))
+}
+
+/// The first part of a prune through `through` (ADR-0015, ADR-0037 section 6), in a read of
+/// `tx` that writes nothing: what a prune signs. In order: a repeat of a prune made already
+/// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise the guards are checked
+/// ([`check_guards`]) and `expect` against the log; the head `H` is read with its checkpoint
+/// (a stored one that disagrees with the head is [`AuditError::Corrupt`]); and the prune
+/// record that `record` builds from [`Anchor::prune_arguments`] is chained at `P = H + 1`.
+///
+/// # Errors
+///
+/// [`AuditError::PruneRefused`] naming the guard that refused it, [`AuditError::Corrupt`],
+/// [`AuditError::TimeParse`], or a store fault.
+pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
+    tx: &mut T,
+    through: u64,
+    archive_sha256: Option<String>,
+    expect: &PruneExpect,
+    limits: &PruneLimits,
+    record: impl FnOnce(&Value) -> DecisionRecord,
+) -> Result<PruneStart, AuditError> {
+    if let Some(outcome) = repeat_of(tx, through, archive_sha256.as_ref(), expect)? {
+        return Ok(PruneStart::Already(Box::new(outcome)));
+    }
+    let (previous, cp_b) = guards_and_expect(tx, through, expect, limits)?;
     let (head, head_hash) = tx.head_link()?;
     let before = match tx.checkpoint_at(head)? {
-        Some(cp) if cp.head_hash == head_hash => (cp, false),
+        Some(cp) if cp.head_hash == head_hash => Some(cp),
         Some(_) => {
             return Err(AuditError::Corrupt {
                 seq: head,
                 detail: "a stored checkpoint disagrees with the log at its seq".into(),
             })
         }
-        None => {
-            let cp = Checkpoint::sign(&signer, head, &head_hash, now)?;
-            tx.insert_checkpoint(&cp)?;
-            (cp, true)
-        }
+        None => None,
     };
-    tx.after_prune_step(2)?;
-    // 3. The prune record at P = H + 1.
     let arguments = Anchor::prune_arguments(
         through,
         &cp_b.head_hash,
@@ -709,49 +1089,156 @@ pub(crate) fn prune_in<T: PruneTx + ?Sized>(
     let entry = AuditEntry {
         seq: prune_seq,
         entry_hash: entry_hash_from_json(prune_seq, &head_hash, &json),
-        prev_hash: head_hash,
+        prev_hash: head_hash.clone(),
         record,
     };
-    tx.insert_entry(&entry, &json)?;
-    tx.after_prune_step(3)?;
-    // 4. The anchor, naming P and its hash.
-    let anchor = Anchor::sign(
-        &signer,
+    Ok(PruneStart::Prepared(Box::new(PrunePrepared {
         through,
-        &cp_b.head_hash,
-        prune_seq,
-        &entry.entry_hash,
+        through_hash: cp_b.head_hash,
         previous,
-        archive_sha256.clone(),
+        archive_sha256,
+        head,
+        head_hash,
+        before,
+        entry,
+        json,
+    })))
+}
+
+/// The two signatures of a prune, made with no transaction open and no write gate held, each
+/// within its own [`SIGNING_BUDGET`]: the "before" checkpoint of `H` (unless one is stored),
+/// with the prune's time, then the anchor over the boundary, `P` and `P`'s hash. The anchor
+/// is checked against the prune record before it is used.
+///
+/// # Errors
+///
+/// [`AuditError::Signer`] when the signer gives no usable signature in time,
+/// [`AuditError::TimeFormat`], or [`AuditError::Storage`] when the record does not carry the
+/// digest of the prune's arguments.
+pub(crate) fn prune_sign(
+    p: &PrunePrepared,
+    signer: &attenuo_token::DetachedSigner,
+    now: OffsetDateTime,
+) -> Result<PruneSigned, AuditError> {
+    let (before, before_new) = match &p.before {
+        Some(cp) => (cp.clone(), false),
+        None => {
+            let within = signer.within(Instant::now() + SIGNING_BUDGET);
+            (Checkpoint::sign(&within, p.head, &p.head_hash, now)?, true)
+        }
+    };
+    let anchor = Anchor::sign(
+        &signer.within(Instant::now() + SIGNING_BUDGET),
+        p.through,
+        &p.through_hash,
+        p.entry.seq,
+        &p.entry.entry_hash,
+        p.previous,
+        p.archive_sha256.clone(),
         now,
     )?;
-    if anchor.check_prune_record(&entry).is_err() {
+    if anchor.check_prune_record(&p.entry).is_err() {
+        return Err(AuditError::Storage(
+            "the prune record does not carry the digest of the prune's arguments".into(),
+        ));
+    }
+    Ok(PruneSigned {
+        before,
+        before_new,
+        anchor,
+    })
+}
+
+/// The values a prune signed before its transaction no longer match the store (the log moved,
+/// another prune committed, the key was swapped): nothing is written, and a new request signs
+/// again.
+fn moved(what: &str) -> AuditError {
+    AuditError::Storage(format!(
+        "{what} changed between the prune's signatures and its transaction; nothing was \
+         written, try again"
+    ))
+}
+
+/// The transaction of a prune signed by [`prune_sign`], inside `tx`; the store then commits
+/// when [`Pruned::wrote`]. Every guard is checked again here, against the store as it is now,
+/// and so is every value the signatures cover, so that a log that moved meanwhile cannot get
+/// an anchor or a checkpoint that names another head.
+///
+/// In order: a repeat ([`repeat_of`]) answers as there and writes nothing; the guards and
+/// `expect` again ([`check_guards`]), then the previous boundary and the hash at the boundary
+/// must be the ones the anchor signs; the export cursors' drops are recorded (step 1); the
+/// head must still be `(H, hash)` and the signatures by `current_kid`, then the "before"
+/// checkpoint is stored ([`store_checkpoint`], step 2); the prune record is inserted at `P`
+/// (step 3); the anchor is checked against it (step 4); step 5 is empty (the "after"
+/// checkpoint is signed after the commit); the anchor row is inserted as
+/// [`AnchorState::Deleting`] (step 6). The first error ends the prune.
+///
+/// # Errors
+///
+/// [`AuditError::PruneRefused`], [`AuditError::Corrupt`], [`AuditError::Storage`] when a
+/// signed value no longer matches, a store fault. The store rolls back.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
+    tx: &mut T,
+    p: &PrunePrepared,
+    s: &PruneSigned,
+    expect: &PruneExpect,
+    limits: &PruneLimits,
+    current_kid: &str,
+) -> Result<Pruned, AuditError> {
+    if let Some(outcome) = repeat_of(tx, p.through, p.archive_sha256.as_ref(), expect)? {
+        return Ok(Pruned {
+            outcome,
+            created_before: None,
+            created: None,
+        });
+    }
+    // 1. The guards, again, inside the transaction, and what the anchor signs of them.
+    let (previous, cp_b) = guards_and_expect(tx, p.through, expect, limits)?;
+    if previous != p.previous || cp_b.head_hash != p.through_hash {
+        return Err(moved("the boundary or the previous prune"));
+    }
+    // ADR-0036: a sink whose max_lag_records let the prune past it drops records.
+    tx.record_prune_drops(p.through, &p.through_hash, limits.now)?;
+    tx.after_prune_step(1)?;
+    // 2. The head the signatures name, and the "before" checkpoint.
+    let (head, head_hash) = tx.head_link()?;
+    if head != p.head || head_hash != p.head_hash {
+        return Err(moved("the head of the log"));
+    }
+    if s.anchor.kid != current_kid || (s.before_new && s.before.kid != current_kid) {
+        return Err(moved("the key that signs checkpoints"));
+    }
+    let (before, inserted) = store_checkpoint(tx, &s.before)?;
+    tx.after_prune_step(2)?;
+    // 3. The prune record at P = H + 1.
+    tx.insert_entry(&p.entry, &p.json)?;
+    tx.after_prune_step(3)?;
+    // 4. The anchor names P and its hash.
+    if s.anchor.check_prune_record(&p.entry).is_err() || s.anchor.through_hash != cp_b.head_hash {
         return Err(AuditError::Storage(
             "the prune record does not carry the digest of the prune's arguments".into(),
         ));
     }
     tx.after_prune_step(4)?;
-    // 5. The "after" checkpoint at P.
-    let after = Checkpoint::sign(&signer, prune_seq, &entry.entry_hash, now)?;
-    tx.insert_checkpoint(&after)?;
+    // 5. Nothing: the "after" checkpoint at P is signed after the commit, by the signer.
     tx.after_prune_step(5)?;
     // 6. The anchor row, deleting.
-    tx.insert_anchor(&anchor, AnchorState::Deleting)?;
+    tx.insert_anchor(&s.anchor, AnchorState::Deleting)?;
     tx.after_prune_step(6)?;
-    let created_before = before.1.then(|| before.0.clone());
     let outcome = PruneOutcome {
         anchor: StoredAnchor {
-            anchor: anchor.clone(),
+            anchor: s.anchor.clone(),
             state: AnchorState::Deleting,
             shipped_at: None,
         },
-        checkpoint_before: Some(before.0),
-        checkpoint_after: Some(after.clone()),
+        checkpoint_before: Some(before.clone()),
+        checkpoint_after: None,
         already: false,
     };
     Ok(Pruned {
         outcome,
-        created_before,
-        created: Some((anchor, after)),
+        created_before: inserted.then_some(before),
+        created: Some(s.anchor.clone()),
     })
 }

@@ -43,6 +43,9 @@ fn log(issuer: &Issuer, every: u64, n: usize) -> SqliteAudit {
         .with_checkpointing(issuer.detached_signer(), every);
     for i in 0..n {
         log.append(record(i)).unwrap();
+        // Checkpoints are signed after the commit: wait for each one, so every boundary
+        // gets its own.
+        log.settle_checkpoints().unwrap();
     }
     log
 }

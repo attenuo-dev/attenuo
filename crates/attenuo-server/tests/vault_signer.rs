@@ -7,10 +7,10 @@
 //! down, slow, redirecting or refusing the token mints nothing and answers
 //! `503 signer_unavailable`; after a failure the signer fails fast and then probes; the server
 //! recovers when Vault does; a retry covers one failed request; a renewed token file is read
-//! again; a lease revocation works while Vault is down at a checkpoint boundary; a rotation in
-//! Vault goes in force by pinning and reloading; a reload puts a new CA file in force; a
-//! reload that cannot use Vault changes nothing; and startup refuses every combination it
-//! cannot serve. No key, token or credential is written in this file: each is made when the
+//! again; a lease revocation works while Vault is down at the bound of unsigned entries; a
+//! rotation in Vault goes in force by pinning and reloading; a reload puts a new CA file in
+//! force; a reload that cannot use Vault changes nothing; and startup refuses every
+//! combination it cannot serve. No key, token or credential is written in this file: each is made when the
 //! test runs.
 
 mod common;
@@ -475,12 +475,16 @@ async fn one_failed_request_is_retried() {
     let h = Harness::start().await;
     h.vault.set_mode(Mode::FailSigns(1, 500));
     h.token().await;
+    // The checkpoint signer's requests are done before each failure is set, so that the
+    // mint is the one that meets it.
+    h.state.audit.settle_checkpoints().unwrap();
     // Two failures exhaust the two attempts.
     h.vault.set_mode(Mode::FailSigns(2, 502));
     let (status, v) = h.mint().await;
     assert_signer_unavailable(status, &v);
     // A refused request (a 400) is not retried.
     std::thread::sleep(PAST_FAIL_FAST);
+    h.state.audit.settle_checkpoints().unwrap();
     let signs = h.signs();
     h.vault.set_mode(Mode::FailSigns(5, 400));
     let (status, v) = h.mint().await;
@@ -849,14 +853,14 @@ async fn a_reload_puts_a_new_ca_file_in_force() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// A lease revocation stands while Vault is down and the audit log is at a checkpoint
-/// boundary (it is only not audited), never waits behind the signer, and the log recovers
-/// and verifies once Vault answers.
+/// A lease revocation stands while Vault is down and the audit log is at its bound of
+/// unsigned entries (it is only not audited once the checkpoint slack is used up), never
+/// waits behind the signer, and the log recovers and verifies once Vault answers.
 #[tokio::test]
 async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
     let h = Harness::start().await;
     let mut tokens = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         tokens.push(h.token().await);
     }
     let lease_of = |token: &str| {
@@ -871,6 +875,8 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
             .0
             .clone()
     };
+    // Checkpoints are signed after the commit: the count is taken once they are all in.
+    h.state.audit.settle_checkpoints().unwrap();
     let checkpoints = h.metric_line("attenuo_audit_checkpoints_total ");
     h.vault.set_mode(Mode::Down);
     let mut unaudited = 0;
@@ -895,14 +901,17 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
         }
         assert_ne!(h.renew(token).await, StatusCode::OK, "the lease is revoked");
     }
-    // With a checkpoint every 2 entries, the boundary was reached and those appends failed.
+    // With a checkpoint every 2 entries the log holds at most 2 + 2 + 2 - 1 = 5 entries past
+    // its newest checkpoint, the last 2 only in the slack: of 6 revocations, the last ones
+    // found it used up.
     assert!(unaudited >= 1, "{unaudited}");
     assert_eq!(
         h.metric_line("attenuo_audit_checkpoints_total "),
         checkpoints
     );
 
-    // Vault answers again: the next append signs the checkpoint, and the log verifies.
+    // Vault answers again: the head is checkpointed, the next append is written, and the log
+    // verifies.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
     let token = h.token().await;
@@ -979,10 +988,11 @@ async fn checkpoint_seqs(h: &Harness) -> Vec<u64> {
         .collect()
 }
 
-/// M-1: a prune signs up to three times in one transaction, and the three share one 2.5 s
-/// budget. With a Vault that signs, but takes 2 s each time, the prune fails at the end of
-/// the budget instead of holding the write lock for 6 s, and a lease revocation sent while it
-/// runs is answered (and audited) within the budget, not after the three signatures.
+/// M-1, as amended by ADR-0037: a prune signs twice before its transaction, holding the
+/// log's connection but no transaction and not the write gate, each signature within its own
+/// 2.5 s budget. With a Vault that signs, but takes 3 s each time, the first signature runs
+/// out of its budget, the prune fails having written nothing, and a lease revocation sent
+/// while it runs is answered (and audited) within that budget, not after the signatures.
 #[tokio::test]
 async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
     let vault = FakeVault::start(MOUNT, KEY);
@@ -1013,11 +1023,12 @@ async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Seq 11, the token's record: the head has no checkpoint, so a prune signs three times.
+    // Seq 11, the token's record: the head has no checkpoint, so the prune signs a "before"
+    // checkpoint first, then its anchor.
     let token = h.token().await;
     assert_eq!(checkpoint_seqs(&h).await, [10]);
     h.vault
-        .set_mode(Mode::SlowSigns(Duration::from_millis(2_000)));
+        .set_mode(Mode::SlowSigns(Duration::from_millis(3_000)));
     let started = Instant::now();
     let pruning = {
         let h = Arc::clone(&h);
@@ -1037,9 +1048,9 @@ async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["revoked"], 1, "{v}");
     assert!(v["audit_id"].is_string(), "{v}");
-    // The budget (2.5 s) and a margin; the three signatures alone would take 6 s.
+    // One signature's budget (2.5 s) and a margin; the two signatures would take 6 s.
     assert!(
-        revoked_after < Duration::from_millis(4_000),
+        revoked_after < Duration::from_millis(3_500),
         "{revoked_after:?}"
     );
     let ((status, v), pruned_after) = pruning.await.unwrap();
@@ -1056,21 +1067,32 @@ async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
     assert_eq!(report["ok"], true, "{report}");
 }
 
-/// M-1: an append batch that reaches several checkpoint boundaries signs once, at the last.
-/// With a checkpoint every entry and a Vault that takes 800 ms a signature, eight appends at
-/// once commit in about two signatures' time, not eight, and a lease revocation sent meanwhile
-/// is answered within a few signatures.
+/// M-1, as amended by ADR-0037: appends that reach several checkpoint boundaries get one
+/// checkpoint, at the last, signed after their commit. With a checkpoint every 4 entries
+/// (at most 4 + 4 - 1 = 7 ordinary entries past the newest checkpoint) and a Vault that takes
+/// 800 ms a signature, eight appends at once commit in about two signatures' time, not
+/// eight, and a lease revocation sent meanwhile is answered at once: it never queues behind
+/// an append that waits for the signer.
+///
+/// Before ADR-0037 this ran with a checkpoint every entry, the batch signing once inside
+/// its transaction. Now the bound allows only one unsigned entry at `checkpoint_every = 1`,
+/// so each record there waits for a signature of its own.
 #[tokio::test]
 async fn a_batch_across_many_boundaries_signs_once() {
     let vault = FakeVault::start(MOUNT, KEY);
     let opts = Opts {
         timeout_ms: 1_000,
         max_attempts: 1,
-        checkpoint_every: 1,
+        checkpoint_every: 4,
         ..Opts::of(&vault)
     };
     let h = Arc::new(Harness::start_opts(vault, &opts).await);
     let token = h.token().await;
+    // Start from a checkpoint of the head.
+    h.state
+        .audit
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
     let before = checkpoint_seqs(&h).await.len();
     let head = h.state.audit.len().unwrap();
     h.vault
@@ -1100,10 +1122,11 @@ async fn a_batch_across_many_boundaries_signs_once() {
     let all_after = started.elapsed();
     // Signed one at a time, the nine records would take 7.2 s.
     assert!(
-        revoked_after < Duration::from_millis(4_500),
+        revoked_after < Duration::from_millis(1_500),
         "{revoked_after:?}"
     );
     assert!(all_after < Duration::from_millis(4_500), "{all_after:?}");
+    h.state.audit.settle_checkpoints().unwrap();
     let added = checkpoint_seqs(&h).await.len() - before;
     assert_eq!(h.state.audit.len().unwrap(), head + 9);
     assert!((1..9).contains(&added), "{added} checkpoints for 9 records");
@@ -1112,12 +1135,14 @@ async fn a_batch_across_many_boundaries_signs_once() {
     assert_eq!(report["ok"], true, "{report}");
 }
 
-/// M-2: while Vault is down and the log is at a checkpoint, an operator's revocations are
-/// still audited, up to `min(64, checkpoint_every)` past the boundary; an agent's renewal is
-/// not. Past the slack a revocation stands unaudited and is counted. Once Vault answers, the
-/// next append checkpoints the head at once, off a multiple of `checkpoint_every`, and both
-/// the server's verify and the offline export verify that `attenuo audit verify` runs pass
-/// across the gap.
+/// M-2, as amended by ADR-0037: while Vault is down, ordinary records are written up to
+/// `checkpoint_every + min(64, checkpoint_every) - 1` entries past the newest checkpoint (3
+/// at every 2), and an operator's revocations `min(64, checkpoint_every)` (2) further; an
+/// agent's renewal never goes past the ordinary bound. Past the slack a revocation stands
+/// unaudited and is counted. Once Vault answers, the head is checkpointed with no append,
+/// off a multiple of `checkpoint_every`, and the bound counts from that checkpoint. Both the
+/// server's verify and the offline export verify that `attenuo audit verify` runs pass across
+/// the gaps.
 #[tokio::test]
 async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_gap() {
     let h = Harness::start().await;
@@ -1126,11 +1151,17 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     for _ in 0..6 {
         tokens.push(h.token().await);
     }
-    // At a checkpoint (every 2): an even head.
+    // An even head with its checkpoint, so that the head checkpointed after the outage
+    // (head + 5) is no multiple of 2.
     if h.state.audit.len().unwrap() % 2 == 1 {
         attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
     }
+    h.state
+        .audit
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
     let head = h.state.audit.len().unwrap() as u64;
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&head));
     let unaudited = |h: &Harness| {
         h.metric_line("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} ")
     };
@@ -1150,23 +1181,17 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     };
     assert_eq!(unaudited(&h), 0);
     h.vault.set_mode(Mode::Down);
-    // head + 1 needs no checkpoint; head + 2 is a boundary, taken by the slack.
+    // head + 1 and + 2 are under the ordinary bound; so is an agent's renewal at head + 3.
     assert!(revoke(tokens[0].clone()).await.is_string());
     assert!(revoke(tokens[1].clone()).await.is_string());
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 2);
-    // An agent's renewal cannot use the slack: it is refused, and nothing is written.
-    assert_ne!(h.renew(&live).await, StatusCode::OK);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 2);
-    // Vault is back: the next record, head + 3, is no multiple of 2 and is checkpointed.
-    h.vault.set_mode(Mode::Normal);
-    std::thread::sleep(PAST_FAIL_FAST);
     assert_eq!(h.renew(&live).await, StatusCode::OK);
     assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
-    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 3)));
-    // Down again. The checkpoint at head + 3 covers the boundary before it, not the next
-    // one: the slack is counted from the boundary at head + 4, and takes min(64, 2) = 2
-    // records, head + 4 and + 5. The next two are not audited.
-    h.vault.set_mode(Mode::Down);
+    // The ordinary bound: an agent's renewal cannot use the slack. It is refused, and
+    // nothing is written.
+    assert_ne!(h.renew(&live).await, StatusCode::OK);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
+    // The slack takes min(64, 2) = 2 revocations, head + 4 and + 5. The next two are not
+    // audited.
     for t in &tokens[2..4] {
         assert!(revoke(t.clone()).await.is_string());
     }
@@ -1178,12 +1203,32 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     for t in &tokens {
         assert_ne!(h.renew(t).await, StatusCode::OK, "the lease is revoked");
     }
-    // Back again: head + 6 is checkpointed at once.
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&head));
+    // Vault is back: the head, head + 5, is checkpointed with no append.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    h.state.audit.settle_checkpoints().unwrap();
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 5);
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 5)));
+    // Down again: the bound counts from the checkpoint at head + 5, not from a multiple.
+    // Renewals are written up to head + 8 and refused at head + 9.
+    h.vault.set_mode(Mode::Down);
+    for _ in 0..3 {
+        assert_eq!(h.renew(&live).await, StatusCode::OK);
+    }
+    assert_ne!(h.renew(&live).await, StatusCode::OK);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 8);
+    // Back again: the log is checkpointed and verifies.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
     assert_eq!(h.renew(&live).await, StatusCode::OK);
+    h.state.audit.settle_checkpoints().unwrap();
     let cps = checkpoint_seqs(&h).await;
-    assert_eq!(cps.last(), Some(&(head + 6)), "{cps:?}");
+    assert!(cps.last().is_some_and(|&c| c >= head + 8), "{cps:?}");
+    // The head may be past the last multiple: a checkpoint of it, as the timer would make, so
+    // that the export below has no unsigned tail.
+    let (status, _) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK);
     let (_, report) = h.get("/admin/audit/verify").await;
     assert_eq!(report["ok"], true, "{report}");
     // The export, verified offline with the JWKS as `attenuo audit verify` does.
@@ -1224,15 +1269,11 @@ async fn a_reload_that_cannot_be_audited_is_not_applied() {
         ..Opts::of(&vault)
     };
     let h = Harness::start_opts(vault, &opts).await;
-    // Bring the log to just before a checkpoint (an odd head, every 2), then take Vault away:
-    // the next record needs a signature.
+    // Take Vault away with the log at its ordinary bound: the next record needs a signature.
     let (_, before) = h.get("/admin/policies").await;
     h.token().await;
-    if h.state.audit.len().unwrap() % 2 == 0 {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
-    }
+    down_at_the_bound(&h);
     let head = h.state.audit.len().unwrap();
-    h.vault.set_mode(Mode::Down);
     std::fs::write(&policies, POLICY_B).unwrap();
     let (status, v) = h.post("/admin/policies/reload", json!({})).await;
     assert_not_audited(status, &v);
@@ -1269,15 +1310,38 @@ fn agent(id: &str, secret: &str) -> String {
     )
 }
 
-/// Add one record when the head is even, so that the next record (every 2) is at a boundary.
-fn to_odd_head(h: &Harness) {
-    if h.state.audit.len().unwrap().is_multiple_of(2) {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
+/// Checkpoint the head, then append ordinary records up to the ordinary bound (every 2:
+/// 2 + 2 - 1 = 3 entries past that checkpoint), so that the next ordinary record waits for
+/// the signer and the next slack record uses the slack. Before ADR-0037 the next record after
+/// an odd head (a boundary) was the one that needed a signature.
+///
+/// With a fast Vault the signer would sign a boundary among those 3 at once: use it with a
+/// slow Vault (the next record then waits for the pass), or [`down_at_the_bound`].
+fn to_the_bound(h: &Harness) {
+    h.state
+        .audit
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
+    for i in 0..3 {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1)).unwrap();
     }
 }
 
-/// M-2 (third review): while Vault is down at a checkpoint boundary, an operators or agents
-/// reload that only takes away (an operator removed, an agent removed) is applied, and its
+/// Checkpoint the head, take Vault away, and bring the log to its ordinary bound
+/// ([`to_the_bound`]) with nothing able to sign meanwhile.
+fn down_at_the_bound(h: &Harness) {
+    h.state
+        .audit
+        .checkpoint_signed(time::OffsetDateTime::now_utc())
+        .unwrap();
+    h.vault.set_mode(Mode::Down);
+    for i in 0..3 {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1)).unwrap();
+    }
+}
+
+/// M-2 (third review): while Vault is down at the bound of unsigned entries, an operators or
+/// agents reload that only takes away (an operator removed, an agent removed) is applied, and its
 /// record goes into the checkpoint slack, so a leaked credential can be taken away. One that
 /// adds or widens anything (a higher role, a new operator, a new agent) is not applied. Once
 /// Vault is back the log verifies across the gap.
@@ -1329,9 +1393,8 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
         ))
     };
     h.token().await;
-    to_odd_head(&h);
+    down_at_the_bound(&h);
     let head = h.state.audit.len().unwrap();
-    h.vault.set_mode(Mode::Down);
 
     // Bob is removed: applied, and recorded in the slack.
     rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2), ("a2", 3)]));
@@ -1382,16 +1445,15 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
 }
 
 /// L-2 (third review): an admin action that changes nothing uses no checkpoint slack. While
-/// Vault is down at a boundary, the first revocation of a lease takes the slack; revoking it
+/// Vault is down at the bound, the first revocation of a lease takes the slack; revoking it
 /// again revokes nothing, so its record is appended as any other, fails, and is logged and
 /// counted instead.
 #[tokio::test]
 async fn a_revocation_that_revokes_nothing_uses_no_slack() {
     let h = Harness::start().await;
     let token = h.token().await;
-    to_odd_head(&h);
+    down_at_the_bound(&h);
     let head = h.state.audit.len().unwrap();
-    h.vault.set_mode(Mode::Down);
     let path = format!("/admin/leases/{}/revoke", lease_of(&h, &token));
     let (status, v) = h.post(&path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -1459,7 +1521,7 @@ async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
             "admin.agents.reload",
         ),
     ] {
-        to_odd_head(&h);
+        to_the_bound(&h);
         let head = h.state.audit.len().unwrap();
         let agents_before = h.state.clients.snapshot().sha256().0.to_string();
         rewrite(&end);

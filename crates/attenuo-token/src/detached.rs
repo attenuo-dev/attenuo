@@ -66,8 +66,8 @@ impl DetachedSigner {
     /// to answer by `deadline` ([`crate::ExternalSigner::sign_by`]) and is not asked at all
     /// once it has passed, which fails the signature with
     /// [`crate::SignerErrorKind::Timeout`]. A file key signs at once and ignores it. The audit
-    /// log gives each write transaction one such budget, shared by every checkpoint and anchor
-    /// it signs, so that the transaction holds the database's write lock for a bounded time.
+    /// log gives each checkpoint and anchor signature one such budget, and asks none inside a
+    /// transaction, so that a slow signer holds no lock (ADR-0037 section 6).
     #[must_use]
     pub fn within(&self, deadline: Instant) -> Self {
         Self {

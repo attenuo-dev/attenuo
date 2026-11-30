@@ -222,7 +222,7 @@ impl IssuerKey {
                     Some(d) if std::time::Instant::now() >= d => Err(SignerError::new(
                         signer.backend(),
                         SignerErrorKind::Timeout,
-                        "the signing budget of this audit transaction is spent; the signer was \
+                        "the signing budget of this audit signature is spent; the signer was \
                          not asked",
                     )),
                     Some(d) => signer.sign_by(message, d),

@@ -155,8 +155,11 @@ pub enum AuditError {
         fs: &'static str,
     },
     /// The issuer key is held by an external signer (ADR-0035) and it gave no usable signature
-    /// for a checkpoint or an anchor. Nothing of the transaction that needed it is written: an
-    /// append whose batch reaches a checkpoint fails whole (fail closed).
+    /// for a checkpoint or an anchor, or none within the signing budget. Checkpoints are signed
+    /// after the entries commit, so an append fails with this only when the log is at its tail
+    /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
+    /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
+    /// record is not written (fail closed). A prune that cannot sign writes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
 }

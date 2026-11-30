@@ -109,6 +109,9 @@ fn log_of(issuer: &Issuer, every: u64, n: usize) -> SqliteAudit {
         .with_checkpointing(issuer.detached_signer(), every);
     for i in 0..n {
         log.append(record(i)).unwrap();
+        // Checkpoints are signed after the commit: wait for each one, so every boundary
+        // gets its own.
+        log.settle_checkpoints().unwrap();
     }
     log
 }
@@ -349,6 +352,7 @@ fn a_prune_through_b_verifies_from_its_anchor() {
     );
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     seen.lock().unwrap().clear();
     let out = prune(&log, 20, Some("ab12")).unwrap();
@@ -436,6 +440,7 @@ fn a_head_with_a_checkpoint_gets_no_second_one() {
     );
     for i in 0..30 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     seen.lock().unwrap().clear();
     let out = prune(&log, 20, None).unwrap();
@@ -463,6 +468,7 @@ fn head_link_on_an_empty_table_continues_from_the_anchor() {
     for i in 0..15 {
         log.append(record(100 + i)).unwrap();
     }
+    log.settle_checkpoints().unwrap();
     let cp = log.last_checkpoint().unwrap().unwrap();
     assert!(cp.seq > out.anchor.anchor.prune_seq, "{cp:?}");
     exec(&log, "DELETE FROM audit;");

@@ -1,16 +1,15 @@
 === append faults, normal file, every 4
 trigger: Ok(()) [rows cafb47aed8ef626e]
-commit 0 synchronous=1
 empty:  [rows cafb47aed8ef626e]
-commit 0 synchronous=2
 empty synced:  [rows cafb47aed8ef626e]
 commit 1 synchronous=1
 commit 2 synchronous=1
 fault in the middle: ok 1, err sqlite error: boom, ok 2 [rows 5ed7f502377d4ba6]
 fault alone: err sqlite error: boom [rows 5ed7f502377d4ba6]
 commit 3 synchronous=1
+commit 4 synchronous=1
 sign a0b5b77cada03547 budget 0 good
-commit 4 synchronous=2
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:07Z
 commit 5 synchronous=1
 fault at the boundary: ok 3, err sqlite error: boom, ok 4, ok 5 [rows b4d058c3c6e22250]
@@ -19,123 +18,138 @@ fault synced: err sqlite error: boom, ok 6 [rows 69b1c26365dda2c5]
 no checkpoint can be inserted: Ok(()) [rows 69b1c26365dda2c5]
 commit 7 synchronous=1
 to 7: ok 7 [rows 77df071efead536c]
+commit 10 synchronous=1
 sign 995367ab438e21f3 budget 1 good
-sign 995367ab438e21f3 budget 2 good
-sign 6bf040490693d60a budget 3 good
-sign d62af3fd836d66dd budget 4 good
-checkpoint insert fails: err sqlite error: no checkpoint, err sqlite error: no checkpoint, err sqlite error: no checkpoint [rows 77df071efead536c]
-sign 52117981271f279e budget 5 good
-checkpoint insert fails, one: err sqlite error: no checkpoint [rows 77df071efead536c]
-sign d08cf3b11aea7c3f budget 6 good
-checkpoint insert fails, slack: err sqlite error: no checkpoint [rows 77df071efead536c]
-sign 4853835dd5251a8e budget 7 good
-checkpoint insert fails, synced: err sqlite error: no checkpoint [rows 77df071efead536c]
-remove it: Ok(()) [rows 77df071efead536c]
-sign 09c3258ea95c6b27 budget 8 good
-commit 17 synchronous=2
-hook checkpoint 16 at 2026-10-23T12:00:27Z
-crosses two boundaries: ok 8, ok 9, ok 10, ok 11, ok 12, ok 13, ok 14, ok 15, ok 16, ok 17 [rows 48585eb35870d87f]
+checkpoint insert fails: ok 8, ok 9, ok 10 [rows a59bc79b9dd27c10]
+commit 11 synchronous=1
+sign de5bdb2cff470911 budget 2 good
+checkpoint insert fails, one: ok 11 [rows 949dde9c88174d93]
+commit 12 synchronous=1
+sign cc04a869ed7d4aea budget 3 good
+checkpoint insert fails, slack: ok 12 [rows ce8db193148e40dd]
+sign cc04a869ed7d4aea budget 4 good
+checkpoint insert fails, synced: err audit storage error: checkpoint not stored: sqlite error: no checkpoint [rows ce8db193148e40dd]
+remove it: Ok(()) [rows ce8db193148e40dd]
+sign cc04a869ed7d4aea budget 5 good
+checkpoint 12 synchronous=2
+hook checkpoint 12 at 2026-10-23T12:00:17Z
 commit 19 synchronous=1
-slack flags short: ok 18, ok 19 [rows c1c8c910b4472c9f]
-sign ea9f251e0abd3c9b budget 9 good
-commit 20 synchronous=2
-hook checkpoint 20 at 2026-10-23T12:02:08Z
-slack flags empty: ok 20 [rows 2a538af777578b1d]
-commit 21 synchronous=1
-down between boundaries: ok 21 [rows 46fbd0320ab44814]
+sign 4e4797ca9338adc1 budget 6 good
+checkpoint 16 synchronous=2
+hook checkpoint 16 at 2026-10-23T12:00:22Z
 commit 22 synchronous=1
-down at boundary, eligible but not flagged: ok 22 [rows 1540d30f4c1d07d0]
-sign 3e9102f7a62f7b14 budget 10 down
-commit 23 synchronous=1
-sign 3e9102f7a62f7b14 budget 11 down
-sign 205ea7fa01e0e994 budget 12 down
-commit 24 synchronous=2
-down at boundary, all flagged, one not eligible: ok 23, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 24 [rows 5297b598e3901176]
-sign d6d03dca44fd5ba7 budget 13 down
-sign 389de3b5cc00b9cc budget 14 down
-commit 25 synchronous=2
-sign d6d03dca44fd5ba7 budget 15 down
-down, eligible flagged then unflagged: ok 25, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 6839fc94ab6770d2]
-sign d7d20c54ca3d79e1 budget 16 down
-commit 26 synchronous=2
-down, synced slack: ok 26 [rows 08fa4923a10677eb]
-sign bf04ade4d628eefa budget 17 down
-sign f79158292b878e4a budget 18 down
-commit 27 synchronous=2
-sign bf04ade4d628eefa budget 19 down
-down, slack to the end: ok 27, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows e509a4c994870e24]
-sign 8912015a5de032e6 budget 20 down
-down, one more: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows e509a4c994870e24]
-sign 31b992c8caba8fff budget 21 down
-sign 31b992c8caba8fff budget 22 down
-sign 3e32837cd75ceed5 budget 23 down
-down, too many at once: err checkpoint not signed: golden signer: the backend is unavailable: switched off, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows e509a4c994870e24]
-sign 884895af4336fecd budget 24 down
-sign 884895af4336fecd budget 25 good
-commit 28 synchronous=2
-hook checkpoint 28 at 2026-10-23T12:00:42Z
-commit 29 synchronous=1
-fails once then signs on retry: ok 28, ok 29 [rows 7db2c7bc57169e33]
-commit 30 synchronous=1
-back: ok 30 [rows 674bfe460b46b13b]
-sign 96a5a1148f017c88 budget 26 good
+sign d1891e103bdd7931 budget 7 good
+checkpoint 20 synchronous=2
+hook checkpoint 20 at 2026-10-23T12:00:26Z
+crosses two boundaries: ok 13, ok 14, ok 15, ok 16, ok 17, ok 18, ok 19, ok 20, ok 21, ok 22 [rows 4d5344b8175249a5]
+commit 24 synchronous=1
+sign 404c75d082e0ce21 budget 8 good
+checkpoint 24 synchronous=2
+hook checkpoint 24 at 2026-10-23T12:02:07Z
+slack flags short: ok 23, ok 24 [rows 2f76db8e6e50ffd6]
+commit 25 synchronous=1
+slack flags empty: ok 25 [rows e1f1ec5626367eb8]
+commit 26 synchronous=1
+down between boundaries: ok 26 [rows fe47df8a522cc7ff]
+commit 31 synchronous=1
+sign f136a44a552c1fbc budget 9 down
+down, to the ordinary bound: ok 27, ok 28, ok 29, ok 30, ok 31 [rows e0c9b5c21d9afe9f]
+sign 89e525c376e66396 budget 10 down
+down at boundary, eligible but not flagged: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows e0c9b5c21d9afe9f]
+sign 89e525c376e66396 budget 11 down
+commit 32 synchronous=1
+sign 49dd686ad2c04ac7 budget 12 down
+commit 33 synchronous=1
+sign d16df9e3096d08fc budget 13 down
+down at boundary, all flagged, one not eligible: ok 32, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 33 [rows d679c89e8d8ae29d]
+sign d16df9e3096d08fc budget 14 down
+commit 34 synchronous=1
+sign 9e635ef1553ec5c9 budget 15 down
+down, eligible flagged then unflagged: ok 34, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 7e5388f829415e26]
 commit 35 synchronous=2
-hook checkpoint 32 at 2026-10-23T12:00:46Z
-after: ok 31, ok 32, ok 33, ok 34, ok 35 [rows 448fff0a536715e1]
+sign 3545cceefc5b5814 budget 16 down
+down, synced slack: ok 35 [rows 613369fbf12b1a2f]
+sign 3545cceefc5b5814 budget 17 down
+down, one more: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 613369fbf12b1a2f]
+sign 3545cceefc5b5814 budget 18 down
+down, too many at once: err checkpoint not signed: golden signer: the backend is unavailable: switched off, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 613369fbf12b1a2f]
+sign 3545cceefc5b5814 budget 19 down
+fails once, refused at the bound: err checkpoint not signed: golden signer: the backend is unavailable: switched off, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 613369fbf12b1a2f]
+sign 3545cceefc5b5814 budget 20 good
+checkpoint 35 synchronous=2
+hook checkpoint 35 at 2026-10-23T12:00:36Z
+commit 36 synchronous=1
+sign fbe183a45cabc69a budget 21 good
+checkpoint 36 synchronous=2
+hook checkpoint 36 at 2026-10-23T12:00:44Z
+back: ok 36 [rows 2152b6d3875225ce]
+commit 41 synchronous=2
+sign 655b523577fa23b5 budget 22 good
+checkpoint 40 synchronous=2
+hook checkpoint 40 at 2026-10-23T12:00:48Z
+after: ok 37, ok 38, ok 39, ok 40, ok 41 [rows fccf473aed4221de]
 === append, full file, every 3
 commit 2 synchronous=2
 two: ok 1, ok 2 [rows d0632ede4ddca301]
-sign 4c945278ba175c7f budget 0 good
 commit 3 synchronous=2
+sign 4c945278ba175c7f budget 0 good
+checkpoint 3 synchronous=2
 hook checkpoint 3 at 2026-10-23T12:00:03Z
 boundary: ok 3 [rows 445642f23d93daad]
-sign bb91cbc11d4ae80d budget 1 good
 commit 6 synchronous=2
+sign bb91cbc11d4ae80d budget 1 good
+checkpoint 6 synchronous=2
 hook checkpoint 6 at 2026-10-23T12:00:06Z
 synced boundary: ok 4, ok 5, ok 6 [rows 40d167e930c798aa]
-sign 1a0efa92d65ef03e budget 2 down
-commit 7 synchronous=2
-commit 8 synchronous=2
-sign 66e86f37577a0d3e budget 3 down
-sign 0c27e78fafa8257d budget 4 down
-commit 9 synchronous=2
-sign e603769e966026e1 budget 5 down
-commit 10 synchronous=2
-sign ef5b7a0af10d61a7 budget 6 down
 commit 11 synchronous=2
-sign eb7709baf5c63d41 budget 7 down
-down mixed: ok 7, ok 8, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 9, ok 10, ok 11, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows f72e53930c5db7fd]
-sign 393c1add6307a755 budget 8 good
+sign 66e86f37577a0d3e budget 2 down
+sign b83aa3307fe60740 budget 3 down
 commit 12 synchronous=2
-hook checkpoint 12 at 2026-10-23T12:00:14Z
-back: ok 12 [rows ca20a95a3ee8155a]
+sign 03f9d6149596ee7e budget 4 down
+commit 13 synchronous=2
+sign c183d1f8c87aadf7 budget 5 down
+commit 14 synchronous=2
+sign 211efba6a73b8705 budget 6 down
+down mixed: ok 7, ok 8, ok 9, ok 10, ok 11, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 12, ok 13, ok 14, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 012da51e3efca225]
+sign 211efba6a73b8705 budget 7 good
+checkpoint 14 synchronous=2
+hook checkpoint 14 at 2026-10-23T12:00:15Z
+commit 15 synchronous=2
+sign dad3896863a02243 budget 8 good
+checkpoint 15 synchronous=2
+hook checkpoint 15 at 2026-10-23T12:00:14Z
+back: ok 15 [rows 8a334230f2916269]
 === append, memory, every 3
 commit 2 synchronous=2
 two: ok 1, ok 2 [rows d0632ede4ddca301]
-sign 4c945278ba175c7f budget 0 good
 commit 3 synchronous=2
+sign 4c945278ba175c7f budget 0 good
+checkpoint 3 synchronous=2
 hook checkpoint 3 at 2026-10-23T12:00:03Z
 boundary: ok 3 [rows 445642f23d93daad]
-sign bb91cbc11d4ae80d budget 1 good
 commit 6 synchronous=2
+sign bb91cbc11d4ae80d budget 1 good
+checkpoint 6 synchronous=2
 hook checkpoint 6 at 2026-10-23T12:00:06Z
 synced boundary: ok 4, ok 5, ok 6 [rows 40d167e930c798aa]
-sign 1a0efa92d65ef03e budget 2 down
-commit 7 synchronous=2
-commit 8 synchronous=2
-sign 66e86f37577a0d3e budget 3 down
-sign 0c27e78fafa8257d budget 4 down
-commit 9 synchronous=2
-sign e603769e966026e1 budget 5 down
-commit 10 synchronous=2
-sign ef5b7a0af10d61a7 budget 6 down
 commit 11 synchronous=2
-sign eb7709baf5c63d41 budget 7 down
-down mixed: ok 7, ok 8, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 9, ok 10, ok 11, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows f72e53930c5db7fd]
-sign 393c1add6307a755 budget 8 good
+sign 66e86f37577a0d3e budget 2 down
+sign b83aa3307fe60740 budget 3 down
 commit 12 synchronous=2
-hook checkpoint 12 at 2026-10-23T12:00:14Z
-back: ok 12 [rows ca20a95a3ee8155a]
+sign 03f9d6149596ee7e budget 4 down
+commit 13 synchronous=2
+sign c183d1f8c87aadf7 budget 5 down
+commit 14 synchronous=2
+sign 211efba6a73b8705 budget 6 down
+down mixed: ok 7, ok 8, ok 9, ok 10, ok 11, err checkpoint not signed: golden signer: the backend is unavailable: switched off, ok 12, ok 13, ok 14, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 012da51e3efca225]
+sign 211efba6a73b8705 budget 7 good
+checkpoint 14 synchronous=2
+hook checkpoint 14 at 2026-10-23T12:00:15Z
+commit 15 synchronous=2
+sign dad3896863a02243 budget 8 good
+checkpoint 15 synchronous=2
+hook checkpoint 15 at 2026-10-23T12:00:14Z
+back: ok 15 [rows 8a334230f2916269]
 === append, every 0
 commit 5 synchronous=1
 a: ok 1, ok 2, ok 3, ok 4, ok 5 [rows 10307c8491349525]
@@ -147,54 +161,74 @@ a: ok 1, ok 2, ok 3, ok 4, ok 5 [rows 10307c8491349525]
 commit 7 synchronous=2
 b: ok 6, ok 7 [rows 4a9a3e413704d682]
 === slack cap, every 100
-commit 96 synchronous=1
-1..=96: ok 1, ok 2, ok 3, ok 4, ok 5, ok 6, ok 7, ok 8, ok 9, ok 10, ok 11, ok 12, ok 13, ok 14, ok 15, ok 16, ok 17, ok 18, ok 19, ok 20, ok 21, ok 22, ok 23, ok 24, ok 25, ok 26, ok 27, ok 28, ok 29, ok 30, ok 31, ok 32, ok 33, ok 34, ok 35, ok 36, ok 37, ok 38, ok 39, ok 40, ok 41, ok 42, ok 43, ok 44, ok 45, ok 46, ok 47, ok 48, ok 49, ok 50, ok 51, ok 52, ok 53, ok 54, ok 55, ok 56, ok 57, ok 58, ok 59, ok 60, ok 61, ok 62, ok 63, ok 64, ok 65, ok 66, ok 67, ok 68, ok 69, ok 70, ok 71, ok 72, ok 73, ok 74, ok 75, ok 76, ok 77, ok 78, ok 79, ok 80, ok 81, ok 82, ok 83, ok 84, ok 85, ok 86, ok 87, ok 88, ok 89, ok 90, ok 91, ok 92, ok 93, ok 94, ok 95, ok 96 [rows 30395c359c5319c0]
 commit 99 synchronous=1
-97..=99: ok 97, ok 98, ok 99 [rows 571d203a42cb98f5]
-sign 10f098929ab7f815 budget 0 down
-commit 100 synchronous=2
-1 in the slack: ok 100 [rows 2b76a9cd44b32a0b]
-sign 075c48e6cd2410f4 budget 1 down
-commit 130 synchronous=2
-30 in the slack: ok 101, ok 102, ok 103, ok 104, ok 105, ok 106, ok 107, ok 108, ok 109, ok 110, ok 111, ok 112, ok 113, ok 114, ok 115, ok 116, ok 117, ok 118, ok 119, ok 120, ok 121, ok 122, ok 123, ok 124, ok 125, ok 126, ok 127, ok 128, ok 129, ok 130 [rows 07f2d7f726acfad8]
-sign 0e5d146542157e8e budget 2 down
-commit 162 synchronous=2
-32 in the slack: ok 131, ok 132, ok 133, ok 134, ok 135, ok 136, ok 137, ok 138, ok 139, ok 140, ok 141, ok 142, ok 143, ok 144, ok 145, ok 146, ok 147, ok 148, ok 149, ok 150, ok 151, ok 152, ok 153, ok 154, ok 155, ok 156, ok 157, ok 158, ok 159, ok 160, ok 161, ok 162 [rows febcb297bc2fca44]
-sign 3bbe41eb18ba01fe budget 3 down
-commit 163 synchronous=2
-1 in the slack: ok 163 [rows 5d032148102d2004]
-sign bcee66ea06ddd4ad budget 4 down
-1 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 5d032148102d2004]
-sign 07b053a560255019 budget 5 down
-sign eaf0af76eab9d47c budget 6 down
-sign e4b46d56e22521b0 budget 7 down
-2 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 5d032148102d2004]
-sign 1b0042b9978bbb04 budget 8 down
-1 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 5d032148102d2004]
-sign 6d05858b2148c3ac budget 9 good
-commit 164 synchronous=2
-hook checkpoint 164 at 2026-10-23T12:08:20Z
-back: ok 164 [rows 0e2ac38ddf9f42c3]
-sign b4d33056f927764d budget 10 good
-commit 203 synchronous=2
-hook checkpoint 200 at 2026-10-23T12:08:56Z
-to 200: ok 165, ok 166, ok 167, ok 168, ok 169, ok 170, ok 171, ok 172, ok 173, ok 174, ok 175, ok 176, ok 177, ok 178, ok 179, ok 180, ok 181, ok 182, ok 183, ok 184, ok 185, ok 186, ok 187, ok 188, ok 189, ok 190, ok 191, ok 192, ok 193, ok 194, ok 195, ok 196, ok 197, ok 198, ok 199, ok 200, ok 201, ok 202, ok 203 [rows 2e29099acc5c3f1d]
+1..=99: ok 1, ok 2, ok 3, ok 4, ok 5, ok 6, ok 7, ok 8, ok 9, ok 10, ok 11, ok 12, ok 13, ok 14, ok 15, ok 16, ok 17, ok 18, ok 19, ok 20, ok 21, ok 22, ok 23, ok 24, ok 25, ok 26, ok 27, ok 28, ok 29, ok 30, ok 31, ok 32, ok 33, ok 34, ok 35, ok 36, ok 37, ok 38, ok 39, ok 40, ok 41, ok 42, ok 43, ok 44, ok 45, ok 46, ok 47, ok 48, ok 49, ok 50, ok 51, ok 52, ok 53, ok 54, ok 55, ok 56, ok 57, ok 58, ok 59, ok 60, ok 61, ok 62, ok 63, ok 64, ok 65, ok 66, ok 67, ok 68, ok 69, ok 70, ok 71, ok 72, ok 73, ok 74, ok 75, ok 76, ok 77, ok 78, ok 79, ok 80, ok 81, ok 82, ok 83, ok 84, ok 85, ok 86, ok 87, ok 88, ok 89, ok 90, ok 91, ok 92, ok 93, ok 94, ok 95, ok 96, ok 97, ok 98, ok 99 [rows f34d5272929984eb]
+commit 163 synchronous=1
+sign 9f736141d12e789c budget 0 down
+100..=163: ok 100, ok 101, ok 102, ok 103, ok 104, ok 105, ok 106, ok 107, ok 108, ok 109, ok 110, ok 111, ok 112, ok 113, ok 114, ok 115, ok 116, ok 117, ok 118, ok 119, ok 120, ok 121, ok 122, ok 123, ok 124, ok 125, ok 126, ok 127, ok 128, ok 129, ok 130, ok 131, ok 132, ok 133, ok 134, ok 135, ok 136, ok 137, ok 138, ok 139, ok 140, ok 141, ok 142, ok 143, ok 144, ok 145, ok 146, ok 147, ok 148, ok 149, ok 150, ok 151, ok 152, ok 153, ok 154, ok 155, ok 156, ok 157, ok 158, ok 159, ok 160, ok 161, ok 162, ok 163 [rows 250b1b2c6e51bbd0]
+commit 164 synchronous=1
+sign 4e5e1170d0459d9c budget 1 down
+1 in the slack: ok 164 [rows 1ebd2650d7b0c07b]
+commit 194 synchronous=1
+sign b542c62b683ecd31 budget 2 down
+30 in the slack: ok 165, ok 166, ok 167, ok 168, ok 169, ok 170, ok 171, ok 172, ok 173, ok 174, ok 175, ok 176, ok 177, ok 178, ok 179, ok 180, ok 181, ok 182, ok 183, ok 184, ok 185, ok 186, ok 187, ok 188, ok 189, ok 190, ok 191, ok 192, ok 193, ok 194 [rows 0846213727a9594c]
+commit 226 synchronous=1
+sign 76ca59630af680e7 budget 3 down
+32 in the slack: ok 195, ok 196, ok 197, ok 198, ok 199, ok 200, ok 201, ok 202, ok 203, ok 204, ok 205, ok 206, ok 207, ok 208, ok 209, ok 210, ok 211, ok 212, ok 213, ok 214, ok 215, ok 216, ok 217, ok 218, ok 219, ok 220, ok 221, ok 222, ok 223, ok 224, ok 225, ok 226 [rows ee59cc7dce82ab28]
+commit 227 synchronous=1
+sign de45dd1a207ac6b9 budget 4 down
+1 in the slack: ok 227 [rows de65beb8aeeabdbc]
+sign de45dd1a207ac6b9 budget 5 down
+1 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows de65beb8aeeabdbc]
+sign de45dd1a207ac6b9 budget 6 down
+2 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows de65beb8aeeabdbc]
+sign de45dd1a207ac6b9 budget 7 down
+1 in the slack: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows de65beb8aeeabdbc]
+sign de45dd1a207ac6b9 budget 8 good
+checkpoint 227 synchronous=2
+hook checkpoint 227 at 2026-10-23T12:04:23Z
+commit 228 synchronous=1
+back: ok 228 [rows 05eacd25207086d6]
+commit 300 synchronous=1
+sign 47928c999d67eddb budget 9 good
+checkpoint 300 synchronous=2
+hook checkpoint 300 at 2026-10-23T12:09:32Z
+to 300: ok 229, ok 230, ok 231, ok 232, ok 233, ok 234, ok 235, ok 236, ok 237, ok 238, ok 239, ok 240, ok 241, ok 242, ok 243, ok 244, ok 245, ok 246, ok 247, ok 248, ok 249, ok 250, ok 251, ok 252, ok 253, ok 254, ok 255, ok 256, ok 257, ok 258, ok 259, ok 260, ok 261, ok 262, ok 263, ok 264, ok 265, ok 266, ok 267, ok 268, ok 269, ok 270, ok 271, ok 272, ok 273, ok 274, ok 275, ok 276, ok 277, ok 278, ok 279, ok 280, ok 281, ok 282, ok 283, ok 284, ok 285, ok 286, ok 287, ok 288, ok 289, ok 290, ok 291, ok 292, ok 293, ok 294, ok 295, ok 296, ok 297, ok 298, ok 299, ok 300 [rows 75993600ad10696a]
 === every 1
-sign 4c945278ba175c7f budget 0 good
-commit 3 synchronous=2
+commit 1 synchronous=1
+sign 1d0a652cfd44f304 budget 0 good
+checkpoint 1 synchronous=2
+hook checkpoint 1 at 2026-10-23T12:00:01Z
+commit 2 synchronous=1
+sign 2d7b41587bc61447 budget 1 good
+checkpoint 2 synchronous=2
+hook checkpoint 2 at 2026-10-23T12:00:02Z
+commit 3 synchronous=1
+sign 4c945278ba175c7f budget 2 good
+checkpoint 3 synchronous=2
 hook checkpoint 3 at 2026-10-23T12:00:03Z
-three: ok 1, ok 2, ok 3 [rows 31d237868753f9ce]
-sign 6c826595a7edfd77 budget 1 down
-sign 2bb18172eac4ba3b budget 2 down
-commit 4 synchronous=2
-sign 6c826595a7edfd77 budget 3 down
-slack of one: ok 4, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows ab3f3101c41a3efe]
-sign 6ef537ac18d21a86 budget 4 down
-spent: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows ab3f3101c41a3efe]
-sign 779a8974f3844a4b budget 5 good
-commit 6 synchronous=2
-hook checkpoint 6 at 2026-10-23T12:00:08Z
-back: ok 5, ok 6 [rows e0027cf27a6341a8]
+three: ok 1, ok 2, ok 3 [rows e190ec2b05ad482b]
+commit 4 synchronous=1
+sign d6630e0af5830422 budget 3 down
+down, the ordinary one: ok 4 [rows 257e8e060ee4ad47]
+commit 5 synchronous=1
+sign 547fb3c2f0a30b2b budget 4 down
+sign 547fb3c2f0a30b2b budget 5 down
+slack of one: ok 5, err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 16f33ec96bb72af2]
+sign 547fb3c2f0a30b2b budget 6 down
+spent: err checkpoint not signed: golden signer: the backend is unavailable: switched off [rows 16f33ec96bb72af2]
+sign 547fb3c2f0a30b2b budget 7 good
+checkpoint 5 synchronous=2
+hook checkpoint 5 at 2026-10-23T12:00:04Z
+commit 6 synchronous=1
+sign 47d0c2cbdb0ce8bc budget 8 good
+checkpoint 6 synchronous=2
+hook checkpoint 6 at 2026-10-23T12:00:07Z
+commit 7 synchronous=1
+sign 1d7b0dc40db09b34 budget 9 good
+checkpoint 7 synchronous=2
+hook checkpoint 7 at 2026-10-23T12:00:08Z
+back: ok 6, ok 7 [rows c4b2ac227c78408d]
 === prune guards
 commit 1 synchronous=1
 r1: ok 1 [rows 3043f9f3b496ad41]
@@ -202,8 +236,9 @@ commit 2 synchronous=1
 r2: ok 2 [rows c73f9fd30e642c1e]
 commit 3 synchronous=1
 r3: ok 3 [rows 022b761f1e8b5be8]
+commit 4 synchronous=1
 sign cdddb507ff967f97 budget 0 good
-commit 4 synchronous=2
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:04Z
 r4: ok 4 [rows 6bed4ea9513e219e]
 commit 5 synchronous=1
@@ -212,8 +247,9 @@ commit 6 synchronous=1
 r6: ok 6 [rows 15a47babc1a5f5c9]
 commit 7 synchronous=1
 r7: ok 7 [rows 7d771e3059c48cf7]
+commit 8 synchronous=1
 sign 82d16b627180fe7d budget 1 good
-commit 8 synchronous=2
+checkpoint 8 synchronous=2
 hook checkpoint 8 at 2026-10-23T12:00:08Z
 r8: ok 8 [rows 120d75a52ef88be6]
 commit 9 synchronous=1
@@ -222,8 +258,9 @@ commit 10 synchronous=1
 r10: ok 10 [rows 627934979d5a37f0]
 commit 11 synchronous=1
 r11: ok 11 [rows 0a79371bc09d8c99]
+commit 12 synchronous=1
 sign 41b9d858e266b334 budget 2 good
-commit 12 synchronous=2
+checkpoint 12 synchronous=2
 hook checkpoint 12 at 2026-10-23T12:00:12Z
 r12: ok 12 [rows 06ba8b224e76869a]
 commit 13 synchronous=1
@@ -250,64 +287,63 @@ strict gone: Ok(()) [rows 94ebb56b0d37aee6]
 lag lets 4: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 6; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 94ebb56b0d37aee6]
 expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the log starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 94ebb56b0d37aee6]
 expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the log (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 94ebb56b0d37aee6]
-fails at 1: err audit storage error: prune step 1 failed on purpose / Storage [rows 94ebb56b0d37aee6]
 sign 586439f4de941685 budget 3 good
-fails at 2: err audit storage error: prune step 2 failed on purpose / Storage [rows 94ebb56b0d37aee6]
-sign 586439f4de941685 budget 4 good
-fails at 3: err audit storage error: prune step 3 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+sign 27753824b745a59a budget 4 good
+fails at 1: err audit storage error: prune step 1 failed on purpose / Storage [rows 94ebb56b0d37aee6]
 sign 586439f4de941685 budget 5 good
-sign 27753824b745a59a budget 5 good
-fails at 4: err audit storage error: prune step 4 failed on purpose / Storage [rows 94ebb56b0d37aee6]
-sign 586439f4de941685 budget 6 good
 sign 27753824b745a59a budget 6 good
-sign 6f8be012cbc2197f budget 6 good
-fails at 5: err audit storage error: prune step 5 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+fails at 2: err audit storage error: prune step 2 failed on purpose / Storage [rows 94ebb56b0d37aee6]
 sign 586439f4de941685 budget 7 good
-sign 27753824b745a59a budget 7 good
-sign 6f8be012cbc2197f budget 7 good
-fails at 6: err audit storage error: prune step 6 failed on purpose / Storage [rows 94ebb56b0d37aee6]
-sign 586439f4de941685 budget 8 good
-sign 27753824b745a59a budget 8 down
-anchor not signed: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 94ebb56b0d37aee6]
+sign 27753824b745a59a budget 8 good
+fails at 3: err audit storage error: prune step 3 failed on purpose / Storage [rows 94ebb56b0d37aee6]
 sign 586439f4de941685 budget 9 good
-sign 27753824b745a59a budget 9 good
-sign 6f8be012cbc2197f budget 9 down
-after not signed: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 94ebb56b0d37aee6]
-trigger: Ok(()) [rows 94ebb56b0d37aee6]
-sign 586439f4de941685 budget 10 good
 sign 27753824b745a59a budget 10 good
-sign 6f8be012cbc2197f budget 10 good
+fails at 4: err audit storage error: prune step 4 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+sign 586439f4de941685 budget 11 good
+sign 27753824b745a59a budget 12 good
+fails at 5: err audit storage error: prune step 5 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+sign 586439f4de941685 budget 13 good
+sign 27753824b745a59a budget 14 good
+fails at 6: err audit storage error: prune step 6 failed on purpose / Storage [rows 94ebb56b0d37aee6]
+sign 586439f4de941685 budget 15 good
+sign 27753824b745a59a budget 16 down
+anchor not signed: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 94ebb56b0d37aee6]
+trigger: Ok(()) [rows 94ebb56b0d37aee6]
+sign 586439f4de941685 budget 17 good
+sign 27753824b745a59a budget 18 good
 anchor insert fails: err sqlite error: no anchor / Database [rows 94ebb56b0d37aee6]
 trigger gone: Ok(()) [rows 94ebb56b0d37aee6]
 bad head checkpoint: Ok(()) [rows b16ca3d5fa6fec01]
 corrupt: err corrupt audit entry at seq 14: a stored checkpoint disagrees with the log at its seq / Corrupt [rows b16ca3d5fa6fec01]
 gone: Ok(()) [rows 94ebb56b0d37aee6]
-sign 586439f4de941685 budget 11 good
-sign 27753824b745a59a budget 11 good
-sign 6f8be012cbc2197f budget 11 good
+sign 586439f4de941685 budget 19 good
+sign 27753824b745a59a budget 20 good
 prune 4 synchronous=2
 hook checkpoint 14 at 2026-10-24T00:00:00Z
 hook anchor 4 prune 15
+sign 6f8be012cbc2197f budget 21 down
+first, after not signed: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: false } [rows 04102f50c125ac55]
+repeat, expect ok: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 04102f50c125ac55]
+repeat, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 04102f50c125ac55]
+repeat, expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the stored prune through this seq (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 04102f50c125ac55]
+conflict, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 04102f50c125ac55]
+conflict: err prune refused (prune_conflict): the log was already pruned through seq 4 with another archive_sha256 / PruneRefused [rows 04102f50c125ac55]
+repeat while deleting, sink behind: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: None, already: true } [rows 04102f50c125ac55]
+in progress: err prune refused (prune_in_progress): the prune through seq 4 is still deleting its rows; try again once it is done / PruneRefused [rows 04102f50c125ac55]
+in progress, below: err prune refused (audit_pruned): the log is already pruned through seq 4; its first retained seq is 5 / PruneRefused [rows 04102f50c125ac55]
+step: PruneStep { through_seq: Some(4), deleted: 3, done: false } [rows ef1f28e597f2f459]
+step: PruneStep { through_seq: Some(4), deleted: 1, done: true } [rows 7a6ff7b242596129]
+anchor not shipped: err prune refused (sink_behind): [audit.sink] has not delivered the anchor of the prune through seq 4 yet; try again once it has / PruneRefused [rows 7a6ff7b242596129]
+anchor not shipped, no sink: err prune refused (prune_not_at_checkpoint): seq 9 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 7a6ff7b242596129]
+shipped: Ok(()) [rows 6d72ea886c14a47b]
+expect from after a prune: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 6d72ea886c14a47b]
+second: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows 6d72ea886c14a47b]
+step: PruneStep { through_seq: None, deleted: 0, done: false } [rows 6d72ea886c14a47b]
+commit 18 synchronous=1
+sign 6f8be012cbc2197f budget 22 good
+sign 4b3badaabb6be7df budget 23 good
+checkpoint 15,16 synchronous=2
 hook checkpoint 15 at 2026-10-24T00:00:00Z
-first: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: Some(Checkpoint { seq: 15, head_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Fwix4aZst-wHj37tqOA3RKJQ2H9dc8dK-Kh1CcYNc-brO1uZWGaR4a2KgvEGpbH1UgEVSGGJPpWFkqa_FLaECQ" }), already: false } [rows 016be402fc1de4c1]
-repeat, expect ok: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: Some(Checkpoint { seq: 15, head_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Fwix4aZst-wHj37tqOA3RKJQ2H9dc8dK-Kh1CcYNc-brO1uZWGaR4a2KgvEGpbH1UgEVSGGJPpWFkqa_FLaECQ" }), already: true } [rows 016be402fc1de4c1]
-repeat, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 016be402fc1de4c1]
-repeat, expect hash: err prune refused (prune_archive_mismatch): the archive's last entry hash 00 is not the entry hash at seq 4 in the stored prune through this seq (4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b) / PruneRefused [rows 016be402fc1de4c1]
-conflict, expect from: err prune refused (prune_archive_mismatch): the archive starts at seq 2, but the stored prune through this seq starts at seq 1: the entries before seq 2 would be pruned without being archived / PruneRefused [rows 016be402fc1de4c1]
-conflict: err prune refused (prune_conflict): the log was already pruned through seq 4 with another archive_sha256 / PruneRefused [rows 016be402fc1de4c1]
-repeat while deleting, sink behind: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 4, through_hash: "4560a5b907cad0564ae2c00e75cbe7c8604b952b246c478b9ea005a3b6eb060b", prune_seq: 15, prune_entry_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", previous_through_seq: None, archive_sha256: Some("aa"), at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "yYDUHGEIed1JKAGbYnIYisvBOMCnOUT29-ZxrENhH4KxeLfOkupBEFATlI5hhmpr71GgO7RJCFdcPY_jxyW7CA" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 14, head_hash: "5b4d73a18b0713f658984be39f652043ceed30d435cbb4015a0205e6b3369de4", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "SAY4_uNyynB9vroIlIh96JWYwAu1kl-PUATu-3PQm5HQOufwuidok-KZwKqvB_cZwUXEjNIUfYExStZNM2ckCg" }), checkpoint_after: Some(Checkpoint { seq: 15, head_hash: "4519cad8a80f03c046c2d4c3ecd9ab26bcb7b743787bbc9d33db70a9211b02a7", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Fwix4aZst-wHj37tqOA3RKJQ2H9dc8dK-Kh1CcYNc-brO1uZWGaR4a2KgvEGpbH1UgEVSGGJPpWFkqa_FLaECQ" }), already: true } [rows 016be402fc1de4c1]
-in progress: err prune refused (prune_in_progress): the prune through seq 4 is still deleting its rows; try again once it is done / PruneRefused [rows 016be402fc1de4c1]
-in progress, below: err prune refused (audit_pruned): the log is already pruned through seq 4; its first retained seq is 5 / PruneRefused [rows 016be402fc1de4c1]
-step: PruneStep { through_seq: Some(4), deleted: 3, done: false } [rows ae086c4ce40bcf60]
-step: PruneStep { through_seq: Some(4), deleted: 1, done: true } [rows 6831e708334300a2]
-anchor not shipped: err prune refused (sink_behind): [audit.sink] has not delivered the anchor of the prune through seq 4 yet; try again once it has / PruneRefused [rows 6831e708334300a2]
-anchor not shipped, no sink: err prune refused (prune_not_at_checkpoint): seq 9 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 6831e708334300a2]
-shipped: Ok(()) [rows ce346a5cab33873a]
-expect from after a prune: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows ce346a5cab33873a]
-second: err prune refused (export_behind): [[audit.export]] `lag` has not delivered the records through seq 8: it lets a prune reach seq 7; try again once it has delivered them, or set its max_lag_records / PruneRefused [rows ce346a5cab33873a]
-step: PruneStep { through_seq: None, deleted: 0, done: false } [rows ce346a5cab33873a]
-sign 4b3badaabb6be7df budget 12 good
-commit 18 synchronous=2
 hook checkpoint 16 at 2026-10-23T12:01:40Z
 more: ok 16, ok 17, ok 18 [rows 6258d832f9f87d88]
 already: err prune refused (prune_not_at_checkpoint): seq 6 has no signed checkpoint that matches its entry; ask GET /admin/audit/prune/plan for a boundary at a checkpoint / PruneRefused [rows 6258d832f9f87d88]
@@ -315,14 +351,16 @@ repeat of the first: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { thro
 === prune, full file
 commit 1 synchronous=2
 r1: ok 1 [rows ccf0e446c967fb48]
-sign 2d7b41587bc61447 budget 0 good
 commit 2 synchronous=2
+sign 2d7b41587bc61447 budget 0 good
+checkpoint 2 synchronous=2
 hook checkpoint 2 at 2026-10-23T12:00:02Z
 r2: ok 2 [rows 4e59bae1fdcebc13]
 commit 3 synchronous=2
 r3: ok 3 [rows 94a0ce9be82d7c1a]
-sign cdddb507ff967f97 budget 1 good
 commit 4 synchronous=2
+sign cdddb507ff967f97 budget 1 good
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:04Z
 r4: ok 4 [rows 51368caef1dbcd20]
 commit 5 synchronous=2
@@ -330,38 +368,43 @@ r5: ok 5 [rows 430325520b14beb5]
 sign b016142b3a6dcfe8 budget 2 down
 down: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 430325520b14beb5]
 sign b016142b3a6dcfe8 budget 3 good
-sign e51f291938a8980d budget 3 good
-sign 1cc9f3992a5235de budget 3 good
+sign e51f291938a8980d budget 4 good
 prune 2 synchronous=2
 hook checkpoint 5 at 2026-10-24T00:00:00Z
 hook anchor 2 prune 6
+sign 1cc9f3992a5235de budget 5 good
+checkpoint 6 synchronous=2
 hook checkpoint 6 at 2026-10-24T00:00:00Z
 made: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 2, through_hash: "8c14f82826e0a81aed773ac8d04bb4eb1067e6782ff8fe8fc4151b4e28c06c0a", prune_seq: 6, prune_entry_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", previous_through_seq: None, archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "5RbJv-_S2mJcDLi9VvS2DqeB6QuN6B81yXuH0segkAeWvlt6v_LbQFQy_mB0-jkhQNGuVNhO5AIyl_OQQ7UDBg" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 5, head_hash: "c24f7c65fe2aafbc3ee2151d40d9e7fed95208c52de1930a312614c3f051e7b8", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "FmOyg3cX1z-WiNyCP2Nc2xDoNenW_eNjbBRDf6yt9GFyQ0YxiG-L6PdmEN7CEUH2H4N7BBsbFbXL62q_mUOqBA" }), checkpoint_after: Some(Checkpoint { seq: 6, head_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "lBVBR6sODgfAGnMLntlv6j8kKBAqPrLQjomBidA5GKrZ2WPhtKdXv5UP8k20GS46Ht38oP1_-Oshgc7Xa2z-DA" }), already: false } [rows 3a4b99ca32b53f4e]
 step: PruneStep { through_seq: Some(2), deleted: 2, done: true } [rows 640c446d78ea9a39]
-sign 061bb56c9a9ac553 budget 4 good
-sign 026255c8820eb946 budget 4 good
+sign 061bb56c9a9ac553 budget 6 good
 prune 6 synchronous=2
 hook anchor 6 prune 7
+sign 026255c8820eb946 budget 7 good
+checkpoint 7 synchronous=2
 hook checkpoint 7 at 2026-10-24T00:00:00Z
 made again at the head: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 6, through_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", prune_seq: 7, prune_entry_hash: "175d1717fde8a9143224e75977de05fdb642f75e716cbf42aaa9d47494b44b0d", previous_through_seq: Some(2), archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Od4EPq8JhzLLHu7pEVQM_CRg3EB0hhQAjJFJvIy5_0zQcJZgmxdEENhIkc-Hk1NCEbGWdR53R3OknJZ-eRmfBw" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 6, head_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "lBVBR6sODgfAGnMLntlv6j8kKBAqPrLQjomBidA5GKrZ2WPhtKdXv5UP8k20GS46Ht38oP1_-Oshgc7Xa2z-DA" }), checkpoint_after: Some(Checkpoint { seq: 7, head_hash: "175d1717fde8a9143224e75977de05fdb642f75e716cbf42aaa9d47494b44b0d", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Nhgg2Hfel5gN3Ph4O0LyXFSbaAvBtK2HJHJUsKXyeNk48HPpEGQPFRbPjSyjWlfMsqcj7UVEz37OMfLMapBlBw" }), already: false } [rows 1f4370add0429a66]
 through the prune record: err prune refused (prune_in_progress): the prune through seq 6 is still deleting its rows; try again once it is done / PruneRefused [rows 1f4370add0429a66]
 step: PruneStep { through_seq: Some(6), deleted: 3, done: false } [rows 0ef61ad9cf251c48]
 step: PruneStep { through_seq: Some(6), deleted: 1, done: true } [rows 2db1dd533e970fea]
-sign 8536ade0e350fc24 budget 5 good
 commit 9 synchronous=2
+sign 8536ade0e350fc24 budget 8 good
+checkpoint 8 synchronous=2
 hook checkpoint 8 at 2026-10-23T12:00:06Z
 on an emptied log: ok 8, ok 9 [rows 4cfe8c64c37e6ca2]
 === prune, memory
 commit 1 synchronous=2
 r1: ok 1 [rows ccf0e446c967fb48]
-sign 2d7b41587bc61447 budget 0 good
 commit 2 synchronous=2
+sign 2d7b41587bc61447 budget 0 good
+checkpoint 2 synchronous=2
 hook checkpoint 2 at 2026-10-23T12:00:02Z
 r2: ok 2 [rows 4e59bae1fdcebc13]
 commit 3 synchronous=2
 r3: ok 3 [rows 94a0ce9be82d7c1a]
-sign cdddb507ff967f97 budget 1 good
 commit 4 synchronous=2
+sign cdddb507ff967f97 budget 1 good
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:04Z
 r4: ok 4 [rows 51368caef1dbcd20]
 commit 5 synchronous=2
@@ -369,40 +412,45 @@ r5: ok 5 [rows 430325520b14beb5]
 sign b016142b3a6dcfe8 budget 2 down
 down: err checkpoint not signed: golden signer: the backend is unavailable: switched off / Signer [rows 430325520b14beb5]
 sign b016142b3a6dcfe8 budget 3 good
-sign e51f291938a8980d budget 3 good
-sign 1cc9f3992a5235de budget 3 good
+sign e51f291938a8980d budget 4 good
 prune 2 synchronous=2
 hook checkpoint 5 at 2026-10-24T00:00:00Z
 hook anchor 2 prune 6
+sign 1cc9f3992a5235de budget 5 good
+checkpoint 6 synchronous=2
 hook checkpoint 6 at 2026-10-24T00:00:00Z
 made: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 2, through_hash: "8c14f82826e0a81aed773ac8d04bb4eb1067e6782ff8fe8fc4151b4e28c06c0a", prune_seq: 6, prune_entry_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", previous_through_seq: None, archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "5RbJv-_S2mJcDLi9VvS2DqeB6QuN6B81yXuH0segkAeWvlt6v_LbQFQy_mB0-jkhQNGuVNhO5AIyl_OQQ7UDBg" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 5, head_hash: "c24f7c65fe2aafbc3ee2151d40d9e7fed95208c52de1930a312614c3f051e7b8", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "FmOyg3cX1z-WiNyCP2Nc2xDoNenW_eNjbBRDf6yt9GFyQ0YxiG-L6PdmEN7CEUH2H4N7BBsbFbXL62q_mUOqBA" }), checkpoint_after: Some(Checkpoint { seq: 6, head_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "lBVBR6sODgfAGnMLntlv6j8kKBAqPrLQjomBidA5GKrZ2WPhtKdXv5UP8k20GS46Ht38oP1_-Oshgc7Xa2z-DA" }), already: false } [rows 3a4b99ca32b53f4e]
 step: PruneStep { through_seq: Some(2), deleted: 2, done: true } [rows 640c446d78ea9a39]
-sign 061bb56c9a9ac553 budget 4 good
-sign 026255c8820eb946 budget 4 good
+sign 061bb56c9a9ac553 budget 6 good
 prune 6 synchronous=2
 hook anchor 6 prune 7
+sign 026255c8820eb946 budget 7 good
+checkpoint 7 synchronous=2
 hook checkpoint 7 at 2026-10-24T00:00:00Z
 made again at the head: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 6, through_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", prune_seq: 7, prune_entry_hash: "175d1717fde8a9143224e75977de05fdb642f75e716cbf42aaa9d47494b44b0d", previous_through_seq: Some(2), archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Od4EPq8JhzLLHu7pEVQM_CRg3EB0hhQAjJFJvIy5_0zQcJZgmxdEENhIkc-Hk1NCEbGWdR53R3OknJZ-eRmfBw" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 6, head_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "lBVBR6sODgfAGnMLntlv6j8kKBAqPrLQjomBidA5GKrZ2WPhtKdXv5UP8k20GS46Ht38oP1_-Oshgc7Xa2z-DA" }), checkpoint_after: Some(Checkpoint { seq: 7, head_hash: "175d1717fde8a9143224e75977de05fdb642f75e716cbf42aaa9d47494b44b0d", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "Nhgg2Hfel5gN3Ph4O0LyXFSbaAvBtK2HJHJUsKXyeNk48HPpEGQPFRbPjSyjWlfMsqcj7UVEz37OMfLMapBlBw" }), already: false } [rows 1f4370add0429a66]
 through the prune record: err prune refused (prune_in_progress): the prune through seq 6 is still deleting its rows; try again once it is done / PruneRefused [rows 1f4370add0429a66]
 step: PruneStep { through_seq: Some(6), deleted: 3, done: false } [rows 0ef61ad9cf251c48]
 step: PruneStep { through_seq: Some(6), deleted: 1, done: true } [rows 2db1dd533e970fea]
-sign 8536ade0e350fc24 budget 5 good
 commit 9 synchronous=2
+sign 8536ade0e350fc24 budget 8 good
+checkpoint 8 synchronous=2
 hook checkpoint 8 at 2026-10-23T12:00:06Z
 on an emptied log: ok 8, ok 9 [rows 4cfe8c64c37e6ca2]
 === budget behind a held lock
 commit 1 synchronous=1
 one: ok 1 [rows 3043f9f3b496ad41]
+commit 2 synchronous=1
 budget left: whole
 sign 2d7b41587bc61447 budget 0 good
-commit 2 synchronous=2
+checkpoint 2 synchronous=2
 hook checkpoint 2 at 2026-10-23T12:00:02Z
 boundary behind the lock: ok 2 [rows d712ad828fa49523]
 commit 3 synchronous=1
 three: ok 3 [rows 13a5d2917091dbd3]
+commit 4 synchronous=2
 budget left: whole
 sign cdddb507ff967f97 budget 1 good
-commit 4 synchronous=2
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:04Z
 synced boundary behind the lock: ok 4 [rows 5ca66da4d17730b4]
 commit 5 synchronous=1
@@ -410,25 +458,28 @@ five: ok 5 [rows 6d00001b488c23ea]
 budget left: whole
 sign b016142b3a6dcfe8 budget 2 good
 budget left: whole
-sign e51f291938a8980d budget 2 good
-budget left: whole
-sign 1cc9f3992a5235de budget 2 good
+sign e51f291938a8980d budget 3 good
 prune 2 synchronous=2
 hook checkpoint 5 at 2026-10-24T00:00:00Z
 hook anchor 2 prune 6
+budget left: whole
+sign 1cc9f3992a5235de budget 4 good
+checkpoint 6 synchronous=2
 hook checkpoint 6 at 2026-10-24T00:00:00Z
 prune behind the lock: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 2, through_hash: "8c14f82826e0a81aed773ac8d04bb4eb1067e6782ff8fe8fc4151b4e28c06c0a", prune_seq: 6, prune_entry_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", previous_through_seq: None, archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "5RbJv-_S2mJcDLi9VvS2DqeB6QuN6B81yXuH0segkAeWvlt6v_LbQFQy_mB0-jkhQNGuVNhO5AIyl_OQQ7UDBg" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 5, head_hash: "c24f7c65fe2aafbc3ee2151d40d9e7fed95208c52de1930a312614c3f051e7b8", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "FmOyg3cX1z-WiNyCP2Nc2xDoNenW_eNjbBRDf6yt9GFyQ0YxiG-L6PdmEN7CEUH2H4N7BBsbFbXL62q_mUOqBA" }), checkpoint_after: Some(Checkpoint { seq: 6, head_hash: "cfb6fad511c275e9e5d18dcb195457910332fe834e3cb13b54b52b5938ef6e82", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "lBVBR6sODgfAGnMLntlv6j8kKBAqPrLQjomBidA5GKrZ2WPhtKdXv5UP8k20GS46Ht38oP1_-Oshgc7Xa2z-DA" }), already: false } [rows fbe41c60b89aaeda]
 === live run at the boundary
 commit 1 synchronous=1
 one: ok 1 [rows 3043f9f3b496ad41]
+commit 2 synchronous=1
 sign a366da9eee46587f budget 0 good
-commit 2 synchronous=2
+checkpoint 2 synchronous=2
 hook checkpoint 2 at 2026-10-23T12:00:02Z
 two: ok 2 [rows 47ac9668b4717e39]
 commit 3 synchronous=1
 three: ok 3 [rows aee61df09c4acabe]
+commit 4 synchronous=1
 sign 5ebdc0debe7f1849 budget 1 good
-commit 4 synchronous=2
+checkpoint 4 synchronous=2
 hook checkpoint 4 at 2026-10-23T12:00:04Z
 four: ok 4 [rows 4f05864472aef917]
 lease ly: Ok(()) [rows 4f05864472aef917]
@@ -438,8 +489,9 @@ live at the boundary: err prune refused (prune_live_run): seq 2 belongs to a del
 lx gone: Ok(()) [rows 4f05864472aef917]
 child lease: Ok(()) [rows 4f05864472aef917]
 sign af646d6b998112de budget 2 good
-sign 2de6bd0e84566186 budget 2 good
 prune 2 synchronous=2
 hook anchor 2 prune 5
+sign 2de6bd0e84566186 budget 3 good
+checkpoint 5 synchronous=2
 hook checkpoint 5 at 2026-10-24T00:00:00Z
 live after the boundary, made: PruneOutcome { anchor: StoredAnchor { anchor: Anchor { through_seq: 2, through_hash: "1f1fc103cbdef77d11ab056769a1917c69d8f7cd7cbca2e2a584967d495771ff", prune_seq: 5, prune_entry_hash: "6adf8e9079913ab64b3c4ddf32810a32e40d6bfd368bfd3bf5bd1b7d7420267f", previous_through_seq: None, archive_sha256: None, at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "muHuW419lRXjH_FspzTTs49O2D2liVwABSRgThYjVLmzjbe7OL8IYHE7p-A8U8L1WCZ2BPzLurFXi9aVMH59Cw" }, state: Deleting, shipped_at: None }, checkpoint_before: Some(Checkpoint { seq: 4, head_hash: "183f3ac5f50c591d4ecd0f3690c42aed05c48d60e609e5c64e41aa19e9e5d78a", at: "2026-10-23T12:00:04Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "XLyooeA1su2mzmOKJDUUS8PXzmYPc57R1Gt5HbWQWTM8icRjkJVi5IP7eC6WfdKgcsbZdFkl9gj9ItuSsklIBw" }), checkpoint_after: Some(Checkpoint { seq: 5, head_hash: "6adf8e9079913ab64b3c4ddf32810a32e40d6bfd368bfd3bf5bd1b7d7420267f", at: "2026-10-24T00:00:00Z", kid: "Mkvi3qi8REYbAjPlH6SJAg", signature: "k4Bp9tp6RL88Ek3KPKwwor69CWLDPTi_-5Ke9WdWfx_9s1-af7JZy3ig8P46_O81Xuh0yb6zivB4iSaOvVflDA" }), already: false } [rows 2c7451dde0010c85]

@@ -290,7 +290,7 @@ pub(super) fn all_anchors(conn: &Connection) -> Result<Vec<StoredAnchor>, AuditE
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn newest_anchor(conn: &Connection) -> Result<Option<StoredAnchor>, AuditError> {
+pub(super) fn newest_anchor(conn: &Connection) -> Result<Option<StoredAnchor>, AuditError> {
     Ok(conn
         .prepare_cached(&format!(
             "SELECT {ANCHOR_COLUMNS} FROM audit_anchors ORDER BY through_seq DESC LIMIT 1"
@@ -376,16 +376,8 @@ impl PruneTx for SqliteTx<'_> {
         anchor_at(self.conn, through)
     }
 
-    fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
-        newest_anchor(self.conn)
-    }
-
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         deleting_anchor(self.conn)
-    }
-
-    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
-        checkpoint_at(self.conn, seq)
     }
 
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
@@ -807,12 +799,21 @@ impl SqliteAudit {
     }
 
     /// Prune the log through `through` (see the module docs): check the guards, sign the
-    /// "before" checkpoint if the head has none, append the prune record that `record` builds
-    /// from the prune's arguments (its `seq` is the head plus one; [`Anchor::prune_arguments`]
-    /// gives the arguments it must hold the digest of), sign the anchor and the "after"
-    /// checkpoint, and store the anchor as `deleting`, in one transaction committed with
-    /// `synchronous=FULL`. The checkpoint hook then sees both checkpoints and the anchor hook
-    /// the anchor. The rows are deleted later, by [`prune_step`](Self::prune_step).
+    /// "before" checkpoint if the head has none and the anchor, with no transaction open and
+    /// no write gate held; then, in one transaction committed with `synchronous=FULL`, check
+    /// every guard and every signed value again, store the "before" checkpoint, append the
+    /// prune record that `record` builds from the prune's arguments (its `seq` is the head
+    /// plus one; [`Anchor::prune_arguments`] gives the arguments it must hold the digest of)
+    /// and store the anchor as `deleting`. The checkpoint hook then sees the "before"
+    /// checkpoint and the anchor hook the anchor. The "after" checkpoint, at the prune record,
+    /// is the signer's: the prune waits for it at most [`SIGNING_BUDGET`](super::SIGNING_BUDGET)
+    /// and answers with it when it came (`checkpoint_after`, `None` otherwise; the signer
+    /// signs it later). The rows are deleted later, by [`prune_step`](Self::prune_step).
+    ///
+    /// The log's lock is held from the first read to the commit, so appends wait for the
+    /// prune, at most two signing budgets plus the transaction; the write gate is held only
+    /// for the transaction, so the lease store on the same file is not held up by the
+    /// signatures.
     ///
     /// Repeating a request that succeeded (the same `through` and `archive_sha256`) answers
     /// with the stored anchor and `already: true`, and writes nothing.
@@ -821,6 +822,9 @@ impl SqliteAudit {
     ///
     /// [`AuditError::PruneRefused`] naming the guard that refused it (nothing is written);
     /// [`AuditError::NoCheckpointSigner`] without [`with_checkpointing`](Self::with_checkpointing);
+    /// [`AuditError::Signer`] when the signer gave no usable signature in time (nothing is
+    /// written); [`AuditError::Storage`] when what was signed no longer matches the log at the
+    /// transaction (nothing is written; another request signs again);
     /// [`AuditError::Corrupt`] when a stored checkpoint at the head disagrees with the log;
     /// [`AuditError::Poisoned`], [`AuditError::Database`], [`AuditError::TimeFormat`] or
     /// [`AuditError::TimeParse`] when the store fails (the transaction rolls back).
@@ -842,9 +846,10 @@ impl SqliteAudit {
 
     /// [`Self::prune_through`], refusing with [`PruneGuard::ArchiveMismatch`] unless the
     /// archive `expect` describes is the prefix the prune removes: `expect.from` is the first
-    /// retained seq and `expect.through_hash` the entry hash at `through`, both checked inside
-    /// the transaction. A repeat of a request that succeeded compares them with the stored
-    /// anchor (`previous_through_seq + 1`, or 1, and `through_hash`).
+    /// retained seq and `expect.through_hash` the entry hash at `through`, both checked before
+    /// the signatures and again inside the transaction. A repeat of a request that succeeded
+    /// compares them with the stored anchor (`previous_through_seq + 1`, or 1, and
+    /// `through_hash`).
     ///
     /// # Errors
     ///
@@ -870,23 +875,43 @@ impl SqliteAudit {
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
         let mut conn = self.inner.conn.lock()?;
-        let gate = self.inner.gate.hold();
-        // One key for the prune's two checkpoints and its anchor, even if the key is swapped
-        // meanwhile ([`SqliteAudit::set_checkpoint_signer`]).
-        let signer = c.signer();
-        let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let pruned = chain_engine::prune_in(
+        // 1. The guards and what is signed, in a read transaction (it writes nothing).
+        let start = {
+            let tx = conn.transaction()?;
+            chain_engine::prune_prepare(
                 &mut SqliteTx {
                     conn: &tx,
                     log: Some(self),
                 },
-                &signer,
                 through,
                 archive_sha256,
                 expect,
                 limits,
                 record,
+            )?
+        };
+        let prepared = match start {
+            chain_engine::PruneStart::Already(outcome) => return Ok(*outcome),
+            chain_engine::PruneStart::Prepared(p) => p,
+        };
+        // 2. The two signatures, with no transaction open and no gate held.
+        let signed = chain_engine::prune_sign(&prepared, &c.signer(), limits.now)?;
+        #[cfg(any(test, feature = "testing"))]
+        self.run_prune_signed_hook();
+        // 3. Everything checked again, then written, in one synced transaction.
+        let gate = self.inner.gate.hold();
+        let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let pruned = chain_engine::prune_commit(
+                &mut SqliteTx {
+                    conn: &tx,
+                    log: Some(self),
+                },
+                &prepared,
+                &signed,
+                expect,
+                limits,
+                &c.signer().kid(),
             )?;
             // A repeat only read: it rolls back.
             if pruned.wrote() {
@@ -894,26 +919,31 @@ impl SqliteAudit {
                 self.inner.probe_commit(&tx, format!("prune {through}"));
                 tx.commit()?;
             }
-            Ok::<_, AuditError>((pruned.outcome, pruned.created_before, pruned.created))
+            Ok::<_, AuditError>(pruned)
         })?;
         drop(gate);
         drop(conn);
-        let (out, created_before, created) = done?;
+        let pruned = done?;
         // After the synced commit, outside the gate: the sink only queues.
-        if let Some(cp) = &created_before {
+        if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
                 hook(cp);
             }
         }
-        if let Some((anchor, after)) = &created {
+        if let Some(anchor) = &pruned.created {
             if let Some(hook) = &c.on_anchor {
                 hook(anchor);
             }
-            if let Some(hook) = &c.on_created {
-                hook(after);
-            }
         }
-        Ok(out)
+        let mut outcome = pruned.outcome;
+        if pruned.created.is_some() {
+            // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
+            let deadline = std::time::Instant::now() + super::SIGNING_BUDGET;
+            let _ = self.request_pass(deadline, None);
+            let conn = self.read_conn()?;
+            outcome.checkpoint_after = checkpoint_at(&conn, prepared.entry.seq)?;
+        }
+        Ok(outcome)
     }
 
     /// Tests: make step `step` (1 to 6) of the next prune transactions fail, so that it rolls

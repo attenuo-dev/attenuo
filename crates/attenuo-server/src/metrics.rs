@@ -1391,9 +1391,9 @@ impl Metrics {
             "admin_actions_unaudited_total",
             "Operator actions that took effect without an audit record, by tool \
              (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at a \
-             checkpoint the external signer could not sign and the checkpoint slack was used \
-             up. The record each would have had is in the error log.",
+             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at its \
+             bound of unsigned entries while the external signer could not sign and the \
+             checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {

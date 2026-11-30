@@ -5,14 +5,25 @@
 //! two that both apply, export cursors with `max_lag_records`, `PruneExpect` against the log
 //! and against a stored prune, conflicts, a corrupt checkpoint, a failure at each prune step,
 //! signer failures at the second and third signature of a prune, and the signing budget
-//! measured while another connection holds SQLite's write lock.
+//! measured while another connection holds SQLite's write lock. The signer's passes run
+//! inline ([`SqliteAudit::with_inline_signer`]), so that every run is the same.
 //!
 //! Each run writes one section of events: the answer of every step with a digest of the rows
 //! it leaves (entries, checkpoints, anchors, export cursors and the `synchronous` level),
 //! every commit of a batch or a prune with its `synchronous` level, every hook call, and every
 //! call of the signer with the budget it was asked under. The expected sections, in
 //! `golden_edge_events.txt`, were recorded on the code from before the chain engine
-//! (`chain_engine.rs`) was split out.
+//! (`chain_engine.rs`) was split out, and recorded again when the checkpoints moved out of
+//! the append's transaction (ADR-0037 section 6), with the runs changed to reach the same
+//! edges under the new bounds: an ordinary record is refused at `every + min(64, every)`
+//! unsigned entries, a slack record at `every + 2 x min(64, every)`. The kinds of lines that
+//! changed are listed on `golden_tests::GOLDEN_EVENTS`; besides those, an empty batch commits
+//! nothing (`commit 0` is gone), a checkpoint that cannot be inserted no longer fails the
+//! append (the entries commit, the signer's pass fails, and the log stops at its bound), and
+//! the "after" checkpoint of a prune that the signer does not sign leaves the prune made
+//! without it (the next pass signs it). The prune of `live run at the boundary` keeps the
+//! bytes it had: its "before" and "after" checkpoints and its anchor are those recorded
+//! before the change. Set `ATTENUO_PRINT_GOLDEN` to print the runs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,7 +350,7 @@ impl Run {
                     ));
                 });
         }
-        let log = log.with_probe(events.clone());
+        let log = log.with_probe(events.clone()).with_inline_signer();
         Run {
             events,
             signer,
@@ -469,6 +480,10 @@ impl Run {
 
 /// Compare the runs' events with their sections of [`GOLDEN`].
 fn check(runs: Vec<Vec<String>>) {
+    if std::env::var_os("ATTENUO_PRINT_GOLDEN").is_some() {
+        let all: Vec<String> = runs.iter().map(|r| r.join("\n")).collect();
+        println!("\nGOLDEN-EDGE\n{}\nEND-GOLDEN-EDGE", all.join("\n"));
+    }
     for got in runs {
         let head = &got[0];
         let want: Vec<&str> = GOLDEN
@@ -548,9 +563,17 @@ fn database_faults_in_the_middle_of_a_batch_and_the_slack() {
         &[true],
     );
     r.batch("slack flags empty", vec![revocation(128)], false, &[]);
-    // The signer is down: what the slack takes and what it does not.
+    // The signer is down: what the slack takes and what it does not. The newest checkpoint
+    // is at 24: an ordinary record is written up to seq 31 (4 + 4 past the boundary), a
+    // slack record up to seq 35 (4 more).
     r.set(Mode::Down);
     r.batch("down between boundaries", recs(29..30), false, &[false]);
+    r.batch(
+        "down, to the ordinary bound",
+        recs(130..135),
+        false,
+        &[false; 5],
+    );
     r.batch(
         "down at boundary, eligible but not flagged",
         vec![revocation(30)],
@@ -570,12 +593,6 @@ fn database_faults_in_the_middle_of_a_batch_and_the_slack() {
         &[true, false],
     );
     r.batch("down, synced slack", vec![revocation(36)], true, &[true]);
-    r.batch(
-        "down, slack to the end",
-        vec![revocation(37), revocation(38)],
-        false,
-        &[true; 2],
-    );
     r.batch("down, one more", vec![revocation(39)], false, &[true]);
     r.batch(
         "down, too many at once",
@@ -583,14 +600,16 @@ fn database_faults_in_the_middle_of_a_batch_and_the_slack() {
         false,
         &[true; 2],
     );
+    // The signer would answer the second call: the batch's one wait gets the failed pass, and
+    // the batch is refused, not retried.
+    r.set(Mode::Good);
     r.plan(&[false, true]);
     r.batch(
-        "fails once then signs on retry",
+        "fails once, refused at the bound",
         vec![record(42), record(43)],
         false,
         &[false; 2],
     );
-    r.set(Mode::Good);
     r.batch("back", recs(44..45), false, &[false]);
     r.batch("after", recs(45..50), true, &[false; 5]);
     check(vec![r.events()]);
@@ -605,6 +624,8 @@ fn appends_on_a_full_file_in_memory_and_without_checkpoints() {
         r.batch("boundary", recs(3..4), false, &[false]);
         r.batch("synced boundary", recs(4..7), true, &[false; 3]);
         r.set(Mode::Down);
+        // The newest checkpoint is at 6: an ordinary record is written up to seq 11, a slack
+        // record up to seq 14.
         r.batch(
             "down mixed",
             vec![
@@ -612,12 +633,17 @@ fn appends_on_a_full_file_in_memory_and_without_checkpoints() {
                 revocation(8),
                 record(9),
                 revocation(10),
-                revocation(11),
-                revocation(12),
+                record(11),
+                record(12),
                 revocation(13),
+                revocation(14),
+                revocation(15),
+                revocation(16),
             ],
             false,
-            &[false, true, false, true, true, true, true],
+            &[
+                false, true, false, true, false, false, true, true, true, true,
+            ],
         );
         r.set(Mode::Good);
         r.batch("back", recs(14..15), false, &[false]);
@@ -639,6 +665,7 @@ fn appends_on_a_full_file_in_memory_and_without_checkpoints() {
     let r = Run::new("every 1", Store::Normal, Some(1));
     r.batch("three", recs(1..4), false, &[false; 3]);
     r.set(Mode::Down);
+    r.batch("down, the ordinary one", recs(100..101), false, &[false]);
     r.batch(
         "slack of one",
         vec![revocation(4), revocation(5)],
@@ -654,16 +681,13 @@ fn appends_on_a_full_file_in_memory_and_without_checkpoints() {
 
 #[test]
 fn the_slack_is_capped_at_64_records() {
+    // every 100: an ordinary record is written up to seq 163 (100 + 64 - 1), a slack record
+    // up to seq 227 (64 more).
     let r = Run::new("slack cap, every 100", Store::Normal, Some(100));
-    r.batch("1..=96", recs(1..97), false, &[false; 96]);
+    r.batch("1..=99", recs(1..100), false, &[false; 99]);
     r.set(Mode::Down);
-    r.batch(
-        "97..=99",
-        vec![revocation(97), revocation(98), revocation(99)],
-        false,
-        &[true; 3],
-    );
-    let mut i = 100;
+    r.batch("100..=163", recs(100..164), false, &[false; 64]);
+    let mut i = 200;
     for n in [1_u64, 30, 32, 1, 1, 2, 1] {
         let b: Vec<_> = (i..i + n).map(revocation).collect();
         i += n;
@@ -672,7 +696,7 @@ fn the_slack_is_capped_at_64_records() {
     }
     r.set(Mode::Good);
     r.batch("back", recs(500..501), false, &[false]);
-    r.batch("to 200", recs(501..540), false, &[false; 39]);
+    r.batch("to 300", recs(501..573), false, &[false; 72]);
     check(vec![r.events()]);
 }
 
@@ -758,11 +782,9 @@ fn every_prune_guard_in_order_and_every_prune_step() {
         );
     }
     r.log.fail_prune_at_step(0);
-    // The signer fails at the second and at the third signature.
+    // The signer fails at the second signature (the anchor): nothing is written.
     r.plan(&[true, false]);
     r.prune("anchor not signed", 4, Some("aa"), &limits());
-    r.plan(&[true, true, false]);
-    r.prune("after not signed", 4, Some("aa"), &limits());
     // A database fault at the anchor row.
     r.sql(
         "trigger",
@@ -779,7 +801,15 @@ fn every_prune_guard_in_order_and_every_prune_step() {
     );
     r.prune("corrupt", 4, Some("aa"), &limits());
     r.sql("gone", "DELETE FROM checkpoints WHERE seq = 14");
-    r.prune("first", 4, Some("aa"), &sink(false, Some(4)));
+    // The signer fails at the third signature, the "after" checkpoint, which is signed after
+    // the prune's commit: the prune is made, without it; the next pass signs it.
+    r.plan(&[true, true, false]);
+    r.prune(
+        "first, after not signed",
+        4,
+        Some("aa"),
+        &sink(false, Some(4)),
+    );
     // Repeats, checked against the stored prune.
     r.prune_x(
         "repeat, expect ok",
@@ -894,9 +924,10 @@ fn prunes_on_a_full_file_and_in_memory_and_a_live_run_at_the_boundary() {
     check(runs);
 }
 
-/// The signing budget starts once the write lock is held, for a batch and for a prune: with
-/// another connection holding the lock for [`HELD`], the signer is still asked with about the
-/// whole budget left.
+/// The signing budget starts when a signature is asked, never before a wait for the write
+/// lock: with another connection holding the lock for [`HELD`], a batch's checkpoint is signed
+/// after its commit got the lock, and a prune signs before it takes the lock, and the signer
+/// is still asked with about the whole budget left.
 #[test]
 fn the_signing_budget_starts_behind_the_write_lock() {
     let r = Run::new("budget behind a held lock", Store::Normal, Some(2));

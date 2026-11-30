@@ -50,6 +50,8 @@ fn log_with(issuer: &Issuer, every: u64, n: usize) -> SqliteAudit {
     for i in 0..n {
         log.append(record(i)).unwrap();
     }
+    // The checkpoints are signed after the commits, by the signer (ADR-0037 section 6).
+    log.settle_checkpoints().unwrap();
     log
 }
 
@@ -139,6 +141,7 @@ fn hook_fires_once_per_new_checkpoint() {
         });
     for i in 0..5 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     assert_eq!(count.load(Ordering::SeqCst), 2); // seq 2 and 4
     log.checkpoint_signed(t0()).unwrap(); // seq 5: new
@@ -345,6 +348,7 @@ fn log_with_continuing(log: SqliteAudit, new: &Issuer, every: u64) -> SqliteAudi
     for i in 6..8 {
         reopened.append(record(i)).unwrap();
     }
+    reopened.settle_checkpoints().unwrap();
     // Keep the temp dir alive for the life of the process; the test is short.
     std::mem::forget(dir);
     reopened
@@ -447,6 +451,7 @@ fn group_commit_keeps_the_chain_and_checkpoints_under_concurrency() {
         }
         stop.store(true, Ordering::Relaxed);
         checker.join().unwrap();
+        log.settle_checkpoints().unwrap();
 
         let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
         assert!(report.ok, "{durability}: {report:?}");
