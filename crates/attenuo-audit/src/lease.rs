@@ -511,6 +511,156 @@ impl SelectorRevocation {
     }
 }
 
+/// A lease as the issuer registers it, with everything recorded with it: what
+/// [`LeaseRegistry::register_issued`] writes, all of it or none of it. Plain data, so that any
+/// backend can take it. Built with [`new`](Self::new) and the `with_` methods, so that a field
+/// added later is not a breaking change; the fields can be read and changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IssuedLease {
+    /// The new lease.
+    pub lease: LeaseId,
+    /// The lease it was delegated from; `None` for a run's root.
+    pub parent: Option<LeaseId>,
+    /// When it stops being active (the server's initial lease expiry).
+    pub expires_at: OffsetDateTime,
+    /// The digest of the chain the lease was issued for, as
+    /// [`bind`](LeaseRegistry::bind) records it.
+    pub binding: String,
+    /// The RFC 8707 resources of its token (ADR-0032), as
+    /// [`record_resources`](LeaseRegistry::record_resources) records them: empty records
+    /// nothing.
+    pub resources: Vec<String>,
+    /// The proof-of-possession binding of its token (ADR-0033), `None` for a bearer token, as
+    /// [`record_cnf`](LeaseRegistry::record_cnf) records it.
+    pub cnf: Option<attenuo_token::Confirmation>,
+    /// The originating user's IdP issuer, as
+    /// [`record_originating_user`](LeaseRegistry::record_originating_user) records it.
+    pub issuer: String,
+    /// The originating user's subject, which [`LeaseSelector::Subject`] matches.
+    pub subject: String,
+}
+
+impl IssuedLease {
+    /// A lease of a bearer token bound to no resource: `lease` under `parent` (`None` for a
+    /// root), active until `expires_at`, bound to the chain digest `binding`, for the
+    /// originating user `subject` of the IdP `issuer`.
+    pub fn new(
+        lease: LeaseId,
+        parent: Option<LeaseId>,
+        expires_at: OffsetDateTime,
+        binding: impl Into<String>,
+        issuer: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Self {
+        Self {
+            lease,
+            parent,
+            expires_at,
+            binding: binding.into(),
+            resources: Vec::new(),
+            cnf: None,
+            issuer: issuer.into(),
+            subject: subject.into(),
+        }
+    }
+
+    /// The token's RFC 8707 resources.
+    pub fn with_resources(mut self, resources: Vec<String>) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    /// The token's proof-of-possession binding.
+    pub fn with_cnf(mut self, cnf: Option<attenuo_token::Confirmation>) -> Self {
+        self.cnf = cnf;
+        self
+    }
+}
+
+/// Tests: what a store holds of one lease, read inside [`LeaseRegistry::register_issued`]
+/// just before it commits (on SQLite, through its transaction) or lets go of its locks (in
+/// memory). [`of`](Self::of) is what a complete issue must have written by then.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedRecords {
+    /// The lease row's parent and expiry.
+    pub row: Option<(Option<LeaseId>, OffsetDateTime)>,
+    pub binding: Option<String>,
+    pub resources: Vec<String>,
+    pub cnf: LeaseCnf,
+    /// The recorded issuer (if any) and subject.
+    pub user: Option<(Option<String>, String)>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl IssuedRecords {
+    /// Everything `issued` writes.
+    pub fn of(issued: &IssuedLease) -> Self {
+        Self {
+            row: Some((issued.parent.clone(), issued.expires_at)),
+            binding: Some(issued.binding.clone()),
+            resources: issued.resources.clone(),
+            cnf: LeaseCnf::Recorded(issued.cnf.clone()),
+            user: Some((Some(issued.issuer.clone()), issued.subject.clone())),
+        }
+    }
+}
+
+/// Tests: a hook run once by the next [`LeaseRegistry::register_issued`] at one point of the
+/// write, with the store's locks held (on SQLite, inside the write transaction). An `Err`
+/// fails the call at that point, as a store fault would, and nothing of it stays.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) struct Hook<A>(Mutex<Option<HookFn<A>>>);
+
+/// What a [`Hook`] runs.
+#[cfg(any(test, feature = "testing"))]
+type HookFn<A> = Box<dyn FnOnce(&A) -> Result<(), AuditError> + Send>;
+
+/// A hook given nothing.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) type IssueHook = Hook<()>;
+
+#[cfg(any(test, feature = "testing"))]
+impl<A> Default for Hook<A> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl<A> std::fmt::Debug for Hook<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl<A> Hook<A> {
+    pub(crate) fn set(&self, f: impl FnOnce(&A) -> Result<(), AuditError> + Send + 'static) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(crate) fn run(&self, arg: &A) -> Result<(), AuditError> {
+        let hook = self.0.lock()?.take();
+        match hook {
+            Some(f) => f(arg),
+            None => Ok(()),
+        }
+    }
+}
+
 /// One logged charge: the counter and what was added to it.
 #[derive(Debug, Clone)]
 struct LoggedCharge {
@@ -790,6 +940,12 @@ pub struct MemoryLeaseStore {
     cnf: Mutex<BTreeMap<LeaseId, Option<attenuo_token::Confirmation>>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
+    /// Tests: run once by `register_issued` after the lease row is written.
+    #[cfg(any(test, feature = "testing"))]
+    issue_hook: IssueHook,
+    /// Tests: run once by `register_issued` after every write, before the locks go.
+    #[cfg(any(test, feature = "testing"))]
+    commit_hook: Hook<IssuedRecords>,
 }
 
 /// Where a memory store's `prune_run_state` pass resumes: the table, and the last key a pass
@@ -1053,6 +1209,30 @@ impl MemoryLeaseStore {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl MemoryLeaseStore {
+    /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued), after
+    /// the lease row is written and before the records that go with it, with every lock of
+    /// the write held: `f` must not call this store (start a thread that does, and do not
+    /// wait for it). An `Err` from `f` fails the call there. For tests.
+    #[doc(hidden)]
+    pub fn in_next_issue(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
+        self.issue_hook.set(move |_: &()| f());
+    }
+
+    /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued) that
+    /// writes a lease, after every write and before the locks are released, with what the
+    /// store then holds of the lease. An `Err` from `f` fails the call and removes what it
+    /// wrote. For tests.
+    #[doc(hidden)]
+    pub fn before_next_issue_commit(
+        &self,
+        f: impl FnOnce(&IssuedRecords) -> Result<(), AuditError> + Send + 'static,
+    ) {
+        self.commit_hook.set(f);
+    }
+}
+
 /// The memory store's side of [`prune_pass`], with its rows lock held.
 struct MemoryPrune<'a> {
     store: &'a MemoryLeaseStore,
@@ -1152,6 +1332,105 @@ impl LeaseRegistry for MemoryLeaseStore {
             revoke_reason: existing.and_then(|r| r.revoke_reason.clone()),
         };
         rows.insert(lease.clone(), row);
+        Ok(())
+    }
+
+    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+        crate::approval::check_cnf(issued.cnf.as_ref())?;
+        let lease = &issued.lease;
+        let parent = issued.parent.as_ref();
+        // Every lock the write needs, taken up front in the store's order (rows first,
+        // subjects before issuers) and held to the end: a revocation by selector, which reads
+        // under the rows lock, sees the lease with all of its records or not at all, and so
+        // does a reader of any one record.
+        let mut rows = self.rows.lock()?;
+        {
+            let mut prune = self.lease_prune.lock()?;
+            prune.before_revival(lease)?;
+            if let Some(p) = parent {
+                prune.after_write(p);
+            }
+        }
+        let mut bindings = self.bindings.lock()?;
+        let mut resources = self.resources.lock()?;
+        let mut cnfs = self.cnf.lock()?;
+        let mut subjects = self.subjects.lock()?;
+        let mut issuers = self.issuers.lock()?;
+        if let Some(revoked) = revoked_ancestor(parent, |id| Ok(rows.get(id).cloned()))? {
+            return Err(AuditError::LeaseRevoked(revoked.0));
+        }
+        let conflict = || AuditError::BindingConflict(lease.0.clone());
+        // A lease id is issued once: the same issue again, every field equal, is a no-op, and
+        // anything else on a known id is refused, so nothing of a known lease is overwritten.
+        if let Some(row) = rows.get(lease) {
+            let same = row.parent.as_ref() == parent
+                && row.expires_at == issued.expires_at
+                && bindings.get(lease) == Some(&issued.binding)
+                && resources.get(lease).map_or(&[][..], Vec::as_slice) == issued.resources
+                && cnfs.get(lease) == Some(&issued.cnf)
+                && subjects.get(lease) == Some(&issued.subject)
+                && issuers.get(lease) == Some(&issued.issuer);
+            return if same { Ok(()) } else { Err(conflict()) };
+        }
+        // A new lease has no records (they need a row, and deleting a lease deletes them).
+        // One that is there anyway is held to the write-once rules, checked before anything is
+        // written.
+        let fits = |have: Option<bool>| have.is_none_or(|same| same);
+        if !(fits(bindings.get(lease).map(|b| *b == issued.binding))
+            && fits(resources.get(lease).map(|r| *r == issued.resources))
+            && fits(cnfs.get(lease).map(|c| *c == issued.cnf))
+            && fits(subjects.get(lease).map(|s| *s == issued.subject))
+            && fits(issuers.get(lease).map(|i| *i == issued.issuer)))
+        {
+            return Err(conflict());
+        }
+        rows.insert(
+            lease.clone(),
+            LeaseRow {
+                parent: parent.cloned(),
+                expires_at: issued.expires_at,
+                revoked_at: None,
+                revoke_reason: None,
+            },
+        );
+        #[cfg(any(test, feature = "testing"))]
+        if let Err(e) = self.issue_hook.run(&()) {
+            // Nothing of a failed call stays.
+            rows.remove(lease);
+            return Err(e);
+        }
+        // Nothing below can fail: every lock is held and every rule was checked.
+        if !issued.resources.is_empty() {
+            resources.insert(lease.clone(), issued.resources.clone());
+        }
+        cnfs.insert(lease.clone(), issued.cnf.clone());
+        subjects.insert(lease.clone(), issued.subject.clone());
+        issuers.insert(lease.clone(), issued.issuer.clone());
+        bindings.insert(lease.clone(), issued.binding.clone());
+        #[cfg(any(test, feature = "testing"))]
+        if self.commit_hook.is_set() {
+            let records = IssuedRecords {
+                row: rows.get(lease).map(|r| (r.parent.clone(), r.expires_at)),
+                binding: bindings.get(lease).cloned(),
+                resources: resources.get(lease).cloned().unwrap_or_default(),
+                cnf: match cnfs.get(lease) {
+                    Some(c) => LeaseCnf::Recorded(c.clone()),
+                    None => LeaseCnf::Unrecorded,
+                },
+                user: subjects
+                    .get(lease)
+                    .map(|s| (issuers.get(lease).cloned(), s.clone())),
+            };
+            if let Err(e) = self.commit_hook.run(&records) {
+                rows.remove(lease);
+                bindings.remove(lease);
+                resources.remove(lease);
+                cnfs.remove(lease);
+                subjects.remove(lease);
+                issuers.remove(lease);
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
