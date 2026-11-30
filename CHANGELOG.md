@@ -92,6 +92,10 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - Rust API (`attenuo-server`): `AgentConfig` has two new public fields, `tls_client_spiffe_bundle_url` and `tls_client_spiffe_bundle_ca_pem_path` (ADR-0028). Code that builds `AgentConfig` literally needs them.
 - Rust API (`attenuo-server`): `AgentConfig` has four new public fields, `tls_client_spiffe_bundle_profile` (new enum `SpiffeBundleProfile`), `tls_client_spiffe_bundle_endpoint_spiffe_id`, `tls_client_spiffe_bundle_bootstrap_path` and `tls_client_spiffe_bundle_state_path` (ADR-0034). Code that builds `AgentConfig` literally needs them.
 
+### Fixed
+
+- `attenuo-bench` (and its smoke tests): when the server or `fake_mcp` does not come up, the error now says whether the process had exited (with its exit status or signal) or was still running, the last health check error (connection refused, timeout or HTTP status), the ports it was given and its log, and the wait stops as soon as the process exits instead of after the full 60 s. `fake_mcp`'s stderr goes to a file in the work directory instead of being dropped. A start whose process exits with "Address already in use" is tried again with fresh ports, at most three attempts, and the retry is printed on stderr: the free-port helper closes its socket before the child binds the port, so another process can take it in between, and two calls in a row can even return the same port. Test tooling only; no budget or measured number changes. The smoke tests also build the server binary when it is missing: their single cargo command built only `fake_mcp`.
+
 ## [0.2.1] - 2026-11-24
 
 0.2.0 was tagged but never released: its container image build failed, so there is no GitHub release and no image for it. 0.2.1 is the first release with everything listed under 0.2.0, plus the entries below. The upgrade from 0.1.0 is the one in the [0.2.0 upgrade notes](docs/release/0.2.0.md#upgrade-from-010).

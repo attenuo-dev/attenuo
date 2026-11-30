@@ -99,8 +99,8 @@ use tokio::process::Command;
 
 use super::{
     command_output, default_bin_dir, drive, ensure_expected, find_bin, free_port, parse_stages,
-    post_json, render_config, round1, stage_delta, wait_http, wait_tcp, AuditMode, Endpoints,
-    Expect, Proc, StageHist, Stats, Target, WorkDir, ADMIN_TOKEN, AGENT_SECRET, POLICY, UPSTREAM,
+    post_json, render_config, round1, stage_delta, start, AuditMode, Endpoints, Expect, Proc,
+    StageHist, Stats, Target, WorkDir, ADMIN_TOKEN, AGENT_SECRET, POLICY, UPSTREAM,
 };
 
 /// One configuration of the hot path.
@@ -529,55 +529,81 @@ async fn start(
     std::fs::create_dir_all(&dir)?;
     let policy_path = dir.join("policy.cedar");
     std::fs::write(&policy_path, policy)?;
-    let (sqlite, durability) = args.audit.settings(&dir);
-    let (ob_port, up_port, metrics_port) = (free_port()?, free_port()?, free_port()?);
-    let cfg = config_text(
-        render_config(
-            ob_port,
-            up_port,
-            &policy_path,
-            &sqlite,
-            durability,
-            metrics_port,
-        ),
-        untrusted,
-        track_usage,
-        args.list_values > 0,
-    )?;
-    let cfg = with_audit_settings(cfg, &args.audit_set)?;
-    let cfg_path = dir.join("config.toml");
-    std::fs::write(&cfg_path, cfg)?;
-    let fake = Proc {
-        child: Command::new(fake_bin)
-            .args(["--port", &up_port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start fake_mcp")?,
-    };
-    let log_path = dir.join("server.log");
-    let server = Proc {
-        child: Command::new(server_bin)
-            .arg("--config")
-            .arg(&cfg_path)
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log_path)?)
-            .kill_on_drop(true)
-            .spawn()
-            .context("start attenuo-server")?,
-    };
-    wait_tcp(up_port).await?;
-    let ep = Endpoints {
-        attenuo: format!("http://127.0.0.1:{ob_port}"),
-        upstream_mcp: format!("http://127.0.0.1:{up_port}/mcp"),
-        metrics: Some(format!("http://127.0.0.1:{metrics_port}/metrics")),
-    };
-    if let Err(e) = wait_http(http, &format!("{}/healthz", ep.attenuo)).await {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        bail!("{e}; server log:\n{log}");
-    }
+    let (fake, server, ep) = start::with_fresh_ports(label, |attempt| {
+        let dir = &dir;
+        let policy_path = &policy_path;
+        async move {
+            let dir = start::attempt_dir(dir, attempt)?;
+            let (sqlite, durability) = args.audit.settings(&dir);
+            let (ob_port, up_port, metrics_port) = (free_port()?, free_port()?, free_port()?);
+            let ports = start::ports_text(ob_port, metrics_port, up_port);
+            let cfg = config_text(
+                render_config(
+                    ob_port,
+                    up_port,
+                    policy_path,
+                    &sqlite,
+                    durability,
+                    metrics_port,
+                ),
+                untrusted,
+                track_usage,
+                args.list_values > 0,
+            )?;
+            let cfg = with_audit_settings(cfg, &args.audit_set)?;
+            let cfg_path = dir.join("config.toml");
+            std::fs::write(&cfg_path, cfg)?;
+            let fake_log = dir.join("fake_mcp.log");
+            let mut fake = Proc {
+                child: Command::new(fake_bin)
+                    .args(["--port", &up_port.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(&fake_log)?)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .context("start fake_mcp")?,
+            };
+            let log_path = dir.join("server.log");
+            let mut server = Proc {
+                child: Command::new(server_bin)
+                    .arg("--config")
+                    .arg(&cfg_path)
+                    .env("RUST_LOG", "warn")
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(&log_path)?)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .context("start attenuo-server")?,
+            };
+            start::wait_started(
+                "fake_mcp",
+                &mut fake.child,
+                start::Probe::Tcp(up_port),
+                &ports,
+                &fake_log,
+                start::START_BUDGET,
+            )
+            .await?;
+            let ep = Endpoints {
+                attenuo: format!("http://127.0.0.1:{ob_port}"),
+                upstream_mcp: format!("http://127.0.0.1:{up_port}/mcp"),
+                metrics: Some(format!("http://127.0.0.1:{metrics_port}/metrics")),
+            };
+            let health = format!("{}/healthz", ep.attenuo);
+            start::wait_started(
+                "attenuo-server",
+                &mut server.child,
+                start::Probe::Http(http, &health),
+                &ports,
+                &log_path,
+                start::START_BUDGET,
+            )
+            .await?;
+            start::still_running("fake_mcp", &mut fake.child, up_port, &ports, &fake_log)?;
+            Ok((fake, server, ep))
+        }
+    })
+    .await?;
     // Concurrently, in batches: `--rotate-tokens` runs mint thousands.
     const MINT_BATCH: usize = 32;
     let mut tokens = Vec::with_capacity(args.tokens);
