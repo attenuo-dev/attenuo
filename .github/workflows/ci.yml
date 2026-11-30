@@ -187,7 +187,10 @@ jobs:
           --health-retries 30
     env:
       ATTENUO_REQUIRE_POSTGRES: "1"
-      ATTENUO_TEST_POSTGRES_URL: postgres://attenuo:attenuo-ci@localhost:5432/attenuo_test
+      # No password in the URL: the backend refuses one there (PR 5). The password of this
+      # throwaway database comes from the environment, as libpq reads it.
+      ATTENUO_TEST_POSTGRES_URL: postgres://attenuo@localhost:5432/attenuo_test
+      PGPASSWORD: attenuo-ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
