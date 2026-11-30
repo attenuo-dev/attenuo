@@ -162,6 +162,19 @@ pub enum AuditError {
     /// record is not written (fail closed). A prune that cannot sign writes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
+    /// The checkpoint signer of this process found the audit row at `seq`, which this process
+    /// committed, changed before its checkpoint was signed (something wrote to the database
+    /// file). It is latched: no checkpoint at or past that row is signed, no prune runs, and
+    /// the append that found it is refused, until the process restarts. A restart trusts the
+    /// file as it is, so verify and restore it first.
+    #[error(
+        "the audit row at seq {seq} is not the one this process committed there; no checkpoint \
+         or prune at or past it is made until the server restarts"
+    )]
+    SignerLatched {
+        /// The row found changed.
+        seq: u64,
+    },
 }
 
 /// The error a store's database gave ([`AuditError::Database`]): which database, and its own

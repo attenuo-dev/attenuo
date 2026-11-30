@@ -672,25 +672,21 @@ impl SqliteAudit {
         limits: &PruneLimits,
         record: impl FnOnce(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        #[cfg(any(test, feature = "testing"))]
-        self.run_prune_hook();
         let c = self
             .inner
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        // A signer that found a row of this process changed signs nothing more, and neither
-        // does a prune: its checkpoints would sign over that row.
-        if let Some(seq) = self.inner.signer.latched() {
-            return Err(AuditError::Corrupt {
-                seq,
-                detail: super::signer::HANDED_OFF_CHANGED.into(),
-            });
-        }
+        #[cfg(any(test, feature = "testing"))]
+        self.run_prune_hook();
         let mut conn = self.inner.conn.lock()?;
-        // 1. The guards and what is signed, in a read transaction (it writes nothing).
+        // 1. The guards and what is signed, in a read transaction (it writes nothing). First,
+        // under the lock: a signer that found a row of this process changed signs nothing
+        // more, and neither does a prune, whose checkpoints would sign over that row; and the
+        // rows this process handed over still hold (a changed one latches now).
         let start = {
             let tx = conn.transaction()?;
+            self.inner.check_handed_off(&tx)?;
             chain_engine::prune_prepare(
                 &mut SqliteTx {
                     conn: &tx,
@@ -723,6 +719,9 @@ impl SqliteAudit {
         let kid = current.kid();
         let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Again, in the transaction that deletes and signs: the connection was let go
+            // while the prune signed.
+            self.inner.check_handed_off(&tx)?;
             let pruned = chain_engine::prune_commit(
                 &mut SqliteTx {
                     conn: &tx,
@@ -760,18 +759,22 @@ impl SqliteAudit {
                 (prepared.entry.seq, prepared.entry.entry_hash.clone()),
                 None,
             );
+            // Its "before" checkpoint covers rows it checked in this transaction.
+            self.inner.signer.trust(prepared.head);
         }
         drop(conn);
         let pruned = done?;
-        // After the synced commit, outside the gate: the sink only queues.
+        // After the synced commit, outside the gate: the sink only queues. A hook that panics
+        // is logged and counted; the other hook, and the "after" checkpoint, still run.
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
-                hook(cp);
+                super::signer::run_hook(&self.inner.signer, "checkpoint", cp.seq, || hook(cp));
             }
         }
         if let Some(anchor) = &pruned.created {
             if let Some(hook) = &c.on_anchor {
-                hook(anchor);
+                let seq = anchor.prune_seq;
+                super::signer::run_hook(&self.inner.signer, "anchor", seq, || hook(anchor));
             }
         }
         let mut outcome = pruned.outcome;

@@ -37,15 +37,24 @@
 //! Appends wait on a condition variable while it is asked for, holding nothing; the signer
 //! then takes the connection and the write gate in the usual order.
 //!
-//! **Checks.** Before it signs, a pass makes two checks, in the read transaction of step 1.
+//! **Checks.** Two checks keep the signer from signing over a changed row.
 //!
-//! - Every row this process committed past the newest checkpoint (the newest boundary and the
-//!   head, which each commit hands over, [`SignerState::hand_off`]) still holds the hash the
-//!   commit wrote. When one does not, the row was changed after its commit, however well the
-//!   change holds together: the signer **latches**. No pass of this process signs anything
-//!   again, `failing` stays set with that reason, appends stop at the bound, and a prune is
-//!   refused. Only a restart clears it, and a restart trusts the file as it is (see the threat
-//!   model): the operator runs `attenuo audit verify` first.
+//! - Every row this process handed over (the newest boundary and the head, which each commit
+//!   and each prune hands over, [`SignerState::hand_off`]) still holds the hash it wrote,
+//!   until a checkpoint this process stored covers it and is still in the file
+//!   (`HandedOver::floor`). This is compared under the connection's lock, in the transaction
+//!   that would write or sign over the row: in every append, before its hand-off replaces the
+//!   old one (`Inner::check_commit`: the head the batch chains onto, compared with the
+//!   `prev_hash` the batch read anyway, and, when the batch commits a new boundary, the
+//!   boundary it replaces, one indexed read); in step 1 of every pass; and in both
+//!   transactions of a prune (`Inner::check_handed_off`). When a row does not hold, it was
+//!   changed after its commit, however well the change holds together: the signer
+//!   **latches**, and the append or prune that found it writes nothing
+//!   ([`AuditError::SignerLatched`]). No pass of this process signs anything again, `failing`
+//!   stays set with that reason, a prune is refused, and appends go on to the bound (with no
+//!   bound at `every = 0`). Only a restart clears it, and a restart trusts the file as it is
+//!   (see the threat model): the operator compares the file with a copy kept off the host
+//!   first, since a consistent rewrite of unsigned rows passes `attenuo audit verify`.
 //! - Each entry a checkpoint would sign ([`chain_engine::owed_in`]) decodes, its hash
 //!   recomputes and it links to the entry before it. A row that fails this is refused, and the
 //!   pass notes the head as seen, so the next pass signs the head instead (as a signer that
@@ -58,8 +67,9 @@
 //! **Failures.** A pass that fails is logged when the signer starts failing, and again when it
 //! recovers; [`SqliteAudit::signer_stats`](super::SqliteAudit::signer_stats) says whether it is
 //! failing now. A panic in a pass (in the signer) is caught, logged and counted as a failed
-//! pass, and a panic in a hook is caught for that one call: the other hooks still run, and the
-//! thread goes on. A thread that cannot start is a failing signer too.
+//! pass. A panic in a hook is caught for that one call, logged and counted: what it was called
+//! for is stored already, so the pass still succeeds and the other hooks still run. A thread
+//! that cannot start is a failing signer too, and is never started again.
 //!
 //! **Stop.** Dropping the store stops the thread: it runs one last pass, within
 //! [`SIGNING_BUDGET`], to sign what is owed, and exits. The drop waits for that at most
@@ -77,7 +87,7 @@ use time::OffsetDateTime;
 
 use super::connection::with_full_sync;
 use super::log::{Inner, SqliteTx};
-use crate::chain_engine::{self, fault, ChainTx as _, PruneTx as _, SIGNING_BUDGET};
+use crate::chain_engine::{self, fault, PruneTx as _, SIGNING_BUDGET};
 use crate::checkpoint::Checkpoint;
 use crate::error::AuditError;
 
@@ -100,19 +110,13 @@ pub(super) enum PassError {
     Latched { seq: u64 },
 }
 
-/// What a latched signer says about the row it found changed.
-pub(super) const HANDED_OFF_CHANGED: &str = "not the row this process committed there; no \
-     checkpoint at or past it is signed until the server restarts";
-
 impl std::fmt::Display for PassError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Signer(s) => write!(f, "{s}"),
             Self::Store(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
-            Self::Latched { seq } => {
-                write!(f, "corrupt audit entry at seq {seq}: {HANDED_OFF_CHANGED}")
-            }
+            Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
         }
     }
 }
@@ -134,6 +138,7 @@ impl PassError {
     pub(super) fn to_audit(&self) -> AuditError {
         match self {
             Self::Signer(s) => AuditError::Signer(s.clone()),
+            Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
             other => AuditError::Storage(format!("checkpoint not stored: {other}")),
         }
     }
@@ -170,6 +175,13 @@ struct Flags {
     last_refused: Option<u64>,
     /// The thread could not start: nothing is signed.
     start_failed: bool,
+    /// The newest checkpoint this process stored (a pass, or a prune that checked the rows
+    /// it covers first): a row handed over at or below it, and at or below the newest
+    /// checkpoint in the file, is not checked again (`HandedOver::floor`). A checkpoint row
+    /// this process did not store never moves it.
+    trusted: u64,
+    /// Hooks that panicked.
+    hook_panics: u64,
 }
 
 /// The signer's state for [`SqliteAudit::signer_stats`](super::SqliteAudit::signer_stats).
@@ -179,6 +191,7 @@ pub(super) struct SignerView {
     pub(super) failed_passes: u64,
     pub(super) refused_rows: u64,
     pub(super) latched_at: Option<u64>,
+    pub(super) hook_panics: u64,
 }
 
 /// The signer's shared state, in the store's `Inner`.
@@ -340,16 +353,32 @@ impl SignerState {
             failed_passes: f.failed_passes,
             refused_rows: f.refused_rows,
             latched_at: f.latched,
+            hook_panics: f.hook_panics,
         }
     }
 
-    /// The `(seq, entry_hash)` this process's commits handed over, in seq order. Read under
-    /// the connection's lock, which every commit holds while it hands its rows over.
-    fn committed(&self) -> Vec<(u64, String)> {
+    /// The `(seq, entry_hash)` this process's commits handed over, as `(head, boundary)`, and
+    /// the newest checkpoint seq this process stored itself. Read under the connection's lock,
+    /// which every commit holds while it hands its rows over.
+    fn handed_over(&self) -> HandedOver {
         let f = self.flags();
-        let mut v: Vec<(u64, String)> = f.boundary.iter().chain(f.head.iter()).cloned().collect();
-        v.sort();
-        v
+        HandedOver {
+            head: f.head.clone(),
+            boundary: f.boundary.clone(),
+            trusted: f.trusted,
+        }
+    }
+
+    /// This process stored a checkpoint at `seq` (or pruned through it after checking the
+    /// rows it covers): rows handed over at or below it need no more checks.
+    pub(super) fn trust(&self, seq: u64) {
+        let mut f = self.flags();
+        f.trusted = f.trusted.max(seq);
+    }
+
+    /// A checkpoint or anchor hook panicked (logged by the caller): counted, nothing more.
+    pub(super) fn hook_panicked(&self) {
+        self.flags().hook_panics += 1;
     }
 
     /// The seq the signer latched at, if it did ([`PassError::Latched`]).
@@ -368,7 +397,7 @@ impl SignerState {
     }
 
     /// The row this process committed at `seq` was changed: latch (once), count, log.
-    fn latch(&self, seq: u64) -> PassError {
+    fn latch(&self, seq: u64) -> u64 {
         let mut f = self.flags();
         let first = f.latched.is_none();
         let seq = *f.latched.get_or_insert(seq);
@@ -377,7 +406,7 @@ impl SignerState {
         if first {
             tracing::error!(
                 seq,
-                fault = HANDED_OFF_CHANGED,
+                fault = "the row is not the one this process committed there",
                 "attenuo-audit: an audit row this process committed was changed before its \
                  checkpoint was signed. The checkpoint signer stops: nothing at or past that \
                  seq is signed, and the log stops taking records at its bound of unsigned \
@@ -386,7 +415,7 @@ impl SignerState {
                  file as it is"
             );
         }
-        PassError::Latched { seq }
+        seq
     }
 
     /// A row that does not hold together, refused at `seq`: count it, and log it once.
@@ -405,8 +434,8 @@ impl SignerState {
         PassError::Refused { seq, fault }
     }
 
-    /// The thread could not start: the signer is failing from now on, and a caller that
-    /// would wait for a pass gets the signer's error at once.
+    /// The thread could not start: the signer is failing from now on (nothing starts it
+    /// again), and a caller that would wait for a pass gets a store error at once.
     fn failed_to_start(&self) {
         let mut f = self.flags();
         f.start_failed = true;
@@ -452,12 +481,14 @@ impl SignerState {
         backend: &'static str,
     ) -> Result<(), AuditError> {
         let mut f = self.flags();
+        // Not the signer's error, which a caller may retry: the thread is never started
+        // again, so this is a store fault until the server restarts.
         if f.start_failed {
-            return Err(AuditError::Signer(attenuo_token::SignerError::new(
-                backend,
-                attenuo_token::SignerErrorKind::Unavailable,
-                "the checkpoint signer thread could not start",
-            )));
+            return Err(AuditError::Storage(
+                "the checkpoint signer thread could not start, and is not started again until \
+                 the server restarts"
+                    .into(),
+            ));
         }
         if let Some(now) = head_request {
             f.head_request.get_or_insert(now);
@@ -659,22 +690,21 @@ impl Inner {
         // entry to sign, checked.
         let owed = conn.with(state, |conn| {
             // Under the connection's lock, which each commit holds while it hands its rows
-            // over: no commit comes between this snapshot and the reads below.
-            let committed = state.committed();
+            // over: no commit comes between the check of those rows and the reads below.
             let tx = conn.transaction()?;
             if let Ok(tail) = unsigned_tail(&tx) {
                 self.note_tail(tail);
             }
-            if let Some(seq) = state.latched() {
-                return Ok(Err((None, PassError::Latched { seq })));
+            match self.check_handed_off(&tx) {
+                Err(AuditError::SignerLatched { seq }) => {
+                    return Ok(Err((None, PassError::Latched { seq })))
+                }
+                other => other?,
             }
             let mut stx = SqliteTx {
                 conn: &tx,
                 log: None,
             };
-            if let Some(seq) = handed_off_changed(&mut stx, &committed)? {
-                return Ok(Err((None, state.latch(seq))));
-            }
             match chain_engine::owed_in(&mut stx, c.every, observed, head_request) {
                 Ok(owed) => Ok(Ok(owed)),
                 // A row that does not hold together is not signed. Note the head as seen, so
@@ -715,30 +745,16 @@ impl Inner {
             conn.with(state, |conn| self.store_pass(c, conn, &signed))
                 .map_err(|e| (Some(head), PassError::of(e)))?
         };
-        // 4. The hook, after the synced commit, with no lock held. A hook that panics fails
-        // this pass, after the others have run: each checkpoint stored reaches its hook.
-        let mut hook_panicked = false;
+        // 4. The hook, after the synced commit, with no lock held. A hook that panics is
+        // logged and counted; the checkpoint is stored, so the pass succeeds, and every other
+        // checkpoint stored still reaches its hook.
         if let Some(hook) = &c.on_created {
             for cp in &created {
-                if let Err(panic) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(cp)))
-                {
-                    hook_panicked = true;
-                    tracing::error!(
-                        seq = cp.seq,
-                        payload = panic_kind(panic.as_ref()),
-                        "attenuo-audit: a checkpoint hook panicked; the checkpoint is stored, \
-                         and the other hooks of this pass still run"
-                    );
-                }
+                run_hook(state, "checkpoint", cp.seq, || hook(cp));
             }
         }
         match failed {
             Some(e) => Err((Some(head), PassError::of(e))),
-            None if hook_panicked => Err((
-                Some(head),
-                PassError::Store("a checkpoint hook panicked".into()),
-            )),
             None => Ok(head),
         }
     }
@@ -802,6 +818,10 @@ impl Inner {
         drop(gate);
         let (created, tail) = created??;
         self.note_tail(tail);
+        // Checked rows, then signed and stored by this process.
+        if let Some(newest) = signed.iter().map(|cp| cp.seq).max() {
+            self.signer.trust(newest);
+        }
         Ok(created)
     }
 
@@ -866,7 +886,8 @@ impl SignerThread {
                 tracing::error!(
                     error = %e,
                     "attenuo-audit: cannot start the checkpoint signer thread; no checkpoint is \
-                     signed and the log stops at its bound of unsigned entries"
+                     signed and the log stops at its bound of unsigned entries. The thread is \
+                     not started again: restart the server"
                 );
                 None
             }
@@ -927,19 +948,155 @@ fn signer_loop(inner: &Inner) {
     state.yielded.notify_all();
 }
 
-/// The lowest seq past the newest checkpoint whose row is no longer what this process's commit
-/// handed over (`committed`), if any: a changed hash, or a row gone.
-fn handed_off_changed(
-    tx: &mut SqliteTx<'_>,
-    committed: &[(u64, String)],
-) -> Result<Option<u64>, AuditError> {
-    let last = tx.newest_checkpoint_seq()?;
-    for (seq, hash) in committed.iter().filter(|(s, _)| *s > last) {
-        if tx.entry_link(*seq)?.map(|(h, _)| h).as_ref() != Some(hash) {
-            return Ok(Some(*seq));
+impl Inner {
+    /// The rows this process handed over (the head and the newest boundary its commits wrote,
+    /// past [`HandedOver::floor`]) are still what it wrote. A row that is
+    /// gone passes only when a checkpoint at or past it verifies under a key this store has
+    /// signed with (a prune of another handle deleted it); a checkpoint row this process did
+    /// not store is used for nothing else. Called under the connection's lock, inside the
+    /// transaction of a pass, a prune, or a commit.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
+    /// fault.
+    pub(super) fn check_handed_off(&self, conn: &Connection) -> Result<(), AuditError> {
+        if let Some(seq) = self.signer.latched() {
+            return Err(AuditError::SignerLatched { seq });
+        }
+        let h = self.signer.handed_over();
+        let floor = h.floor(conn)?;
+        let past = |x: &Option<(u64, String)>| x.clone().filter(|(s, _)| *s > floor);
+        for (seq, hash) in past(&h.boundary).iter().chain(past(&h.head).iter()) {
+            if !self.row_holds(conn, *seq, hash)? {
+                return Err(AuditError::SignerLatched {
+                    seq: self.signer.latch(*seq),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// A commit's own check, before the hand-off it is about to replace is lost: the head it
+    /// chained onto (whose seq and hash the batch read already, so this costs one comparison)
+    /// is still the head this process handed over last, and, when the batch commits a new
+    /// boundary, the old one still holds (one indexed read, once per `every` entries). The
+    /// rest is the signer's to check.
+    ///
+    /// Once the signer is latched there is nothing more to check: appends go on until the
+    /// log reaches its bound of unsigned entries, which no checkpoint shortens any more.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] when the signer latches now: nothing of this batch is
+    /// written. A store fault.
+    pub(super) fn check_commit(
+        &self,
+        conn: &Connection,
+        appended: &chain_engine::Appended,
+    ) -> Result<(), AuditError> {
+        if self.signer.latched().is_some() {
+            return Ok(());
+        }
+        let Some(first) = appended.entries.first() else {
+            return Ok(());
+        };
+        let h = self.signer.handed_over();
+        let below = first.seq - 1;
+        let mut changed = None;
+        if let Some((seq, hash)) = &h.head {
+            let holds = match (*seq).cmp(&below) {
+                // The batch read the row it chains onto: compare, whatever is signed.
+                std::cmp::Ordering::Equal => *hash == first.prev_hash,
+                // Rows this process wrote are gone from under the head: no prune does that,
+                // since a prune's own record becomes the head.
+                std::cmp::Ordering::Greater => false,
+                // Another handle appended since: read the row unless it is signed.
+                std::cmp::Ordering::Less => {
+                    *seq <= h.floor(conn)? || self.row_holds(conn, *seq, hash)?
+                }
+            };
+            if !holds {
+                changed = Some(*seq);
+            }
+        }
+        if changed.is_none() && appended.boundary.is_some() {
+            let head_seq = h.head.as_ref().map(|x| x.0);
+            if let Some((seq, hash)) = h.boundary.as_ref().filter(|(s, _)| Some(*s) != head_seq) {
+                if *seq > h.floor(conn)? && !self.row_holds(conn, *seq, hash)? {
+                    changed = Some(*seq);
+                }
+            }
+        }
+        match changed {
+            Some(seq) => Err(AuditError::SignerLatched {
+                seq: self.signer.latch(seq),
+            }),
+            None => Ok(()),
         }
     }
-    Ok(None)
+
+    /// The row at `seq` still has `hash`, or is gone under a checkpoint at or past it that
+    /// verifies under a key this store has signed with.
+    fn row_holds(&self, conn: &Connection, seq: u64, hash: &str) -> Result<bool, AuditError> {
+        let mut tx = SqliteTx { conn, log: None };
+        if let Some((held, _)) = tx.entry_link(seq)? {
+            return Ok(held == hash);
+        }
+        let covering: Option<i64> = conn
+            .prepare_cached("SELECT MIN(seq) FROM checkpoints WHERE seq >= ?1")?
+            .query_row([super::seq_to_i64(seq)?], |r| r.get(0))?;
+        let Some(c) = covering.and_then(|c| u64::try_from(c).ok()) else {
+            return Ok(false);
+        };
+        let Some(cp) = super::log::checkpoint_at(conn, c)? else {
+            return Ok(false);
+        };
+        let Some(c) = &self.checkpointing else {
+            return Ok(false);
+        };
+        let known = c.known.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(known.get(&cp.kid).is_some_and(|key| {
+            attenuo_token::verify_detached(
+                key,
+                crate::checkpoint::CHECKPOINT_CONTEXT,
+                &cp.signing_payload(),
+                &cp.signature,
+            )
+        }))
+    }
+}
+
+/// What [`SignerState::handed_over`] returns.
+struct HandedOver {
+    head: Option<(u64, String)>,
+    boundary: Option<(u64, String)>,
+    trusted: u64,
+}
+
+impl HandedOver {
+    /// The seq at or below which a handed-over row needs no check: the lower of the newest
+    /// checkpoint this process stored (so a checkpoint row it did not store, a junk one past
+    /// the head, say, never skips a check) and the newest on disk (so a checkpoint of this
+    /// process that was deleted no longer covers the rows it signed). One indexed read.
+    fn floor(&self, conn: &Connection) -> Result<u64, AuditError> {
+        Ok(self.trusted.min(super::log::newest_checkpoint_seq(conn)?))
+    }
+}
+
+/// Run one hook call, catching a panic: logged (its seq and payload type, never the payload)
+/// and counted, so that the hooks after it still run.
+pub(super) fn run_hook(state: &SignerState, what: &'static str, seq: u64, f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        state.hook_panicked();
+        tracing::error!(
+            seq,
+            hook = what,
+            payload = panic_kind(panic.as_ref()),
+            "attenuo-audit: a hook panicked; what it was called for is stored, and the other \
+             hooks still run"
+        );
+    }
 }
 
 /// The type of a panic's payload, for the log: never the payload itself.

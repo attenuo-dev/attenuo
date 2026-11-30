@@ -81,6 +81,12 @@ impl DetachedSigner {
         self.key.public_key().kid()
     }
 
+    /// The signing key's raw 32-byte Ed25519 public key (the `x` of its JWKS entry), to check
+    /// a signature with [`verify_detached`].
+    pub fn public_key(&self) -> Vec<u8> {
+        self.key.public_key().raw().to_vec()
+    }
+
     /// Sign `payload` under `context`. Returns base64url (no padding).
     ///
     /// # Errors

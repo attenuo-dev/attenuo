@@ -302,6 +302,10 @@ pub(super) struct Checkpointing {
     /// once. The transactions that store a signature hold a read lock on it from their `kid`
     /// check to their commit, so a swap waits for them.
     pub(super) signer: std::sync::RwLock<attenuo_token::DetachedSigner>,
+    /// Every key this store has signed with (`kid` to raw public key): what a checkpoint it
+    /// did not store itself is checked against before it excuses a row of this process that
+    /// is gone ([`Inner::check_handed_off`]).
+    pub(super) known: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     pub(super) every: u64,
     pub(super) on_created: Option<CheckpointHook>,
     /// Called once for every prune anchor this log signs, after its commit (synced).
@@ -365,6 +369,9 @@ pub struct SignerStats {
     /// was signed. While it is set the signer signs nothing and the log stops at its bound; a
     /// restart clears it, and trusts the file as it is.
     pub latched_at: Option<u64>,
+    /// Checkpoint and anchor hooks that panicked since the store opened. The checkpoint was
+    /// stored all the same; the other hooks still ran.
+    pub hook_panics: u64,
 }
 
 /// The counters behind [`AppendStats`].
@@ -877,15 +884,12 @@ impl Inner {
                 None => Err((AuditError::Poisoned, records)),
             },
             || {
+                // One deadline for the whole batch. A record tried again after each wait
+                // ends once it has passed: `request_and_wait` then asks for a pass that has
+                // not begun (it cannot have, under the flags' lock) and returns the signer's
+                // timeout at once. Inline (tests), a pass that answered has signed what the
+                // bound needs, so the record fits the next time.
                 let by = self.wait_deadline(&deadline);
-                // A record tried again after each wait ends here once the batch's budget is
-                // spent: the signer's timeout, retryable (503), whatever the passes said.
-                if std::time::Instant::now() >= by {
-                    return Err(super::signer::timeout(
-                        self.signer_backend(),
-                        "no checkpoint freed a slot for this record within the signing budget",
-                    ));
-                }
                 #[cfg(test)]
                 if self.inline_signer {
                     let mut held = held.borrow_mut();
@@ -984,19 +988,30 @@ impl Inner {
                 drop(tx);
                 Ok(appended)
             }
-            Ok(appended) => {
-                #[cfg(test)]
-                self.probe_commit(&tx, format!("commit {}", appended.head));
-                match tx.commit() {
-                    Ok(()) => Ok(appended),
-                    Err(e) => {
-                        let mut back: Vec<DecisionRecord> =
-                            appended.entries.into_iter().map(|e| e.record).collect();
-                        back.extend(appended.rest);
-                        Err((e.into(), back))
+            Ok(appended) => match self.check_commit(&tx, &appended) {
+                // A row this process committed was changed: latched, and this batch is not
+                // written (it rolls back).
+                Err(e) => {
+                    drop(tx);
+                    let mut back: Vec<DecisionRecord> =
+                        appended.entries.into_iter().map(|e| e.record).collect();
+                    back.extend(appended.rest);
+                    Err((e, back))
+                }
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.probe_commit(&tx, format!("commit {}", appended.head));
+                    match tx.commit() {
+                        Ok(()) => Ok(appended),
+                        Err(e) => {
+                            let mut back: Vec<DecisionRecord> =
+                                appended.entries.into_iter().map(|e| e.record).collect();
+                            back.extend(appended.rest);
+                            Err((e.into(), back))
+                        }
                     }
                 }
-            }
+            },
             Err(failure) => {
                 drop(tx);
                 Err(failure)
@@ -1486,6 +1501,10 @@ impl AuditLog for SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        c.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(signer.kid(), signer.public_key());
         let mut current = c
             .signer
             .write()
@@ -1884,8 +1903,10 @@ impl SqliteAudit {
     /// automatic ones off), plus whatever [`checkpoint_signed`](Self::checkpoint_signed) and
     /// [`checkpoint_if_new`](Self::checkpoint_if_new) are asked for.
     pub fn with_checkpointing(mut self, signer: attenuo_token::DetachedSigner, every: u64) -> Self {
+        let known = std::iter::once((signer.kid(), signer.public_key())).collect();
         self.inner_mut().checkpointing = Some(Checkpointing {
             signer: std::sync::RwLock::new(signer),
+            known: Mutex::new(known),
             every,
             on_created: None,
             on_anchor: None,
@@ -2042,6 +2063,7 @@ impl SqliteAudit {
             failed_passes: v.failed_passes,
             refused_rows: v.refused_rows,
             latched_at: v.latched_at,
+            hook_panics: v.hook_panics,
         }
     }
 
