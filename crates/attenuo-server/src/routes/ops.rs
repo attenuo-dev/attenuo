@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::AuditSink;
 use attenuo_core::LeaseId;
 use axum::extract::State;
 use axum::http::StatusCode;

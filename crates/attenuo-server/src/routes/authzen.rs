@@ -49,7 +49,6 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::LeaseRegistry;
 use attenuo_core::DelegationChain;
 use attenuo_policy::authzen::{self, EvaluationRequest, EvaluationResponse};
 use axum::body::Bytes;

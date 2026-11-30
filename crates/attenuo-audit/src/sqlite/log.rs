@@ -25,6 +25,7 @@ use super::wal::{
     WAL_PAGES, WAL_WRITER_BACKSTOP_FRAMES,
 };
 use super::{fmt_time, seq_to_i64, usize_to_i64};
+use crate::audit_store::AuditLog;
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -1384,18 +1385,10 @@ impl SqliteAudit {
             .as_ref()
             .map(|_| self.inner.activity.wal_stats.snapshot())
     }
+}
 
-    /// Checkpoint the WAL into the database file now and truncate it (`TRUNCATE`), waiting
-    /// up to the busy timeout for the locks that takes. `None` for a store that is not a
-    /// file in WAL mode. The server calls it once more after draining at shutdown; dropping
-    /// the store does it too.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the checkpoint fails, including when its locks are not free
-    /// within the busy timeout. A store that is not a WAL file is `Ok(None)`.
-    pub fn checkpoint_wal(&self) -> Result<Option<WalCheckpoint>, AuditError> {
+impl AuditLog for SqliteAudit {
+    fn checkpoint_wal(&self) -> Result<Option<WalCheckpoint>, AuditError> {
         if let Some(wal) = &self.wal {
             return wal.truncate().map(Some);
         }
@@ -1407,65 +1400,7 @@ impl SqliteAudit {
         wal_checkpoint(&conn, "TRUNCATE").map(Some)
     }
 
-    /// The shared state, for the builders. They run before the first append starts the writer
-    /// thread (which holds the other reference), so the `Arc` is still unique.
-    fn inner_mut(&mut self) -> &mut Inner {
-        Arc::get_mut(&mut self.inner).expect("SqliteAudit builders must run before any append")
-    }
-
-    /// Bound the appends that wait for the writer thread: at most `queue` (at least 1) wait at
-    /// once, and each waits at most `timeout` for the writer to take it. A full queue, or a
-    /// wait that runs out, fails the append with [`AuditError::Overloaded`] (counted in
-    /// [`append_stats`](Self::append_stats)) and the record is never written, so a writer
-    /// stuck on a hung disk turns into failed appends, and denied decisions, instead of an
-    /// ever-growing number of blocked threads. The appends of the one batch the writer has
-    /// taken wait for its commit without a deadline, so their outcome is never a guess
-    /// (SR-102). Group commit is unchanged: what reaches the writer is batched and committed in
-    /// queue order. An append committed inline, on the caller's thread (when nothing waits
-    /// and the connection is free), has no deadline: a thread cannot be taken out of a stuck
-    /// write, and it holds the connection, so every later append goes to the queue and is
-    /// bounded there. Defaults: [`DEFAULT_APPEND_QUEUE`], [`DEFAULT_APPEND_TIMEOUT`]. Call it
-    /// before the first append.
-    pub fn with_append_limits(mut self, queue: usize, timeout: Duration) -> Self {
-        let inner = self.inner_mut();
-        inner.append_queue = queue.max(1);
-        inner.append_timeout = timeout;
-        self
-    }
-
-    /// How many appends were shed so far ([`with_append_limits`](Self::with_append_limits)).
-    pub fn append_stats(&self) -> AppendStats {
-        AppendStats {
-            queue_full: self.inner.shed.queue_full.load(Ordering::Relaxed),
-            timeouts: self.inner.shed.timeouts.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Sign checkpoints with `signer`: one every `every` appended entries (0 turns the
-    /// automatic ones off), plus whatever [`checkpoint_signed`](Self::checkpoint_signed) and
-    /// [`checkpoint_if_new`](Self::checkpoint_if_new) are asked for.
-    pub fn with_checkpointing(mut self, signer: attenuo_token::DetachedSigner, every: u64) -> Self {
-        self.inner_mut().checkpointing = Some(Checkpointing {
-            signer: std::sync::RwLock::new(signer),
-            every,
-            on_created: None,
-            on_anchor: None,
-        });
-        self
-    }
-
-    /// Sign the checkpoints and anchors made from now on with `signer` instead of the one
-    /// given to [`with_checkpointing`](Self::with_checkpointing) (a key rotation). What is
-    /// already signed is kept as it is: each checkpoint and anchor names its own `kid`, so the
-    /// old ones verify as long as their key stays in the verifying set. A signing step that is
-    /// under way finishes with the key it started with. Returns the `kid` of the signer it
-    /// replaces.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::NoCheckpointSigner`] when [`with_checkpointing`](Self::with_checkpointing)
-    /// was not called.
-    pub fn set_checkpoint_signer(
+    fn set_checkpoint_signer(
         &self,
         signer: attenuo_token::DetachedSigner,
     ) -> Result<String, AuditError> {
@@ -1481,21 +1416,11 @@ impl SqliteAudit {
         Ok(std::mem::replace(&mut *current, signer).kid())
     }
 
-    /// The `kid` of the key that signs checkpoints and anchors now; `None` without
-    /// [`with_checkpointing`](Self::with_checkpointing).
-    pub fn checkpoint_signer_kid(&self) -> Option<String> {
+    fn checkpoint_signer_kid(&self) -> Option<String> {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
     }
 
-    /// The `kid`s that signed a checkpoint or an anchor this log still holds (a checkpoint
-    /// pruned with its entries is not counted), in order. A key whose `kid` is listed must stay
-    /// in the verifying set (the JWKS) for `audit verify` to pass.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {
+    fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT kid FROM checkpoints WHERE {RETAINED_CHECKPOINT} \
@@ -1505,46 +1430,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Call `hook` once for every checkpoint this log creates (not for repeat requests that
-    /// return an existing one), after the commit that wrote it, which ran with
-    /// `synchronous=FULL`: the checkpoint and every entry it covers are on disk (SR-50). For
-    /// metrics, or to ship checkpoints off the host. No effect before
-    /// [`with_checkpointing`](Self::with_checkpointing).
-    pub fn with_checkpoint_hook(
-        mut self,
-        hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
-    ) -> Self {
-        if let Some(c) = self.inner_mut().checkpointing.as_mut() {
-            c.on_created = Some(Arc::new(hook));
-        }
-        self
-    }
-
-    /// Call `hook` once for every prune anchor this log signs
-    /// ([`prune_through`](Self::prune_through)), after the commit that wrote it, which ran with
-    /// `synchronous=FULL`. The server ships it off the host with the checkpoints. No effect
-    /// before [`with_checkpointing`](Self::with_checkpointing).
-    pub fn with_anchor_hook(
-        mut self,
-        hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,
-    ) -> Self {
-        if let Some(c) = self.inner_mut().checkpointing.as_mut() {
-            c.on_anchor = Some(Arc::new(hook));
-        }
-        self
-    }
-
-    /// The signed checkpoint of the current head, creating it if the head has none yet. Asking
-    /// twice without an append in between returns the same checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::NoCheckpointSigner`] when [`with_checkpointing`](Self::with_checkpointing) was
-    /// not called, [`AuditError::Corrupt`] when a stored checkpoint at the head's seq disagrees
-    /// with the log (nothing is signed over a conflict), [`AuditError::TimeFormat`] when `now`
-    /// cannot be written as RFC 3339, or [`AuditError::Poisoned`] when a writer panicked holding
-    /// the log's lock, [`AuditError::Sqlite`] when the transaction or its synced commit fails.
-    pub fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
+    fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
         let c = self
             .inner
             .checkpointing
@@ -1589,15 +1475,7 @@ impl SqliteAudit {
         Ok(cp)
     }
 
-    /// Checkpoint the head only if it has advanced past the newest checkpoint; `None` when
-    /// there is nothing new to sign (or the log is empty). The timer behind
-    /// `[audit] checkpoint_interval_seconds` calls this.
-    ///
-    /// # Errors
-    ///
-    /// As [`checkpoint_signed`](Self::checkpoint_signed), plus [`AuditError::Sqlite`] when the head
-    /// or newest checkpoint cannot be read. Nothing new to sign is `Ok(None)`.
-    pub fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
+    fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
         let (head, last) = {
             let conn = self.inner.conn.lock()?;
             let head: i64 =
@@ -1614,29 +1492,7 @@ impl SqliteAudit {
         self.checkpoint_signed(now).map(Some)
     }
 
-    /// The newest checkpoint, if any.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
-    pub fn last_checkpoint(&self) -> Result<Option<Checkpoint>, AuditError> {
-        let conn = self.read_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
-             ORDER BY seq DESC LIMIT 1",
-        )?;
-        let cp = stmt.query_row([], checkpoint_from_row).optional()?;
-        Ok(cp)
-    }
-
-    /// Checkpoints with `from <= seq <= to`, ascending.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
-    pub fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
+    fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
@@ -1652,21 +1508,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Walk the chain and verify every stored checkpoint against `keys`.
-    ///
-    /// The walk covers the log as it was when the call began (see "Reads" on [`SqliteAudit`]):
-    /// appends made meanwhile are neither walked nor waited for, and are not held up.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, or a fault decoding an entry other than a corrupt
-    /// one. A corrupt entry, a broken chain and a bad checkpoint are reported in the
-    /// [`SignedVerifyReport`], not as errors.
-    pub fn verify_chain_signed(
-        &self,
-        keys: &CheckpointKeys,
-    ) -> Result<SignedVerifyReport, AuditError> {
+    fn verify_chain_signed(&self, keys: &CheckpointKeys) -> Result<SignedVerifyReport, AuditError> {
         let (upper, checkpoints, anchors) = self.verify_snapshot()?;
         let report = self.verify_signed_from(upper, &checkpoints, &anchors, keys)?;
         if report.ok {
@@ -1682,66 +1524,7 @@ impl SqliteAudit {
         self.verify_signed_from(again.0, &again.1, &again.2, keys)
     }
 
-    pub(super) fn verify_signed_from(
-        &self,
-        upper: i64,
-        checkpoints: &[Checkpoint],
-        anchors: &[super::retention::StoredAnchor],
-        keys: &CheckpointKeys,
-    ) -> Result<SignedVerifyReport, AuditError> {
-        #[cfg(any(test, feature = "testing"))]
-        self.run_verify_walk_hook();
-        if anchors.is_empty() {
-            return verify_with_checkpoints(
-                self.entries_through(None, upper),
-                checkpoints,
-                keys,
-                Start::Genesis,
-            );
-        }
-        super::retention::verify_pruned(self, upper, checkpoints, anchors, keys)
-    }
-
-    /// Run `f` against the underlying connection while holding the write lock.
-    ///
-    /// Meant for operational tooling and tests (export, vacuum, deliberate tampering in a test).
-    /// Anything written through here bypasses the chain, which `verify_chain` will report.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or whatever `f`
-    /// returns.
-    pub fn with_connection<R>(
-        &self,
-        f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
-    ) -> Result<R, AuditError> {
-        let mut conn = self.inner.conn.lock()?;
-        f(&mut conn)
-    }
-
-    /// Entries for one originating subject, newest first, at most `limit`.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
-    /// decoded.
-    pub fn by_subject(&self, subject: &str, limit: usize) -> Result<Vec<AuditEntry>, AuditError> {
-        let sql = format!(
-            "SELECT {ENTRY_COLUMNS} FROM audit WHERE originating_subject = ?1 AND {RETAINED} \
-             ORDER BY seq DESC LIMIT ?2"
-        );
-        let conn = self.read_conn()?;
-        query_entries(&conn, &sql, &[&subject, &usize_to_i64(limit)])
-    }
-
-    /// Up to `limit` entries with `from_seq <= seq <= to_seq` that match `filter`, in order.
-    /// An empty filter is the same as [`AuditSink::range`] bounded by `to_seq`.
-    ///
-    /// # Errors
-    ///
-    /// As [`entries_matching`](Self::entries_matching).
-    pub fn range_filtered(
+    fn range_filtered(
         &self,
         from_seq: u64,
         to_seq: u64,
@@ -1757,31 +1540,7 @@ impl SqliteAudit {
         )
     }
 
-    /// Up to `limit` entries with `lo <= seq <= hi` that match `filter`, in `order`.
-    ///
-    /// Fewer than `limit` entries means the whole window was read. A full page stops at its
-    /// last entry, so the next page in the same direction starts just past that entry's seq.
-    ///
-    /// The SQL narrows rows by the `seq` range (the primary key) and by the denormalized
-    /// columns, compared with `=`, never as patterns. `agent` and `lease` live in JSON array
-    /// columns and are found with a `LIKE` on the element as a quoted JSON string, with its
-    /// `%`, `_` and `\` escaped, so `l1` does not match `l10`. The time window is compared
-    /// with `julianday` and a one-second margin. Both are only a first cut: every row the SQL
-    /// returns is decoded (and cross-checked against `record_json`) and must also pass
-    /// [`EntryFilter::matches`].
-    ///
-    /// Rows are read on the reader connection (see "Reads" on [`SqliteAudit`]) in batches of
-    /// `limit`, and its lock is released between batches, so a long scan holds up neither
-    /// appends nor other reads for long. The cost grows with the window, not the page:
-    /// callers bound the window.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, [`AuditError::Corrupt`] when a row cannot be
-    /// decoded or disagrees with its `record_json`, and [`AuditError::Serde`] or
-    /// [`AuditError::TimeFormat`] when a filter value cannot be encoded for the query.
-    pub fn entries_matching(
+    fn entries_matching(
         &self,
         lo: u64,
         hi: u64,
@@ -1880,14 +1639,7 @@ impl SqliteAudit {
         Ok(out)
     }
 
-    /// The entry at `seq`, if there is one.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
-    /// be decoded. A seq with no entry, or one past `i64::MAX`, is `Ok(None)`.
-    pub fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+    fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
         let Ok(seq) = i64::try_from(seq) else {
             return Ok(None);
         };
@@ -1896,16 +1648,7 @@ impl SqliteAudit {
         Ok(query_entries(&conn, &sql, &[&seq])?.pop())
     }
 
-    /// The entry whose record has id `id` (the hyphenated lower-case UUID that proxy denials
-    /// and AuthZEN answers return as `decision_id`), if there is one. Uses the
-    /// `audit_record_id_idx` expression index.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
-    /// decoded. An unknown id is `Ok(None)`.
-    pub fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError> {
+    fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError> {
         let sql = format!(
             "SELECT {ENTRY_COLUMNS} FROM audit WHERE {RECORD_ID_EXPR} = ?1 AND {RETAINED} \
              ORDER BY seq"
@@ -1917,18 +1660,7 @@ impl SqliteAudit {
         Ok(found.into_iter().find(|e| e.record.id.to_string() == id))
     }
 
-    /// Up to `limit` stored checkpoints with `seq < before`, newest first. It only reads:
-    /// unlike [`checkpoint_signed`](Self::checkpoint_signed) it never signs one.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
-    pub fn checkpoints_before(
-        &self,
-        before: u64,
-        limit: usize,
-    ) -> Result<Vec<Checkpoint>, AuditError> {
+    fn checkpoints_before(&self, before: u64, limit: usize) -> Result<Vec<Checkpoint>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
@@ -1944,16 +1676,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The oldest stored checkpoint at or after `seq`: the first one whose signature covers
-    /// the entry at `seq` through the hash chain. It is read as stored, not verified;
-    /// [`verify_chain_signed`](Self::verify_chain_signed) checks signatures.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape. A seq past
-    /// `i64::MAX` or past the newest checkpoint is `Ok(None)`.
-    pub fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+    fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         let Ok(seq) = i64::try_from(seq) else {
             return Ok(None);
         };
@@ -1965,17 +1688,7 @@ impl SqliteAudit {
         Ok(stmt.query_row([seq], checkpoint_from_row).optional()?)
     }
 
-    /// The first entry after `after` (`seq > after`) of `kind` with this `tool` and
-    /// `decision`, if any. For questions such as "was the policy reloaded after this
-    /// decision?" (kind `admin`, tool `admin.policies.reload`, `allow`). It reads through the
-    /// `kind` index, so it stays cheap on a long log as long as that kind is rare.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
-    /// be decoded.
-    pub fn first_entry_after(
+    fn first_entry_after(
         &self,
         after: u64,
         kind: attenuo_core::RecordKind,
@@ -1999,21 +1712,7 @@ impl SqliteAudit {
         .pop())
     }
 
-    /// The issuance record (kind `root_token` or `exchange`) of each lease in `leases`, all of
-    /// which belong to the chain `chain_id`. The issuance of a hop is the record whose last
-    /// lease is that hop's, so its last agent is the agent the lease was issued to. Leases
-    /// with no such record are absent from the result; if a lease has several, the earliest
-    /// wins.
-    ///
-    /// Reads through the `chain_id` index and decodes only that chain's issuance records, so
-    /// the cost grows with the chain, not the log.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when one of the
-    /// chain's issuance rows cannot be decoded.
-    pub fn issuance_records(
+    fn issuance_records(
         &self,
         chain_id: &str,
         leases: &[&LeaseId],
@@ -2037,6 +1736,181 @@ impl SqliteAudit {
             }
         }
         Ok(found.into_values().collect())
+    }
+
+    fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.append_with(record, true, true)
+    }
+}
+
+impl SqliteAudit {
+    /// Number of retained entries (all of them for a log never pruned).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
+    /// [`AuditError::Sqlite`] when the count query fails.
+    pub fn len(&self) -> Result<u64, AuditError> {
+        let conn = self.read_conn()?;
+        // Every row, counted on the smallest covering index as before retention, less the
+        // rows a prune still has to delete (none once its deletes are done), counted on the
+        // primary key: a `WHERE seq > ...` on the whole count would walk the table instead.
+        let n: i64 = conn.query_row(LEN_SQL, [], |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Whether the log has no entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`len`](Self::len).
+    pub fn is_empty(&self) -> Result<bool, AuditError> {
+        Ok(self.len()? == 0)
+    }
+
+    /// The shared state, for the builders. They run before the first append starts the writer
+    /// thread (which holds the other reference), so the `Arc` is still unique.
+    fn inner_mut(&mut self) -> &mut Inner {
+        Arc::get_mut(&mut self.inner).expect("SqliteAudit builders must run before any append")
+    }
+
+    /// Bound the appends that wait for the writer thread: at most `queue` (at least 1) wait at
+    /// once, and each waits at most `timeout` for the writer to take it. A full queue, or a
+    /// wait that runs out, fails the append with [`AuditError::Overloaded`] (counted in
+    /// [`append_stats`](Self::append_stats)) and the record is never written, so a writer
+    /// stuck on a hung disk turns into failed appends, and denied decisions, instead of an
+    /// ever-growing number of blocked threads. The appends of the one batch the writer has
+    /// taken wait for its commit without a deadline, so their outcome is never a guess
+    /// (SR-102). Group commit is unchanged: what reaches the writer is batched and committed in
+    /// queue order. An append committed inline, on the caller's thread (when nothing waits
+    /// and the connection is free), has no deadline: a thread cannot be taken out of a stuck
+    /// write, and it holds the connection, so every later append goes to the queue and is
+    /// bounded there. Defaults: [`DEFAULT_APPEND_QUEUE`], [`DEFAULT_APPEND_TIMEOUT`]. Call it
+    /// before the first append.
+    pub fn with_append_limits(mut self, queue: usize, timeout: Duration) -> Self {
+        let inner = self.inner_mut();
+        inner.append_queue = queue.max(1);
+        inner.append_timeout = timeout;
+        self
+    }
+
+    /// How many appends were shed so far ([`with_append_limits`](Self::with_append_limits)).
+    pub fn append_stats(&self) -> AppendStats {
+        AppendStats {
+            queue_full: self.inner.shed.queue_full.load(Ordering::Relaxed),
+            timeouts: self.inner.shed.timeouts.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Sign checkpoints with `signer`: one every `every` appended entries (0 turns the
+    /// automatic ones off), plus whatever [`checkpoint_signed`](Self::checkpoint_signed) and
+    /// [`checkpoint_if_new`](Self::checkpoint_if_new) are asked for.
+    pub fn with_checkpointing(mut self, signer: attenuo_token::DetachedSigner, every: u64) -> Self {
+        self.inner_mut().checkpointing = Some(Checkpointing {
+            signer: std::sync::RwLock::new(signer),
+            every,
+            on_created: None,
+            on_anchor: None,
+        });
+        self
+    }
+
+    /// Call `hook` once for every checkpoint this log creates (not for repeat requests that
+    /// return an existing one), after the commit that wrote it, which ran with
+    /// `synchronous=FULL`: the checkpoint and every entry it covers are on disk (SR-50). For
+    /// metrics, or to ship checkpoints off the host. No effect before
+    /// [`with_checkpointing`](Self::with_checkpointing).
+    pub fn with_checkpoint_hook(
+        mut self,
+        hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(c) = self.inner_mut().checkpointing.as_mut() {
+            c.on_created = Some(Arc::new(hook));
+        }
+        self
+    }
+
+    /// Call `hook` once for every prune anchor this log signs
+    /// ([`prune_through`](Self::prune_through)), after the commit that wrote it, which ran with
+    /// `synchronous=FULL`. The server ships it off the host with the checkpoints. No effect
+    /// before [`with_checkpointing`](Self::with_checkpointing).
+    pub fn with_anchor_hook(
+        mut self,
+        hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(c) = self.inner_mut().checkpointing.as_mut() {
+            c.on_anchor = Some(Arc::new(hook));
+        }
+        self
+    }
+
+    /// The newest checkpoint, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
+    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    pub fn last_checkpoint(&self) -> Result<Option<Checkpoint>, AuditError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
+             ORDER BY seq DESC LIMIT 1",
+        )?;
+        let cp = stmt.query_row([], checkpoint_from_row).optional()?;
+        Ok(cp)
+    }
+
+    pub(super) fn verify_signed_from(
+        &self,
+        upper: i64,
+        checkpoints: &[Checkpoint],
+        anchors: &[super::retention::StoredAnchor],
+        keys: &CheckpointKeys,
+    ) -> Result<SignedVerifyReport, AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        self.run_verify_walk_hook();
+        if anchors.is_empty() {
+            return verify_with_checkpoints(
+                self.entries_through(None, upper),
+                checkpoints,
+                keys,
+                Start::Genesis,
+            );
+        }
+        super::retention::verify_pruned(self, upper, checkpoints, anchors, keys)
+    }
+
+    /// Run `f` against the underlying connection while holding the write lock.
+    ///
+    /// Meant for operational tooling and tests (export, vacuum, deliberate tampering in a test).
+    /// Anything written through here bypasses the chain, which `verify_chain` will report.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or whatever `f`
+    /// returns.
+    pub fn with_connection<R>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut conn = self.inner.conn.lock()?;
+        f(&mut conn)
+    }
+
+    /// Entries for one originating subject, newest first, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
+    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
+    /// decoded.
+    pub fn by_subject(&self, subject: &str, limit: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM audit WHERE originating_subject = ?1 AND {RETAINED} \
+             ORDER BY seq DESC LIMIT ?2"
+        );
+        let conn = self.read_conn()?;
+        query_entries(&conn, &sql, &[&subject, &usize_to_i64(limit)])
     }
 
     /// Every entry bound to one delegation chain, in order.
@@ -2080,32 +1954,6 @@ impl SqliteAudit {
             .collect())
     }
 
-    /// Number of retained entries (all of them for a log never pruned).
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the count query fails.
-    pub fn len(&self) -> Result<u64, AuditError> {
-        let conn = self.read_conn()?;
-        // Every row, counted on the smallest covering index as before retention, less the
-        // rows a prune still has to delete (none once its deletes are done), counted on the
-        // primary key: a `WHERE seq > ...` on the whole count would walk the table instead.
-        let n: i64 = conn.query_row(LEN_SQL, [], |r| r.get(0))?;
-        Ok(u64::try_from(n).unwrap_or(0))
-    }
-
-    /// Whether the log has no entries.
-    ///
-    /// # Errors
-    ///
-    /// As [`len`](Self::len).
-    pub fn is_empty(&self) -> Result<bool, AuditError> {
-        Ok(self.len()? == 0)
-    }
-}
-
-impl SqliteAudit {
     /// [`AuditSink::append`] and [`AuditSink::append_synced`].
     fn append_with(
         &self,
@@ -2136,23 +1984,6 @@ impl SqliteAudit {
             .append(&self.inner, record, sync, slack);
         activity.pending.fetch_sub(1, Ordering::AcqRel);
         result
-    }
-
-    /// [`AuditSink::append_synced`] of the record of a defensive or recovery action that has
-    /// already taken effect (an operator's lease revocation, keys reload, or a reload that only
-    /// removes or narrows entries, [`slack_eligible`]). When the log is at a checkpoint that
-    /// cannot be signed (the external signer is down), up to `checkpoint_slack(every)` such
-    /// records are written anyway from the missed boundary on, without the checkpoint; the
-    /// next batch that can sign checkpoints the head. Any other record, and any record past the
-    /// slack, fails as with [`AuditSink::append`]. Only the server's admin routes of those
-    /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
-    /// slack.
-    ///
-    /// # Errors
-    ///
-    /// As [`AuditSink::append_synced`].
-    pub fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, true, true)
     }
 }
 

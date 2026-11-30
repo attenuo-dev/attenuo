@@ -13,7 +13,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use attenuo_audit::{parse_export, verify_export, AuditSink, CheckpointKeys};
+use attenuo_audit::{parse_export, verify_export, CheckpointKeys};
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::operators::token_sha256_hex;

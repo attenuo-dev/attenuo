@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use attenuo_audit::{AuditSink, LeaseRegistry};
 use attenuo_core::{AgentId, Decision, DecisionRecord, LeaseId, RecordKind};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::{AppState, Config};
@@ -893,7 +892,7 @@ async fn the_new_routes_need_the_admin_bearer() {
 /// granted, odd declined) so no run reaches the pending cap. Returns the ids in creation
 /// order.
 fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec<String> {
-    use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver};
+    use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver};
     use attenuo_core::{Capability, CapabilitySet, DelegationChain, OriginatingUser};
     let now = time::OffsetDateTime::now_utc();
     let far = datetime!(2099-01-01 00:00 UTC);

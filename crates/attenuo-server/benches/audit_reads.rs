@@ -35,7 +35,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditSink, CheckpointKeys, Durability, EntryFilter, Order, RecordFilter, SqliteAudit,
+    AuditLog, AuditSink, CheckpointKeys, Durability, EntryFilter, Order, RecordFilter, SqliteAudit,
     DEFAULT_WAL_CHECKPOINT_INTERVAL,
 };
 use attenuo_core::chain::DEFAULT_MAX_DEPTH;

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use attenuo_audit::{AnchorState, AuditSink, PRUNE_TOOL};
+use attenuo_audit::{AnchorState, PRUNE_TOOL};
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::auto_prune::{

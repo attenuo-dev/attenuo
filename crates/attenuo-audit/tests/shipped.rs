@@ -6,7 +6,8 @@ mod common;
 
 use attenuo_audit::{
     checkpoint_line, cross_check, entry_line, header_line, parse_export, parse_shipped,
-    verify_export, AuditSink, CheckpointKeys, ExportHeader, ShippedCheckpoint, SqliteAudit,
+    verify_export, AuditLog, AuditSink, CheckpointKeys, ExportHeader, ShippedCheckpoint,
+    SqliteAudit,
 };
 use attenuo_token::{Issuer, IssuerConfig};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};

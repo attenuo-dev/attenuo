@@ -314,7 +314,6 @@ async fn the_lease_tree_shows_the_run_users_windows() {
 /// issuer: its tree answers `user_windows: null`, and no configured issuer is tried instead.
 #[tokio::test]
 async fn a_run_without_a_recorded_issuer_shows_no_windows() {
-    use attenuo_audit::LeaseRegistry;
     let h = Harness::start().await;
     let run = h.new_run("alice").await;
     assert!(allowed(&h.pay(&run.token, 30).await));

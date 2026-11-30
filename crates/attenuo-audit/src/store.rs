@@ -19,8 +19,14 @@
 //! [`SqliteLeaseStore`](crate::SqliteLeaseStore) implement every trait. Calling a method on a
 //! concrete store needs the trait that declares it in scope; on a `dyn LeaseStore` every method
 //! is available.
+//!
+//! The server needs three more, which only [`SqliteLeaseStore`](crate::SqliteLeaseStore)
+//! implements: [`LeaseTree`] (reads of the lease tree), [`NoticeOutbox`] (the notifiers'
+//! outbox) and [`NodeMarker`] (the DPoP liveness marker). [`ServerStore`] is those three with
+//! [`LeaseStore`] and [`ReplayStore`], and is what the server holds.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::{Charge, LeaseId, WindowCharge};
@@ -30,10 +36,12 @@ use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, L
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{
-    LeasePrune, LeaseSelector, LeaseStatus, RunLabel, RunStatePrune, SelectorRevocation,
-    SessionBinding, SessionPrune,
+    LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel, RunStatePrune,
+    SelectorRevocation, SessionBinding, SessionPrune,
 };
+use crate::replay::ReplayStore;
 use crate::spans::SpanHit;
+use crate::sqlite::{NewNotice, OutboxNotice};
 use crate::window::WindowPrune;
 #[cfg(doc)]
 use crate::{
@@ -845,5 +853,283 @@ pub trait StoreRetention: Send + Sync {
             wrapped: true,
             ..WindowPrune::default()
         })
+    }
+}
+
+/// Reads of the lease tree beside [`LeaseRegistry`]: one lease's row, the parents of many,
+/// and the subtree a revocation would touch. The admin routes, renewal and the revocation
+/// notifier use them.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait LeaseTree: Send + Sync {
+    /// One lease's row, if known.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
+    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the row. An
+    /// unknown lease is `Ok(None)`.
+    fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
+
+    /// The parent of each known lease in `leases` (`None` for a root). Unknown ids are absent
+    /// from the result. A long list must not hold writers back. The SQLite store reads with
+    /// one `SELECT id, parent ... WHERE id IN (...)` per 200 leases, so `n` leases cost about
+    /// `n / 200` queries, takes its lock per query, and does not take the write gate.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] from a query.
+    fn parents(
+        &self,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError>;
+
+    /// What revoking `lease` would touch, without changing anything; `None` for an unknown
+    /// lease. A dry run of [`revoke`](LeaseRegistry::revoke): `would_revoke` must be the count
+    /// a revocation run now would return (the SQLite store reads the subtree through the
+    /// same recursive query over `leases_parent_idx`). `nodes` holds at most `max_nodes`
+    /// leases (at least 1), found breadth-first; `would_revoke` counts the whole subtree
+    /// regardless of the cap.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
+    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the subtree. An
+    /// unknown lease is `Ok(None)`.
+    fn subtree(
+        &self,
+        lease: &LeaseId,
+        max_nodes: usize,
+    ) -> Result<Option<LeaseSubtree>, AuditError>;
+}
+
+/// The notice outbox (`[approvals.notify]`, `[leases.notify]`): one row per notice one of the
+/// server's notifiers is to deliver, kept in the store so that a restart neither loses a
+/// notice still queued nor forgets an approval still waiting for its expiry. `event_id` is
+/// unique, so a notice is stored once. The rows of the two notifiers are told apart by the
+/// prefix of their `kind` (`approval.` or `lease.`): the methods ending in `_of` see only the
+/// rows of one prefix, the others every row.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait NoticeOutbox: Send + Sync {
+    /// Store a notice to deliver. `Ok(None)` when a notice with this `event_id` is already
+    /// stored (open, delivered or given up): it is not stored again.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the insert fails. A duplicate `event_id` is `Ok(None)`, not an
+    /// error.
+    fn outbox_insert(
+        &self,
+        n: NewNotice<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<i64>, AuditError>;
+
+    /// The open notices whose `kind` starts with `prefix` (one notifier's rows) with an id
+    /// in `(after, through]`, oldest first, at most `limit`. The notifier reads the rows left
+    /// open by the last process in batches of this, so that none is dropped for lack of room
+    /// in its queue, and never past the last row that was open at start (`through`,
+    /// [`outbox_last_open_id_of`](Self::outbox_last_open_id_of)), so that a notice stored
+    /// since, and queued directly, is not read a second time.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    fn outbox_open_between_of(
+        &self,
+        prefix: &str,
+        after: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboxNotice>, AuditError>;
+
+    /// The id of the newest open notice whose `kind` starts with `prefix`, or `None` when
+    /// none is open. A store must give notice ids that increase in commit order and must never
+    /// prune an open notice, so that a notice stored after this was read has a higher id. The
+    /// SQLite store meets this with its row ids: one write at a time, and a new row gets an id
+    /// above every id in the table.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError>;
+
+    /// How many notices whose `kind` starts with `prefix` are open.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError>;
+
+    /// Mark notice `id` delivered. `false` when it was not open (already settled, or pruned).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
+    fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError>;
+
+    /// Mark notice `id` given up after `attempts` failed attempts. `false` when it was not
+    /// open.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
+    fn outbox_given_up(
+        &self,
+        id: i64,
+        attempts: u32,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// Record a failed attempt of notice `id`: `attempts` so far, the next try at `next`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is left alone and is
+    /// `Ok(())`.
+    fn outbox_retry(&self, id: i64, attempts: u32, next: OffsetDateTime) -> Result<(), AuditError>;
+
+    /// Delete the notices whose `kind` starts with `prefix` that were delivered or given up
+    /// before `before`, so that each notifier applies its own `outbox_retention_seconds` to
+    /// its own rows. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the delete fails.
+    fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError>;
+
+    /// Approvals still in state `pending` (expired or not), oldest first, at most `limit`.
+    /// The notifier reads them at start to watch for their expiry again.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock,
+    /// [`AuditError::Sqlite`] when the query fails, or a row that cannot be read back as an
+    /// approval ([`AuditError::Storage`] for an unknown state or method, [`AuditError::TimeParse`]
+    /// for a bad timestamp).
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError>;
+}
+
+/// The server's liveness marker, `dpop_max_iat`: the largest DPoP proof `iat` the running
+/// server may accept before it moves the marker further. The next server on the same store
+/// reads it before it writes its own, and so knows which proofs the previous process could
+/// have accepted (the DPoP restart fence of `attenuo-server`). The value only ever grows.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait NodeMarker: Send + Sync {
+    /// The stored `dpop_max_iat` second, or `None` when no server has written one (a new
+    /// file, a file written by a build from before the marker, or an in-memory store).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sqlite`] when the row cannot be read, and [`AuditError::Storage`] when it
+    /// is not a decimal integer (the file was changed outside attenuo).
+    fn dpop_max_iat(&self) -> Result<Option<i64>, AuditError>;
+
+    /// Move `dpop_max_iat` to `until`, or keep the stored value when it is later, and
+    /// return the value now stored. The read and the write must be one atomic step, and when
+    /// this returns `Ok` the returned value must be durable. The SQLite store uses one small
+    /// `IMMEDIATE` transaction under the file's write gate, committed with
+    /// `synchronous=FULL`.
+    ///
+    /// # Errors
+    ///
+    /// As [`dpop_max_iat`](Self::dpop_max_iat), and [`AuditError::Sqlite`] when the
+    /// write or the commit fails (nothing is changed then).
+    fn extend_dpop_max_iat(&self, until: i64) -> Result<i64, AuditError>;
+}
+
+/// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
+/// [`LeaseTree`], [`NoticeOutbox`] and [`NodeMarker`] together (and `Debug`, which the
+/// server's notifiers print). Implemented for every type that implements all of them, so
+/// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait ServerStore:
+    LeaseStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug
+{
+    /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
+    /// the SQLite store. Not in a build without the `testing` feature, so code outside the
+    /// tests cannot get the concrete store back from the trait object.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl<T> ServerStore for T
+where
+    T: LeaseStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug + 'static,
+{
+    #[cfg(any(test, feature = "testing"))]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Tests: the SQLite store's test access, reached through the trait object the server holds.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+impl dyn ServerStore {
+    /// Tests: [`SqliteLeaseStore::with_connection`](crate::SqliteLeaseStore::with_connection).
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteLeaseStore::with_connection`](crate::SqliteLeaseStore::with_connection).
+    pub fn with_connection<R>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.sqlite().with_connection(f)
+    }
+
+    /// Tests: the SQLite store's [`outbox_open`](crate::SqliteLeaseStore::outbox_open).
+    ///
+    /// # Errors
+    ///
+    /// As the SQLite store's [`outbox_open`](crate::SqliteLeaseStore::outbox_open).
+    pub fn outbox_open(&self, limit: usize) -> Result<Vec<OutboxNotice>, AuditError> {
+        self.sqlite().outbox_open(limit)
+    }
+
+    /// Tests: the SQLite store's
+    /// [`outbox_last_open_id`](crate::SqliteLeaseStore::outbox_last_open_id).
+    ///
+    /// # Errors
+    ///
+    /// As the SQLite store's [`outbox_last_open_id`](crate::SqliteLeaseStore::outbox_last_open_id).
+    pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
+        self.sqlite().outbox_last_open_id()
+    }
+
+    /// Tests: the SQLite store's [`outbox_open_count`](crate::SqliteLeaseStore::outbox_open_count).
+    ///
+    /// # Errors
+    ///
+    /// As the SQLite store's [`outbox_open_count`](crate::SqliteLeaseStore::outbox_open_count).
+    pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
+        self.sqlite().outbox_open_count()
+    }
+
+    fn sqlite(&self) -> &crate::SqliteLeaseStore {
+        self.as_any()
+            .downcast_ref()
+            .expect("the test access is that of the SQLite lease store")
     }
 }

@@ -9,10 +9,10 @@
 //! first links to the cursor (seq and hash) and each to the one before; keep those `kinds`
 //! allows, as lines ([`wire`]), while the body stays under `max_batch_bytes` (a record larger
 //! than that goes alone). Mark the batch in flight and sync the WAL
-//! ([`attenuo_audit::SqliteAudit::export_mark_inflight`]; a mark or sync that fails sends
+//! ([`attenuo_audit::AuditExportCursors::export_mark_inflight`]; a mark or sync that fails sends
 //! nothing, and counts as a failure), send it, and retry the same bytes after a jittered, capped exponential backoff
 //! until the receiver accepts it. Then commit the cursor
-//! ([`attenuo_audit::SqliteAudit::export_commit`]). A batch whose records the filter left
+//! ([`attenuo_audit::AuditExportCursors::export_commit`]). A batch whose records the filter left
 //! out entirely moves the cursor without a request.
 //!
 //! **What stops it.** A shutdown ([`AuditExport::shutdown`]) lets each sink deliver what is
@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditEntry, AuditSink, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart, SqliteAudit,
+    AuditEntry, AuditStore, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart,
 };
 use attenuo_core::{Clock, RecordKind};
 use serde::Serialize;
@@ -226,7 +226,7 @@ impl Prepared {
     /// The cursors cannot be registered, or a thread cannot be started.
     pub fn start(
         self,
-        audit: &Arc<SqliteAudit>,
+        audit: &Arc<dyn AuditStore>,
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Option<AuditExport>> {
@@ -434,7 +434,7 @@ struct SinkHandle {
 impl SinkHandle {
     fn spawn(
         s: PreparedSink,
-        audit: Weak<SqliteAudit>,
+        audit: Weak<dyn AuditStore>,
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
         cursor: Option<ExportCursor>,
@@ -627,7 +627,7 @@ enum Delivery {
 
 struct Worker {
     sink: PreparedSink,
-    audit: Weak<SqliteAudit>,
+    audit: Weak<dyn AuditStore>,
     counters: Arc<ExportCounters>,
     clock: Arc<dyn Clock>,
     shared: Arc<Shared>,

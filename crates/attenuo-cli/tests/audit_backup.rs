@@ -16,7 +16,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use attenuo_audit::{AuditSink, LeaseRegistry};
 use attenuo_core::LeaseId;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::{SinkKind, SinkSection};

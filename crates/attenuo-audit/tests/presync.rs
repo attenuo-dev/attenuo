@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use attenuo_audit::{AuditSink, Durability, SqliteAudit, CHECKPOINT_PRESYNC_LEAD};
+use attenuo_audit::{AuditLog, AuditSink, Durability, SqliteAudit, CHECKPOINT_PRESYNC_LEAD};
 use common::{record, wait_for};
 
 fn wal_path(db: &Path) -> PathBuf {

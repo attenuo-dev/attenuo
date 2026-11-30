@@ -145,6 +145,7 @@ PR 1 --+--> PR 2 --+--> PR 4a --------------+
 - **Files.** `crates/attenuo-audit/src/{chain_engine.rs,lib.rs}`, `crates/attenuo-audit/src/sqlite/{log.rs,retention.rs}`.
 - **Tests.** Existing checkpoint, retention, audit and signer tests. A property test: random batches, boundaries, signer failures and slack records through the engine over a memory implementation and over SQLite give the same entries, checkpoints and errors.
 - **Security focus.** Slack only for `slack_eligible` records; the bounds unchanged.
+- **Left from PR 1.** Two parts of the PR 1 traits still name SQLite: `AuditLog::checkpoint_wal` and the `AuditError::Sqlite` variant in the trait errors. Both must become backend-neutral here, before a second backend implements the traits. `NoticeOutbox::pending_approvals` reads approvals, so it should move to `ApprovalStore`.
 
 ### PR 3. One conformance suite (tests)
 

@@ -8,7 +8,7 @@
 //! Every field is an exact match. Nothing here is a pattern: a `%` or `_` in a value is that
 //! character, and `agent = "l1"` does not match an agent called `l10`.
 //!
-//! [`SqliteAudit::entries_matching`]: crate::SqliteAudit::entries_matching
+//! [`SqliteAudit::entries_matching`]: crate::AuditLog::entries_matching
 
 use attenuo_core::{AgentId, Decision, DecisionRecord, LeaseId, RecordKind};
 use time::OffsetDateTime;
@@ -51,7 +51,7 @@ impl EntryFilter {
     }
 
     /// Does `record` pass? This is the authoritative check: the SQL that
-    /// [`SqliteAudit::entries_matching`](crate::SqliteAudit::entries_matching) runs only
+    /// [`SqliteAudit::entries_matching`](crate::AuditLog::entries_matching) runs only
     /// narrows the rows down, and every row it returns is checked here again.
     pub fn matches(&self, record: &DecisionRecord) -> bool {
         (self.kinds.is_empty() || self.kinds.contains(&record.kind))

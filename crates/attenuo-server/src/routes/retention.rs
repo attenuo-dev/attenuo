@@ -226,7 +226,7 @@ pub async fn prune(
                 body.archive_sha256,
                 &expect,
                 &limits,
-                |args| {
+                &|args| {
                     admin_record(
                         &who,
                         PRUNE_TOOL,
