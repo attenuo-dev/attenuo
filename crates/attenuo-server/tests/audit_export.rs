@@ -45,8 +45,10 @@ enum Mode {
     Hold,
     /// 307 to `/elsewhere`, which would accept.
     Redirect,
-    /// 200 with a 100 KiB body.
+    /// 200 with a 100 KiB body and its `Content-Length`.
     Huge,
+    /// 200 with a 100 KiB body in 1 KiB chunks and no `Content-Length`.
+    HugeChunked,
     /// 200 with the Splunk HEC body of a refused event (`code` 6).
     HecError,
 }
@@ -120,6 +122,11 @@ async fn ingest(State(c): State<Arc<Collector>>, headers: HeaderMap, body: Bytes
             (StatusCode::TEMPORARY_REDIRECT, [("location", "/elsewhere")]).into_response()
         }
         Mode::Huge => (StatusCode::OK, "x".repeat(100 * 1024)).into_response(),
+        Mode::HugeChunked => {
+            let chunks = (0..100).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 1024])));
+            let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
+            (StatusCode::OK, body).into_response()
+        }
         Mode::HecError => {
             (StatusCode::OK, r#"{"text":"Invalid data format","code":6}"#).into_response()
         }
@@ -653,17 +660,24 @@ async fn redirects_and_long_answers_are_failures_and_the_batch_is_sent_again() {
         "{err}"
     );
 
-    c.set(Mode::Huge);
-    let n = c.attempts();
-    wait_for(|| c.attempts() >= n + 2).await;
+    // With its length stated, and streamed without one: both stop at 64 KiB.
     let srv_ref = &srv;
-    wait_for(|| {
-        srv_ref
-            .status()
-            .last_error
-            .is_some_and(|e| e.contains("longer than 64 KiB"))
-    })
-    .await;
+    for mode in [Mode::Huge, Mode::HugeChunked] {
+        c.set(mode);
+        let n = c.attempts();
+        wait_for(|| c.attempts() >= n + 2).await;
+        let n = c.attempts();
+        wait_for(|| c.attempts() > n).await;
+        let st = srv_ref.status();
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("longer than 64 KiB")),
+            "{mode:?}: {st:?}"
+        );
+        assert!(c.lines().is_empty(), "{mode:?}: nothing delivered");
+        assert_eq!(st.delivered_since_start, 0, "{mode:?}");
+    }
 
     c.set(Mode::Accept);
     let head = srv.head();
