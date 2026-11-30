@@ -1,0 +1,171 @@
+//! `attenuo audit backup`: a consistent copy of the server's SQLite file while it runs
+//! (`attenuo_audit::backup`, guide `docs/guides/backup-restore.md`).
+//!
+//! Exit status: 0 when the copy was written, its snapshot's hash chain verifies and its stored
+//! checkpoints and anchors fit its entries (checked without keys: the signatures are checked
+//! only by `audit verify`); 2 when a check refused (nothing written) or the copy did not match
+//! (deleted), and also 2 when the copy was written but its chain or its checkpoints do not
+//! fit (kept as evidence); 1 on any other error, including one after the copy was placed (the
+//! message says the copy is there).
+
+use std::path::Path;
+
+use anyhow::Result;
+use attenuo_audit::{BackupError, BackupReport};
+use serde_json::{json, Value};
+
+use crate::{print_json, render, Outcome};
+
+/// `audit backup --db PATH --out PATH`.
+pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome> {
+    match attenuo_audit::backup(db, out) {
+        Ok(report) => {
+            let consistent = report.consistent();
+            if json {
+                print_json(&report_json(&report))?;
+            } else {
+                for line in report_lines(&report) {
+                    outln!("{line}")?;
+                }
+            }
+            if consistent {
+                Ok(Outcome::Ok)
+            } else {
+                if !json {
+                    if !report.state.chain.ok {
+                        errln!(
+                            "THE HASH CHAIN OF THIS SNAPSHOT DOES NOT VERIFY (first bad seq {}).",
+                            report
+                                .state
+                                .chain
+                                .first_bad_seq
+                                .map_or_else(|| "unknown".into(), |s| s.to_string())
+                        );
+                    }
+                    for p in &report.checkpoint_problems {
+                        errln!("CHECKPOINT DOES NOT FIT: {}", render::escape_controls(p));
+                    }
+                    errln!(
+                        "The copy was kept as evidence; do not restore it as a good state. Run \
+                         `attenuo audit verify` against the server."
+                    );
+                }
+                Ok(Outcome::No)
+            }
+        }
+        Err(BackupError::Refused { code, detail }) => {
+            let detail = render::escape_controls(&detail);
+            if json {
+                print_json(&json!({"ok": false, "refused": {"code": code, "detail": detail}}))?;
+            } else {
+                errln!("backup refused: {code}: {detail}");
+                errln!("nothing was written");
+            }
+            Ok(Outcome::No)
+        }
+        Err(BackupError::Mismatch { mismatches }) => {
+            let mismatches: Vec<String> = mismatches
+                .iter()
+                .map(|m| render::escape_controls(m))
+                .collect();
+            if json {
+                print_json(&json!({"ok": false, "copy_mismatch": mismatches}))?;
+            } else {
+                errln!("the copy did not match the database, and was deleted:");
+                for m in &mismatches {
+                    errln!("  {m}");
+                }
+            }
+            Ok(Outcome::No)
+        }
+        Err(BackupError::Failed(e)) => {
+            Err(anyhow::Error::new(e).context(format!("backing up {}", db.display())))
+        }
+    }
+}
+
+fn report_json(r: &BackupReport) -> Value {
+    let s = &r.state;
+    json!({
+        "ok": r.consistent(),
+        "source": r.source,
+        "out": r.out,
+        "bytes": r.bytes,
+        "sha256": r.sha256,
+        "schema_version": s.schema_version,
+        "entries": s.entries,
+        "head_seq": s.head_seq,
+        "head_hash": s.head_hash,
+        "pruned_through": s.pruned_through,
+        "newest_checkpoint": r.newest_checkpoint.as_ref().map(|(seq, hash)| json!({"seq": seq, "head_hash": hash})),
+        "chain": s.chain,
+        "checkpoint_problems": r.checkpoint_problems,
+        "removed_partials": r.removed_partials,
+        "tables": s.tables.iter().map(|t| json!({"name": t.name, "rows": t.rows})).collect::<Vec<_>>(),
+    })
+}
+
+fn report_lines(r: &BackupReport) -> Vec<String> {
+    let s = &r.state;
+    let head = match (&s.head_seq, &s.head_hash) {
+        (Some(seq), Some(hash)) => format!("seq {seq}, hash {hash}"),
+        _ => "empty log".to_string(),
+    };
+    let checkpoint = r.newest_checkpoint.as_ref().map_or_else(
+        || "none".to_string(),
+        |(seq, hash)| format!("seq {seq}, head hash {hash}"),
+    );
+    let rows = |name: &str| {
+        s.tables
+            .iter()
+            .find(|t| t.name == name)
+            .map_or(0, |t| t.rows)
+    };
+    let mut lines = vec![
+        format!("backed up {} to {}", r.source.display(), r.out.display()),
+        format!("size:              {} bytes", r.bytes),
+        format!("sha256:            {}", r.sha256),
+        format!("schema version:    {}", s.schema_version),
+        format!("audit entries:     {} (head {head})", s.entries),
+        format!("newest checkpoint: {checkpoint}"),
+        format!(
+            "leases:            {}, approvals: {}, audit export cursors: {}",
+            rows("leases"),
+            rows("approvals"),
+            rows("audit_export_cursors")
+        ),
+        format!(
+            "hash chain:        {}",
+            if s.chain.ok {
+                "verifies (no keys: the signatures are checked by `audit verify`)"
+            } else {
+                "DOES NOT VERIFY"
+            }
+        ),
+        "checked:           integrity; schema version, entry count and chain head match the \
+         snapshot"
+            .to_string(),
+        format!(
+            "checkpoints:       {}",
+            if r.checkpoint_problems.is_empty() {
+                "every stored checkpoint and anchor fits the entries (no keys: not the signatures)"
+                    .to_string()
+            } else {
+                format!("{} DO NOT FIT", r.checkpoint_problems.len())
+            }
+        ),
+        "next:              run `attenuo audit verify` against the server next to each backup: \
+         only it checks the signatures"
+            .to_string(),
+        "not copied:        the issuer key, the config, the policy, TLS files: back them up \
+         too"
+        .to_string(),
+    ];
+    for p in &r.removed_partials {
+        lines.push(format!(
+            "removed:           {} (left by an earlier backup whose process died)",
+            p.display()
+        ));
+    }
+    lines
+}

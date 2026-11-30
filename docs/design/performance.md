@@ -856,6 +856,10 @@ Branch `perf/verified-token-one-chain`, main `7dc50a25`. The cache kept the whol
 
 The ranges do not overlap. The saving (2 to 27 us) is about the second chain copy plus the rest of the claims (the nested `act` claim grows with depth too); what remains is mostly `validate_at`, which re-checks every hop's attenuation against its parent. Each entry also holds one chain instead of two. Next to the roughly 1 ms of a proxied call this is small except for deep chains.
 
+### Capacity and run spans (2026-11-30)
+
+[`2026-11-30-vm-capacity`](bench/2026-11-30-vm-capacity.md) ([JSON](bench/2026-11-30-vm-capacity.json)): the end-to-end bench, twice for this branch and twice for the v0.2.1 server, plus database growth, memory and backup time with `scripts/capacity-growth.sh`. A proxied allowed call did about 370 per second with the memory store and 250 to 340 with the file, at 1, 8 and 32 clients alike; v0.2.1 is the same. The 2026-10-23 runs gave 1,261 to 6,646 with the memory store, and 367 to 480 (first run) or 962 to 6,254 (after that day's WAL work) with the file store, with older code that had no run-span store, shorter cells and another machine load, so the two are not like for like ([the note](bench/2026-11-30-vm-capacity.md#comparison-with-october) says what is comparable). A `gdb` sample puts the time in `SqliteLeaseStore::add_spans`, whose eviction query reads every stored span of the run (up to `MAX_SPANS_PER_RUN`, 20,000) on each tool result, under the lease store's connection lock; the bench's clients share one run. From a fresh server one client did 873 calls per second over the first second and 434 over 10 s. Not fixed. The operator summary is [Capacity](../guides/capacity.md).
+
 ### How to run
 
 ```

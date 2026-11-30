@@ -149,6 +149,9 @@ pub struct FakeMcpServer {
     /// A header every request must carry with this exact value, or get `401`, like an
     /// upstream that checks its own credential.
     required_header: Option<(String, String)>,
+    /// Keep the calls, methods and requests received (the `recorded_*` accessors). On by
+    /// default; a long-running process turns it off so its memory does not grow per request.
+    record: bool,
 }
 
 impl FakeMcpServer {
@@ -185,7 +188,17 @@ impl FakeMcpServer {
             lookalike_tools: Vec::new(),
             requests: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
+            record: true,
         }
+    }
+
+    /// Do not keep the calls, methods and requests received: [`Self::recorded_calls`],
+    /// [`Self::recorded_methods`] and [`Self::recorded_requests`] stay empty. For a standalone
+    /// upstream that serves a benchmark or a demo for a long time; with recording on, its
+    /// memory grows with every request (several GiB in one `attenuo-bench` pass).
+    pub fn without_recording(mut self) -> Self {
+        self.record = false;
+        self
     }
 
     /// Answer `401` to every request that does not carry `name: value` exactly, as an
@@ -389,10 +402,12 @@ impl FakeMcpServer {
     fn respond_one(&self, msg: &Value, session_id: Option<&str>) -> Option<Value> {
         let id = id_of(msg);
         let method = method_of(msg)?;
-        self.methods
-            .lock()
-            .expect("methods mutex")
-            .push(method.to_owned());
+        if self.record {
+            self.methods
+                .lock()
+                .expect("methods mutex")
+                .push(method.to_owned());
+        }
         if !is_request(msg) {
             // notification: no response
             return None;
@@ -428,12 +443,14 @@ impl FakeMcpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                self.calls.lock().expect("calls mutex").push(RecordedCall {
-                    name: name.clone(),
-                    arguments: arguments.clone(),
-                    session_id: session_id.map(str::to_owned),
-                    params: msg["params"].clone(),
-                });
+                if self.record {
+                    self.calls.lock().expect("calls mutex").push(RecordedCall {
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                        session_id: session_id.map(str::to_owned),
+                        params: msg["params"].clone(),
+                    });
+                }
                 if self.failing_tools.contains(&name) {
                     return Some(error_response(id, -32000, "tool failed", None));
                 }
@@ -497,14 +514,16 @@ async fn record_request(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    server
-        .requests
-        .lock()
-        .expect("requests mutex")
-        .push(RecordedRequest {
-            method: request.method().to_string(),
-            headers: request.headers().clone(),
-        });
+    if server.record {
+        server
+            .requests
+            .lock()
+            .expect("requests mutex")
+            .push(RecordedRequest {
+                method: request.method().to_string(),
+                headers: request.headers().clone(),
+            });
+    }
     if let Some((name, value)) = &server.required_header {
         let mut got = request.headers().get_all(name.as_str()).iter();
         let ok =

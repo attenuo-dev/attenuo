@@ -131,6 +131,7 @@ attenuo is pre-alpha and has not been used in production. Release 0.2.1 was tagg
 ## Where to look
 
 - [Guides](docs/guides/README.md): getting started, the walkthrough, integrating MCP clients, writing policies, deploying, identity providers.
+- Operations: the [production checklist](docs/guides/production-checklist.md), with [backup and restore](docs/guides/backup-restore.md), [upgrading](docs/guides/upgrading.md), [Kubernetes hardening](docs/guides/kubernetes-hardening.md) and [capacity](docs/guides/capacity.md).
 - [FAQ](docs/faq.md) and [comparison](docs/comparison.md) with OAuth scopes, gateways, policy engines and SPIFFE.
 - [RFC-0001](docs/spec/rfc-0001-attenuo.md): the token model, the policy and audit design. The rest of the specifications, decisions and research notes are under [docs/](docs/README.md).
 - [Numbers](docs/numbers.md) and [status](docs/status.md) in full.

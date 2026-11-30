@@ -623,9 +623,9 @@ Durability (`[audit] durability`):
 
 Backup:
 
-- Use SQLite's own backup, not a plain file copy, while the server runs: `sqlite3 /var/lib/attenuo/attenuo.sqlite ".backup '/backups/attenuo-$(date +%F).sqlite'"`. This needs the `sqlite3` command-line tool. Untested here.
+- [Backup and restore](backup-restore.md) has the whole procedure. In short: while the server runs, use `attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /backups/attenuo-$(date +%F).sqlite` (not in 0.2.1; added after it), which copies the file with SQLite's online backup API and checks the copy. With 0.2.1, stop the server and copy the file, or use `sqlite3 ... ".backup ..."` (the same API without the checks; not tested here). Never a plain file copy of a running server's files.
 - Keep the PEM and the config separately from the database backup.
-- Know what a restore does. Restoring an old backup rewinds the lease registry, so a lease revoked after the backup is live again, and it cuts the audit log back to that point. After a restore, revoke anything that was revoked since, and note the gap.
+- Know what a restore does. Restoring an old backup rewinds the lease registry, so a lease revoked after the backup is live again, and it cuts the audit log back to that point. Run-limit counters, run labels, approvals and single-use credential markers roll back too. See [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) and what to do about it.
 - Copy `GET /admin/audit/checkpoint` (`{seq, head_hash, at, kid, signature}`) somewhere the server's host cannot write, such as a ticket system or a separate log store. A hash chain proves the log was not edited in the middle. It does not prove nobody truncated the end or rebuilt the chain. The server signs a checkpoint every `[audit] checkpoint_every` entries and every `checkpoint_interval_seconds`, and `audit verify` rejects a log that is shorter than a stored checkpoint or whose hash at that `seq` differs. The signing key is the server's own, so a checkpoint stored only on the host will not help if the server process is compromised. Set `[audit.sink]` (webhook, a file on another mount, or S3) so each checkpoint leaves the host when it is signed, with credentials that can add but not overwrite; then `attenuo audit verify --file export.jsonl --jwks jwks.json --checkpoints shipped.jsonl` shows any checkpoint signed again after it was shipped. Alert on `audit_sink_dropped_total` and on `readyz` reporting `"degraded": true`.
 - Keep retired signing keys in `[issuer] previous_key_paths` for as long as you want old checkpoints to verify. Without the old key in the JWKS, a checkpoint it signed is reported invalid.
 
@@ -869,6 +869,8 @@ What the chart decides, and why:
 
 `metrics.enabled=true` opens the metrics listener on port 9100 in the pod and adds a ClusterIP Service of its own (`attenuo-metrics`) for a scraper inside the cluster. It is never added to the main Service, which may be a LoadBalancer. Metrics have no authentication, so restrict the port with a NetworkPolicy.
 
+For production, also read [Kubernetes hardening](kubernetes-hardening.md): the chart's security defaults, the optional NetworkPolicy and PodDisruptionBudget, image digests and why there is one replica.
+
 Tested by `scripts/helm-smoke.sh` (the CI job `helm chart`): template checks for the defaults, every optional part and every value the chart refuses, then an install into a kind cluster with the published image (the chart's `appVersion`), where a token is minted and exchanged, one call is allowed and one denied through the proxy, the pod is deleted and the new pod still verifies the old token and the audit chain, and a changed config rolls the pod. The cluster test runs the published image, not a server built from the same commit. Not tested: a cloud provider's cluster, an ingress controller, and upgrades between chart versions.
 
 ## Health and readiness
@@ -970,7 +972,7 @@ If you run a second system that needs to react to revocations, such as an AuthZE
 
 ## Upgrades
 
-Until 1.0, minor versions can change the config, the token format and the database layout. Read the [CHANGELOG](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) before every upgrade, and back up the database and the key first. Tokens issued by one version may not verify on the next. Plan to re-mint.
+[Upgrading](upgrading.md) has the version policy, a checklist and the steps. Until 1.0, minor versions can change the config, the token format and the database layout. Read the [CHANGELOG](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) before every upgrade, and back up the database and the key first. Tokens issued by one version may not verify on the next. Plan to re-mint.
 
 ### The database schema
 

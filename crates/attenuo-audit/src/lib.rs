@@ -78,11 +78,12 @@ pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 #[cfg(any(test, feature = "testing"))]
 pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{
-    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+    backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
+    CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, AFTER_VACUUM_STEPS,
+    BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
-    compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
-    TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
+    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

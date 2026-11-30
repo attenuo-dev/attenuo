@@ -1,0 +1,164 @@
+# Upgrading
+
+This page says what attenuo versions promise, how an upgrade changes the database, why there is no downgrade, and the steps of an upgrade. The rules for each API surface are in [API compatibility](../reference/api-compatibility.md). Each release's own steps are in its release notes under `docs/release/`.
+
+`scripts/upgrade-smoke.sh` runs an upgrade from the last release to the current checkout and then tries to go back. The results for this page are in [What was checked](#what-was-checked).
+
+## What versions promise
+
+attenuo is pre-alpha. Versions follow SemVer 2.0, and **before 1.0 a minor release (0.2 to 0.3) may break** the config, the token format, the database layout, the CLI and the SDKs. A patch release (0.2.0 to 0.2.1) is meant to fix things without breaking them: 0.2.1 reads the same database and config as 0.2.0. These are intentions checked in review. No test compares one release's wire format with the next.
+
+What that means in practice:
+
+- Read the CHANGELOG before every upgrade. Every breaking change is listed under **Changed** or **Removed** with a `BREAKING` prefix that names the surface, for example `BREAKING (database)` or `BREAKING (token format)`, and says what to do. The commit carries a `BREAKING CHANGE:` footer.
+- Something that can keep working next to its replacement is listed under **Deprecated** first, logs a warning when used, and is removed no earlier than the next minor release.
+- A security fix that must refuse what was accepted before ships at once, marked `BREAKING`.
+- Until a version is released, its changes are under **Unreleased** in the CHANGELOG. They are not in any release yet.
+
+### Released versions and their schema
+
+| Version | Released | Database schema version |
+|---|---|---|
+| 0.1.0 | 2026-11-19 | 4 |
+| 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
+| 0.2.1 | 2026-11-25 | 5 |
+| Unreleased (`main` after 0.2.1) | not released | 9 |
+
+The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
+
+## How the database is upgraded
+
+The database file carries a schema version (SQLite's `PRAGMA user_version`). Each build knows the newest version it reads. At start, before the server listens:
+
+- A file at the build's version is opened as it is.
+- An older file is migrated one step at a time. Each step runs in its own transaction and sets the version with it, so a file is always at one version. A step that fails leaves the file at the version before it, and the server does not start. The server logs `database schema migrated ... from=N to=M`, and every start logs `schema_version=M`.
+- A migration never rewrites an audit row. The hash chain, its head and the signed checkpoints are what they were.
+- A newer file is refused (below).
+
+Migrations run before `/healthz` answers. On a large file one can take a while. The Helm chart's startup probe waits up to 5 minutes (`startupProbe.failureThreshold`).
+
+What each schema version adds, and what it means for live state (for example version 8 and approvals on the AuthZEN unsigned path), is in [Deploying: the database schema](deploying.md#the-database-schema).
+
+### Downgrade
+
+**There is no downgrade.** An older binary refuses a file that a newer one migrated, before it reads or writes anything:
+
+```text
+Error: opening audit log /var/lib/attenuo/attenuo.sqlite
+
+Caused by:
+    the database has schema version 9, written by a newer attenuo; this build reads schema versions up to 5. Run the newer binary, or restore the backup taken before upgrading: there is no downgrade
+```
+
+The file is left as it was. To go back, restore the backup you took before the upgrade ([Backup and restore](backup-restore.md)). Everything that happened after the upgrade is not in that backup: decisions, revocations, approvals and run-limit charges. Read [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) before you do it.
+
+Tests: `a_file_from_a_newer_build_is_refused_and_left_alone` (`crates/attenuo-audit/tests/migrations.rs`) and `a_database_from_a_newer_build_refuses_to_start` (`crates/attenuo-server/src/state.rs`) check the refusal. `scripts/upgrade-smoke.sh` checks it with the released 0.2.1 binary.
+
+## Rolling or stop-start
+
+**Stop-start only.** One server process owns one database file. The server takes a lock on `<sqlite_path>.lock` at start, and a second server on the file exits ([One process per file](deploying.md#one-process-per-file)). A rolling upgrade, where the new process starts before the old one has exited, cannot work, and two servers on copies of the file would each miss the other's revocations.
+
+So every upgrade has a gap in service:
+
+1. The old server drains for up to 10 seconds after `SIGTERM`.
+2. The new one runs the migrations.
+3. When it starts within about 20 seconds of the old one's last request, `/readyz` answers 503 for up to about 20 seconds more (the DPoP restart fence: proofs the old process saw cannot be replayed to the new one).
+
+In `scripts/upgrade-smoke.sh`, the new server was ready about 21 seconds after it started on a small file (step 3 dominates). attenuo fails closed during the gap: agents get errors, not unchecked calls. In Kubernetes the chart uses `strategy: Recreate` for this reason.
+
+## Compatibility across versions
+
+| What | Across an upgrade |
+|---|---|
+| **The database** | Migrated forward at the first start. Never backward. |
+| **Tokens** | Tokens are short-lived (15 minutes by default) and **may not verify on the next version**. The CHANGELOG says when a change breaks tokens in flight (`BREAKING (token format)`). Plan for agents to log in again after an upgrade. A lease revoked before the upgrade stays revoked. |
+| **Audit log, export and shipped checkpoints** | The entry hash, checkpoint, export and shipped-checkpoint formats carry a version string, and a verifier refuses a version it does not know ([Versioned today](../reference/api-compatibility.md#versioned-today)). New record kinds and members may appear. **An older CLI or server cannot verify a log that holds newer records**: it reports them as corrupt. Upgrade the CLI and the SDKs that run `audit verify` with the server or before it. |
+| **The config** | Unknown keys are refused at start. A config that uses a key from a newer version does not start an older binary. A removed key is deprecated first. |
+| **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
+| **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
+
+## Upgrading from 0.2.1 to the next release
+
+The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
+
+### Every BREAKING change since 0.2.1
+
+For operators, in the order of an upgrade:
+
+- **Database, schema 6** (`approvals.x5t_s256`): back up the file first. After the start that migrates it, 0.2.1 refuses it ([Downgrade](#downgrade)).
+- **Database, schema 7** (`lease_resources`): the same. Existing leases stay bound to no resource.
+- **Database, schema 9** (`audit_export_cursors`): back up the file first, as for 6 to 8. The table holds one row per `[[audit.export]]` sink; a file without sinks gets an empty table. Rust code that matches `attenuo_audit::PruneGuard` exhaustively needs the new `ExportBehind` arm.
+- **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
+- **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
+- **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.
+- **Admin API**: `POST /admin/policies/reload`, `/admin/operators/reload` and `/admin/agents/reload` (`attenuo policy reload`, `attenuo admin operator reload`, `attenuo admin agent reload`) now apply nothing when their audit record cannot be written, and answer `admin_action_not_audited` (503 while the log waits on a checkpoint the external signer cannot sign, 500 when the log fails). In 0.2.1 they applied the change and answered `200` with `"audit_id": null`. Scripts must treat these answers as "not applied" and try again. An operators or agents reload that only takes away is still applied. `POST /admin/tls/reload` uses the same code; `POST /admin/budgets/refund` still takes effect with `"audit_id": null`.
+- **MCP proxy**: an upstream's `401` (and a `407` that reaches attenuo) is now answered `502` with `upstream_auth_refused`, without the upstream's body. Fix the credential attenuo sends to that upstream (`[upstreams.credential]`); clients and SDKs that handled an upstream `401` now see a `502`.
+- **AuthZEN, `[authzen] allow_unsigned_chain`**: a PEP that asks for an approval for a DPoP-bound or certificate-bound hop on the unsigned path gets `approval_holder_required` and no approval. Have the hop ask with its own token, or have the PEP send the agent's token as the bearer.
+- **Approvals bound to the requester's key or certificate**: only a request that proves the same DPoP key or TLS client certificate consumes an approval, by identical retry too; a mismatch is `approval_invalid`. Agents must retry with the same key. Pass `--x5t-s256` / `x5t_s256` / `x5tS256` to `attenuo approval verify` and the SDK verifiers for an approval token of a certificate-bound hop.
+- **TypeScript SDK types**: `ApprovalClaims` has a required `x5tS256` property (`string | undefined`); code that builds one literally must set it.
+- **Server names `.` and `..`** are refused in `[[upstreams]]`, the catalog, `[[root_grants]]` and token capabilities. Rename such an upstream before the upgrade; tokens that name it stop verifying.
+- **ID-JAG `cnf`**: it must hold exactly one of `jkt` and `x5t#S256`, and nothing else; other shapes are `credential_cnf_unsupported`, and some refusal codes and their order changed. Make the IdP issue one of the two, and update anything that matched the old codes.
+- **Token `cnf`**: a token whose `cnf` holds `jkt` and another member is refused. attenuo never issued one; a third-party token of that shape stops working.
+- **Audit log readers, `upstream_credential`**: with `[upstreams.credential]` set, allowed records carry it, and an older `audit verify` reports the chain broken there. Upgrade every reader of the log (the CLI, the SDKs, your own) with the server.
+- **Audit log readers, `budget.refused`**: a `budget_exhausted` record has a `budget` member with `refused` only, which 0.1.0 to 0.2.1 report as corrupt. Upgrade the readers with the server, and do not run an older server or `audit verify` on the newer log. Test `budget.charged`, not the presence of `budget`, to see whether a call charged run limits.
+- **Audit log readers, `approval.blocked_until`**: with `[approvals] decline_blocks_retry_seconds` on, refused re-asks carry it, and an older `audit verify` reports the chain broken there. Upgrade the readers with the server.
+
+For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entry of the CHANGELOG, which names every field and type:
+
+- External signers: `DetachedSigner::sign` returns a `Result`; `TokenError` and `AuditError` have a `Signer` variant; `Issuer::private_key_pem` panics for an external signer (use `try_private_key_pem`); `with_external_signer` and `trust_previous_public_key` return a `Result`.
+- `LeaseRegistry` gains `record_cnf` and `lease_cnf`, and `CallContext` the field `token_presented` (set it to `true` only for the chain of the token the request presented).
+- `LeaseRegistry` gains `record_resources` and `resources`.
+- `Verifier::verify` refuses a token bound to resources: use `verify_for` or the named opt-out `verify_ignoring_resources`.
+- Resource fields on `Claims`, `IssueOptions`, `IssuedToken`, `ExchangeRequest`, `ProxyConfig` and `Authenticated`, new `TokenError` and `AuthError` variants, and `TokenSection::resource_indicators`.
+- `UpstreamConfig::credential`, `ProxyConfig::credentials`, `ToolCall::upstream_credential` and `DecisionRecord::upstream_credential`.
+- `NameError::DotSegment`.
+- `ReplayStore::is_used` (required).
+- `Confirmation` is an enum; new certificate-binding fields and the `AuthError::CertificateBinding` variant.
+- `ApprovalStore::take_approval` and `take_approval_by_id` take a `Holder` and return `ApprovalTake`; new `x5t_s256` fields.
+- `RecordBudget::refused`, new fields of `LimitHit` and `ChargeOutcome::Exhausted`.
+- `AuthDecision::declined`, `PipelineDecision::declined`, `ApprovalInfo::blocked_until` and `Holder::is_holder_of`.
+
+Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
+
+### Other changes to know about
+
+- **Checkpoints at any seq.** An append batch that reaches several multiples of `[audit] checkpoint_every` signs one checkpoint, at the last; after a missed checkpoint the next append signs one of the head, which need not be a multiple. `attenuo audit verify` and the SDK verifiers accepted checkpoints at any seq already; a tool of your own that expects only multiples must not.
+- **The SDK verifiers and `CheckpointKeys::from_jwks`** refuse a weak Ed25519 key and a JWKS entry whose `kid` does not match its `x`, as `attenuo audit verify` does.
+- **`[issuer.vault]`** is new and optional: a config without it behaves as before. Moving a key to Vault is a key change with its own steps ([Moving from a key file](deploying.md#moving-from-a-key-file)); do it apart from the upgrade.
+
+## Before you upgrade
+
+- [ ] Read the CHANGELOG from your version to the target. Note every `BREAKING` line and every **Deprecated** item you use.
+- [ ] Read the target's release notes (`docs/release/<version>.md`), in particular "Upgrade from".
+- [ ] Check that your config starts the new binary: `attenuo-server --config attenuo.toml` with the new binary on a copy, or in a staging environment. Unknown and removed keys stop it.
+- [ ] Back up the database and the issuer key ([Backup and restore](backup-restore.md)). Record the backup's head seq and hash. This backup is the only way back.
+- [ ] Note the current head and newest checkpoint: `attenuo audit checkpoints --limit 1`.
+- [ ] Upgrade the CLI and SDKs where `audit verify` runs.
+- [ ] Plan the gap: agents will see errors for a minute or less, and may need new tokens.
+- [ ] Make sure the old server is fully stopped before the new one starts (`Recreate` in Kubernetes; `systemctl stop` and wait elsewhere).
+
+## Upgrade steps
+
+1. Stop the server and wait until it has exited.
+2. Back up (stop and copy is enough now that it is stopped).
+3. Install the new binary or image, and start it.
+4. Check the start-up log: `database schema migrated ... from=N to=M`, then `audit store opened ... schema_version=M`.
+5. Wait for `/readyz`.
+6. Run `attenuo audit verify` with the new CLI. It must exit 0.
+7. Make one allowed and one denied call with a new token.
+8. Keep the backup until you are sure you will not go back.
+
+**Kubernetes (Helm).** `helm upgrade` with the new chart from the release checkout. The chart's `Recreate` strategy stops the old pod first. Take the backup before (`kubectl exec ... attenuo audit backup`, see [Backup and restore](backup-restore.md#while-the-server-runs-attenuo-audit-backup)).
+
+**Going back.** Stop the new server, put the backup in place (no `-wal` or `-shm` left next to it), start the old binary, and handle what the restore rolled back ([what to do](backup-restore.md#what-to-do-about-it)).
+
+## What was checked
+
+- `scripts/upgrade-smoke.sh`, run for this page on 2026-11-30, last on the tree that includes the audit export (schema 9), with the script building the `v0.2.1` tag itself in a temporary worktree and debug builds of this checkout:
+  - The 0.2.1 server wrote 10 entries at schema version 5, with one allowed call and one revoked lease.
+  - This checkout's server on the same file logged `database schema migrated ... from=5 to=9` and was ready 20.3 seconds after it started (the restart fence; the migration of a small file is quick). An earlier run, at schema 8 with release builds, took 20.6 seconds.
+  - `audit verify` passed, entry 10 had the same hash as before, the lease revoked by 0.2.1 was still revoked, and a token 0.2.1 had issued was still allowed. That last one is true for this pair of versions only; plan for tokens to break.
+  - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 9.
+  - With the stop-and-copy backup put back, the 0.2.1 server started, verified its 10 entries, and refused the token the new server had issued with `lease_unknown`.
+- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 8, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
+- Not checked: upgrades from 0.1.0, upgrades in Kubernetes, upgrades between chart versions, and a migration of a large file (how long it takes).

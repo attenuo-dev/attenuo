@@ -1,0 +1,46 @@
+{{- if .Values.networkPolicy.enabled }}
+# Only the ports listed here reach the pod. The main port is open to the peers in
+# networkPolicy.ingressFrom (to every source when the list is empty); the metrics and admin
+# ports only to the peers listed for them, and to nothing when their list is empty.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "attenuo.fullname" . }}
+  labels:
+    {{- include "attenuo.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "attenuo.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.egress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if and .Values.metrics.enabled .Values.networkPolicy.metricsFrom }}
+    - ports:
+        - port: metrics
+          protocol: TCP
+      from:
+        {{- toYaml .Values.networkPolicy.metricsFrom | nindent 8 }}
+    {{- end }}
+    {{- if and .Values.admin.service.enabled .Values.networkPolicy.adminFrom }}
+    - ports:
+        - port: admin
+          protocol: TCP
+      from:
+        {{- toYaml .Values.networkPolicy.adminFrom | nindent 8 }}
+    {{- end }}
+  {{- with .Values.networkPolicy.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

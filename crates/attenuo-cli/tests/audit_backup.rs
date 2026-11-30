@@ -1,0 +1,299 @@
+//! `attenuo audit backup` on a real server's file: a copy taken while the server runs and
+//! another thread keeps appending, which is one file, owner only, and matches the snapshot; a
+//! second backup to the same path refused; a server started on the restored copy that has the
+//! backup's head, passes `audit verify`, and has the lease state of the backup (a revocation
+//! made after it is gone). Then the refusals: a file from a newer schema, and a missing file.
+
+// Configs are built field by field from `Config::default()`, as in the server tests.
+#![allow(clippy::field_reassign_with_default)]
+
+#[path = "../../attenuo-audit/tests/common/mod.rs"]
+mod audit_common;
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use attenuo_audit::{AuditSink, LeaseRegistry};
+use attenuo_core::LeaseId;
+use attenuo_proxy::testing::{spawn_router, Spawned};
+use attenuo_server::config::{SinkKind, SinkSection};
+use attenuo_server::{AppState, Config};
+use serde_json::Value;
+use time::{Duration, OffsetDateTime};
+
+use common::attenuo;
+
+const ADMIN: &str = "audit-backup-test-admin";
+
+fn config(dir: &Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.join("audit.sqlite").to_string_lossy().into_owned();
+    cfg.audit.checkpoint_every = 10;
+    let mut sink = SinkSection::new(SinkKind::File);
+    sink.path = Some(dir.join("shipped.jsonl"));
+    sink.initial_backoff_ms = 5;
+    sink.max_backoff_seconds = 1;
+    cfg.audit.sink = Some(sink);
+    cfg.admin.token = Some(ADMIN.into());
+    cfg.issuer.private_key_pem_path = Some(dir.join("issuer.pem"));
+    cfg
+}
+
+async fn start(dir: &Path) -> (Spawned, Arc<AppState>) {
+    let (router, state) = attenuo_server::build(&config(dir)).unwrap();
+    (spawn_router(router).await.unwrap(), state)
+}
+
+/// Stop the server and wait until it has let go of the file.
+async fn stop(server: Spawned, state: Arc<AppState>) {
+    drop(server);
+    let released = state.released();
+    drop(state);
+    tokio::time::timeout(std::time::Duration::from_secs(10), released)
+        .await
+        .expect("the server let go of its state");
+}
+
+async fn run(cmd: Command) -> Output {
+    let mut cmd = cmd;
+    tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn assert_exit(out: &Output, code: i32) -> String {
+    let t = format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(code), "{t}");
+    t
+}
+
+/// `attenuo [--json] audit backup --db <db> --out <out>`, with no server and no token.
+async fn backup(db: &Path, out: &Path, json: bool) -> Output {
+    let mut c = attenuo();
+    if json {
+        c.arg("--json");
+    }
+    c.args(["audit", "backup", "--db"])
+        .arg(db)
+        .arg("--out")
+        .arg(out);
+    run(c).await
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+#[tokio::test]
+async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    let now = OffsetDateTime::now_utc();
+    let (root, child) = (LeaseId::new("l1"), LeaseId::new("l2"));
+    state
+        .leases
+        .register(&root, None, now + Duration::hours(1))
+        .unwrap();
+    state
+        .leases
+        .register(&child, Some(&root), now + Duration::hours(1))
+        .unwrap();
+    for i in 0..300 {
+        state.audit.append(audit_common::record(i)).unwrap();
+    }
+
+    // A writer keeps appending while the copy is taken.
+    let stop_writing = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (state, stop_writing) = (state.clone(), stop_writing.clone());
+        std::thread::spawn(move || {
+            let mut i = 300;
+            while !stop_writing.load(Ordering::Relaxed) {
+                state.audit.append(audit_common::record(i)).unwrap();
+                i += 1;
+            }
+            i
+        })
+    };
+    let backups = tempfile::tempdir().unwrap();
+    let copy = backups.path().join("attenuo.sqlite");
+    let out = backup(&db, &copy, true).await;
+    assert_exit(&out, 0);
+    stop_writing.store(true, Ordering::Relaxed);
+    let written = writer.join().unwrap();
+    let report = json_of(&out);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["schema_version"], attenuo_audit::SCHEMA_VERSION);
+    let entries = report["entries"].as_u64().unwrap();
+    assert!(entries >= 300, "{report}");
+    assert_eq!(report["head_seq"].as_u64(), Some(entries), "{report}");
+    assert!(report["newest_checkpoint"]["seq"].as_u64().unwrap() >= 300);
+    assert_eq!(report["chain"]["ok"], true);
+
+    // One file, owner only, with the digest the report gives.
+    assert!(!with_suffix(&copy, "-wal").exists());
+    assert!(!with_suffix(&copy, "-shm").exists());
+    assert_eq!(
+        std::fs::read_dir(backups.path()).unwrap().count(),
+        1,
+        "no partial file is left"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let bytes = std::fs::read(&copy).unwrap();
+    assert_eq!(report["bytes"].as_u64(), Some(bytes.len() as u64));
+    {
+        use sha2::Digest;
+        assert_eq!(
+            report["sha256"].as_str(),
+            Some(hex::encode(sha2::Sha256::digest(&bytes)).as_str())
+        );
+    }
+
+    // Never over an existing file.
+    let out = backup(&db, &copy, true).await;
+    assert_exit(&out, 2);
+    assert_eq!(json_of(&out)["refused"]["code"], "out_exists");
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+
+    // After the backup: a revocation, and the head moves on.
+    state.leases.revoke(&root, "after the backup", now).unwrap();
+    assert!(!state.leases.is_active(&child, now).unwrap());
+    let head_before_stop = state.audit.head().unwrap().unwrap().seq;
+    assert!(head_before_stop > entries);
+    assert!(written as u64 >= entries);
+    stop(server, state).await;
+
+    // Restore into a new directory with the same issuer key, and start a server there.
+    let restored = tempfile::tempdir().unwrap();
+    std::fs::copy(&copy, restored.path().join("audit.sqlite")).unwrap();
+    std::fs::copy(
+        dir.path().join("issuer.pem"),
+        restored.path().join("issuer.pem"),
+    )
+    .unwrap();
+    let (server, state) = start(restored.path()).await;
+    let head = state.audit.head().unwrap().unwrap();
+    assert_eq!(head.seq, entries);
+    assert_eq!(Some(head.entry_hash.as_str()), report["head_hash"].as_str());
+    let mut c = attenuo();
+    c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
+        .args(["--server", &server.url(""), "audit", "verify"]);
+    let t = assert_exit(&run(c).await, 0);
+    assert!(
+        t.contains(&format!("audit chain OK: {entries} entries verified")),
+        "{t}"
+    );
+    // The revocation made after the backup is not in it: both leases are live again.
+    let later = OffsetDateTime::now_utc();
+    assert!(state.leases.is_active(&root, later).unwrap());
+    assert!(state.leases.is_active(&child, later).unwrap());
+    stop(server, state).await;
+}
+
+/// A file a newer attenuo wrote is refused, and nothing is written.
+#[tokio::test]
+async fn a_file_from_a_newer_schema_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    state.audit.append(audit_common::record(0)).unwrap();
+    stop(server, state).await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", attenuo_audit::SCHEMA_VERSION + 1)
+        .unwrap();
+    let copy = dir.path().join("copy.sqlite");
+    let t = assert_exit(&backup(&db, &copy, false).await, 2);
+    assert!(t.contains("backup refused: schema_version: "), "{t}");
+    assert!(t.contains("nothing was written"), "{t}");
+    assert!(!copy.exists());
+}
+
+/// A missing file is an error (exit 1), and neither it nor the copy is created.
+#[tokio::test]
+async fn a_missing_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("none.sqlite");
+    let copy = dir.path().join("copy.sqlite");
+    let t = assert_exit(&backup(&db, &copy, false).await, 1);
+    assert!(t.contains("error: backing up "), "{t}");
+    assert!(!db.exists());
+    assert!(!copy.exists());
+}
+
+/// `--out` on the database's rollback journal (or any of its own files) is refused with exit
+/// 2 and nothing is created: SQLite would treat that file as a hot journal of the database.
+#[tokio::test]
+async fn the_databases_own_files_are_refused_as_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    state.audit.append(audit_common::record(0)).unwrap();
+    stop(server, state).await;
+    for suffix in ["-journal", "-wal", "-shm", ".lock"] {
+        let out = with_suffix(&db, suffix);
+        let existed = out.exists();
+        let t = assert_exit(&backup(&db, &out, false).await, 2);
+        assert!(t.contains("backup refused: same_file: "), "{t}");
+        assert_eq!(out.exists(), existed, "{suffix}");
+    }
+}
+
+/// A stored checkpoint past the head: the copy is written and kept, the report says which
+/// checkpoint does not fit, and the exit status is 2.
+#[tokio::test]
+async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    for i in 0..7 {
+        state.audit.append(audit_common::record(i)).unwrap();
+    }
+    stop(server, state).await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (10, ?1, '2026-11-30T00:00:00Z', 'k', 's')",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let copy = dir.path().join("copy.sqlite");
+    let t = assert_exit(&backup(&db, &copy, false).await, 2);
+    assert!(t.contains("CHECKPOINT DOES NOT FIT: "), "{t}");
+    assert!(t.contains("seq 10 is past the head 7"), "{t}");
+    assert!(t.contains("audit export cursors: 0"), "{t}");
+    assert!(copy.is_file());
+    let copy2 = dir.path().join("copy2.sqlite");
+    let out = backup(&db, &copy2, true).await;
+    assert_exit(&out, 2);
+    let report = json_of(&out);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["chain"]["ok"], true, "{report}");
+    assert_eq!(report["checkpoint_problems"].as_array().unwrap().len(), 1);
+    let tables = report["tables"].as_array().unwrap();
+    assert!(
+        tables.iter().any(|t| t["name"] == "audit_export_cursors"),
+        "{report}"
+    );
+}
