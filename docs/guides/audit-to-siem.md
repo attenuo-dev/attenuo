@@ -91,13 +91,13 @@ A receiver should do these things with each request.
        return hmac.compare_digest(want, parts.get("v1", ""))
    ```
 
-2. **Drop duplicates, but compare them first.** Keep the last `seq` you stored for each `stream.sink`, and the `entry_hash` of each `seq`. For a line whose `seq` you already have, compare its `entry_hash` with the stored one. The same hash is a duplicate: drop the line. A different hash means the log was replaced under you, most likely restored from an older backup, and new records now reuse seq numbers you hold with other contents. Do not drop such a line quietly: raise an alarm, and keep it apart for someone to look at. A resent record has the same `seq`, `prev_hash`, `entry_hash` and `record` as before. The `stream` member, the order of lines in a batch, and the batch around it may differ, so compare members, not raw bytes.
+2. **Drop duplicates, but compare them first.** Keep the last `seq` you stored for each `stream.sink`, and the `entry_hash` of each `seq` (`blinded_entry_hash` for a sink with `omit_arguments`; compare `blinded_prev_hash` in step 3 the same way). For a line whose `seq` you already have, compare its `entry_hash` with the stored one. The same hash is a duplicate: drop the line. A different hash means the log was replaced under you, most likely restored from an older backup, and new records now reuse seq numbers you hold with other contents. Do not drop such a line quietly: raise an alarm, and keep it apart for someone to look at. A resent record has the same `seq`, `prev_hash`, `entry_hash` and `record` as before. The `stream` member, the order of lines in a batch, and the batch around it may differ, so compare members, not raw bytes.
 
 3. **Check the chain.** For a line whose `seq` is one more than a `seq` you hold, check that its `prev_hash` is the stored `entry_hash` of that `seq`. A mismatch is the same alarm as above. Without `kinds` and `omit_arguments`, this holds for every line.
 
 4. **Notice gaps.** Each line's `stream.prev_seq` is the `seq` of the line the sink sent before it (0 for its first). If `prev_seq` is not the last `seq` you stored, you missed a line: something between the sink and you lost it. If the line also has `stream.dropped`, the gap is known: a prune deleted that many records before the sink could deliver them (see `max_lag_records` in the reference). With `kinds` set, `prev_seq` skips the records the filter leaves out, so it still lets you find a gap.
 
-To check that a record was not changed on the way, recompute its `entry_hash` as `attenuo audit verify` does. A line with `stream.omitted` (from `omit_arguments = true`) has members removed and cannot be checked this way.
+To check that a record was not changed on the way, recompute its `entry_hash` as `attenuo audit verify` does. A line from a sink with `omit_arguments = true` has members removed and blinded hashes, and cannot be checked this way (see [below](#what-omitarguments-removes)).
 
 ## Elastic and Microsoft Sentinel
 
@@ -137,7 +137,19 @@ The cursors live in the same file as the log, so restoring an older backup also 
 
 ## What `omit_arguments` removes
 
-With `omit_arguments = true` each record loses, whole, every member that holds or is computed from a call's arguments: `arguments_digest`, `approval.call_hash`, `budget`, `usage` and `labels.untrusted_args`. `stream.omitted` lists the ones that line lost. Such a line no longer matches its `entry_hash`, so the receiver can check only `seq`, `prev_hash` and `stream.prev_seq`.
+With `omit_arguments = true` each record loses, whole, every member that holds or is computed from a call's arguments: `arguments_digest`, `approval.call_hash`, `budget`, `usage` and `labels.untrusted_args`. `stream.omitted` lists the ones that line lost.
+
+The line also has no `entry_hash` or `prev_hash`. Those hashes cover the whole record, so with them a reader could guess an argument (an amount, a name from a short list), rebuild the record, hash it and compare. Instead the line has `blinded_entry_hash` and `blinded_prev_hash`: HMAC-SHA256 of each hash under a key that belongs to the sink, and `stream.hashes` says `"blinded-hmac-sha256"`. The key is made when the sink first starts, is kept in the database, and is never sent or shown. Renaming the sink gives it a new key.
+
+With blinded lines the receiver can still:
+
+- check that each line links to the one before (`blinded_prev_hash` is the `blinded_entry_hash` of the line before, when there is no `kinds` filter);
+- find gaps and duplicates by `seq` and `stream.prev_seq`;
+- for a `seq` it already holds, compare `blinded_entry_hash` with the stored one and raise the restore alarm when they differ.
+
+It cannot recompute a record's hash, so it cannot check the lines against the signed checkpoints or with `attenuo audit verify`. Someone with the database file can, because the key is in it.
+
+`omit_arguments` does not touch `result.digest` and `result.size` of `tool_result` records. They come from the tool's answer, and a tool that echoes its input makes them depend on the arguments. If that matters, leave `tool_result` out with `kinds`.
 
 ## Limits
 
