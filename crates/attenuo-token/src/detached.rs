@@ -12,6 +12,7 @@
 //! external signer), so a verifier needs nothing beyond the JWKS the server already publishes.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -40,19 +41,39 @@ pub(crate) fn frame(context: &str, payload: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub struct DetachedSigner {
     key: Arc<IssuerKey>,
+    /// [`DetachedSigner::within`]: no signature is asked of an external signer after it.
+    deadline: Option<Instant>,
 }
 
 impl std::fmt::Debug for DetachedSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DetachedSigner")
             .field("kid", &self.kid())
+            .field("deadline", &self.deadline)
             .finish()
     }
 }
 
 impl DetachedSigner {
     pub(crate) fn new(key: Arc<IssuerKey>) -> Self {
-        Self { key }
+        Self {
+            key,
+            deadline: None,
+        }
+    }
+
+    /// This signer, with one budget for every signature it makes: an external signer is asked
+    /// to answer by `deadline` ([`crate::ExternalSigner::sign_by`]) and is not asked at all
+    /// once it has passed, which fails the signature with
+    /// [`crate::SignerErrorKind::Timeout`]. A file key signs at once and ignores it. The audit
+    /// log gives each write transaction one such budget, shared by every checkpoint and anchor
+    /// it signs, so that the transaction holds the database's write lock for a bounded time.
+    #[must_use]
+    pub fn within(&self, deadline: Instant) -> Self {
+        Self {
+            key: Arc::clone(&self.key),
+            deadline: Some(deadline),
+        }
     }
 
     /// `kid` of the signing key, as it appears in the JWKS.
@@ -65,7 +86,8 @@ impl DetachedSigner {
     /// # Errors
     ///
     /// [`TokenError::Signer`] when the key is held by an external signer that gave no
-    /// signature, or gave one that does not verify under the key. A file key never fails.
+    /// signature, or gave one that does not verify under the key, or when the budget of
+    /// [`DetachedSigner::within`] is spent. A file key never fails.
     ///
     /// # Panics
     /// Panics if `context` starts with `attenuo-ou-`: those contexts are reserved for the
@@ -81,7 +103,8 @@ impl DetachedSigner {
             !context.starts_with(SIGNER_PREFIX),
             "detached signature context `{context}` is reserved for the issuer's signer"
         );
-        self.key.sign_detached(&frame(context, payload))
+        self.key
+            .sign_detached(&frame(context, payload), self.deadline)
     }
 
     /// The backend of the external signer that holds the key, or `None` for a file key.
@@ -161,6 +184,37 @@ mod tests {
             external.sign("ctx-a", b"payload"),
             Err(TokenError::Signer(_))
         ));
+    }
+
+    /// `within`: the deadline reaches the external signer while it lasts; once it has passed
+    /// the signer is not asked and the signature fails as a timeout. A file key ignores it.
+    #[test]
+    fn a_spent_budget_asks_the_external_signer_nothing() {
+        use crate::signer::tests::LocalSigner;
+        use std::sync::atomic::Ordering;
+        let local = LocalSigner::new();
+        let external = DetachedSigner::new(Arc::new(IssuerKey::external(local.clone()).unwrap()));
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        external.within(later).sign("ctx-a", b"payload").unwrap();
+        assert_eq!(*local.deadline.lock().unwrap(), Some(later));
+        let calls = local.calls.load(Ordering::SeqCst);
+        match external.within(Instant::now()).sign("ctx-a", b"payload") {
+            Err(TokenError::Signer(e)) => {
+                assert_eq!(e.kind, crate::SignerErrorKind::Timeout, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(local.calls.load(Ordering::SeqCst), calls);
+        // Without `within`, no deadline is given.
+        *local.deadline.lock().unwrap() = None;
+        external.sign("ctx-a", b"payload").unwrap();
+        assert_eq!(*local.deadline.lock().unwrap(), None);
+        let (file, pk) = signer();
+        let sig = file
+            .within(Instant::now())
+            .sign("ctx-a", b"payload")
+            .unwrap();
+        assert!(verify_detached(&pk, "ctx-a", b"payload", &sig));
     }
 
     #[test]

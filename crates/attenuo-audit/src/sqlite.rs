@@ -48,7 +48,10 @@ pub use connection::Durability;
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
 pub use leases::SqliteLeaseStore;
-pub use log::{AppendStats, SqliteAudit, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, MAX_BATCH};
+pub use log::{
+    checkpoint_slack, slack_eligible, AppendStats, SqliteAudit, CHECKPOINT_SLACK_MAX,
+    DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, MAX_BATCH, SIGNING_BUDGET, SLACK_TOOLS,
+};
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
 pub use retention::{

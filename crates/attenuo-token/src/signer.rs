@@ -41,6 +41,27 @@ pub trait ExternalSigner: Send + Sync {
     /// out, refused the credential, or answered with something that is not a signature. The
     /// caller checks the signature it gets; an implementation may check it too.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError>;
+
+    /// [`ExternalSigner::sign`], with no wait past `deadline`: an audit transaction gives all
+    /// the signatures it makes one budget ([`crate::DetachedSigner::within`]), so that a slow
+    /// backend cannot hold the database's write lock for longer than that budget. The issuer
+    /// never calls this once the deadline has passed.
+    ///
+    /// The default ignores the deadline and calls [`ExternalSigner::sign`]: right for a signer
+    /// that never waits. A signer that may wait (on the network) should end its wait by
+    /// `deadline` and answer [`SignerErrorKind::Timeout`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ExternalSigner::sign`].
+    fn sign_by(
+        &self,
+        message: &[u8],
+        deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, SignerError> {
+        let _ = deadline;
+        self.sign(message)
+    }
 }
 
 /// Why an [`ExternalSigner`] gave no usable signature.
@@ -182,10 +203,31 @@ impl IssuerKey {
     /// An Ed25519 signature over `message`. An external signer's answer is checked against
     /// the public key before it is returned.
     pub(crate) fn sign_raw(&self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
+        self.sign_raw_by(message, None)
+    }
+
+    /// [`IssuerKey::sign_raw`] within `deadline`, when there is one: an external signer is
+    /// not asked once it has passed ([`SignerErrorKind::Timeout`]), and is asked to end its
+    /// wait by it ([`ExternalSigner::sign_by`]). A file key signs at once and ignores it.
+    pub(crate) fn sign_raw_by(
+        &self,
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u8>, TokenError> {
         match self {
             Self::File(k) => Ok(k.sign_raw(message)),
             Self::External { signer, public } => {
-                let sig = signer.sign(message).map_err(TokenError::Signer)?;
+                let sig = match deadline {
+                    None => signer.sign(message),
+                    Some(d) if std::time::Instant::now() >= d => Err(SignerError::new(
+                        signer.backend(),
+                        SignerErrorKind::Timeout,
+                        "the signing budget of this audit transaction is spent; the signer was \
+                         not asked",
+                    )),
+                    Some(d) => signer.sign_by(message, d),
+                }
+                .map_err(TokenError::Signer)?;
                 if UnparsedPublicKey::new(&ED25519, public.raw())
                     .verify(message, &sig)
                     .is_err()
@@ -203,11 +245,17 @@ impl IssuerKey {
     }
 
     /// [`IssuerKey::sign_raw`], base64url (no padding).
-    pub(crate) fn sign_detached(&self, message: &[u8]) -> Result<String, TokenError> {
+    pub(crate) fn sign_detached(
+        &self,
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<String, TokenError> {
         match self {
             // The file path exactly as before external signers.
             Self::File(k) => Ok(k.sign_detached(message)),
-            Self::External { .. } => Ok(URL_SAFE_NO_PAD.encode(self.sign_raw(message)?)),
+            Self::External { .. } => {
+                Ok(URL_SAFE_NO_PAD.encode(self.sign_raw_by(message, deadline)?))
+            }
         }
     }
 }
@@ -237,6 +285,8 @@ pub(crate) mod tests {
         other: SigningKey,
         pub(crate) mode: Mutex<Mode>,
         pub(crate) calls: AtomicU32,
+        /// The deadline of the last [`ExternalSigner::sign_by`] call.
+        pub(crate) deadline: Mutex<Option<std::time::Instant>>,
     }
 
     impl LocalSigner {
@@ -246,6 +296,7 @@ pub(crate) mod tests {
                 other: SigningKey::generate().unwrap(),
                 mode: Mutex::new(Mode::Good),
                 calls: AtomicU32::new(0),
+                deadline: Mutex::new(None),
             })
         }
 
@@ -278,6 +329,14 @@ pub(crate) mod tests {
                 Mode::Fail(kind) => Err(SignerError::new("local", kind, "test")),
             }
         }
+        fn sign_by(
+            &self,
+            message: &[u8],
+            deadline: std::time::Instant,
+        ) -> Result<Vec<u8>, SignerError> {
+            *self.deadline.lock().unwrap() = Some(deadline);
+            self.sign(message)
+        }
     }
 
     #[test]
@@ -285,11 +344,11 @@ pub(crate) mod tests {
         let local = LocalSigner::new();
         let key = IssuerKey::external(local.clone()).unwrap();
         assert_eq!(key.public_key(), local.key.public_key());
-        let good = key.sign_detached(b"msg").unwrap();
+        let good = key.sign_detached(b"msg", None).unwrap();
         assert_eq!(good, local.key.sign_detached(b"msg"));
         for mode in [Mode::OtherKey, Mode::Flipped, Mode::Short] {
             local.set(mode);
-            match key.sign_detached(b"msg") {
+            match key.sign_detached(b"msg", None) {
                 Err(TokenError::Signer(e)) => {
                     assert_eq!(e.kind, SignerErrorKind::BadSignature, "{mode:?}")
                 }

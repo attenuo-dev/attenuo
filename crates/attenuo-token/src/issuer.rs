@@ -417,11 +417,10 @@ impl Issuer {
             TokenError::Malformed(format!("chain has no JSON form (time out of range?): {e}"))
         })?;
         let ou = OuSig {
-            sig: self.key.sign_detached(&ou_sig_message(
-                &self.config.issuer,
-                &chain.originating_user,
-                &chain.hops[0],
-            ))?,
+            sig: self.key.sign_detached(
+                &ou_sig_message(&self.config.issuer, &chain.originating_user, &chain.hops[0]),
+                None,
+            )?,
             kid: self.key.public_key().kid(),
         };
         self.mint(chain, ou, lease, options, now)

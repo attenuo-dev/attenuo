@@ -1558,6 +1558,9 @@ enum SwitchMode {
     Good,
     Down,
     OtherKey,
+    /// Signs, after this long (and takes no deadline: the issuer's budget check alone stops
+    /// it being asked).
+    Slow(Duration),
 }
 
 impl SwitchSigner {
@@ -1590,6 +1593,10 @@ impl attenuo_token::ExternalSigner for SwitchSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
         match *self.mode.lock().unwrap() {
             SwitchMode::Good => Ok(self.key.sign(message).as_ref().to_vec()),
+            SwitchMode::Slow(d) => {
+                std::thread::sleep(d);
+                Ok(self.key.sign(message).as_ref().to_vec())
+            }
             SwitchMode::OtherKey => Ok(self.other.sign(message).as_ref().to_vec()),
             SwitchMode::Down => Err(attenuo_token::SignerError::new(
                 "switch",
@@ -1647,4 +1654,322 @@ fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
             .unwrap()
             .ok
     );
+}
+
+/// The issuer of a [`SwitchSigner`], and a log checkpointed every `every` by it.
+fn switched_log(every: u64) -> (Arc<SwitchSigner>, attenuo_token::Issuer, SqliteAudit) {
+    let switch = SwitchSigner::new();
+    let external = attenuo_token::Issuer::with_external_signer(
+        attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        },
+        switch.clone(),
+    )
+    .unwrap();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(external.detached_signer(), every);
+    (switch, external, log)
+}
+
+/// A record of the server's own (`attenuo`), as `audit_admin` writes it, of `kind` and `tool`.
+fn own_record(i: i64, kind: RecordKind, tool: &str, decision: Decision) -> DecisionRecord {
+    let mut r = record(i);
+    let call = ToolCall::new("attenuo", tool, serde_json::json!({ "i": i }));
+    r.kind = kind;
+    r.server = "attenuo".into();
+    r.tool = call.tool.clone();
+    r.arguments_digest = call.arguments_digest();
+    r.decision = decision;
+    r.chain_id = None;
+    r
+}
+
+fn revocation(i: i64) -> DecisionRecord {
+    own_record(
+        i,
+        RecordKind::LeaseRevoke,
+        "admin.lease.revoke",
+        Decision::Allow,
+    )
+}
+
+/// Which checkpoint an append transaction owes: the last multiple of `every` it reaches, or
+/// the head when a checkpoint was missed before it; one at most.
+#[test]
+fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
+    use super::log::checkpoint_owed;
+    // (before, head, newest checkpoint, every) -> owed
+    for (before, head, last, every, owed) in [
+        (0, 1, 0, 0, None),
+        (0, 1, 0, 3, None),
+        (2, 3, 0, 3, Some(3)),
+        (1, 8, 0, 3, Some(6)),
+        (5, 6, 3, 3, Some(6)),
+        (3, 5, 3, 3, None),
+        // A gap: the newest checkpoint is 6 entries back, every 4: sign the head at once.
+        (5, 6, 0, 4, Some(6)),
+        (4, 5, 0, 4, Some(5)),
+        (4, 5, 4, 4, None),
+        // A timer checkpoint between multiples changes nothing.
+        (150, 151, 150, 100, None),
+        (199, 200, 150, 100, Some(200)),
+        (3, 3, 0, 1, None),
+    ] {
+        assert_eq!(
+            checkpoint_owed(before, head, last, every),
+            owed,
+            "{before} {head} {last} {every}"
+        );
+    }
+}
+
+/// M-1: a batch that reaches several boundaries signs only the last one: one signature per
+/// transaction. The chain verifies with those checkpoints alone.
+#[test]
+fn a_batch_across_several_boundaries_signs_only_the_last() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    let entries = {
+        let mut conn = log.inner.conn.lock().unwrap();
+        log.inner
+            .append_locked(&mut conn, (0..7).map(record).collect(), false)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(entries.len(), 7);
+    let seqs: Vec<u64> = log
+        .checkpoints_between(0, 100)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect();
+    assert_eq!(seqs, [6]);
+    log.append(record(7)).unwrap();
+    let seqs: Vec<u64> = log
+        .checkpoints_between(0, 100)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect();
+    assert_eq!(seqs, [6, 8]);
+    assert!(
+        log.verify_chain_signed(&checkpoint_keys(&[&issuer]))
+            .unwrap()
+            .ok
+    );
+}
+
+/// M-1: one signing budget per transaction. A prune signs up to three times in one
+/// transaction; with a signer that takes 1.5 s each, the third is not asked once the 2.5 s
+/// budget is spent, and the prune fails whole as a signer failure, well before the 4.5 s the
+/// three would take.
+#[test]
+fn a_prune_shares_one_signing_budget() {
+    let (switch, _, log) = switched_log(4);
+    for i in 0..5 {
+        log.append(record(i)).unwrap();
+    }
+    switch.set(SwitchMode::Slow(Duration::from_millis(1_500)));
+    let limits = crate::sqlite::PruneLimits {
+        min_age: time::Duration::days(90),
+        sink: None,
+        now: datetime!(2027-06-01 00:00 UTC),
+    };
+    let started = std::time::Instant::now();
+    let out = log.prune_through(4, None, &limits, |args| {
+        let mut r = own_record(
+            99,
+            RecordKind::Admin,
+            crate::checkpoint::PRUNE_TOOL,
+            Decision::Allow,
+        );
+        r.arguments_digest = ToolCall::new("attenuo", crate::checkpoint::PRUNE_TOOL, args.clone())
+            .arguments_digest();
+        r
+    });
+    let took = started.elapsed();
+    match out {
+        Err(AuditError::Signer(e)) => {
+            assert_eq!(e.kind, attenuo_token::SignerErrorKind::Timeout, "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(took < Duration::from_millis(4_000), "{took:?}");
+    // Nothing was written: no prune record, no checkpoint of the head.
+    assert_eq!(log.len().unwrap(), 5);
+    assert_eq!(log.checkpoints_between(0, 100).unwrap().len(), 1);
+    assert_eq!(log.pruned_through().unwrap(), None);
+}
+
+/// M-2: the checkpoint slack. At a boundary the signer cannot sign, only a revocation or keys
+/// reload appended with `append_with_slack` is written, and only `min(64, every)` of them;
+/// once the signer is back the next append checkpoints the head at once (not the next
+/// multiple), and the chain verifies across the gap.
+#[test]
+fn the_checkpoint_slack_takes_only_admin_recovery_records_and_only_so_many() {
+    let (switch, external, log) = switched_log(4);
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    switch.set(SwitchMode::Down);
+    // Seq 4 is a boundary: an ordinary record fails, through either door.
+    assert!(matches!(log.append(record(3)), Err(AuditError::Signer(_))));
+    assert!(matches!(
+        log.append_with_slack(record(3)),
+        Err(AuditError::Signer(_))
+    ));
+    // A revocation through the ordinary door fails too.
+    assert!(matches!(
+        log.append(revocation(3)),
+        Err(AuditError::Signer(_))
+    ));
+    // Records of the server's own that are not a revocation or keys reload, or not allowed,
+    // do not qualify.
+    for r in [
+        own_record(
+            3,
+            RecordKind::Admin,
+            "admin.policies.reload",
+            Decision::Allow,
+        ),
+        own_record(3, RecordKind::Admin, "admin.lease.revoke", Decision::Allow),
+        own_record(
+            3,
+            RecordKind::LeaseRevoke,
+            "admin.keys.reload",
+            Decision::Allow,
+        ),
+        own_record(
+            3,
+            RecordKind::LeaseRevoke,
+            "admin.lease.revoke",
+            Decision::Deny,
+        ),
+        own_record(
+            3,
+            RecordKind::RootToken,
+            "admin.lease.revoke",
+            Decision::Allow,
+        ),
+        {
+            let mut r = revocation(3);
+            r.server = "github".into();
+            r
+        },
+    ] {
+        assert!(!crate::sqlite::slack_eligible(&r), "{r:?}");
+        assert!(matches!(
+            log.append_with_slack(r),
+            Err(AuditError::Signer(_))
+        ));
+    }
+    assert_eq!(log.len().unwrap(), 3);
+    // A revocation and a keys reload are taken, up to min(64, 4) = 4 past the boundary:
+    // seq 4, 5, 6 and 7.
+    log.append_with_slack(revocation(3)).unwrap();
+    log.append_with_slack(own_record(
+        4,
+        RecordKind::Admin,
+        "admin.keys.reload",
+        Decision::Allow,
+    ))
+    .unwrap();
+    for i in 5..7 {
+        log.append_with_slack(revocation(i)).unwrap();
+    }
+    assert_eq!(log.len().unwrap(), 7);
+    assert!(matches!(
+        log.append_with_slack(revocation(7)),
+        Err(AuditError::Signer(_))
+    ));
+    assert_eq!(log.len().unwrap(), 7);
+    assert!(log.last_checkpoint().unwrap().is_none());
+    // Recovery: the next append, an ordinary one at seq 8, signs the head.
+    switch.set(SwitchMode::Good);
+    log.append(record(8)).unwrap();
+    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 8);
+    // Again: 9, 10 and 11 need no signature; 12 is a boundary and the slack takes 12 and 13.
+    // On recovery seq 14, which is no multiple of 4, is checkpointed at once.
+    switch.set(SwitchMode::Down);
+    for i in 9..12 {
+        log.append(record(i)).unwrap();
+    }
+    log.append_with_slack(revocation(12)).unwrap();
+    log.append_with_slack(revocation(13)).unwrap();
+    switch.set(SwitchMode::Good);
+    log.append(record(14)).unwrap();
+    let seqs: Vec<u64> = log
+        .checkpoints_between(0, 100)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect();
+    assert_eq!(seqs, [8, 14]);
+    let report = log
+        .verify_chain_signed(&checkpoint_keys(&[&external]))
+        .unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
+/// M-2: in a batch, the slack is used only when every record in it may use it; a batch with
+/// one ordinary record is retried one record at a time, and only the revocations are written.
+#[test]
+fn a_mixed_batch_at_a_boundary_writes_only_its_slack_records() {
+    let (switch, _, log) = switched_log(2);
+    log.append(record(0)).unwrap();
+    switch.set(SwitchMode::Down);
+    let results = {
+        let mut conn = log.inner.conn.lock().unwrap();
+        log.inner.append_locked_with(
+            &mut conn,
+            vec![revocation(1), record(2), revocation(3)],
+            false,
+            &[true, false, true],
+        )
+    };
+    assert!(results[0].is_ok());
+    assert!(matches!(results[1], Err(AuditError::Signer(_))));
+    assert!(results[2].is_ok());
+    assert_eq!(log.len().unwrap(), 3);
+}
+
+/// The slack follows the caller's flag too: an eligible record appended without it does not
+/// take the slack, even in a batch with records that do.
+#[test]
+fn a_record_appended_without_the_slack_flag_does_not_take_it() {
+    // Every 4: the batch runs seq 2..=4 and owes the checkpoint at 4, well inside the slack.
+    let (switch, _, log) = switched_log(4);
+    log.append(record(0)).unwrap();
+    switch.set(SwitchMode::Down);
+    let results = {
+        let mut conn = log.inner.conn.lock().unwrap();
+        log.inner.append_locked_with(
+            &mut conn,
+            vec![revocation(1), revocation(2), revocation(3)],
+            false,
+            &[true, true, false],
+        )
+    };
+    assert!(results[0].is_ok());
+    assert!(results[1].is_ok());
+    // The last one lands on the boundary and was not appended with the slack.
+    assert!(matches!(results[2], Err(AuditError::Signer(_))));
+    assert_eq!(log.len().unwrap(), 3);
+}
+
+/// The signing budget is well under the SQLite busy timeout a lease revocation waits for, and
+/// the slack is fixed at 64 at most.
+#[test]
+fn the_signing_budget_and_the_slack_are_bounded() {
+    assert!(super::log::SIGNING_BUDGET * 2 <= super::connection::BUSY_TIMEOUT);
+    assert_eq!(super::log::checkpoint_slack(1), 1);
+    assert_eq!(super::log::checkpoint_slack(64), 64);
+    assert_eq!(super::log::checkpoint_slack(1000), 64);
 }
