@@ -61,10 +61,13 @@ pub use export::{
     verify_export, verify_export_file, verify_export_with, Export, ExportFileReport, ExportHeader,
     ExportReport, LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use lease::IssuedRecords;
 pub use lease::{
     approval_last_touched, lease_end, run_state_prunable, session_prunable, tree_prunable,
-    LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore, RunLabel,
-    RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
+    RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
     canonical_record_json, compute_entry_hash, entry_hash_from_json, verify_entries, AuditEntry,

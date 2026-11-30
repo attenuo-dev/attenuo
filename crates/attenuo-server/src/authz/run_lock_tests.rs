@@ -73,6 +73,10 @@ impl LeaseRegistry for Rendezvous {
         self.inner.register(l, p, e)
     }
 
+    fn register_issued(&self, i: &attenuo_audit::IssuedLease) -> Result<(), AuditError> {
+        self.inner.register_issued(i)
+    }
+
     fn revoke(&self, l: &LeaseId, r: &str, n: OffsetDateTime) -> Result<u64, AuditError> {
         self.inner.revoke(l, r, n)
     }
