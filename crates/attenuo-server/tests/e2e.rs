@@ -964,6 +964,61 @@ async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_excha
     }
 }
 
+/// A revocation by user that arrives while the server registers a new lease for that user,
+/// after the lease row and before its subject: before the fix the subject was a later write
+/// of its own, so the revocation matched nothing and the token went out live. The lease and
+/// its records are one store transaction now, so the revocation (started from the store's hook
+/// at that point, on a thread of its own: the hook fixes when it starts, the scheduler when
+/// it runs) waits for it, finds the new lease and revokes it, and the token that was handed
+/// out is refused. A store that wrote the subject later would be caught here only in some
+/// runs; the store's tests check the records before the commit on every run. Both mint paths
+/// that take a user's chain here: the dev root and a token exchange.
+#[tokio::test]
+async fn a_revocation_by_user_during_an_issue_revokes_the_token_it_issued() {
+    let h = Harness::start().await;
+    let args = json!({"repo": "alice/public-site"});
+    for exchange in [false, true] {
+        let user = if exchange { "bob" } else { "alice" };
+        let parent = if exchange {
+            Some(h.mint_root(user, "planner", &["github:*"]).await)
+        } else {
+            None
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = h.state.clone();
+        let who = user.to_string();
+        h.state.leases.in_next_issue(move || {
+            std::thread::spawn(move || {
+                let out = state.leases.revoke_selected(
+                    &attenuo_audit::LeaseSelector::Subject(who),
+                    "incident",
+                    OffsetDateTime::now_utc(),
+                );
+                tx.send(out).unwrap();
+            });
+            Ok(())
+        });
+        let issued = match &parent {
+            Some(p) => h.exchange(&p.token, "coder", &["github:read_file"]).await,
+            None => h.mint_root(user, "planner", &["github:*"]).await,
+        };
+        let out = tokio::task::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+        })
+        .await
+        .unwrap()
+        .expect("the revocation answered")
+        .unwrap();
+        assert!(
+            out.matched.contains(&LeaseId::new(&issued.lease)),
+            "{exchange}: the revocation found the new lease: {out:?}"
+        );
+        let after = h.call(&issued.token, "read_file", args.clone()).await;
+        assert_eq!(denied_reason(&after), "lease_revoked", "{exchange}");
+    }
+    assert!(h.upstream.recorded_calls().is_empty());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Scenario 4: the AuthZEN endpoint agrees with the proxy.
 // ---------------------------------------------------------------------------------------------
@@ -2948,16 +3003,23 @@ async fn checkpoint_timer_signs_the_tail_of_a_quiet_log() {
 
     let timer =
         attenuo_server::spawn_checkpointer(h.state.clone(), std::time::Duration::from_millis(40));
-    let mut signed = Value::Null;
-    for _ in 0..50 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Poll the verify report until the timer has signed the tail. The deadline is only for a
+    // timer that never signs: a loaded machine can take well over the 2 s this loop used to
+    // allow (50 polls 40 ms apart), and then the test failed with the log still unsigned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let signed = loop {
         let report = h.admin_get("/admin/audit/verify").await;
-        if report["last_signed_seq"] == 4 {
-            signed = report;
-            break;
+        if report["last_signed_seq"] != Value::Null && report["last_signed_seq"] != 0 {
+            break report;
         }
-    }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the timer signed nothing within 60 s: {report}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     timer.abort();
+    assert_eq!(signed["last_signed_seq"], 4, "{signed}");
     assert_eq!(signed["ok"], true, "{signed}");
     assert_eq!(signed["checkpoints"], 1);
     assert_eq!(signed["unsigned_tail"], 0);
