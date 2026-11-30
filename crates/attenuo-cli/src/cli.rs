@@ -1308,12 +1308,13 @@ pub(crate) enum AuditCmd {
     /// is one consistent snapshot of the audit log, the lease registry, the run-limit
     /// counters, the approvals and the single-use credential markers, whatever the server
     /// commits meanwhile. The command then checks the copy: `PRAGMA integrity_check`, the
-    /// schema version, entry count and chain head of the snapshot, and the hash chain walk.
-    /// The copy is a single file (no
-    /// `-wal`), mode 0600, and is never written over an existing file. It does not copy the
-    /// issuer key, the config or the policy: back those up too. Exits 2 when a check refuses
-    /// (nothing is written) or when the hash chain of the snapshot does not verify (the copy
-    /// is kept, as evidence), 1 on an error.
+    /// schema version, entry count and chain head of the snapshot, the hash chain walk, and,
+    /// without keys, that every stored checkpoint and anchor fits the entries. It does not
+    /// check signatures: run `attenuo audit verify` next to each backup. The copy is a single
+    /// file (no `-wal`), mode 0600, never written over an existing file or on one of the
+    /// database's own files. It does not copy the issuer key, the config or the policy: back
+    /// those up too. Exits 2 when a check refuses (nothing is written) or when the chain or a
+    /// checkpoint does not fit (the copy is kept, as evidence), 1 on an error.
     Backup {
         /// The database file: the server's `[audit] sqlite_path`.
         #[arg(long, value_name = "PATH")]

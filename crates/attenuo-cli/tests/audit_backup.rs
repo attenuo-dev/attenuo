@@ -240,3 +240,54 @@ async fn a_missing_file_is_an_error() {
     assert!(!db.exists());
     assert!(!copy.exists());
 }
+
+/// `--out` on the database's rollback journal (or any of its own files) is refused with exit
+/// 2 and nothing is created: SQLite would treat that file as a hot journal of the database.
+#[tokio::test]
+async fn the_databases_own_files_are_refused_as_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    state.audit.append(audit_common::record(0)).unwrap();
+    stop(server, state).await;
+    for suffix in ["-journal", "-wal", "-shm", ".lock"] {
+        let out = with_suffix(&db, suffix);
+        let existed = out.exists();
+        let t = assert_exit(&backup(&db, &out, false).await, 2);
+        assert!(t.contains("backup refused: same_file: "), "{t}");
+        assert_eq!(out.exists(), existed, "{suffix}");
+    }
+}
+
+/// A stored checkpoint past the head: the copy is written and kept, the report says which
+/// checkpoint does not fit, and the exit status is 2.
+#[tokio::test]
+async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    for i in 0..7 {
+        state.audit.append(audit_common::record(i)).unwrap();
+    }
+    stop(server, state).await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (10, ?1, '2026-11-30T00:00:00Z', 'k', 's')",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let copy = dir.path().join("copy.sqlite");
+    let t = assert_exit(&backup(&db, &copy, false).await, 2);
+    assert!(t.contains("CHECKPOINT DOES NOT FIT: "), "{t}");
+    assert!(t.contains("seq 10 is past the head 7"), "{t}");
+    assert!(copy.is_file());
+    let copy2 = dir.path().join("copy2.sqlite");
+    let out = backup(&db, &copy2, true).await;
+    assert_exit(&out, 2);
+    let report = json_of(&out);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["chain"]["ok"], true, "{report}");
+    assert_eq!(report["checkpoint_problems"].as_array().unwrap().len(), 1);
+}

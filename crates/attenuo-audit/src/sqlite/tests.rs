@@ -2159,6 +2159,7 @@ fn a_backup_keeps_slack_records_and_checkpoints_between_multiples() {
     let out = dir.path().join("copy.sqlite");
     let report = crate::sqlite::backup(&path, &out).unwrap();
     assert!(report.state.chain.ok, "{:?}", report.state.chain);
+    assert!(report.consistent(), "{:?}", report.checkpoint_problems);
     let newest = source.last().unwrap();
     assert_eq!(
         report.newest_checkpoint,
@@ -2173,4 +2174,340 @@ fn a_backup_keeps_slack_records_and_checkpoints_between_multiples() {
             .unwrap()
             .ok
     );
+}
+
+// ---- `audit backup` guards (crate::sqlite::backup)
+
+use super::backup::hooks as backup_hooks;
+use super::BackupError;
+
+/// A file-backed log of `n` entries, checkpointed every 4 by a good signer; closed again.
+fn backup_source(dir: &std::path::Path, n: i64) -> (PathBuf, attenuo_token::Issuer) {
+    let path = dir.join("audit.sqlite");
+    let (_switch, issuer) = switched_issuer();
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4);
+    for i in 0..n {
+        log.append(record(i)).unwrap();
+    }
+    drop(log);
+    (path, issuer)
+}
+
+fn refused_code(r: Result<crate::sqlite::BackupReport, BackupError>) -> &'static str {
+    match r {
+        Err(BackupError::Refused { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn mismatches(r: Result<crate::sqlite::BackupReport, BackupError>) -> Vec<String> {
+    match r {
+        Err(BackupError::Mismatch { mismatches }) => mismatches,
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+}
+
+/// No file next to the database that SQLite or the writer reads is ever a backup's `out`,
+/// however its directory or name is spelled, and nothing is created there.
+#[test]
+fn a_backup_refuses_the_databases_own_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 2);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let spellings = |name: &str| {
+        vec![
+            dir.path().join(name),
+            dir.path().join(".").join(name),
+            dir.path().join("sub").join("..").join(name),
+            link.join(name),
+        ]
+    };
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for name in [
+        "audit.sqlite",
+        "audit.sqlite-wal",
+        "audit.sqlite-shm",
+        "audit.sqlite-journal",
+        "audit.sqlite.lock",
+        "AUDIT.sqlite-Journal",
+    ] {
+        for out in spellings(name) {
+            let existed = out.exists();
+            assert_eq!(
+                refused_code(crate::sqlite::backup(&db, &out)),
+                "same_file",
+                "{}",
+                out.display()
+            );
+            assert_eq!(out.exists(), existed, "{}", out.display());
+        }
+    }
+    // Another name in the same directory is fine.
+    let ok = crate::sqlite::backup(&db, &dir.path().join("audit.sqlite-copy")).unwrap();
+    assert!(ok.consistent());
+}
+
+/// A row changed behind the chain's back: the backup is written and kept as evidence, but is
+/// not consistent (the CLI exits 2).
+#[test]
+fn a_backup_of_a_tampered_log_is_kept_but_not_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 5);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE audit SET record_json = replace(record_json, 'agent:planner', 'agent:plannex') \
+             WHERE seq = 2",
+            [],
+        )
+        .unwrap();
+    let out = dir.path().join("copy.sqlite");
+    let report = crate::sqlite::backup(&db, &out).unwrap();
+    assert!(!report.state.chain.ok, "{:?}", report.state.chain);
+    assert!(!report.consistent());
+    assert!(out.is_file());
+}
+
+#[test]
+fn a_backup_refuses_a_file_that_is_not_attenuos_or_at_another_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    // A SQLite file at the right version number, but not an audit log.
+    let other = dir.path().join("other.sqlite");
+    let conn = Connection::open(&other).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL; CREATE TABLE t (a); PRAGMA user_version = {};",
+        super::migrations::SCHEMA_VERSION
+    ))
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        refused_code(crate::sqlite::backup(&other, &dir.path().join("a"))),
+        "not_attenuo"
+    );
+    // An audit log one version behind (not migrated yet), and one ahead.
+    let (db, _) = backup_source(dir.path(), 2);
+    for version in [
+        super::migrations::SCHEMA_VERSION - 1,
+        super::migrations::SCHEMA_VERSION + 1,
+    ] {
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA user_version = {version};"))
+            .unwrap();
+        let out = dir.path().join(format!("v{version}"));
+        assert_eq!(
+            refused_code(crate::sqlite::backup(&db, &out)),
+            "schema_version"
+        );
+        assert!(!out.exists());
+    }
+}
+
+/// A file whose index disagrees with its table fails `PRAGMA integrity_check`: the copy is
+/// refused and deleted.
+#[test]
+fn a_backup_that_fails_the_integrity_check_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 2);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE junk (a INTEGER, b INTEGER); CREATE INDEX junk_a ON junk(a); \
+         INSERT INTO junk VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
+    conn.execute_batch(
+        "PRAGMA writable_schema = ON; \
+         UPDATE sqlite_master SET sql = 'CREATE INDEX junk_a ON junk(b)' WHERE name = 'junk_a'; \
+         PRAGMA writable_schema = OFF;",
+    )
+    .unwrap();
+    drop(conn);
+    let out = dir.path().join("copy.sqlite");
+    let m = mismatches(crate::sqlite::backup(&db, &out));
+    assert!(m.iter().any(|m| m.contains("integrity_check")), "{m:?}");
+    assert!(!out.exists());
+}
+
+/// The copy must be the snapshot the marker was read in: a marker that differs from the
+/// copy is a mismatch, and the copy is deleted.
+#[test]
+fn a_backup_whose_copy_differs_from_the_snapshot_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 3);
+    backup_hooks::set(|seen| seen.add_entries(1));
+    let out = dir.path().join("copy.sqlite");
+    let r = crate::sqlite::backup(&db, &out);
+    backup_hooks::clear();
+    let m = mismatches(r);
+    assert!(m.iter().any(|m| m.contains("snapshot had")), "{m:?}");
+    assert!(!out.exists());
+}
+
+/// A writer that commits between the marker and the page copy: inside the one read
+/// transaction the copy is still the snapshot the marker saw. Without the transaction the
+/// copy would hold the new entry and differ from the marker.
+#[test]
+fn a_backup_copies_the_snapshot_its_marker_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, issuer) = backup_source(dir.path(), 3);
+    let writer = SqliteAudit::open(&db)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4);
+    let mut once = Some(writer);
+    backup_hooks::set(move |_| {
+        if let Some(w) = once.take() {
+            w.append(record(3)).unwrap();
+        }
+    });
+    let out = dir.path().join("copy.sqlite");
+    let r = crate::sqlite::backup(&db, &out);
+    backup_hooks::clear();
+    let report = r.unwrap();
+    assert_eq!(report.state.entries, 3);
+    assert!(report.consistent());
+    let now: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(now, 4, "the writer committed during the backup");
+}
+
+/// The keyless checkpoint check: a stored checkpoint past the head, or naming another hash
+/// than the entry at its seq, makes the backup inconsistent (the chain itself is fine).
+#[test]
+fn a_backup_finds_checkpoints_that_do_not_fit_the_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 7);
+    let insert = |seq: i64, hash: &str| {
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO checkpoints (seq, head_hash, at, kid, signature) \
+                 VALUES (?1, ?2, '2026-11-30T00:00:00Z', 'k', 's')",
+                rusqlite::params![seq, hash],
+            )
+            .unwrap();
+    };
+    let good = crate::sqlite::backup(&db, &dir.path().join("good")).unwrap();
+    assert!(good.consistent(), "{:?}", good.checkpoint_problems);
+
+    insert(10, &"ab".repeat(32));
+    let past = crate::sqlite::backup(&db, &dir.path().join("past")).unwrap();
+    assert!(past.state.chain.ok);
+    assert!(!past.consistent());
+    assert!(
+        past.checkpoint_problems
+            .iter()
+            .any(|p| p.contains("seq 10 is past the head 7")),
+        "{:?}",
+        past.checkpoint_problems
+    );
+
+    Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM checkpoints WHERE seq = 10", [])
+        .unwrap();
+    insert(4, &"cd".repeat(32));
+    let other = crate::sqlite::backup(&db, &dir.path().join("other")).unwrap();
+    assert!(
+        other
+            .checkpoint_problems
+            .iter()
+            .any(|p| p.contains("seq 4 names another hash")),
+        "{:?}",
+        other.checkpoint_problems
+    );
+}
+
+/// After a prune the checkpoints and the anchor fit: the anchor's checkpoint, its prune
+/// record, and the checkpoints after it. A broken anchor link is found.
+#[test]
+fn a_backup_of_a_pruned_log_is_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let (_switch, issuer) = switched_issuer();
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4);
+    for i in 0..9 {
+        log.append(record(i)).unwrap();
+    }
+    let limits = crate::sqlite::PruneLimits {
+        min_age: time::Duration::days(90),
+        sink: None,
+        now: datetime!(2027-06-01 00:00 UTC),
+    };
+    log.prune_through(4, None, &limits, |args| {
+        let mut r = own_record(
+            99,
+            RecordKind::Admin,
+            crate::checkpoint::PRUNE_TOOL,
+            Decision::Allow,
+        );
+        r.arguments_digest = ToolCall::new("attenuo", crate::checkpoint::PRUNE_TOOL, args.clone())
+            .arguments_digest();
+        r
+    })
+    .unwrap();
+    while !log.prune_step(100).unwrap().done {}
+    log.append(record(10)).unwrap();
+    assert!(
+        log.verify_chain_signed(&checkpoint_keys(&[&issuer]))
+            .unwrap()
+            .ok
+    );
+    let report = crate::sqlite::backup(&path, &dir.path().join("copy")).unwrap();
+    assert!(report.consistent(), "{:?}", report.checkpoint_problems);
+
+    log.with_connection(|c| {
+        c.execute("UPDATE audit_anchors SET previous_through_seq = 2", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let broken = crate::sqlite::backup(&path, &dir.path().join("broken")).unwrap();
+    assert!(
+        broken
+            .checkpoint_problems
+            .iter()
+            .any(|p| p.contains("previous_through_seq")),
+        "{:?}",
+        broken.checkpoint_problems
+    );
+}
+
+/// Partial files of a backup to the same name whose process died are removed; those of a
+/// live process and of other names are left.
+#[test]
+fn a_backup_removes_stale_partial_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = backup_source(dir.path(), 2);
+    let dead = u32::MAX; // no such process
+    let stale = [
+        dir.path().join(format!(".copy.sqlite.partial-{dead}")),
+        dir.path()
+            .join(format!(".copy.sqlite.partial-{dead}-journal")),
+    ];
+    let kept = [
+        dir.path().join(".copy.sqlite.partial-1"), // pid 1 runs
+        dir.path().join(format!(".other.sqlite.partial-{dead}")),
+        dir.path().join(format!(".copy.sqlite.partial-{dead}-x")),
+    ];
+    for p in stale.iter().chain(&kept) {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let report = crate::sqlite::backup(&db, &dir.path().join("copy.sqlite")).unwrap();
+    let mut want = stale.to_vec();
+    want.sort();
+    let want: Vec<PathBuf> = want.iter().map(|p| super::fence::resolve(p)).collect();
+    let got: Vec<PathBuf> = report
+        .removed_partials
+        .iter()
+        .map(|p| super::fence::resolve(p))
+        .collect();
+    assert_eq!(got, want);
+    assert!(stale.iter().all(|p| !p.exists()));
+    assert!(kept.iter().all(|p| p.exists()));
 }
