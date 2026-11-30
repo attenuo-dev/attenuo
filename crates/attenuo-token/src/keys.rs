@@ -70,6 +70,53 @@ impl SigningKey {
     pub(crate) fn sign_detached(&self, message: &[u8]) -> String {
         URL_SAFE_NO_PAD.encode(self.pair.sign(message).as_ref())
     }
+
+    /// Ed25519 signature over `message`, the 64 raw bytes.
+    pub(crate) fn sign_raw(&self, message: &[u8]) -> Vec<u8> {
+        self.pair.sign(message).as_ref().to_vec()
+    }
+}
+
+/// The y coordinates (little-endian, sign bit clear) of the eight points of small order on
+/// Ed25519: 0 (order 4, both signs), 1 (the identity), p - 1 (order 2), and the two values of
+/// the four points of order 8.
+const SMALL_ORDER_Y: [[u8; 32]; 5] = [
+    [0; 32],
+    {
+        let mut y = [0; 32];
+        y[0] = 1;
+        y
+    },
+    {
+        let mut y = [0xff; 32];
+        y[0] = 0xec;
+        y[31] = 0x7f;
+        y
+    },
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+];
+
+/// Whether `raw` is an Ed25519 public key no honest signer has: a point of small order (any
+/// of the eight, with either sign bit), or a y coordinate that is not reduced (y at least
+/// p = 2^255 - 19, the non-canonical encodings). Under such a key some signatures verify for
+/// every message: with the identity point, `R` = the identity and `s` = 0 is one. `ring` does
+/// not refuse these keys, so every key the issuer takes from outside the process goes through
+/// this check first.
+pub fn is_weak_ed25519_key(raw: &[u8; 32]) -> bool {
+    let mut y = *raw;
+    y[31] &= 0x7f;
+    // y >= p: y[31] is 0x7f, y[1..31] are all 0xff and y[0] >= 0xed.
+    let not_reduced = y[31] == 0x7f && y[1..31].iter().all(|&b| b == 0xff) && y[0] >= 0xed;
+    not_reduced || SMALL_ORDER_Y.contains(&y)
 }
 
 /// An Ed25519 public key (raw 32 bytes).
@@ -85,6 +132,29 @@ impl std::fmt::Debug for PublicKey {
 }
 
 impl PublicKey {
+    /// The key of the raw 32 bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when the bytes are not the canonical encoding of an Ed25519 point
+    /// (y at least p) or encode a point of small order ([`is_weak_ed25519_key`]).
+    pub(crate) fn from_raw(raw: [u8; 32]) -> Result<Self, TokenError> {
+        if is_weak_ed25519_key(&raw) {
+            return Err(TokenError::Key(
+                "the Ed25519 public key is a point of small order or is not canonically \
+                 encoded; no private key stands behind it, and some signatures verify under it \
+                 for any message"
+                    .into(),
+            ));
+        }
+        Ok(Self { raw })
+    }
+
+    /// The `kid` of the raw 32 bytes, without checking them.
+    pub(crate) fn kid_of_raw(raw: [u8; 32]) -> String {
+        Self { raw }.kid()
+    }
+
     /// Parse a SubjectPublicKeyInfo `PUBLIC KEY` PEM holding an Ed25519 key.
     pub(crate) fn from_pem(pem: &str) -> Result<Self, TokenError> {
         let der = pem_decode(pem, "PUBLIC KEY")?;
@@ -93,7 +163,7 @@ impl PublicKey {
         }
         let mut raw = [0u8; 32];
         raw.copy_from_slice(&der[12..]);
-        Ok(Self { raw })
+        Self::from_raw(raw)
     }
 
     fn spki_der(&self) -> Vec<u8> {
@@ -159,6 +229,87 @@ fn pem_decode(pem: &str, label: &str) -> Result<Vec<u8>, TokenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The identity point, under which `R` = identity, `s` = 0 verifies for every message.
+    fn identity() -> [u8; 32] {
+        let mut raw = [0; 32];
+        raw[0] = 1;
+        raw
+    }
+
+    #[test]
+    fn ring_alone_accepts_the_identity_probe_so_the_key_is_refused_first() {
+        let mut sig = [0u8; 64];
+        sig[0] = 1;
+        for message in [&b"a token"[..], b"another"] {
+            assert!(
+                UnparsedPublicKey::new(&ED25519, &identity())
+                    .verify(message, &sig)
+                    .is_ok(),
+                "ring now refuses the probe itself; the check below is still kept"
+            );
+        }
+        assert!(is_weak_ed25519_key(&identity()));
+        assert!(matches!(
+            PublicKey::from_raw(identity()),
+            Err(TokenError::Key(_))
+        ));
+        let spki = pem_encode(
+            &[&SPKI_ED25519_PREFIX[..], &identity()].concat(),
+            "PUBLIC KEY",
+        );
+        assert!(matches!(
+            PublicKey::from_pem(&spki),
+            Err(TokenError::Key(_))
+        ));
+    }
+
+    #[test]
+    fn every_small_order_and_unreduced_encoding_is_weak_and_real_keys_are_not() {
+        // Written out in full, not read from `SMALL_ORDER_Y`, so that a wrong entry in the
+        // table fails here. The two points of order 8 are the published encodings; 0, 1 and
+        // p - 1 are the points of order 4, 1 and 2. Each with the sign bit clear and set.
+        let vectors = [
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ];
+        for v in vectors {
+            let mut raw = [0u8; 32];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap();
+            }
+            assert!(is_weak_ed25519_key(&raw), "{v}");
+            assert!(PublicKey::from_raw(raw).is_err(), "{v}");
+        }
+        // y = p .. 2^255 - 1, with either sign bit.
+        for low in 0xed..=0xffu8 {
+            let mut y = [0xff; 32];
+            y[0] = low;
+            y[31] = 0x7f;
+            assert!(is_weak_ed25519_key(&y), "{low:#x}");
+            y[31] = 0xff;
+            assert!(is_weak_ed25519_key(&y), "{low:#x}");
+        }
+        // p - 2 is reduced and of large order.
+        let mut below = [0xff; 32];
+        below[0] = 0xeb;
+        below[31] = 0x7f;
+        assert!(!is_weak_ed25519_key(&below));
+        for _ in 0..64 {
+            let k = SigningKey::generate().unwrap();
+            let raw: [u8; 32] = k.public_key().raw().try_into().unwrap();
+            assert!(!is_weak_ed25519_key(&raw));
+            assert_eq!(PublicKey::from_raw(raw).unwrap(), k.public_key());
+        }
+    }
 
     #[test]
     fn private_pem_round_trip_keeps_public_key() {

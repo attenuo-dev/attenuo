@@ -257,6 +257,14 @@ pub(super) fn insert_checkpoint(conn: &Connection, cp: &Checkpoint) -> Result<()
     Ok(())
 }
 
+/// The seq of the newest checkpoint, 0 for none.
+pub(super) fn newest_checkpoint_seq(conn: &Connection) -> Result<u64, AuditError> {
+    let seq: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM checkpoints")?
+        .query_row([], |r| r.get(0))?;
+    Ok(u64::try_from(seq).unwrap_or(0))
+}
+
 pub(super) fn checkpoint_at(conn: &Connection, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
     // A seq above `i64::MAX` is never stored, so there is no such checkpoint.
     let Ok(seq) = i64::try_from(seq) else {
@@ -299,6 +307,89 @@ impl Checkpointing {
 
 /// Most appends committed in one transaction by the writer thread.
 pub const MAX_BATCH: usize = 256;
+
+/// The budget one write transaction has for all the signatures it makes (ADR-0035): an append
+/// batch's checkpoint, a prune's two checkpoints and anchor, a checkpoint of the head. It
+/// starts once the transaction holds the write lock, and every signature in the transaction
+/// shares it ([`attenuo_token::DetachedSigner::within`]): when it is spent the transaction
+/// fails as a signer failure does and rolls back. Half the busy timeout the lease store waits
+/// behind the lock for, so that a revocation made while a slow external signer is asked still
+/// gets the lock. A key file signs at once and never comes near it.
+pub const SIGNING_BUDGET: Duration = Duration::from_millis(2500);
+
+/// The most [`checkpoint_slack`] can be.
+pub const CHECKPOINT_SLACK_MAX: u64 = 64;
+
+/// How many entries the log takes anyway from a checkpoint boundary that cannot be signed
+/// (the boundary's own entry included), for records appended with
+/// [`SqliteAudit::append_with_slack`] alone: `min(64, every)`. Fixed, not configurable. With it
+/// the log holds fewer than `every + checkpoint_slack(every)` entries past its newest signed
+/// checkpoint.
+pub fn checkpoint_slack(every: u64) -> u64 {
+    every.min(CHECKPOINT_SLACK_MAX)
+}
+
+/// The tools of the records [`SqliteAudit::append_with_slack`] takes past a checkpoint that
+/// cannot be signed: an operator's lease revocation, keys reload, and an operators or agents
+/// reload that only removes or narrows entries. All are defensive or recovery actions that
+/// have taken effect before their record is written. Only allowed records of server `attenuo`
+/// (the server's own) of these tools and kinds, made by an operator, qualify.
+pub const SLACK_TOOLS: [&str; 4] = [
+    "admin.lease.revoke",
+    "admin.keys.reload",
+    "admin.operators.reload",
+    "admin.agents.reload",
+];
+
+/// The subject of `[admin] token` in the audit log; a named operator's is this, `:`, and its
+/// name. Under the reserved `urn:attenuo:` prefix, which no user can have.
+const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
+
+/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo`, with
+/// reason `admin_action`, made by an operator (subject `urn:attenuo:admin` or
+/// `urn:attenuo:admin:<name>`), that is a lease revocation (kind `lease_revoke`, tool
+/// `admin.lease.revoke`) or one of the reloads of [`SLACK_TOOLS`] (kind `admin`). A check on
+/// the record itself, behind the choice of [`SqliteAudit::append_with_slack`] by the caller.
+pub fn slack_eligible(record: &DecisionRecord) -> bool {
+    use attenuo_core::{Decision, RecordKind};
+    let by_operator = record
+        .originating_subject
+        .strip_prefix(ADMIN_SUBJECT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
+    record.server == "attenuo"
+        && record.decision == Decision::Allow
+        && record.reason == "admin_action"
+        && by_operator
+        && match record.kind {
+            RecordKind::LeaseRevoke => record.tool == SLACK_TOOLS[0],
+            RecordKind::Admin => SLACK_TOOLS[1..].contains(&record.tool.as_str()),
+            _ => false,
+        }
+}
+
+/// The seq an append transaction must sign a checkpoint at, if any, when it takes the log
+/// from head `before` to head `head`, the newest checkpoint being at `last` (0 for none). A
+/// checkpoint is owed whenever a multiple of `every` in `(last, head]` has none: the last
+/// multiple the batch reaches when it reaches one, or else the new head (a boundary was
+/// missed before the batch, by slack or a change of `every`). One signature per transaction
+/// at most. `None` with `every` 0. A checkpoint at the head made between boundaries (by the
+/// timer or an admin call) covers the multiples before it, not the next one.
+pub(super) fn checkpoint_owed(before: u64, head: u64, last: u64, every: u64) -> Option<u64> {
+    if every == 0 || head <= before {
+        return None;
+    }
+    let multiple = head - head % every;
+    if multiple <= last {
+        return None;
+    }
+    Some(if multiple > before { multiple } else { head })
+}
+
+/// The first multiple of `every` past the newest checkpoint `last`: the boundary a log whose
+/// signer fails stops at, and where its [`checkpoint_slack`] is counted from. `every` is not 0.
+pub(super) fn first_boundary_after(last: u64, every: u64) -> u64 {
+    (last / every + 1) * every
+}
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the
 /// writer at once. Above the tokio blocking pool's default of 512 threads, so a server under
@@ -534,6 +625,8 @@ struct Job {
     record: DecisionRecord,
     /// [`AuditSink::append_synced`]: the batch that carries this record commits at `FULL`.
     sync: bool,
+    /// [`SqliteAudit::append_with_slack`].
+    slack: bool,
     reply: mpsc::SyncSender<Result<AuditEntry, AuditError>>,
     /// [`WAITING`], [`TAKEN`] or [`ABANDONED`]: decides, once, whether the writer commits
     /// the record or its caller has given up on it.
@@ -598,6 +691,7 @@ impl Writer {
         inner: &Inner,
         record: DecisionRecord,
         sync: bool,
+        slack: bool,
     ) -> Result<AuditEntry, AuditError> {
         let stopped = || AuditError::Storage("the audit writer is not running".into());
         let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
@@ -607,6 +701,7 @@ impl Writer {
             record,
             reply,
             sync,
+            slack,
             claim: Arc::clone(&claim),
         }) {
             Ok(()) => {}
@@ -691,9 +786,10 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
         // One record that must be synced makes the whole batch commit at `FULL`: one sync
         // covers them all.
         let sync = batch.iter().any(|j| j.sync);
+        let slack: Vec<bool> = batch.iter().map(|j| j.slack).collect();
         let (records, replies): (Vec<_>, Vec<_>) =
             batch.into_iter().map(|j| (j.record, j.reply)).unzip();
-        let results = inner.append_locked(&mut conn, records, sync);
+        let results = inner.append_locked_with(&mut conn, records, sync, &slack);
         drop(conn);
         for (reply, result) in replies.into_iter().zip(results) {
             // The caller always waits for its answer; a send can only fail if it panicked.
@@ -721,21 +817,38 @@ impl Inner {
     }
 
     /// [`append_batch`](Self::append_batch) with the connection already locked.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn append_locked(
         &self,
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
         sync: bool,
     ) -> Vec<Result<AuditEntry, AuditError>> {
+        let slack = vec![false; records.len()];
+        self.append_locked_with(conn, records, sync, &slack)
+    }
+
+    /// [`append_locked`](Self::append_locked), `slack[i]` saying whether `records[i]` was
+    /// appended with [`SqliteAudit::append_with_slack`]. The batch uses the slack only when
+    /// every record in it may.
+    pub(super) fn append_locked_with(
+        &self,
+        conn: &mut Connection,
+        records: Vec<DecisionRecord>,
+        sync: bool,
+        slack: &[bool],
+    ) -> Vec<Result<AuditEntry, AuditError>> {
         let n = records.len();
-        match self.commit(conn, records, sync) {
+        let all_slack = !slack.is_empty() && slack.iter().all(|s| *s);
+        match self.commit(conn, records, sync, all_slack) {
             Ok(entries) => entries.into_iter().map(Ok).collect(),
             Err((e, _)) if n == 1 => vec![Err(e)],
             // Something in the batch failed and the transaction rolled back. Find out which
             // record it was by committing them one at a time, in the same order.
             Err((_, records)) => records
                 .into_iter()
-                .map(|r| match self.commit(conn, vec![r], sync) {
+                .zip(slack.iter().copied().chain(std::iter::repeat(false)))
+                .map(|(r, slack)| match self.commit(conn, vec![r], sync, slack) {
                     Ok(mut one) => one.pop().ok_or_else(no_entry_for_record),
                     Err((e, _)) => Err(e),
                 })
@@ -753,12 +866,13 @@ impl Inner {
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
         sync: bool,
+        slack: bool,
     ) -> Result<Vec<AuditEntry>, (AuditError, Vec<DecisionRecord>)> {
         // Without `relaxed_sync` every commit is synced already, or there is no file to sync.
         let records = if sync && self.relaxed_sync.is_some() {
             records
         } else {
-            match self.commit_tx(conn, records, false) {
+            match self.commit_tx(conn, records, false, slack) {
                 Ok(entries) => return Ok(entries),
                 Err(CommitFailure::Error(e, records)) => return Err((e, records)),
                 Err(CommitFailure::NeedsSync(records)) => records,
@@ -769,7 +883,7 @@ impl Inner {
         if let Err(e) = conn.pragma_update(None, "synchronous", SYNC_FULL) {
             return Err((e.into(), records));
         }
-        let out = self.commit_tx(conn, records, true);
+        let out = self.commit_tx(conn, records, true, slack);
         restore_sync(conn, level);
         out.map_err(|f| match f {
             CommitFailure::Error(e, records) => (e, records),
@@ -783,11 +897,20 @@ impl Inner {
     /// [`commit`](Self::commit)'s transaction. With `synced` false, a batch that would write a
     /// signed checkpoint on a relaxed connection is rolled back before anything is inserted
     /// and comes back as [`CommitFailure::NeedsSync`].
+    ///
+    /// The batch signs one checkpoint at most ([`checkpoint_owed`]), within
+    /// [`SIGNING_BUDGET`]. When that signature cannot be had the batch fails whole, unless
+    /// `slack` is set, every record in it is [`slack_eligible`], and its head is within
+    /// `checkpoint_slack(every)` entries from the first boundary past the newest checkpoint
+    /// ([`first_boundary_after`], that entry included): then it commits without the
+    /// checkpoint. Until one is signed every other batch owes it and fails, and the next batch
+    /// that can sign checkpoints its head.
     fn commit_tx(
         &self,
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
         synced: bool,
+        slack: bool,
     ) -> Result<Vec<AuditEntry>, CommitFailure> {
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
@@ -795,8 +918,19 @@ impl Inner {
             Ok(tx) => tx,
             Err(e) => return Err(CommitFailure::Error(e.into(), records)),
         };
+        let deadline = std::time::Instant::now() + SIGNING_BUDGET;
         let (mut seq, mut prev_hash) = match head_link(&tx) {
             Ok(h) => h,
+            Err(e) => return Err(CommitFailure::Error(e, records)),
+        };
+        let before = seq;
+        // The newest checkpoint, for a checkpoint missed before this batch and for the slack.
+        let checkpointing = self.checkpointing.as_ref().filter(|c| c.every > 0);
+        let last = match checkpointing
+            .map(|_| newest_checkpoint_seq(&tx))
+            .transpose()
+        {
+            Ok(last) => last.unwrap_or(0),
             Err(e) => return Err(CommitFailure::Error(e, records)),
         };
         // Serialize each record once, canonically: the same text is hashed and stored as
@@ -814,10 +948,9 @@ impl Inner {
             };
             entries.push(entry);
         }
-        let every = self.checkpointing.as_ref().map_or(0, |c| c.every).max(1);
-        let signs = self.checkpointing.as_ref().is_some_and(|c| c.every > 0)
-            && entries.iter().any(|e| e.seq.is_multiple_of(every));
-        if signs && !synced && self.relaxed_sync.is_some() {
+        let owed = checkpointing
+            .and_then(|c| checkpoint_owed(before, seq, last, c.every).map(|at| (c, at)));
+        if owed.is_some() && !synced && self.relaxed_sync.is_some() {
             // `synchronous` cannot change inside a transaction: roll back (nothing is written
             // yet) and let `commit` run the batch again at `FULL`.
             drop(tx);
@@ -829,21 +962,42 @@ impl Inner {
         let written = entries
             .iter()
             .zip(&jsons)
-            .try_for_each(|(entry, json)| {
-                insert_entry(&tx, entry, json)?;
-                if let Some(c) = self.checkpointing.as_ref().filter(|c| c.every > 0) {
-                    if entry.seq.is_multiple_of(c.every) {
-                        let cp = Checkpoint::sign(
-                            &c.signer(),
-                            entry.seq,
-                            &entry.entry_hash,
-                            entry.record.at,
-                        )?;
+            .try_for_each(|(entry, json)| insert_entry(&tx, entry, json))
+            .and_then(|()| {
+                let Some((c, at)) = owed else {
+                    return Ok(());
+                };
+                let Some(entry) = entries.iter().find(|e| e.seq == at) else {
+                    return Err(AuditError::Storage(
+                        "the checkpoint owed is not in the batch".into(),
+                    ));
+                };
+                let signer = c.signer().within(deadline);
+                match Checkpoint::sign(&signer, entry.seq, &entry.entry_hash, entry.record.at) {
+                    Ok(cp) => {
                         insert_checkpoint(&tx, &cp)?;
                         created.push(cp);
+                        Ok(())
                     }
+                    Err(AuditError::Signer(e))
+                        if slack
+                            && entries.iter().all(|e| slack_eligible(&e.record))
+                            && seq
+                                < first_boundary_after(last, c.every)
+                                    + checkpoint_slack(c.every) =>
+                    {
+                        // The audit crate has no logging of its own (no `tracing` or `log`):
+                        // this goes to stderr like its other notices.
+                        eprintln!(
+                            "attenuo-audit: checkpoint at seq {at} not signed ({e}); seq {}..={seq} \
+                             written in the checkpoint slack (up to seq {} at most)",
+                            before + 1,
+                            first_boundary_after(last, c.every) + checkpoint_slack(c.every) - 1,
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok::<(), AuditError>(())
             })
             .and_then(|()| {
                 #[cfg(test)]
@@ -1416,7 +1570,10 @@ impl SqliteAudit {
                     detail: "a stored checkpoint disagrees with the log at its seq".into(),
                 });
             }
-            let cp = Checkpoint::sign(&c.signer(), seq, &hash, now)?;
+            let signer = c
+                .signer()
+                .within(std::time::Instant::now() + SIGNING_BUDGET);
+            let cp = Checkpoint::sign(&signer, seq, &hash, now)?;
             insert_checkpoint(&tx, &cp)?;
             #[cfg(test)]
             self.inner.probe_commit(&tx, format!("checkpoint {seq}"));
@@ -1950,7 +2107,12 @@ impl SqliteAudit {
 
 impl SqliteAudit {
     /// [`AuditSink::append`] and [`AuditSink::append_synced`].
-    fn append_with(&self, record: DecisionRecord, sync: bool) -> Result<AuditEntry, AuditError> {
+    fn append_with(
+        &self,
+        record: DecisionRecord,
+        sync: bool,
+        slack: bool,
+    ) -> Result<AuditEntry, AuditError> {
         let activity = &self.inner.activity;
         // Nothing queued for the writer and the connection free: commit on this thread and
         // skip the hand-off. Anything else (a batch in progress, appends waiting, a reader
@@ -1958,7 +2120,9 @@ impl SqliteAudit {
         if activity.pending.load(Ordering::Acquire) == 0 {
             match self.inner.conn.try_lock() {
                 Ok(mut conn) => {
-                    let mut out = self.inner.append_locked(&mut conn, vec![record], sync);
+                    let mut out =
+                        self.inner
+                            .append_locked_with(&mut conn, vec![record], sync, &[slack]);
                     return out.pop().unwrap_or_else(|| Err(no_entry_for_record()));
                 }
                 Err(TryLockError::Poisoned(_)) => return Err(AuditError::Poisoned),
@@ -1969,22 +2133,39 @@ impl SqliteAudit {
         let result = self
             .writer
             .get_or_init(|| Writer::start(Arc::clone(&self.inner)))
-            .append(&self.inner, record, sync);
+            .append(&self.inner, record, sync, slack);
         activity.pending.fetch_sub(1, Ordering::AcqRel);
         result
+    }
+
+    /// [`AuditSink::append_synced`] of the record of a defensive or recovery action that has
+    /// already taken effect (an operator's lease revocation, keys reload, or a reload that only
+    /// removes or narrows entries, [`slack_eligible`]). When the log is at a checkpoint that
+    /// cannot be signed (the external signer is down), up to `checkpoint_slack(every)` such
+    /// records are written anyway from the missed boundary on, without the checkpoint; the
+    /// next batch that can sign checkpoints the head. Any other record, and any record past the
+    /// slack, fails as with [`AuditSink::append`]. Only the server's admin routes of those
+    /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
+    /// slack.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditSink::append_synced`].
+    pub fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.append_with(record, true, true)
     }
 }
 
 impl AuditSink for SqliteAudit {
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, false)
+        self.append_with(record, false, false)
     }
 
     /// The record's batch commits with `synchronous=FULL` (at `durability = "full"` every
     /// batch does). Under load, the records appended meanwhile share that commit and its
     /// `fsync`, as at `full` (group commit).
     fn append_synced(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, true)
+        self.append_with(record, true, false)
     }
 
     fn sync_file(&self) -> Option<&Path> {

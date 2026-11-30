@@ -886,6 +886,9 @@ impl SqliteAudit {
         let now = limits.now;
         let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // One budget for the up to three signatures below (ADR-0035): a slow external
+            // signer fails the prune rather than hold the write lock a revocation waits for.
+            let signer = signer.within(std::time::Instant::now() + super::log::SIGNING_BUDGET);
             // A repeat of a request that succeeded.
             if let Some(existing) = anchor_at(&tx, through)? {
                 let a = &existing.anchor;

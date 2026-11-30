@@ -504,8 +504,11 @@ pub async fn user_get(
             return Err(unknown_approval(&id));
         }
         // A delegation token: never `same_call_waiting`, so a hop learns nothing of
-        // approvals other holders asked for.
-        return Ok(Json(approval_body(&state, &a, now)));
+        // approvals other holders asked for. On the blocking pool: signing the approval token
+        // may wait for an external signer (ADR-0035).
+        return Ok(Json(
+            state.blocking(move |s| approval_body(s, &a, now)).await,
+        ));
     }
     verify_user(&state, &a, &token, now).await?;
     Ok(Json(user_body(&state, a, now).await?))

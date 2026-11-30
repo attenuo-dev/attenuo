@@ -13,6 +13,11 @@
 //! A request takes one snapshot and uses it throughout: it signs and re-reads a token with the
 //! same keys.
 //!
+//! With `[issuer.vault]` (ADR-0035) the signing key is held by Vault: a reload connects again,
+//! reads the key's versions (the latest, unless `key_version` pins one), checks that it signs,
+//! and puts it in force the same way. Every version Vault lists stays a verifying key, so a
+//! rotation in Vault followed by a reload keeps the tokens of the earlier versions verifying.
+//!
 //! Two uses of the startup private key do not follow, until a restart: the key of the DPoP
 //! nonces (`[token] dpop_nonce`) and of the subject digests (`[telemetry]`,
 //! `[logging] redact_subjects`). Neither is published or checked by anyone else; re-keying
@@ -45,15 +50,17 @@ pub struct IssuerKeys {
     paths: KeyPaths,
 }
 
-/// The key files of an [`IssuerKeys`], as the configuration named them (after environment
+/// The key sources of an [`IssuerKeys`], as the configuration named them (after environment
 /// overrides): what an agents reload compares the file with, to tell that the keys there are
 /// not the keys in force.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyPaths {
-    /// `[issuer] private_key_pem_path` (none for an ephemeral key).
+    /// `[issuer] private_key_pem_path` (none for an ephemeral key or an external signer).
     pub signing: Option<PathBuf>,
     /// `[issuer] previous_key_paths`.
     pub previous: Vec<PathBuf>,
+    /// `[issuer.vault]`, when Vault holds the signing key (ADR-0035).
+    pub vault: Option<crate::config::VaultSignerSection>,
 }
 
 impl KeyPaths {
@@ -62,6 +69,7 @@ impl KeyPaths {
         Self {
             signing: config.private_key_pem_path.clone(),
             previous: config.previous_key_paths.clone(),
+            vault: config.vault.clone(),
         }
     }
 }
@@ -411,15 +419,37 @@ pub async fn read_key_files(
     previous: &[PathBuf],
 ) -> Result<Issuer, KeyFileError> {
     let pem = read_key_file(signing).await?;
-    let mut issuer = signing_key(config, signing, &pem)?;
-    let mut seen: Vec<(String, &Path)> = vec![(issuer.key_id(), signing)];
+    let issuer = signing_key(config, signing, &pem)?;
+    let seen = vec![(issuer.key_id(), signing.to_path_buf())];
+    trust_key_files(issuer, seen, previous).await
+}
+
+/// Add the retired keys at `previous` to `issuer`, whose key an external signer holds (a keys
+/// reload with `[issuer.vault]`): as [`read_key_files`], a key in two of the files is refused.
+/// A file that holds one of the signer's own versions adds nothing.
+///
+/// # Errors
+///
+/// As [`read_key_files`].
+pub async fn read_previous_key_files(
+    issuer: Issuer,
+    previous: &[PathBuf],
+) -> Result<Issuer, KeyFileError> {
+    trust_key_files(issuer, Vec::new(), previous).await
+}
+
+async fn trust_key_files(
+    mut issuer: Issuer,
+    mut seen: Vec<(String, PathBuf)>,
+    previous: &[PathBuf],
+) -> Result<Issuer, KeyFileError> {
     for path in previous {
         let pem = read_key_file(path).await?;
         let kid = previous_key_id(path, &pem)?;
         if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kid) {
             return Err(KeyFileError::Duplicate {
                 kid,
-                first: first.to_path_buf(),
+                first: first.clone(),
                 second: path.clone(),
             });
         }
@@ -431,7 +461,7 @@ pub async fn read_key_files(
                 why: invalid_why(&pem, false),
                 cause: Some(e.to_string()),
             })?;
-        seen.push((kid, path));
+        seen.push((kid, path.clone()));
     }
     Ok(issuer)
 }

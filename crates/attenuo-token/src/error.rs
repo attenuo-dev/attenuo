@@ -86,6 +86,10 @@ pub enum TokenError {
     /// A key could not be generated, parsed, or used.
     #[error("key error: {0}")]
     Key(String),
+    /// The issuer's key is held by an external signer ([`crate::ExternalSigner`]) and it gave
+    /// no usable signature: nothing was signed (ADR-0035).
+    #[error("{0}")]
+    Signer(#[from] crate::signer::SignerError),
 }
 
 impl From<jsonwebtoken::errors::Error> for TokenError {

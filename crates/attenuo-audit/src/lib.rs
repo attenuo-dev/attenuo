@@ -76,6 +76,9 @@ pub use shipped::{
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 pub use sqlite::{
+    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+};
+pub use sqlite::{
     backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
     CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, AFTER_VACUUM_STEPS,
     BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,

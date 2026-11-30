@@ -335,7 +335,7 @@ export async function verifyExport(
   source: ExportSource,
   opts: VerifyExportOptions,
 ): Promise<ExportReport> {
-  const keys = loadKeys(opts.checkpointPublicKeys);
+  const keys = await loadKeys(opts.checkpointPublicKeys);
   return verifyParsed(parse(await readText(source)), keys, opts.allowUnsignedTail === true);
 }
 
@@ -368,7 +368,7 @@ export async function verifyExports(
   }
   const list = [...sources];
   if (list.length === 0) throw new ExportError("verifyExports needs at least one export");
-  const keys = loadKeys(opts.checkpointPublicKeys);
+  const keys = await loadKeys(opts.checkpointPublicKeys);
   const parsed: Parsed[] = [];
   for (const src of list) parsed.push(parse(await readText(src)));
   const files: ExportReport[] = [];
@@ -762,7 +762,7 @@ export async function crossCheck(
   shippedSource: ExportSource,
   opts: Pick<VerifyExportOptions, "checkpointPublicKeys">,
 ): Promise<CrossCheckReport> {
-  const keys = loadKeys(opts.checkpointPublicKeys);
+  const keys = await loadKeys(opts.checkpointPublicKeys);
   const { header, entries, checkpoints } = parse(await readText(exportSource));
   const shippedText = await readText(shippedSource);
   const shipped = await shippedLines(shippedText);
@@ -1200,17 +1200,80 @@ function rawKey(kid: string, v: unknown): Uint8Array {
   if (raw === undefined || raw.length !== 32) {
     throw new ExportError(`key \`${kid}\`: an Ed25519 public key is 32 bytes (raw, or base64url)`);
   }
+  // Under a key of small order some signatures verify for every message.
+  if (isWeakEd25519Key(raw)) {
+    throw new ExportError(
+      `key \`${kid}\`: a point of small order or not canonically encoded, refused`,
+    );
+  }
   return raw;
 }
 
-function loadKeys(src: VerifyExportOptions["checkpointPublicKeys"]): Map<string, Uint8Array> {
+/** The DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows it. */
+const SPKI_ED25519 = Uint8Array.from([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+/**
+ * The y coordinates (sign bit cleared) of the Ed25519 points of small order that are
+ * canonically encoded, in hex.
+ */
+const SMALL_ORDER_Y = new Set([
+  "00".repeat(32),
+  "01" + "00".repeat(31),
+  "ec" + "ff".repeat(30) + "7f",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+]);
+
+/**
+ * The server's `kid` of a raw 32-byte Ed25519 public key: the base64url (no padding) of the
+ * first 16 bytes of the SHA-256 of its SubjectPublicKeyInfo DER.
+ * @internal
+ */
+export async function keyId(raw: Uint8Array): Promise<string> {
+  const spki = new Uint8Array(SPKI_ED25519.length + raw.length);
+  spki.set(SPKI_ED25519);
+  spki.set(raw, SPKI_ED25519.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", spki)).slice(0, 16);
+  let binary = "";
+  for (const b of digest) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * Whether `raw` is an Ed25519 public key no honest signer has: a point of small order (either
+ * sign bit), or a y coordinate that is not reduced (y at least 2^255 - 19). Under such a key
+ * some signatures verify for every message, so a verifier refuses it.
+ * @internal
+ */
+export function isWeakEd25519Key(raw: Uint8Array): boolean {
+  const y = Uint8Array.from(raw);
+  y[31] = y[31]! & 0x7f;
+  const notReduced = y[31] === 0x7f && y.subarray(1, 31).every((b) => b === 0xff) && y[0]! >= 0xed;
+  const hex = Array.from(y, (b) => b.toString(16).padStart(2, "0")).join("");
+  return notReduced || SMALL_ORDER_Y.has(hex);
+}
+
+async function loadKeys(
+  src: VerifyExportOptions["checkpointPublicKeys"],
+): Promise<Map<string, Uint8Array>> {
   const keys = new Map<string, Uint8Array>();
   const list = (src as { keys?: unknown }).keys;
   if (Array.isArray(list)) {
     for (const k of list) {
       if (!isObj(k) || k.kty !== "OKP" || k.crv !== "Ed25519") continue;
       if (typeof k.kid === "string" && typeof k.x === "string") {
-        keys.set(k.kid, rawKey(k.kid, k.x));
+        const raw = rawKey(k.kid, k.x);
+        // The server's kid is a digest of the key, so a kid that names another key is a JWKS
+        // that was edited, or is not the server's.
+        const own = await keyId(raw);
+        if (k.kid !== own) {
+          throw new ExportError(
+            `key \`${k.kid}\`: the kid is not the one of its \`x\` (\`${own}\`)`,
+          );
+        }
+        keys.set(k.kid, raw);
       }
     }
     return keys;
