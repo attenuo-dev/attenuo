@@ -29,6 +29,8 @@ mod connection;
 mod export_cursor;
 mod fence;
 pub mod filesystem;
+#[cfg(test)]
+mod golden_tests;
 mod leases;
 mod liveness;
 mod log;
