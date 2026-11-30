@@ -184,6 +184,8 @@ What it does not protect:
 
 - A compromised attenuo host, or anyone who holds the Vault token, can ask Vault to sign anything while the token works: mint tokens for any user, sign approval tokens, sign checkpoints over a rewritten log. The protection is that this stops when the token is revoked and that each signature is in Vault's log, not that it cannot happen. Tokens minted meanwhile stay valid until they expire unless their leases are revoked.
 - The Vault token (in the file or variable, and in memory), the DPoP nonce key and the subject digest key (in memory) are still on the host.
+- The Vault token is copied into a new header value for each request to Vault, and that copy is not zeroised when it is dropped, so it can stay in freed memory for a while.
+- The DPoP nonce key is made with the signing version the replica started on, so during a rotation two replicas restarted on different versions have different nonce keys, and a nonce one of them issued is refused by the other until both run the same version.
 - The public keys come from Vault at start and at each reload, held to `expected_kids`. Whoever can rotate, replace, import or restore the Transit key in Vault can make Vault answer with a key of their choosing, and that stops attenuo from signing, but the key is not trusted until the operator pins its `kid`. The pin is only as good as the operator's check of the `kid`.
 - Vault becomes part of the trusted base and of availability: Vault down means no new tokens, and decisions refused once the log reaches a checkpoint boundary.
 
