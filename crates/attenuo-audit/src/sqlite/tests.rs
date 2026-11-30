@@ -2118,3 +2118,59 @@ fn the_signing_budget_and_the_slack_are_bounded() {
     assert_eq!(super::log::checkpoint_slack(64), 64);
     assert_eq!(super::log::checkpoint_slack(1000), 64);
 }
+
+/// `audit backup` of a log with an external signer that went down: records written in the
+/// checkpoint slack past a missed boundary, a checkpoint of the head at a seq that is not a
+/// multiple of `checkpoint_every` once the signer is back, and a timer checkpoint between
+/// multiples. The copy holds the same entries and checkpoints, and verifies against the key.
+#[test]
+fn a_backup_keeps_slack_records_and_checkpoints_between_multiples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let (switch, external) = switched_issuer();
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(external.detached_signer(), 4);
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    switch.set(SwitchMode::Down);
+    assert!(matches!(log.append(record(3)), Err(AuditError::Signer(_))));
+    for i in 3..6 {
+        log.append_with_slack(revocation(i)).unwrap();
+    }
+    assert_eq!(log.len().unwrap(), 6);
+    assert!(log.last_checkpoint().unwrap().is_none());
+    switch.set(SwitchMode::Good);
+    log.append(record(6)).unwrap();
+    log.append(record(7)).unwrap();
+    log.append(record(8)).unwrap();
+    log.checkpoint_signed(datetime!(2026-11-30 12:00 UTC))
+        .unwrap();
+    log.append(record(9)).unwrap();
+
+    let source = log.checkpoints_between(0, 100).unwrap();
+    assert!(
+        source.iter().any(|c| c.seq % 4 != 0),
+        "a checkpoint between multiples: {:?}",
+        source.iter().map(|c| c.seq).collect::<Vec<_>>()
+    );
+
+    let out = dir.path().join("copy.sqlite");
+    let report = crate::sqlite::backup(&path, &out).unwrap();
+    assert!(report.state.chain.ok, "{:?}", report.state.chain);
+    let newest = source.last().unwrap();
+    assert_eq!(
+        report.newest_checkpoint,
+        Some((newest.seq, newest.head_hash.clone()))
+    );
+
+    let copy = SqliteAudit::open(&out).unwrap();
+    assert_eq!(copy.len().unwrap(), log.len().unwrap());
+    assert_eq!(copy.checkpoints_between(0, 100).unwrap(), source);
+    assert!(
+        copy.verify_chain_signed(&checkpoint_keys(&[&external]))
+            .unwrap()
+            .ok
+    );
+}
