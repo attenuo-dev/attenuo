@@ -292,9 +292,7 @@ pub(crate) fn store_checkpoint<T: ChainTx + ?Sized>(
         Some(stored) if stored.head_hash == cp.head_hash => Ok((stored, false)),
         Some(_) => Err(AuditError::Corrupt {
             seq: cp.seq,
-            detail: "a stored checkpoint names another head hash than the one signed for its \
-                     seq"
-            .into(),
+            detail: fault::STORED_CONFLICT.into(),
         }),
         // `INSERT OR IGNORE` ignores more than a taken key; nothing stored is a failure.
         None => Err(AuditError::Storage(format!(
@@ -352,11 +350,13 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         Ok(h) => h,
         Err(e) => return Err((e, records)),
     };
-    let every = every.filter(|e| *e > 0);
+    // Read whenever checkpoints are kept (`every = 0` too): `head - last` is the unsigned
+    // tail the store reports, which a head checkpoint of the timer shortens as well.
     let last = match every.map(|_| tx.newest_checkpoint_seq()).transpose() {
         Ok(last) => last.unwrap_or(0),
         Err(e) => return Err((e, records)),
     };
+    let every = every.filter(|e| *e > 0);
     // How many records fit: entry `s` is taken while `s - last < limit`.
     let take = match every {
         None => records.len(),
@@ -445,6 +445,9 @@ pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), Appen
 ///   through up to [`slack_tail_limit`]; every record that does not fit fails with the wait's
 ///   error. One record already tried with its own flag is not tried again. `wait` is not
 ///   called again after it failed.
+/// - A record tried alone that still does not fit after a wait that answered (other appends
+///   took the slots the checkpoint freed) waits and is tried again, until `wait` fails: a
+///   race for the slot is never an error of its own.
 /// - When a transaction fails (a bad record, a store fault), its records are committed again
 ///   one transaction each, in the same order, so one record that cannot be written fails only
 ///   its own append. A batch of one is not retried.
@@ -550,16 +553,12 @@ fn copy_error(e: &AuditError) -> AuditError {
     }
 }
 
-/// The signer answered, and a record of one still does not fit under the bound.
-fn still_at_bound() -> AuditError {
-    AuditError::Storage(
-        "the audit log is at its bound of unsigned entries although the signer answered".into(),
-    )
-}
-
 /// Commit `records` one transaction each, in order, each with its own slack flag (`flag(from
 /// + i)` for `records[i]`). A record refused at the bound waits for the signer ([`WaitGate`])
-/// and is tried once more; it fails with the wait's error, or with [`still_at_bound`].
+/// and is tried again, for as long as the wait answers: other appends can take the slot each
+/// checkpoint frees before it (at `checkpoint_every = 1`, under load), and that is no fault.
+/// The wait itself fails once the batch's deadline has passed (the store's wait returns the
+/// signer's timeout then, a 503 to retry), so this ends.
 fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
     records: Vec<DecisionRecord>,
     from: usize,
@@ -570,17 +569,12 @@ fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
 ) {
     for (i, r) in records.into_iter().enumerate() {
         let mut record = r;
-        let mut waited = false;
         out.push(loop {
             match commit(vec![record], flag(from + i)) {
                 Ok((mut one, mut rest)) => match (one.pop(), rest.pop()) {
                     (Some(entry), _) => break Ok(entry),
-                    (None, Some(_)) if waited => break Err(still_at_bound()),
                     (None, Some(back)) => match gate.wait() {
-                        Ok(()) => {
-                            waited = true;
-                            record = back;
-                        }
+                        Ok(()) => record = back,
                         Err(e) => break Err(e),
                     },
                     (None, None) => break Err(no_entry_for_record()),
@@ -631,9 +625,8 @@ pub(crate) struct Target {
 ///
 /// Every entry it would sign is checked first ([`checked_entry`]): its hash recomputes from
 /// its seq, `prev_hash` and record, and its `prev_hash` is the entry before it (or what stands
-/// for that entry once it is pruned). When this process committed that seq itself,
-/// `committed` holds the `(seq, entry_hash)` the commit wrote, and the row must still hold it.
-/// So a row edited between its commit and its signature is never signed.
+/// for that entry once it is pruned). That a row is still the one this process committed
+/// there is the SQLite signer's own check, made before this in the same transaction.
 ///
 /// A boundary checkpoint signs `(seq, entry_hash, at)` of a committed entry, `at` being that
 /// entry's own time, so it is the same bytes a signature inside the append's transaction made.
@@ -641,25 +634,26 @@ pub(crate) struct Target {
 /// # Errors
 ///
 /// [`AuditError::Corrupt`] when an entry it would sign is missing, does not hold together,
-/// is not what this process committed there, or names another hash than the anchor, or a
-/// stored checkpoint at the head disagrees with the log; a store fault.
+/// or names another hash than the anchor, or a stored checkpoint at the head disagrees with
+/// the log; its `detail` is one of the fixed texts of [`fault`], never the row's content. A
+/// store fault, or a row that does not decode ([`AuditError::Corrupt`] with the decoder's
+/// own detail).
 pub(crate) fn owed_in<T: PruneTx + ?Sized>(
     tx: &mut T,
     every: u64,
     observed: Option<u64>,
     head_request: Option<OffsetDateTime>,
-    committed: &[(u64, String)],
 ) -> Result<(u64, Vec<Target>), AuditError> {
     let (head, head_hash) = tx.head_link()?;
     let mut last = tx.newest_checkpoint_seq()?;
     let mut targets = Vec::new();
     if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
         let p = a.anchor.prune_seq;
-        let entry = checked_entry(tx, p, committed)?;
+        let entry = checked_entry(tx, p)?;
         if entry.entry_hash != a.anchor.prune_entry_hash {
             return Err(AuditError::Corrupt {
                 seq: p,
-                detail: "the newest anchor names another hash than its prune record's".into(),
+                detail: fault::ANCHOR.into(),
             });
         }
         targets.push(Target {
@@ -678,7 +672,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
             } else {
                 head
             };
-            let entry = checked_entry(tx, seq, committed)?;
+            let entry = checked_entry(tx, seq)?;
             targets.push(Target {
                 seq,
                 head_hash: entry.entry_hash,
@@ -696,7 +690,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
                 Some(_) => {
                     return Err(AuditError::Corrupt {
                         seq: head,
-                        detail: "a stored checkpoint disagrees with the log at its seq".into(),
+                        detail: fault::CONFLICT.into(),
                     })
                 }
                 None => {
@@ -704,7 +698,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
                     let head_hash = if head == 0 {
                         head_hash
                     } else {
-                        checked_entry(tx, head, committed)?.entry_hash
+                        checked_entry(tx, head)?.entry_hash
                     };
                     targets.push(Target {
                         seq: head,
@@ -726,8 +720,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
 ///   record whose canonical JSON is the stored one, so this is the hash of the stored text);
 /// - its `prev_hash` is the `entry_hash` of the entry at `seq - 1`; when that entry is gone
 ///   (pruned), the head hash of the checkpoint at `seq - 1`, which a prune keeps; for seq 1,
-///   [`GENESIS_HASH`](crate::log::GENESIS_HASH);
-/// - when `committed` holds `seq`, the hash this process committed there.
+///   [`GENESIS_HASH`](crate::log::GENESIS_HASH).
 ///
 /// It checks the one link into `seq`, not the run from the newest checkpoint up to it: what a
 /// signature attests is the file as it stands from there (see the threat model).
@@ -738,27 +731,14 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
 pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
     tx: &mut T,
     seq: u64,
-    committed: &[(u64, String)],
 ) -> Result<AuditEntry, AuditError> {
     let corrupt = |detail: &str| AuditError::Corrupt {
         seq,
         detail: detail.into(),
     };
-    let entry = tx
-        .entry(seq)?
-        .ok_or_else(|| corrupt("the entry a checkpoint is owed at is missing"))?;
+    let entry = tx.entry(seq)?.ok_or_else(|| corrupt(fault::MISSING))?;
     if !entry.hash_matches() {
-        return Err(corrupt(
-            "the entry a checkpoint is owed at does not hash to its entry_hash",
-        ));
-    }
-    if committed
-        .iter()
-        .any(|(s, h)| *s == seq && *h != entry.entry_hash)
-    {
-        return Err(corrupt(
-            "the entry a checkpoint is owed at is not the one this process committed there",
-        ));
+        return Err(corrupt(fault::HASH));
     }
     let before = if seq <= 1 {
         Some(crate::log::GENESIS_HASH.to_string())
@@ -772,12 +752,46 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
     };
     match before {
         Some(h) if h == entry.prev_hash => Ok(entry),
-        Some(_) => Err(corrupt(
-            "the entry a checkpoint is owed at does not link to the entry before it",
-        )),
-        None => Err(corrupt(
-            "the entry before the one a checkpoint is owed at is missing",
-        )),
+        Some(_) => Err(corrupt(fault::LINK)),
+        None => Err(corrupt(fault::PREDECESSOR_MISSING)),
+    }
+}
+
+/// The fixed texts of the faults [`owed_in`] finds (the `detail` of its
+/// [`AuditError::Corrupt`]): what is wrong, never what the row holds, so that they can be
+/// logged and returned as they are.
+pub(crate) mod fault {
+    pub(crate) const MISSING: &str = "the entry a checkpoint is owed at is missing";
+    pub(crate) const HASH: &str =
+        "the entry a checkpoint is owed at does not hash to its entry_hash";
+    pub(crate) const LINK: &str =
+        "the entry a checkpoint is owed at does not link to the entry before it";
+    pub(crate) const PREDECESSOR_MISSING: &str =
+        "the entry before the one a checkpoint is owed at is missing";
+    pub(crate) const ANCHOR: &str = "the newest anchor names another hash than its prune record's";
+    pub(crate) const CONFLICT: &str = "a stored checkpoint disagrees with the log at its seq";
+    pub(crate) const STORED_CONFLICT: &str =
+        "a stored checkpoint names another head hash than the one signed for its seq";
+    pub(crate) const CHANGED: &str =
+        "the entry changed between the read the checkpoint was signed from and its insert";
+    /// Any other fault: the row does not decode (its own detail can quote the record).
+    pub(crate) const UNDECODABLE: &str = "the row does not decode";
+
+    /// `detail` when it is one of the texts above, [`UNDECODABLE`] otherwise.
+    pub(crate) fn class(detail: &str) -> &'static str {
+        [
+            MISSING,
+            HASH,
+            LINK,
+            PREDECESSOR_MISSING,
+            ANCHOR,
+            CONFLICT,
+            STORED_CONFLICT,
+            CHANGED,
+        ]
+        .into_iter()
+        .find(|c| *c == detail)
+        .unwrap_or(UNDECODABLE)
     }
 }
 
@@ -835,9 +849,7 @@ pub(crate) fn store_signed<T: CheckpointTx + ?Sized>(
     if !names_it {
         return Err(AuditError::Corrupt {
             seq: cp.seq,
-            detail: "the entry changed between the read the checkpoint was signed from and its \
-                     insert"
-                .into(),
+            detail: fault::CHANGED.into(),
         });
     }
     store_checkpoint(tx, cp)

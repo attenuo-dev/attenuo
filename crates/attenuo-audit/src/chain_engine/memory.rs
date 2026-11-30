@@ -176,6 +176,7 @@ impl MemoryChain {
             self.observed = self.head_link().ok().map(|(seq, _)| seq);
         }
         let chain = std::cell::RefCell::new(self);
+        let by = std::time::Instant::now() + super::SIGNING_BUDGET;
         append_batch(
             records,
             slack,
@@ -189,7 +190,18 @@ impl MemoryChain {
                 }
                 Ok((appended.entries, appended.rest))
             },
-            || chain.borrow_mut().sign_pass(every, signer, None),
+            || {
+                // As the store's wait: within one budget for the whole batch, so that a record
+                // tried again after each pass cannot be tried for ever.
+                if std::time::Instant::now() >= by {
+                    return Err(AuditError::Signer(attenuo_token::SignerError::new(
+                        "key file",
+                        attenuo_token::SignerErrorKind::Timeout,
+                        "no checkpoint was signed within the signing budget",
+                    )));
+                }
+                chain.borrow_mut().sign_pass(every, signer, None)
+            },
         )
     }
 
@@ -203,7 +215,7 @@ impl MemoryChain {
         head_request: Option<time::OffsetDateTime>,
     ) -> Result<(), AuditError> {
         let observed = self.observed;
-        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request, &[])?;
+        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request)?;
         let mut signed = Vec::new();
         let mut failed = None;
         for t in &targets {

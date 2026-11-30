@@ -327,7 +327,12 @@ pub async fn reload_keys(
         // snapshot it took.
         let signer = new.issuer.detached_signer();
         state.keys.swap(new);
-        if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+        // On a blocking thread: the swap waits for a checkpoint or prune transaction that
+        // holds the key now (a short one, but a disk write).
+        let swapped_in = state
+            .blocking(move |s| s.audit.set_checkpoint_signer(signer))
+            .await;
+        if let Err(e) = swapped_in {
             // Not expected: the server always signs checkpoints.
             tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
         }

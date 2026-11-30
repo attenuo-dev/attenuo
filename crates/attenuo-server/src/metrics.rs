@@ -816,8 +816,9 @@ impl Metrics {
     }
 
     /// Read the checkpoint signer's state through `source` at every render
-    /// (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`). Set once; later calls are
-    /// ignored. Until it is set, or when `source` returns `None`, the series read zero.
+    /// (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`, the latch and the refused
+    /// rows). Set once; later calls are ignored. Until it is set, or when `source` returns
+    /// `None`, the series read zero.
     pub fn set_signer_source(
         &self,
         source: impl Fn() -> Option<SignerStats> + Send + Sync + 'static,
@@ -1141,14 +1142,39 @@ impl Metrics {
         header_lines(
             &mut out,
             "audit_checkpoint_signer_failing",
-            "1 while the audit checkpoint signer's last attempt failed: no checkpoint is signed \
-             until it answers again.",
+            "1 while no audit checkpoint is signed: the signer's last attempt failed, its \
+             thread did not start, or it is latched (audit_checkpoint_signer_latched).",
             "gauge",
         );
         let _ = writeln!(
             out,
             "{PREFIX}_audit_checkpoint_signer_failing {}",
             u8::from(signer.failing)
+        );
+        header_lines(
+            &mut out,
+            "audit_checkpoint_signer_latched",
+            "1 once the audit checkpoint signer found a row this process committed changed \
+             before its checkpoint was signed: it signs nothing more until a restart.",
+            "gauge",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_checkpoint_signer_latched {}",
+            u8::from(signer.latched_at.is_some())
+        );
+        header_lines(
+            &mut out,
+            "audit_checkpoint_refused_rows_total",
+            "Audit rows the checkpoint signer refused to sign: a row that does not decode, \
+             hash or link where a checkpoint is owed, or one this process committed and found \
+             changed. Each row counts once.",
+            "counter",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_checkpoint_refused_rows_total {}",
+            signer.refused_rows
         );
         simple_counter(
             &mut out,
@@ -2387,8 +2413,9 @@ mod tests {
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"timeout\"} 7\n"));
     }
 
-    /// `audit_unsigned_tail` and `audit_checkpoint_signer_failing` read zero until the store
-    /// reports, then its state.
+    /// `audit_unsigned_tail`, `audit_checkpoint_signer_failing`,
+    /// `audit_checkpoint_signer_latched` and `audit_checkpoint_refused_rows_total` read zero
+    /// until the store reports, then its state.
     #[test]
     fn renders_the_checkpoint_signer_state() {
         let m = Metrics::new();
@@ -2396,11 +2423,15 @@ mod tests {
         check_text_format(&text).unwrap();
         assert!(text.contains("attenuo_audit_unsigned_tail 0\n"));
         assert!(text.contains("attenuo_audit_checkpoint_signer_failing 0\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_latched 0\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_refused_rows_total 0\n"));
         m.set_signer_source(|| {
             Some(SignerStats {
                 unsigned_tail: 1063,
                 failing: true,
                 failed_passes: 4,
+                refused_rows: 2,
+                latched_at: Some(1000),
             })
         });
         let text = m.render();
@@ -2408,6 +2439,10 @@ mod tests {
         assert!(text.contains("# TYPE attenuo_audit_unsigned_tail gauge\n"));
         assert!(text.contains("attenuo_audit_unsigned_tail 1063\n"));
         assert!(text.contains("attenuo_audit_checkpoint_signer_failing 1\n"));
+        assert!(text.contains("# TYPE attenuo_audit_checkpoint_signer_latched gauge\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_latched 1\n"));
+        assert!(text.contains("# TYPE attenuo_audit_checkpoint_refused_rows_total counter\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_refused_rows_total 2\n"));
     }
 
     #[test]

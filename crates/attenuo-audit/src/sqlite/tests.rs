@@ -1811,7 +1811,7 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
                 .unwrap());
         }
         let observed = (observed != u64::MAX).then_some(observed);
-        let (h, targets) = owed_in(&mut chain, every, observed, None, &[]).unwrap();
+        let (h, targets) = owed_in(&mut chain, every, observed, None).unwrap();
         assert_eq!(h, head);
         assert!(targets.len() <= 1);
         assert_eq!(

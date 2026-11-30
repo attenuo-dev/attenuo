@@ -679,6 +679,14 @@ impl SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        // A signer that found a row of this process changed signs nothing more, and neither
+        // does a prune: its checkpoints would sign over that row.
+        if let Some(seq) = self.inner.signer.latched() {
+            return Err(AuditError::Corrupt {
+                seq,
+                detail: super::signer::HANDED_OFF_CHANGED.into(),
+            });
+        }
         let mut conn = self.inner.conn.lock()?;
         // 1. The guards and what is signed, in a read transaction (it writes nothing).
         let start = {
@@ -729,7 +737,13 @@ impl SqliteAudit {
             // A repeat only read: it rolls back.
             if pruned.wrote() {
                 #[cfg(test)]
-                self.inner.probe_commit(&tx, format!("prune {through}"));
+                {
+                    self.inner.probe_commit(&tx, format!("prune {through}"));
+                    let hook = self.inner.store_hook.lock().ok().and_then(|mut h| h.take());
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 tx.commit()?;
             }
             Ok::<_, AuditError>(pruned)
@@ -739,17 +753,16 @@ impl SqliteAudit {
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
             // The prune record is the head, one past the "before" checkpoint.
             self.inner.note_tail(1);
-        }
-        drop(conn);
-        let pruned = done?;
-        if pruned.created.is_some() {
             // The signer signs the prune record only while the row holds what this commit
-            // wrote.
+            // wrote. Handed over under the connection's lock, as a commit does, so that no
+            // pass reads the rows between this commit and the hand-off.
             self.inner.signer.hand_off(
                 (prepared.entry.seq, prepared.entry.entry_hash.clone()),
                 None,
             );
         }
+        drop(conn);
+        let pruned = done?;
         // After the synced commit, outside the gate: the sink only queues.
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {

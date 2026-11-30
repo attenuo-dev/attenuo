@@ -352,10 +352,19 @@ pub struct SignerStats {
     /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
     /// cannot sign.
     pub unsigned_tail: u64,
-    /// The signer's last pass failed: no checkpoint is signed until it answers again.
+    /// No checkpoint is signed now: the signer's last pass failed (it is tried again every
+    /// second), its thread did not start, or it is latched (`latched_at`).
     pub failing: bool,
     /// Passes that failed since the store opened, panics included.
     pub failed_passes: u64,
+    /// Audit rows the signer refused to sign since the store opened: a row that does not
+    /// decode, hash or link where a checkpoint is owed, or one this process committed and
+    /// found changed. Each row is counted once.
+    pub refused_rows: u64,
+    /// The seq of a row this process committed and then found changed before its checkpoint
+    /// was signed. While it is set the signer signs nothing and the log stops at its bound; a
+    /// restart clears it, and trusts the file as it is.
+    pub latched_at: Option<u64>,
 }
 
 /// The counters behind [`AppendStats`].
@@ -487,6 +496,9 @@ pub(super) struct Inner {
     /// thread, so that a run is the same every time (the golden and engine tests).
     #[cfg(test)]
     pub(super) inline_signer: bool,
+    /// Tests: the signer's thread fails to spawn.
+    #[cfg(test)]
+    pub(super) fail_signer_spawn: bool,
     activity: Arc<Activity>,
     /// The connection's `synchronous` level when it is below `FULL` on a file: commits that
     /// write a signed checkpoint raise it to `FULL` for themselves (SR-50).
@@ -507,8 +519,8 @@ pub(super) struct Inner {
     /// Tests: the writer stops here once it has taken a batch, before committing it.
     #[cfg(test)]
     pub(super) take_gate: Option<Arc<TakeGate>>,
-    /// Tests: runs once, inside the next transaction that stores a signer pass's checkpoints,
-    /// after the key's kid is read and before the commit.
+    /// Tests: runs once, inside the next transaction that stores a signer pass's checkpoints
+    /// or commits a prune, after the key's kid is read and before the commit.
     #[cfg(test)]
     pub(super) store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: the step of the prune transaction that fails on purpose (0: none).
@@ -866,6 +878,14 @@ impl Inner {
             },
             || {
                 let by = self.wait_deadline(&deadline);
+                // A record tried again after each wait ends here once the batch's budget is
+                // spent: the signer's timeout, retryable (503), whatever the passes said.
+                if std::time::Instant::now() >= by {
+                    return Err(super::signer::timeout(
+                        self.signer_backend(),
+                        "no checkpoint freed a slot for this record within the signing budget",
+                    ));
+                }
                 #[cfg(test)]
                 if self.inline_signer {
                     let mut held = held.borrow_mut();
@@ -1228,6 +1248,8 @@ impl SqliteAudit {
                 max_tail: AtomicU64::new(0),
                 #[cfg(test)]
                 inline_signer: false,
+                #[cfg(test)]
+                fail_signer_spawn: false,
                 activity: Arc::new(Activity::default()),
                 relaxed_sync,
                 gate: WriteGate::for_file(file.as_deref()),
@@ -2013,11 +2035,13 @@ impl SqliteAudit {
     /// The checkpoint signer's state now: the unsigned tail and whether the signer is failing
     /// (`audit_unsigned_tail` and `audit_checkpoint_signer_failing` in the server's metrics).
     pub fn signer_stats(&self) -> SignerStats {
-        let (failing, failed_passes) = self.inner.signer.failing();
+        let v = self.inner.signer.view();
         SignerStats {
             unsigned_tail: self.inner.unsigned_tail.load(Ordering::Relaxed),
-            failing,
-            failed_passes,
+            failing: v.failing,
+            failed_passes: v.failed_passes,
+            refused_rows: v.refused_rows,
+            latched_at: v.latched_at,
         }
     }
 
@@ -2328,6 +2352,12 @@ impl SqliteAudit {
     /// Run the signer's passes on the caller's thread (see [`Inner::inline_signer`]).
     pub(super) fn with_inline_signer(mut self) -> Self {
         self.inner_mut().inline_signer = true;
+        self
+    }
+
+    /// Make the signer's thread fail to spawn (see [`Inner::fail_signer_spawn`]).
+    pub(super) fn with_signer_spawn_failure(mut self) -> Self {
+        self.inner_mut().fail_signer_spawn = true;
         self
     }
 
