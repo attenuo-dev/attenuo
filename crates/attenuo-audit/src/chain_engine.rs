@@ -32,9 +32,7 @@ use time::OffsetDateTime;
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::{canonical_record_json, entry_hash_from_json, AuditEntry};
-use crate::sqlite::{
-    AnchorState, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, StoredAnchor,
-};
+use crate::prune::{AnchorState, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, StoredAnchor};
 
 #[cfg(test)]
 pub(crate) mod memory;

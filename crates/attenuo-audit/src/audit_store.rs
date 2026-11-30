@@ -24,13 +24,15 @@ use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::log::{AuditEntry, AuditSink};
+#[cfg(doc)]
+use crate::prune::PruneGuard;
+use crate::prune::{
+    PlanBound, PruneExpect, PruneLimits, PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
+};
 use crate::query::{EntryFilter, Order};
 #[cfg(doc)]
-use crate::sqlite::{slack_eligible, PruneGuard, SqliteAudit};
-use crate::sqlite::{
-    ExportCursor, ExportProgress, ExportSinkSpec, PlanBound, PruneExpect, PruneLimits,
-    PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
-};
+use crate::sqlite::{slack_eligible, SqliteAudit};
+use crate::sqlite::{ExportCursor, ExportProgress, ExportSinkSpec};
 
 /// The audit log: [`AuditSink`] plus the queries, the signed checkpoints and the signed
 /// verify that the server's admin routes and timers use.

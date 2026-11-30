@@ -19,7 +19,7 @@ use super::{
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, GENESIS_HASH};
-use crate::sqlite::{AnchorState, PruneExpect, PruneLimits, PruneOutcome, StoredAnchor};
+use crate::prune::{AnchorState, PruneExpect, PruneLimits, PruneOutcome, StoredAnchor};
 
 /// The rows of a chain kept in memory: what the SQLite store keeps in `audit`, `checkpoints`
 /// and `audit_anchors`.
