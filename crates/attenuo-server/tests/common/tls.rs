@@ -513,15 +513,21 @@ impl Drop for TlsKeyServer {
 impl TlsKeyServer {
     pub async fn start(ca: &Ca) -> Self {
         let (cert, key) = ca.leaf(&["127.0.0.1"]);
+        Self::start_with_identity(vec![cert, ca.cert.der().clone()], key).await
+    }
+
+    /// [`TlsKeyServer::start`] presenting `chain` (the server's certificate first) with the
+    /// PKCS#8 `key`: an X.509-SVID, for the SPIFFE `https_spiffe` profile.
+    pub async fn start_with_identity(
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: Vec<u8>,
+    ) -> Self {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(
-                vec![cert, ca.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-            )
+            .with_single_cert(chain, rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()))
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

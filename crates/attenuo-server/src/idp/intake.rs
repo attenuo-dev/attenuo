@@ -1213,6 +1213,10 @@ mod tests {
             tls_client_cert_from_jwks: false,
             tls_client_spiffe_bundle_url: None,
             tls_client_spiffe_bundle_ca_pem_path: None,
+            tls_client_spiffe_bundle_profile: None,
+            tls_client_spiffe_bundle_endpoint_spiffe_id: None,
+            tls_client_spiffe_bundle_bootstrap_path: None,
+            tls_client_spiffe_bundle_state_path: None,
         };
         let e = validate_agents(&[neither]).err().unwrap().to_string();
         assert!(e.contains("set secret_sha256, jwks"), "{e}");

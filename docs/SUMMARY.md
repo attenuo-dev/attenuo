@@ -105,6 +105,7 @@
   - [ADR-0031: OAuth discovery for MCP clients](decisions/0031-mcp-oauth-discovery.md)
   - [ADR-0032: Resource indicators](decisions/0032-resource-indicators.md)
   - [ADR-0033: Refusing twin approvals](decisions/0033-refusing-twin-approvals.md)
+  - [ADR-0034: The https_spiffe bundle endpoint profile](decisions/0034-https-spiffe-bundle-endpoint.md)
   - [ADR-0035: External signer](decisions/0035-external-signer.md)
 
 # Research

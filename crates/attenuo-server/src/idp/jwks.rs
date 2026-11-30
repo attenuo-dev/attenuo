@@ -106,6 +106,27 @@ pub(crate) fn fetch_client_only(
         .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
 }
 
+/// [`fetch_client`] with a TLS configuration made by the caller, which replaces the one of
+/// [`fetch_client_builder`] whole (so no built-in web PKI root is trusted), for the SPIFFE
+/// `https_spiffe` bundle endpoint profile (ADR-0034, [`crate::client_spiffe`]). `https://`
+/// only, and no connection is kept for a later fetch: every fetch makes a new handshake, so it
+/// is checked against the trust the caller holds at that time.
+///
+/// # Errors
+///
+/// A message when the HTTP client cannot be built.
+pub(crate) fn fetch_client_with_tls(
+    timeout: Duration,
+    config: rustls::ClientConfig,
+) -> Result<reqwest::Client, String> {
+    fetch_client_builder(timeout)
+        .use_preconfigured_tls(config)
+        .https_only(true)
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
+}
+
 /// The root store of [`fetch_client_only`]: `roots`, and nothing else.
 ///
 /// # Errors

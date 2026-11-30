@@ -191,6 +191,10 @@ tls_client_crl_stale = "refuse"
 tls_client_crl_missing = "allow"
 tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
 tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
+tls_client_spiffe_bundle_profile = "https_spiffe"
+tls_client_spiffe_bundle_endpoint_spiffe_id = "spiffe://example.org/spire/server"
+tls_client_spiffe_bundle_bootstrap_path = "/etc/attenuo/example.org.bundle.json"
+tls_client_spiffe_bundle_state_path = "/var/lib/attenuo/example.org.bundle.json"
 
 [[peps]]
 id = "pep"
@@ -210,6 +214,10 @@ tls_client_crl_stale = "refuse"
 tls_client_crl_missing = "allow"
 tls_client_spiffe_bundle_url = "https://spire-server.example.org:8443"
 tls_client_spiffe_bundle_ca_pem_path = "/etc/attenuo/spire-bundle-ca.pem"
+tls_client_spiffe_bundle_profile = "https_spiffe"
+tls_client_spiffe_bundle_endpoint_spiffe_id = "spiffe://example.org/spire/server"
+tls_client_spiffe_bundle_bootstrap_path = "/etc/attenuo/example.org.bundle.json"
+tls_client_spiffe_bundle_state_path = "/var/lib/attenuo/example.org.bundle.json"
 
 [[root_grants]]
 issuer = "https://idp.example"
