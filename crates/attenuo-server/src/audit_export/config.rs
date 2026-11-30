@@ -181,14 +181,13 @@ fn default_degraded_lag_seconds() -> u64 {
     300
 }
 
-/// The URL with its query replaced by `[redacted]`, no fragment and no user info: a query
-/// (or a path a collector puts a token in) is the operator's to keep; the path is kept so
-/// that two sinks can be told apart.
+/// Serializes `url` as [`redacted_url`] gives it.
 fn serialize_url<S: serde::Serializer>(url: &str, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&redacted_url(url))
 }
 
-/// See [`serialize_url`].
+/// The URL with its query replaced by `[redacted]`, no fragment and no user info: some
+/// collectors take a token in the query. The path is kept so that two sinks can be told apart.
 pub fn redacted_url(url: &str) -> String {
     let Ok(mut u) = reqwest::Url::parse(url) else {
         return "(not a URL)".into();
