@@ -5,11 +5,12 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 ## Before the first start
 
 - [ ] One server, one database file, on a local disk or a `ReadWriteOnce` volume. No NFS. ([Deploying](deploying.md#sqlite-file-placement-and-backup))
-- [ ] The issuer key is managed by you, stored apart from the database, and backed up. ([Deploying](deploying.md), [Backup and restore](backup-restore.md#what-to-back-up))
+- [ ] The issuer key is held outside the host if you can: `[issuer.vault]` (Vault Transit, not in 0.2.1) is the recommended option, with `expected_kids` pinned from a session you trust and the token from a Vault Agent file of mode `0600`. Honest note: it has been tested only against a fake Vault in `cargo test`, not against a real Vault yet; run `scripts/live-vault-smoke.sh` against your Vault before you rely on it. ([Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host))
+- [ ] Otherwise, the issuer key file is managed by you, stored apart from the database, and backed up. With Vault, the Transit key and its versions are backed up by whoever runs Vault, and the public file of every retired version is kept. ([Deploying](deploying.md), [Backup and restore](backup-restore.md#what-to-back-up))
 - [ ] `[dev] allow_root_mint` is off. Root tokens come from a real login. ([Identity providers](identity-providers.md))
 - [ ] The admin API is not reachable by agents. Prefer named `[[admin.operators]]` to the static token. ([Deploying](deploying.md))
 - [ ] `[audit.sink]` ships signed checkpoints off the host, with credentials that can add but not overwrite. ([Deploying](deploying.md#sqlite-file-placement-and-backup))
-- [ ] In Kubernetes: the namespace enforces the `restricted` Pod Security Standard, the image is pinned by digest, the NetworkPolicy is on, the issuer key comes from a Secret. ([Kubernetes hardening](kubernetes-hardening.md))
+- [ ] In Kubernetes: the namespace enforces the `restricted` Pod Security Standard, the image is pinned by digest, the NetworkPolicy is on, the issuer key comes from Vault (token file mounted from memory, mode `0600`, same user as the server) or from a Secret. ([Kubernetes hardening](kubernetes-hardening.md))
 
 ## Capacity
 
@@ -35,3 +36,4 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 - [ ] `attenuo audit verify` on a schedule, and an offline verify of an export against the shipped checkpoints.
 - [ ] The checkpoint `seq` only grows.
 - [ ] Old issuer keys stay in `[issuer] previous_key_paths` while you keep checkpoints they signed.
+- [ ] With Vault: alert on `signer_requests_total` results other than `ok` and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down))

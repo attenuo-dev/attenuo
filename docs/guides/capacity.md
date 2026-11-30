@@ -19,7 +19,9 @@ A proxied `tools/call` that is allowed, closed loop (each client waits for its a
 
 The 0.2.1 server gave the same numbers within the noise. Token exchange (`POST /token/exchange`) did about 800 per second at 1 client and 1,700 to 1,900 at 8 with the memory store, and 630 to 860 with the file.
 
-**Throughput does not grow with clients here.** Each tool result of a run reads all the result spans the run has stored (up to 20,000) to decide which to evict, under one lock of the lease store. In the bench every client works in one run, so that run is at the cap within seconds, and every call waits for that read. From a fresh server, one client got 873 calls per second in the first second and 434 on average over 10 seconds. Many agents in many short runs will see less of this; one long, busy run will see all of it. The dated note has the evidence. It is not fixed yet.
+**Throughput does not grow with clients here. This is a known limit.** Each tool result of a run reads all the result spans the run has stored (up to 20,000) to decide which to evict, under one lock of the lease store. That is what a stack sample of the server under load showed, and the 0.2.1 release has the same code. In the bench every client works in one run, so that run is at the cap within seconds, and every call waits for that read. From a fresh server, one client got 873 calls per second in the first second and 434 on average over 10 seconds. Many agents in many short runs will see less of this; one long, busy run will see all of it. It is not fixed in this version; a change to how spans are counted is planned.
+
+An older measurement on a similar shared machine ([2026-10-23](../design/bench/2026-10-23-vm.md)) gave 1,261 to 4,862 calls per second. It is not a like-for-like comparison: that code was five weeks older and had no run-span store, the cells were shorter, and the machine's load was different. The [dated note](../design/bench/2026-11-30-vm-capacity.md#proxied-toolscall-allow-calls-per-second) says what can and cannot be compared.
 
 What this means for you:
 

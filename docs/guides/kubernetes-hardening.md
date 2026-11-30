@@ -62,6 +62,17 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
 9. **Ship checkpoints off the cluster** (`[audit.sink]`), with credentials that can add but not overwrite.
 10. **Prefer named operators** (`[[admin.operators]]`) over the static admin token, so the audit log says which person acted ([Deploying](deploying.md)). Any environment variable, the admin token included, is readable by processes of the same user in the container.
 11. **Set a `priorityClassName`**, so the pod is not the first one evicted under node pressure.
+12. **Or hold the issuer key in Vault** (`[issuer.vault]`, not in 0.2.1; [Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host)). Then no Secret holds the key, and the pod needs a Vault token in a file instead. See [The Vault token file](#the-vault-token-file).
+
+## The Vault token file
+
+With `[issuer.vault]` and `token_path`, the server reads its Vault token from a file and reads it again when Vault refuses the token, so a Vault Agent can renew it without a restart. The server refuses a token file that is not a regular file, that other accounts can read, or that its group can write. It follows the rule of the TLS key file ([The key file's mode](deploying.md#the-key-files-mode)): owned by the server's user (uid 10001 in the chart) or by root, no access for others, group read only when root owns it. So:
+
+- Write the token with mode `0600`, as the same user as the server: run the Vault Agent (a sidecar from the Vault Agent Injector, or your own) as uid 10001, with its file sink at `mode = 0600`. An agent default that lets the group read the file, with the agent as another user, is refused at start.
+- Put the file on a volume both containers share, an `emptyDir` with `medium: Memory`, so the token is never written to the node's disk. Mount it read-only in the attenuo container with `extraVolumes` and `extraVolumeMounts`, and point `token_path` at it (for example `/vault/secrets/token`). The root filesystem stays read-only.
+- The chart has no setting for a sidecar. The Vault Agent Injector adds one from pod annotations (`podAnnotations`); check the annotation names for the run-as user and the file mode in your injector's version. This setup has not been run in a cluster.
+- Do not use `token_env` with a Secret in Kubernetes: a new token then needs a restart, and any environment variable is readable by processes of the same user in the container.
+- With `networkPolicy.egress` set, allow the pod to reach Vault's address (and the agent's own Vault traffic, if the agent runs in the pod). Without Vault the server cannot issue tokens, and decisions stop at the next audit checkpoint ([When Vault is down](deploying.md#when-vault-is-down)).
 
 ## Why one replica
 
@@ -83,4 +94,4 @@ With one replica, a PodDisruptionBudget can only say "never evict" (`maxUnavaila
 
 - `[server.tls]` (TLS in attenuo itself) is not supported by the chart: its probes use plain HTTP ([Deploying](deploying.md#tls-in-attenuo-itself)). Terminate TLS at the ingress or a gateway.
 - The chart is not published to a chart repository. Install it from a checkout of the release you run.
-- Not tested: a cloud provider's cluster, an ingress controller, an admission controller, a NetworkPolicy with a real CNI, and upgrades between chart versions.
+- Not tested: a cloud provider's cluster, an ingress controller, an admission controller, a NetworkPolicy with a real CNI, and upgrades between chart versions, and `[issuer.vault]` in a cluster (the token file mount above was written from the server's file checks, not run).
