@@ -388,8 +388,8 @@ fn find_bin(dir: &Path, name: &str) -> Result<PathBuf> {
         }
     }
     bail!(
-        "{name} not found in {} (build it: cargo build --release -p attenuo-server \
-         -p attenuo-proxy --features attenuo-proxy/testing --example fake_mcp)",
+        "{name} not found in {} (build them: cargo build --release -p attenuo-server, then \
+         cargo build --release -p attenuo-proxy --features testing --example fake_mcp)",
         dir.display()
     )
 }
