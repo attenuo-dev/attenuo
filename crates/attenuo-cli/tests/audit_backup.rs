@@ -282,6 +282,7 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
     let t = assert_exit(&backup(&db, &copy, false).await, 2);
     assert!(t.contains("CHECKPOINT DOES NOT FIT: "), "{t}");
     assert!(t.contains("seq 10 is past the head 7"), "{t}");
+    assert!(t.contains("audit export cursors: 0"), "{t}");
     assert!(copy.is_file());
     let copy2 = dir.path().join("copy2.sqlite");
     let out = backup(&db, &copy2, true).await;
@@ -290,4 +291,9 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
     assert_eq!(report["ok"], false, "{report}");
     assert_eq!(report["chain"]["ok"], true, "{report}");
     assert_eq!(report["checkpoint_problems"].as_array().unwrap().len(), 1);
+    let tables = report["tables"].as_array().unwrap();
+    assert!(
+        tables.iter().any(|t| t["name"] == "audit_export_cursors"),
+        "{report}"
+    );
 }

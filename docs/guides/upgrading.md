@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 8 |
+| Unreleased (`main` after 0.2.1) | not released | 9 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -47,7 +47,7 @@ What each schema version adds, and what it means for live state (for example ver
 Error: opening audit log /var/lib/attenuo/attenuo.sqlite
 
 Caused by:
-    the database has schema version 8, written by a newer attenuo; this build reads schema versions up to 5. Run the newer binary, or restore the backup taken before upgrading: there is no downgrade
+    the database has schema version 9, written by a newer attenuo; this build reads schema versions up to 5. Run the newer binary, or restore the backup taken before upgrading: there is no downgrade
 ```
 
 The file is left as it was. To go back, restore the backup you took before the upgrade ([Backup and restore](backup-restore.md)). Everything that happened after the upgrade is not in that backup: decisions, revocations, approvals and run-limit charges. Read [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) before you do it.
@@ -87,6 +87,7 @@ For operators, in the order of an upgrade:
 
 - **Database, schema 6** (`approvals.x5t_s256`): back up the file first. After the start that migrates it, 0.2.1 refuses it ([Downgrade](#downgrade)).
 - **Database, schema 7** (`lease_resources`): the same. Existing leases stay bound to no resource.
+- **Database, schema 9** (`audit_export_cursors`): back up the file first, as for 6 to 8. The table holds one row per `[[audit.export]]` sink; a file without sinks gets an empty table. Rust code that matches `attenuo_audit::PruneGuard` exhaustively needs the new `ExportBehind` arm.
 - **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
 - **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
 - **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.

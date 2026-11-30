@@ -129,9 +129,10 @@ fn report_lines(r: &BackupReport) -> Vec<String> {
         format!("audit entries:     {} (head {head})", s.entries),
         format!("newest checkpoint: {checkpoint}"),
         format!(
-            "leases:            {}, approvals: {}",
+            "leases:            {}, approvals: {}, audit export cursors: {}",
             rows("leases"),
-            rows("approvals")
+            rows("approvals"),
+            rows("audit_export_cursors")
         ),
         format!(
             "hash chain:        {}",

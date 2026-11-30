@@ -457,3 +457,96 @@ fn a_sink_put_back_and_pruned_again_before_its_first_step_counts_the_whole_gap()
     assert_eq!((drop.from, drop.through), (3, 15));
     assert_eq!(log.export_skip_pruned("s", now()).unwrap(), None);
 }
+
+/// A restore of an older backup (`attenuo audit backup`, docs/guides/backup-restore.md)
+/// brings back the cursors and blind keys of that time, with the log. The sink then sends
+/// again every record after the backup's cursor (records the receiver had already, with the
+/// same hashes), the restored server's new records reuse seqs the receiver holds with other
+/// hashes, the blind key is the one in the backup, and a prune is held back by the restored
+/// cursor even though the lost history had delivered further.
+#[test]
+fn a_restored_backup_brings_back_the_cursor_and_the_blind_key_of_its_time() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let log = SqliteAudit::open(&db)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 5);
+    for i in 0..12 {
+        log.append(record(i)).unwrap();
+    }
+    log.export_register(&[spec("siem", None, ExportStart::Beginning)], now())
+        .unwrap();
+    commit(&log, "siem", 0, 8);
+    log.export_mark_inflight("siem", 10).unwrap();
+    let key = log.export_blind_key("siem").unwrap().unwrap();
+
+    let copy = dir.path().join("backup.sqlite");
+    let report = attenuo_audit::backup(&db, &copy).unwrap();
+    assert!(report.consistent(), "{:?}", report.checkpoint_problems);
+    let cursor_table = report
+        .state
+        .tables
+        .iter()
+        .find(|t| t.name == "audit_export_cursors")
+        .expect("the backup's report lists the cursor table");
+    assert_eq!(cursor_table.rows, 1);
+
+    // The lost history: the sink delivers everything, more records are written.
+    commit(&log, "siem", 8, 12);
+    for i in 12..15 {
+        log.append(record(i)).unwrap();
+    }
+    commit(&log, "siem", 12, 15);
+    let lost: Vec<String> = (1..=15).map(|s| hash_at(&log, s)).collect();
+    drop(log);
+
+    // The restore: the backup's file, the same sink configured.
+    let restored_db = dir.path().join("restored.sqlite");
+    std::fs::copy(&copy, &restored_db).unwrap();
+    let restored = SqliteAudit::open(&restored_db)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 5);
+    restored
+        .export_register(&[spec("siem", None, ExportStart::Beginning)], now())
+        .unwrap();
+    let c = restored.export_cursor("siem").unwrap().unwrap();
+    assert_eq!(c.delivered_seq, 8);
+    assert_eq!(c.inflight_through, Some(10));
+    assert_eq!(restored.export_blind_key("siem").unwrap().unwrap(), key);
+
+    // Sent again: seq 9 to 12, the same records with the same hashes.
+    let again = restored.range(9, 100).unwrap();
+    assert_eq!(
+        again.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![9, 10, 11, 12]
+    );
+    for e in &again {
+        assert_eq!(e.entry_hash, lost[usize::try_from(e.seq).unwrap() - 1]);
+    }
+    // A new record reuses seq 13 with another hash.
+    restored.append(record(100)).unwrap();
+    assert_ne!(hash_at(&restored, 13), lost[12]);
+
+    // The prune guard follows the restored cursor (8), not what was delivered before.
+    assert_eq!(
+        refused_with(restored.prune_through(10, None, &limits(), prune_record)),
+        PruneGuard::ExportBehind
+    );
+    commit(&restored, "siem", 8, 13);
+    restored
+        .prune_through(10, None, &limits(), prune_record)
+        .unwrap();
+
+    // A sink under a new name gets a key of its own.
+    restored
+        .export_register(
+            &[
+                spec("siem", None, ExportStart::Beginning),
+                spec("siem-2", None, ExportStart::Now),
+            ],
+            now(),
+        )
+        .unwrap();
+    assert_ne!(restored.export_blind_key("siem-2").unwrap().unwrap(), key);
+}
