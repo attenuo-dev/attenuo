@@ -4,7 +4,7 @@ Branch `docs/operations-pack` at `20fc1a95` (main `24fbc3f3` plus the `audit bac
 
 ## Environment
 
-The shared 4 vCPU development machine of the other files in this directory: Intel Xeon @ 2.10 GHz, 16 GB RAM, no swap, ext4 on a virtual disk (`/dev/vda`), Linux 6.18.44, rustc 1.99.1, release profile (`lto = "thin"`, `codegen-units = 1`). An `fsync` of a 4 KiB write measured 0.19 ms at p50 and 0.9 ms at p99 on it. Other people's builds ran during every run: the load average was 1.7 to 8.9 (each phase's start and end are in `load_log` in the JSON). The load generator, the server and the fake upstream share the 4 cores. Read the numbers as "what this machine did", not as a capacity anyone can plan on.
+The shared 4 vCPU development machine of the other files in this directory: Intel Xeon @ 2.10 GHz, 15.7 GiB RAM, no swap, ext4 on a virtual disk (`/dev/vda`), Linux 6.18.44, rustc 1.99.1, release profile (`lto = "thin"`, `codegen-units = 1`). An `fsync` of a 4 KiB write measured 0.19 ms at p50 and 0.9 ms at p99 on it. Other people's builds ran during every run: the load average was 1.7 to 8.9 (each phase's start and end are in `load_log` in the JSON). The load generator, the server and the fake upstream share the 4 cores. Read the numbers as "what this machine did", not as a capacity anyone can plan on.
 
 ## Commands
 
@@ -43,9 +43,18 @@ Two passes per server, 10 s per cell.
 
 The direct baseline (bench to `fake_mcp`, no attenuo) was 8,900 to 9,700 per second at 1 client and 18,000 to 40,000 at 8 and 32. The two servers are the same within the noise.
 
-**Throughput does not grow with clients.** What was established: in `top` samples at 8 clients the server used about 1.1 cores of the 4. A `gdb` stack sample of the server under 8 clients put most busy samples in `Pipeline::record_result` → `SqliteLeaseStore::add_spans`, in the `SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq` that picks span evictions. That query reads every stored span of the run, up to `MAX_SPANS_PER_RUN` (20,000), on every tool result, under the lease store's one connection lock. The v0.2.1 tag has the same query (read in its source). Every bench client uses one run, so the run reaches the cap within seconds. From a fresh server at 1 client, the same bench gave 873 calls per second over its first second, 597 over 3 s and 434 over 10 s: consistent with tool results getting slower as the run gathers spans, and the lock turning that into a ceiling for the whole server while such a run is busy. This is a known limit, not fixed in this branch; a change to how spans are counted is being made separately.
+**Throughput does not grow with clients.** What was established: in `top` samples at 8 clients the server used about 1.1 cores of the 4. A `gdb` stack sample of the server under 8 clients put most busy samples in `Pipeline::record_result`, then `SqliteLeaseStore::add_spans`, in the `SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq` that picks span evictions. That query reads every stored span of the run, up to `MAX_SPANS_PER_RUN` (20,000), on every tool result, under the lease store's one connection lock. The v0.2.1 tag has the same query (read in its source). Every bench client uses one run, so the run reaches the cap within seconds. From a fresh server at 1 client, the same bench gave 873 calls per second over its first second, 597 over 3 s and 434 over 10 s: consistent with tool results getting slower as the run gathers spans, and the lock turning that into a ceiling for the whole server while such a run is busy. This is a known limit, not fixed in this branch; a change to how spans are counted is being made separately.
 
-**Comparison with the [2026-10-23 run](2026-10-23-vm.md)** (1,261 calls per second at 1 client and 4,862 at 32, memory audit). The numbers here are lower, but the two runs are not directly comparable: the 2026-10-23 run measured commit `8ea3d07` (before the rename, built with rustc 1.97.0) with 5 s cells, at a load average of 3 to 4 before it started, and this one measured code five weeks newer with 10 s cells, at a load average of 1.7 to 8.9 during the runs. Reading that commit's tree, it has no run-span store at all, so the `add_spans` query above did not exist then. That fits the gap but does not measure it: no run here isolated the span query (for example, the same code with it removed), and nothing else that changed in five weeks was ruled out. Only the token exchange, whose path has no run spans, can be set side by side, and only roughly.
+#### Comparison with October
+
+The numbers of 2026-10-23 are not directly comparable: those runs measured commit `8ea3d07` and the commits right after it (before the rename, rustc 1.97.0) with 5 s cells, at a load of 3 to 7, and this one measured code five weeks newer with 10 s cells, at a load of 1.7 to 8.9 during the runs. Store by store, allowed call, one hop, calls per second at 1 / 8 / 32 clients:
+
+| store | 2026-10-23, first run ([`2026-10-23-vm.md`](2026-10-23-vm.md)) | 2026-10-23, after the WAL and policy-stage work ([performance](../performance.md)) | this run |
+|---|---|---|---|
+| memory | 1,261 / 4,227 / 4,862 | 1,765 / 5,246 / 6,646 | about 370 / 360 / 360 |
+| file (`normal`) | 367 / 480 / 412 | 962 to 1,252 / 3,110 to 4,049 / 4,526 to 6,254 | about 330 / 260 / 300 |
+
+Against the first October run, the file store is about where it was and the memory store is lower. Against the later October runs, both are lower. Reading that commit's tree, it has no run-span store at all, so the `add_spans` query above did not exist then. That fits a drop, but this run does not measure one: no run here isolated the span query (for example, the same code with it removed), and nothing else that changed in five weeks was ruled out. So the finding is that the span read is a real cost under one busy run, not that it is a proven regression. Only the token exchange, whose path has no run spans, can be set side by side, and only roughly.
 
 ### Token exchange, requests per second
 
@@ -78,8 +87,8 @@ None of the settings moved throughput beyond the noise here, because the run-spa
 
 | run | calls/s | entries | file after a clean stop | bytes per entry | RSS peak | RSS median, second half | `audit backup`, idle | `audit backup`, under load |
 |---|---|---|---|---|---|---|---|---|
-| 600 s | 241 | 291,914 | 507 MB | 1,738 | 50.5 MiB | 42.2 MiB | 8.1 s | (not valid) |
-| 300 s | 234 | 143,492 | 251 MB | 1,752 | 48.3 MiB | 41.2 MiB | 4.4 s | 5.6 s, exit 0, 117,142 entries |
+| 600 s | 241 | 291,914 | 484 MiB | 1,738 | 50.5 MiB | 42.2 MiB | 8.1 s | (not valid) |
+| 300 s | 234 | 143,492 | 240 MiB | 1,752 | 48.3 MiB | 41.2 MiB | 4.4 s | 5.6 s, exit 0, 117,142 entries |
 
 `audit verify` passed after each run. The 300 s run's p99 was 76 ms and its max 775 ms, against 64 ms and 375 ms in the 600 s run without a backup under load; the load average was 7 to 9 during it, so part of that is the machine.
 

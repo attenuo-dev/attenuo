@@ -195,7 +195,7 @@ impl FakeMcpServer {
     /// Do not keep the calls, methods and requests received: [`Self::recorded_calls`],
     /// [`Self::recorded_methods`] and [`Self::recorded_requests`] stay empty. For a standalone
     /// upstream that serves a benchmark or a demo for a long time; with recording on, its
-    /// memory grows with every request (about 6 GB in one `attenuo-bench` pass).
+    /// memory grows with every request (several GiB in one `attenuo-bench` pass).
     pub fn without_recording(mut self) -> Self {
         self.record = false;
         self

@@ -55,7 +55,7 @@ Exit status 0 means the copy is written, its chain verifies, and its checkpoints
 
 A backup that is killed part way (Ctrl-C, a timeout, a full disk) leaves a partial file `.<name>.partial-<pid>` next to `--out`, and nothing at `--out`. The next backup to the same name removes it on Linux once that process is gone; elsewhere remove it yourself.
 
-Cost: it reads the file twice (the copy and the check) and needs free space for one more copy. While it copies the pages, the server cannot checkpoint its WAL past the snapshot, so the `-wal` file grows for that long. If the WAL reaches the writer's backstop (128 MiB) meanwhile, audit appends wait for the copy to end, up to 5 seconds each. On a shared test machine a 251 MB database took 4.4 seconds with the server idle and 5.6 seconds under load, and a 507 MB one 8.1 seconds idle ([Capacity](capacity.md#backup-time)). Run it when traffic is low.
+Cost: it reads the file twice (the copy and the check) and needs free space for one more copy. While it copies the pages, the server cannot checkpoint its WAL past the snapshot, so the `-wal` file grows for that long. If the WAL reaches the writer's backstop (128 MiB) meanwhile, audit appends wait for the copy to end, up to 5 seconds each. On a shared test machine a 240 MiB database took 4.4 seconds with the server idle and 5.6 seconds under load, and a 484 MiB one 8.1 seconds idle ([Capacity](capacity.md#backup-time)). Run it when traffic is low.
 
 **Kubernetes.** The release image has the `attenuo` CLI, and the data volume is the only writable place in the pod:
 

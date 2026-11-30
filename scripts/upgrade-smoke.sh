@@ -43,7 +43,11 @@ cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK" >&2; else rm -rf "$WORK"; fi
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+# Cleanup runs once, on EXIT. A signal only sets the exit status (128 + its number), so
+# Ctrl-C never ends in status 0 and the cleanup does not run twice.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() { echo "!! $*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }

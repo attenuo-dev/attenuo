@@ -204,7 +204,10 @@ cleanup() {
     fi
     exit "$status"
 }
+# Cleanup runs once, on EXIT; a signal only sets the exit status, so Ctrl-C is never 0.
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 say "namespace, admin token, fake MCP server"
 kubectl create namespace "$ns" || fail "could not create the namespace $ns (if it exists, it is not this test's: choose another with NAMESPACE)"
