@@ -241,11 +241,15 @@ What it does not protect:
 
 [ADR-0037](0037-postgres-and-high-availability.md), section 6, proposes follow-up 7 above for both backends: checkpoints are signed after the commit of the entry they name, outside every lock, and inserted by seq. If it is accepted, this ADR changes as follows. The checkpoint bytes, the formats and the verifiers do not change.
 
-- `SIGNING_BUDGET` (2500 ms) bounds one signature (a checkpoint or an anchor), and how long an append waits for the signer before it fails. It no longer bounds a write transaction, since no transaction signs.
-- An append batch makes no signature. A batch fails once it would leave `checkpoint_every + min(64, checkpoint_every)` entries past the newest signed checkpoint, after waiting for the signer; the records of `slack_eligible` may go `min(64, checkpoint_every)` further.
-- The bound "never `checkpoint_every + min(64, checkpoint_every)` or more entries past the newest signed checkpoint" becomes "never `checkpoint_every + 2 x min(64, checkpoint_every)` or more". At the default `checkpoint_every` of 1000 that is at most 1,127 unsigned entries instead of 1,063.
-- A prune signs its "before" checkpoint and its anchor before its transaction, and its "after" checkpoint after it.
-- A slow signer no longer holds the SQLite write lock, so a revocation never waits behind a signature.
+1. `SIGNING_BUDGET` (2500 ms) bounds one signature (a checkpoint or an anchor), and how long an append waits for the signer. It no longer bounds a write transaction, since no transaction signs.
+2. The bound is counted from the newest checkpoint, not from the missed multiple of `checkpoint_every`.
+3. An append batch makes no signature. Ordinary records are taken until the tail reaches `checkpoint_every + min(64, checkpoint_every)` entries past the newest checkpoint. That prefix commits. The rest waits for the signer up to `SIGNING_BUDGET`, then is retried record by record as today, so its `slack_eligible` records may go `min(64, checkpoint_every)` further.
+4. The bound "never `checkpoint_every + min(64, checkpoint_every)` or more entries past the missed multiple" becomes "never `checkpoint_every + 2 x min(64, checkpoint_every)` or more entries past the newest checkpoint". At the default `checkpoint_every` of 1000 that is at most 1,127 unsigned entries instead of 1,063.
+5. One signer thread is level-triggered: it derives what is owed from the store, at start, every second while something is owed, and when the head moves. It is the one probe let through the fail-fast window. When the signer answers again, the head is checkpointed at once, whether or not anything is appended.
+6. The timer and `GET /admin/audit/checkpoint` ask the signer thread and wait; they do not sign in their own transaction.
+7. A prune runs on the writer thread. It signs its "before" checkpoint and its anchor before its transaction, and its "after" checkpoint after it. Appends wait for it at most `2 x SIGNING_BUDGET`.
+8. `cluster.promote` joins `SLACK_TOOLS`, only when its record says no config digest differs from the old leader's.
+9. A slow signer no longer holds the SQLite write lock. A revocation commits at once, but may still wait for its record.
 
 ### Vault API facts used from memory
 
