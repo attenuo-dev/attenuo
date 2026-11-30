@@ -266,11 +266,28 @@ mod tests {
 
     #[test]
     fn every_small_order_and_unreduced_encoding_is_weak_and_real_keys_are_not() {
-        for y in SMALL_ORDER_Y {
-            let mut signed = y;
-            signed[31] |= 0x80;
-            assert!(is_weak_ed25519_key(&y), "{y:02x?}");
-            assert!(is_weak_ed25519_key(&signed), "{signed:02x?}");
+        // Written out in full, not read from `SMALL_ORDER_Y`, so that a wrong entry in the
+        // table fails here. The two points of order 8 are the published encodings; 0, 1 and
+        // p - 1 are the points of order 4, 1 and 2. Each with the sign bit clear and set.
+        let vectors = [
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ];
+        for v in vectors {
+            let mut raw = [0u8; 32];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap();
+            }
+            assert!(is_weak_ed25519_key(&raw), "{v}");
+            assert!(PublicKey::from_raw(raw).is_err(), "{v}");
         }
         // y = p .. 2^255 - 1, with either sign bit.
         for low in 0xed..=0xffu8 {

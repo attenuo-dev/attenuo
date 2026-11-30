@@ -272,7 +272,9 @@ impl CheckpointKeys {
     /// # Errors
     ///
     /// [`AuditError::Jwks`] when the document has no `keys` array, or when an Ed25519 OKP entry's
-    /// `x` is not base64url or does not decode to 32 bytes.
+    /// `x` is not base64url, does not decode to 32 bytes, is a weak key
+    /// ([`attenuo_token::is_weak_ed25519_key`]), or is not the key its `kid` names (the
+    /// server's `kid` is the first 16 bytes of the SHA-256 of the key's SPKI DER, base64url).
     pub fn from_jwks(jwks: &Value) -> Result<Self, AuditError> {
         let list = jwks
             .get("keys")
@@ -290,10 +292,24 @@ impl CheckpointKeys {
             let raw = URL_SAFE_NO_PAD
                 .decode(x)
                 .map_err(|e| AuditError::Jwks(format!("key `{kid}`: bad `x`: {e}")))?;
-            if raw.len() != 32 {
+            let Ok(x32) = <[u8; 32]>::try_from(raw.as_slice()) else {
                 return Err(AuditError::Jwks(format!(
                     "key `{kid}`: Ed25519 key must be 32 bytes, got {}",
                     raw.len()
+                )));
+            };
+            // Under a key of small order some signatures verify for every message.
+            if attenuo_token::is_weak_ed25519_key(&x32) {
+                return Err(AuditError::Jwks(format!(
+                    "key `{kid}`: a point of small order or not canonically encoded, refused"
+                )));
+            }
+            // The server's kid is a digest of the key, so a kid that names another key is a
+            // JWKS that was edited, or is not the server's.
+            let own = attenuo_token::Issuer::public_key_id(x32);
+            if kid != own {
+                return Err(AuditError::Jwks(format!(
+                    "key `{kid}`: the kid is not the one of its `x` (`{own}`)"
                 )));
             }
             keys.insert(kid.to_string(), raw);
