@@ -826,6 +826,12 @@ impl Metrics {
         let _ = self.signer.set(SignerSource(Box::new(source)));
     }
 
+    /// The checkpoint signer's state now, from the source of [`Self::set_signer_source`]
+    /// (`None` before it is set). `/readyz` reads the latch from it.
+    pub fn checkpoint_signer_stats(&self) -> Option<SignerStats> {
+        self.signer.get().and_then(|s| (s.0)())
+    }
+
     /// Count one run-limit counter charged by an allowed call (ADR-0010).
     pub fn budget_charged(&self, kind: LimitKind) {
         self.budget_charges[kind_index(kind)].fetch_add(1, Ordering::Relaxed);
@@ -2432,6 +2438,7 @@ mod tests {
                 failed_passes: 4,
                 refused_rows: 2,
                 latched_at: Some(1000),
+                hook_panics: 0,
             })
         });
         let text = m.render();

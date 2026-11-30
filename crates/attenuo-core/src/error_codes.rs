@@ -161,6 +161,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("audience_mismatch", CREDENTIAL, NO_RPC, "The credential's audience is not this server."),
     d("audit_error", NONE, DENY, "The decision could not be written to the audit log (fail closed)."),
     e("audit_pruned", &[r(410, "audit_pruned")], NO_RPC, "The audit entries asked for were pruned (`[audit.retention]`); the body names the boundary."),
+    e("audit_signer_latched", &[r(500, "server_error")], NO_RPC, "An audit row that this server wrote was changed on disk before a checkpoint covered it, so the audit checkpoint signer latched: until the server restarts no checkpoint (`GET /admin/audit/checkpoint`) or prune (`POST /admin/audit/prune`) is made, and the log takes records only up to its bound of unsigned entries (with `checkpoint_every = 0` there is no bound, so appends go on). A restart trusts the file as it is: compare and restore the audit database first. See [When the checkpoint signer finds a bad audit row](../guides/deploying.md#when-the-checkpoint-signer-finds-a-bad-audit-row)."),
     e("bad_signature", CREDENTIAL, NO_RPC, "The credential's signature does not verify."),
     e("batch_too_large", &[r(400, "batch_too_large")], NO_RPC, "An AuthZEN batch has more entries than `[authzen] max_batch`."),
     d("budget_error", NONE, DENY, "The run-limit counters could not be read or written (fail closed)."),
