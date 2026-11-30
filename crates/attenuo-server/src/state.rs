@@ -64,22 +64,24 @@ pub struct AppState {
     /// alone by a failed one.
     pub loaded_policies: RwLock<LoadedPolicies>,
     /// Held by `POST /admin/policies/reload` from reading the file to the swap, so two
-    /// reloads cannot cross (the one that read the older text swapping last).
-    pub policy_reload: tokio::sync::Mutex<()>,
+    /// reloads cannot cross (the one that read the older text swapping last). Taken owned and
+    /// handed to the blocking task that records and swaps, so a reload whose client went away
+    /// still ends before the next starts.
+    pub policy_reload: Arc<tokio::sync::Mutex<()>>,
     /// The admin credentials in force (`[admin] token` and `[[admin.operators]]`, by digest);
     /// none answers every admin call 403 `admin_disabled`. `POST /admin/operators/reload`
     /// swaps the operators in whole.
     pub admin_credentials: crate::operators::SharedAdminCredentials,
     /// Held by `POST /admin/operators/reload` from reading the file to the swap, so two
-    /// reloads cannot cross.
-    pub operators_reload: tokio::sync::Mutex<()>,
+    /// reloads cannot cross. Taken owned, as `policy_reload`.
+    pub operators_reload: Arc<tokio::sync::Mutex<()>>,
     /// The config file the server was started with ([`Config::source_path`]), which
     /// `POST /admin/operators/reload` and `POST /admin/agents/reload` re-read; `None` when the
     /// config was not read from a file.
     pub config_path: Option<PathBuf>,
     /// Held by `POST /admin/agents/reload` from reading the file to the swap, so two reloads
-    /// cannot cross.
-    pub agents_reload: tokio::sync::Mutex<()>,
+    /// cannot cross. Taken owned, as `policy_reload`.
+    pub agents_reload: Arc<tokio::sync::Mutex<()>>,
     /// What the check of `[[agents]]` and `[[peps]]` reads from the rest of the config in
     /// force: startup and `POST /admin/agents/reload` check the lists with it.
     pub(crate) client_rules: ClientRules,
@@ -463,11 +465,11 @@ impl AppState {
             lease_maintenance,
             policies_path: config.policy.policies_path.clone(),
             loaded_policies,
-            policy_reload: tokio::sync::Mutex::new(()),
+            policy_reload: Arc::new(tokio::sync::Mutex::new(())),
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
-            operators_reload: tokio::sync::Mutex::new(()),
+            operators_reload: Arc::new(tokio::sync::Mutex::new(())),
             config_path: config.source_path.clone(),
-            agents_reload: tokio::sync::Mutex::new(()),
+            agents_reload: Arc::new(tokio::sync::Mutex::new(())),
             client_rules,
             config_sections,
             root_grants: config.root_grants.clone(),

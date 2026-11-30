@@ -65,6 +65,8 @@ struct Opts<'a> {
     /// More of the config file, after `[audit]` and its keys (a `[audit.retention]`, a
     /// `[policy]`).
     tail: &'a str,
+    /// More of the config file, at its end (`[[admin.operators]]`, `[[agents]]`).
+    end: &'a str,
 }
 
 impl<'a> Opts<'a> {
@@ -80,6 +82,7 @@ impl<'a> Opts<'a> {
             max_attempts: 2,
             checkpoint_every: 2,
             tail: "",
+            end: "",
         }
     }
 }
@@ -99,7 +102,7 @@ fn write_config(dir: &Path, admin: &str, o: &Opts) -> PathBuf {
              timeout_ms = {}\nmax_attempts = {}\n{}\n\
              [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = {}\n\n{}\n\
              [admin]\ntoken = \"{admin}\"\n\n\
-             [dev]\nallow_root_mint = true\n",
+             [dev]\nallow_root_mint = true\n\n{}",
             o.issuer_extra,
             o.address,
             dir.join("vault-token").display(),
@@ -111,6 +114,7 @@ fn write_config(dir: &Path, admin: &str, o: &Opts) -> PathBuf {
             dir.join("audit.sqlite").display(),
             o.checkpoint_every,
             o.tail,
+            o.end,
         ),
     )
     .unwrap();
@@ -1159,24 +1163,27 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     assert_eq!(h.renew(&live).await, StatusCode::OK);
     assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
     assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 3)));
-    // Down again. Past the checkpoint at head + 3 the slack ends before head + 7
-    // (2 + min(64, 2) entries): head + 4, + 5 and + 6 are audited, the next is not.
+    // Down again. The checkpoint at head + 3 covers the boundary before it, not the next
+    // one: the slack is counted from the boundary at head + 4, and takes min(64, 2) = 2
+    // records, head + 4 and + 5. The next two are not audited.
     h.vault.set_mode(Mode::Down);
-    for t in &tokens[2..5] {
+    for t in &tokens[2..4] {
         assert!(revoke(t.clone()).await.is_string());
     }
-    assert!(revoke(tokens[5].clone()).await.is_null());
-    assert_eq!(unaudited(&h), 1);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 6);
+    for t in &tokens[4..6] {
+        assert!(revoke(t.clone()).await.is_null());
+    }
+    assert_eq!(unaudited(&h), 2);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 5);
     for t in &tokens {
         assert_ne!(h.renew(t).await, StatusCode::OK, "the lease is revoked");
     }
-    // Back again: head + 7 is checkpointed at once.
+    // Back again: head + 6 is checkpointed at once.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
     assert_eq!(h.renew(&live).await, StatusCode::OK);
     let cps = checkpoint_seqs(&h).await;
-    assert_eq!(cps.last(), Some(&(head + 7)), "{cps:?}");
+    assert_eq!(cps.last(), Some(&(head + 6)), "{cps:?}");
     let (_, report) = h.get("/admin/audit/verify").await;
     assert_eq!(report["ok"], true, "{report}");
     // The export, verified offline with the JWKS as `attenuo audit verify` does.
@@ -1244,6 +1251,250 @@ async fn a_reload_that_cannot_be_audited_is_not_applied() {
     assert!(v["audit_id"].is_string(), "{v}");
     let (_, after) = h.get("/admin/policies").await;
     assert_ne!(after, before);
+}
+
+/// One `[[admin.operators]]` entry, for `token`.
+fn operator(name: &str, token: &str, role: &str) -> String {
+    format!(
+        "[[admin.operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"{role}\"\n",
+        attenuo_server::operators::token_sha256_hex(token)
+    )
+}
+
+/// One `[[agents]]` entry, for `secret`.
+fn agent(id: &str, secret: &str) -> String {
+    format!(
+        "[[agents]]\nid = \"{id}\"\nsecret_sha256 = \"{}\"\n",
+        attenuo_server::operators::token_sha256_hex(secret)
+    )
+}
+
+/// Add one record when the head is even, so that the next record (every 2) is at a boundary.
+fn to_odd_head(h: &Harness) {
+    if h.state.audit.len().unwrap().is_multiple_of(2) {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
+    }
+}
+
+/// M-2 (third review): while Vault is down at a checkpoint boundary, an operators or agents
+/// reload that only takes away (an operator removed, an agent removed) is applied, and its
+/// record goes into the checkpoint slack, so a leaked credential can be taken away. One that
+/// adds or widens anything (a higher role, a new operator, a new agent) is not applied. Once
+/// Vault is back the log verifies across the gap.
+#[tokio::test]
+async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let t: Vec<String> = (0..6).map(|_| fake_vault::random_token()).collect();
+    let file = |ops: &[(&str, usize, &str)], agents: &[(&str, usize)]| -> String {
+        let mut out = String::new();
+        for (name, i, role) in ops {
+            out += &operator(name, &t[*i], role);
+        }
+        for (id, i) in agents {
+            out += &agent(id, &t[*i]);
+        }
+        out
+    };
+    let start = file(
+        &[("alice", 0, "viewer"), ("bob", 1, "operator")],
+        &[("a1", 2), ("a2", 3)],
+    );
+    let opts = Opts {
+        end: &start,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    let rewrite = |end: &str| {
+        write_config(
+            h.dir.path(),
+            &h.admin,
+            &Opts {
+                end,
+                ..Opts::of(&h.vault)
+            },
+        );
+    };
+    let authenticates = |token: &str| {
+        h.state
+            .admin_credentials
+            .snapshot()
+            .authenticate(token, time::OffsetDateTime::now_utc())
+            .map(|id| id.role.as_str())
+            .ok()
+    };
+    assert_eq!(authenticates(&t[1]), Some("operator"));
+    let unaudited = |h: &Harness, tool: &str| {
+        h.metric_line(&format!(
+            "attenuo_admin_actions_unaudited_total{{tool=\"{tool}\"}} "
+        ))
+    };
+    h.token().await;
+    to_odd_head(&h);
+    let head = h.state.audit.len().unwrap();
+    h.vault.set_mode(Mode::Down);
+
+    // Bob is removed: applied, and recorded in the slack.
+    rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2), ("a2", 3)]));
+    let (status, v) = h.post("/admin/operators/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["removed"], json!(["bob"]), "{v}");
+    assert!(v["audit_id"].is_string(), "{v}");
+    assert_eq!(authenticates(&t[1]), None);
+    // Agent a2 is removed: the same.
+    rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2)]));
+    let (status, v) = h.post("/admin/agents/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["agents"]["removed"], json!(["a2"]), "{v}");
+    assert!(v["audit_id"].is_string(), "{v}");
+    assert_eq!(h.state.audit.len().unwrap(), head + 2);
+
+    // A higher role, a new operator, a new agent: not applied.
+    rewrite(&file(&[("alice", 0, "operator")], &[("a1", 2)]));
+    let (status, v) = h.post("/admin/operators/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    assert_eq!(authenticates(&t[0]), Some("viewer"));
+    rewrite(&file(
+        &[("alice", 0, "viewer"), ("carol", 4, "viewer")],
+        &[("a1", 2)],
+    ));
+    let (status, v) = h.post("/admin/operators/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    assert_eq!(authenticates(&t[4]), None);
+    let agents_before = h.state.clients.snapshot().sha256().0.to_string();
+    // A new agent in place of a removed one is not a removal.
+    rewrite(&file(&[("alice", 0, "viewer")], &[("a3", 5)]));
+    let (status, v) = h.post("/admin/agents/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    assert_eq!(h.state.clients.snapshot().sha256().0, agents_before);
+    // Nothing changed is no narrowing either: refused, not recorded in the slack.
+    rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2)]));
+    let (status, v) = h.post("/admin/operators/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    assert_eq!(h.state.audit.len().unwrap(), head + 2);
+    assert_eq!(unaudited(&h, "admin.operators.reload"), 0);
+
+    // Vault is back: the log verifies across the gap.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    h.token().await;
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+}
+
+/// L-2 (third review): an admin action that changes nothing uses no checkpoint slack. While
+/// Vault is down at a boundary, the first revocation of a lease takes the slack; revoking it
+/// again revokes nothing, so its record is appended as any other, fails, and is logged and
+/// counted instead.
+#[tokio::test]
+async fn a_revocation_that_revokes_nothing_uses_no_slack() {
+    let h = Harness::start().await;
+    let token = h.token().await;
+    to_odd_head(&h);
+    let head = h.state.audit.len().unwrap();
+    h.vault.set_mode(Mode::Down);
+    let path = format!("/admin/leases/{}/revoke", lease_of(&h, &token));
+    let (status, v) = h.post(&path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 1, "{v}");
+    assert!(v["audit_id"].is_string(), "{v}");
+    let (status, v) = h.post(&path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 0, "{v}");
+    assert!(v["audit_id"].is_null(), "{v}");
+    assert_eq!(h.state.audit.len().unwrap(), head + 1);
+    assert_eq!(
+        h.metric_line("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} "),
+        1
+    );
+}
+
+/// M-1 (third review): an operators or agents reload whose client goes away while its audit
+/// record waits on a slow Vault still ends: the record and the swap are one task, so a
+/// recorded reload is always applied.
+#[tokio::test]
+async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let t: Vec<String> = (0..3).map(|_| fake_vault::random_token()).collect();
+    let start = operator("alice", &t[0], "viewer") + &agent("a1", &t[1]);
+    let opts = Opts {
+        timeout_ms: 2_000,
+        max_attempts: 1,
+        end: &start,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    let rewrite = |end: &str| {
+        write_config(
+            h.dir.path(),
+            &h.admin,
+            &Opts {
+                timeout_ms: 2_000,
+                max_attempts: 1,
+                end,
+                ..Opts::of(&h.vault)
+            },
+        );
+    };
+    let impatient = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    h.token().await;
+    h.vault
+        .set_mode(Mode::SlowSigns(Duration::from_millis(800)));
+    for (route, end, tool) in [
+        (
+            "/admin/operators/reload",
+            operator("alice", &t[0], "viewer")
+                + &operator("carol", &t[2], "viewer")
+                + &agent("a1", &t[1]),
+            "admin.operators.reload",
+        ),
+        (
+            "/admin/agents/reload",
+            operator("alice", &t[0], "viewer")
+                + &operator("carol", &t[2], "viewer")
+                + &agent("a1", &t[1])
+                + &agent("a2", &t[2]),
+            "admin.agents.reload",
+        ),
+    ] {
+        to_odd_head(&h);
+        let head = h.state.audit.len().unwrap();
+        let agents_before = h.state.clients.snapshot().sha256().0.to_string();
+        rewrite(&end);
+        let sent = impatient
+            .post(h.url(route))
+            .bearer_auth(&h.admin)
+            .json(&json!({}))
+            .send()
+            .await;
+        assert!(sent.is_err(), "the client gave up before the answer");
+        // The reload goes on without its client.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state.audit.len().unwrap() == head && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Give the swap, which follows the record in the same task, its moment.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let entry = h
+            .state
+            .audit
+            .entry_at(head + 1)
+            .unwrap()
+            .expect("the reload was recorded");
+        assert_eq!(entry.record.tool, tool);
+        if tool == "admin.operators.reload" {
+            assert!(h
+                .state
+                .admin_credentials
+                .snapshot()
+                .authenticate(&t[2], time::OffsetDateTime::now_utc())
+                .is_ok());
+        } else {
+            assert_ne!(h.state.clients.snapshot().sha256().0, agents_before);
+        }
+    }
 }
 
 const POLICY_A: &str = "@id(\"reads\")\npermit(principal, action, resource);\n";

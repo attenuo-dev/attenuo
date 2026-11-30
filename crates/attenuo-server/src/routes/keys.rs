@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
-use super::audit_taken_action;
 use super::extract::Body;
+use super::{audit_taken_action, Slack};
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
@@ -316,6 +316,8 @@ pub async fn reload_keys(
     // address or timeout is in the new client, so it goes in force even when the keys are the
     // same.
     let reconnected = new.issuer.signer_backend().is_some();
+    // Whether the reload put anything in force: one that did not uses no checkpoint slack.
+    let swapped = changed || reconnected || new.paths() != current.paths();
     if !changed && !reconnected && new.paths() != current.paths() {
         // The same keys from other files: only what an agents reload compares changes.
         state.keys.swap(new);
@@ -360,9 +362,12 @@ pub async fn reload_keys(
         "restart_needed": restart_needed,
     });
     // The reload stands even if it cannot be recorded: it is how a failing signer is put
-    // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]).
+    // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]) when it put
+    // something in force. One that changed nothing does not: its record is appended as any
+    // other, and goes unaudited (logged and counted) when that fails.
+    let slack = if swapped { Slack::Use } else { Slack::No };
     let audit_id = state
-        .blocking(move |state| audit_taken_action(state, &who, TOOL, Vec::new(), args, now))
+        .blocking(move |state| audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack))
         .await;
     Ok(Json(json!({
         "signing_kid": new_signing,

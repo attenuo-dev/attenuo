@@ -336,7 +336,7 @@ pub struct Metrics {
     signer_fail_fast: AtomicU64,
     /// Operator actions that took effect without their audit record, by tool
     /// ([`attenuo_audit::SLACK_TOOLS`]).
-    admin_actions_unaudited: [AtomicU64; attenuo_audit::SLACK_TOOLS.len()],
+    admin_actions_unaudited: [AtomicU64; UNAUDITED_TOOLS.len()],
     /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
     /// 2 it failed (for `/readyz`).
     signer_last: std::sync::atomic::AtomicU8,
@@ -344,6 +344,17 @@ pub struct Metrics {
     /// logs a change and not every probe.
     signer_shown: std::sync::atomic::AtomicU8,
 }
+
+/// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
+/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
+/// refund).
+pub const UNAUDITED_TOOLS: [&str; 5] = [
+    attenuo_audit::SLACK_TOOLS[0],
+    attenuo_audit::SLACK_TOOLS[1],
+    attenuo_audit::SLACK_TOOLS[2],
+    attenuo_audit::SLACK_TOOLS[3],
+    "admin.budget.refund",
+];
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
 pub const LIST_HIDE_REASONS: [&str; 3] = [
@@ -618,7 +629,7 @@ impl Metrics {
     /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
     /// is not counted.
     pub fn admin_action_unaudited(&self, tool: &str) {
-        if let Some(i) = attenuo_audit::SLACK_TOOLS.iter().position(|t| *t == tool) {
+        if let Some(i) = UNAUDITED_TOOLS.iter().position(|t| *t == tool) {
             self.admin_actions_unaudited[i].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1289,15 +1300,13 @@ impl Metrics {
             out,
             "admin_actions_unaudited_total",
             "Operator actions that took effect without an audit record, by tool \
-             (admin.lease.revoke, admin.keys.reload): the audit log failed, or it was at a \
+             (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
+             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at a \
              checkpoint the external signer could not sign and the checkpoint slack was used \
              up. The record each would have had is in the error log.",
             "counter",
         );
-        for (tool, c) in attenuo_audit::SLACK_TOOLS
-            .iter()
-            .zip(&self.admin_actions_unaudited)
-        {
+        for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
             let _ = writeln!(
                 out,
                 "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {}",
@@ -1982,6 +1991,7 @@ mod tests {
         m.admin_action_unaudited("admin.lease.revoke");
         m.admin_action_unaudited("admin.lease.revoke");
         m.admin_action_unaudited("admin.keys.reload");
+        m.admin_action_unaudited("admin.budget.refund");
         m.admin_action_unaudited("admin.policies.reload");
         let text = m.render();
         assert!(
@@ -1990,6 +2000,10 @@ mod tests {
         assert!(
             text.contains("attenuo_admin_actions_unaudited_total{tool=\"admin.keys.reload\"} 1\n")
         );
+        assert!(text
+            .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.budget.refund\"} 1\n"));
+        assert!(text
+            .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.agents.reload\"} 0\n"));
         assert!(!text.contains("admin.policies.reload"));
     }
 

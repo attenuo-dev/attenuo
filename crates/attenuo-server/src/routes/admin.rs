@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use super::extract::{Body, Path, Query};
 use super::page;
-use super::{audit_admin, audit_taken_action, bearer_of, not_audited, REASON_ADMIN_ACTION};
+use super::{audit_admin, audit_taken_action, bearer_of, not_audited, Slack, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
@@ -186,6 +186,7 @@ pub async fn revoke_lease(
             tracing::warn!(lease = ?lease.0, reason = ?reason, revoked, "lease revoked");
             // The revocation stands even if it cannot be recorded: undoing it would be the
             // unsafe direction. The response says whether it was audited.
+            // A revocation that changed nothing uses no checkpoint slack.
             let audit_id = audit_taken_action(
                 state,
                 &who,
@@ -193,6 +194,7 @@ pub async fn revoke_lease(
                 vec![lease.clone()],
                 json!({ "lease": lease, "reason": reason, "revoked": revoked }),
                 now,
+                if revoked > 0 { Slack::Use } else { Slack::No },
             );
             let named = std::slice::from_ref(&lease);
             notify_revoked(
@@ -479,6 +481,7 @@ pub async fn revoke_by_selector(
                     "truncated": out.revoked.len() > listed,
                 }),
                 now,
+                if revoked > 0 { Slack::Use } else { Slack::No },
             );
             notify_revoked(
                 state,
@@ -554,18 +557,17 @@ pub async fn refund_budget(
                 })?;
             state.metrics.budget_refunded(RefundSource::Operator);
             tracing::warn!(decision = ?decision_id, reason = ?reason, refunded, "budget refunded");
-            let audit_id = audit_admin(
+            // The refund stands without its record (see ADR-0035): the record it would have
+            // had is logged and counted, as for a revocation, without the slack.
+            let audit_id = audit_taken_action(
                 state,
                 &who,
                 "admin.budget.refund",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
                 Vec::new(),
                 json!({ "decision_id": decision_id, "reason": reason, "refunded": refunded }),
                 now,
-            )
-            .inspect_err(|e| tracing::error!(error = ?e.detail, "budget refund was not audited"))
-            .ok();
+                Slack::No,
+            );
             Ok(Json(json!({
                 "decision_id": decision_id,
                 "refunded": refunded,
@@ -1708,8 +1710,10 @@ pub async fn reload_policies(
             "policy.policies_path is not configured; there is nothing to reload",
         )
     })?;
-    // One reload at a time, from reading the file to the swap.
-    let _reloading = state.policy_reload.lock().await;
+    // One reload at a time, from reading the file to the swap. The guard is handed to the
+    // blocking task that records and swaps, so a reload whose client went away still ends
+    // before the next one starts.
+    let reloading = Arc::clone(&state.policy_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
@@ -1731,16 +1735,16 @@ pub async fn reload_policies(
                 Arc::clone(&engine),
                 who.clone(),
             );
-            // The audit record first, then the swap, both under the loaded-policy info's write
-            // lock: `GET /admin/policies` never pairs the new policies with the old digest, and
-            // a reload whose record cannot be written changes nothing (fail closed). A failed
-            // reload leaves both as they were.
+            // The audit record first, then the swap, in one task on the blocking pool that
+            // owns the reload lock: once started it runs to its end even when this handler is
+            // dropped (the client went away), so a recorded reload is always applied, and a
+            // reload whose record cannot be written changes nothing (fail closed). The
+            // loaded-policy info's write lock is taken only for the swap, after the append, so
+            // that readers do not wait on the signer: `GET /admin/policies` still never pairs
+            // the new policies with the old digest. A failed reload leaves both as they were.
             let audit_id = state
                 .blocking(move |state| {
-                    let mut loaded = state
-                        .loaded_policies
-                        .write()
-                        .map_err(|_| ApiError::internal("loaded policy info lock poisoned"))?;
+                    let _reloading = reloading;
                     let audit_id = audit_admin(
                         state,
                         &by,
@@ -1752,6 +1756,11 @@ pub async fn reload_policies(
                         now,
                     )
                     .map_err(|e| not_audited("admin.policies.reload", &e))?;
+                    // Poisoned only by a panic while the two plain fields were written.
+                    let mut loaded = state
+                        .loaded_policies
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.pipeline.policy().swap(e);
                     *loaded = crate::state::LoadedPolicies {
                         sha256: Some(d),
@@ -1886,8 +1895,9 @@ pub async fn reload_operators(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
-    // One reload at a time, from reading the file to the swap.
-    let _reloading = state.operators_reload.lock().await;
+    // One reload at a time, from reading the file to the swap. The guard is handed to the
+    // blocking task that records and swaps (below).
+    let reloading = Arc::clone(&state.operators_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -1933,25 +1943,51 @@ pub async fn reload_operators(
         "removed": changes.removed,
         "changed": changes.changed,
     });
-    // The audit record first: a reload whose record cannot be written changes nothing (fail
-    // closed). The reload lock is held, so the operators in force are still `current`.
+    // A reload that only takes away (removes operators, lowers a role, brings an expiry
+    // forward) is a defensive action, as a revocation is: it is applied, and its record uses
+    // the checkpoint slack, so a leaked credential can be removed while the external signer
+    // is down. Any other reload is applied only once its record is written (fail closed).
+    // A reload that changes nothing is not one: it is not applied without its record.
+    let narrows = current.only_narrows(&new)
+        && !(changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty());
+    let new = Arc::new(new);
+    // The record and the swap are one task on the blocking pool that owns the reload lock:
+    // once started it runs to its end even when this handler is dropped (the client went
+    // away), so a recorded reload is always applied. Under the lock the operators in force
+    // are still `current`.
     let audit_id = state
         .blocking(move |state| {
-            audit_admin(
-                state,
-                &who,
-                "admin.operators.reload",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                Vec::new(),
-                args,
-                now,
-            )
+            let _reloading = reloading;
+            let audit_id = if narrows {
+                audit_taken_action(
+                    state,
+                    &who,
+                    "admin.operators.reload",
+                    Vec::new(),
+                    args,
+                    now,
+                    Slack::Use,
+                )
+            } else {
+                Some(
+                    audit_admin(
+                        state,
+                        &who,
+                        "admin.operators.reload",
+                        Decision::Allow,
+                        REASON_ADMIN_ACTION,
+                        Vec::new(),
+                        args,
+                        now,
+                    )
+                    .map_err(|e| not_audited("admin.operators.reload", &e))?,
+                )
+            };
+            new.warn_expired(now, "by the reload");
+            state.admin_credentials.swap(new);
+            Ok::<_, ApiError>(audit_id)
         })
-        .await
-        .map_err(|e| not_audited("admin.operators.reload", &e))?;
-    new.warn_expired(now, "by the reload");
-    state.admin_credentials.swap(Arc::new(new));
+        .await?;
     tracing::info!(
         added = ?changes.added,
         removed = ?changes.removed,
@@ -2044,8 +2080,9 @@ pub async fn reload_agents(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
-    // One reload at a time, from reading the file to the swap.
-    let _reloading = state.agents_reload.lock().await;
+    // One reload at a time, from reading the file to the swap. The guard is handed to the
+    // blocking task that records and swaps (below).
+    let reloading = Arc::clone(&state.agents_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -2199,24 +2236,40 @@ pub async fn reload_agents(
         "peps": peps,
         "restart_needed": restart_needed,
     });
-    // The audit record first, then the swap: a reload whose record cannot be written changes
-    // nothing (fail closed).
+    // A reload that only removes entries is a defensive action, as a revocation is: it is
+    // applied, and its record uses the checkpoint slack, so a leaked agent credential can be
+    // removed while the external signer is down. Any other reload is applied only once its
+    // record is written (fail closed). The record and the swap are one task on the blocking
+    // pool that owns the reload lock: once started it runs to its end even when this handler
+    // is dropped (the client went away), so a recorded reload is always applied.
+    // A reload that changes nothing is not one: it is not applied without its record.
+    let removes_only =
+        current.only_removes(&new) && !(agents_c.removed.is_empty() && peps_c.removed.is_empty());
+    let swapped = Arc::clone(&new);
     let audit_id = state
         .blocking(move |state| {
-            audit_admin(
-                state,
-                &who,
-                TOOL,
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                Vec::new(),
-                args,
-                now,
-            )
+            let _reloading = reloading;
+            let audit_id = if removes_only {
+                audit_taken_action(state, &who, TOOL, Vec::new(), args, now, Slack::Use)
+            } else {
+                Some(
+                    audit_admin(
+                        state,
+                        &who,
+                        TOOL,
+                        Decision::Allow,
+                        REASON_ADMIN_ACTION,
+                        Vec::new(),
+                        args,
+                        now,
+                    )
+                    .map_err(|e| not_audited(TOOL, &e))?,
+                )
+            };
+            state.clients.swap(swapped);
+            Ok::<_, ApiError>(audit_id)
         })
-        .await
-        .map_err(|e| not_audited(TOOL, &e))?;
-    state.clients.swap(Arc::clone(&new));
+        .await?;
     tracing::info!(
         agents = new.agents.iter().count(),
         peps = new.peps.iter().count(),

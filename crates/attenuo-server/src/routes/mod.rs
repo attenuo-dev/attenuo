@@ -185,14 +185,28 @@ pub(crate) fn audit_admin(
     Ok(id)
 }
 
-/// Append the record of an operator's lease revocation or keys reload: an action that has
-/// taken effect, and that must not be undone because its record cannot be written (undoing a
-/// revocation would be the unsafe direction, and a keys reload is how the signer is fixed).
-/// The record is allowed (`admin_action`) and uses the audit log's checkpoint slack
+/// Whether [`audit_taken_action`] may use the audit log's checkpoint slack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slack {
+    /// A defensive or recovery action that changed something: a lease revocation that
+    /// revoked a lease, a keys reload that changed a key, an operators or agents reload that
+    /// only removes or narrows entries.
+    Use,
+    /// Anything else: a revocation or keys reload that changed nothing, a budget refund. Its
+    /// record is appended as any other; when that fails it goes unaudited as below.
+    No,
+}
+
+/// Append the record of an operator's action that has taken effect, and that must not be
+/// undone because its record cannot be written: a lease revocation (undoing it would be the
+/// unsafe direction), a keys reload (how the signer is fixed), an operators or agents reload
+/// that only removes or narrows entries (how a leaked credential is taken away), and a
+/// budget refund (two stores, see ADR-0035). The record is allowed (`admin_action`). With
+/// [`Slack::Use`] it uses the audit log's checkpoint slack
 /// ([`attenuo_audit::SqliteAudit::append_with_slack`]): while the external signer cannot sign
 /// the checkpoint the log is at, up to `min(64, checkpoint_every)` such records are written
-/// anyway. Only these two actions call this; nothing an agent or an unauthenticated caller
-/// can cause uses the slack.
+/// anyway. Only those actions, and only when they changed something, use it; nothing an agent
+/// or an unauthenticated caller can cause does.
 ///
 /// Returns the record's id, or `None` when it could not be written even so: the slack is used
 /// up, or the log fails. The action stands then; the record it would have had, with its
@@ -205,6 +219,7 @@ pub(crate) fn audit_taken_action(
     leases: Vec<LeaseId>,
     arguments: Value,
     now: OffsetDateTime,
+    slack: Slack,
 ) -> Option<uuid::Uuid> {
     let record = admin_record(
         actor,
@@ -217,10 +232,11 @@ pub(crate) fn audit_taken_action(
     );
     let id = record.id;
     let logged = serde_json::to_string(&record).unwrap_or_default();
-    match state
-        .metrics
-        .time_audit_append(|| state.audit.append_with_slack(record))
-    {
+    let appended = state.metrics.time_audit_append(|| match slack {
+        Slack::Use => state.audit.append_with_slack(record),
+        Slack::No => attenuo_audit::AuditSink::append(state.audit.as_ref(), record),
+    });
+    match appended {
         Ok(_) => Some(id),
         Err(e) => {
             state.metrics.admin_action_unaudited(tool);
@@ -228,6 +244,9 @@ pub(crate) fn audit_taken_action(
             let what = match tool {
                 "admin.lease.revoke" => "admin revoke",
                 "admin.keys.reload" => "keys reload",
+                "admin.budget.refund" => "budget refund",
+                "admin.operators.reload" => "operators reload",
+                "admin.agents.reload" => "agents reload",
                 other => other,
             };
             tracing::error!(
