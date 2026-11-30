@@ -1,0 +1,450 @@
+//! Plan items 9 to 11, on a log that signs checkpoints: verify finds edited, deleted and
+//! reordered rows; checkpoints at boundaries; a signer that is down at a boundary; the slack
+//! for eligible records only; a prune behind its anchor and its guards; reads clamped to the
+//! anchor; an export that never passes the head; a second checkpoint at a seq; a batch at a
+//! boundary the signer cannot sign.
+//!
+//! Item 11 as the plan words it ("the prefix commits, the rest waits and then fails") is the
+//! rule of ADR-0037 section 6, which PR 4a brings. Until then a batch that reaches a boundary
+//! it cannot sign fails whole and is retried one record at a time, so what the case can
+//! assert on every backend is what both rules give: no ordinary record past the boundary is
+//! written, the slack records are, up to the slack, one at a time.
+
+use std::sync::{Arc, Barrier};
+
+use attenuo_audit::{
+    checkpoint_slack, slack_eligible, AuditError, AuditSink, AuditStore, EntryFilter, Order,
+    PruneExpect, PruneGuard, PruneLimits, PruneOutcome, VerifyReport,
+};
+use attenuo_token::Issuer;
+use time::{Duration, OffsetDateTime};
+
+use crate::common::{record, t0};
+use crate::factory::{Db, Edit, Factory, Options};
+use crate::support::{keys, policies_reload, prune_record, revocation, switched_issuer, Switch};
+
+/// A fresh database whose log signs a checkpoint every `every` entries with a switchable key.
+fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
+    let (switch, issuer) = switched_issuer();
+    let db = f.open_with(Options {
+        checkpoints: Some((issuer.detached_signer(), every)),
+    });
+    (switch, issuer, db)
+}
+
+fn fill(log: &dyn AuditSink, from: usize, to: usize) {
+    for i in from..to {
+        log.append(record(i)).unwrap();
+    }
+}
+
+fn head(log: &dyn AuditStore) -> u64 {
+    log.head().unwrap().map_or(0, |e| e.seq)
+}
+
+fn checkpoint_seqs(log: &dyn AuditStore) -> Vec<u64> {
+    log.checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect()
+}
+
+fn is_signer_error<T: std::fmt::Debug>(r: &Result<T, AuditError>) -> bool {
+    matches!(r, Err(AuditError::Signer(_)))
+}
+
+/// Long after every record: nothing is too recent.
+fn now() -> OffsetDateTime {
+    t0() + Duration::days(200)
+}
+
+fn limits() -> PruneLimits {
+    PruneLimits {
+        min_age: Duration::days(90),
+        sink: None,
+        now: now(),
+    }
+}
+
+fn guard(r: Result<PruneOutcome, AuditError>) -> PruneGuard {
+    match r {
+        Err(AuditError::PruneRefused { guard, .. }) => guard,
+        other => panic!("expected a refused prune, got {other:?}"),
+    }
+}
+
+/// A prune of `log` through `through`, describing its archive as `from..=through`.
+fn prune(
+    log: &dyn AuditStore,
+    through: u64,
+    digest: &str,
+    expect: &PruneExpect,
+    limits: &PruneLimits,
+) -> Result<PruneOutcome, AuditError> {
+    log.prune_through_expecting(through, Some(digest.into()), expect, limits, &prune_record)
+}
+
+fn expect_of(log: &dyn AuditStore, from: u64, through: u64) -> PruneExpect {
+    PruneExpect {
+        from: Some(from),
+        through_hash: Some(log.entry_at(through).unwrap().unwrap().entry_hash),
+    }
+}
+
+const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+pub fn verify_detects_edited_deleted_and_reordered_rows(f: &dyn Factory) {
+    let db = f.open();
+    fill(&*db.log, 0, 6);
+    f.edit(
+        &db,
+        Edit::RecordTool {
+            seq: 4,
+            from: "create_issue".into(),
+            to: "delete_repo".into(),
+        },
+    );
+    assert_eq!(
+        db.log.verify_chain().unwrap(),
+        VerifyReport {
+            entries: 4,
+            ok: false,
+            first_bad_seq: Some(4),
+            unauthenticated_start: None
+        }
+    );
+
+    let db = f.open();
+    fill(&*db.log, 0, 7);
+    f.edit(&db, Edit::DeleteEntry(4));
+    let report = db.log.verify_chain().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.first_bad_seq, Some(5), "the row after the gap");
+    assert_eq!(report.entries, 4, "three good rows plus the bad one");
+
+    let db = f.open();
+    fill(&*db.log, 0, 4);
+    f.edit(&db, Edit::SwapEntries(2, 3));
+    let report = db.log.verify_chain().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.first_bad_seq, Some(2));
+}
+
+pub fn checkpoints_at_boundaries(f: &dyn Factory) {
+    let (_, issuer, db) = signed(f, 3);
+    let log = db.audit();
+    fill(log, 0, 7);
+    assert_eq!(checkpoint_seqs(log), [3, 6]);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(
+        (report.entries, report.checkpoints, report.last_signed_seq),
+        (7, 2, Some(6))
+    );
+    assert_eq!(report.unsigned_tail, 1);
+    assert_eq!(log.checkpoint_covering(4).unwrap().unwrap().seq, 6);
+    assert_eq!(log.checkpoint_covering(7).unwrap(), None);
+    // The timer's checkpoint of the head, once.
+    let cp = log
+        .checkpoint_if_new(now())
+        .unwrap()
+        .expect("the head is new");
+    assert_eq!(cp.seq, 7);
+    assert_eq!(cp.head_hash, log.entry_at(7).unwrap().unwrap().entry_hash);
+    assert_eq!(log.checkpoint_if_new(now()).unwrap(), None);
+    assert_eq!(checkpoint_seqs(log), [3, 6, 7]);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok && report.unsigned_tail == 0, "{report:?}");
+    // Keys that did not sign them: every checkpoint is reported bad.
+    let (_, stranger) = switched_issuer();
+    let report = log.verify_chain_signed(&keys(&stranger)).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.bad_checkpoints.len(), 3);
+}
+
+pub fn signer_down_at_a_boundary(f: &dyn Factory) {
+    let (switch, issuer, db) = signed(f, 4);
+    let log = db.audit();
+    fill(log, 0, 3);
+    switch.set_down(true);
+    // Seq 4 is a boundary: nothing is written, through either door.
+    assert!(is_signer_error(&log.append(record(3))));
+    assert!(is_signer_error(&log.append_synced(record(3))));
+    assert!(is_signer_error(&log.checkpoint_signed(now())));
+    assert_eq!(head(log), 3);
+    assert!(checkpoint_seqs(log).is_empty());
+    // Back up: the next append signs the boundary.
+    switch.set_down(false);
+    log.append(record(3)).unwrap();
+    assert_eq!(head(log), 4);
+    assert_eq!(checkpoint_seqs(log), [4]);
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}
+
+pub fn slack_only_for_eligible_records(f: &dyn Factory) {
+    let (switch, issuer, db) = signed(f, 4);
+    let log = db.audit();
+    fill(log, 0, 3);
+    switch.set_down(true);
+    assert!(!slack_eligible(&policies_reload(3)));
+    assert!(!slack_eligible(&record(3)));
+    assert!(slack_eligible(&revocation(3)));
+    assert!(is_signer_error(&log.append_with_slack(policies_reload(3))));
+    assert!(is_signer_error(&log.append_with_slack(record(3))));
+    // An eligible record through the ordinary door does not take the slack either.
+    assert!(is_signer_error(&log.append(revocation(3))));
+    assert_eq!(head(log), 3);
+    let slack = checkpoint_slack(4);
+    assert_eq!(slack, 4);
+    for i in 0..slack {
+        let e = log.append_with_slack(revocation(10 + i as usize)).unwrap();
+        assert_eq!(e.seq, 4 + i);
+    }
+    assert!(is_signer_error(&log.append_with_slack(revocation(20))));
+    assert!(is_signer_error(&log.append(record(20))));
+    assert_eq!(head(log), 3 + slack);
+    assert!(checkpoint_seqs(log).is_empty());
+    switch.set_down(false);
+    log.append(record(21)).unwrap();
+    assert_eq!(checkpoint_seqs(log), [8]);
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}
+
+pub fn a_batch_at_an_unsignable_boundary(f: &dyn Factory) {
+    let (switch, issuer, db) = signed(f, 4);
+    let log = db.audit.clone().unwrap();
+    fill(&*log, 0, 3);
+    switch.set_down(true);
+    let slack = checkpoint_slack(4);
+    let ordinary = 6;
+    let eligible = slack as usize + 2;
+    let barrier = Arc::new(Barrier::new(ordinary + eligible));
+    let results: Vec<(bool, Result<u64, AuditError>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..ordinary + eligible)
+            .map(|i| {
+                let (log, barrier) = (&log, &barrier);
+                scope.spawn(move || {
+                    let slack_record = i >= ordinary;
+                    barrier.wait();
+                    let r = if slack_record {
+                        log.append_with_slack(revocation(100 + i))
+                    } else {
+                        log.append(record(100 + i))
+                    };
+                    (slack_record, r.map(|e| e.seq))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (slack_record, r) in &results {
+        if !slack_record {
+            assert!(is_signer_error(r), "an ordinary record was written: {r:?}");
+        }
+    }
+    let mut written: Vec<u64> = results
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().ok().copied())
+        .collect();
+    written.sort_unstable();
+    assert_eq!(written, (4..4 + slack).collect::<Vec<_>>());
+    let refused = results
+        .iter()
+        .filter(|(s, r)| *s && is_signer_error(r))
+        .count();
+    assert_eq!(refused, eligible - slack as usize);
+    assert_eq!(head(&*log), 3 + slack);
+    for e in log.range(4, 100).unwrap() {
+        assert_eq!(e.record.tool, "admin.lease.revoke", "seq {}", e.seq);
+    }
+    switch.set_down(false);
+    log.append(record(200)).unwrap();
+    assert_eq!(checkpoint_seqs(&*log), [8]);
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}
+
+pub fn prune_and_anchors(f: &dyn Factory) {
+    let (_, issuer, db) = signed(f, 2);
+    let log = db.audit();
+    fill(log, 0, 10);
+    assert_eq!(log.pruned_through().unwrap(), None);
+    assert_eq!(log.first_retained_seq().unwrap(), 1);
+    // The guards, each with its own refusal, and nothing written.
+    let at = |s| expect_of(log, 1, s);
+    assert_eq!(
+        guard(prune(log, 3, DIGEST, &at(3), &limits())),
+        PruneGuard::NotAtCheckpoint
+    );
+    let early = PruneLimits {
+        now: t0(),
+        ..limits()
+    };
+    assert_eq!(
+        guard(prune(log, 4, DIGEST, &at(4), &early)),
+        PruneGuard::TooRecent
+    );
+    let wrong_start = PruneExpect {
+        from: Some(2),
+        ..at(4)
+    };
+    assert_eq!(
+        guard(prune(log, 4, DIGEST, &wrong_start, &limits())),
+        PruneGuard::ArchiveMismatch
+    );
+    let wrong_hash = PruneExpect {
+        through_hash: Some("0".repeat(64)),
+        ..at(4)
+    };
+    assert_eq!(
+        guard(prune(log, 4, DIGEST, &wrong_hash, &limits())),
+        PruneGuard::ArchiveMismatch
+    );
+    assert_eq!(head(log), 10);
+    assert_eq!(log.newest_anchor().unwrap(), None);
+
+    let out = prune(log, 4, DIGEST, &at(4), &limits()).unwrap();
+    assert!(!out.already);
+    assert_eq!(out.anchor.anchor.through_seq, 4);
+    assert_eq!(
+        out.anchor.anchor.prune_seq, 11,
+        "the prune record follows the head"
+    );
+    assert_eq!(out.anchor.state, attenuo_audit::AnchorState::Deleting);
+    assert_eq!(log.pruned_through().unwrap(), Some(4));
+    assert_eq!(log.first_retained_seq().unwrap(), 5);
+    assert_eq!(log.newest_anchor().unwrap(), Some(out.anchor.clone()));
+    // The same request again finds it made; another archive digest is a conflict.
+    let again = prune(log, 4, DIGEST, &PruneExpect::default(), &limits()).unwrap();
+    assert!(again.already);
+    assert_eq!(again.anchor.anchor, out.anchor.anchor);
+    assert_eq!(
+        guard(prune(
+            log,
+            4,
+            &"2".repeat(64),
+            &PruneExpect::default(),
+            &limits()
+        )),
+        PruneGuard::Conflict
+    );
+    // Another prune waits for the deletes.
+    assert_eq!(
+        guard(prune(log, 6, DIGEST, &expect_of(log, 5, 6), &limits())),
+        PruneGuard::InProgress
+    );
+    let mut deleted = 0;
+    loop {
+        let step = log.prune_step(3).unwrap();
+        deleted += step.deleted;
+        if step.done || step.through_seq.is_none() {
+            break;
+        }
+    }
+    assert_eq!(deleted, 4);
+    assert_eq!(
+        log.newest_anchor().unwrap().unwrap().state,
+        attenuo_audit::AnchorState::Done
+    );
+    assert_eq!(
+        guard(prune(log, 2, DIGEST, &PruneExpect::default(), &limits())),
+        PruneGuard::AlreadyPruned
+    );
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!((report.pruned_through, report.anchors), (Some(4), 1));
+}
+
+pub fn reads_clamp_to_the_anchor(f: &dyn Factory) {
+    let (_, _, db) = signed(f, 2);
+    let log = db.audit();
+    fill(log, 0, 10);
+    prune(log, 4, DIGEST, &expect_of(log, 1, 4), &limits()).unwrap();
+    // Committed, deletes not yet run: every read starts after the boundary already.
+    for done in [false, true] {
+        if done {
+            while !log.prune_step(100).unwrap().done {}
+        }
+        assert_eq!(log.range(1, 100).unwrap()[0].seq, 5, "done {done}");
+        assert_eq!(log.entry_at(2).unwrap(), None, "done {done}");
+        assert_eq!(log.entry_at(5).unwrap().unwrap().seq, 5, "done {done}");
+        let matching = log
+            .entries_matching(1, 100, &EntryFilter::default(), Order::Ascending, 100)
+            .unwrap();
+        assert_eq!(matching[0].seq, 5, "done {done}");
+        assert_eq!(matching.last().unwrap().seq, 11, "done {done}");
+        let mut out = Vec::new();
+        assert!(matches!(
+            log.write_export(1, 6, "2026-01-01T00:00:00Z".into(), &mut out),
+            Err(AuditError::Export(_))
+        ));
+        assert!(matches!(
+            log.write_export(4, 6, "2026-01-01T00:00:00Z".into(), &mut out),
+            Err(AuditError::Export(_))
+        ));
+        let mut out = Vec::new();
+        assert_eq!(
+            log.write_export(5, 11, "2026-01-01T00:00:00Z".into(), &mut out)
+                .unwrap(),
+            7
+        );
+    }
+}
+
+pub fn export_never_passes_the_head(f: &dyn Factory) {
+    let (_, _, db) = signed(f, 2);
+    let log = db.audit();
+    fill(log, 0, 5);
+    let at = || "2026-01-01T00:00:00Z".to_string();
+    for (from, through) in [(1, 6), (0, 3), (3, 2), (6, 6)] {
+        let mut out = Vec::new();
+        let r = log.write_export(from, through, at(), &mut out);
+        assert!(
+            matches!(r, Err(AuditError::Export(_))),
+            "{from}..={through}: {r:?}"
+        );
+    }
+    let mut out = Vec::new();
+    assert_eq!(log.write_export(1, 5, at(), &mut out).unwrap(), 5);
+    fill(log, 5, 8);
+    // Written again with the same time, the same range gives the same bytes; the entries
+    // appended since are not in it.
+    let mut again = Vec::new();
+    assert_eq!(log.write_export(1, 5, at(), &mut again).unwrap(), 5);
+    assert_eq!(out, again);
+    let export = attenuo_audit::parse_export(std::str::from_utf8(&out).unwrap()).unwrap();
+    let seqs: Vec<u64> = export.entries.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    assert!(export.checkpoints.iter().all(|c| c.seq <= 5));
+    let mut out = Vec::new();
+    assert_eq!(log.write_export(4, 8, at(), &mut out).unwrap(), 5);
+}
+
+pub fn a_second_checkpoint_at_a_seq_is_the_stored_one(f: &dyn Factory) {
+    let (_, issuer, db) = signed(f, 100);
+    let log = db.audit();
+    fill(log, 0, 3);
+    let first = log.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
+    assert_eq!(first.seq, 3);
+    // Asked again later, with nothing appended: the stored row, not a new signature.
+    let second = log.checkpoint_signed(t0() + Duration::hours(2)).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(log.checkpoint_if_new(now()).unwrap(), None);
+    assert_eq!(checkpoint_seqs(log), [3]);
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+    // A stored row at the head's seq that disagrees with the log: nothing is signed over it.
+    f.edit(
+        &db,
+        Edit::CheckpointHeadHash {
+            seq: 3,
+            hash: "0".repeat(64),
+        },
+    );
+    let r = log.checkpoint_signed(t0() + Duration::hours(3));
+    assert!(
+        matches!(r, Err(AuditError::Corrupt { seq: 3, .. })),
+        "{r:?}"
+    );
+    assert_eq!(checkpoint_seqs(log), [3]);
+    assert!(!log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}

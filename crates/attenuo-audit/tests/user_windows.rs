@@ -2,13 +2,13 @@
 //! the same transaction as limits and run usage, shared by every run of one user (issuer and
 //! subject), never refusing, refunded once with their decision, untouched by revocation, kept
 //! in the SQLite file only under a keyed digest of the user, and pruned by the window's end.
-//! Every behaviour test runs against both stores and compares them.
+//! The behaviour every backend shares is asserted once per backend in the conformance suite
+//! (`tests/conformance/`); these are the rest, most against both stores.
 
 mod common;
 
 use attenuo_audit::{
-    window_prunable, AuditError, ChargeOutcome, LeaseStore, MemoryLeaseStore, RunLimits,
-    SqliteLeaseStore,
+    AuditError, ChargeOutcome, LeaseStore, MemoryLeaseStore, RunLimits, SqliteLeaseStore,
 };
 use attenuo_core::limits::{usage_charges, MAX_LIMIT};
 use attenuo_core::windows::window_charges;
@@ -169,149 +169,6 @@ fn an_exhausted_limit_charges_no_window_and_a_window_never_refuses() {
             "{name}: {again:?}"
         );
     }
-}
-
-#[test]
-fn a_refund_returns_window_charges_once_to_their_window() {
-    for (name, store) in stores() {
-        let store = store.as_ref();
-        charge(
-            store,
-            "d1",
-            &usage("run-a", 300),
-            &windows("alice", 300, t0()),
-        );
-        charge(
-            store,
-            "d2",
-            &usage("run-b", MAX_LIMIT),
-            &windows("alice", MAX_LIMIT, t0()),
-        );
-        // Window charges only (the run's usage was ended by a revocation, say).
-        charge(store, "d3", &[], &windows("alice", 5, t0()));
-        assert_eq!(
-            store.refund("d2", t0()).unwrap(),
-            0,
-            "{name}: windows are not counted"
-        );
-        assert_eq!(
-            store.window_used(&windows("alice", 0, t0())).unwrap(),
-            vec![2, 305, 2, 305],
-            "{name}: recomputed from the charges left, not MAX - MAX"
-        );
-        assert!(matches!(
-            store.refund("d2", t0()),
-            Err(AuditError::ChargeRefunded(_))
-        ));
-        assert_eq!(store.refund("d3", t0()).unwrap(), 0, "{name}");
-        assert!(matches!(
-            store.refund("d3", t0()),
-            Err(AuditError::ChargeRefunded(_))
-        ));
-        assert_eq!(
-            store.window_used(&windows("alice", 0, t0())).unwrap(),
-            vec![1, 300, 1, 300],
-            "{name}"
-        );
-        assert!(matches!(
-            store.refund("nothing", t0()),
-            Err(AuditError::UnknownCharge(_))
-        ));
-    }
-}
-
-#[test]
-fn revoking_a_run_does_not_reset_the_window() {
-    for (name, store) in stores() {
-        let store = store.as_ref();
-        let root = LeaseId::new("run-a");
-        store
-            .register(&root, None, t0() + Duration::hours(1))
-            .unwrap();
-        charge(
-            store,
-            "d1",
-            &usage("run-a", 900),
-            &windows("alice", 900, t0()),
-        );
-        store.revoke(&root, "test", t0()).unwrap();
-        assert_eq!(
-            store.budget_used(&usage("run-a", 0)).unwrap(),
-            vec![0, 0],
-            "{name}: the run's usage ends with it"
-        );
-        assert_eq!(
-            store.window_used(&windows("alice", 0, t0())).unwrap(),
-            vec![1, 900, 1, 900],
-            "{name}: the user's window does not"
-        );
-        // The decision's window part can still be refunded.
-        assert_eq!(store.refund("d1", t0()).unwrap(), 0, "{name}");
-        assert_eq!(
-            store.window_used(&windows("alice", 0, t0())).unwrap(),
-            vec![0, 0, 0, 0],
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn windows_are_pruned_by_their_end_never_while_open() {
-    let retention = Duration::days(35);
-    for (name, store) in stores() {
-        let store = store.as_ref();
-        let old = t0() - Duration::days(40);
-        store
-            .charge_windowed("old", &[], &windows("alice", 1, old), old, false)
-            .unwrap();
-        charge(store, "new", &[], &windows("alice", 2, t0()));
-        // With a zero retention, only ended windows go: the hour ended, the day did not.
-        let p = store
-            .prune_user_windows(t0() + Duration::minutes(61), Duration::ZERO, 1000)
-            .unwrap();
-        assert_eq!(
-            p.pruned_windows, 6,
-            "{name}: both old windows and the new hour"
-        );
-        assert_eq!(p.pruned_charges, 6, "{name}");
-        assert!(p.wrapped, "{name}");
-        assert_eq!(
-            store.window_used(&windows("alice", 0, t0())).unwrap(),
-            vec![0, 0, 1, 2],
-            "{name}: the open day is kept"
-        );
-        // Under the real retention, the open day is kept for 35 days after it ends.
-        let p = store
-            .prune_user_windows(t0() + Duration::days(30), retention, 1000)
-            .unwrap();
-        assert_eq!(p.pruned_windows, 0, "{name}");
-        let p = store
-            .prune_user_windows(t0() + Duration::days(37), retention, 1)
-            .unwrap();
-        assert_eq!(
-            (p.pruned_windows, p.wrapped),
-            (1, false),
-            "{name}: a bounded pass"
-        );
-        let p = store
-            .prune_user_windows(t0() + Duration::days(37), retention, 1)
-            .unwrap();
-        assert_eq!(p.pruned_windows, 1, "{name}");
-        assert!(matches!(
-            store.refund("new", t0()),
-            Err(AuditError::UnknownCharge(_))
-        ));
-    }
-    assert!(!window_prunable(
-        100,
-        OffsetDateTime::from_unix_timestamp(150).unwrap(),
-        Duration::seconds(50)
-    ));
-    assert!(window_prunable(
-        100,
-        OffsetDateTime::from_unix_timestamp(151).unwrap(),
-        Duration::seconds(50)
-    ));
 }
 
 #[test]
