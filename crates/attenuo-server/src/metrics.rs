@@ -842,7 +842,7 @@ impl Metrics {
 
     fn render_audit_export(&self, out: &mut String) {
         type Pick = fn(&ExportCounters) -> &AtomicU64;
-        let series: [(&str, &str, &str, Pick); 6] = [
+        let series: [(&str, &str, &str, Pick); 7] = [
             (
                 "audit_export_records_delivered_total",
                 "counter",
@@ -883,6 +883,13 @@ impl Metrics {
                 "The seq of the last audit record an [[audit.export]] sink has delivered (its \
                  cursor).",
                 |c| &c.delivered_seq,
+            ),
+            (
+                "audit_export_prune_holds_total",
+                "counter",
+                "Prunes of the audit log, manual or automatic, refused or skipped because an \
+                 [[audit.export]] sink had not delivered the records (export_behind).",
+                |c| &c.prune_holds,
             ),
         ];
         let sinks = self
@@ -1551,6 +1558,8 @@ pub struct ExportCounters {
     pub lag_seconds: AtomicU64,
     /// The cursor.
     pub delivered_seq: AtomicU64,
+    /// Prunes refused or skipped because the sink had not delivered the records.
+    pub prune_holds: AtomicU64,
 }
 
 /// The `kind` label values of `run_state_pruned_total`, in [`Metrics::run_state_pruned`]'s

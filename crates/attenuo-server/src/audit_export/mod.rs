@@ -48,6 +48,7 @@ use attenuo_audit::{
 };
 use attenuo_core::{Clock, RecordKind};
 use serde::Serialize;
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::config::NOTIFY_SECRET_MIN_LEN;
@@ -276,7 +277,28 @@ pub enum SinkState {
     Halted,
     /// The sink's thread has ended (shutdown).
     Stopped,
+    /// The sink's thread stopped on an internal error (a panic): nothing more is sent until
+    /// the server is restarted.
+    Failed,
 }
+
+impl SinkState {
+    /// The value as the status and the log write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ok => "ok",
+            Self::Retrying => "retrying",
+            Self::Halted => "halted",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Failed attempts in a row after which a sink is reported degraded, whatever its lag: with
+/// the default backoff (0.5 s doubling) that is about 8 seconds of failures.
+pub const DEGRADED_AFTER_FAILURES: u32 = 5;
 
 /// What a sink's thread reports, for `/readyz`, the admin route and the metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -289,7 +311,8 @@ pub struct SinkStatus {
     pub host: String,
     /// What it is doing.
     pub state: SinkState,
-    /// Halted, or its lag in seconds above `degraded_lag_seconds`.
+    /// Halted or failed, [`DEGRADED_AFTER_FAILURES`] failed attempts in a row, or its lag in
+    /// seconds above `degraded_lag_seconds`.
     pub degraded: bool,
     /// Records after the cursor.
     pub lag_records: u64,
@@ -304,6 +327,9 @@ pub struct SinkStatus {
     /// After a restart: the records from just after the cursor through this seq were in a
     /// batch that may have arrived before the stop, and are sent again.
     pub possible_duplicates_through: Option<u64>,
+    /// When a prune was last refused or skipped because this sink had not delivered the
+    /// records (RFC 3339); `None` since start.
+    pub prune_held_at: Option<String>,
 }
 
 struct Shared {
@@ -321,8 +347,24 @@ impl Shared {
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was = (s.state, s.degraded);
         f(&mut s);
-        s.degraded = s.state == SinkState::Halted || s.lag_seconds > self.degraded_lag;
+        s.degraded = matches!(s.state, SinkState::Halted | SinkState::Failed)
+            || s.consecutive_failures >= DEGRADED_AFTER_FAILURES
+            || s.lag_seconds > self.degraded_lag;
+        // Logged when it changes, not on every probe of `/readyz`.
+        if s.degraded && !was.1 {
+            tracing::warn!(
+                sink = %s.name,
+                state = s.state.as_str(),
+                lag_records = s.lag_records,
+                lag_seconds = s.lag_seconds,
+                consecutive_failures = s.consecutive_failures,
+                "[[audit.export]]: the sink is degraded"
+            );
+        } else if !s.degraded && was.1 {
+            tracing::info!(sink = %s.name, state = s.state.as_str(), "[[audit.export]]: the sink is no longer degraded");
+        }
     }
 
     fn snapshot(&self) -> SinkStatus {
@@ -422,9 +464,11 @@ impl SinkHandle {
                 last_error: None,
                 delivered_since_start: 0,
                 possible_duplicates_through: possible,
+                prune_held_at: None,
             }),
         });
         let (tx, rx) = std::sync::mpsc::channel();
+        let watch = shared.clone();
         let worker = Worker {
             seen_dropped: cursor.as_ref().map_or(0, |c| c.dropped_total),
             sink: s,
@@ -441,7 +485,24 @@ impl SinkHandle {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(worker.run()),
+                    Ok(rt) => {
+                        let run = std::panic::AssertUnwindSafe(|| rt.block_on(worker.run()));
+                        if std::panic::catch_unwind(run).is_err() {
+                            tracing::error!(
+                                sink = %watch.snapshot().name,
+                                "[[audit.export]]: the sink stopped on an internal error; \
+                                 nothing more is sent until the server is restarted, which \
+                                 resumes from the cursor"
+                            );
+                            watch.update(|s| {
+                                s.state = SinkState::Failed;
+                                s.last_error = Some(
+                                    "the sink stopped on an internal error; restart the server"
+                                        .into(),
+                                );
+                            });
+                        }
+                    }
                     Err(e) => tracing::error!(
                         error = %e,
                         "[[audit.export]]: the sink's runtime could not start"
@@ -487,6 +548,13 @@ impl AuditExport {
     /// Each sink's status, in configuration order.
     pub fn status(&self) -> Vec<SinkStatus> {
         self.sinks.iter().map(|s| s.shared.snapshot()).collect()
+    }
+
+    /// Record on sink `name` that a prune was held back by it at `at`.
+    fn prune_held(&self, name: &str, at: String) {
+        if let Some(s) = self.sinks.iter().find(|s| s.name == name) {
+            s.shared.update(|st| st.prune_held_at = Some(at));
+        }
     }
 
     /// Stop every sink: each delivers what was committed until `grace` has passed, then its
@@ -692,7 +760,13 @@ impl Worker {
             return Step::Idle;
         };
         if let Some(why) = continuity(&cursor, &entries) {
-            return Step::Halted(why);
+            // A prune that `max_lag_records` let past the cursor between the read of the
+            // cursor and the read of the range moves the cursor: look again, do not halt.
+            return match audit.export_cursor(self.name()) {
+                Ok(Some(again)) if again != cursor => Step::Progress,
+                Ok(_) => Step::Halted(why),
+                Err(e) => Step::Store(e.to_string()),
+            };
         }
         let lag_seconds = u64::try_from((now - first.record.at).whole_seconds()).unwrap_or(0);
         self.counters
@@ -721,7 +795,7 @@ impl Worker {
         }
         // Not held across the network: a stopped server's store closes meanwhile.
         drop(audit);
-        match self.deliver(&batch, progress.after).await {
+        match self.deliver(&batch, progress.after, first.record.at).await {
             Delivery::Accepted => {}
             Delivery::Superseded => return Step::Progress,
             Delivery::Stopped => return Step::Stopped,
@@ -758,7 +832,7 @@ impl Worker {
     /// flight and is sent again after the next start); [`Delivery::Superseded`] when, between
     /// two attempts, a prune moved the cursor past `after` (the batch holds pruned records, so
     /// the next one is built from the new cursor and carries `stream.dropped`).
-    async fn deliver(&mut self, batch: &Batch, after: u64) -> Delivery {
+    async fn deliver(&mut self, batch: &Batch, after: u64, oldest: OffsetDateTime) -> Delivery {
         let cfg = &self.sink.cfg;
         let backoff = Backoff {
             initial: Duration::from_millis(cfg.initial_backoff_ms),
@@ -808,10 +882,54 @@ impl Worker {
                             return Delivery::Superseded;
                         }
                     }
+                    // The log keeps growing while the batch waits: the lag is what it is now.
+                    if let Ok(head) = audit.export_head() {
+                        let lag_records = head.saturating_sub(after);
+                        let lag_seconds =
+                            u64::try_from((self.clock.now_utc() - oldest).whole_seconds())
+                                .unwrap_or(0);
+                        self.counters
+                            .lag_records
+                            .store(lag_records, Ordering::Relaxed);
+                        self.counters
+                            .lag_seconds
+                            .store(lag_seconds, Ordering::Relaxed);
+                        self.shared.update(|s| {
+                            s.lag_records = lag_records;
+                            s.lag_seconds = lag_seconds;
+                        });
+                    }
                 }
             }
         }
     }
+}
+
+/// A prune (manual or automatic) was refused or skipped with `export_behind`: find the sink
+/// that holds it back now, count it (`audit_export_prune_holds_total{sink}`) and show it on
+/// the sink's status (`prune_held_at`), so an operator sees which sink blocks retention.
+/// Reads the cursors; never fails (a store error leaves the count as it is).
+pub fn note_prune_held(state: &crate::AppState) {
+    let Ok(Some((_, name))) = state.audit.export_prune_hold() else {
+        return;
+    };
+    state
+        .metrics
+        .audit_export_sink(&name)
+        .prune_holds
+        .fetch_add(1, Ordering::Relaxed);
+    let at = state
+        .now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    if let Some(e) = &state.audit_export {
+        e.prune_held(&name, at);
+    }
+    tracing::warn!(
+        sink = %name,
+        "[[audit.export]]: a prune of the audit log waits for this sink, which has not \
+         delivered the records; fix the receiver, or set the sink's max_lag_records"
+    );
 }
 
 /// The batch of `entries` (read after `cursor`) for sink `cfg`, and the progress it makes:

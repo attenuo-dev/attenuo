@@ -2264,6 +2264,13 @@ pub async fn audit_export_sinks(
                 "last_error": st.last_error,
                 "delivered_since_start": st.delivered_since_start,
                 "possible_duplicates_through": st.possible_duplicates_through,
+                "prune_held_at": st.prune_held_at,
+                // How far this sink lets a prune go now: its cursor, or with
+                // `max_lag_records` the head minus that when it is further.
+                "prune_allowed_through": cursor.map(|c| match c.max_lag_records {
+                    Some(lag) => c.delivered_seq.max(head.saturating_sub(lag)),
+                    None => c.delivered_seq,
+                }),
                 "cursor": cursor,
             })
         })

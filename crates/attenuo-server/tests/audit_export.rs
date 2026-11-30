@@ -51,6 +51,8 @@ enum Mode {
     HugeChunked,
     /// 200 with the Splunk HEC body of a refused event (`code` 6).
     HecError,
+    /// 200 with a body that is not a Splunk HEC answer.
+    HecPlain,
 }
 
 struct Collector {
@@ -127,6 +129,7 @@ async fn ingest(State(c): State<Arc<Collector>>, headers: HeaderMap, body: Bytes
             let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
             (StatusCode::OK, body).into_response()
         }
+        Mode::HecPlain => (StatusCode::OK, "OK").into_response(),
         Mode::HecError => {
             (StatusCode::OK, r#"{"text":"Invalid data format","code":6}"#).into_response()
         }
@@ -467,7 +470,8 @@ async fn records_arrive_in_order_once_signed_and_with_their_headers() {
     let (code, r) = srv.readyz().await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(r["checks"]["audit_export"], "ok", "{r}");
-    assert_eq!(r["audit_export"]["siem"]["state"], "ok", "{r}");
+    // The probe is not authenticated: no sink names or lag there.
+    assert!(r.get("audit_export").is_none(), "{r}");
     srv.down().await;
 }
 
@@ -500,10 +504,12 @@ async fn an_outage_across_a_restart_ends_with_every_record_and_no_gap() {
     assert_eq!(r["ready"], true);
     assert_eq!(r["degraded"], true, "{r}");
     assert_eq!(r["checks"]["audit_export"], "degraded", "{r}");
-    assert_eq!(r["audit_export"]["siem"]["degraded"], true, "{r}");
+    assert!(r.get("audit_export").is_none(), "{r}");
+    let v = srv.sinks().await;
+    assert_eq!(v["sinks"][0]["degraded"], true, "{v}");
     assert!(
-        r["audit_export"]["siem"]["lag_seconds"].as_u64().unwrap() > 86_400,
-        "{r}"
+        v["sinks"][0]["lag_seconds"].as_u64().unwrap() > 86_400,
+        "{v}"
     );
     let m = srv.metrics();
     assert!(
@@ -555,6 +561,129 @@ async fn an_outage_across_a_restart_ends_with_every_record_and_no_gap() {
         last["stream"]["prev_seq"], 0,
         "the new cursor's first record"
     );
+    srv.down().await;
+}
+
+/// A dead collector and FRESH records: the sink is reported degraded after
+/// `DEGRADED_AFTER_FAILURES` failed attempts in a row, long before its lag reaches
+/// `degraded_lag_seconds`, and the lag it shows keeps growing while it retries the same
+/// batch (records appended meanwhile count, and so does the age of the oldest).
+#[tokio::test]
+async fn a_dead_collector_with_fresh_records_is_degraded_after_repeated_failures() {
+    let (c, rx) = collector(Mode::Fail, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir, vec![sink(&rx.url("/ingest"))]);
+    let srv = up(&cfg).await;
+    srv.append(3, RecordKind::Admin, now());
+    wait_for(|| c.attempts() >= 1).await;
+    srv.append(7, RecordKind::Admin, now());
+    let head = srv.head();
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().lag_records >= head).await;
+    wait_for(|| srv_ref.status().degraded).await;
+    let st = srv.status();
+    assert!(
+        st.consecutive_failures >= attenuo_server::audit_export::DEGRADED_AFTER_FAILURES,
+        "{st:?}"
+    );
+    assert!(
+        st.lag_seconds < 300,
+        "degraded by the failures, not by the lag: {st:?}"
+    );
+    let (code, r) = srv.readyz().await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        (&r["degraded"], &r["checks"]["audit_export"]),
+        (&json!(true), &json!("degraded")),
+        "{r}"
+    );
+    let m = srv.metrics();
+    assert_eq!(
+        metric(&m, "audit_export_lag_records", "siem"),
+        Some(head),
+        "{m}"
+    );
+    c.set(Mode::Accept);
+    wait_for(|| c.lines().len() as u64 >= head).await;
+    wait_for(|| !srv_ref.status().degraded).await;
+    srv.down().await;
+}
+
+/// The other way to degrade: a slow backoff keeps the failures below the count, and the age
+/// of the oldest record not delivered passes `degraded_lag_seconds` while the batch waits.
+#[tokio::test]
+async fn a_batch_that_waits_past_degraded_lag_seconds_is_degraded_by_its_age() {
+    let (c, rx) = collector(Mode::Fail, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sink(&rx.url("/ingest"));
+    s.degraded_lag_seconds = 1;
+    s.initial_backoff_ms = 1500;
+    s.max_backoff_seconds = 2;
+    let cfg = config(&dir, vec![s]);
+    let srv = up(&cfg).await;
+    srv.append(2, RecordKind::Admin, now());
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().lag_seconds >= 2).await;
+    let st = srv.status();
+    assert!(st.degraded, "{st:?}");
+    assert!(
+        st.consecutive_failures < attenuo_server::audit_export::DEGRADED_AFTER_FAILURES,
+        "{st:?}"
+    );
+    assert!(c.lines().is_empty());
+    srv.down().await;
+}
+
+/// A sink catching up from `start = "beginning"` over a long log, in small batches (each one
+/// a cursor write and a WAL sync), while records are appended: the appends do not wait for
+/// the syncs, which are made with no lock held. The times are printed (`--nocapture`); the
+/// bound asserted is loose, for a shared test machine: no append waits a second.
+#[tokio::test]
+async fn appends_do_not_wait_for_a_sink_catching_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    {
+        let log = attenuo_audit::SqliteAudit::open(&path).unwrap();
+        for i in 0..2000 {
+            log.append(record(i, RecordKind::Admin, now())).unwrap();
+        }
+    }
+    let (c, rx) = collector(Mode::Accept, None).await;
+    let mut s = sink(&rx.url("/ingest"));
+    s.max_batch_records = 5;
+    s.start = StartAt::Beginning;
+    let cfg = config(&dir, vec![s]);
+    let srv = up(&cfg).await;
+    let state = srv.state.clone();
+    let times = tokio::task::spawn_blocking(move || {
+        let mut t = Vec::new();
+        for i in 0..300 {
+            let started = Instant::now();
+            state
+                .audit
+                .append(record(i, RecordKind::Admin, now()))
+                .unwrap();
+            t.push(started.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        t
+    })
+    .await
+    .unwrap();
+    let caught_up_during = c.lines().len();
+    let mut sorted = times.clone();
+    sorted.sort();
+    let p50 = sorted[sorted.len() / 2];
+    let p99 = sorted[sorted.len() * 99 / 100];
+    let max = *sorted.last().unwrap();
+    eprintln!(
+        "appends during catch-up: p50 {p50:?}, p99 {p99:?}, max {max:?}; the sink delivered \
+         {caught_up_during} records meanwhile"
+    );
+    assert!(caught_up_during > 0, "the sink was catching up meanwhile");
+    assert!(max < std::time::Duration::from_secs(1), "{max:?}");
+    let head = srv.head();
+    wait_for(|| c.lines().len() as u64 >= head).await;
     srv.down().await;
 }
 
@@ -832,17 +961,14 @@ async fn secrets_and_the_url_query_never_reach_logs_status_or_metrics() {
     wait_for(|| c.lines().len() as u64 >= head).await;
     let ok = (srv.sinks().await, srv.readyz().await.1, srv.metrics());
     let debug = format!("{:?} {:?}", cfg.audit.export, srv.state.audit_export);
-    let serialized = toml::to_string(&cfg.audit).unwrap_or_default();
+    let serialized = toml::to_string(&cfg.audit).unwrap();
+    assert!(serialized.contains("[redacted]"), "{serialized}");
     srv.down().await;
 
     let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
     assert!(logs.contains("delivery failed"), "the capture works");
-    // The config file names where the secrets are, never the secrets; its URL is the
-    // operator's own, as for every other URL in the file.
-    for s in [&token, &key] {
-        assert!(!serialized.contains(s.as_str()), "{serialized}");
-    }
     for text in [
+        serialized,
         logs,
         failing.0.to_string(),
         failing.1.to_string(),
@@ -882,6 +1008,16 @@ async fn a_prune_waits_for_a_sink_that_has_not_delivered() {
     );
     assert!(v["detail"].as_str().unwrap().contains("siem"), "{v}");
     assert_eq!(srv.state.audit.len().unwrap(), 25);
+    // Which sink holds retention back is visible.
+    let m = srv.metrics();
+    assert_eq!(
+        metric(&m, "audit_export_prune_holds_total", "siem"),
+        Some(1),
+        "{m}"
+    );
+    let v = srv.sinks().await;
+    assert!(v["sinks"][0]["prune_held_at"].is_string(), "{v}");
+    assert_eq!(v["sinks"][0]["prune_allowed_through"], 0, "{v}");
 
     c.set(Mode::Accept);
     let srv_ref = &srv;
@@ -973,6 +1109,17 @@ async fn splunk_hec_events_have_the_hec_shape_and_a_nonzero_code_is_a_failure() 
     let srv_ref = &srv;
     wait_for(|| srv_ref.status().last_error.as_deref() == Some("Splunk HEC answered with code 6"))
         .await;
+    // A 2xx that is not a HEC answer (a proxy's page, say) is not taken as delivered either.
+    c.set(Mode::HecPlain);
+    wait_for(|| {
+        srv_ref
+            .status()
+            .last_error
+            .is_some_and(|e| e.contains("not a Splunk HEC answer"))
+    })
+    .await;
+    assert!(c.lines().is_empty());
+    assert_eq!(srv.status().delivered_since_start, 0);
     c.set(Mode::Accept);
     let head = srv.head();
     wait_for(|| c.lines().len() as u64 >= head).await;
@@ -1049,7 +1196,7 @@ async fn kinds_filters_records_and_omit_arguments_leaves_out_the_digest() {
     for l in &lines {
         assert_eq!(l["record"]["kind"], "decision");
         assert_eq!(l["stream"]["prev_seq"], prev, "{l}");
-        assert_eq!(l["stream"]["omitted"], json!(["arguments"]), "{l}");
+        assert_eq!(l["stream"]["omitted"], json!(["arguments_digest"]), "{l}");
         assert!(l["record"].get("arguments_digest").is_none(), "{l}");
         prev = l["seq"].as_u64().unwrap();
     }

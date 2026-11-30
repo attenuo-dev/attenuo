@@ -4,8 +4,8 @@
 //! `prev_hash`, `entry_hash`, `record`, `"type": "entry"`) with one more member, `stream`
 //! ([`STREAM_FORMAT`]): the sink's name, `prev_seq` (the seq of the record the sink sent before
 //! this one, 0 for its first), `dropped` on the first record after records were pruned before
-//! the sink delivered them, and `omitted` when the sink leaves members out. RFC 8785 canonical
-//! JSON, so the bytes depend only on the values.
+//! the sink delivered them, and `omitted` (the paths removed) when the sink leaves members
+//! out. RFC 8785 canonical JSON, so the bytes depend only on the values.
 
 use attenuo_audit::AuditEntry;
 use serde_json::{json, Map, Value};
@@ -31,42 +31,52 @@ pub struct StreamInfo<'a> {
     pub omit_arguments: bool,
 }
 
-/// Remove every member of a record (as JSON) computed from the call's arguments:
-/// `arguments_digest`, `approval.call_hash`, and the argument names in
-/// `labels.untrusted_args` and `budget` (`charged[].arg`, `refused.arg`).
-pub fn omit_arguments(record: &mut Value) {
+/// Remove from a record (as JSON) every member that holds or is computed from the call's
+/// arguments, and return the paths removed, for `stream.omitted`:
+///
+/// - `arguments_digest` and `approval.call_hash`: digests of the arguments, which a guess at
+///   them can be checked against;
+/// - `budget` whole: the counters a call charged hold amounts and counts (`used_after`,
+///   `requested`, `max`), from which an argument can be read, or worked out by difference;
+/// - `usage` whole: the run usage the policy saw (amounts, destinations seen, distinct
+///   counts), the same;
+/// - `labels.untrusted_args` whole: which arguments carried untrusted content, and where.
+///
+/// What stays tells what happened without the values: the decision and its `reason` (a
+/// `budget_exhausted` deny still says a limit refused the call), the tool, the chain and
+/// the other labels.
+pub fn omit_arguments(record: &mut Value) -> Vec<&'static str> {
+    let mut removed = Vec::new();
     let Some(obj) = record.as_object_mut() else {
-        return;
+        return removed;
     };
-    obj.remove("arguments_digest");
+    for key in ["arguments_digest", "budget", "usage"] {
+        if obj.remove(key).is_some() {
+            removed.push(key);
+        }
+    }
     if let Some(Value::Object(a)) = obj.get_mut("approval") {
-        a.remove("call_hash");
+        if a.remove("call_hash").is_some() {
+            removed.push("approval.call_hash");
+        }
     }
     if let Some(Value::Object(l)) = obj.get_mut("labels") {
-        if let Some(Value::Array(args)) = l.get_mut("untrusted_args") {
-            for a in args.iter_mut().filter_map(Value::as_object_mut) {
-                a.remove("arg");
-            }
+        if l.remove("untrusted_args").is_some() {
+            removed.push("labels.untrusted_args");
         }
     }
-    if let Some(Value::Object(b)) = obj.get_mut("budget") {
-        if let Some(Value::Array(charged)) = b.get_mut("charged") {
-            for c in charged.iter_mut().filter_map(Value::as_object_mut) {
-                c.remove("arg");
-            }
-        }
-        if let Some(Value::Object(r)) = b.get_mut("refused") {
-            r.remove("arg");
-        }
-    }
+    removed.sort_unstable();
+    removed
 }
 
 /// The line object for `entry` (not yet serialized).
 pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     let mut record = serde_json::to_value(&entry.record).unwrap_or(Value::Null);
-    if info.omit_arguments {
-        omit_arguments(&mut record);
-    }
+    let omitted = if info.omit_arguments {
+        omit_arguments(&mut record)
+    } else {
+        Vec::new()
+    };
     let mut stream = Map::new();
     stream.insert("format".into(), json!(STREAM_FORMAT));
     stream.insert("sink".into(), json!(info.sink));
@@ -74,8 +84,8 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     if info.dropped > 0 {
         stream.insert("dropped".into(), json!(info.dropped));
     }
-    if info.omit_arguments {
-        stream.insert("omitted".into(), json!(["arguments"]));
+    if !omitted.is_empty() {
+        stream.insert("omitted".into(), json!(omitted));
     }
     json!({
         "type": "entry",
@@ -186,10 +196,68 @@ mod tests {
         assert!(!line.contains('\n'));
     }
 
+    /// A `budget_exhausted` deny with `budget.refused`, `usage` (with a user window) and
+    /// `labels.untrusted_args`, and an allowed call with `budget.charged`: with
+    /// `omit_arguments` none of the amounts, counts, digests or argument names is left, the
+    /// line lists each removed part, and the decision, reason and `tainted_by` stay.
     #[test]
-    fn omit_arguments_removes_every_member_computed_from_them() {
-        let e = entry();
-        let digest = e.record.arguments_digest.clone();
+    fn omit_arguments_removes_every_member_that_holds_or_is_computed_from_them() {
+        let mut v = serde_json::to_value(&entry().record).unwrap();
+        v["decision"] = json!("deny");
+        v["reason"] = json!("budget_exhausted");
+        v["budget"] = json!({
+            "refused": {"hop": 0, "cap": 1, "kind": "sum", "arg": "amount",
+                        "max": 10000, "used": 9001, "requested": 4321},
+            "charged": [{"hop": 0, "cap": 0, "kind": "distinct", "arg": "to",
+                         "used_after": 7, "max": 9}]
+        });
+        v["usage"] = json!({"calls": 3, "amount": 9001, "destination_seen": true,
+                            "user_window": {"hour": {"start": 1, "calls": 2, "amount": 8765}}});
+        v["labels"] = json!({"tainted_by": [12],
+                             "untrusted_args": [{"arg": "to", "seq": 12, "kind": "leaf"}]});
+        let r: DecisionRecord = serde_json::from_value(v).unwrap();
+        let e = AuditEntry::next(None, r);
+        let info = StreamInfo {
+            sink: "siem",
+            prev_seq: 41,
+            dropped: 3,
+            omit_arguments: true,
+        };
+        let line = webhook_line(&e, &info);
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v["stream"]["omitted"],
+            json!([
+                "approval.call_hash",
+                "arguments_digest",
+                "budget",
+                "labels.untrusted_args",
+                "usage"
+            ])
+        );
+        let rec = &v["record"];
+        for gone in ["arguments_digest", "budget", "usage"] {
+            assert!(rec.get(gone).is_none(), "{gone}: {line}");
+        }
+        assert!(rec["approval"].get("call_hash").is_none(), "{line}");
+        assert!(rec["labels"].get("untrusted_args").is_none(), "{line}");
+        assert_eq!(rec["labels"]["tainted_by"], json!([12]));
+        assert_eq!(
+            (&rec["decision"], &rec["reason"]),
+            (&json!("deny"), &json!("budget_exhausted"))
+        );
+        for value in [
+            "4321",
+            "9001",
+            "8765",
+            "10000",
+            "\"amount\"",
+            "\"to\"",
+            "used_after",
+        ] {
+            assert!(!line.contains(value), "{value} is still in {line}");
+        }
+        assert!(!line.contains(&e.record.arguments_digest), "{line}");
         let call_hash = e
             .record
             .approval
@@ -198,26 +266,24 @@ mod tests {
             .call_hash
             .clone()
             .unwrap();
-        let info = StreamInfo {
-            sink: "siem",
-            prev_seq: 41,
-            dropped: 3,
-            omit_arguments: true,
-        };
-        let line = webhook_line(&e, &info);
-        assert!(!line.contains(&digest), "{line}");
         assert!(!line.contains(&call_hash), "{line}");
-        let v: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["stream"]["omitted"], json!(["arguments"]));
         assert_eq!(v["stream"]["dropped"], 3);
         assert_eq!(v["stream"]["prev_seq"], 41);
 
-        let mut budget = json!({
-            "budget": {"charged": [{"arg": "amount", "hop": 0}], "refused": {"arg": "to"}},
-            "labels": {"untrusted_args": [{"arg": "to", "kind": "matched"}]}
-        });
-        omit_arguments(&mut budget);
-        assert!(!budget.to_string().contains("\"arg\""), "{budget}");
+        // Without the option the record is whole and nothing is listed.
+        let whole = webhook_line(
+            &e,
+            &StreamInfo {
+                omit_arguments: false,
+                ..info
+            },
+        );
+        let w: Value = serde_json::from_str(&whole).unwrap();
+        assert!(w["stream"].get("omitted").is_none());
+        assert_eq!(w["record"]["budget"]["refused"]["requested"], 4321);
+        // A record with none of those members lists only what it had.
+        let mut bare = json!({"arguments_digest": "x"});
+        assert_eq!(omit_arguments(&mut bare), vec!["arguments_digest"]);
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub struct ExportSinkConfig {
     /// `"webhook"` or `"splunk_hec"`.
     pub format: ExportFormat,
     /// Where batches are `POST`ed: `https://`, or `http://` to a literal loopback address.
+    /// Serialized without its query (which may hold a credential) and user info.
+    #[serde(serialize_with = "serialize_url")]
     pub url: String,
     /// The environment variable holding the token: `Authorization: Bearer` for a webhook,
     /// `Authorization: Splunk` for Splunk HEC (required there).
@@ -109,7 +111,9 @@ pub struct ExportSinkConfig {
     /// Only records of these kinds. Unset: every kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<RecordKind>>,
-    /// Leave out every member computed from a call's arguments.
+    /// Remove, whole, every member that holds or is computed from a call's arguments
+    /// (`arguments_digest`, `approval.call_hash`, `budget`, `usage`, `labels.untrusted_args`);
+    /// see [`super::wire::omit_arguments`].
     #[serde(default)]
     pub omit_arguments: bool,
     /// Where a new sink's cursor starts.
@@ -137,8 +141,8 @@ pub struct ExportSinkConfig {
     /// Longest retry delay in seconds.
     #[serde(default = "default_max_backoff_seconds")]
     pub max_backoff_seconds: u64,
-    /// `/readyz` reports the sink degraded once its oldest undelivered record is older than
-    /// this, in seconds.
+    /// The sink is reported degraded once its oldest undelivered record is older than this,
+    /// in seconds (and also after [`super::DEGRADED_AFTER_FAILURES`] failures in a row).
     #[serde(default = "default_degraded_lag_seconds")]
     pub degraded_lag_seconds: u64,
     /// splunk_hec: the event's `index`. Unset: the token's default index.
@@ -175,6 +179,27 @@ fn default_max_backoff_seconds() -> u64 {
 }
 fn default_degraded_lag_seconds() -> u64 {
     300
+}
+
+/// The URL with its query replaced by `[redacted]`, no fragment and no user info: a query
+/// (or a path a collector puts a token in) is the operator's to keep; the path is kept so
+/// that two sinks can be told apart.
+fn serialize_url<S: serde::Serializer>(url: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&redacted_url(url))
+}
+
+/// See [`serialize_url`].
+pub fn redacted_url(url: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(url) else {
+        return "(not a URL)".into();
+    };
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_fragment(None);
+    if u.query().is_some() {
+        u.set_query(Some("[redacted]"));
+    }
+    u.to_string()
 }
 
 /// `sha256:<hex>` of a variable's name, as `[upstreams.credential] secret_env` serializes.
@@ -471,6 +496,28 @@ fn source(at: &str, what: &str, env: Option<&str>, path: Option<&PathBuf>) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The serialized URL keeps scheme, host, port and path, and never the query, the
+    /// fragment or user info.
+    #[test]
+    fn the_serialized_url_has_no_query() {
+        let hidden = format!("q{}", "7".repeat(20));
+        let s = ExportSinkConfig::new(
+            "siem",
+            ExportFormat::Webhook,
+            format!("https://u:{hidden}@siem.example:8443/in/path?sig={hidden}#{hidden}"),
+        );
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains(&hidden), "{text}");
+        assert!(
+            text.contains("https://siem.example:8443/in/path?[redacted]"),
+            "{text}"
+        );
+        assert_eq!(
+            redacted_url("https://siem.example/in"),
+            "https://siem.example/in"
+        );
+    }
 
     #[test]
     fn https_or_literal_loopback_only_and_no_user_info() {

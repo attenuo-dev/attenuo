@@ -50,6 +50,8 @@ pub enum Failure {
     TooLarge,
     /// Splunk HEC answered 2xx with a `code` other than 0.
     Hec(i64),
+    /// A 2xx to a Splunk HEC request whose body is not JSON with an integer `code`.
+    HecAnswer,
 }
 
 impl std::fmt::Display for Failure {
@@ -69,6 +71,11 @@ impl std::fmt::Display for Failure {
                 MAX_RESPONSE_BYTES / 1024
             ),
             Self::Hec(c) => write!(f, "Splunk HEC answered with code {c}"),
+            Self::HecAnswer => write!(
+                f,
+                "the answer was not a Splunk HEC answer (JSON with an integer `code` of 0); is \
+                 url the HEC event endpoint?"
+            ),
         }
     }
 }
@@ -227,7 +234,7 @@ impl Transport {
     /// # Errors
     ///
     /// [`Failure`]: the request failed, or the answer was a redirect, not 2xx, too long, or
-    /// for Splunk HEC a `code` other than 0.
+    /// for Splunk HEC an answer that is not JSON with an integer `code` of 0.
     pub async fn send(&self, batch: &Batch, unix_now: u64) -> Result<(), Failure> {
         let resp = self
             .client
@@ -247,15 +254,25 @@ impl Transport {
         }
         let body = read_bounded(resp).await?;
         if self.format == ExportFormat::SplunkHec {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                if let Some(code) = v.get("code").and_then(serde_json::Value::as_i64) {
-                    if code != 0 {
-                        return Err(Failure::Hec(code));
-                    }
-                }
-            }
+            hec_accepted(&body)?;
         }
+        // A webhook's 2xx is trusted as it is: the receiver says it stored the batch.
         Ok(())
+    }
+}
+
+/// A Splunk HEC answer says the events were accepted: a JSON object whose `code` is the
+/// integer 0. Anything else (not JSON, no `code`, another code) is a failure, so the batch is
+/// sent again: a 2xx from something that is not HEC (a proxy's page, a load balancer) must not
+/// count as delivered. Duplicates are the price, which at-least-once allows.
+fn hec_accepted(body: &[u8]) -> Result<(), Failure> {
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(serde_json::Value::as_i64));
+    match code {
+        Some(0) => Ok(()),
+        Some(c) => Err(Failure::Hec(c)),
+        None => Err(Failure::HecAnswer),
     }
 }
 
@@ -284,6 +301,30 @@ async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a JSON answer with the integer `code` 0 counts as accepted.
+    #[test]
+    fn a_hec_answer_counts_only_with_code_zero() {
+        assert!(hec_accepted(br#"{"text":"Success","code":0}"#).is_ok());
+        assert!(matches!(
+            hec_accepted(br#"{"code":6}"#),
+            Err(Failure::Hec(6))
+        ));
+        for body in [
+            &b""[..],
+            b"OK",
+            b"<html>ok</html>",
+            br#"{"text":"Success"}"#,
+            br#"{"code":"0"}"#,
+            br#"[0]"#,
+        ] {
+            assert!(
+                matches!(hec_accepted(body), Err(Failure::HecAnswer)),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 
     /// The signature header for a known key, time and body, checked against a value worked
     /// out independently (Python: `hmac.new(b"k" * 32, b"1700000000.{...}\n",
