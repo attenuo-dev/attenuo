@@ -12,21 +12,24 @@
 //!    WAL. It takes no lock the server waits for: in WAL mode a reader never blocks the
 //!    writer. Refuse a file that is not at [`SCHEMA_VERSION`] (a newer attenuo wrote it, or
 //!    this one has not migrated it yet) or that is not an attenuo audit file.
-//! 3. Open one read transaction, record the state of the file in it (the same record `audit
-//!    compact` makes: the head, the chain walk, the anchors, a SHA-256 of every row of every
-//!    table), and copy every page into a new file next to `out` with SQLite's online backup
-//!    API, in one step inside that same transaction. The copy is the snapshot the record was
-//!    made of, whatever the server commits meanwhile.
+//! 3. Open one read transaction, read the schema version, the entry count and the head in it,
+//!    and copy every page into a new file next to `out` with SQLite's online backup API, in
+//!    one step inside that same transaction. The copy is that snapshot, whatever the server
+//!    commits meanwhile. Nothing else runs inside the transaction, so it is as short as the
+//!    page copy.
 //! 4. Switch the copy out of WAL mode (`journal_mode=DELETE`), so it is one self-contained
-//!    file; the server switches it back when it opens it. Run `PRAGMA integrity_check` on it
-//!    and record its state again. Everything must equal the record of step 3.
+//!    file; the server switches it back when it opens it. Run `PRAGMA integrity_check` on it,
+//!    check that its schema version, entry count and head are those of step 3, and record its
+//!    state (the same record `audit compact` makes: the chain walk, the anchors, a SHA-256 of
+//!    every row of every table).
 //! 5. Flush the copy to disk, give it mode 0600 (it holds what the database holds), and put it
 //!    at `out` without replacing anything there.
 //!
 //! The read transaction keeps the server's WAL checkpoints from passing it, so the `-wal`
-//! file grows while a large file is copied; it is checkpointed again after. The copy and the
-//! checks read the whole file twice, so on a large file this takes a while (see
-//! `docs/guides/backup-restore.md`).
+//! file grows while the pages are copied. Under heavy load the WAL can reach the writer's
+//! backstop ([`WAL_WRITER_BACKSTOP_FRAMES`](super::WAL_WRITER_BACKSTOP_FRAMES)), and then each
+//! audit commit waits for this reader (up to the busy timeout) until the copy ends. See
+//! `docs/guides/backup-restore.md` for what was measured.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,7 +39,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::compact::{differences, state};
+use super::compact::state;
 use super::migrations::{check_entry_hash, user_version, SCHEMA_VERSION};
 use super::CompactError;
 use super::CompactState;
@@ -60,8 +63,7 @@ pub struct BackupReport {
     /// The newest signed checkpoint in the copy, if any: `(seq, head_hash)`. Compare it with
     /// the checkpoints shipped off the host.
     pub newest_checkpoint: Option<(u64, String)>,
-    /// The state of the snapshot, as recorded in the source's read transaction; the copy
-    /// matched it.
+    /// The state of the copy: the snapshot of the source taken in one read transaction.
     pub state: CompactState,
 }
 
@@ -77,7 +79,8 @@ pub enum BackupError {
         /// For people.
         detail: String,
     },
-    /// The copy differs from the snapshot, or fails `PRAGMA integrity_check`. It was deleted.
+    /// The copy's schema version, entry count or head differs from the snapshot's, or it fails
+    /// `PRAGMA integrity_check`. It was deleted.
     #[error("the copy does not match the database: {}", mismatches.join("; "))]
     Mismatch {
         /// What differs, one item each.
@@ -250,11 +253,14 @@ fn copy_and_check(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
 
-    // One read transaction: the record and the copy see the same snapshot. The backup step
-    // reuses a read transaction that is already open on its source connection.
+    // One read transaction, kept as short as possible: it holds back the server's WAL
+    // checkpoints. Inside it, only the head and the entry count are read and the pages are
+    // copied; the backup step reuses a read transaction already open on its source
+    // connection, so both see the same snapshot. The full record (every row of every table,
+    // the chain walk) is made on the copy afterwards, outside the transaction.
     src.execute_batch("BEGIN DEFERRED")?;
-    let snapshot = (|| -> Result<CompactState, BackupError> {
-        let before = state(src)?;
+    let snapshot = (|| -> Result<Marker, BackupError> {
+        let marker = marker(src)?;
         let copy = Backup::new(src, &mut dst)?;
         match copy.step(-1)? {
             StepResult::Done => {}
@@ -265,10 +271,10 @@ fn copy_and_check(
                 .into())
             }
         }
-        Ok(before)
+        Ok(marker)
     })();
     let end = src.execute_batch("COMMIT");
-    let before = snapshot?;
+    let seen = snapshot?;
     end?;
 
     let mode: String = dst.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
@@ -290,10 +296,17 @@ fn copy_and_check(
             check.join(" | ")
         ));
     }
-    let mut after = state(&dst)?;
-    // The copy is in rollback-journal mode on purpose; everything else must be equal.
-    after.journal_mode.clone_from(&before.journal_mode);
-    mismatches.extend(differences(&before, &after));
+    let mut copied = marker(&dst)?;
+    copied.journal_mode.clone_from(&seen.journal_mode);
+    if copied != seen {
+        mismatches.push(format!(
+            "the snapshot had {seen:?} and the copy has {copied:?} (schema version, entries, head)"
+        ));
+    }
+    // The full record (the chain walk, a digest of every table) is made on the copy. The
+    // copy is in rollback-journal mode on purpose; report the source's mode.
+    let mut before = state(&dst)?;
+    before.journal_mode.clone_from(&seen.journal_mode);
     if !mismatches.is_empty() {
         return Err(BackupError::Mismatch { mismatches });
     }
@@ -313,6 +326,36 @@ fn copy_and_check(
         before,
         newest.map(|(s, h)| (u64::try_from(s).unwrap_or(0), h)),
     ))
+}
+
+/// What is read inside the source's read transaction and compared with the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Marker {
+    schema_version: u32,
+    entries: i64,
+    head: Option<(i64, String)>,
+    journal_mode: String,
+}
+
+fn marker(conn: &Connection) -> Result<Marker, BackupError> {
+    let head: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    Ok(Marker {
+        schema_version: user_version(conn)?,
+        entries: conn.query_row("SELECT count(*) FROM audit", [], |r| r.get(0))?,
+        head,
+        journal_mode: journal_mode.to_ascii_lowercase(),
+    })
 }
 
 /// A new, empty file only the owner can read.

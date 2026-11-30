@@ -1307,9 +1307,9 @@ pub(crate) enum AuditCmd {
     /// The copy is taken with SQLite's online backup API inside one read transaction, so it
     /// is one consistent snapshot of the audit log, the lease registry, the run-limit
     /// counters, the approvals and the single-use credential markers, whatever the server
-    /// commits meanwhile. The command then checks the copy: `PRAGMA integrity_check`, and the
-    /// schema version, the entry count, the chain head, the newest anchor, the hash chain
-    /// walk and every row of every table equal the snapshot. The copy is a single file (no
+    /// commits meanwhile. The command then checks the copy: `PRAGMA integrity_check`, the
+    /// schema version, entry count and chain head of the snapshot, and the hash chain walk.
+    /// The copy is a single file (no
     /// `-wal`), mode 0600, and is never written over an existing file. It does not copy the
     /// issuer key, the config or the policy: back those up too. Exits 2 when a check refuses
     /// (nothing is written) or when the hash chain of the snapshot does not verify (the copy

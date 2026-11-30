@@ -129,8 +129,8 @@ fn report_lines(r: &BackupReport) -> Vec<String> {
                 "DOES NOT VERIFY"
             }
         ),
-        "checked:           integrity, and every table's rows, the chain head and the schema \
-         match the snapshot"
+        "checked:           integrity; schema version, entry count and chain head match the \
+         snapshot"
             .to_string(),
         "not copied:        the issuer key, the config, the policy, TLS files: back them up \
          too"

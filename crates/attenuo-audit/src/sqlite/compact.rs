@@ -863,7 +863,7 @@ fn schema_digest(conn: &Connection) -> Result<String, CompactError> {
 }
 
 /// Every item of `before` and `after` that differs, except the size and the free pages.
-pub(super) fn differences(before: &CompactState, after: &CompactState) -> Vec<String> {
+fn differences(before: &CompactState, after: &CompactState) -> Vec<String> {
     let mut out = Vec::new();
     let mut cmp = |what: &str, a: String, b: String| {
         if a != b {

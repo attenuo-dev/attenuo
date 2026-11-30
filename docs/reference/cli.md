@@ -654,8 +654,8 @@ The steps:
 1. Refuse when `--out` exists or its directory does not. The copy is never written over a file.
 2. Open the database without creating it, as a reader only (`query_only`, and no WAL checkpoint when it closes). In WAL mode a reader does not block the server.
 3. Refuse a file whose schema version is not the one this attenuo reads (`schema_version`), or that is not an attenuo file (`not_attenuo`).
-4. In one read transaction: record the state of the file (the entry count, the chain head, the newest anchor, the hash chain walked without keys, and a SHA-256 of every row of every table), and copy every page with SQLite's online backup API. The copy is that one snapshot, whatever the server commits meanwhile.
-5. Switch the copy out of WAL mode, so it is one file with no `-wal`. Run `PRAGMA integrity_check` on it and record its state again. It must match step 4, or the copy is deleted.
+4. In one read transaction: read the schema version, the entry count and the chain head, and copy every page with SQLite's online backup API. The copy is that one snapshot, whatever the server commits meanwhile. Nothing else runs inside the transaction, so it lasts as long as the page copy.
+5. Switch the copy out of WAL mode, so it is one file with no `-wal`. Run `PRAGMA integrity_check` on it, and check that its schema version, entry count and chain head are those of step 4, or the copy is deleted. Then record the copy's state: the hash chain walked without keys, the newest anchor and checkpoint, and the row count and a SHA-256 of each table.
 6. Flush the copy to disk with mode `0600` and put it at `--out`.
 
 | Flag | Meaning |
@@ -665,7 +665,7 @@ The steps:
 
 It prints the path, the size, the SHA-256 of the copy, the schema version, the entry count and head, the newest signed checkpoint, the lease and approval counts, and whether the hash chain verifies. With `--json`: `{ok, source, out, bytes, sha256, schema_version, entries, head_seq, head_hash, pruned_through, newest_checkpoint: {seq, head_hash} | null, chain, tables: [{name, rows}]}`.
 
-It does not copy the issuer key, the config, the policy or TLS files. While it runs, the server's WAL cannot be checkpointed past the snapshot, so the `-wal` file grows for that long. How to restore, and what a restore of an older copy brings back, is in [Backup and restore](../guides/backup-restore.md).
+It does not copy the issuer key, the config, the policy or TLS files. While the pages are copied, the server's WAL cannot be checkpointed past the snapshot, so the `-wal` file grows for that long. Under heavy load it can reach the writer's backstop (128 MB of WAL), and then audit appends wait for the copy to end ([Backup and restore](../guides/backup-restore.md#taking-a-backup)). How to restore, and what a restore of an older copy brings back, is in [Backup and restore](../guides/backup-restore.md).
 
 Exit status:
 
