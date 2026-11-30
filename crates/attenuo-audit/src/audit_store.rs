@@ -115,6 +115,19 @@ pub trait AuditLog: AuditSink {
     /// or newest checkpoint cannot be read. Nothing new to sign is `Ok(None)`.
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError>;
 
+    /// Sign every checkpoint the log owes now (its boundary, a prune record) and wait for it,
+    /// at most the signing budget. Checkpoints are signed after the commit, off the write
+    /// lock, so an append returns before its checkpoint exists; tests and tools that need the
+    /// checkpoints of what they just appended call this. The server never waits for it. `Ok`
+    /// for a log that signs no checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Signer`] when the signer gave no usable signature, or none within the
+    /// budget; [`AuditError::Corrupt`] when the log does not hold together where a checkpoint
+    /// is owed; [`AuditError::Storage`] when the signatures could not be stored.
+    fn settle_checkpoints(&self) -> Result<(), AuditError>;
+
     /// Checkpoints with `from <= seq <= to`, ascending.
     ///
     /// # Errors
@@ -627,15 +640,6 @@ impl dyn AuditStore {
     /// As [`SqliteAudit::is_empty`].
     pub fn is_empty(&self) -> Result<bool, AuditError> {
         self.sqlite().is_empty()
-    }
-
-    /// Tests: [`SqliteAudit::settle_checkpoints`].
-    ///
-    /// # Errors
-    ///
-    /// As [`SqliteAudit::settle_checkpoints`].
-    pub fn settle_checkpoints(&self) -> Result<(), AuditError> {
-        self.sqlite().settle_checkpoints()
     }
 
     /// Tests: [`SqliteAudit::fail_prune_at_step`].

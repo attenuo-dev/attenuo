@@ -8,7 +8,7 @@ use attenuo_core::{Decision, DelegationChain, LeaseId, RecordKind};
 use time::Duration;
 
 use crate::cases::signed_log::{
-    checkpoint_seqs, expect_of, fill, head, limits, prune, signed, DIGEST,
+    checkpoint_seqs, expect_of, fill_signed, head, limits, prune, signed, DIGEST,
 };
 use crate::common::{chain, record_for, t0};
 use crate::factory::Factory;
@@ -176,7 +176,7 @@ pub fn checkpoints_keys_and_rotation(f: &dyn Factory) {
     let name = f.name();
     let (_, first, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 12);
+    fill_signed(log, 0, 12);
     assert_eq!(checkpoint_seqs(log), [5, 10], "{name}");
     let before = |b, limit| -> Vec<u64> {
         log.checkpoints_before(b, limit)
@@ -206,7 +206,7 @@ pub fn checkpoints_keys_and_rotation(f: &dyn Factory) {
     );
     let new = log.checkpoint_signer_kid().unwrap();
     assert_ne!(new, old, "{name}");
-    fill(log, 12, 15);
+    fill_signed(log, 12, 15);
     let cps = log.checkpoints_before(u64::MAX, 10).unwrap();
     let kids: Vec<(u64, &str)> = cps.iter().map(|c| (c.seq, c.kid.as_str())).collect();
     assert_eq!(
@@ -242,7 +242,7 @@ pub fn retained_verify_and_anchor_shipping(f: &dyn Factory) {
     let name = f.name();
     let (_, issuer, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 20);
+    fill_signed(log, 0, 20);
     let r = log.verify_retained_through(10, &keys(&issuer)).unwrap();
     assert!(r.ok, "{name}: {r:?}");
     assert_eq!(r.last_signed_seq, Some(10), "{name}: {r:?}");

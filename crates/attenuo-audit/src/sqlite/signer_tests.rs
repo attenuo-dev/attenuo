@@ -14,7 +14,7 @@ use time::macros::datetime;
 
 use super::leases::SqliteLeaseStore;
 use super::log::{SqliteAudit, SqliteTx, SIGNING_BUDGET};
-use super::retention::PruneLimits;
+use crate::PruneLimits;
 use super::signer::{RETRY_EVERY, STOP_WAIT};
 use super::tests::{issuer, own_record, record, revocation};
 use super::{ExportSinkSpec, ExportStart, PruneGuard};

@@ -1502,6 +1502,10 @@ impl AuditLog for SqliteAudit {
         self.checkpoint_signed(now).map(Some)
     }
 
+    fn settle_checkpoints(&self) -> Result<(), AuditError> {
+        SqliteAudit::settle_checkpoints(self)
+    }
+
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
@@ -1973,14 +1977,15 @@ impl SqliteAudit {
         self.ensure_signer();
     }
 
-    /// Ask the signer for every checkpoint the log owes now and wait for its pass, at most
-    /// [`SIGNING_BUDGET`]. For tests and tools that need the checkpoints of what they just
-    /// appended; the server never waits for them.
+    /// [`AuditLog::settle_checkpoints`]: ask the signer for every checkpoint the log owes now
+    /// and wait for its pass, at most [`SIGNING_BUDGET`]. For tests and tools that need the
+    /// checkpoints of what they just appended; the server never waits for them.
     ///
     /// # Errors
     ///
     /// [`AuditError::Signer`] when the signer gave no usable signature, or none within the
-    /// budget; [`AuditError::Storage`] when the signatures could not be stored. `Ok` without
+    /// budget; [`AuditError::Corrupt`] when the log does not hold together where a checkpoint
+    /// is owed; [`AuditError::Storage`] when the signatures could not be stored. `Ok` without
     /// [`with_checkpointing`](Self::with_checkpointing).
     pub fn settle_checkpoints(&self) -> Result<(), AuditError> {
         if self.inner.checkpointing.is_none() {

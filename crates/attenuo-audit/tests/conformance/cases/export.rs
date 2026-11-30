@@ -9,7 +9,9 @@ use attenuo_audit::{
     AuditError, AuditStore, ExportProgress, ExportSinkSpec, ExportStart, PlanBound, PruneGuard,
 };
 
-use crate::cases::signed_log::{expect_of, fill, guard, head, limits, now, prune, signed, DIGEST};
+use crate::cases::signed_log::{
+    expect_of, fill_signed, guard, head, limits, now, prune, signed, DIGEST,
+};
 use crate::factory::Factory;
 
 fn spec(name: &str, lag: Option<u64>, start: ExportStart) -> ExportSinkSpec {
@@ -43,7 +45,7 @@ pub fn register_places_new_rows_and_deactivates_the_rest(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 12);
+    fill_signed(log, 0, 12);
     assert_eq!(log.export_head().unwrap(), 12, "{name}");
     assert_eq!(log.export_head().unwrap(), head(log), "{name}");
     let rows = log
@@ -89,7 +91,7 @@ pub fn commit_moves_the_cursor_forward_only(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 10);
+    fill_signed(log, 0, 10);
     log.export_register(&[spec("s", None, ExportStart::Beginning)], now())
         .unwrap();
     log.export_mark_inflight("s", 6).unwrap();
@@ -157,7 +159,7 @@ pub fn prune_hold_and_drops(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 30);
+    fill_signed(log, 0, 30);
     assert_eq!(log.export_prune_hold().unwrap(), None, "{name}: no sink");
     log.export_register(
         &[
@@ -224,7 +226,7 @@ pub fn an_inactive_sink_finds_its_gap(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 5);
     let log = db.audit();
-    fill(log, 0, 20);
+    fill_signed(log, 0, 20);
     log.export_register(&[spec("s", None, ExportStart::Beginning)], now())
         .unwrap();
     commit(log, "s", 0, 2);
@@ -264,7 +266,7 @@ pub fn a_second_handle_sees_the_cursors(f: &dyn Factory) {
     let name = f.name();
     let (_, _, db) = signed(f, 5);
     let a = db.audit();
-    fill(a, 0, 10);
+    fill_signed(a, 0, 10);
     a.export_register(&[spec("s", None, ExportStart::Beginning)], now())
         .unwrap();
     a.export_mark_inflight("s", 4).unwrap();
