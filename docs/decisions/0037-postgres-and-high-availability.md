@@ -6,329 +6,387 @@ consulted: []
 informed: []
 ---
 
-# ADR-0037. Postgres and high availability: a second store behind the existing traits, one audit chain serialized by a head row, every enforcement read on the primary, off by default
+# ADR-0037. Postgres and high availability: a second store behind the existing traits, one active node fenced by the database with hot standbys, checkpoints signed after the commit, replication attested; active-active later
 
 ## Context and Problem Statement
 
 attenuo runs as one process on one SQLite file. The Helm chart pins `replicas: 1` with `strategy: Recreate` (`deploy/helm/attenuo/templates/deployment.yaml`), and a second server on the same file stops at start-up on the single-writer fence (`crates/attenuo-audit/src/sqlite/fence.rs`). The [deploy guide](../guides/deploying.md#what-v0-is-and-is-not) says not to run a second replica against the file or a copy of it.
 
-Enterprises ask for three things this does not give: more than one node, failover without a person, and a managed database they already back up, monitor and patch. This ADR decides how attenuo gets a Postgres backend and runs active-active on it, without losing any guarantee that one node on SQLite gives today, and without making SQLite a second-class path.
+Enterprises ask for a managed database they already back up, monitor and patch, and for failover without a person. This ADR decides how attenuo gets a Postgres backend and how it fails over, without weakening any guarantee one node on SQLite gives today, and without making SQLite a second-class path.
 
-The [multi-replica readiness note](../design/multi-replica.md) already lists what is per process and proposes an order. This ADR takes its inventory as the starting point, checks it against `main` at 190762a8, adds what it missed, and makes the decisions it left open. The full inventory and the PR plan are in the [Postgres and HA plan](../design/postgres-ha-plan.md).
+A first draft of this ADR proposed active-active. Its review found six blockers (listed under [Later: active-active](#15-later-active-active)). So the first version is **active-passive**: one active node, hot standbys on the same Postgres, leadership arbitrated and fenced by the database, unattended failover in seconds. Active-active becomes a later ADR, informed by the measurements of this one.
+
+The [multi-replica readiness note](../design/multi-replica.md) lists what is per process. The full inventory, the per-method isolation table and the PR plan are in the [Postgres and HA plan](../design/postgres-ha-plan.md).
 
 ### What the code does today
 
-Read from the code, not from the brief:
+Read from `main` at 190762a8:
 
-- **The database layer is `rusqlite` 0.43, not `sqlx`.** `rusqlite` is the only database crate in the workspace (`Cargo.toml`). `attenuo-audit`, `attenuo-server` and `attenuo-cli` depend on it. Every store call is synchronous and runs on tokio's blocking pool (`AppState::blocking`, `crates/attenuo-server/src/state.rs`).
-- **The traits already exist for most of the store.** `AuditSink` (`crates/attenuo-audit/src/log.rs`), `LeaseStore` as five traits (`LeaseRegistry`, `RunState`, `ApprovalStore`, `RunLimits`, `StoreRetention` in `crates/attenuo-audit/src/store.rs`) and `ReplayStore` (`crates/attenuo-audit/src/replay.rs`). `MemoryLeaseStore` and `MemoryAudit` are second implementations. But `AppState` holds `Arc<SqliteAudit>` and `Arc<SqliteLeaseStore>`, and the server calls many inherent SQLite methods: the admin queries (`range_filtered`, `entries_matching`, `entry_by_record_id`, `checkpoints_between`), signed verify, prune, anchors, `append_with_slack`, `signing_kids`, the outbox and the DPoP liveness marker. The two concrete types appear on 61 lines of the `attenuo-server` and `attenuo-cli` sources, tests included.
-- **Serialization comes from SQLite's file lock.** Every write is a `BEGIN IMMEDIATE` transaction, and within one process the `WriteGate` FIFO ticket lock (`crates/attenuo-audit/src/sqlite/connection.rs`) serializes the audit and lease connections of one file. So every read-then-write in the lease store is correct today without row locks. Examples: `create_approval` reads pending approvals and the per-run cap, then inserts (`sqlite/leases.rs`); `charge_in` reads counters, plans, then writes (`sqlite/budgets.rs`).
-- **The audit append signs inside the write transaction.** `Inner::commit_tx` (`sqlite/log.rs`) reads the head with `head_link`, chains the batch (up to `MAX_BATCH` = 256), and signs at most one checkpoint inside the transaction, within `SIGNING_BUDGET` (2500 ms, ADR-0035). The checkpoint slack (`checkpoint_slack`, `slack_eligible`) lets an operator's defensive records past a boundary that cannot be signed.
-- **Some correctness state is in process memory.** The run lock and user lock stripes (`Pipeline::run_guard`, `crates/attenuo-server/src/authz/pipeline.rs`, "In process only"), the DPoP proof `jti` cache (`ProofReplayCache` in `crates/attenuo-server/src/dpop.rs`), annotation narrowing in the policy engine, and the lease-prune sweep state (`LeasePruneState` in `crates/attenuo-audit/src/lease.rs`, held in `SqliteLeaseStore::lease_prune`), which refuses to revive a run that a multi-pass prune is deleting. The last one is not in the multi-replica note.
-- **Lease checks are read-through.** Every decision calls `check_all` on the store (`pipeline.rs`), and open streams re-check every `stream_recheck_seconds` (default 2 s, `crates/attenuo-proxy/src/config.rs`). There is no lease cache.
-- **Several background jobs assume they are alone.** The checkpoint timer (`spawn_checkpointer`), lease maintenance (`spawn_lease_maintenance`), auto prune (`auto_prune.rs`, with an archive directory on local disk), the notifier's recovery and expiry watch (`notify.rs`), and the checkpoint sink, whose `delivered_through` counter (`sink.rs`) feeds the prune's "sink caught up" guard and lives in memory.
-- **Migrations refuse any newer file.** `SCHEMA_VERSION` is 8 and a file above it is refused with `SchemaTooNew` (`sqlite/migrations.rs`). That is right for one node. It makes a rolling upgrade impossible.
-
-### What breaks with two nodes today
-
-With two nodes on two files: everything. Each file has its own leases, counters, approvals, replay markers and chain, so a revocation on one node is never seen by the other. With two processes on one file (only possible on one host, and refused by the fence): the run lock, the DPoP cache, annotation narrowing, the prune sweep state and policy reloads diverge. The plan's inventory gives each item.
+- **The database layer is `rusqlite` 0.43.** It is the only database crate in the workspace (`Cargo.toml`). Every store call is synchronous and runs on tokio's blocking pool (`AppState::blocking`, `crates/attenuo-server/src/state.rs`).
+- **The traits exist for most of the store.** `AuditSink` (`crates/attenuo-audit/src/log.rs`), `LeaseStore` as five traits (`crates/attenuo-audit/src/store.rs`) and `ReplayStore` (`crates/attenuo-audit/src/replay.rs`), each with a memory implementation. But `AppState` holds `Arc<SqliteAudit>` and `Arc<SqliteLeaseStore>`, and the server calls many inherent SQLite methods (admin queries, signed verify, prune, anchors, `append_with_slack`, `signing_kids`, the outbox, the DPoP liveness marker). The two type names appear on 66 lines of the `src` directories of `attenuo-server` and `attenuo-cli`, and on 88 lines with their tests and benches.
+- **Serialization comes from SQLite's file lock.** Every write is `BEGIN IMMEDIATE`, and in one process the `WriteGate` FIFO lock (`sqlite/connection.rs`) serializes the audit and lease connections of one file. So read-then-write code is correct without row locks: `create_approval` reads the pending approvals and the per-run cap, then inserts (`sqlite/leases.rs`); `charge_in` reads counters, plans, then writes (`sqlite/budgets.rs`); `use_all_once` inserts each key, deletes a batch of expired markers, then counts the table against `capacity`, in one transaction (`sqlite/replay.rs`).
+- **The append signs inside the write transaction.** `Inner::commit_tx` (`sqlite/log.rs`) reads the head, chains up to `MAX_BATCH` (256) records, and signs at most one checkpoint inside the transaction within `SIGNING_BUDGET` (2500 ms, ADR-0035). A prune signs up to three times in its transaction (`sqlite/retention.rs`).
+- **Some state is in process memory.** The run lock and user lock stripes (`Pipeline::run_guard`, `authz/pipeline.rs`), held from reading the figures through the charge and dropped before the append (`drop(run_guard)`, `pipeline.rs` line 723). The DPoP proof `jti` cache (`ProofReplayCache`, `dpop.rs`), whose `use_all_once` drops expired buckets, checks, counts against capacity and inserts under one mutex. The lease-prune sweep state (`LeasePruneState`, `lease.rs`, in `SqliteLeaseStore::lease_prune`), which refuses to revive a run a multi-pass prune is deleting. Annotation narrowing in the policy engine.
+- **Derived keys follow the start-up key.** The DPoP nonce key and the subject digest key are derived once at start from the issuer key (`state.rs` lines 270 to 284) and do not follow a keys reload until a restart (`issuer_keys.rs` lines 21 to 25; ADR-0035, threat model).
+- **`/readyz` is a probe.** It reads the head and a lease, and reports a failing append and the DPoP fence (`routes/ops.rs` lines 50 to 80). It does not stop the node from serving.
+- **Old binaries cannot read new record formats.** `entry_from_row` refuses a row whose `record_json` does not decode to a `DecisionRecord` or does not re-encode to the same bytes (`sqlite/log.rs` lines 99 to 109 and 166 to 172), and `/readyz` decodes the head (`ops.rs` line 53). So a node older than the newest record goes unready.
+- **Migrations refuse any newer file** (`SchemaTooNew`, `sqlite/migrations.rs`).
+- **Lease checks are read-through.** Every decision calls `check_all` (`pipeline.rs`), and open streams re-check every `[proxy] stream_recheck_seconds` (`ProxySection` in `crates/attenuo-server/src/config.rs`; default 2 s from `DEFAULT_STREAM_RECHECK` in `crates/attenuo-proxy/src/config.rs`).
+- **Defensive admin actions take effect before their record; the others are record first.** A revocation, keys reload, or a reload that only narrows appends with the checkpoint slack after it took effect. A policy reload, or a reload that widens, writes its record first and changes nothing when it cannot (ADR-0035, "Other admin actions do not take effect without their record").
 
 ## Decision Drivers
 
-- No guarantee of today's single node may get weaker on either backend: fail closed, revocation seen by the next request, no double spend, one decision per approval, single-use credentials, one gap-free signed chain.
-- SQLite stays the default, needs nothing else, and keeps its code and tests as they are.
-- One set of behaviour tests for both backends, so the two cannot drift.
+- No guarantee of today's single node may get weaker on either backend: fail closed, revocation seen by the next lease check, no double spend, one decision per approval, single-use credentials, one gap-free signed chain.
+- SQLite stays the default, needs nothing else, and keeps its tests.
+- One behaviour suite for both backends, so they cannot drift.
 - Every verifier stays as it is: `attenuo audit verify`, the export format, the shipped checkpoint format, both SDKs.
-- Simple to run: a managed Postgres and N identical pods, no second datastore, no consensus protocol of our own.
-- The database is part of the trust boundary today (the SQLite file). Keep it no larger than that, and say where it is.
+- Failover must be unattended, fenced, and measured in seconds.
+- The database is part of the trust boundary, as the SQLite file is today. Say exactly where.
 
 ## Considered Options
 
-Storage abstraction:
+Topology: T1 active-active behind a load balancer; **T2 one active node fenced by the database, hot standbys**; T3 active-passive with an external HA manager deciding who is active.
 
-- S1. `sqlx` with its `Any` driver, one set of queries for both databases.
-- S2. A query builder or ORM (Diesel, SeaQuery) over both.
-- S3. **Separate implementations behind the existing traits, with the backend-neutral logic (chaining, checkpoint rules, slack, prune plan, budget plan) shared as pure code.**
+Storage abstraction: S1 `sqlx` with `Any`; S2 a query builder or ORM; **S3 separate implementations behind the traits, the non-SQL rules shared as one engine**.
 
-Audit log with several writers:
+Postgres isolation: I1 `SERIALIZABLE` for every lease-store write; **I2 READ COMMITTED with explicit row locks and conditional updates, per method**.
 
-- A1. A single logical writer: a leader elected by an advisory lock or a lease, and the other nodes forward appends to it.
-- A2. **Serialized append through a row lock on a one-row `audit_head` table, taken inside each append transaction.**
-- A3. Per-node chains, merged by a sequencer or a merge checkpoint.
-- A4. `SERIALIZABLE` transactions with retry, no explicit lock.
-- A5. A Postgres `SEQUENCE` or identity column for `seq`.
+Checkpoint signing: K1 inside the append transaction, as today; **K2 after the commit, outside every lock, on both backends**.
 
-Config across nodes:
-
-- C1. Same files on every node, reload per node, nothing else.
-- C2. **Same files on every node, a reload fanned out through the database, and every node reporting what it runs.**
-- C3. Config in the database.
+Replication safety: R1 a warning when replication looks asynchronous; **R2 an explicit attestation in config, refused when absent**.
 
 ## Decision Outcome
 
-S3, A2 and C2, with the choices below. The whole of it is off by default: `[store] backend = "sqlite"` stays the default and behaves as today, and the Postgres code is behind a cargo feature until the last PR of the plan.
+T2, S3, I2, K2 and R2. Off by default: `[store] backend = "sqlite"` stays the default and behaves as today, and the Postgres path is marked experimental until the fault-injection and failover tests of PR 10 pass.
 
 ### 1. Inventory
 
-The full table is in the plan ([inventory](../design/postgres-ha-plan.md#1-inventory)). It has one row per piece of state with where it lives, its consistency need, what breaks with two nodes today and what this ADR does with it. The classes:
+The full table is in the plan ([inventory](../design/postgres-ha-plan.md#1-inventory)). With one active node, the classes are:
 
-- **Linearizable across nodes** (one order, every node sees a commit at its next read): the audit chain, checkpoints and anchors, leases and their bindings, revocation, approvals, run-limit counters and charges, per-user windows, credential and DPoP replay markers, the run lock, the lease-prune sweep state, the schema version.
-- **Shared, eventually consistent with a bound**: the policy set and the other reloadable config (bounded by the reload fan-out), run labels and spans (read committed is enough: a label is visible to the next decision after its commit), outbox delivery (at least once, deduplicated by `event_id`), checkpoint sink progress.
-- **Per node is fine**: rate limits, the in-flight cap, the proxy session table and what hangs off it, JWKS and bundle caches, policy and token caches, metrics, the writer queue.
+- **In the database, durable across failover**: the audit chain, checkpoints and anchors, leases and their bindings and revocations, approvals, counters and charges, per-user windows, credential markers, the outbox, the DPoP liveness marker, the lease-prune sweep state (moved there), the leader row, schema and record-format versions, checkpoint deliveries.
+- **On the active node only, rebuilt at takeover**: the run and user lock stripes, the DPoP `jti` cache (covered by the restart fence), rate limits, the proxy session table and what hangs off it, annotation narrowing, caches, the writer queue, the sink and notifier queues.
+- **On every node, the same files**: config, policy, operators, agents, keys, TLS, CRLs, SPIFFE bootstrap bundles. Standbys show their digests before they are needed.
 
-### 2. Storage abstraction
+### 2. Topology and leader fencing
 
-**Decision: S3.** Keep `rusqlite` for SQLite exactly as it is. Add a Postgres implementation of the same traits in `attenuo-audit` (module `postgres`, cargo feature `postgres`). Share every rule that is not SQL.
+**Decision: T2.** N nodes run the same image and config against one Postgres. One is the leader and serves. The others are hot standbys: started, config loaded and checked, connections open, nothing served.
 
-- **Traits first.** The first PR moves the inherent methods the server uses into traits (`AuditLog` for queries, checkpoints, signed verify and the slack append; `AuditRetention` for prune and anchors; `NoticeOutbox`; `NodeMarker` for the liveness marker), and `AppState` holds trait objects. No behaviour change. After it, `SqliteAudit` and `SqliteLeaseStore` are named only where storage is opened.
-- **Shared logic, two SQL layers.** The append algorithm moves out of `commit_tx` into a backend-neutral engine over a small `AppendTx` trait (lock and read the head, newest checkpoint, insert entries, insert a checkpoint, move the head). Much of the logic is already pure (`checkpoint_owed`, `first_boundary_after`, `slack_eligible`, `budget::plan`, `prune_pass`). Each backend writes its own SQL, which stays readable and uses what each database is good at.
-- **Synchronous client.** The traits are synchronous and run on the blocking pool, so the Postgres side uses the synchronous `postgres` crate (a wrapper over `tokio-postgres`) and a small bounded pool written in the crate, with a checkout timeout equal to the append timeout. No trait becomes `async`. The TLS connector is written over the workspace's `rustls` and `tokio-rustls`, so the only new crates are `postgres` and what it brings. `cargo deny` must pass (open question 1).
-- **Migrations.** Two lists, one per backend, with the same version numbers for the same logical change, and a test that both lists have the same length and descriptions. Postgres migrations are run by `attenuo store migrate` with a migration role, never by the server at start (see 6 and 7).
-- **Tests.** One conformance suite, generic over a backend factory, in `crates/attenuo-audit/tests/conformance/`. It runs against `MemoryLeaseStore` and `MemoryAudit`, SQLite, and Postgres. It holds the behaviour tests that today exist per store, plus concurrency tests that open two store handles on one database (two "nodes"). CI runs Postgres as a GitHub Actions service container in a `test-postgres` job that sets `ATTENUO_TEST_POSTGRES_URL` and `ATTENUO_REQUIRE_POSTGRES=1`, so a skipped Postgres test fails that job. Locally, the Postgres cases skip with one line saying how to run them (`just test-postgres`, which starts a throwaway container if Docker is there). The SQLite and memory cases always run, with no Postgres.
+**The leader row.** `cluster_leader (id = 1, node_id, epoch BIGINT, lease_until TIMESTAMPTZ)`. Times are the database's (`now()`), so node clocks do not decide leadership.
 
-Rejected: S1, because `sqlx` would replace the SQLite code that carries WAL tuning, the `synchronous` switch for synced commits, the write gate and the reader connection, and its `Any` driver is a lowest common denominator with no checked queries and no `FOR UPDATE` or advisory lock semantics of its own. It is also async, so every store call and the `Pipeline` would change. S2 has the same cost without the benefit: the hard parts (locks, conflict handling, the head row) differ per database and an ORM hides them.
+- The leader renews every second: `UPDATE cluster_leader SET lease_until = now() + $ttl WHERE id = 1 AND node_id = $me AND epoch = $epoch`. TTL `[store] leader_ttl_seconds`, default 5.
+- A standby takes over when the lease has run out: `UPDATE cluster_leader SET node_id = $me, epoch = epoch + 1, lease_until = now() + $ttl WHERE id = 1 AND lease_until < now() RETURNING epoch`.
+- **Every write transaction checks the epoch inside itself**: its first statement is `SELECT 1 FROM cluster_leader WHERE id = 1 AND node_id = $me AND epoch = $epoch FOR SHARE`, and no row means `fenced`, rollback. The takeover's `UPDATE` waits for every write holding that share lock, so a write of the old epoch either commits before the takeover or fails after it. A deposed leader cannot write.
+- **Every allow writes.** An allowed call, a minted token, a renewal and a granted approval all append or register in a transaction. So a deposed leader can answer nothing but refusals, even before it notices.
+- **The leader also fences itself.** It measures its lease on its monotonic clock from the moment it sent the last renewal that succeeded, so a slow answer only shortens it. Once less than one second of the TTL is left, it stops: every request but `/healthz` is refused `503 not_leader`, open streams are ended, background jobs stop. A standby refuses the same way. `/readyz` is true only on the leader. This covers what the epoch cannot: streams already allowed, which read but do not write.
+- An advisory lock was considered instead of the row. It is released when its one session dies, but writes go through other pool connections, which cannot check it inside their own transaction. The row works from any connection.
 
-### 3. The audit log with several writers
+**Takeover.** In order:
 
-**Decision: A2.** One chain, one `seq` order, gap-free, exactly the formats of today.
+1. Win the leader row (new epoch).
+2. Reload config from files, as the reload routes do, and compare the digests with the ones the old leader last published. A difference is logged, shown in `GET /admin/cluster`, and recorded in the audit record of the promotion. The promotion goes on: refusing would turn a config drift into an outage.
+3. Check the record-format and schema gates (section 9) and the rollback reference (section 7). Failing either, the node gives up leadership and stays unready.
+4. Read the DPoP liveness marker `B` and start the heartbeat. The existing restart fence applies unchanged: every proof with `iat <= B` is refused, so a proof the old leader accepted is not accepted again, and the in-memory cache starts empty.
+5. Start the background jobs: checkpoint signer and timer, sink, notifier recovery (open outbox rows), lease maintenance, auto prune.
+6. Answer `/readyz` true.
 
-**Schema.** `audit`, `checkpoints`, `audit_anchors` and `audit_meta` as in SQLite (`seq BIGINT PRIMARY KEY`, `entry_hash UNIQUE`), plus `audit_head (id SMALLINT PRIMARY KEY CHECK (id = 1), seq BIGINT, entry_hash TEXT)`.
+What the takeover means for the rest:
 
-**The append transaction** (READ COMMITTED, one per batch, run by each node's writer thread with group commit as today):
+- **Credential replay markers** are rows and stay used.
+- **Nonce keys** are derived from the key each process started with. Nodes started from the same key files have the same nonce key and subject digest key. A standby started after a keys reload on the leader may have another one: after failover each client then gets one `401 use_dpop_nonce` and retries, and subject digests in logs and traces change at the failover. Availability only.
+- **In-flight streams** on the old leader are ended by its self-fence. Clients reconnect, get `404` for their MCP session on the new leader, and open a new one, as after a restart today.
+- **The lease-prune sweep state** is a table (`lease_prune_runs`). A run the old leader was deleting is still marked deleting, `register` and `renew` refuse to revive it, and the new leader finishes it.
+- **The write gate, the run lock and the writer queue** are per process and start empty. Nothing in them must survive: every decision that held them either committed or rolled back.
 
-1. `SELECT seq, entry_hash FROM audit_head WHERE id = 1 FOR UPDATE`. This is the only serialization point. It plays the part SQLite's `BEGIN IMMEDIATE` plays today.
-2. Read the newest checkpoint seq. Chain the batch in Rust with `entry_hash_from_json`, exactly as now.
-3. Insert the rows in one multi-row `INSERT`, and update `audit_head` to the new head. Sent together, one round trip.
-4. If a checkpoint is owed (`checkpoint_owed`), sign it inside the transaction within `SIGNING_BUDGET`, with the same slack rule, and insert it.
-5. Commit. Only then answer the callers, as today.
+**How long, and what is refused.** Failover takes the TTL (5 s) plus up to one renewal period (1 s) plus the takeover steps (well under a second with a warm standby) plus the load balancer's readiness period. Expect 7 to 10 s, to be measured in PR 10. During it every request is refused (`503` from the old leader once fenced, connection errors or `503 not_leader` elsewhere). For about 20 s after it, DPoP proofs made before the takeover are refused by the restart fence, and clients make new ones. A node that crashes outright releases nothing; the TTL is the wait. Rejected: T1 (see [Later](#15-later-active-active)). T3 is allowed as a deployment choice (an orchestrator may stop standbys), but the database fence stays the authority, since an external manager cannot stop a deposed leader's in-flight transactions.
 
-Every rule of ADR-0035 carries over unchanged because the engine is shared: one signature per append batch at most, one 2500 ms budget per write transaction, the slack of `min(64, checkpoint_every)` for `slack_eligible` records only, and the bound that the log never holds `checkpoint_every + min(64, checkpoint_every)` entries past its newest signed checkpoint. These depend only on the head and the newest checkpoint, which are read under the head lock.
+### 3. Storage abstraction
 
-**Throughput.** Estimate, not measured: the head lock is held for about two round trips plus a commit. On a LAN with a synchronous standby that is roughly 2 to 4 ms, so 250 to 500 batches a second for the whole fleet, and each batch carries up to 256 records. Under load the batches fill, so the ceiling rises with load. The weak case is low concurrency: each call pays the lock and the round trips, so one client sees 2 to 4 ms more per call than on a local file, and a fleet with few clients can append fewer records a second than one SQLite node does today (1,300 to 1,500 calls a second at one client in the [performance notes](../design/performance.md)). PR 10 of the plan must measure it. If it is ever the bottleneck, the head step and the insert can become one server-side function that hashes with Postgres's built-in `sha256` (the framing is simple, see below), cutting a round trip. That is a later optimization, not the default.
+**Decision: S3.** Keep `rusqlite` for SQLite as it is. Add a Postgres implementation of the same traits in `attenuo-audit` (module `postgres`, cargo feature `postgres`).
 
-**The external signer and the lock.** With a slow Vault, a checkpoint holds the head lock for up to 2.5 s and every node's appends wait, as one node's appends wait today. Two things are better than on SQLite. The lease store no longer shares the lock (different rows, not one file), so a revocation is not delayed by a signature: ADR-0035 made the budget half the SQLite busy timeout for that reason alone. And the wait has a hard bound: append transactions set `lock_timeout` to 5 s, above the budget, and the runtime role has `idle_in_transaction_session_timeout` of 10 s, so a node that dies or is cut off while it holds the head cannot stall the fleet for longer. ADR-0035's follow-up 7 (sign after the commit) would remove the wait entirely, for both backends. It is left to its own ADR.
+- **Traits first.** PR 1 moves the inherent methods the server uses into traits (`AuditLog`, `AuditRetention`, `NoticeOutbox`, `NodeMarker`), and `AppState` holds trait objects. No behaviour change.
+- **Shared engine.** The append, checkpoint and prune algorithms move into a backend-neutral engine over small transaction traits (PR 2). Much is pure already: `checkpoint_owed`, `first_boundary_after`, `slack_eligible`, `budget::plan`, `prune_pass`. Each backend writes its own SQL.
+- **Client.** The synchronous `postgres` crate (over `tokio-postgres`), a small bounded pool written in the crate, and a TLS connector over the workspace's `rustls` and `tokio-rustls`. No trait becomes `async`.
+- **Migrations.** One list per backend with the same numbers and descriptions for the same logical change, checked by a test. Postgres migrations run only from `attenuo store migrate` with the migration role.
+- **Tests.** One conformance suite, generic over a backend factory, runs against memory, SQLite and Postgres; its case list is in the plan (PR 3). CI runs Postgres as a GitHub Actions service container; the job sets `ATTENUO_REQUIRE_POSTGRES=1`, so a skipped Postgres case fails it. Locally the Postgres cases skip with a one-line hint (`just test-postgres` starts a throwaway container when Docker is there); memory and SQLite always run.
 
-**`audit verify`, exports and export cursors.** A reader must never see seq `n` without every seq below it. Two facts give that. Each append updates `audit_head` in the same transaction as its rows. And every read of a range is bounded by the `audit_head.seq` it reads in the same snapshot (one `REPEATABLE READ` read transaction per page, as the SQLite reader pages today). So a page never ends past a seq whose predecessors are uncommitted, whatever the order in which commits become visible. The paged signed verify keeps its shape: fix the upper seq and the checkpoints and anchors in one snapshot, then read pages up to it. The per-sink export cursors (a feature in review) read by seq and store their cursor in the database; with this rule a cursor never skips a row. A cursor is advanced with a compare-and-set (`UPDATE ... WHERE sink = $1 AND through_seq = $old`), so two nodes cannot both deliver the same page as new, and the export job runs on the maintenance leader (section 6). `len` becomes `head.seq - first retained seq + 1` on Postgres, since `COUNT(*)` reads the whole table there.
+Rejected: S1, because `sqlx` would replace about 12,800 lines of tuned SQLite code (tests included) in `src/sqlite/`, its `Any` driver hides the locking that differs per database, and it is async. S2, because the hard part is locking and conflicts, which a builder does not unify.
 
-**Retention and prune.** The prune transaction (ADR-0015) is an append: it takes the head lock, signs up to three times within the one budget, appends the prune record and inserts the anchor in state `deleting`, as in `sqlite/retention.rs`. The batched deletes run afterwards on a separate connection with the prune role (section 7), in short transactions keyed by seq ranges. Every read clamps to the newest anchor as `RETAINED` does now. Auto prune runs only on the maintenance leader. Its `archive_dir` must then be storage every node can reach, or unset (open question 4). The "sink caught up" guard reads delivery rows from the database instead of the in-memory `delivered_through`. SQLite's `attenuo audit compact` has no Postgres counterpart; autovacuum does that job. Partitioning `audit` by seq range, so that a prune drops a partition, is a follow-up.
+### 4. Isolation on Postgres
 
-**What an attacker with database write access can do.** Same as with write access to today's file, minus what the roles and triggers of section 7 take away:
+**Decision: I2.** READ COMMITTED everywhere, with an explicit lock or a single conditional statement for every read-then-write. The plan publishes the method-by-method table ([isolation](../design/postgres-ha-plan.md#2-isolation-per-method)). The main rules:
 
-- With the runtime role: append rows. The hash is not keyed, so appended rows can chain correctly, and the next honest checkpoint signs over them. They cannot update or delete existing rows (grants and triggers), cannot forge a checkpoint or an anchor (no key), and cannot insert a row that does not chain (the insert trigger below). They can also change enforcement state directly: clear a revocation, mark an approval granted, reset a counter. Those tables are not tamper-evident on either backend.
-- With the owner or a superuser: anything, including dropping the triggers. The chain still detects any change to entries covered by a checkpoint that was shipped off the host (`cross_check` against the sink's copy). It cannot detect a rewrite or truncation of the unsigned tail before the next checkpoint is signed and shipped. That is today's guarantee and it does not grow.
+- **Counters** (`calls`, `sum`, windows): one conditional statement per counter, `UPDATE ... SET used = used + $n WHERE <key> AND used + $n <= $max RETURNING used`, after an `INSERT ... ON CONFLICT DO NOTHING` that makes the row exist. No row returned is "exhausted" and rolls back the whole charge, so a charge over several hops is all or none.
+- **`distinct` limits** read the set of values, so their counter rows are taken `FOR UPDATE` in a fixed key order (lease, cap, kind, arg, value) before the plan runs.
+- **Refunds** mark the charge rows with `UPDATE ... WHERE decision_id = $1 AND refunded_at IS NULL RETURNING`, then lock the counters in the same fixed order.
+- **Approvals.** `decide_approval` and `take_approval*` are already `UPDATE ... WHERE state = ...`: one wins. `create_approval` first takes the run's root lease row `FOR UPDATE`, which serializes approval creation per run, then reads and inserts.
+- **Replay markers.** One statement over all keys in sorted order: `INSERT INTO used_credentials (key, expires_at) SELECT * FROM unnest($1::bytea[], $2::bigint[]) ORDER BY 1 ON CONFLICT (key) DO UPDATE SET expires_at = excluded.expires_at WHERE used_credentials.expires_at <= $3 RETURNING key`. Fewer rows than keys means a replay, and the transaction rolls back. Capacity is approximate: the leader keeps a count (refreshed by its maintenance pass, which also deletes expired markers in batches with `FOR UPDATE SKIP LOCKED`) and a call is refused `replay_cache_full` when the count says the table is full. The exact count of today's SQLite statement is not kept, because `COUNT(*)` reads the whole table on Postgres.
+- **Leases.** `register` takes the parent row `FOR SHARE` and checks `lease_prune_runs`; `revoke` is one recursive `UPDATE`; `renew` is a conditional `UPDATE`.
+- **Retries.** Deadlocks (`40P01`) and serialization failures (`40001`, which READ COMMITTED does not raise for these statements but a future method might) are retried up to 3 times with jitter where the method is safe to retry, then refused `503 store_conflict`.
 
-An insert trigger on `audit` checks that `NEW.prev_hash` is the `entry_hash` of the row at `NEW.seq - 1` (the genesis hash for seq 1), and that `NEW.entry_hash` equals `sha256` of `["attenuo-audit-entry-v2",seq,"prev_hash",record_json]` as `entry_hash_from_json` frames it. `record_json` is stored canonical, so the framing is plain string concatenation. A property test checks that Rust and SQL agree. This catches a buggy or confused node and a runtime-role attacker who does not chain. It costs one index lookup and one hash per row, inside the head lock.
+Rejected: I1. Blanket `SERIALIZABLE` would be simplest to port, but it aborts under unrelated predicate conflicts, needs retries on every path, and its cost is not known yet. With one active node it buys nothing the row locks do not.
 
-Rejected: A1, because forwarding adds a hop and an internal RPC to every decision, a leader failover protocol, and a fencing problem for a deposed leader that still writes, and it buys nothing over a row lock in the database we must reach anyway. A3, because it changes the export format, the shipped checkpoint format, `cross_check`, `audit verify` and both SDKs, and "the entry before this one" no longer has one answer. A4, because every pair of concurrent appends conflicts, so under load most transactions abort and retry, and a retry after a checkpoint was signed wastes a Vault signature. A5, because a sequence leaves gaps on rollback and its values commit out of order, which breaks the gap-free chain and every reader that pages by seq.
+### 5. The audit log
 
-### 4. Decisions that must hold across nodes
+**One chain, one writer at a time.** `audit`, `checkpoints`, `audit_anchors` and `audit_meta` as in SQLite, plus a one-row `audit_head (seq, entry_hash)`. The append transaction, per batch, with today's group commit:
 
-**Lease store transactions run at `SERIALIZABLE` with a bounded retry.** This is the key change from SQLite. A straight port of today's `IMMEDIATE` transactions to READ COMMITTED would break every read-then-write (two nodes could each create an approval for one call, or both pass the pending cap). `SERIALIZABLE` gives the same "as if one at a time" result the file lock gives now, without an audit of every statement. Conflicts are rare because most transactions touch one run. A serialization failure (SQLSTATE `40001`) is retried up to 3 times with jitter, then the request fails closed with `503` (`store_conflict`). The audit append is the exception: it uses the head lock at READ COMMITTED (section 3).
+1. Check the epoch (section 2).
+2. `SELECT seq, entry_hash FROM audit_head FOR UPDATE`, and the newest checkpoint seq.
+3. Refuse the batch if it would take `head - newest checkpoint` to `every + allowance` or more, except slack-eligible records (section 6).
+4. Chain the batch in Rust with `entry_hash_from_json`; insert the rows and the pending records (below) in one multi-row `INSERT`; move `audit_head`. One round trip.
+5. Commit. Then hand any owed checkpoint to the signer, and answer the callers.
 
-- **Lease revocation.** Read-through stays the model. A revocation commits on the primary, and the next `check_all` on any node sees it, because every enforcement read goes to the primary. The staleness bound is zero for new requests and `stream_recheck_seconds` (default 2 s) for open streams, as today. Read replicas are never used for enforcement. LISTEN/NOTIFY is not used for correctness: a notification is lost while a listener is disconnected, so it can only ever be a hint. It may later cut open streams sooner; that is a follow-up.
-- **Budgets and spend counters.** `charge_in` keeps its plan and runs at `SERIALIZABLE`: two nodes charging one counter cannot both pass, one of them retries and sees the other's charge. The run lock (SR-55), which serializes reading the figures, the Cedar evaluation over them, and the charge, becomes `RunLimits::lock_run`. On SQLite and memory it is today's stripes. On Postgres it is `pg_advisory_xact_lock` on a 64-bit hash of the `chain_id` (and then of the user, for windows, in that order), held on a pool connection with an open transaction for the length of the decision. A hash collision only serializes two runs; it never lets one through. Charge, append and refund keep today's order. One new rule: a commit whose outcome is unknown (the connection broke during `COMMIT`) is never refunded blind. The node looks the record up by id, and refunds only if it is not there; if the database cannot answer, it does not refund. Over-counting is the safe side; today's `refund_unrecorded` would under-count in that case.
-- **Approvals.** `decide_approval`, `take_approval` and `take_approval_by_id` are already `UPDATE ... WHERE state = 'pending'` (or `'granted'`). Under concurrency exactly one update wins. `create_approval` reads then inserts, and is correct only under `SERIALIZABLE`.
-- **Replay caches.** Credential markers keep `used_credentials` and today's single statement: `INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE used_credentials.expires_at <= $now`, where zero rows changed means a live marker and a replay. The unique index makes the second of two concurrent inserts wait and then see the first. Client assertion `jti`s (`clientauth.rs`) already go through this store. DPoP proof `jti`s move from memory to a table of their own, `dpop_proofs`, with the same statement and an expiry index, so a proof replayed to another node is refused. This is one insert per proxied call with a bound token. On Postgres it does not queue behind audit appends (no file lock), and a proxied call already writes an audit row. The DPoP restart fence and its liveness heartbeat are not needed on Postgres and are off there: the markers survive restarts. On SQLite nothing changes. `dpop_replay_capacity` bounds the table as it bounds the cache now. Unlogged tables are not used: they are emptied after a crash and are not replicated, which reopens the replay window.
-- **Rate limits.** Per node, as ADR-0014 decided: they protect the process, they are not a security property. With N nodes a caller gets up to N times the limit. The docs say so. No shared counter.
-- **Nonce secrets and derived keys.** DPoP nonces and the subject digest key are derived from the issuer key (`dpop.rs`, `telemetry.rs::SubjectDigest`), or from a fixed signature of the external signer (ADR-0035). The same key on every node gives the same secrets, so nothing is stored. Each node publishes an HMAC fingerprint of its nonce key in its node row, and the cluster view flags a mismatch. The keys in `budget_meta` (`value_key`, `span_key`, `user_key`) are created once in the database and are shared already.
-- **Lease-prune sweep state.** The state that stops a renewal from reviving a run being deleted moves to a table (`lease_prune_runs`). `register` and `renew` read it inside their own transaction, and lease maintenance runs on the leader only. Without this, a renewal on one node could revive a lease whose run another node is half way through deleting.
+With one active node the head lock is not contended between nodes; it exists so that a deposed leader's last transaction and the new leader's first cannot interleave, and so the database can check the head (section 8).
 
-### 5. Config and reload across nodes
+**Readers.** Every read of a range is bounded by `audit_head.seq` read in the same snapshot, one `REPEATABLE READ` transaction per page. So no page ends past a seq whose predecessors are not committed. The paged signed verify keeps its shape, and checks that `max(seq)` equals `audit_head.seq`. The per-sink export cursors (a feature in review) store their cursor in the database and advance it with a compare-and-set. `len` is `head.seq - first retained seq + 1`.
 
-**Decision: C2.** Files stay the source of truth: the same ConfigMap and Secrets mounted on every pod. A reload is fanned out through the database, and every node reports what it runs.
+**Prune** keeps ADR-0015's shape with the signatures moved out (section 6). The deletes run on a prune-role connection in seq-range batches. `attenuo audit compact` has no Postgres counterpart; autovacuum does that job.
 
-- A node that receives `POST /admin/policies/reload` (or the operators, agents, keys or TLS reload) applies it to itself first, with today's checks and audit record. Only if that succeeds does it write a row `config_generation (kind, generation, digest, at, by)`.
-- Every node reads that row with its heartbeat (every 5 s), reloads from its own files when the generation moved, and appends its own audit record. So the log shows each node's reload.
-- A node whose files give another digest, or whose reload fails, keeps what it had, reports `diverged`, and answers `/readyz` with `503` (`config_diverged`), so the load balancer drains it. A node that has not read the row for three heartbeats fails `/readyz` the same way. A forbid added on one node therefore reaches every node that is serving within one heartbeat, or that node stops serving. The bound depends on the load balancer acting on `/readyz`; requests already routed in that time are decided by the old set.
-- Each node keeps a row in `cluster_nodes`: node id, version, schema version, start time, heartbeat, and the digests of its config file, policy set, operators, agents, verifying key set and signing `kid`, nonce key fingerprint, TLS certificate, CRLs and SPIFFE bundles. `GET /admin/cluster` shows the rows and flags every field that differs. `/readyz` carries one short `config` digest per node, nothing secret.
-- CRLs and SPIFFE bundles stay per node: they are read from the same files, or fetched by each node. ADR-0024's "never an older CRL" holds per node. The `https_spiffe` state file (ADR-0034) is per pod. It falls back to the bootstrap bundle on a fresh pod, so the bootstrap must be kept current with several nodes (open question 5).
+**Pending records (decided: yes on Postgres in v1).** A revocation, and a budget refund, commit their effect and a row in `audit_pending (id, record_json, created_at)` in one transaction. The next append transaction moves pending rows into the chain first, in id order, and deletes them. Slack-eligible pending records may use the slack; others wait. So on Postgres a revocation or refund can no longer be "in force with no record": past the slack its record waits, durably, instead of being only logged with `"audit_id": null` (ADR-0035). This closes ADR-0035 follow-up 5 on Postgres. The admin answer waits for the drain up to the append timeout and reports `audit_id` when it has one, `"audit_pending": true` otherwise. Cost: one extra insert per revocation or refund, both rare. SQLite is not changed: its lease store and log write through separate connections, so one transaction across them is a separate change (a follow-up).
 
-Rejected: C1, because a reload sent through the load balancer reaches one node and a new forbid is enforced on one node only, with nothing to show it. C3, because it moves policy and secrets into the database, adds an editor and a history of its own, and changes how every deployment manages config. It may come later for multi-tenancy.
+**Throughput.** Estimate, not measured: two round trips and a commit per batch, about 2 to 4 ms on a LAN with a synchronous standby, up to 256 records a batch. One client therefore sees 2 to 4 ms more per call than on a local file. For scale, one SQLite node at `durability = "normal"` did 1,252 calls a second at one client and 6,254 at 32, one hop ([performance notes](../design/performance.md#after-the-policy-stage-and-wal-work)). PR 10 measures the Postgres figures.
 
-### 6. HA topology and failure analysis
+### 6. Checkpoints signed after the commit (amends ADR-0035)
 
-**Topology.** N identical nodes, active-active behind any load balancer, one Postgres primary with at least one synchronous standby. No node is special for requests. One node at a time is the **maintenance leader**: it holds `pg_try_advisory_lock(<constant>)` on a dedicated session and runs the checkpoint timer, auto prune, lease and run-state maintenance, the outbox expiry sweep and the export jobs. A session advisory lock is released when its connection dies, and every write a leader job makes goes through a transaction that re-checks what it changes, so a deposed leader cannot do harm, only repeat work. Stickiness on `Mcp-Session-Id` is recommended for availability (the proxy session table stays per node); without it a client gets `404` and opens a new session, as after a restart today.
+**Decision: K2, on both backends.** A checkpoint signs `(seq, entry_hash, at)` of a committed entry, which never changes. So it can be signed after the commit, outside every lock, and the result is the same bytes it would be inside.
 
-**Node crash mid-transaction.** Postgres rolls the transaction back. No partial batch, no half revocation. The callers of that batch were never answered, since the pipeline answers only after the commit. A charge committed before the crash with no audit record stays charged (over-count, as on SQLite today). An approval taken and not restored stays consumed; the agent asks again.
+- The append engine reports the owed seq after commit (`checkpoint_owed`, unchanged). A signer thread on the active node signs it within `SIGNING_BUDGET` and inserts it with `INSERT ... ON CONFLICT (seq) DO NOTHING` (SQLite: `INSERT OR IGNORE`), checking that an existing row names the same `head_hash`. The insert commits synced (SQLite `synchronous=FULL`, as SR-50 requires; every Postgres commit is durable), and only then goes to the `on_created` hook and the sink.
+- **The bound moves into the append.** Under the head lock the append computes `head - newest checkpoint seq` after the batch. An ordinary record is refused once that reaches `every + allowance`, where `allowance = min(64, every)`. The refused batch is not failed at once: the writer releases the lock, waits up to `SIGNING_BUDGET` for the signer, and retries once; then it fails `audit_error`. During ADR-0035's fail-fast window it fails at once.
+- **Slack.** Slack-eligible records (`slack_eligible`, unchanged) may go a further `min(64, every)` past that.
+- **Prune.** The "before" checkpoint of head `H` is signed and inserted first. The anchor is signed outside the lock over the prune record the transaction will append at `P = H + 1`, whose hash is known from `H`. The transaction checks the head is still `H`, appends the prune record and inserts the anchor; if the head moved it rolls back and the prune is retried with a new anchor. The "after" checkpoint at `P` is signed by the normal path.
 
-**Postgres failover.** With synchronous replication, a commit acknowledged to attenuo is on the standby and survives failover. With asynchronous replication, the newest commits can be lost. For revocations that means a revoked lease comes back: fail open. For the audit chain it means the newest entries vanish and the next appends reuse their seqs with other hashes. If a checkpoint over the lost entries was already shipped, the log now forks from the shipped copy. So:
+What changes in ADR-0035, stated as its amendment:
 
-- The docs require synchronous replication (`synchronous_commit = on` with `synchronous_standby_names` set, or a managed service whose failover loses no acknowledged commit), and say plainly what async loses.
-- Every transaction runs at the server's `synchronous_commit`; attenuo never lowers it.
-- At start a node reads `synchronous_commit` and `synchronous_standby_names` and logs a warning when replication looks asynchronous. It does not refuse, since managed services replicate below Postgres and report it differently (open question 2).
-- Each node keeps the highest `(seq, entry_hash)` it has committed or read. If it later finds the head below that seq, or another hash at it, it stops appending, answers `audit_rollback_detected`, and fails `/readyz` until an operator acts. The same check runs against the newest checkpoint this node's sink delivered, which the node also keeps in memory.
+| ADR-0035 | Now |
+|---|---|
+| A checkpoint is signed inside the append transaction, under the write lock | Signed after the commit, under no lock; the content is the same |
+| `SIGNING_BUDGET`: 2500 ms per write transaction, shared by its signatures | 2500 ms per signature (checkpoint or anchor), and the longest an append waits for the signer before it fails |
+| One signature per append batch at most | No signature in an append batch |
+| A batch that reaches a boundary it cannot sign fails whole | A batch fails once it would reach `every + min(64, every)` unsigned entries, after waiting for the signer |
+| The log never holds `every + min(64, every)` or more entries past its newest signed checkpoint | The log never holds `every + 2 x min(64, every)` or more; ordinary records stop at `every + min(64, every)` |
+| A slow signer holds the SQLite write lock, so a revocation waits behind it | A revocation never waits for a signature |
 
-**Network partition between a node and the database.** Every decision reads the lease store, so a node that cannot reach Postgres denies everything: `audit_error` or `503`, fail closed, as with a broken disk today. Waits are bounded: connect timeout, `statement_timeout`, the pool checkout timeout, and `lock_timeout` on appends. `/readyz` fails, so the load balancer drains it. A node cut off while holding the head lock stalls every node's appends until Postgres ends its transaction, at most `idle_in_transaction_session_timeout` (10 s) or TCP keepalive, whichever is first. That is the worst stall of this design, and it is bounded.
+**The new tamper bound.** Whoever can write the store (file or database) can rewrite or drop, undetectably, the entries not covered by a signed and shipped checkpoint: at most `every + 2 x min(64, every) - 1` unsigned entries (1,127 at the default `every` of 1000, against 1,063 under ADR-0035), plus the checkpoints signed but still in the sink's queue (bounded by `max_lag_seconds` and `queue_capacity`). In normal operation the unsigned tail is at most `every` plus the few entries appended while one signature is made.
 
-**Clock skew.** Each node checks with its own clock: token `exp` and `nbf`, lease expiry, approval expiry, the replay markers' expiry and the DPoP `iat` window. Skew between nodes widens each of these by the skew. Each node compares its clock with `clock_timestamp()` from Postgres at start and every minute, corrected by half the round trip. Above `[store] max_clock_skew_ms` (default 500) it logs an error and fails `/readyz` (`clock_skew`). Above 5 times that, it refuses to start. Checks keep using the node's clock: using database time would add a round trip to every check.
+For SQLite users this is a behaviour change (PR 4, with the rules of sections 10 and 11): the entry at a boundary is no longer signed in its own commit, the tail bound grows as above, and a slow signer no longer holds the write lock.
 
-**Rolling upgrade with a schema migration.** Postgres keeps `schema_migrations (version, compatible_from, description, applied_at)`. Each migration declares `compatible_from`: the oldest binary schema version that still runs correctly after it. Rules:
+### 7. Replication, failover of Postgres, and rollback
 
-- **Expand, then contract.** A migration in release R only adds: new tables, nullable columns, new indexes (built `CONCURRENTLY` outside the transaction where needed). Old nodes ignore them. A contract (drop, rename, `NOT NULL`) comes in a later release, after every node runs the expanded code, and raises `compatible_from`.
-- **Version gate.** A binary with schema version `s` on a database at version `d` runs if `d == s`, or if `d > s` and `compatible_from <= s`. If `d < s` it refuses to start: "run `attenuo store migrate`". If `compatible_from > s` it refuses: the database moved past it. The server never migrates on Postgres.
-- `attenuo store migrate` takes an advisory lock, runs each step in its own transaction, and refuses a contract step while `cluster_nodes` shows a live node below the new `compatible_from`.
-- A behaviour that old nodes would misread turns on only when every live node is new enough (the lowest version in `cluster_nodes`).
+**Replication is attested, not guessed (R2).** `[store] replication` is required with Postgres, and the server refuses to start without it, as `allow_network_filesystem` is an explicit opt-out today:
 
-SQLite keeps its strict rule (`SchemaTooNew`): one node, no rolling upgrade.
+- `"synchronous"`: at start and after every reconnect the node checks `synchronous_commit` (`on` or `remote_apply`) and a non-empty `synchronous_standby_names`, and refuses otherwise.
+- `"storage"`: the operator attests that the service replicates below Postgres and loses no acknowledged commit at failover (some managed services). Not checkable; logged at every start.
+- `"async_accepted"`: the operator accepts that a database failover can lose acknowledged commits: a revocation can come back, and the chain can fork. Logged as a warning at every start.
 
-**The writer fence.** On SQLite it stays as it is. On Postgres there is no file to fence and nothing left in process that assumes one writer: the head lock serializes appends, `SERIALIZABLE` and the advisory run lock serialize the rest, and singleton jobs run on the leader. Helm allows `replicas > 1` and `RollingUpdate` only with `store.backend = postgres`, and keeps `Recreate` and one replica for SQLite.
+The value is recorded in the audit record of every promotion. A `COMMIT` that returns Postgres's warning that the wait for synchronous replication was cancelled ("committed locally, but might not have been replicated") is treated as outcome-unknown (section 10).
 
-**Refused on Postgres in the first version.** `[policy] import_annotations = "narrowing"` (it keeps narrowed tools in process memory, so a forbid on `resource.destructive` would hold on one node only); `sqlite_path`, `durability`, `wal_checkpoint_seconds` and `allow_network_filesystem` (SQLite only, refused when set so nobody thinks they apply).
+**Connections.** Multi-host URLs with read-write targeting (libpq's `target_session_attrs=read-write`), so a node reconnects to the new primary on its own. The docs require an HA manager that fences the old primary (Patroni, a Kubernetes operator, a managed service): two primaries that both accept writes are a split brain no attenuo check can repair. Every enforcement read goes to the primary; standbys of Postgres are never read.
 
-### 7. Security
+**Rollback detection uses an external reference.** The database cannot vouch for itself after a bad failover. So at takeover, at start and after every reconnect, the leader compares the database with:
 
-- **Credentials.** `[store] url` holds no password. The password comes from `password_file` (preferred) or `password_env`, never inline, and the file is read again for every new connection, so a rotation is: write the new secret, both passwords valid in Postgres for a while, connections recycle within `max_connection_lifetime_seconds` (default 1800). Errors and logs never print the URL with a password.
-- **TLS to Postgres.** Required, with the certificate chain and host name verified (what libpq calls `verify-full`). `sslmode` values that do not verify are refused. Plain TCP is refused except to a Unix socket or loopback. `ca_pem_path` adds private CAs. Client certificates (`client_cert_pem_path`, `client_key_pem_path`) are supported for Postgres `cert` authentication. Cloud IAM authentication (short-lived tokens as passwords) is a follow-up, and fits the same "password read per connection" seam.
-- **Least-privilege roles**, created by a script the migration ships:
-  - `attenuo_migrate` owns the schema and runs DDL. Used only by `attenuo store migrate` and `attenuo store import`.
-  - `attenuo_runtime`: `SELECT, INSERT` on `audit` and `checkpoints`; `SELECT, INSERT` and `UPDATE (state, shipped_at)` on `audit_anchors`; `UPDATE` on `audit_head`; full DML on the lease-store tables. No `UPDATE`, `DELETE` or `TRUNCATE` on audit rows or checkpoints. Role settings: `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`.
-  - `attenuo_prune`: `DELETE` on `audit` and `checkpoints`, used by a separate small pool that exists only when retention is on.
-- **Append-only at the database level.** Triggers, owned by `attenuo_migrate`: `BEFORE UPDATE` on `audit` and `checkpoints` raises; `BEFORE DELETE` raises unless the role is `attenuo_prune` and the row is at or below the newest anchor's `through_seq` (`seq <=` for audit, `<` for checkpoints, as `RETAINED_CHECKPOINT` keeps the one at the anchor); `BEFORE TRUNCATE` raises; the insert trigger of section 3 checks the chain. The runtime role cannot drop them (not the owner). The prune role can only delete what an anchor covers, but the anchor row is inserted by the runtime role and SQL cannot check its Ed25519 signature, so an attacker holding both roles can still prune. The separation still helps: a leak of the runtime role alone cannot delete history.
-- **Against a DBA.** The triggers do not stop the owner or a superuser. What still holds: every signed and shipped checkpoint, and `cross_check` against the sink's copy, detect a rewrite of covered entries. Not detected: a rewrite of the unsigned tail before it is checkpointed, and any change to leases, approvals or counters, which are enforcement state, not evidence. The audit log still records what was decided, so a later reconcile check (revoked in the log, active in the table) is possible; it is a follow-up. The docs must say that the database, its owner and its superusers are inside the trust boundary, as the SQLite file and its host are today.
-- **Multi-tenancy later.** Not designed. Room left: every object lives in one schema, `[store] schema` (default `attenuo`), with `search_path` pinned per connection, so schema-per-tenant stays possible, and nothing assumes global uniqueness across schemas. One chain per schema is then one chain per tenant.
-- **Customer-held keys later.** Not designed. Room left: the hash covers the canonical plaintext record, so encryption at rest would be a storage wrapper around `record_json` and would lose the plaintext query columns, which is a real trade-off for its own ADR. Until then, encryption at rest is the database's or the cloud's.
+- the newest checkpoint the sink acknowledged, read back from the sink (the file and S3 deliverers can read it; a webhook sink needs `reference_url`, or the check is skipped with a warning);
+- the export cursor of each configured export sink;
+- the Postgres timeline and WAL position it last saw (a changed timeline triggers the full check).
 
-### 8. Migration path for existing users
+If the head is below the reference seq, or the entry at it has another hash, or the checkpoint row differs, the node refuses to append (`audit_rollback_detected`), gives up leadership and stays unready.
 
-`attenuo store import --from <sqlite file> --to <postgres>`, run with the migration role, with the server stopped:
+**Recovery runbook** (outline; the full text is part of PR 11):
 
-- Refuses a target that is not empty or not at the current schema version.
-- Opens the SQLite file read-only, runs the signed verify (`verify_chain_signed`) with the JWKS or key files given, and refuses a log that does not verify.
-- Copies every table in one Postgres transaction, rows as stored: `audit` byte for byte (`record_json` and every column), checkpoints, anchors, leases and the lease-store tables, replay markers, outbox, `budget_meta` keys, and sets `audit_head`. No entry is re-hashed or re-signed.
-- After the commit, runs the signed verify against Postgres and compares the head, the checkpoint set and a digest of every table with the source (`TableDigest` from `compact.rs` already defines one per table). Any difference is a failure, and the report says which table.
-- The DPoP liveness marker is copied as a one-time fence. Postgres nodes refuse every proof with `iat` at or below it, as a restarted SQLite server does today, so a proof the SQLite server accepted is not accepted again. Past it, the shared `dpop_proofs` table does that job and no fence is needed.
+1. Stop every node. Keep the database as it is.
+2. Find the fork: `attenuo audit verify` against the sink's checkpoints names the last good seq.
+3. Decide: continue from the database's chain, or restore a backup taken before the fork.
+4. To continue, write a **fork acknowledgement record**: a signed admin record naming the lost range and the shipped checkpoint it contradicts, which verifiers accept like an anchor. This is a format addition, decided in PR 8.
+5. Re-apply revocations: every revocation acknowledged in the lost window (from operators' logs, the `lease.revoked` notices receivers got, OTel spans) is revoked again, or every lease issued before the fork time is revoked by selector.
+6. Start one node. It must pass `audit verify` against the sink before `/readyz` turns true.
 
-No downgrade. There is no Postgres to SQLite tool, and a Postgres database at a newer schema is not readable by an older binary past `compatible_from`. An operator who wants a way back keeps the SQLite file and the backups. The docs say so.
+### 8. Security
 
-### 9. Out of scope, open questions and risks
+- **Credentials.** No password in the URL (refused). The password comes from `password_file` or `password_env`, read again for each new connection.
+- **Rotation.** Postgres keeps one password per role. So the runtime login is two roles, `attenuo_runtime_a` and `attenuo_runtime_b`, members of a `NOLOGIN` group role `attenuo_runtime` that holds the grants. Rotate by switching the config to the idle role, recycling connections (`max_connection_lifetime_seconds`, default 1800), then changing the other role's password. On a leak: `ALTER ROLE ... NOLOGIN` and terminate that role's sessions (`pg_terminate_backend`).
+- **TLS to Postgres.** Required, with chain and host name verified (libpq's `verify-full`); weaker `sslmode` values refused; plain TCP only to a Unix socket or loopback. `ca_pem_path`, and client certificates for `cert` authentication. Cloud IAM authentication is a follow-up and fits the per-connection password seam.
+- **Roles by membership.** Group roles `attenuo_migrate` (owns the schema, runs DDL, used only by `attenuo store migrate` and `import`), `attenuo_runtime` and `attenuo_prune`. Triggers test membership (`pg_has_role(..., 'MEMBER')`), not names. The runtime role has `SELECT, INSERT` on `audit`, `checkpoints`, `audit_pending` (plus `DELETE` on `audit_pending`), `UPDATE` on `audit_head` and on `audit_anchors (state, shipped_at)`, and DML on the lease-store tables. `TEMP` on the database and `CREATE` on the schema are revoked from it.
+- **Database-level protections**, functions schema-qualified with a fixed `search_path` (`SET search_path = pg_catalog, attenuo`):
+  - `BEFORE UPDATE` on `audit` and `checkpoints` raises; `BEFORE TRUNCATE` raises; `BEFORE DELETE` raises unless the role is a member of `attenuo_prune` and the row is at or below the newest anchor's `through_seq` (below it for checkpoints).
+  - A row trigger on `audit` insert checks the link: `prev_hash` equals the `entry_hash` of the row at `seq - 1`, or, when that row was pruned, the newest anchor's `through_hash` with `seq = through_seq + 1`, or the genesis hash at seq 1; and `entry_hash` equals `sha256` of the framing `entry_hash_from_json` hashes (`record_json` is stored canonical, so the framing is concatenation). A property test checks that Rust and SQL agree.
+  - A deferred constraint trigger checks at commit that `audit_head` names the largest `seq` and its `entry_hash`, and that `audit_head.seq` only grows.
+- **Start-up privilege check.** The node refuses to start when its role is a superuser, owns the tables, has `BYPASSRLS`, can create objects, or can `SET session_replication_role` (which would skip the triggers).
+- **What the role split buys, honestly.** The runtime and prune credentials sit in the same pod. The split protects only against a leak of the runtime credential alone: that cannot delete history. Whoever holds both, or the pod, can prune what any anchor row covers, and anchor rows are inserted by the runtime role (SQL cannot check their Ed25519 signature).
+- **Against a DBA or superuser.** The triggers do not stop them. What still holds: every signed and shipped checkpoint, and `cross_check` against the sink's copy, detect any change to the entries they cover. Not detected: changes to the unsigned tail (section 6), and changes to leases, approvals, counters and markers, which are enforcement state, not evidence. The docs say that the database, its owner and its superusers are inside the trust boundary.
+- **Statement logging.** Server-side statement logging (`log_statement`, `log_min_duration_statement` with parameters) would copy audit records and arguments into the Postgres log. The docs say to keep it off for attenuo's roles.
+- **Multi-tenancy, customer-held keys.** Not designed. Room left: every object in one schema (`[store] schema`, default `attenuo`, `search_path` pinned), so schema-per-tenant stays possible; the hash covers the canonical plaintext, so encryption at rest would be a storage wrapper for its own ADR.
 
-Out of scope: multi-region or multi-primary Postgres; read replicas for anything; Redis or any second datastore; a shared proxy session table; config in the database; signing checkpoints after the commit (ADR-0035 follow-up 7); partitioning the audit table; cloud IAM database auth; multi-tenancy and customer-held keys (room left only); a reconcile check of enforcement tables against the log.
+### 9. Timeouts, pooling, versions
 
-Open questions for the project owner, each with the default this ADR takes:
+- **Deadlines on the client.** Every query and commit has an I/O deadline on the client side; a call past it drops the connection and fails. TCP keepalive and `TCP_USER_TIMEOUT` are set, so a dead path is noticed in seconds.
+- **Deadlines on the server.** Each transaction sets `SET LOCAL statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`, and `transaction_timeout` on Postgres versions that have it. The node checks at start that the settings take effect. `idle_in_transaction_session_timeout` bounds only idle time inside a transaction, so it is one bound among these, not the bound.
+- **Pooling.** Direct connections or a session-mode pooler only. A transaction-mode pooler breaks `SET LOCAL` assumptions about the connection, prepared statements and the leader row's session. The node detects one at start (the backend pid changes between two transactions on one connection) and refuses.
+- **Schema versions.** `schema_migrations (version, compatible_from, ...)`. Expand migrations only add; a contract migration comes a release later and raises `compatible_from`. A binary at schema `s` runs on database version `d` if `d == s`, or `d > s` and `compatible_from <= s`; `d < s` means "run `attenuo store migrate`". The server never migrates on Postgres. SQLite keeps its strict `SchemaTooNew`.
+- **Record formats.** A new record format (a new field in `DecisionRecord`) is a one-way door: an older binary cannot read the record (see the context). So `audit_meta` holds `min_reader_version`. It is raised in the same transaction as the first record of the new format, and the new format is written only after an explicit activation (`attenuo store activate-format`), never by an upgrade alone. A node below `min_reader_version` refuses to start and refuses to take leadership. With active-passive this matters at failover between versions: during an upgrade, upgrade the standbys first, fail over to one, upgrade the old leader, and activate a new format only when every node runs the new version. CI runs the previous release's binary and the new one on one chain (PR 10).
 
-1. **New dependencies.** Accept the `postgres` crate (and `tokio-postgres`, `postgres-protocol` under it), with our own rustls connector and pool? Default: yes.
-2. **Async replication.** Warn, or refuse to start, when the database looks asynchronously replicated? Default: warn, with the risk stated in the docs, because managed services report replication differently.
-3. **DPoP proofs in Postgres.** One insert per proxied call with a bound token. Accept that cost for cross-node replay protection? Default: yes, no memory option on Postgres.
-4. **Auto prune archives.** With several nodes, `archive_dir` must be shared storage. Require it to be unset on Postgres in the first version (manual prune with archive, or the sink, as the off-host copy)? Default: yes, refuse `archive_dir` with Postgres until an object-store archive exists.
-5. **SPIFFE state file per pod.** Keep it per pod and require a current bootstrap bundle, or move it into the database now? Default: per pod.
-6. **Clock skew bound.** 500 ms for `/readyz`, 5 times that to refuse start? Default: yes.
+### 10. Outcome-unknown commits
+
+A commit whose result the node does not know (the connection broke during `COMMIT`, a client deadline fired, or the replication warning of section 7) is treated as maybe committed, on both backends:
+
+- It covers the **whole batch**: every record of a group-commit batch is outcome-unknown. The batch is not retried one record at a time (that could append a record twice). The writer looks up the batch's first record id; found means the batch committed, absent means it did not and it may be retried, and no answer means every caller is denied with no retry.
+- No **refund** (`refund_unrecorded`) and no **`give_back`** of a taken approval unless the record is confirmed absent. Over-counting a budget and spending an approval are the safe side.
+- The caller is denied (`audit_error`) whatever the outcome, so a committed "allow" record may describe a call that was not forwarded; that is an extra record, not a missing one.
+
+For SQLite users this is a behaviour change (PR 4): today a failed commit refunds and gives back at once. After this, a commit that failed with an I/O error leaves the charge and the approval spent unless the lookup proves the record absent.
+
+### 11. Revocation: where a revoked lease is still honoured
+
+Read-through stays the model and every enforcement read goes to the primary. Even so, a revocation does not stop everything at the instant it commits:
+
+- **Decisions in flight.** A decision whose lease check ran before the revocation committed goes on to its append and may be forwarded. The gap is the time from `check_all` to the forward: the policy stage and the append, normally milliseconds, at most the append timeout (10 s, `DEFAULT_APPEND_TIMEOUT`). **Decided: an allowed call checks its leases again after its append commits**, before it is forwarded; a revoked lease then denies it (`lease_revoked`, the allow record stays, a second record notes the refusal). That leaves microseconds. The cost is one indexed read per allowed call. It applies on both backends, so it is a behaviour change for SQLite users too (PR 4).
+- **Unary upstream calls already forwarded** run to completion, at most `[proxy] upstream_response_timeout_seconds`.
+- **Open streams** end at the next re-check, at most `[proxy] stream_recheck_seconds` (2 s).
+- **External PEPs** (AuthZEN, ext_authz) enforce the answer they got and may cache it; attenuo cannot shorten that.
+- **Clock skew** does not touch revocation, but expiry is checked with the active node's clock; a node whose clock is off by more than `[store] max_clock_skew_ms` (default 500, checked against `clock_timestamp()` at start and every minute) is unready, and refused at start at 5 times that.
+- **Database failover** loses no acknowledged revocation with `"synchronous"` or a truthful `"storage"`; with `"async_accepted"` it can.
+
+### 12. Migration path for existing users
+
+`attenuo store import --from <sqlite file>`, with the migration role and the server stopped:
+
+- Refuses a target that is not empty and current. Prints the row counts, the bytes, and an estimate of the time from a sample (`--dry-run` measures it), so the maintenance window can be planned.
+- Runs the signed verify on the source (`verify_chain_signed`) and refuses one that fails.
+- Copies in one transaction, in this order: anchors, then `audit` in seq order (so the chain trigger finds the newest anchor for the first retained row of a pruned log), checkpoints, the lease-store tables, markers, outbox, `budget_meta`, then `audit_head`; the deferred head trigger checks it at commit. Rows are copied as stored: no entry is re-hashed or re-signed. Times stay RFC 3339 text and JSON stays text, so the bytes are the same. BLOB columns become `bytea`. A text value Postgres cannot hold (a NUL byte, invalid UTF-8) fails the import with its table and key; canonical JSON escapes NUL, so a healthy log has none.
+- Compares source and target with a backend-neutral digest per table (rows in primary key order, each value with a type tag), computed by attenuo on both sides. `TableDigest` from `compact.rs` is not reused: it hashes SQLite rowids and storage types.
+- `checkpoint_deliveries` starts empty: the SQLite server kept delivery progress in memory. So the first leader re-ships the newest checkpoint, and the prune guard waits until a checkpoint at or past the boundary is delivered after the import.
+- The DPoP liveness marker is copied, so the restart fence covers the switch.
+- **Leases lapse while the server is stopped.** Wall time runs during the import. Leases whose expiry falls in the window expire; agents renewing an expired, unrevoked lease may do so, but tokens that expired must be replaced. The tool prints how many leases expire within the estimated window.
+
+No downgrade. There is no Postgres to SQLite tool, and an older binary cannot run past `compatible_from` or `min_reader_version`. An operator who wants a way back keeps the SQLite file and the backups.
+
+### 13. Config and reload
+
+Files stay the source of truth, mounted on every node. A reload acts on the leader, with today's rules (defensive reloads first, others record first). Standbys re-read their files every heartbeat to compute digests, without applying them, and publish them in `cluster_nodes` with the leader's. `GET /admin/cluster` shows every node's digests (config file, policy set, operators, agents, verifying keys and signing `kid`, nonce key fingerprint, TLS certificate, CRLs, SPIFFE bundles) and flags differences, so a mismatch is visible before a failover needs the standby. At promotion the standby loads its files (section 2). The `https_spiffe` state file (ADR-0034) is per pod and falls back to the bootstrap bundle on a fresh pod. Rate limits, the run lock and annotation narrowing live on the active node, as today; with one active node they behave as on one node, so nothing is refused for them.
+
+### 14. Out of scope, open questions and risks
+
+Out of scope for v1: active-active; multi-region; read replicas for anything; Redis or any second datastore; config in the database; pending records on SQLite; partitioning the audit table; cloud IAM database auth; multi-tenancy and customer-held keys (room left only); a reconcile check of enforcement tables against the log.
+
+Open questions for the project owner, with defaults:
+
+1. **The `postgres` crate** (and `tokio-postgres` and `postgres-protocol` under it) as a new dependency, with our own TLS connector and pool. Default: yes.
+2. **The minimum Postgres version.** Default: 15, the oldest major version still supported upstream at the end of 2026 (to be checked); `transaction_timeout` is used where present (17 and later).
+3. **Whether `async_accepted` exists at all.** Default: yes, explicit, logged at every start and recorded at every promotion; some operators will run it knowingly, and a refusal would only make them lie in `"storage"`.
 
 Risks:
 
-- The head lock is one serialization point for the fleet. Measured in PR 10; the server-side function is the next step if needed.
-- `SERIALIZABLE` retries under an unusual workload (many nodes hitting one run). Bounded retries, then fail closed; a metric counts them.
-- Two code paths for every store method. Mitigated by the shared engine and one conformance suite that runs on both in CI.
-- Operators running async replication without reading the docs. Mitigated by the start-up warning and the rollback detector.
-- The trust boundary is larger in practice: a managed database has more people with superuser than a pod volume. Said in the docs.
+- The epoch check takes a share lock on one row in every write transaction. Postgres records concurrent share locks as multixacts; the cost at load is measured in PR 10.
+- Failover is 7 to 10 s of refusals plus about 20 s of DPoP re-proofs. Measured in PR 10.
+- Two code paths for every store method. Mitigated by the shared engine and the conformance suite.
+- An operator attests `"storage"` or `"synchronous"` falsely. The rollback detector catches the chain; a lost revocation is caught only by the runbook.
+- The trust boundary is larger in practice: a managed database has more superusers than a pod volume.
 
-### 10. The phased plan
+### 15. Later: active-active
 
-Ten PRs, each mergeable on its own, the feature off until the last. The first four are refactors and seams with no behaviour change. Scope, files, tests, security focus and what can run in parallel: [plan, section 2](../design/postgres-ha-plan.md#2-phased-plan).
+What the review found, so the later ADR starts from it:
+
+1. A fenced node must stop enforcing, not only fail `/readyz`: a load balancer keeps routing to it for a probe period, and `/readyz` is a probe.
+2. A reload fanned out through the database still races a ConfigMap rollout: the files on each pod change at different times.
+3. An advisory run lock held across Cedar needs a pool connection per in-flight budgeted decision, and its transaction snapshot is not the one the charge reads.
+4. `SERIALIZABLE` lease-store writes abort in storms under contention on one run.
+5. Nonce keys follow each process's start-up key, so nodes started on different keys refuse each other's nonces.
+6. Readers on mixed versions cannot read new record formats.
+7. The head lock is one serialization point for the fleet, held across a signature under ADR-0035 (removed by section 6) and across round trips.
 
 ### Consequences
 
-- Good, because SQLite users see no change: same code, same tests, same defaults.
-- Good, because every verifier, export and shipped checkpoint stays byte for byte the same.
-- Good, because Postgres removes the file-level lock between the lease store and the audit log, so a revocation no longer waits behind a checkpoint signature.
-- Good, because every correctness guarantee of one node holds across nodes, and each one has a named mechanism and a test.
-- Bad, because there are now two implementations of every store method to keep in step.
-- Bad, because the fleet's audit append rate is bounded by one row lock, and a node cut off holding it stalls appends for up to 10 s.
-- Bad, because the DPoP check adds a database write per proxied call on Postgres.
-- Bad, because the database owner and superusers are inside the trust boundary, and enforcement tables are not tamper-evident.
+- Good, because SQLite users keep their code path; the two changes they see (signing after commit, the outcome-unknown rule) are stated and tested.
+- Good, because failover is unattended and fenced by the database, and every allow path writes, so a deposed leader cannot allow anything.
+- Good, because every verifier and format stays the same.
+- Good, because on Postgres a revocation or refund can no longer be in force with no durable record.
+- Bad, because standbys are idle capacity.
+- Bad, because a failover refuses everything for several seconds, and DPoP proofs for about 20 s more.
+- Bad, because two implementations of every store method must stay in step.
+- Bad, because the database owner and superusers are inside the trust boundary.
 
 ### Confirmation
 
-- The conformance suite runs against memory, SQLite and Postgres in CI, and the Postgres job fails if any Postgres case is skipped.
-- Two-node tests against one Postgres: a revocation on node A refuses the next call on node B; a DPoP proof and a client assertion used on A are refused on B; one approval decided on A and on B at once has one winner; concurrent charges on A and B never exceed a limit; a soft limit over `context.usage` holds across nodes; concurrent appends on both give one gap-free chain that `audit verify` passes; a policy reload on A reaches B or takes B out of `/readyz`.
-- Failure tests: a connection killed mid-append (no partial batch, the others continue within the timeout), a slow signer (appends wait at most the budget, a revocation is not delayed), the database unreachable (fail closed, `/readyz` 503), a rolled-back head (`audit_rollback_detected`), clock skew above the bound, an old binary on a newer schema.
-- Import: a SQLite log with checkpoints, anchors and a prune imports and verifies, and a tampered source is refused.
-- The append-only triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` from the runtime role, and the prune role's `DELETE` above the anchor.
+- The conformance suite passes on memory, SQLite and Postgres in CI, with no Postgres case skipped.
+- The fault-injection tests of PR 10 pass: blackhole, delay and a cut in the middle of `COMMIT` through an in-test TCP proxy; a history checker finds no allow whose lease check began after a revocation was acknowledged (other than the forwarded and streamed cases of section 11), no spend above a limit, and one consumer per approval; a deposed leader writes nothing; a transaction pooler is refused; a slow signer never holds a lock.
+- A failover drill under load with a synchronous standby: the chain verifies against the sink, no acknowledged revocation is lost, and the failover time is recorded.
+- The previous release's binary and the new one append to one chain; the old one refuses to lead once a new format is active.
+- An import of a pruned SQLite log verifies on Postgres; a tampered source is refused.
 
 ## Pros and Cons of the Options
 
-### S1. `sqlx` with `Any`
+### T1. Active-active
 
-- Good, because one query text for both.
-- Bad, because it replaces about 12,800 lines of tuned `rusqlite` code in `src/sqlite/`, tests included (WAL, synced commits, the write gate, the reader connection) and puts the default backend at risk.
-- Bad, because `Any` drops checked queries and hides the locking that differs per database.
-- Bad, because it is async: every store call and the pipeline change.
+- Good, because no idle capacity.
+- Bad, because of the seven problems in [Later](#15-later-active-active), each a correctness risk.
 
-### S2. A query builder or ORM
+### T2. One active node, fenced by the database
 
-- Good, because some SQL is generated.
-- Bad, because the hard parts are not the SQL text but the locking and conflict rules, which a builder does not unify.
-- Bad, because a large new dependency.
+- Good, because every in-process structure keeps its single-node meaning, and the database is the only arbiter.
+- Bad, because standbys are idle, and failover waits for the lease TTL.
 
-### S3. Separate implementations, shared logic
+### T3. An external HA manager decides who is active
 
-- Good, because SQLite is untouched and each backend uses what its database is good at.
-- Good, because the rules that matter (chaining, checkpoint, slack, budget plan) are one piece of code.
-- Bad, because two SQL layers to review. The conformance suite is the answer.
+- Good, because operators may already run one.
+- Bad, because it cannot fence a deposed node's in-flight transactions; only the database can.
 
-### A1. Single logical writer with forwarding
+### S1, S2, S3
 
-- Good, because one process writes, like today.
-- Bad, because an internal RPC on every decision, a leader election, and a deposed leader to fence.
+S1 and S2 rewrite or hide the parts that matter (locks, conflicts, the tuned SQLite code). S3 keeps SQLite untouched and shares the rules as one engine, at the cost of two SQL layers.
 
-### A2. Head row lock
+### I1. `SERIALIZABLE` everywhere
 
-- Good, because one chain, no format change, and the database is the only coordinator.
-- Good, because the SQLite algorithm carries over step for step.
-- Bad, because one serialization point, held across a signature at checkpoints.
+- Good, because a straight port is correct.
+- Bad, because retries on every path and unknown abort rates.
 
-### A3. Per-node chains
+### I2. READ COMMITTED with explicit locks
 
-- Good, because appends never wait for another node.
-- Bad, because every verifier, both SDKs and every format change, and order between nodes is lost.
+- Good, because each method states its lock and the common cases are one statement.
+- Bad, because each method must be reviewed; the plan's table is that review.
 
-### A4. `SERIALIZABLE` with retry for appends
+### K1. Sign inside the transaction
 
-- Good, because no explicit lock.
-- Bad, because every concurrent append conflicts, retries pile up under load, and a retry can waste a signature.
+- Good, because the boundary entry is signed in its own commit.
+- Bad, because a slow signer holds the write lock, on SQLite the whole file's.
 
-### A5. A sequence for `seq`
+### K2. Sign after the commit
 
-- Good, because no lock to take a number.
-- Bad, because gaps on rollback and out-of-order commits break the chain and every reader by seq.
+- Good, because no lock waits on a signer, and the checkpoint bytes are the same.
+- Bad, because the unsigned tail can be `2 x min(64, every)` entries longer.
 
-### C1. Files and per-node reload only
+### R1. Warn on async replication
 
-- Good, because nothing new.
-- Bad, because a reload reaches one node and nothing shows the divergence.
+- Good, because nothing to configure.
+- Bad, because managed services report replication differently, and a warning in a log is easy to miss.
 
-### C2. Files, fan-out through the database, report
+### R2. Attest replication in config
 
-- Good, because one admin action converges within a heartbeat, or the node that cannot follow leaves the pool.
-- Bad, because a heartbeat poll and a small table.
-
-### C3. Config in the database
-
-- Good, because one source of truth.
-- Bad, because secrets and policy move into the database, and every deployment's config management changes.
+- Good, because the operator states the risk once, and it is in every promotion record.
+- Bad, because one more required setting.
 
 ## More Information
 
-Related: [multi-replica readiness](../design/multi-replica.md) (the inventory this builds on), [ADR-0006](0006-lease-based-in-flight-revocation.md) (leases), [ADR-0010](0010-run-limits.md) (run limits), [ADR-0014](0014-request-limits.md) (per-process limits), [ADR-0015](0015-audit-retention.md) (prune), [ADR-0035](0035-external-signer.md) (signing budget and slack), [Postgres and HA plan](../design/postgres-ha-plan.md).
+Related: [multi-replica readiness](../design/multi-replica.md), [ADR-0006](0006-lease-based-in-flight-revocation.md), [ADR-0010](0010-run-limits.md), [ADR-0014](0014-request-limits.md), [ADR-0015](0015-audit-retention.md), [ADR-0035](0035-external-signer.md) (amended by section 6), [Postgres and HA plan](../design/postgres-ha-plan.md).
 
 ### Facts used from memory, not verified
 
-Network access to vendor documentation was not available when this was written. These are relied on and must be checked in PR 5 and PR 6:
+Vendor documentation could not be reached when this was written. PR 5 to PR 8 must check:
 
-1. Under READ COMMITTED, an `UPDATE ... WHERE state = 'pending'` that waited for another transaction's row lock re-evaluates its `WHERE` on the newest row version, so the second of two concurrent updates changes nothing.
-2. A transaction's commit is visible to new snapshots before its row locks are released, so the next holder of the head lock sees the previous batch. (The design does not depend on this: reads are bounded by the head in the same snapshot.)
-3. `SERIALIZABLE` in Postgres can abort with SQLSTATE `40001`, and the client must retry.
-4. `pg_advisory_xact_lock` is released at the end of the transaction; a session-level `pg_try_advisory_lock` is released when the session ends, including when its connection dies.
-5. `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout` can be set per role with `ALTER ROLE ... SET`, and the last one ends a session idle inside a transaction, releasing its locks.
-6. LISTEN/NOTIFY delivers only to sessions listening at the time, at commit, and nothing is kept for a session that was disconnected.
-7. `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE` changes no row when the `WHERE` is false, and the unique index makes a concurrent insert of the same key wait for the first.
-8. A sequence or identity column does not roll back, so aborted transactions leave gaps.
-9. Unlogged tables are emptied after a crash and are not sent to standbys.
-10. Postgres 11 and later have a built-in `sha256(bytea)` function.
-11. With asynchronous replication a failover can lose commits the old primary acknowledged; `synchronous_commit = on` with `synchronous_standby_names` waits for a standby's flush.
-12. libpq's `sslmode=require` encrypts but does not verify the server certificate; `verify-full` checks the chain and the host name.
-13. Triggers do not stop a table owner or superuser, who can disable them; `session_replication_role = replica` skips ordinary triggers and needs superuser.
-14. Column-level `GRANT UPDATE (col)` exists, and a `BEFORE TRUNCATE` statement trigger can refuse `TRUNCATE`.
-15. `COUNT(*)` on a large table reads the table (no stored row count).
-16. The synchronous `postgres` crate wraps `tokio-postgres` and drives each connection on a runtime of its own, so it can be called from tokio's blocking pool.
-17. `sqlx`'s `Any` driver does not support its compile-time checked queries.
-18. GitHub Actions can run `postgres` as a service container on Linux runners, with a health check, reachable from the job on a mapped port.
+1. Under READ COMMITTED, an `UPDATE ... WHERE` that waited for another transaction's row lock re-evaluates its `WHERE` on the newest row version.
+2. `SELECT ... FOR SHARE` conflicts with `UPDATE` of the same row, so the takeover waits for writes holding the share lock; concurrent share lockers are recorded as a multixact.
+3. `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE` changes no row when the `WHERE` is false, and `RETURNING` then returns no row for it; the unique index makes a concurrent insert of the same key wait.
+4. `unnest` of two arrays in one call zips them; `ORDER BY` on the insert's `SELECT` fixes the order rows are locked in.
+5. `FOR UPDATE SKIP LOCKED` exists and skips rows locked by others.
+6. Deadlocks raise SQLSTATE `40P01`, serialization failures `40001`.
+7. `SET LOCAL statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` apply to the current transaction; `transaction_timeout` exists from Postgres 17.
+8. When a wait for synchronous replication is cancelled, the server commits locally and sends a warning saying the transaction may not be replicated.
+9. `synchronous_commit` values `on` and `remote_apply` wait for a synchronous standby when `synchronous_standby_names` is set.
+10. `tokio-postgres` supports several hosts in one config, `target_session_attrs=read-write`, TCP keepalive settings and `tcp_user_timeout`; the synchronous `postgres` crate wraps it with a runtime per client.
+11. `pg_control_checkpoint()` reports the timeline; `pg_current_wal_lsn()` the WAL position; managed services may restrict either.
+12. Postgres 11 and later have a built-in `sha256(bytea)`.
+13. Constraint triggers can be `DEFERRABLE INITIALLY DEFERRED` and then run at commit.
+14. A trigger function with `SET search_path` fixes its search path; `pg_has_role` tests membership.
+15. Each role has one password; `ALTER ROLE ... NOLOGIN` stops new logins, and `pg_terminate_backend` ends existing sessions.
+16. Setting `session_replication_role` needs superuser (or a granted privilege in newer versions), and `replica` skips ordinary triggers.
+17. libpq's `sslmode=require` does not verify the server certificate; `verify-full` checks the chain and the host name.
+18. A transaction-mode pooler (PgBouncer `pool_mode = transaction`) can give consecutive transactions of one client connection different server backends.
+19. `COUNT(*)` reads the whole table.
+20. Postgres 14 reaches end of upstream support in November 2026, leaving 15 and later supported.
+21. GitHub Actions runs `postgres` as a service container on Linux runners, reachable on a mapped port with a health check.

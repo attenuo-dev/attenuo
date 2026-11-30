@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed (amendment proposed 2026-11-30 by ADR-0037, see [More Information](#more-information))
 date: 2026-11-29
 decision-makers: []
 consulted: []
@@ -233,9 +233,19 @@ What it does not protect:
 4. PKCS#11.
 5. A budget refund and its audit record in one transaction, so that a refund whose record cannot be written is not applied either (above).
 6. The weak-key check for IdP, actor and client JWKS and for DPoP proof keys.
-7. Sign checkpoints after the audit transaction commits instead of inside it, so a slow Vault does not hold the writer's lock (the checkpoint bound would then need a new argument).
+7. Sign checkpoints after the audit transaction commits instead of inside it, so a slow Vault does not hold the writer's lock (the checkpoint bound would then need a new argument). Proposed in ADR-0037; see the amendment below.
 8. Cache an approval's token, so polling a granted approval does not ask Vault each time.
 9. Measure the latency of a mint and of an append at a checkpoint against a real Vault.
+
+### Amendment proposed by ADR-0037 (2026-11-30)
+
+[ADR-0037](0037-postgres-and-high-availability.md), section 6, proposes follow-up 7 above for both backends: checkpoints are signed after the commit of the entry they name, outside every lock, and inserted by seq. If it is accepted, this ADR changes as follows. The checkpoint bytes, the formats and the verifiers do not change.
+
+- `SIGNING_BUDGET` (2500 ms) bounds one signature (a checkpoint or an anchor), and how long an append waits for the signer before it fails. It no longer bounds a write transaction, since no transaction signs.
+- An append batch makes no signature. A batch fails once it would leave `checkpoint_every + min(64, checkpoint_every)` entries past the newest signed checkpoint, after waiting for the signer; the records of `slack_eligible` may go `min(64, checkpoint_every)` further.
+- The bound "never `checkpoint_every + min(64, checkpoint_every)` or more entries past the newest signed checkpoint" becomes "never `checkpoint_every + 2 x min(64, checkpoint_every)` or more". At the default `checkpoint_every` of 1000 that is at most 1,127 unsigned entries instead of 1,063.
+- A prune signs its "before" checkpoint and its anchor before its transaction, and its "after" checkpoint after it.
+- A slow signer no longer holds the SQLite write lock, so a revocation never waits behind a signature.
 
 ### Vault API facts used from memory
 
