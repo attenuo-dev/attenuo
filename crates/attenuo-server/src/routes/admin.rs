@@ -1295,15 +1295,19 @@ pub async fn audit_verify(
 }
 
 /// `GET /admin/audit/checkpoint`: the signed checkpoint of the current head,
-/// `{seq, head_hash, at, kid, signature}`. Created now if the head has none yet, so the answer
-/// can be kept off-host and checked later with only the JWKS. `hash` repeats `head_hash` for
-/// clients written against the unsigned v0 response.
+/// `{seq, head_hash, at, kid, signature}`. When the head has none yet, the audit log's signer
+/// is asked for one and the request waits for it, at most `SIGNING_BUDGET` (2.5 s), so the
+/// answer can be kept off-host and checked later with only the JWKS. When entries were
+/// appended meanwhile, the answer may be a checkpoint of a later head, which covers this one.
+/// `hash` repeats `head_hash` for clients written against the unsigned v0 response.
 ///
 /// # Errors
 ///
-/// 500 `server_error` when the audit log cannot be read or written, or when a stored checkpoint
-/// disagrees with the log at the head. (The audit crate's `NoCheckpointSigner` maps here too,
-/// but the server always builds its sink with a signer, so it cannot arise in practice.)
+/// 503 `signer_unavailable` when the signer gave no usable signature, or none within the
+/// budget (nothing was signed; retry later). 500 `server_error` when the audit log cannot be
+/// read or written, or when a stored checkpoint disagrees with the log at the head. (The audit
+/// crate's `NoCheckpointSigner` maps there too, but the server always builds its sink with a
+/// signer, so it cannot arise in practice.)
 pub async fn audit_checkpoint(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let cp = state
         .blocking(|s| s.audit.checkpoint_signed(s.now()))

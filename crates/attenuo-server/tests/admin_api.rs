@@ -26,6 +26,11 @@ struct Harness {
 
 impl Harness {
     async fn start(admin_token: Option<&str>) -> Self {
+        Self::start_with(admin_token, |_| {}).await
+    }
+
+    /// [`Self::start`] with `tweak` applied to the config.
+    async fn start_with(admin_token: Option<&str>, tweak: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir
@@ -34,6 +39,7 @@ impl Harness {
             .to_string_lossy()
             .into_owned();
         cfg.admin.token = admin_token.map(str::to_string);
+        tweak(&mut cfg);
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self {
@@ -572,9 +578,14 @@ async fn appends_during_paging_cause_no_repeats_or_gaps() {
 /// A filtered page stops after `MAX_AUDIT_SCAN` seqs even when nothing matched, and says
 /// where to go on. Most of the log here is filler rows written with SQL: they fail the
 /// `agent` prefilter, so they are never decoded.
+///
+/// No automatic checkpoints here: the checkpoint signer decodes and checks the entry it signs
+/// for, so it would refuse to sign over a filler row (which does not decode) at a boundary,
+/// and the log would stop at its bound. Before ADR-0037 the append signed the new head
+/// itself and never read a filler row.
 #[tokio::test]
 async fn a_filtered_page_reads_a_bounded_window() {
-    let h = Harness::start(Some(ADMIN)).await;
+    let h = Harness::start_with(Some(ADMIN), |cfg| cfg.audit.checkpoint_every = 0).await;
     let filler = attenuo_server::routes::admin::MAX_AUDIT_SCAN + 5;
     h.state
         .audit

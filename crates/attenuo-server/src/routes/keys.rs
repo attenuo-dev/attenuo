@@ -92,8 +92,10 @@ pub async fn reload_keys(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
-    // One reload at a time, from reading the file to the swap.
-    let _reloading = state.keys_reload.lock().await;
+    // One reload at a time, from reading the file to the swap and its audit record. An owned
+    // guard, moved into the blocking task below: it is freed when that task ends, even when
+    // this request is dropped while the task runs.
+    let reloading = std::sync::Arc::clone(&state.keys_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -316,23 +318,9 @@ pub async fn reload_keys(
     // address or timeout is in the new client, so it goes in force even when the keys are the
     // same.
     let reconnected = new.issuer.signer_backend().is_some();
+    let other_paths = new.paths() != current.paths();
     // Whether the reload put anything in force: one that did not uses no checkpoint slack.
-    let swapped = changed || reconnected || new.paths() != current.paths();
-    if !changed && !reconnected && new.paths() != current.paths() {
-        // The same keys from other files: only what an agents reload compares changes.
-        state.keys.swap(new);
-    } else if changed || reconnected {
-        // The verifying set first, then the audit signer: a checkpoint signed with the new key
-        // is never checked against a set without it. A request in flight finishes with the
-        // snapshot it took.
-        let signer = new.issuer.detached_signer();
-        state.keys.swap(new);
-        if let Err(e) = state.audit.set_checkpoint_signer(signer) {
-            // Not expected: the server always signs checkpoints.
-            tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
-        }
-    }
-    let audit_signing_kid = state.audit.checkpoint_signer_kid();
+    let swapped = changed || reconnected || other_paths;
     // What stays keyed by the startup key, once the signing key is another.
     let kept_until_restart: &[&str] = if new_signing == state.startup_kid {
         &[]
@@ -342,15 +330,6 @@ pub async fn reload_keys(
     for w in &warnings {
         tracing::warn!(warning = ?w, "keys reload");
     }
-    tracing::info!(
-        signing_kid = %new_signing,
-        previous_signing_kid = %old_signing,
-        changed,
-        added = ?added,
-        removed = ?removed,
-        restart_needed = ?restart_needed,
-        "issuer keys reloaded"
-    );
     let args = json!({
         "path": path,
         "signing_kid": new_signing,
@@ -366,8 +345,52 @@ pub async fn reload_keys(
     // something in force. One that changed nothing does not: its record is appended as any
     // other, and goes unaudited (logged and counted) when that fails.
     let slack = if swapped { Slack::Use } else { Slack::No };
-    let audit_id = state
-        .blocking(move |state| audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack))
+    // Every swap, its log line and its audit record in one task on the blocking pool: the
+    // signer swap waits for a checkpoint or prune transaction that holds the key (a short one,
+    // but a disk write), and tokio runs a blocking task to its end even when this request is
+    // dropped, so a client that goes away cannot leave the keys swapped without the record.
+    // Nothing between here and the task's spawn yields.
+    let logged = (
+        new_signing.clone(),
+        old_signing.clone(),
+        added.iter().map(|k| (*k).clone()).collect::<Vec<String>>(),
+        removed
+            .iter()
+            .map(|k| (*k).clone())
+            .collect::<Vec<String>>(),
+    );
+    let restart = restart_needed.clone();
+    let (audit_signing_kid, audit_id) = state
+        .blocking(move |state| {
+            let _reloading = reloading;
+            if !changed && !reconnected && other_paths {
+                // The same keys from other files: only what an agents reload compares changes.
+                state.keys.swap(new);
+            } else if changed || reconnected {
+                // The verifying set first, then the audit signer: a checkpoint signed with the
+                // new key is never checked against a set without it. A request in flight
+                // finishes with the snapshot it took.
+                let signer = new.issuer.detached_signer();
+                state.keys.swap(new);
+                if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+                    // Not expected: the server always signs checkpoints.
+                    tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
+                }
+            }
+            let (new_signing, old_signing, added, removed) = logged;
+            tracing::info!(
+                signing_kid = %new_signing,
+                previous_signing_kid = %old_signing,
+                changed,
+                added = ?added,
+                removed = ?removed,
+                restart_needed = ?restart,
+                "issuer keys reloaded"
+            );
+            let kid = state.audit.checkpoint_signer_kid();
+            let id = audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack);
+            (kid, id)
+        })
         .await;
     Ok(Json(json!({
         "signing_kid": new_signing,

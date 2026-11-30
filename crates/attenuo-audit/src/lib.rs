@@ -91,13 +91,15 @@ pub use sqlite::{
     BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
 };
 pub use sqlite::{
-    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,
+    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
-    AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SpanCountMismatch,
-    SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD,
-    DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
-    WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
+    AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,
+    SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence,
+    CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
+    DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION, WAL_CHECKPOINT_COMMITS,
+    WAL_WRITER_BACKSTOP_FRAMES,
 };
 pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 #[cfg(feature = "testing")]

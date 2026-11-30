@@ -126,6 +126,8 @@ fn the_wal_is_synced_ahead_of_each_signed_checkpoint() {
     // and no more.
     audit.settle_wal_checkpointer();
     assert_eq!(audit.wal_timings().wal_presyncs, 2);
+    // The checkpoints are signed after the commits, by the signer (ADR-0037 section 6).
+    audit.settle_checkpoints().unwrap();
     let cps = audit.checkpoints_between(0, n).unwrap();
     assert_eq!(
         cps.iter().map(|c| c.seq).collect::<Vec<_>>(),
@@ -151,5 +153,6 @@ fn a_full_store_does_not_sync_ahead_of_signed_checkpoints() {
     // it has synced nothing.
     audit.settle_wal_checkpointer();
     assert_eq!(audit.wal_timings().wal_presyncs, 0);
+    audit.settle_checkpoints().unwrap();
     assert_eq!(audit.checkpoints_between(0, every + 1).unwrap().len(), 1);
 }

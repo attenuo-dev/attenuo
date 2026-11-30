@@ -281,6 +281,7 @@ impl IntoResponse for ApiError {
 /// | `ChargeRefunded` | 409 | `already_refunded` |
 /// | `TooManyPendingApprovals` | 429 | `too_many_pending_approvals` |
 /// | `PruneRefused` | 409, or 410 for `audit_pruned` | the guard's code (`prune_too_recent`, ...) |
+/// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
@@ -349,6 +350,18 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 }
             }
             E::Signer(e) => signer_unavailable(&e),
+            E::SignerLatched { seq } => {
+                tracing::error!(
+                    seq,
+                    "refused: the audit checkpoint signer is latched on a changed audit row"
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    AUDIT_SIGNER_LATCHED_DETAIL,
+                )
+                .with_code("audit_signer_latched")
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -368,6 +381,11 @@ impl From<attenuo_audit::AuditError> for ApiError {
         }
     }
 }
+
+/// The `detail` of `500 audit_signer_latched`: fixed, with no seq or row content (SR-43).
+pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
+     that this server wrote changed on disk; no checkpoint or prune is made until the server \
+     restarts. Verify and restore the audit database before restarting (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
 /// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
@@ -825,6 +843,7 @@ mod tests {
                 attenuo_token::SignerErrorKind::Timeout,
                 "no answer within 2000 ms",
             )),
+            E::SignerLatched { seq: 7 },
         ]
     }
 
@@ -868,6 +887,8 @@ mod tests {
                 E::NetworkFilesystem { .. } => (23, true),
                 // Neither: a 503 to retry (below).
                 E::Signer(_) => (24, false),
+                // A 500 with its own code and a fixed detail (below).
+                E::SignerLatched { .. } => (25, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -881,7 +902,15 @@ mod tests {
             let (_, fault) = class(&e);
             let name = format!("{e:?}");
             let signer = matches!(e, E::Signer(_));
+            let latched = matches!(e, E::SignerLatched { .. });
             let got = ApiError::from(e);
+            if latched {
+                assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(got.stable_code(), "audit_signer_latched", "{name}");
+                assert_eq!(got.detail, AUDIT_SIGNER_LATCHED_DETAIL, "{name}");
+                assert!(!got.detail.contains('7'), "{name}: {}", got.detail);
+                continue;
+            }
             if signer {
                 // The external signer (ADR-0035): a 503 to retry, with no detail of its own.
                 assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");

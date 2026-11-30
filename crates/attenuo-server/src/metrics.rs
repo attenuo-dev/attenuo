@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use attenuo_audit::{AppendStats, WalStats};
+use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
 use attenuo_proxy::records::is_lease_refusal_tool;
@@ -195,6 +195,15 @@ impl std::fmt::Debug for AppendSource {
     }
 }
 
+/// Reads the checkpoint signer's state at render time (see [`Metrics::set_signer_source`]).
+struct SignerSource(Box<dyn Fn() -> Option<SignerStats> + Send + Sync>);
+
+impl std::fmt::Debug for SignerSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignerSource")
+    }
+}
+
 /// Reads the audit database's size at render time (see [`Metrics::set_db_size_source`]).
 struct DbSizeSource(Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>);
 
@@ -282,6 +291,7 @@ pub struct Metrics {
     wal: OnceLock<WalSource>,
     /// The audit store's shed appends (the SQLite store's `append_stats`, set at start).
     append: OnceLock<AppendSource>,
+    signer: OnceLock<SignerSource>,
     /// The audit database's size, read at render time when the store is free.
     db_size: OnceLock<DbSizeSource>,
     /// The last size read: `page_count * page_size` and `freelist_count * page_size`.
@@ -406,6 +416,7 @@ impl Default for Metrics {
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
             wal: OnceLock::new(),
             append: OnceLock::new(),
+            signer: OnceLock::new(),
             db_size: OnceLock::new(),
             audit_db_size_bytes: AtomicU64::default(),
             audit_db_free_bytes: AtomicU64::default(),
@@ -804,6 +815,23 @@ impl Metrics {
         let _ = self.append.set(AppendSource(Box::new(source)));
     }
 
+    /// Read the checkpoint signer's state through `source` at every render
+    /// (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`, the latch and the refused
+    /// rows). Set once; later calls are ignored. Until it is set, or when `source` returns
+    /// `None`, the series read zero.
+    pub fn set_signer_source(
+        &self,
+        source: impl Fn() -> Option<SignerStats> + Send + Sync + 'static,
+    ) {
+        let _ = self.signer.set(SignerSource(Box::new(source)));
+    }
+
+    /// The checkpoint signer's state now, from the source of [`Self::set_signer_source`]
+    /// (`None` before it is set). `/readyz` reads the latch from it.
+    pub fn checkpoint_signer_stats(&self) -> Option<SignerStats> {
+        self.signer.get().and_then(|s| (s.0)())
+    }
+
     /// Count one run-limit counter charged by an allowed call (ADR-0010).
     pub fn budget_charged(&self, kind: LimitKind) {
         self.budget_charges[kind_index(kind)].fetch_add(1, Ordering::Relaxed);
@@ -1107,6 +1135,53 @@ impl Metrics {
                 "{PREFIX}_audit_append_shed_total{{cause=\"{cause}\"}} {n}"
             );
         }
+        let signer = self.signer.get().and_then(|s| (s.0)()).unwrap_or_default();
+        header_lines(
+            &mut out,
+            "audit_unsigned_tail",
+            "Audit entries no signed checkpoint covers yet (head minus the newest checkpoint). \
+             Near [audit] checkpoint_every with a healthy signer; it reaches the bound of \
+             unsigned entries only while the signer cannot sign.",
+            "gauge",
+        );
+        let _ = writeln!(out, "{PREFIX}_audit_unsigned_tail {}", signer.unsigned_tail);
+        header_lines(
+            &mut out,
+            "audit_checkpoint_signer_failing",
+            "1 while no audit checkpoint is signed: the signer's last attempt failed, its \
+             thread did not start, or it is latched (audit_checkpoint_signer_latched).",
+            "gauge",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_checkpoint_signer_failing {}",
+            u8::from(signer.failing)
+        );
+        header_lines(
+            &mut out,
+            "audit_checkpoint_signer_latched",
+            "1 once the audit checkpoint signer found a row this process committed changed \
+             before its checkpoint was signed: it signs nothing more until a restart.",
+            "gauge",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_checkpoint_signer_latched {}",
+            u8::from(signer.latched_at.is_some())
+        );
+        header_lines(
+            &mut out,
+            "audit_checkpoint_refused_rows_total",
+            "Audit rows the checkpoint signer refused to sign: a row that does not decode, \
+             hash or link where a checkpoint is owed, or one this process committed and found \
+             changed. Each row counts once.",
+            "counter",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_checkpoint_refused_rows_total {}",
+            signer.refused_rows
+        );
         simple_counter(
             &mut out,
             "audit_checkpoints_total",
@@ -1391,9 +1466,9 @@ impl Metrics {
             "admin_actions_unaudited_total",
             "Operator actions that took effect without an audit record, by tool \
              (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
-             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at a \
-             checkpoint the external signer could not sign and the checkpoint slack was used \
-             up. The record each would have had is in the error log.",
+             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at its \
+             bound of unsigned entries while the external signer could not sign and the \
+             checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
@@ -2342,6 +2417,39 @@ mod tests {
         check_text_format(&text).unwrap();
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"queue_full\"} 3\n"));
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"timeout\"} 7\n"));
+    }
+
+    /// `audit_unsigned_tail`, `audit_checkpoint_signer_failing`,
+    /// `audit_checkpoint_signer_latched` and `audit_checkpoint_refused_rows_total` read zero
+    /// until the store reports, then its state.
+    #[test]
+    fn renders_the_checkpoint_signer_state() {
+        let m = Metrics::new();
+        let text = m.render();
+        check_text_format(&text).unwrap();
+        assert!(text.contains("attenuo_audit_unsigned_tail 0\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_failing 0\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_latched 0\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_refused_rows_total 0\n"));
+        m.set_signer_source(|| {
+            Some(SignerStats {
+                unsigned_tail: 1063,
+                failing: true,
+                failed_passes: 4,
+                refused_rows: 2,
+                latched_at: Some(1000),
+                hook_panics: 0,
+            })
+        });
+        let text = m.render();
+        check_text_format(&text).unwrap();
+        assert!(text.contains("# TYPE attenuo_audit_unsigned_tail gauge\n"));
+        assert!(text.contains("attenuo_audit_unsigned_tail 1063\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_failing 1\n"));
+        assert!(text.contains("# TYPE attenuo_audit_checkpoint_signer_latched gauge\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_signer_latched 1\n"));
+        assert!(text.contains("# TYPE attenuo_audit_checkpoint_refused_rows_total counter\n"));
+        assert!(text.contains("attenuo_audit_checkpoint_refused_rows_total 2\n"));
     }
 
     #[test]

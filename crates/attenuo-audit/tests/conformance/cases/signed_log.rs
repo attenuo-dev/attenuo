@@ -4,17 +4,19 @@
 //! anchor; an export that never passes the head; a second checkpoint at a seq; a batch at a
 //! boundary the signer cannot sign.
 //!
-//! Item 11 as the plan words it ("the prefix commits, the rest waits and then fails") is the
-//! rule of ADR-0037 section 6, which PR 4a brings. Until then a batch that reaches a boundary
-//! it cannot sign fails whole and is retried one record at a time, so what the case can
-//! assert on every backend is what both rules give: no ordinary record past the boundary is
-//! written, the slack records are, up to the slack, one at a time.
+//! Item 11 is the rule of ADR-0037 section 6, which PR 4a brought: checkpoints are signed
+//! after the commit, so a boundary the signer cannot sign is passed, and records are written
+//! up to the bound of unsigned entries ([`ordinary_tail_limit`]); past it a batch commits the
+//! prefix the bound allows and the rest waits and then fails. Slack records go on to
+//! [`slack_tail_limit`]. An append returns before its checkpoint exists, so a case that
+//! asserts checkpoints fills the log with [`fill_signed`].
 
 use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
-    checkpoint_slack, slack_eligible, AuditError, AuditSink, AuditStore, EntryFilter, Order,
-    PruneExpect, PruneGuard, PruneLimits, PruneOutcome, VerifyReport,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AuditError, AuditSink,
+    AuditStore, EntryFilter, Order, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    VerifyReport,
 };
 use attenuo_token::Issuer;
 use time::{Duration, OffsetDateTime};
@@ -35,6 +37,15 @@ pub(crate) fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
 pub(crate) fn fill(log: &dyn AuditSink, from: usize, to: usize) {
     for i in from..to {
         log.append(record(i)).unwrap();
+    }
+}
+
+/// [`fill`] on a log that signs checkpoints, waiting for the checkpoints each append owes:
+/// they are signed after the commit, so an append returns before its checkpoint exists.
+pub(crate) fn fill_signed(log: &dyn AuditStore, from: usize, to: usize) {
+    for i in from..to {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
 }
 
@@ -134,7 +145,7 @@ pub fn verify_detects_edited_deleted_and_reordered_rows(f: &dyn Factory) {
 pub fn checkpoints_at_boundaries(f: &dyn Factory) {
     let (_, issuer, db) = signed(f, 3);
     let log = db.audit();
-    fill(log, 0, 7);
+    fill_signed(log, 0, 7);
     assert_eq!(checkpoint_seqs(log), [3, 6]);
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
     assert!(report.ok, "{report:?}");
@@ -166,56 +177,73 @@ pub fn checkpoints_at_boundaries(f: &dyn Factory) {
 pub fn signer_down_at_a_boundary(f: &dyn Factory) {
     let (switch, issuer, db) = signed(f, 4);
     let log = db.audit();
-    fill(log, 0, 3);
+    fill_signed(log, 0, 3);
     switch.set_down(true);
-    // Seq 4 is a boundary: nothing is written, through either door.
-    assert!(is_signer_error(&log.append(record(3))));
-    assert!(is_signer_error(&log.append_synced(record(3))));
+    // Checkpoints are signed after the commit: the boundary at 4 is passed unsigned, and
+    // ordinary records are written up to the bound of unsigned entries.
+    let bound = ordinary_tail_limit(4);
+    assert_eq!(bound, 8);
+    fill(log, 3, 7);
+    assert_eq!(head(log), bound - 1);
+    // At the bound nothing more is written, through either door.
+    assert!(is_signer_error(&log.append(record(7))));
+    assert!(is_signer_error(&log.append_synced(record(7))));
     assert!(is_signer_error(&log.checkpoint_signed(now())));
-    assert_eq!(head(log), 3);
+    assert!(is_signer_error(&log.settle_checkpoints()));
+    assert_eq!(head(log), 7);
     assert!(checkpoint_seqs(log).is_empty());
-    // Back up: the next append signs the boundary.
+    // Back up: the boundary was passed while the signer was down, so the head is signed,
+    // with no append needed.
     switch.set_down(false);
-    log.append(record(3)).unwrap();
-    assert_eq!(head(log), 4);
-    assert_eq!(checkpoint_seqs(log), [4]);
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(log), [7]);
+    fill_signed(log, 7, 8);
+    assert_eq!(head(log), 8);
+    assert_eq!(checkpoint_seqs(log), [7, 8]);
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 
 pub fn slack_only_for_eligible_records(f: &dyn Factory) {
     let (switch, issuer, db) = signed(f, 4);
     let log = db.audit();
-    fill(log, 0, 3);
+    fill_signed(log, 0, 3);
     switch.set_down(true);
     assert!(!slack_eligible(&policies_reload(3)));
     assert!(!slack_eligible(&record(3)));
     assert!(slack_eligible(&revocation(3)));
+    // Ordinary records up to the bound.
+    fill(log, 3, 7);
+    assert_eq!(head(log), ordinary_tail_limit(4) - 1);
     assert!(is_signer_error(&log.append_with_slack(policies_reload(3))));
     assert!(is_signer_error(&log.append_with_slack(record(3))));
     // An eligible record through the ordinary door does not take the slack either.
     assert!(is_signer_error(&log.append(revocation(3))));
-    assert_eq!(head(log), 3);
+    assert_eq!(head(log), 7);
     let slack = checkpoint_slack(4);
     assert_eq!(slack, 4);
+    assert_eq!(slack_tail_limit(4) - ordinary_tail_limit(4), slack);
     for i in 0..slack {
         let e = log.append_with_slack(revocation(10 + i as usize)).unwrap();
-        assert_eq!(e.seq, 4 + i);
+        assert_eq!(e.seq, 8 + i);
     }
     assert!(is_signer_error(&log.append_with_slack(revocation(20))));
     assert!(is_signer_error(&log.append(record(20))));
-    assert_eq!(head(log), 3 + slack);
+    assert_eq!(head(log), 7 + slack);
     assert!(checkpoint_seqs(log).is_empty());
     switch.set_down(false);
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(log), [11]);
     log.append(record(21)).unwrap();
-    assert_eq!(checkpoint_seqs(log), [8]);
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 
 pub fn a_batch_at_an_unsignable_boundary(f: &dyn Factory) {
     let (switch, issuer, db) = signed(f, 4);
     let log = db.audit.clone().unwrap();
-    fill(&*log, 0, 3);
+    fill_signed(&*log, 0, 3);
     switch.set_down(true);
+    // Up to the bound of unsigned entries (the boundary at 4 passed unsigned).
+    fill(&*log, 3, 7);
     let slack = checkpoint_slack(4);
     let ordinary = 6;
     let eligible = slack as usize + 2;
@@ -248,26 +276,26 @@ pub fn a_batch_at_an_unsignable_boundary(f: &dyn Factory) {
         .filter_map(|(_, r)| r.as_ref().ok().copied())
         .collect();
     written.sort_unstable();
-    assert_eq!(written, (4..4 + slack).collect::<Vec<_>>());
+    assert_eq!(written, (8..8 + slack).collect::<Vec<_>>());
     let refused = results
         .iter()
         .filter(|(s, r)| *s && is_signer_error(r))
         .count();
     assert_eq!(refused, eligible - slack as usize);
-    assert_eq!(head(&*log), 3 + slack);
-    for e in log.range(4, 100).unwrap() {
+    assert_eq!(head(&*log), 7 + slack);
+    for e in log.range(8, 100).unwrap() {
         assert_eq!(e.record.tool, "admin.lease.revoke", "seq {}", e.seq);
     }
     switch.set_down(false);
-    log.append(record(200)).unwrap();
-    assert_eq!(checkpoint_seqs(&*log), [8]);
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(&*log), [11]);
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 
 pub fn prune_and_anchors(f: &dyn Factory) {
     let (_, issuer, db) = signed(f, 2);
     let log = db.audit();
-    fill(log, 0, 10);
+    fill_signed(log, 0, 10);
     assert_eq!(log.pruned_through().unwrap(), None);
     assert_eq!(log.first_retained_seq().unwrap(), 1);
     // The guards, each with its own refusal, and nothing written.
@@ -358,7 +386,7 @@ pub fn prune_and_anchors(f: &dyn Factory) {
 pub fn reads_clamp_to_the_anchor(f: &dyn Factory) {
     let (_, _, db) = signed(f, 2);
     let log = db.audit();
-    fill(log, 0, 10);
+    fill_signed(log, 0, 10);
     prune(log, 4, DIGEST, &expect_of(log, 1, 4), &limits()).unwrap();
     // Committed, deletes not yet run: every read starts after the boundary already.
     for done in [false, true] {
@@ -394,7 +422,7 @@ pub fn reads_clamp_to_the_anchor(f: &dyn Factory) {
 pub fn export_never_passes_the_head(f: &dyn Factory) {
     let (_, _, db) = signed(f, 2);
     let log = db.audit();
-    fill(log, 0, 5);
+    fill_signed(log, 0, 5);
     let at = || "2026-01-01T00:00:00Z".to_string();
     for (from, through) in [(1, 6), (0, 3), (3, 2), (6, 6)] {
         let mut out = Vec::new();
@@ -406,7 +434,7 @@ pub fn export_never_passes_the_head(f: &dyn Factory) {
     }
     let mut out = Vec::new();
     assert_eq!(log.write_export(1, 5, at(), &mut out).unwrap(), 5);
-    fill(log, 5, 8);
+    fill_signed(log, 5, 8);
     // Written again with the same time, the same range gives the same bytes; the entries
     // appended since are not in it.
     let mut again = Vec::new();
@@ -423,7 +451,7 @@ pub fn export_never_passes_the_head(f: &dyn Factory) {
 pub fn a_second_checkpoint_at_a_seq_is_the_stored_one(f: &dyn Factory) {
     let (_, issuer, db) = signed(f, 100);
     let log = db.audit();
-    fill(log, 0, 3);
+    fill_signed(log, 0, 3);
     let first = log.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
     assert_eq!(first.seq, 3);
     // Asked again later, with nothing appended: the stored row, not a new signature.
@@ -457,13 +485,13 @@ pub fn a_checkpoint_at_a_seq_is_one_row_across_handles(f: &dyn Factory) {
     let (_, issuer, db) = signed(f, 100);
     let second = f.open_second(&db);
     let (a, b) = (db.audit(), second.audit());
-    fill(a, 0, 3);
+    fill_signed(a, 0, 3);
     let first = a.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
     assert_eq!(first.seq, 3, "{name}");
     let again = b.checkpoint_signed(t0() + Duration::hours(2)).unwrap();
     assert_eq!(again, first, "{name}: the stored row, not a new signature");
     // At once, at a new head.
-    fill(b, 3, 5);
+    fill_signed(b, 3, 5);
     let barrier = Barrier::new(2);
     let (x, y) = std::thread::scope(|s| {
         let x = s.spawn(|| {

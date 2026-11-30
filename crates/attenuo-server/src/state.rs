@@ -25,9 +25,10 @@ pub struct AppState {
     /// keys, the JWKS and the keys audit checkpoints are checked with. `POST /admin/keys/reload`
     /// swaps them in whole; a request takes one snapshot ([`AppState::keys`]).
     pub keys: SharedKeys,
-    /// Held by `POST /admin/keys/reload` from reading the files to the swap, so two reloads
-    /// cannot cross.
-    pub keys_reload: tokio::sync::Mutex<()>,
+    /// Held by `POST /admin/keys/reload` from reading the files to the swap and its audit
+    /// record, so two reloads cannot cross. Shared so that the reload can move its guard into
+    /// the blocking task that swaps: a dropped request does not free it before that task ends.
+    pub keys_reload: Arc<tokio::sync::Mutex<()>>,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
     pub startup_kid: String,
@@ -459,7 +460,7 @@ impl AppState {
 
         Ok(Self {
             keys,
-            keys_reload: tokio::sync::Mutex::new(()),
+            keys_reload: Arc::new(tokio::sync::Mutex::new(())),
             startup_kid,
             startup_key_uses,
             pipeline,
@@ -1046,6 +1047,7 @@ fn open_storage(
                 .with_checkpoint_hook(count)
                 .with_anchor_hook(ship_anchor),
         );
+        audit.start_checkpoint_signer();
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
@@ -1082,6 +1084,9 @@ fn open_storage(
             .with_wal_checkpoints(wal_interval)
             .with_context(|| format!("starting the WAL checkpointer for {path}"))?,
     );
+    // After the builders: its first pass signs what the file owes from before (a stop between
+    // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
+    audit.start_checkpoint_signer();
     // Weak: the store's checkpoint hook holds the metrics, so a strong reference back would
     // keep the store (and its final WAL checkpoint on drop) alive forever.
     let weak = Arc::downgrade(&audit);
@@ -1169,11 +1174,14 @@ fn filesystem_verdict(
     }
 }
 
-/// Serve the audit store's shed appends as `audit_append_shed_total`. Weak, as for the WAL
-/// source: the metrics must not keep the store alive.
+/// Serve the audit store's shed appends as `audit_append_shed_total`, and its checkpoint
+/// signer's state. Weak, as for the WAL source: the metrics must not keep the store alive.
 fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     let weak = Arc::downgrade(audit);
     metrics.set_append_source(move || weak.upgrade().map(|a| a.append_stats()));
+    // The checkpoint signer's state (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`).
+    let weak = Arc::downgrade(audit);
+    metrics.set_signer_source(move || weak.upgrade().map(|a| a.signer_stats()));
 }
 
 #[cfg(test)]

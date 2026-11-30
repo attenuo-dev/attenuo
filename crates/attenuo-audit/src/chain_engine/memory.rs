@@ -3,14 +3,19 @@
 //!
 //! A transaction is a copy of the whole store: what it writes replaces the store at commit,
 //! and is dropped at rollback. The store has no leases and no `[[audit.export]]` sinks, so no
-//! run is live and no sink holds a prune back.
+//! run is live and no sink holds a prune back. Its signer runs inline: a pass
+//! ([`MemoryChain::sign_pass`]) runs right after each commit that owes a checkpoint and when an
+//! append waits at the bound, as the SQLite store's passes do in its inline test mode.
 
 use std::collections::BTreeMap;
 
 use attenuo_core::DecisionRecord;
 use serde_json::Value;
 
-use super::{append_batch, append_in, prune_in, AppendFailure, ChainTx, CheckpointRule, PruneTx};
+use super::{
+    append_batch, append_in, owed_in, prune_commit, prune_prepare, prune_sign, sign_target,
+    store_signed, ChainTx, CheckpointTx, PruneStart, PruneTx,
+};
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, GENESIS_HASH};
@@ -26,6 +31,8 @@ pub(crate) struct MemoryChain {
     pub(crate) checkpoints: BTreeMap<u64, Checkpoint>,
     /// By `through_seq`.
     pub(crate) anchors: BTreeMap<u64, StoredAnchor>,
+    /// The head the signer last saw ([`owed_in`]); not a row.
+    pub(crate) observed: Option<u64>,
 }
 
 fn duplicate(what: &str, key: u64) -> AuditError {
@@ -71,12 +78,26 @@ impl ChainTx for MemoryChain {
         Ok(())
     }
 
-    fn insert_checkpoint(&mut self, cp: &Checkpoint) -> Result<(), AuditError> {
+    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+        Ok(self.checkpoints.get(&seq).cloned())
+    }
+
+    fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
         if self.checkpoints.contains_key(&cp.seq) {
-            return Err(duplicate("checkpoint", cp.seq));
+            return Ok(false);
         }
         self.checkpoints.insert(cp.seq, cp.clone());
-        Ok(())
+        Ok(true)
+    }
+}
+
+impl CheckpointTx for MemoryChain {
+    fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+        Ok(self.entries.get(&seq).map(|(e, _)| e.clone()))
+    }
+
+    fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
+        Ok(self.anchors.last_key_value().map(|(_, a)| a.clone()))
     }
 }
 
@@ -85,20 +106,12 @@ impl PruneTx for MemoryChain {
         Ok(self.anchors.get(&through).cloned())
     }
 
-    fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
-        Ok(self.anchors.last_key_value().map(|(_, a)| a.clone()))
-    }
-
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         Ok(self
             .anchors
             .values()
             .find(|a| a.state == AnchorState::Deleting)
             .cloned())
-    }
-
-    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
-        Ok(self.checkpoints.get(&seq).cloned())
     }
 
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
@@ -149,52 +162,109 @@ impl PruneTx for MemoryChain {
 
 impl MemoryChain {
     /// What the SQLite writer does with a batch: [`append_batch`] over one copy of the store
-    /// per transaction. Every transaction here can sign, so none asks to run again synced.
+    /// per transaction, with automatic checkpoints every `every` entries (0: none) signed by
+    /// `signer` in a pass after each commit that owes one, and in a pass when the batch waits
+    /// at the bound.
     pub(crate) fn append(
         &mut self,
         records: Vec<DecisionRecord>,
         slack: &[bool],
-        rule: Option<CheckpointRule<'_>>,
+        every: u64,
+        signer: &attenuo_token::DetachedSigner,
     ) -> Vec<Result<AuditEntry, AuditError>> {
-        append_batch(records, slack, |records, slack| {
-            let mut tx = self.clone();
-            match append_in(&mut tx, records, rule, slack, true) {
-                Ok(appended) => {
-                    *self = tx;
-                    Ok(appended.entries)
+        if self.observed.is_none() {
+            self.observed = self.head_link().ok().map(|(seq, _)| seq);
+        }
+        let chain = std::cell::RefCell::new(self);
+        append_batch(
+            records,
+            slack,
+            |records, slack| {
+                let mut chain = chain.borrow_mut();
+                let mut tx = chain.clone();
+                let appended = append_in(&mut tx, records, (every > 0).then_some(every), slack)?;
+                **chain = tx;
+                if appended.owes {
+                    let _ = chain.sign_pass(every, signer, None);
                 }
-                Err(AppendFailure::Error(e, records)) => Err((e, records)),
-                Err(AppendFailure::NeedsSync(records)) => Err((
-                    AuditError::Storage("a memory transaction asked for a sync".into()),
-                    records,
-                )),
-            }
-        })
+                Ok((appended.entries, appended.rest))
+            },
+            // One thread, one copy of the store: a pass that answers has signed what the
+            // bound needs, so a record waits at most once and the retry loop ends.
+            || chain.borrow_mut().sign_pass(every, signer, None),
+        )
     }
 
-    /// [`prune_in`] in one copy of the store, kept when it wrote.
+    /// One pass of the signer, as the SQLite store's: what is owed read in one copy, signed,
+    /// then stored in another copy (kept only when every signature stored), with `signer`'s
+    /// key as the one in force. `head_request` asks for a checkpoint of the head at that time.
+    pub(crate) fn sign_pass(
+        &mut self,
+        every: u64,
+        signer: &attenuo_token::DetachedSigner,
+        head_request: Option<time::OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        let observed = self.observed;
+        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request)?;
+        let mut signed = Vec::new();
+        let mut failed = None;
+        for t in &targets {
+            match sign_target(signer, t, None) {
+                Ok(cp) => signed.push(cp),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut tx = self.clone();
+        let stored = signed
+            .iter()
+            .try_for_each(|cp| store_signed(&mut tx, cp, &signer.kid()).map(|_| ()));
+        self.observed = Some(head);
+        stored?;
+        if !signed.is_empty() {
+            let observed = self.observed;
+            *self = tx;
+            self.observed = observed;
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// A prune as the SQLite store makes it: prepared in one copy, signed, committed in
+    /// another copy (kept when it wrote), then the signer's pass for the "after" checkpoint.
     pub(crate) fn prune(
         &mut self,
+        every: u64,
         signer: &attenuo_token::DetachedSigner,
         through: u64,
         archive_sha256: Option<String>,
         limits: &PruneLimits,
         record: impl FnOnce(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        let mut tx = self.clone();
-        let pruned = prune_in(
-            &mut tx,
-            signer,
+        let expect = PruneExpect::default();
+        let prepared = match prune_prepare(
+            &mut self.clone(),
             through,
             archive_sha256,
-            &PruneExpect::default(),
+            &expect,
             limits,
             record,
-        )?;
-        if pruned.wrote() {
-            *self = tx;
+        )? {
+            PruneStart::Already(outcome) => return Ok(*outcome),
+            PruneStart::Prepared(p) => p,
+        };
+        let signed = prune_sign(&prepared, signer, limits.now)?;
+        let mut tx = self.clone();
+        let pruned = prune_commit(&mut tx, &prepared, &signed, &expect, limits, &signer.kid())?;
+        if !pruned.wrote() {
+            return Ok(pruned.outcome);
         }
-        Ok(pruned.outcome)
+        *self = tx;
+        let _ = self.sign_pass(every, signer, None);
+        let mut outcome = pruned.outcome;
+        outcome.checkpoint_after = self.checkpoints.get(&prepared.entry.seq).cloned();
+        Ok(outcome)
     }
 
     /// The batched deletes of the prune that is deleting, all at once: the entries at or

@@ -264,9 +264,9 @@ pub(crate) enum Slack {
 /// that only removes or narrows entries (how a leaked credential is taken away), and a
 /// budget refund (two stores, see ADR-0035). The record is allowed (`admin_action`). With
 /// [`Slack::Use`] it uses the audit log's checkpoint slack
-/// ([`attenuo_audit::AuditLog::append_with_slack`]): while the external signer cannot sign
-/// the checkpoint the log is at, up to `min(64, checkpoint_every)` such records are written
-/// anyway. Only those actions, and only when they changed something, use it; nothing an agent
+/// ([`attenuo_audit::AuditLog::append_with_slack`]): while the log is at its bound of
+/// unsigned entries and the external signer cannot sign, up to `min(64, checkpoint_every)`
+/// such records are written anyway. Only those actions, and only when they changed something, use it; nothing an agent
 /// or an unauthenticated caller can cause does.
 ///
 /// Returns the record's id, or `None` when it could not be written even so: the slack is used
@@ -328,7 +328,8 @@ pub(crate) fn audit_taken_action(
 /// The answer to an admin change that passed its checks but whose audit record could not be
 /// written (`audit`, the error of [`audit_admin`]): the change is not applied. `code`
 /// `admin_action_not_audited`, with `503 temporarily_unavailable` when the append's own
-/// answer was a 503 (the external signer cannot sign the checkpoint the log is at) and `500
+/// answer was a 503 (the log is at its bound of unsigned entries and the external signer
+/// cannot sign) and `500
 /// server_error` otherwise; the cause is logged, not answered.
 pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
     use axum::http::StatusCode;

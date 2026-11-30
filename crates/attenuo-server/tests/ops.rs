@@ -537,3 +537,137 @@ async fn server_refuses_to_start_with_a_public_metrics_listener() {
     cfg.metrics.allow_public = true;
     let _ = attenuo_server::build(&cfg).unwrap();
 }
+
+/// Review 3 L-3: an audit row this server wrote, changed on disk, latches the checkpoint
+/// signer. The checkpoint route then answers 500 with the stable code
+/// `audit_signer_latched` and a fixed detail (no seq), and `/readyz` reports the server
+/// degraded, still ready.
+#[tokio::test]
+async fn a_latched_checkpoint_signer_answers_its_code_and_degrades_readyz() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+    cfg.audit.checkpoint_every = 4;
+    cfg.admin.token = Some("admin".into());
+    cfg.dev.allow_root_mint = true;
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let server = spawn_router(router).await.unwrap();
+    let h = Harness {
+        server,
+        state,
+        _dir: dir,
+    };
+    h.admin_post(
+        "/admin/root-token",
+        json!({"subject": "alice", "issuer": "https://idp.example",
+               "agent": "planner", "capabilities": ["github:*"]}),
+    )
+    .await;
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert!(
+        body["checks"].get("audit_checkpoint_signer").is_none(),
+        "{body}"
+    );
+    // The head this server wrote, changed behind it.
+    let changed = "0".repeat(64);
+    h.state
+        .audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit SET entry_hash = ?1 WHERE seq = (SELECT MAX(seq) FROM audit)",
+                [&changed],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let r = reqwest::Client::new()
+        .get(h.server.url("/admin/audit/checkpoint"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "server_error", "{v}");
+    assert_eq!(v["code"], "audit_signer_latched", "{v}");
+    assert_eq!(
+        v["detail"],
+        attenuo_server::error::AUDIT_SIGNER_LATCHED_DETAIL,
+        "{v}"
+    );
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::OK, "a latch alone is not unready");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["degraded"], true, "{body}");
+    assert_eq!(
+        body["checks"]["audit_checkpoint_signer"], "latched",
+        "{body}"
+    );
+    let text = h.state.metrics.render();
+    assert!(
+        text.contains("attenuo_audit_checkpoint_signer_latched 1\n"),
+        "{text}"
+    );
+}
+
+/// Review 4 L-A: once latched, a route whose audit record is refused at the bound answers the
+/// stable code `audit_signer_latched`, not a bare store error.
+#[tokio::test]
+async fn a_route_refused_at_the_bound_while_latched_answers_the_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+    cfg.audit.checkpoint_every = 4;
+    cfg.admin.token = Some("admin".into());
+    cfg.dev.allow_root_mint = true;
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let server = spawn_router(router).await.unwrap();
+    let h = Harness {
+        server,
+        state,
+        _dir: dir,
+    };
+    let mint = || async {
+        reqwest::Client::new()
+            .post(h.server.url("/admin/root-token"))
+            .bearer_auth("admin")
+            .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                          "agent": "planner", "capabilities": ["github:*"]}))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert!(mint().await.status().is_success());
+    let changed = "0".repeat(64);
+    h.state
+        .audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit SET entry_hash = ?1 WHERE seq = (SELECT MAX(seq) FROM audit)",
+                [&changed],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // The first mint finds the change and is refused; the next ones run to the bound.
+    let mut last = None;
+    for _ in 0..20 {
+        let r = mint().await;
+        if r.status().is_success() {
+            continue;
+        }
+        let status = r.status();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["code"], "audit_signer_latched", "{v}");
+        last = Some(v);
+    }
+    assert!(last.is_some(), "no mint was refused");
+    let stats = h.state.metrics.checkpoint_signer_stats().unwrap();
+    assert!(stats.latched_at.is_some(), "{stats:?}");
+    // The last ones are refused at the bound (no more rows written).
+    let r = mint().await;
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}

@@ -12,8 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use time::OffsetDateTime;
 
 use super::connection::{
-    file_of, open_connection, open_memory_connection, relaxed_sync_of, restore_sync,
-    with_full_sync, Durability, WriteGate, BUSY_TIMEOUT, SYNC_FULL, SYNC_NORMAL,
+    file_of, open_connection, open_memory_connection, relaxed_sync_of, restore_sync, Durability,
+    WriteGate, BUSY_TIMEOUT, SYNC_FULL,
 };
 use super::migrations::{check_entry_hash, migrate, SchemaState};
 use super::schema::RECORD_ID_EXPR;
@@ -26,7 +26,7 @@ use super::wal::{
 };
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::audit_store::{AuditLog, StorageFlush};
-use crate::chain_engine::{self, ChainTx};
+use crate::chain_engine::{self, ChainTx, CheckpointTx};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -236,19 +236,36 @@ pub(super) fn checkpoint_from_row(row: &Row<'_>) -> rusqlite::Result<Checkpoint>
     })
 }
 
-pub(super) fn insert_checkpoint(conn: &Connection, cp: &Checkpoint) -> Result<(), AuditError> {
-    conn.execute(
-        "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+/// Insert `cp` unless a checkpoint at its seq is stored already: whether this inserted it.
+pub(super) fn insert_checkpoint_if_absent(
+    conn: &Connection,
+    cp: &Checkpoint,
+) -> Result<bool, AuditError> {
+    let n = conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
             seq_to_i64(cp.seq)?,
             cp.head_hash,
             cp.at,
             cp.kid,
             cp.signature
-        ],
-    )?;
-    Ok(())
+        ])?;
+    Ok(n == 1)
+}
+
+/// The entry at `seq`, decoded and checked, if it is stored.
+pub(super) fn entry_at_seq(conn: &Connection, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(None);
+    };
+    let sql = format!("SELECT {ENTRY_COLUMNS} FROM audit WHERE seq = ?1");
+    conn.prepare_cached(&sql)?
+        .query_row([seq], |row| Ok(entry_from_row(row)))
+        .optional()?
+        .transpose()
 }
 
 /// The seq of the newest checkpoint, 0 for none.
@@ -275,14 +292,20 @@ pub(super) fn checkpoint_at(conn: &Connection, seq: u64) -> Result<Option<Checkp
 type CheckpointHook = Arc<dyn Fn(&Checkpoint) + Send + Sync>;
 type AnchorHook = Arc<dyn Fn(&crate::checkpoint::Anchor) + Send + Sync>;
 
-/// Automatic checkpointing: sign the head every `every` entries, inside the append's
-/// transaction, so a checkpoint can never refer to a head that was not committed. That
+/// Automatic checkpointing: a checkpoint every `every` entries, signed by the store's signer
+/// thread after the entries are committed (`signer.rs`), so a checkpoint can never refer to a
+/// head that was not committed and no signature is waited for under a lock. The signer's
 /// transaction commits with `synchronous=FULL` whatever the store's durability, before the
 /// `on_created` hook sees the checkpoint (SR-50).
 pub(super) struct Checkpointing {
     /// Swapped in whole by [`SqliteAudit::set_checkpoint_signer`]; each signing step reads it
-    /// once.
+    /// once. The transactions that store a signature hold a read lock on it from their `kid`
+    /// check to their commit, so a swap waits for them.
     pub(super) signer: std::sync::RwLock<attenuo_token::DetachedSigner>,
+    /// Every key this store has signed with (`kid` to raw public key): what a checkpoint it
+    /// did not store itself is checked against before it excuses a row of this process that
+    /// is gone ([`Inner::check_handed_off`]).
+    pub(super) known: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     pub(super) every: u64,
     pub(super) on_created: Option<CheckpointHook>,
     /// Called once for every prune anchor this log signs, after its commit (synced).
@@ -302,10 +325,9 @@ impl Checkpointing {
 /// Most appends committed in one transaction by the writer thread.
 pub const MAX_BATCH: usize = 256;
 
-#[cfg(test)]
-pub(super) use crate::chain_engine::checkpoint_owed;
 pub use crate::chain_engine::{
-    checkpoint_slack, slack_eligible, CHECKPOINT_SLACK_MAX, SIGNING_BUDGET, SLACK_TOOLS,
+    checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, CHECKPOINT_SLACK_MAX,
+    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the
@@ -324,6 +346,32 @@ pub struct AppendStats {
     pub queue_full: u64,
     /// Appends that waited the whole append timeout without an answer.
     pub timeouts: u64,
+}
+
+/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignerStats {
+    /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or
+    /// checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
+    /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
+    /// cannot sign.
+    pub unsigned_tail: u64,
+    /// No checkpoint is signed now: the signer's last pass failed (it is tried again every
+    /// second), its thread did not start, or it is latched (`latched_at`).
+    pub failing: bool,
+    /// Passes that failed since the store opened, panics included.
+    pub failed_passes: u64,
+    /// Audit rows the signer refused to sign since the store opened: a row that does not
+    /// decode, hash or link where a checkpoint is owed, or one this process committed and
+    /// found changed. Each row is counted once.
+    pub refused_rows: u64,
+    /// The seq of a row this process committed and then found changed before its checkpoint
+    /// was signed. While it is set the signer signs nothing and the log stops at its bound; a
+    /// restart clears it, and trusts the file as it is.
+    pub latched_at: Option<u64>,
+    /// Checkpoint and anchor hooks that panicked since the store opened. The checkpoint was
+    /// stored all the same; the other hooks still ran.
+    pub hook_panics: u64,
 }
 
 /// The counters behind [`AppendStats`].
@@ -422,6 +470,10 @@ pub struct SqliteAudit {
     pub(super) inner: Arc<Inner>,
     /// Started by the first append that finds the store busy, after the builders have run.
     writer: OnceLock<Writer>,
+    /// The checkpoint signer's thread (`signer.rs`), started by
+    /// [`start_checkpoint_signer`](Self::start_checkpoint_signer) or the first append or
+    /// checkpoint request, after the builders have run. `None` inside when it could not start.
+    signer: OnceLock<Option<super::signer::SignerThread>>,
     /// The background WAL checkpointer, if [`with_wal_checkpoints`](Self::with_wal_checkpoints)
     /// started one.
     pub(super) wal: Option<WalCheckpointer>,
@@ -438,6 +490,22 @@ pub(super) struct Inner {
     /// Shared with the WAL checkpointer, which holds it briefly to pause appends.
     pub(super) conn: Arc<Mutex<Connection>>,
     pub(super) checkpointing: Option<Checkpointing>,
+    /// What the checkpoint signer's passes and their callers share (`signer.rs`).
+    pub(super) signer: super::signer::SignerState,
+    /// `head - newest checkpoint` as of the last commit or checkpoint of this store
+    /// ([`SqliteAudit::signer_stats`]).
+    pub(super) unsigned_tail: AtomicU64,
+    /// Tests: the largest unsigned tail any commit or checkpoint of this store left.
+    #[cfg(test)]
+    pub(super) max_tail: AtomicU64,
+    /// Tests: the signer's passes run on the caller's thread, right after each commit that
+    /// owes a checkpoint and when an append waits at the bound, instead of on the signer's
+    /// thread, so that a run is the same every time (the golden and engine tests).
+    #[cfg(test)]
+    pub(super) inline_signer: bool,
+    /// Tests: the signer's thread fails to spawn.
+    #[cfg(test)]
+    pub(super) fail_signer_spawn: bool,
     activity: Arc<Activity>,
     /// The connection's `synchronous` level when it is below `FULL` on a file: commits that
     /// write a signed checkpoint raise it to `FULL` for themselves (SR-50).
@@ -458,6 +526,10 @@ pub(super) struct Inner {
     /// Tests: the writer stops here once it has taken a batch, before committing it.
     #[cfg(test)]
     pub(super) take_gate: Option<Arc<TakeGate>>,
+    /// Tests: runs once, inside the next transaction that stores a signer pass's checkpoints
+    /// or commits a prune, after the key's kid is read and before the commit.
+    #[cfg(test)]
+    pub(super) store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: the step of the prune transaction that fails on purpose (0: none).
     #[cfg(any(test, feature = "testing"))]
     pub(super) prune_fail_at: AtomicU8,
@@ -470,6 +542,9 @@ pub(super) struct Inner {
     /// Tests: runs once, at the start of the next prune transaction, before its lock.
     #[cfg(any(test, feature = "testing"))]
     prune_hook: Mutex<Option<VerifyWalkHook>>,
+    /// Tests: runs once, in the next prune, after its signatures and before its transaction.
+    #[cfg(any(test, feature = "testing"))]
+    prune_signed_hook: Mutex<Option<VerifyWalkHook>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -511,18 +586,13 @@ impl TakeGate {
     }
 }
 
-/// Why [`Inner::commit_tx`] wrote nothing. Either way the records come back.
-enum CommitFailure {
-    Error(AuditError, Vec<DecisionRecord>),
-    /// The batch writes a signed checkpoint and must run again with `synchronous=FULL`.
-    NeedsSync(Vec<DecisionRecord>),
-}
-
 impl Drop for SqliteAudit {
     fn drop(&mut self) {
-        // Stop the writer first (it finishes the batch in hand), then the checkpointer, whose
-        // last act is a `TRUNCATE` checkpoint with nothing left to write.
+        // Stop the writer first (it finishes the batch in hand), then the signer (its last
+        // pass signs what the writer's last batch owes, within the signing budget), then the
+        // checkpointer, whose last act is a `TRUNCATE` checkpoint with nothing left to write.
         drop(self.writer.take());
+        drop(self.signer.take());
         drop(self.wal.take());
     }
 }
@@ -680,8 +750,10 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
         // Claim the jobs only once the connection is held, right before the commit: a job
         // whose caller gave up meanwhile (the connection was busy) is dropped unwritten, and
         // a claimed job is committed or fails without further waits on anything but the
-        // commit itself, whose outcome its caller waits for (SR-102).
-        let mut conn = match inner.conn.lock() {
+        // commit itself, whose outcome its caller waits for (SR-102). The checkpoint signer
+        // goes first when it wants the connection.
+        inner.signer.yield_to_signer();
+        let conn = match inner.conn.lock() {
             Ok(c) => c,
             Err(_) => {
                 for job in batch.into_iter().filter_map(Job::take) {
@@ -706,8 +778,7 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
         let slack: Vec<bool> = batch.iter().map(|j| j.slack).collect();
         let (records, replies): (Vec<_>, Vec<_>) =
             batch.into_iter().map(|j| (j.record, j.reply)).unzip();
-        let results = inner.append_locked_with(&mut conn, records, sync, &slack);
-        drop(conn);
+        let results = inner.append_guarded(conn, records, sync, &slack);
         for (reply, result) in replies.into_iter().zip(results) {
             // The caller always waits for its answer; a send can only fail if it panicked.
             let _ = reply.send(result);
@@ -718,7 +789,7 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
 impl Inner {
     /// Commit `records` in order, as one transaction when possible. One result per record.
     /// With `sync`, every commit runs at `synchronous=FULL`. Tests only: the writer locks the
-    /// connection itself and calls [`append_locked`](Self::append_locked).
+    /// connection itself and calls [`append_guarded`](Self::append_guarded).
     #[cfg(test)]
     pub(super) fn append_batch(
         &self,
@@ -726,29 +797,37 @@ impl Inner {
         sync: bool,
     ) -> Vec<Result<AuditEntry, AuditError>> {
         let n = records.len();
-        let mut conn = match self.conn.lock() {
+        let conn = match self.conn.lock() {
             Ok(c) => c,
             Err(_) => return (0..n).map(|_| Err(AuditError::Poisoned)).collect(),
         };
-        self.append_locked(&mut conn, records, sync)
+        let slack = vec![false; n];
+        self.append_guarded(conn, records, sync, &slack)
     }
 
-    /// [`append_batch`](Self::append_batch) with the connection already locked.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn append_locked(
+    /// Tests: [`append_batch`](Self::append_batch), `slack[i]` saying whether `records[i]`
+    /// was appended with [`SqliteAudit::append_with_slack`].
+    #[cfg(test)]
+    pub(super) fn append_batch_with(
         &self,
-        conn: &mut Connection,
         records: Vec<DecisionRecord>,
         sync: bool,
+        slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
-        let slack = vec![false; records.len()];
-        self.append_locked_with(conn, records, sync, &slack)
+        let n = records.len();
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return (0..n).map(|_| Err(AuditError::Poisoned)).collect(),
+        };
+        self.append_guarded(conn, records, sync, slack)
     }
 
-    /// [`append_locked`](Self::append_locked), `slack[i]` saying whether `records[i]` was
-    /// appended with [`SqliteAudit::append_with_slack`]. The batch uses the slack only when
-    /// every record in it may; a batch that fails is retried one record at a time
-    /// ([`chain_engine::append_batch`]).
+    /// Tests: [`append_batch_with`](Self::append_batch_with) with the connection locked by the
+    /// caller, who keeps it locked throughout. An append at the bound cannot let the
+    /// connection go while it waits for the signer, so this is for stores whose signer runs
+    /// inline ([`SqliteAudit::with_inline_signer`]): with the signer's thread, such a wait runs
+    /// out.
+    #[cfg(test)]
     pub(super) fn append_locked_with(
         &self,
         conn: &mut Connection,
@@ -756,126 +835,206 @@ impl Inner {
         sync: bool,
         slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
-        chain_engine::append_batch(records, slack, |records, slack| {
-            self.commit(conn, records, sync, slack)
-        })
+        let conn = std::cell::RefCell::new(conn);
+        let deadline = std::cell::Cell::new(None);
+        self.observe_head(&conn.borrow());
+        chain_engine::append_batch(
+            records,
+            slack,
+            |records, slack| self.commit(&mut conn.borrow_mut(), records, sync, slack),
+            || {
+                let by = self.wait_deadline(&deadline);
+                if self.inline_signer {
+                    let mut c = conn.borrow_mut();
+                    return self
+                        .sign_pass(super::signer::Conn::Held(&mut c), Some(by))
+                        .map_err(|e| e.to_audit());
+                }
+                self.signer
+                    .request_and_wait(by, None, self.signer_backend())
+            },
+        )
     }
 
-    /// One transaction: read the head, chain and insert every record, sign the checkpoints
-    /// that fall in the batch, commit. On failure nothing is written and the records come back.
-    /// A batch that writes a signed checkpoint commits with `synchronous=FULL` (SR-50), and so
-    /// does every batch with `sync` (it holds a record appended with
-    /// [`append_synced`](AuditSink::append_synced)).
+    /// Commit `records` in order, as one transaction when possible, holding the connection's
+    /// lock `conn` but for the waits at the bound. One result per record, `slack[i]` saying
+    /// whether `records[i]` was appended with [`SqliteAudit::append_with_slack`]. The batch
+    /// uses the slack only when every record in it may; a batch that fails is retried one
+    /// record at a time ([`chain_engine::append_batch`]).
+    ///
+    /// When the log is at its bound, the lock is let go while the batch waits for the signer
+    /// (one [`SIGNING_BUDGET`] for the whole batch) and taken again after: a revocation, a
+    /// lease store write on the same file, or the signer itself is never held up by an append
+    /// waiting for a signature.
+    pub(super) fn append_guarded(
+        &self,
+        conn: std::sync::MutexGuard<'_, Connection>,
+        records: Vec<DecisionRecord>,
+        sync: bool,
+        slack: &[bool],
+    ) -> Vec<Result<AuditEntry, AuditError>> {
+        self.observe_head(&conn);
+        let held = std::cell::RefCell::new(Some(conn));
+        let deadline = std::cell::Cell::new(None);
+        chain_engine::append_batch(
+            records,
+            slack,
+            |records, slack| match held.borrow_mut().as_mut() {
+                Some(conn) => self.commit(conn, records, sync, slack),
+                None => Err((AuditError::Poisoned, records)),
+            },
+            || {
+                // One deadline for the whole batch. A record tried again after each wait
+                // ends once it has passed: `request_and_wait` then asks for a pass that has
+                // not begun (it cannot have, under the flags' lock) and returns the signer's
+                // timeout at once. Inline (tests), a pass that answered has signed what the
+                // bound needs, so the record fits the next time.
+                let by = self.wait_deadline(&deadline);
+                #[cfg(test)]
+                if self.inline_signer {
+                    let mut held = held.borrow_mut();
+                    let Some(conn) = held.as_mut() else {
+                        return Err(AuditError::Poisoned);
+                    };
+                    return self
+                        .sign_pass(super::signer::Conn::Held(conn), Some(by))
+                        .map_err(|e| e.to_audit());
+                }
+                // Let the connection go while waiting; take it again after, behind the signer.
+                drop(held.borrow_mut().take());
+                let waited = self
+                    .signer
+                    .request_and_wait(by, None, self.signer_backend());
+                self.signer.yield_to_signer();
+                *held.borrow_mut() = self.conn.lock().ok();
+                waited
+            },
+        )
+    }
+
+    /// The deadline of a batch's waits at the bound: one [`SIGNING_BUDGET`] from its first.
+    fn wait_deadline(
+        &self,
+        deadline: &std::cell::Cell<Option<std::time::Instant>>,
+    ) -> std::time::Instant {
+        let by = deadline
+            .get()
+            .unwrap_or_else(|| std::time::Instant::now() + SIGNING_BUDGET);
+        deadline.set(Some(by));
+        by
+    }
+
+    /// Before the first append: the head the signer counts a missed boundary from.
+    pub(super) fn observe_head(&self, conn: &Connection) {
+        if self.checkpointing.is_some() && !self.signer.observed() {
+            self.signer
+                .observe_if_unset(|| head_link(conn).ok().map(|(seq, _)| seq));
+        }
+    }
+
+    /// One transaction ([`commit_tx`](Self::commit_tx)), at `synchronous=FULL` when `sync`
+    /// asks for it on a relaxed connection (a record appended with
+    /// [`append_synced`](AuditSink::append_synced)). A batch that crosses a checkpoint
+    /// boundary commits at the store's own level: its checkpoint is signed afterwards and
+    /// committed at `FULL` by the signer, which syncs these entries with it (SR-50).
     fn commit(
         &self,
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
         sync: bool,
         slack: bool,
-    ) -> Result<Vec<AuditEntry>, (AuditError, Vec<DecisionRecord>)> {
-        // Without `relaxed_sync` every commit is synced already, or there is no file to sync.
-        let records = if sync && self.relaxed_sync.is_some() {
-            records
-        } else {
-            match self.commit_tx(conn, records, false, slack) {
-                Ok(entries) => return Ok(entries),
-                Err(CommitFailure::Error(e, records)) => return Err((e, records)),
-                Err(CommitFailure::NeedsSync(records)) => records,
-            }
+    ) -> chain_engine::Committed {
+        let Some(level) = self.relaxed_sync.filter(|_| sync) else {
+            return self.commit_tx(conn, records, slack);
         };
-        // Only reached when `relaxed_sync` is set.
-        let level = self.relaxed_sync.unwrap_or(SYNC_NORMAL);
         if let Err(e) = conn.pragma_update(None, "synchronous", SYNC_FULL) {
             return Err((e.into(), records));
         }
-        let out = self.commit_tx(conn, records, true, slack);
+        let out = self.commit_tx(conn, records, slack);
         restore_sync(conn, level);
-        out.map_err(|f| match f {
-            CommitFailure::Error(e, records) => (e, records),
-            CommitFailure::NeedsSync(records) => (
-                AuditError::Storage("a synced commit asked for a sync".into()),
-                records,
-            ),
-        })
+        out
     }
 
     /// [`commit`](Self::commit)'s transaction: [`chain_engine::append_in`] on one
-    /// `IMMEDIATE` transaction under the write gate, then the commit. With `synced` false, a
-    /// batch that would write a signed checkpoint on a relaxed connection is rolled back
-    /// before anything is inserted and comes back as [`CommitFailure::NeedsSync`].
+    /// `IMMEDIATE` transaction under the write gate, then the commit. Signs nothing. The
+    /// records past the bound come back unwritten, with the entries.
     ///
-    /// The batch signs one checkpoint at most, within [`SIGNING_BUDGET`], or is kept without
-    /// it in the checkpoint slack (see [`chain_engine::append_in`] for the rules). After the
-    /// commit, with the gate released: the WAL checkpointer is told about the commit, and the
-    /// checkpoint hook sees the checkpoint the batch signed.
+    /// After the commit, with the gate released: the WAL checkpointer is told about the
+    /// commit, and when the commit owes a checkpoint the signer is woken (it does not wait).
     fn commit_tx(
         &self,
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
-        synced: bool,
         slack: bool,
-    ) -> Result<Vec<AuditEntry>, CommitFailure> {
+    ) -> chain_engine::Committed {
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             Ok(tx) => tx,
-            Err(e) => return Err(CommitFailure::Error(e.into(), records)),
+            Err(e) => return Err((e.into(), records)),
         };
-        // The signer is read when the batch signs, as the one in force then.
-        let signer;
-        let rule = match &self.checkpointing {
-            Some(c) => {
-                signer = || c.signer();
-                Some(chain_engine::CheckpointRule {
-                    every: c.every,
-                    signer: &signer,
-                })
-            }
-            None => None,
-        };
-        // A relaxed connection cannot sign in this transaction: `synchronous` cannot change
-        // inside a transaction, and a signed checkpoint commits at `FULL` (SR-50).
-        let can_sign = synced || self.relaxed_sync.is_none();
+        let every = self.checkpointing.as_ref().map(|c| c.every);
         let written = match chain_engine::append_in(
             &mut SqliteTx {
                 conn: &tx,
                 log: None,
             },
             records,
-            rule,
+            every,
             slack,
-            can_sign,
         ) {
-            Ok(appended) => {
-                #[cfg(test)]
-                self.probe_commit(&tx, format!("commit {}", appended.head));
-                match tx.commit() {
-                    Ok(()) => Ok(appended),
-                    Err(e) => Err(CommitFailure::Error(
-                        e.into(),
-                        appended.entries.into_iter().map(|e| e.record).collect(),
-                    )),
+            Ok(appended) if appended.entries.is_empty() => {
+                // Nothing written: nothing to commit.
+                drop(tx);
+                Ok(appended)
+            }
+            Ok(appended) => match self.check_commit(&tx, &appended) {
+                // A row this process committed was changed: latched, and this batch is not
+                // written (it rolls back).
+                Err(e) => {
+                    drop(tx);
+                    let mut back: Vec<DecisionRecord> =
+                        appended.entries.into_iter().map(|e| e.record).collect();
+                    back.extend(appended.rest);
+                    Err((e, back))
                 }
-            }
-            Err(chain_engine::AppendFailure::NeedsSync(records)) => {
-                // Nothing is written yet: roll back and let `commit` run the batch again at
-                // `FULL`.
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.probe_commit(&tx, format!("commit {}", appended.head));
+                    match tx.commit() {
+                        Ok(()) => Ok(appended),
+                        Err(e) => {
+                            let mut back: Vec<DecisionRecord> =
+                                appended.entries.into_iter().map(|e| e.record).collect();
+                            back.extend(appended.rest);
+                            Err((e.into(), back))
+                        }
+                    }
+                }
+            },
+            Err(failure) => {
                 drop(tx);
-                return Err(CommitFailure::NeedsSync(records));
-            }
-            Err(chain_engine::AppendFailure::Error(e, records)) => {
-                drop(tx);
-                Err(CommitFailure::Error(e, records))
+                Err(failure)
             }
         };
-        // Before the backstop and the hook: neither may run under the gate.
+        // Before the backstop and the signer: neither may run under the gate.
         drop(gate);
-        let chain_engine::Appended {
-            entries,
-            created,
-            head: seq,
-        } = written?;
+        let appended = written?;
+        if appended.entries.is_empty() {
+            return Ok((appended.entries, appended.rest));
+        }
+        let seq = appended.head;
+        let entries = &appended.entries;
         let n = entries.len() as u64;
+        if self.checkpointing.is_some() {
+            self.note_tail(seq.saturating_sub(appended.last));
+            if let Some(head) = entries.last() {
+                self.signer.hand_off(
+                    (head.seq, head.entry_hash.clone()),
+                    appended.boundary.clone(),
+                );
+            }
+        }
         let activity = &self.activity;
         activity.committed.fetch_add(n, Ordering::AcqRel);
         if let (Some(kick), Some(c), Some(first), true) = (
@@ -899,14 +1058,15 @@ impl Inner {
                 let _ = kick.try_send(WalMsg::Kick);
             }
         }
-        if let Some(hook) = self
-            .checkpointing
-            .as_ref()
-            .and_then(|c| c.on_created.as_ref())
-        {
-            created.iter().for_each(|cp| hook(cp));
+        if appended.owes {
+            #[cfg(test)]
+            if self.inline_signer {
+                let _ = self.sign_pass(super::signer::Conn::Held(conn), None);
+                return Ok((appended.entries, appended.rest));
+            }
+            self.signer.wake_first();
         }
-        Ok(entries)
+        Ok((appended.entries, appended.rest))
     }
 
     /// The writer's backstop (see [`WAL_WRITER_BACKSTOP_FRAMES`]): the WAL has outgrown
@@ -1019,8 +1179,22 @@ impl ChainTx for SqliteTx<'_> {
         insert_entry(self.conn, entry, record_json)
     }
 
-    fn insert_checkpoint(&mut self, cp: &Checkpoint) -> Result<(), AuditError> {
-        insert_checkpoint(self.conn, cp)
+    fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
+        checkpoint_at(self.conn, seq)
+    }
+
+    fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
+        insert_checkpoint_if_absent(self.conn, cp)
+    }
+}
+
+impl CheckpointTx for SqliteTx<'_> {
+    fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+        entry_at_seq(self.conn, seq)
+    }
+
+    fn newest_anchor(&mut self) -> Result<Option<super::retention::StoredAnchor>, AuditError> {
+        super::retention::newest_anchor(self.conn)
     }
 }
 
@@ -1083,6 +1257,14 @@ impl SqliteAudit {
             inner: Arc::new(Inner {
                 conn: Arc::new(Mutex::new(conn)),
                 checkpointing: None,
+                signer: super::signer::SignerState::default(),
+                unsigned_tail: AtomicU64::new(0),
+                #[cfg(test)]
+                max_tail: AtomicU64::new(0),
+                #[cfg(test)]
+                inline_signer: false,
+                #[cfg(test)]
+                fail_signer_spawn: false,
                 activity: Arc::new(Activity::default()),
                 relaxed_sync,
                 gate: WriteGate::for_file(file.as_deref()),
@@ -1094,6 +1276,8 @@ impl SqliteAudit {
                 probe: None,
                 #[cfg(test)]
                 take_gate: None,
+                #[cfg(test)]
+                store_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 prune_fail_at: AtomicU8::new(0),
                 #[cfg(any(test, feature = "testing"))]
@@ -1102,8 +1286,11 @@ impl SqliteAudit {
                 export_page_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 prune_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                prune_signed_hook: Mutex::new(None),
             }),
             writer: OnceLock::new(),
+            signer: OnceLock::new(),
             wal: None,
             reader,
             schema,
@@ -1314,6 +1501,10 @@ impl AuditLog for SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        c.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(signer.kid(), signer.public_key());
         let mut current = c
             .signer
             .write()
@@ -1336,48 +1527,45 @@ impl AuditLog for SqliteAudit {
     }
 
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError> {
-        let c = self
-            .inner
-            .checkpointing
-            .as_ref()
-            .ok_or(AuditError::NoCheckpointSigner)?;
-        let mut conn = self.inner.conn.lock()?;
-        let gate = self.inner.gate.hold();
-        // Synced like an append batch that writes a checkpoint (SR-50).
-        let (cp, created) = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let (seq, hash) = match head_in(&tx)? {
-                Some(h) => (h.seq, h.entry_hash),
-                // An empty table: genesis, or after a prune the anchor's prune record.
-                None => head_link(&tx)?,
-            };
-            if let Some(existing) = checkpoint_at(&tx, seq)? {
-                if existing.head_hash == hash {
-                    return Ok((existing, false));
-                }
-                // Never sign over a conflict: the log and an earlier checkpoint disagree.
-                return Err(AuditError::Corrupt {
-                    seq,
-                    detail: "a stored checkpoint disagrees with the log at its seq".into(),
-                });
-            }
-            let signer = c
-                .signer()
-                .within(std::time::Instant::now() + SIGNING_BUDGET);
-            let cp = Checkpoint::sign(&signer, seq, &hash, now)?;
-            insert_checkpoint(&tx, &cp)?;
-            #[cfg(test)]
-            self.inner.probe_commit(&tx, format!("checkpoint {seq}"));
-            tx.commit()?;
-            Ok::<_, AuditError>((cp, true))
-        })??;
-        drop(gate);
-        if created {
-            if let Some(hook) = &c.on_created {
-                hook(&cp);
-            }
+        if self.inner.checkpointing.is_none() {
+            return Err(AuditError::NoCheckpointSigner);
         }
-        Ok(cp)
+        // The head now, and its checkpoint if it has one already.
+        let head = {
+            let mut conn = self.inner.conn.lock()?;
+            let tx = conn.transaction()?;
+            let (seq, hash) = head_link(&tx)?;
+            match checkpoint_at(&tx, seq)? {
+                Some(existing) if existing.head_hash == hash => return Ok(existing),
+                // Never sign over a conflict: the log and an earlier checkpoint disagree.
+                Some(_) => {
+                    return Err(AuditError::Corrupt {
+                        seq,
+                        detail: "a stored checkpoint disagrees with the log at its seq".into(),
+                    })
+                }
+                None => seq,
+            }
+        };
+        // Asked of the signer, which signs the head it reads then (this one or a later one),
+        // with `now`; waited for within the signing budget, holding no lock.
+        let deadline = std::time::Instant::now() + SIGNING_BUDGET;
+        self.request_pass(deadline, Some(now))?;
+        let conn = self.inner.conn.lock()?;
+        let signed = conn
+            .prepare_cached(
+                "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq >= ?1 \
+                 ORDER BY seq LIMIT 1",
+            )?
+            .query_row([seq_to_i64(head)?], checkpoint_from_row)
+            .optional()?;
+        signed.ok_or_else(|| {
+            AuditError::Signer(attenuo_token::SignerError::new(
+                self.inner.signer_backend(),
+                attenuo_token::SignerErrorKind::Timeout,
+                "no checkpoint of the head was signed within the signing budget",
+            ))
+        })
     }
 
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
@@ -1395,6 +1583,10 @@ impl AuditLog for SqliteAudit {
             return Ok(None);
         }
         self.checkpoint_signed(now).map(Some)
+    }
+
+    fn settle_checkpoints(&self) -> Result<(), AuditError> {
+        SqliteAudit::settle_checkpoints(self)
     }
 
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
@@ -1711,8 +1903,10 @@ impl SqliteAudit {
     /// automatic ones off), plus whatever [`checkpoint_signed`](Self::checkpoint_signed) and
     /// [`checkpoint_if_new`](Self::checkpoint_if_new) are asked for.
     pub fn with_checkpointing(mut self, signer: attenuo_token::DetachedSigner, every: u64) -> Self {
+        let known = std::iter::once((signer.kid(), signer.public_key())).collect();
         self.inner_mut().checkpointing = Some(Checkpointing {
             signer: std::sync::RwLock::new(signer),
+            known: Mutex::new(known),
             every,
             on_created: None,
             on_anchor: None,
@@ -1859,6 +2053,88 @@ impl SqliteAudit {
             .collect())
     }
 
+    /// The checkpoint signer's state now: the unsigned tail and whether the signer is failing
+    /// (`audit_unsigned_tail` and `audit_checkpoint_signer_failing` in the server's metrics).
+    pub fn signer_stats(&self) -> SignerStats {
+        let v = self.inner.signer.view();
+        SignerStats {
+            unsigned_tail: self.inner.unsigned_tail.load(Ordering::Relaxed),
+            failing: v.failing,
+            failed_passes: v.failed_passes,
+            refused_rows: v.refused_rows,
+            latched_at: v.latched_at,
+            hook_panics: v.hook_panics,
+        }
+    }
+
+    /// Start the checkpoint signer's thread now, if it is not running yet: its first pass
+    /// signs whatever the store owes from before (a crash between an append's commit and its
+    /// checkpoint), with no append needed. The first append or checkpoint request starts it
+    /// otherwise. Call it after the builders. No effect without
+    /// [`with_checkpointing`](Self::with_checkpointing).
+    pub fn start_checkpoint_signer(&self) {
+        self.ensure_signer();
+    }
+
+    /// [`AuditLog::settle_checkpoints`]: ask the signer for every checkpoint the log owes now
+    /// and wait for its pass, at most [`SIGNING_BUDGET`]. For tests and tools that need the
+    /// checkpoints of what they just appended; the server never waits for them.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Signer`] when the signer gave no usable signature, or none within the
+    /// budget; [`AuditError::Corrupt`] when the log does not hold together where a checkpoint
+    /// is owed; [`AuditError::Storage`] when the signatures could not be stored. `Ok` without
+    /// [`with_checkpointing`](Self::with_checkpointing).
+    pub fn settle_checkpoints(&self) -> Result<(), AuditError> {
+        if self.inner.checkpointing.is_none() {
+            return Ok(());
+        }
+        self.request_pass(std::time::Instant::now() + SIGNING_BUDGET, None)
+    }
+
+    /// Start the signer's thread once, after noting the head it counts from (see
+    /// [`Inner::observe_head`]) under the connection's lock, so that its first pass and the
+    /// first append agree on it.
+    fn ensure_signer(&self) {
+        if self.inner.checkpointing.is_none() {
+            return;
+        }
+        #[cfg(test)]
+        if self.inner.inline_signer {
+            return;
+        }
+        self.signer.get_or_init(|| {
+            if let Ok(conn) = self.inner.conn.lock() {
+                self.inner.observe_head(&conn);
+            }
+            super::signer::SignerThread::start(Arc::clone(&self.inner))
+        });
+    }
+
+    /// Ask for a pass of the signer (with a checkpoint of the head at `head_request`, if set)
+    /// and wait for it until `deadline`.
+    pub(super) fn request_pass(
+        &self,
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        #[cfg(test)]
+        if self.inner.inline_signer {
+            if let Some(now) = head_request {
+                self.inner.signer.ask_head(now);
+            }
+            return self
+                .inner
+                .sign_pass(super::signer::Conn::Lock(&self.inner.conn), Some(deadline))
+                .map_err(|e| e.to_audit());
+        }
+        self.ensure_signer();
+        self.inner
+            .signer
+            .request_and_wait(deadline, head_request, self.inner.signer_backend())
+    }
+
     /// [`AuditSink::append`] and [`AuditSink::append_synced`].
     fn append_with(
         &self,
@@ -1866,16 +2142,32 @@ impl SqliteAudit {
         sync: bool,
         slack: bool,
     ) -> Result<AuditEntry, AuditError> {
+        self.ensure_signer();
+        // A record that may use the slack (an operator's revocation or reload) never queues
+        // behind the writer: a batch at the bound may be waiting there for the signer, with
+        // the connection let go. It takes the connection itself and commits at once (ADR-0037
+        // section 6). Such records are rare, so they lose nothing by skipping group commit.
+        if slack {
+            let conn = self.inner.conn.lock()?;
+            let mut out = self
+                .inner
+                .append_guarded(conn, vec![record], sync, &[slack]);
+            return out
+                .pop()
+                .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
+        }
         let activity = &self.inner.activity;
         // Nothing queued for the writer and the connection free: commit on this thread and
         // skip the hand-off. Anything else (a batch in progress, appends waiting, a reader
         // holding the lock) goes to the writer, so group commit works as before under load.
         if activity.pending.load(Ordering::Acquire) == 0 {
+            // Behind the checkpoint signer, when it wants the connection.
+            self.inner.signer.yield_to_signer();
             match self.inner.conn.try_lock() {
-                Ok(mut conn) => {
-                    let mut out =
-                        self.inner
-                            .append_locked_with(&mut conn, vec![record], sync, &[slack]);
+                Ok(conn) => {
+                    let mut out = self
+                        .inner
+                        .append_guarded(conn, vec![record], sync, &[slack]);
                     return out
                         .pop()
                         .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
@@ -2010,6 +2302,21 @@ impl SqliteAudit {
         *self.inner.prune_hook.lock().unwrap() = Some(Box::new(f));
     }
 
+    /// Tests: run `f` once, in the next prune, after it has signed and before its
+    /// transaction (to move the log, or take a guard away, between the two). The prune holds
+    /// the log's lock then: `f` writes through another store on the same file.
+    #[doc(hidden)]
+    pub fn on_next_prune_signed(&self, f: impl FnOnce() + Send + 'static) {
+        *self.inner.prune_signed_hook.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub(super) fn run_prune_signed_hook(&self) {
+        let hook = self.inner.prune_signed_hook.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
     pub(super) fn run_prune_hook(&self) {
         let hook = self.inner.prune_hook.lock().unwrap().take();
         if let Some(f) = hook {
@@ -2061,6 +2368,18 @@ impl SqliteAudit {
     /// checkpoint hook writes to as well.
     pub(super) fn with_probe(mut self, log: Arc<Mutex<Vec<String>>>) -> Self {
         self.inner_mut().probe = Some(log);
+        self
+    }
+
+    /// Run the signer's passes on the caller's thread (see [`Inner::inline_signer`]).
+    pub(super) fn with_inline_signer(mut self) -> Self {
+        self.inner_mut().inline_signer = true;
+        self
+    }
+
+    /// Make the signer's thread fail to spawn (see [`Inner::fail_signer_spawn`]).
+    pub(super) fn with_signer_spawn_failure(mut self) -> Self {
+        self.inner_mut().fail_signer_spawn = true;
         self
     }
 

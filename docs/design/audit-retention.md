@@ -86,14 +86,19 @@ Each fact below is what the design relies on. Line numbers are at 7493efb.
 
 Inside the server, on `POST /admin/audit/prune` with `{through, archive_sha256}`:
 
-1. **One short transaction** on the writer connection, under the write gate, `BEGIN IMMEDIATE`, committed with `synchronous=FULL` (as `checkpoint_signed` does):
-   1. Check the guards (section 4.3) again inside the transaction.
-   2. Sign a checkpoint at the current head H if there is none (the "before" checkpoint).
+Since the [ADR-0035 amendment](../decisions/0035-external-signer.md#amendment-sign-after-commit) (2026-11-30) no signature is made inside the transaction. The prune holds the store's connection (not a transaction, not the write gate) from step 0 to the commit, so the appends of the store wait for it, at most two signatures (`2 x SIGNING_BUDGET`); other writers on the file do not.
+
+0. **Read and sign, no transaction open.** In a read transaction, check the guards (section 4.3) and read the head H, the checkpoint at B, the previous anchor, and build the prune record at P = H + 1. Then, with no transaction open, sign a checkpoint at H if there is none (the "before" checkpoint, with the prune's time) and the anchor (it names P and P's entry hash), each within its own `SIGNING_BUDGET`. The anchor is checked against the prune record.
+1. **One short transaction** on the writer connection, under the write gate, `BEGIN IMMEDIATE`, committed with `synchronous=FULL`:
+   1. Check the guards again inside the transaction, against the store as it is now, and check that the boundary's hash and the previous anchor are the ones signed.
+   2. Check that the head is still H with the hash signed and that the key in force is the one that signed, then insert the "before" checkpoint (`INSERT OR IGNORE`, then the stored row is read back).
    3. Append the prune record at P = H + 1, through the same `insert_entry` as any append.
-   4. Sign the anchor (it names P and P's entry hash).
-   5. Sign a checkpoint at P (the "after" checkpoint).
+   4. Check that the anchor names P and the boundary's hash.
+   5. Nothing: the "after" checkpoint at P is the signer thread's, after the commit.
    6. Insert the anchor row with `state = 'deleting'`.
-2. After the commit, the `on_created` hook queues the two checkpoints and the anchor for the sink.
+
+   Any check that fails rolls the transaction back: nothing is written, and the request can be sent again (it signs again over the store as it is then).
+2. After the commit, the `on_created` hook queues the "before" checkpoint and the anchor for the sink. The prune then asks the signer thread for the "after" checkpoint at P and waits for it, at most `SIGNING_BUDGET`; it is queued for the sink when it is stored. If the signer cannot sign it then, the prune stands and the thread signs it on a later pass (the store owes it: its anchor names P and no checkpoint is at or past P).
 3. **Batched deletes**, each its own short `IMMEDIATE` transaction under the gate: `DELETE FROM audit WHERE seq IN (SELECT seq FROM audit WHERE seq <= B ORDER BY seq LIMIT n)` with `n = [audit.retention] batch_rows`, and once the rows are gone `DELETE FROM checkpoints WHERE seq < B` (the checkpoint at B stays; the anchor refers to it). The last batch sets the anchor's `state = 'done'`. The batches run on the maintenance ticker, so a server restart resumes them.
 
 From the commit in step 1 on, the log starts at B + 1 for every reader, whether or not the rows at or below B have been deleted yet: every read clamps its lower bound to the newest anchor's `through_seq + 1`, and `verify_snapshot` reads the anchor in the same read transaction as the head and the checkpoints. A prune therefore has two states only, before and after, however the deletes are interrupted.
@@ -125,7 +130,7 @@ The server picks or checks B against all of these, and refuses the prune otherwi
 
 **Who can prune.** Only the admin, through `POST /admin/audit/prune` behind `require_admin`, and only when the config sets `[audit.retention] prune = "manual"` (or `"auto"` in phase 2). The default `"off"` answers 409 `prune_disabled`. A stolen admin token alone cannot prune a server that was not configured to allow it; changing the config needs a restart, which the operator sees. There is no offline prune tool: the CLI does not open the database, and an offline tool would have to take the fence and duplicate the writer.
 
-**How a prune is recorded.** By four objects, all written in one transaction and, with `[audit.sink]`, all shipped: the "before" checkpoint at H, the prune record at P, the anchor, and the "after" checkpoint at P. The anchor is the only one an attacker without the key cannot make. The server log line and a metric (`audit_pruned_entries_total`) are added too.
+**How a prune is recorded.** By four objects, three written in one transaction and the "after" checkpoint right after it, and, with `[audit.sink]`, all shipped: the "before" checkpoint at H, the prune record at P, the anchor, and the "after" checkpoint at P. The anchor is the only one an attacker without the key cannot make. The server log line and a metric (`audit_pruned_entries_total`) are added too.
 
 **Legitimate prune or truncation.** What each attacker can do, and what the verifier sees:
 

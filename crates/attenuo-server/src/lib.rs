@@ -742,10 +742,12 @@ pub(crate) fn with_forwarded_headers(app: Router, state: &AppState) -> Router {
     }
 }
 
-/// Start the `[audit] checkpoint_interval_seconds` timer: every `period`, sign the head if
-/// entries were appended since the newest checkpoint. (The `checkpoint_every` count trigger
-/// runs inside the append itself.) Dropping the handle does not stop it; abort it to stop.
-/// [`run`] stops its own timer between ticks instead, so that no signing is cut off halfway.
+/// Start the `[audit] checkpoint_interval_seconds` timer: every `period`, ask the audit log's
+/// signer for a checkpoint of the head if entries were appended since the newest checkpoint,
+/// and wait for it at most `SIGNING_BUDGET`. (The `checkpoint_every` boundaries are signed by
+/// that signer after each commit that reaches one, ADR-0037 section 6.) Dropping the handle
+/// does not stop it; abort it to stop. [`run`] stops its own timer between ticks instead, so
+/// that no request is cut off halfway.
 pub fn spawn_checkpointer(
     state: Arc<AppState>,
     period: std::time::Duration,

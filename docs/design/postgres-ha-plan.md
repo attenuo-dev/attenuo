@@ -22,7 +22,7 @@ Columns:
 |---|---|---|---|---|
 | Audit chain | `audit` (`sqlite/schema.rs`), appended by `Inner::commit_tx` (`sqlite/log.rs`) | durable, gap-free | Two chains | One chain, `audit_head` row lock, epoch fence, chain and head triggers (PR 6) |
 | Signed checkpoints | `checkpoints`, signed inside the append | durable | Two sets | Signed after commit by the signer thread, inserted by seq (PR 4a for SQLite, PR 6) |
-| Prune anchors | `audit_anchors`, `prune_through` (`sqlite/retention.rs`) | durable | Two sets | Signed before the prune transaction, by the writer thread (PR 4a, PR 6) |
+| Prune anchors | `audit_anchors`, `prune_through` (`sqlite/retention.rs`) | durable | Two sets | Signed before the prune transaction, on the prune's own thread holding the store's connection (PR 4a, PR 6) |
 | Entry hash version, DPoP liveness marker | `audit_meta` (`sqlite/liveness.rs`) | durable | Each file its own fence | Same rows; marker writes fenced; the restart fence covers takeover (PR 6, PR 7) |
 | Leases, parents, revocation | `leases`, recursive revoke (`sqlite/leases.rs`) | durable | A revocation on one node is not seen on the other | Same rows, locks per section 2 (PR 5); pending record with each revocation (PR 6) |
 | Lease bindings, subjects and issuer, resources, `cnf` | `lease_bindings`, `lease_subjects`, `lease_resources`, `lease_cnf` | durable, write-once | Unknown on the other node | Same rows (PR 5) |
@@ -65,7 +65,7 @@ Columns:
 | Checkpoint sink queue | `sink.rs::CheckpointSink` | active | Each ships its own | New leader re-ships the newest undelivered checkpoint (PR 8); a `file` sink is refused with Postgres (PR 8) |
 | Notifier queue and expiry watch | `notify.rs` | active | Duplicates, missed expiries | New leader recovers open outbox rows and pending approvals (PR 7) |
 | Checkpoint timer, auto prune, lease maintenance | `lib.rs::spawn_checkpointer`, `auto_prune.rs`, `spawn_lease_maintenance` | active | Repeated or extra work | Leader only (PR 7); the timer asks the signer (PR 4a) |
-| Audit writer queue, write gate, WAL checkpointer, file fence | `sqlite/log.rs`, `connection.rs`, `wal.rs`, `fence.rs` | active | n/a | Writer queue per node, also runs prunes (PR 4a); the rest SQLite only |
+| Audit writer queue, write gate, WAL checkpointer, file fence | `sqlite/log.rs`, `connection.rs`, `wal.rs`, `fence.rs` | active | n/a | Writer queue per node; a prune holds the store's connection, so appends wait for it (PR 4a); the rest SQLite only |
 | Signer thread | none (signing is inside `commit_tx`) | active | n/a | New, level-triggered (PR 4a) |
 | Metrics | `metrics.rs` | active | Gauges duplicated | Leader and standbys labelled by role |
 
@@ -174,16 +174,16 @@ PR 1 --+--> PR 2 --+--> PR 4a --------------+
 Needs PR 2. Its own security review.
 
 - **Scope.**
-  1. The signer thread of ADR-0037 section 6: level-triggered, derives what is owed from the store, probes through the fail-fast window, checkpoints the head as soon as the signer answers.
+  1. The signer thread of ADR-0037 section 6: level-triggered, derives what is owed from the store, checkpoints the head as soon as the signer answers (within about 3 s with Vault: it tries every second, and its signatures go through the Vault client's 2 s fail-fast window like every other signature; it is not a separate probe). Appends yield the connection to it, so a healthy signer keeps the unsigned tail near `every`. It checks each entry before it signs it (hash, link, and what this process committed there).
   2. Insert with `INSERT OR IGNORE`, then read the stored row; synced (`synchronous=FULL`) before `on_created` and the sink.
   3. The append takes the prefix under the bound, waits up to `SIGNING_BUDGET` for the rest, then fails it; record-by-record retry kept for slack.
   4. `checkpoint_if_new` and `GET /admin/audit/checkpoint` ask the signer and wait.
-  5. Prune run by the writer thread: two signatures before the transaction, none inside.
+  5. Prune: two signatures before the transaction, none inside. As built (see the ADR-0035 amendment) the prune runs on its caller's thread holding the store's connection, not on the writer thread, so appends wait for it as long (at most `2 x SIGNING_BUDGET`).
   6. `cluster.promote` added to `SLACK_TOOLS` behind a check that its record says no digest differs (used from PR 7).
-- **Files.** `crates/attenuo-audit/src/{chain_engine.rs,checkpoint.rs,signer.rs (new)}`, `crates/attenuo-audit/src/sqlite/{log.rs,retention.rs}`, `crates/attenuo-server/src/{lib.rs,sink.rs,auto_prune.rs,routes/admin.rs}`, `docs/decisions/0035-external-signer.md` (amendment accepted), `docs/spec/threat-model.md`, `docs/design/server.md`, `docs/design/audit-retention.md`, `docs/guides/deploying.md`, `docs/reference/http-api.md`, `docs/reference/config.md`, `CHANGELOG.md`.
+- **Files.** `crates/attenuo-audit/src/{chain_engine.rs,checkpoint.rs}`, `crates/attenuo-audit/src/sqlite/{log.rs,retention.rs,signer.rs (new)}`, `crates/attenuo-server/src/{lib.rs,sink.rs,auto_prune.rs,routes/admin.rs}`, `docs/decisions/0035-external-signer.md` (amendment accepted), `docs/spec/threat-model.md`, `docs/design/server.md`, `docs/design/audit-retention.md`, `docs/guides/deploying.md`, `docs/reference/http-api.md`, `docs/reference/config.md`, `CHANGELOG.md`.
 - **CHANGELOG.** Rewrite the Unreleased entries that describe signing inside the append (`CHANGELOG.md` lines 13, 45 and 46) and add a **BREAKING** entry for the larger tamper bound (1,127 at `every = 1000`).
 - **Tests.** A slow signer never holds the write lock (a revocation during it commits at once). A down signer stops ordinary appends at `every + min(64, every)` and slack appends at `every + 2 x min(64, every)`. Boundary checkpoint bytes equal those signed inside a transaction. The signer checkpoints the head with no append after it comes back. A checkpoint insert that loses the race uses the stored row. A prune with a slow signer keeps appends waiting at most `2 x SIGNING_BUDGET`. A crash between commit and signature: the restart signs what is owed.
-- **Security focus.** The new tamper bound; SR-50 (a shipped checkpoint never names entries a power loss can take back); the slack rule for `cluster.promote`.
+- **Security focus.** The new tamper bound; SR-50 (a shipped checkpoint never names entries a power loss can take back); the slack rule for `cluster.promote`. At `every = 1` the ordinary bound is one unsigned entry, so each record waits for the signature of the one before it (one signature per append, slow with Vault).
 
 ### PR 4b. Outcome-unknown commits (SQLite behaviour change)
 

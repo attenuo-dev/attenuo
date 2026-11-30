@@ -66,8 +66,8 @@ impl DetachedSigner {
     /// to answer by `deadline` ([`crate::ExternalSigner::sign_by`]) and is not asked at all
     /// once it has passed, which fails the signature with
     /// [`crate::SignerErrorKind::Timeout`]. A file key signs at once and ignores it. The audit
-    /// log gives each write transaction one such budget, shared by every checkpoint and anchor
-    /// it signs, so that the transaction holds the database's write lock for a bounded time.
+    /// log gives each checkpoint and anchor signature one such budget, and asks none inside a
+    /// transaction, so that a slow signer holds no lock (ADR-0037 section 6).
     #[must_use]
     pub fn within(&self, deadline: Instant) -> Self {
         Self {
@@ -79,6 +79,12 @@ impl DetachedSigner {
     /// `kid` of the signing key, as it appears in the JWKS.
     pub fn kid(&self) -> String {
         self.key.public_key().kid()
+    }
+
+    /// The signing key's raw 32-byte Ed25519 public key (the `x` of its JWKS entry), to check
+    /// a signature with [`verify_detached`].
+    pub fn public_key(&self) -> Vec<u8> {
+        self.key.public_key().raw().to_vec()
     }
 
     /// Sign `payload` under `context`. Returns base64url (no padding).

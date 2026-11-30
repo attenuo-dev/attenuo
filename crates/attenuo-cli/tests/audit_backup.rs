@@ -115,6 +115,8 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     for i in 0..300 {
         state.audit.append(audit_common::record(i)).unwrap();
     }
+    // Checkpoints are signed after the commit: wait for the one at 300 before the copy.
+    state.audit.settle_checkpoints().unwrap();
 
     // A writer keeps appending while the copy is taken.
     let stop_writing = Arc::new(AtomicBool::new(false));

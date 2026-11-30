@@ -722,6 +722,9 @@ async fn a_stop_with_a_batch_in_flight_sends_it_again_and_leaves_no_gap() {
     assert_chain(&lines, 0);
     // The batch that was in flight came again, with the same lines.
     assert_eq!(&lines[..held.len()], &held[..]);
+    // The collector has the lines before the sink commits its cursor: wait for the commit.
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().lag_records == 0).await;
     let st = srv.status();
     assert_eq!(
         st.possible_duplicates_through, None,
@@ -1050,6 +1053,9 @@ async fn max_lag_lets_a_prune_drop_records_and_the_drop_is_counted_and_marked() 
     c.set(Mode::Accept);
     let head = srv.head();
     wait_for(|| c.lines().last().and_then(|l| l["seq"].as_u64()) >= Some(head)).await;
+    // The collector has the lines before the sink commits its cursor: wait for the commit.
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().lag_records == 0).await;
 
     let lines = c.lines();
     assert_eq!(lines[0]["seq"], 21, "nothing pruned is sent: {}", lines[0]);

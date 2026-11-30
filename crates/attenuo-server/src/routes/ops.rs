@@ -42,6 +42,12 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// either is. A degraded notifier never fails readiness: notifications are best effort. With
 /// `[leases.notify]` configured, `checks.lease_notifier` follows the same rule.
 ///
+/// When the audit checkpoint signer is latched (it found an audit row this server wrote
+/// changed on disk; see `audit_signer_latched`), `"degraded"` is true and
+/// `checks.audit_checkpoint_signer` is `"latched"`; the member is absent otherwise. It never
+/// fails readiness by itself: appends go on until the log reaches its bound of unsigned
+/// entries, and then `checks.audit_append` fails.
+///
 /// Right after a quick restart, while the DPoP restart fence refuses every proof made now
 /// (`crate::dpop`, "Restart fence"; at most about 21 seconds with the defaults), the answer is
 /// 503 with `checks.dpop_restart_fence` = `"fenced"`, so a rolling deploy sends no DPoP traffic
@@ -164,6 +170,17 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         let degraded = any || body["degraded"].as_bool().unwrap_or(false);
         body["degraded"] = json!(degraded);
         body["checks"]["audit_export"] = json!(if any { "degraded" } else { "ok" });
+    }
+    // A latched audit checkpoint signer (it found an audit row this server wrote changed on
+    // disk): degraded, never not ready, as a sink is. The member is absent otherwise. The
+    // signer logs the latch once; the probe says no more.
+    if state
+        .metrics
+        .checkpoint_signer_stats()
+        .is_some_and(|s| s.latched_at.is_some())
+    {
+        body["degraded"] = json!(true);
+        body["checks"]["audit_checkpoint_signer"] = json!("latched");
     }
     let code = if ready {
         StatusCode::OK

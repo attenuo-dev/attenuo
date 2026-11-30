@@ -27,7 +27,7 @@ use attenuo_core::{
 };
 use time::macros::datetime;
 
-fn record(i: i64) -> DecisionRecord {
+pub(super) fn record(i: i64) -> DecisionRecord {
     let at = datetime!(2026-10-23 12:00 UTC);
     let chain = DelegationChain::root(
         OriginatingUser {
@@ -54,13 +54,19 @@ fn record(i: i64) -> DecisionRecord {
     )
 }
 
-fn issuer() -> attenuo_token::Issuer {
+pub(super) fn issuer() -> attenuo_token::Issuer {
     attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
         issuer: "https://attenuo.test".into(),
         audience: "attenuo".into(),
         max_depth: 4,
         default_ttl: time::Duration::minutes(5),
     })
+}
+
+/// Wait for the signer's pass over what the log owes now (ADR-0037 section 6: checkpoints are
+/// signed after the commit, by the signer's thread).
+fn settle(log: &SqliteAudit) {
+    log.settle_checkpoints().unwrap();
 }
 
 fn synchronous(log: &SqliteAudit) -> i64 {
@@ -71,7 +77,13 @@ fn synchronous(log: &SqliteAudit) -> i64 {
 /// SR-50: at `durability = "normal"`, the commit that writes a signed checkpoint runs at
 /// `synchronous=FULL` (2), the hook sees the checkpoint only after that commit, and the
 /// connection is back at `NORMAL` (1) afterwards. Appends here run one at a time on the
-/// caller's thread, so the log's order is deterministic.
+/// caller's thread and each waits for the signer's pass, so the log's order is
+/// deterministic.
+///
+/// Before ADR-0037 the boundary entry and its checkpoint were one commit at `FULL`
+/// (`commit 3 synchronous=2`). Now the entry commits at the store's level and the signer's
+/// commit of the checkpoint (`checkpoint 3`) runs at `FULL`, which syncs the WAL with every
+/// frame before it, the entry's too; the hook comes after that commit, as before.
 #[test]
 fn checkpoint_commits_are_synced_before_the_hook_sr50() {
     let dir = tempfile::tempdir().unwrap();
@@ -85,6 +97,7 @@ fn checkpoint_commits_are_synced_before_the_hook_sr50() {
     assert_eq!(synchronous(&log), SYNC_NORMAL);
     for i in 0..4 {
         log.append(record(i)).unwrap();
+        settle(&log);
     }
     log.checkpoint_signed(datetime!(2026-10-23 13:00 UTC))
         .unwrap();
@@ -96,7 +109,8 @@ fn checkpoint_commits_are_synced_before_the_hook_sr50() {
         [
             "commit 1 synchronous=1",
             "commit 2 synchronous=1",
-            "commit 3 synchronous=2",
+            "commit 3 synchronous=1",
+            "checkpoint 3 synchronous=2",
             "hook 3",
             "commit 4 synchronous=1",
             "checkpoint 4 synchronous=2",
@@ -107,8 +121,10 @@ fn checkpoint_commits_are_synced_before_the_hook_sr50() {
     assert!(log.verify_chain().unwrap().ok);
 }
 
-/// SR-50, batched: a group commit that crosses a checkpoint is retried as a whole at
-/// `FULL`, and every record of it still gets its entry.
+/// SR-50, batched: a group commit that crosses a checkpoint commits once, at the store's
+/// level (before ADR-0037 it was retried as a whole at `FULL`), every record of it gets its
+/// entry, and the checkpoint the signer signs after it is committed at `FULL` before the hook
+/// sees it.
 #[test]
 fn a_batch_crossing_a_checkpoint_is_committed_synced_sr50() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,21 +135,24 @@ fn a_batch_crossing_a_checkpoint_is_committed_synced_sr50() {
         .with_checkpointing(issuer().detached_signer(), 4)
         .with_checkpoint_hook(move |cp| seen.lock().unwrap().push(format!("hook {}", cp.seq)))
         .with_probe(Arc::clone(&events));
-    let entries = {
-        let mut conn = log.inner.conn.lock().unwrap();
-        log.inner
-            .append_locked(&mut conn, (0..6).map(record).collect(), false)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>()
-    };
+    let entries = log
+        .inner
+        .append_batch((0..6).map(record).collect(), false)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
     assert_eq!(
         entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
         [1, 2, 3, 4, 5, 6]
     );
+    settle(&log);
     assert_eq!(
         *events.lock().unwrap(),
-        ["commit 6 synchronous=2", "hook 4"]
+        [
+            "commit 6 synchronous=1",
+            "checkpoint 4 synchronous=2",
+            "hook 4"
+        ]
     );
     assert_eq!(synchronous(&log), SYNC_NORMAL);
     assert_eq!(log.len().unwrap(), 6);
@@ -319,7 +338,8 @@ fn a_batch_with_a_synced_record_commits_at_full() {
     assert_eq!(synchronous(&log), SYNC_NORMAL);
 }
 
-/// A store opened at `full` (or in memory) needs no extra step.
+/// A store opened at `full` (or in memory) needs no extra step: one commit per append, and
+/// the signer's one commit of the checkpoint, at the store's own level.
 #[test]
 fn full_and_in_memory_stores_commit_checkpoints_once_sr50() {
     let dir = tempfile::tempdir().unwrap();
@@ -334,11 +354,15 @@ fn full_and_in_memory_stores_commit_checkpoints_once_sr50() {
         for i in 0..2 {
             log.append(record(i)).unwrap();
         }
+        settle(&log);
+        let level = synchronous(&log);
         assert_eq!(
-            events.lock().unwrap().len(),
-            2,
-            "{:?}",
-            events.lock().unwrap()
+            *events.lock().unwrap(),
+            [
+                format!("commit 1 synchronous={level}"),
+                format!("commit 2 synchronous={level}"),
+                format!("checkpoint 2 synchronous={level}"),
+            ]
         );
     }
 }
@@ -789,6 +813,7 @@ fn checkpoints_are_listed_newest_first_without_signing() {
         .with_checkpointing(issuer().detached_signer(), 3);
     for i in 0..10 {
         log.append(record(i)).unwrap();
+        settle(&log);
     }
     let count = || -> i64 {
         log.with_connection(|c| {
@@ -1474,7 +1499,9 @@ fn the_live_run_lookup_is_one_index_search_per_root_lease() {
 }
 
 /// The JWKS-shaped key set of `issuers`, as the server publishes it.
-fn checkpoint_keys(issuers: &[&attenuo_token::Issuer]) -> crate::checkpoint::CheckpointKeys {
+pub(super) fn checkpoint_keys(
+    issuers: &[&attenuo_token::Issuer],
+) -> crate::checkpoint::CheckpointKeys {
     use base64::Engine as _;
     let keys: Vec<serde_json::Value> = issuers
         .iter()
@@ -1507,6 +1534,7 @@ fn a_swapped_checkpoint_signer_signs_from_then_on() {
     for i in 0..2 {
         log.append(record(i)).unwrap();
     }
+    settle(&log);
     assert_eq!(log.checkpoint_signer_kid(), Some(old.key_id()));
     assert_eq!(
         log.set_checkpoint_signer(new.detached_signer()).unwrap(),
@@ -1516,6 +1544,7 @@ fn a_swapped_checkpoint_signer_signs_from_then_on() {
     for i in 2..4 {
         log.append(record(i)).unwrap();
     }
+    settle(&log);
     let kids: Vec<String> = log
         .checkpoints_between(0, 10)
         .unwrap()
@@ -1619,11 +1648,12 @@ impl attenuo_token::ExternalSigner for SwitchSigner {
     }
 }
 
-/// ADR-0035: with the key held by an external signer, an append whose batch reaches a
-/// checkpoint is refused whole while the signer gives no usable signature (it is down, or
-/// answers with another key's signature), so the unsigned tail never passes
-/// `checkpoint_every`. Appends before the boundary are written; once the signer is back the
-/// boundary entry is written and its checkpoint verifies.
+/// ADR-0035, as amended by ADR-0037: with the key held by an external signer that gives no
+/// usable signature (it is down, or answers with another key's signature), ordinary appends
+/// are written until the tail reaches `every + min(64, every)` entries past the newest
+/// checkpoint and refused after it, so the unsigned tail never passes that bound. Once the
+/// signer is back the next append waits for it at the bound, the head is checkpointed (the
+/// boundary was missed), the append is written, and the chain verifies.
 #[test]
 fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
     let switch = SwitchSigner::new();
@@ -1642,13 +1672,16 @@ fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
         .with_checkpointing(external.detached_signer(), 3);
     log.append(record(0)).unwrap();
     switch.set(SwitchMode::Down);
-    // Not at a boundary: written without a signature.
-    log.append(record(1)).unwrap();
+    // Every 3 and no checkpoint yet: the ordinary bound is 3 + 3 = 6, so seq 2 to 5 are
+    // written without a signature, past the boundary at 3.
+    for i in 1..5 {
+        log.append(record(i)).unwrap();
+    }
     for mode in [SwitchMode::Down, SwitchMode::OtherKey] {
         switch.set(mode);
         for _ in 0..2 {
-            assert!(matches!(log.append(record(2)), Err(AuditError::Signer(_))));
-            assert_eq!(log.len().unwrap(), 2);
+            assert!(matches!(log.append(record(5)), Err(AuditError::Signer(_))));
+            assert_eq!(log.len().unwrap(), 5);
         }
         assert!(matches!(
             log.checkpoint_signed(datetime!(2026-10-23 13:00 UTC)),
@@ -1657,10 +1690,11 @@ fn an_external_signer_that_fails_stops_the_log_at_the_checkpoint() {
     }
     assert!(log.last_checkpoint().unwrap().is_none());
     switch.set(SwitchMode::Good);
-    log.append(record(2)).unwrap();
+    log.append(record(5)).unwrap();
+    settle(&log);
     let cps = log.checkpoints_between(0, 10).unwrap();
-    assert_eq!(cps.len(), 1);
-    assert_eq!((cps[0].seq, cps[0].kid.clone()), (3, external.key_id()));
+    let seqs: Vec<(u64, String)> = cps.iter().map(|c| (c.seq, c.kid.clone())).collect();
+    assert_eq!(seqs, [(5, external.key_id()), (6, external.key_id())]);
     assert!(
         log.verify_chain_signed(&checkpoint_keys(&[&external]))
             .unwrap()
@@ -1693,7 +1727,12 @@ fn switched_issuer() -> (Arc<SwitchSigner>, attenuo_token::Issuer) {
 }
 
 /// A record of the server's own (`attenuo`), as `audit_admin` writes it, of `kind` and `tool`.
-fn own_record(i: i64, kind: RecordKind, tool: &str, decision: Decision) -> DecisionRecord {
+pub(super) fn own_record(
+    i: i64,
+    kind: RecordKind,
+    tool: &str,
+    decision: Decision,
+) -> DecisionRecord {
     let mut r = record(i);
     let call = ToolCall::new("attenuo", tool, serde_json::json!({ "i": i }));
     r.kind = kind;
@@ -1707,7 +1746,7 @@ fn own_record(i: i64, kind: RecordKind, tool: &str, decision: Decision) -> Decis
     r
 }
 
-fn revocation(i: i64) -> DecisionRecord {
+pub(super) fn revocation(i: i64) -> DecisionRecord {
     own_record(
         i,
         RecordKind::LeaseRevoke,
@@ -1716,13 +1755,22 @@ fn revocation(i: i64) -> DecisionRecord {
     )
 }
 
-/// Which checkpoint an append transaction owes: the last multiple of `every` it reaches, or
-/// the head when a checkpoint was missed before it; one at most.
+/// Which checkpoint the signer owes ([`crate::chain_engine::owed_in`]): the last multiple of
+/// `every` at or below the head when the signer had not seen the head reach it, or the head
+/// when it had (the boundary was missed: an outage, or a restart); one at most. Derived from
+/// the store alone, whatever was appended since the signer last looked.
+///
+/// Before ADR-0037 this was `checkpoint_owed(before the batch, head, newest checkpoint,
+/// every)`, a rule of the append's transaction; every case keeps its answer with `before`
+/// read as the head the signer last saw, except `(3, 3, 0, 1)`: the old rule owed nothing to
+/// a batch that appended nothing, while the store does owe a checkpoint there, and the
+/// signer, which is level-triggered, signs it.
 #[test]
 fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
-    use super::log::checkpoint_owed;
-    // (before, head, newest checkpoint, every) -> owed
-    for (before, head, last, every, owed) in [
+    use crate::chain_engine::memory::MemoryChain;
+    use crate::chain_engine::{append_in, owed_in, ChainTx};
+    // (observed, head, newest checkpoint, every) -> owed
+    for (observed, head, last, every, owed) in [
         (0, 1, 0, 0, None),
         (0, 1, 0, 3, None),
         (2, 3, 0, 3, Some(3)),
@@ -1736,54 +1784,85 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
         // A timer checkpoint between multiples covers the multiples before it...
         (150, 151, 150, 100, None),
         (199, 200, 150, 100, Some(200)),
-        // ...but not the next one: a boundary past it with no checkpoint is owed by every
-        // append after it, at the head.
+        // ...but not the next one: a boundary past it with no checkpoint is owed at every
+        // pass after it, at the head.
         (3, 4, 3, 4, Some(4)),
         (4, 5, 3, 4, Some(5)),
         (6, 7, 3, 4, Some(7)),
         (8, 9, 8, 4, None),
-        (3, 3, 0, 1, None),
+        // Nothing appended since the signer looked, and a checkpoint is owed: the head.
+        (3, 3, 0, 1, Some(3)),
+        // The signer never looked (a restart): a boundary at or below the head is missed.
+        (u64::MAX, 7, 0, 3, Some(7)),
     ] {
+        let mut chain = MemoryChain::default();
+        let records = (1..=i64::try_from(head).unwrap()).map(record).collect();
+        assert!(append_in(&mut chain, records, None, false).is_ok());
+        if last > 0 {
+            let hash = chain.entries[&last].0.entry_hash.clone();
+            assert!(chain
+                .insert_checkpoint_if_absent(&Checkpoint {
+                    seq: last,
+                    head_hash: hash,
+                    at: "2026-10-23T12:00:00Z".into(),
+                    kid: "k".into(),
+                    signature: String::new(),
+                })
+                .unwrap());
+        }
+        let observed = (observed != u64::MAX).then_some(observed);
+        let (h, targets) = owed_in(&mut chain, every, observed, None).unwrap();
+        assert_eq!(h, head);
+        assert!(targets.len() <= 1);
         assert_eq!(
-            checkpoint_owed(before, head, last, every),
+            targets.first().map(|t| t.seq),
             owed,
-            "{before} {head} {last} {every}"
+            "{observed:?} {head} {last} {every}"
         );
     }
 }
 
-/// M-1: a batch that reaches several boundaries signs only the last one: one signature per
-/// transaction. The chain verifies with those checkpoints alone.
+/// M-1, as amended by ADR-0037: a batch that reaches several boundaries owes only the last
+/// one, and the signer signs only that one. The bound is counted from the newest checkpoint,
+/// so after a timer checkpoint at 3 (every 4) one batch may run to seq 10, past the
+/// boundaries 4 and 8. The chain verifies with those checkpoints alone.
 #[test]
 fn a_batch_across_several_boundaries_signs_only_the_last() {
     let issuer = issuer();
     let log = SqliteAudit::open_in_memory()
         .unwrap()
-        .with_checkpointing(issuer.detached_signer(), 2);
-    let entries = {
-        let mut conn = log.inner.conn.lock().unwrap();
-        log.inner
-            .append_locked(&mut conn, (0..7).map(record).collect(), false)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>()
-    };
+        .with_checkpointing(issuer.detached_signer(), 4);
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    log.checkpoint_signed(datetime!(2026-10-23 13:00 UTC))
+        .unwrap();
+    let entries = log
+        .inner
+        .append_batch((3..10).map(record).collect(), false)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
     assert_eq!(entries.len(), 7);
+    settle(&log);
     let seqs: Vec<u64> = log
         .checkpoints_between(0, 100)
         .unwrap()
         .iter()
         .map(|c| c.seq)
         .collect();
-    assert_eq!(seqs, [6]);
-    log.append(record(7)).unwrap();
+    assert_eq!(seqs, [3, 8]);
+    for i in 10..12 {
+        log.append(record(i)).unwrap();
+    }
+    settle(&log);
     let seqs: Vec<u64> = log
         .checkpoints_between(0, 100)
         .unwrap()
         .iter()
         .map(|c| c.seq)
         .collect();
-    assert_eq!(seqs, [6, 8]);
+    assert_eq!(seqs, [3, 8, 12]);
     assert!(
         log.verify_chain_signed(&checkpoint_keys(&[&issuer]))
             .unwrap()
@@ -1791,16 +1870,19 @@ fn a_batch_across_several_boundaries_signs_only_the_last() {
     );
 }
 
-/// M-1: one signing budget per transaction. A prune signs up to three times in one
-/// transaction; with a signer that takes 1.5 s each, the third is not asked once the 2.5 s
-/// budget is spent, and the prune fails whole as a signer failure, well before the 4.5 s the
-/// three would take.
+/// M-1, as amended by ADR-0037: each signature has its own budget, and none is made inside
+/// a transaction. A prune signs twice before its transaction (the "before" checkpoint and the
+/// anchor); with a signer that takes 1.5 s each, both are within their budget, so the prune
+/// is made, in about 3 s, more than one budget and less than two. Before ADR-0037 the prune
+/// shared one 2.5 s budget among three signatures inside its transaction and failed here.
+/// Its "after" checkpoint is the signer's, signed after the commit.
 #[test]
-fn a_prune_shares_one_signing_budget() {
+fn a_prune_gives_each_signature_its_own_budget() {
     let (switch, _, log) = switched_log(4);
     for i in 0..5 {
         log.append(record(i)).unwrap();
     }
+    settle(&log);
     switch.set(SwitchMode::Slow(Duration::from_millis(1_500)));
     let limits = crate::sqlite::PruneLimits {
         min_age: time::Duration::days(90),
@@ -1808,35 +1890,39 @@ fn a_prune_shares_one_signing_budget() {
         now: datetime!(2027-06-01 00:00 UTC),
     };
     let started = std::time::Instant::now();
-    let out = log.prune_through(4, None, &limits, |args| {
-        let mut r = own_record(
-            99,
-            RecordKind::Admin,
-            crate::checkpoint::PRUNE_TOOL,
-            Decision::Allow,
-        );
-        r.arguments_digest = ToolCall::new("attenuo", crate::checkpoint::PRUNE_TOOL, args.clone())
-            .arguments_digest();
-        r
-    });
+    let out = log
+        .prune_through(4, None, &limits, |args| {
+            let mut r = own_record(
+                99,
+                RecordKind::Admin,
+                crate::checkpoint::PRUNE_TOOL,
+                Decision::Allow,
+            );
+            r.arguments_digest =
+                ToolCall::new("attenuo", crate::checkpoint::PRUNE_TOOL, args.clone())
+                    .arguments_digest();
+            r
+        })
+        .unwrap();
     let took = started.elapsed();
-    match out {
-        Err(AuditError::Signer(e)) => {
-            assert_eq!(e.kind, attenuo_token::SignerErrorKind::Timeout, "{e}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(took < Duration::from_millis(4_000), "{took:?}");
-    // Nothing was written: no prune record, no checkpoint of the head.
-    assert_eq!(log.len().unwrap(), 5);
-    assert_eq!(log.checkpoints_between(0, 100).unwrap().len(), 1);
-    assert_eq!(log.pruned_through().unwrap(), None);
+    assert!(!out.already);
+    assert_eq!(out.checkpoint_before.map(|c| c.seq), Some(5));
+    // Two signatures before the commit, the "after" checkpoint (a third) after it.
+    assert!(took >= Duration::from_millis(3_000), "{took:?}");
+    assert!(
+        took < super::log::SIGNING_BUDGET * 2 + Duration::from_millis(2_000),
+        "{took:?}"
+    );
+    settle(&log);
+    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 6);
+    assert_eq!(log.pruned_through().unwrap(), Some(4));
 }
 
-/// M-2: the checkpoint slack. At a boundary the signer cannot sign, only a revocation or keys
-/// reload appended with `append_with_slack` is written, and only `min(64, every)` of them;
-/// once the signer is back the next append checkpoints the head at once (not the next
-/// multiple), and the chain verifies across the gap.
+/// M-2: the checkpoint slack, as amended by ADR-0037. While the signer cannot sign, ordinary
+/// records are written up to `every + min(64, every)` entries past the newest checkpoint;
+/// past that only a revocation or keys reload appended with `append_with_slack` is written,
+/// and only `min(64, every)` of them. Once the signer is back the head is checkpointed at once
+/// (not the next multiple), and the chain verifies across the gap.
 #[test]
 fn the_checkpoint_slack_takes_only_admin_recovery_records_and_only_so_many() {
     let (switch, external, log) = switched_log(4);
@@ -1844,7 +1930,13 @@ fn the_checkpoint_slack_takes_only_admin_recovery_records_and_only_so_many() {
         log.append(record(i)).unwrap();
     }
     switch.set(SwitchMode::Down);
-    // Seq 4 is a boundary: an ordinary record fails, through either door.
+    // Every 4 and no checkpoint: ordinary records are written up to seq 7 (4 + 4 - 1), past
+    // the boundary at 4 that the signer cannot sign.
+    for i in 3..7 {
+        log.append(record(i)).unwrap();
+    }
+    assert!(log.last_checkpoint().unwrap().is_none());
+    // Seq 8 is the bound: an ordinary record fails, through either door.
     assert!(matches!(log.append(record(3)), Err(AuditError::Signer(_))));
     assert!(matches!(
         log.append_with_slack(record(3)),
@@ -1911,9 +2003,9 @@ fn the_checkpoint_slack_takes_only_admin_recovery_records_and_only_so_many() {
             Err(AuditError::Signer(_))
         ));
     }
-    assert_eq!(log.len().unwrap(), 3);
-    // A revocation and a keys reload are taken, up to min(64, 4) = 4 past the boundary:
-    // seq 4, 5, 6 and 7.
+    assert_eq!(log.len().unwrap(), 7);
+    // A revocation and a keys reload are taken, up to min(64, 4) = 4 past the bound: seq 8,
+    // 9, 10 and 11.
     log.append_with_slack(revocation(3)).unwrap();
     log.append_with_slack(own_record(
         4,
@@ -1925,47 +2017,58 @@ fn the_checkpoint_slack_takes_only_admin_recovery_records_and_only_so_many() {
     for i in 5..7 {
         log.append_with_slack(revocation(i)).unwrap();
     }
-    assert_eq!(log.len().unwrap(), 7);
+    assert_eq!(log.len().unwrap(), 11);
     assert!(matches!(
         log.append_with_slack(revocation(7)),
         Err(AuditError::Signer(_))
     ));
-    assert_eq!(log.len().unwrap(), 7);
+    assert_eq!(log.len().unwrap(), 11);
     assert!(log.last_checkpoint().unwrap().is_none());
-    // Recovery: the next append, an ordinary one at seq 8, signs the head.
+    // Recovery: the head, 11, is checkpointed as soon as the signer answers, and the
+    // ordinary append at seq 12 (a boundary) is written; its checkpoint follows.
     switch.set(SwitchMode::Good);
     log.append(record(8)).unwrap();
-    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 8);
-    // Again: 9, 10 and 11 need no signature; 12 is a boundary and the slack takes 12 and 13.
-    // On recovery seq 14, which is no multiple of 4, is checkpointed at once.
+    settle(&log);
+    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 12);
+    // Again: 13 to 19 are ordinary, past the boundary at 16; the slack takes 20 and 21. On
+    // recovery seq 21, which is no multiple of 4, is checkpointed at once.
     switch.set(SwitchMode::Down);
-    for i in 9..12 {
+    for i in 9..16 {
         log.append(record(i)).unwrap();
     }
-    log.append_with_slack(revocation(12)).unwrap();
-    log.append_with_slack(revocation(13)).unwrap();
+    assert!(matches!(log.append(record(16)), Err(AuditError::Signer(_))));
+    log.append_with_slack(revocation(16)).unwrap();
+    log.append_with_slack(revocation(17)).unwrap();
+    // A pass while the signer is down fails, and sees the head at 21.
+    assert!(matches!(
+        log.settle_checkpoints(),
+        Err(AuditError::Signer(_))
+    ));
     switch.set(SwitchMode::Good);
-    log.append(record(14)).unwrap();
+    settle(&log);
     let seqs: Vec<u64> = log
         .checkpoints_between(0, 100)
         .unwrap()
         .iter()
         .map(|c| c.seq)
         .collect();
-    assert_eq!(seqs, [8, 14]);
+    assert_eq!(seqs, [11, 12, 21]);
     let report = log
         .verify_chain_signed(&checkpoint_keys(&[&external]))
         .unwrap();
     assert!(report.ok, "{report:?}");
 }
 
-/// L-1 (third review): a checkpoint at the head made between boundaries (the timer's, at seq
-/// 3 with every 4) does not move the slack. The boundary at 4 is missed; from then on every
-/// ordinary append owes a checkpoint and fails while the signer is down, and the slack takes
-/// seq 4 to 7 (min(64, 4) records, counted from the missed boundary), not 4 to 10. Once the
-/// signer is back the next append signs, and the chain verifies.
+/// L-1 (third review), as amended by ADR-0037: the bound counts from the newest checkpoint,
+/// whatever made it. Before, a checkpoint at the head made between boundaries (the timer's,
+/// at seq 3 with every 4) did not move the slack, which counted from the missed boundary at 4
+/// (seq 4 to 7). Now the timer's checkpoint is the newest one, and the tail past it is what
+/// is unsigned: ordinary records are written up to seq 10 (3 + 4 + 4 - 1), past the missed
+/// boundaries at 4 and 8, and the slack takes seq 11 to 14. That is the same bound past a
+/// signed checkpoint as anywhere. Once the signer is back the head is checkpointed, and the
+/// chain verifies.
 #[test]
-fn a_timer_checkpoint_between_boundaries_does_not_move_the_slack() {
+fn a_timer_checkpoint_between_boundaries_moves_the_bound() {
     let (switch, external, log) = switched_log(4);
     for i in 0..3 {
         log.append(record(i)).unwrap();
@@ -1977,26 +2080,27 @@ fn a_timer_checkpoint_between_boundaries_does_not_move_the_slack() {
         3
     );
     switch.set(SwitchMode::Down);
-    assert!(matches!(log.append(record(3)), Err(AuditError::Signer(_))));
-    log.append_with_slack(revocation(3)).unwrap();
-    // Past the missed boundary an ordinary record still fails.
-    for i in 4..6 {
-        assert!(matches!(log.append(record(i)), Err(AuditError::Signer(_))));
+    for i in 3..10 {
+        log.append(record(i)).unwrap();
     }
-    for i in 4..7 {
+    assert!(matches!(log.append(record(10)), Err(AuditError::Signer(_))));
+    for i in 10..14 {
         log.append_with_slack(revocation(i)).unwrap();
     }
-    assert_eq!(log.len().unwrap(), 7);
+    assert_eq!(log.len().unwrap(), 14);
     assert!(matches!(
-        log.append_with_slack(revocation(7)),
+        log.append_with_slack(revocation(14)),
         Err(AuditError::Signer(_))
     ));
-    assert!(matches!(log.append(record(7)), Err(AuditError::Signer(_))));
-    assert_eq!(log.len().unwrap(), 7);
+    assert!(matches!(log.append(record(14)), Err(AuditError::Signer(_))));
+    assert_eq!(log.len().unwrap(), 14);
     assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 3);
     switch.set(SwitchMode::Good);
-    log.append(record(7)).unwrap();
-    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 8);
+    log.append(record(14)).unwrap();
+    settle(&log);
+    // The head, 14, when the signer answered; then 15 is written, with no boundary.
+    assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 14);
+    assert_eq!(log.len().unwrap(), 15);
     let report = log
         .verify_chain_signed(&checkpoint_keys(&[&external]))
         .unwrap();
@@ -2041,9 +2145,9 @@ fn a_checkpoint_of_the_head_is_signed_within_the_budget() {
     assert!(deadline <= std::time::Instant::now() + super::log::SIGNING_BUDGET);
 }
 
-/// SR-50 for a missed boundary: at `durability = "normal"`, the append that checkpoints the
-/// head after a gap (the slack took the boundary) commits at `synchronous=FULL`, as one at a
-/// boundary does.
+/// SR-50 for a missed boundary: at `durability = "normal"`, the checkpoint of the head that
+/// the signer makes after a gap (the boundary at 2 was missed while it was down) commits at
+/// `synchronous=FULL`, as one at a boundary does.
 #[test]
 fn a_checkpoint_of_the_head_after_a_gap_is_synced_sr50() {
     let dir = tempfile::tempdir().unwrap();
@@ -2055,59 +2159,60 @@ fn a_checkpoint_of_the_head_after_a_gap_is_synced_sr50() {
         .with_probe(Arc::clone(&events));
     log.append(record(0)).unwrap();
     switch.set(SwitchMode::Down);
-    log.append_with_slack(revocation(1)).unwrap();
+    log.append(record(1)).unwrap();
+    log.append(record(2)).unwrap();
+    assert!(log.settle_checkpoints().is_err());
     switch.set(SwitchMode::Good);
     events.lock().unwrap().clear();
-    log.append(record(2)).unwrap();
+    settle(&log);
     assert_eq!(log.last_checkpoint().unwrap().unwrap().seq, 3);
-    assert_eq!(*events.lock().unwrap(), ["commit 3 synchronous=2"]);
+    assert_eq!(*events.lock().unwrap(), ["checkpoint 3 synchronous=2"]);
     assert_eq!(synchronous(&log), SYNC_NORMAL);
 }
 
 /// M-2: in a batch, the slack is used only when every record in it may use it; a batch with
-/// one ordinary record is retried one record at a time, and only the revocations are written.
+/// one ordinary record at the bound is retried one record at a time, and only the
+/// revocations are written. Every 2: the ordinary bound is seq 3, the slack's seq 5.
 #[test]
 fn a_mixed_batch_at_a_boundary_writes_only_its_slack_records() {
     let (switch, _, log) = switched_log(2);
     log.append(record(0)).unwrap();
     switch.set(SwitchMode::Down);
-    let results = {
-        let mut conn = log.inner.conn.lock().unwrap();
-        log.inner.append_locked_with(
-            &mut conn,
-            vec![revocation(1), record(2), revocation(3)],
-            false,
-            &[true, false, true],
-        )
-    };
+    log.append(record(1)).unwrap();
+    log.append(record(2)).unwrap();
+    let results = log.inner.append_batch_with(
+        vec![revocation(3), record(4), revocation(5)],
+        false,
+        &[true, false, true],
+    );
     assert!(results[0].is_ok());
     assert!(matches!(results[1], Err(AuditError::Signer(_))));
     assert!(results[2].is_ok());
-    assert_eq!(log.len().unwrap(), 3);
+    assert_eq!(log.len().unwrap(), 5);
 }
 
 /// The slack follows the caller's flag too: an eligible record appended without it does not
 /// take the slack, even in a batch with records that do.
 #[test]
 fn a_record_appended_without_the_slack_flag_does_not_take_it() {
-    // Every 4: the batch runs seq 2..=4 and owes the checkpoint at 4, well inside the slack.
+    // Every 4: ordinary records are written up to seq 7; the batch runs from seq 8, in the
+    // slack.
     let (switch, _, log) = switched_log(4);
     log.append(record(0)).unwrap();
     switch.set(SwitchMode::Down);
-    let results = {
-        let mut conn = log.inner.conn.lock().unwrap();
-        log.inner.append_locked_with(
-            &mut conn,
-            vec![revocation(1), revocation(2), revocation(3)],
-            false,
-            &[true, true, false],
-        )
-    };
+    for i in 1..7 {
+        log.append(record(i)).unwrap();
+    }
+    let results = log.inner.append_batch_with(
+        vec![revocation(7), revocation(8), revocation(9)],
+        false,
+        &[true, true, false],
+    );
     assert!(results[0].is_ok());
     assert!(results[1].is_ok());
-    // The last one lands on the boundary and was not appended with the slack.
+    // The last one was not appended with the slack.
     assert!(matches!(results[2], Err(AuditError::Signer(_))));
-    assert_eq!(log.len().unwrap(), 3);
+    assert_eq!(log.len().unwrap(), 9);
 }
 
 /// The signing budget is well under the SQLite busy timeout a lease revocation waits for, and
@@ -2121,7 +2226,7 @@ fn the_signing_budget_and_the_slack_are_bounded() {
 }
 
 /// `audit backup` of a log with an external signer that went down: records written in the
-/// checkpoint slack past a missed boundary, a checkpoint of the head at a seq that is not a
+/// checkpoint slack past the ordinary bound, a checkpoint of the head at a seq that is not a
 /// multiple of `checkpoint_every` once the signer is back, and a timer checkpoint between
 /// multiples. The copy holds the same entries and checkpoints, and verifies against the key.
 #[test]
@@ -2136,19 +2241,23 @@ fn a_backup_keeps_slack_records_and_checkpoints_between_multiples() {
         log.append(record(i)).unwrap();
     }
     switch.set(SwitchMode::Down);
-    assert!(matches!(log.append(record(3)), Err(AuditError::Signer(_))));
-    for i in 3..6 {
+    for i in 3..7 {
+        log.append(record(i)).unwrap();
+    }
+    assert!(matches!(log.append(record(7)), Err(AuditError::Signer(_))));
+    for i in 7..10 {
         log.append_with_slack(revocation(i)).unwrap();
     }
-    assert_eq!(log.len().unwrap(), 6);
+    assert_eq!(log.len().unwrap(), 10);
     assert!(log.last_checkpoint().unwrap().is_none());
     switch.set(SwitchMode::Good);
-    log.append(record(6)).unwrap();
-    log.append(record(7)).unwrap();
-    log.append(record(8)).unwrap();
+    log.append(record(10)).unwrap();
+    log.append(record(11)).unwrap();
+    log.append(record(12)).unwrap();
     log.checkpoint_signed(datetime!(2026-11-30 12:00 UTC))
         .unwrap();
-    log.append(record(9)).unwrap();
+    log.append(record(13)).unwrap();
+    settle(&log);
 
     let source = log.checkpoints_between(0, 100).unwrap();
     assert!(

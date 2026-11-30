@@ -4,7 +4,8 @@
 //! coming back, and prunes, refused and made.
 //!
 //! The SQLite side goes through the store's own paths (the writer's batch commit, with its
-//! retry record by record and its synced re-run, and `prune_through`), so this checks the
+//! retry record by record and its wait at the bound, the signer's passes, run inline, and
+//! `prune_through`), so this checks the
 //! SQLite implementation of the transaction traits against the memory one. Signatures are
 //! Ed25519 under one fixed key, so equal rows mean equal bytes.
 //!
@@ -27,7 +28,6 @@ use time::OffsetDateTime;
 use super::log::SqliteAudit;
 use crate::audit_store::AuditRetention;
 use crate::chain_engine::memory::MemoryChain;
-use crate::chain_engine::CheckpointRule;
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -230,7 +230,8 @@ fn run_sqlite(every: u64, file: bool, ops: &[Op]) -> (Vec<String>, Rows) {
     } else {
         SqliteAudit::open_in_memory().unwrap()
     }
-    .with_checkpointing(issuer.detached_signer(), every);
+    .with_checkpointing(issuer.detached_signer(), every)
+    .with_inline_signer();
     let mut out = Vec::new();
     let mut next = 1u64;
     for (at, op) in ops.iter().enumerate() {
@@ -365,11 +366,7 @@ fn run_sqlite(every: u64, file: bool, ops: &[Op]) -> (Vec<String>, Rows) {
 /// The same ops through the engine over the store in memory.
 fn run_memory(every: u64, ops: &[Op]) -> (Vec<String>, Rows) {
     let (switch, issuer) = signer();
-    let current = || issuer.detached_signer();
-    let rule = CheckpointRule {
-        every,
-        signer: &current,
-    };
+    let signer = issuer.detached_signer();
     let mut chain = MemoryChain::default();
     let mut out = Vec::new();
     let mut next = 1u64;
@@ -384,12 +381,13 @@ fn run_memory(every: u64, ops: &[Op]) -> (Vec<String>, Rows) {
                         record(next, *k)
                     })
                     .collect();
-                let results = chain.append(records, &slack, Some(rule));
+                let results = chain.append(records, &slack, every, &signer);
                 out.extend(results.iter().map(answer));
             }
             Op::Signer(up) => *switch.up.lock().unwrap() = *up,
             Op::PruneAt { through, recent } => out.push(pruned(chain.prune(
-                &issuer.detached_signer(),
+                every,
+                &signer,
                 *through,
                 None,
                 &limits(*recent),
@@ -403,7 +401,8 @@ fn run_memory(every: u64, ops: &[Op]) -> (Vec<String>, Rows) {
                     seqs[n % seqs.len()]
                 };
                 out.push(pruned(chain.prune(
-                    &issuer.detached_signer(),
+                    every,
+                    &signer,
                     through,
                     digest.then(|| "ab".repeat(32)),
                     &limits(false),
@@ -443,10 +442,13 @@ proptest! {
     }
 }
 
-/// A fixed case of the property: the signer down at a boundary, a mixed batch split record
+/// A fixed case of the property: the signer down at a boundary, an ordinary prefix written
+/// up to the ordinary bound and the batch's slack record after it, a mixed batch split record
 /// by record with its revocation written in the slack, the slack spent, a record that may not
-/// use it refused, the signer back, and a prune made, finished, repeated and refused, with
-/// every answer as expected and both stores alike.
+/// use it refused, the signer back (the batch at the bound waits for it and is written), and
+/// a prune made, finished, repeated and refused, with every answer as expected and both
+/// stores alike. With `every` 3 and the newest checkpoint at 3, an ordinary record is written
+/// up to seq 8 (3 + 3 + 3 - 1) and a slack record up to seq 11.
 #[test]
 fn a_fixed_run_agrees_on_both_stores() {
     use Kind::{Ordinary as O, Reload as L, Revocation as R};
@@ -455,6 +457,7 @@ fn a_fixed_run_agrees_on_both_stores() {
         append(vec![(O, false), (O, false), (O, false)], false),
         append(vec![(O, false), (O, false)], false),
         Op::Signer(false),
+        append(vec![(O, false), (O, false), (O, false), (R, true)], false),
         append(vec![(O, false), (R, true)], false),
         append(vec![(R, true), (R, true)], false),
         append(vec![(R, true)], false),
@@ -484,39 +487,46 @@ fn a_fixed_run_agrees_on_both_stores() {
             "ok 3",
             "ok 4",
             "ok 5",
-            // The batch owes the checkpoint at 6: its ordinary record is refused, and the
-            // revocation is written in the slack (up to seq 3 + 3 + 3 - 1 = 8).
-            refused,
+            // The checkpoint at 6 is owed and not signed: the ordinary records are written up
+            // to the ordinary bound, and the revocation after them in the slack.
             "ok 6",
             "ok 7",
             "ok 8",
-            // The slack is spent, and a widening reload may not use it.
-            refused,
-            refused,
-            // The signer is back: the next record checkpoints the head.
             "ok 9",
+            // At the bound: the ordinary record is refused, the revocation written.
+            refused,
+            "ok 10",
+            // The slack ends at 11.
+            "ok 11",
+            refused,
+            refused,
+            // A widening reload may not use the slack.
+            refused,
+            // The signer is back: the batch at the bound waits for it, the head is
+            // checkpointed, and the record is written.
+            "ok 12",
             "ok PruneOutcome",
             "ok PruneOutcome",
             "err prune",
         ]
     );
     assert!(
-        sqlite_out[12].contains("already: false"),
+        sqlite_out[16].contains("already: false"),
         "{}",
-        sqlite_out[12]
+        sqlite_out[16]
     );
     assert!(
-        sqlite_out[13].contains("already: true"),
+        sqlite_out[17].contains("already: true"),
         "{}",
-        sqlite_out[13]
+        sqlite_out[17]
     );
     assert!(
-        sqlite_out[14].contains("audit_pruned"),
+        sqlite_out[18].contains("audit_pruned"),
         "{}",
-        sqlite_out[14]
+        sqlite_out[18]
     );
     let seqs: Vec<u64> = sqlite_rows.checkpoints.iter().map(|c| c.seq).collect();
-    assert_eq!(seqs, [3, 9, 10]);
+    assert_eq!(seqs, [3, 11, 12, 13]);
     assert_eq!(sqlite_out, memory_out);
     assert_eq!(sqlite_rows, memory_rows);
 }

@@ -109,6 +109,9 @@ fn log_of(issuer: &Issuer, every: u64, n: usize) -> SqliteAudit {
         .with_checkpointing(issuer.detached_signer(), every);
     for i in 0..n {
         log.append(record(i)).unwrap();
+        // Checkpoints are signed after the commit: wait for each one, so every boundary
+        // gets its own.
+        log.settle_checkpoints().unwrap();
     }
     log
 }
@@ -349,6 +352,7 @@ fn a_prune_through_b_verifies_from_its_anchor() {
     );
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     seen.lock().unwrap().clear();
     let out = prune(&log, 20, Some("ab12")).unwrap();
@@ -436,6 +440,7 @@ fn a_head_with_a_checkpoint_gets_no_second_one() {
     );
     for i in 0..30 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     seen.lock().unwrap().clear();
     let out = prune(&log, 20, None).unwrap();
@@ -445,7 +450,8 @@ fn a_head_with_a_checkpoint_gets_no_second_one() {
 
 /// The table emptied by hand after a prune: the next append continues from the anchor's prune
 /// record, so no seq is given twice; and from a stored checkpoint above it, when the log grew
-/// past the prune record before it was emptied.
+/// past the prune record before it was emptied. Rows this process wrote that no checkpoint
+/// covers, deleted with the table, are a change behind it: that append latches instead.
 #[test]
 fn head_link_on_an_empty_table_continues_from_the_anchor() {
     let issuer = issuer();
@@ -463,11 +469,32 @@ fn head_link_on_an_empty_table_continues_from_the_anchor() {
     for i in 0..15 {
         log.append(record(100 + i)).unwrap();
     }
-    let cp = log.last_checkpoint().unwrap().unwrap();
+    log.settle_checkpoints().unwrap();
+    // The head is signed, so every row deleted below is covered by a checkpoint.
+    let cp = log.checkpoint_signed(t0()).unwrap();
     assert!(cp.seq > out.anchor.anchor.prune_seq, "{cp:?}");
     exec(&log, "DELETE FROM audit;");
     let e = log.append(record(1)).unwrap();
     assert_eq!((e.seq, e.prev_hash), (cp.seq + 1, cp.head_hash));
+
+    // The same with the head unsigned: the rows past the newest checkpoint are gone from
+    // under the head this process wrote, and the append writes nothing.
+    let log = log_of(&issuer, 10, 30);
+    prune(&log, 20, None).unwrap();
+    finish(&log, 100);
+    let mut head = 0;
+    for i in 0..15 {
+        head = log.append(record(100 + i)).unwrap().seq;
+    }
+    log.settle_checkpoints().unwrap();
+    let cp = log.last_checkpoint().unwrap().unwrap();
+    assert!(cp.seq < head, "{cp:?}");
+    exec(&log, "DELETE FROM audit;");
+    let r = log.append(record(1));
+    assert!(
+        matches!(r, Err(AuditError::SignerLatched { seq }) if seq == head),
+        "{r:?}"
+    );
 }
 
 /// A repeated request answers with the stored anchor and `already: true`, and writes nothing;
@@ -504,6 +531,7 @@ fn every_guard_refuses_and_writes_nothing() {
     let leases = SqliteLeaseStore::open(&path).unwrap();
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let refuse = |through: u64, limits: &PruneLimits| {
         let before = snapshot(&log);
@@ -668,6 +696,7 @@ fn a_crash_at_each_step_of_the_transaction_leaves_the_old_log() {
         );
         for i in 0..35 {
             log.append(record(i)).unwrap();
+            log.settle_checkpoints().unwrap();
         }
         seen.lock().unwrap().clear();
         let before = snapshot(&log);
@@ -701,6 +730,7 @@ fn a_stop_between_delete_batches_resumes_after_reopen() {
             let log = file_log(&path, &issuer, 10);
             for i in 0..55 {
                 log.append(record(i)).unwrap();
+                log.settle_checkpoints().unwrap();
             }
             prune(&log, 40, Some("cd")).unwrap();
             for _ in 0..batches_before_stop {
@@ -920,6 +950,7 @@ fn concurrent_appends_during_a_prune_are_kept() {
     let log = Arc::new(file_log(&path, &issuer, 50));
     for i in 0..400 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let seqs: Arc<Mutex<Vec<u64>>> = Arc::default();
     let threads: Vec<_> = (0..4)
@@ -1190,6 +1221,7 @@ fn a_verify_that_overlaps_a_prune_walks_again() {
     let log = Arc::new(file_log(&path, &issuer, 10));
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let during = log.clone();
     log.on_next_verify_walk(move || {
@@ -2110,6 +2142,7 @@ fn an_export_refuses_a_prune_that_commits_while_it_is_written() {
     let log = file_log(&path, &issuer, 10);
     for i in 0..45 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     // A second handle on the same file, as another server process would be.
     let other = file_log(&path, &issuer, 10);

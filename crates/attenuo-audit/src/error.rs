@@ -155,10 +155,29 @@ pub enum AuditError {
         fs: &'static str,
     },
     /// The issuer key is held by an external signer (ADR-0035) and it gave no usable signature
-    /// for a checkpoint or an anchor. Nothing of the transaction that needed it is written: an
-    /// append whose batch reaches a checkpoint fails whole (fail closed).
+    /// for a checkpoint or an anchor, or none within the signing budget. Checkpoints are signed
+    /// after the entries commit, so an append fails with this only when the log is at its tail
+    /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
+    /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
+    /// record is not written (fail closed). A prune that cannot sign writes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
+    /// The audit row at `seq`, which this process committed, was found changed (or deleted
+    /// with no verified prune anchor over it) before a checkpoint this process stored covered
+    /// it: something wrote to the database file. The store is latched until the process
+    /// restarts: no checkpoint at or past that row is signed and no prune runs. The append
+    /// batch or prune that found it writes nothing, and every record of that batch fails with
+    /// this error. Later appends go on to the bound of unsigned entries, and one refused there
+    /// fails with this error too. A restart trusts the file as it is, so compare it with a
+    /// copy kept off the host and restore it first.
+    #[error(
+        "the audit row at seq {seq} is not the one this process committed there; no checkpoint \
+         or prune at or past it is made until the server restarts"
+    )]
+    SignerLatched {
+        /// The row found changed.
+        seq: u64,
+    },
 }
 
 /// The error a store's database gave ([`AuditError::Database`]): which database, and its own
