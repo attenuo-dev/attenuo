@@ -1,10 +1,12 @@
 //! A golden run of the append and prune paths: a fixed sequence of batches, checkpoint
 //! boundaries, signer failures, slack records and prunes on a file at `durability = "normal"`,
 //! with a deterministic key. The rows it leaves (entries, checkpoints, anchors), the answer of
-//! every step, every commit with its `synchronous` level, every hook call and every call of the
-//! signer (with the budget it was asked under) are compared with the values recorded on the
-//! code from before the chain engine (`chain_engine.rs`) was split out, so that the move is
-//! shown to change no byte and no step.
+//! every step, the `synchronous` level of the commit of every batch, checkpoint of the head
+//! and prune (a refused or repeated prune commits nothing; the steps that delete the pruned
+//! rows are not probed), every hook call and every call of the signer (with the budget it was
+//! asked under) are compared with the values recorded on the code from before the chain
+//! engine (`chain_engine.rs`) was split out, so that the move is shown to change no byte and
+//! no step. `golden_edge_tests.rs` covers the edges this run does not reach.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -436,6 +438,7 @@ const GOLDEN_EVENTS: &[&str] = &[
     "signer down: err checkpoint not signed: golden signer: the backend is unavailable: switched off",
     "sign d81816178c439f8e budget 13 good",
     "sign e5698c30a5d78f09 budget 13 good",
+    "prune 4 synchronous=2",
     "hook anchor 4 prune 19",
     "hook checkpoint 19 at 2026-10-24T00:00:00Z",
     "first prune: anchor 4 prune 19 before Some(18) after Some(19) already false",
@@ -452,6 +455,7 @@ const GOLDEN_EVENTS: &[&str] = &[
     "sign 0c39ec681a0b90bb budget 15 good",
     "sign c627008f85c84982 budget 15 good",
     "sign 496cdafbb07fbfa0 budget 15 good",
+    "prune 12 synchronous=2",
     "hook checkpoint 21 at 2026-10-24T00:00:00Z",
     "hook anchor 12 prune 22",
     "hook checkpoint 22 at 2026-10-24T00:00:00Z",

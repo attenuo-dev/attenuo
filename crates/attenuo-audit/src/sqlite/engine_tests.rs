@@ -7,6 +7,12 @@
 //! retry record by record and its synced re-run, and `prune_through`), so this checks the
 //! SQLite implementation of the transaction traits against the memory one. Signatures are
 //! Ed25519 under one fixed key, so equal rows mean equal bytes.
+//!
+//! Both sides run the same engine, so this shows that the two adapters agree, not that the
+//! engine's rules are right: a change to a rule (a guard, the slack, the order of the steps)
+//! changes both sides alike and passes here. The golden runs (`golden_tests.rs` and
+//! `golden_edge_tests.rs`) pin the rules against values recorded on the code from before the
+//! engine was split out.
 
 use std::sync::{Arc, Mutex};
 

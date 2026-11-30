@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditSink, Durability, SqliteAudit, SqliteLeaseStore, DEFAULT_WAL_CHECKPOINT_INTERVAL,
-    WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
+    AuditLog, AuditSink, Durability, SqliteAudit, SqliteLeaseStore,
+    DEFAULT_WAL_CHECKPOINT_INTERVAL, WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
 use common::{record, wait_for};
 use rusqlite::{Connection, OpenFlags};
@@ -285,6 +285,29 @@ fn in_memory_stores_and_a_zero_interval_are_left_alone() {
     );
     off.append(record(0)).unwrap();
     assert!(off.checkpoint_wal().unwrap().unwrap().complete());
+}
+
+/// The shutdown log line prints the `flush_storage` report with `?`: the same text as the
+/// `WalCheckpoint` it printed before the report was made backend-neutral.
+#[test]
+fn the_storage_flush_report_reads_as_the_wal_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = SqliteAudit::open(dir.path().join("audit.db")).unwrap();
+    audit.append(record(0)).unwrap();
+    // Empty the WAL, so that the two calls below find the same state.
+    assert!(audit.checkpoint_wal().unwrap().unwrap().complete());
+    let wal = audit.checkpoint_wal().unwrap().unwrap();
+    let flush = audit.flush_storage().unwrap().unwrap();
+    assert_eq!(format!("{flush:?}"), format!("{wal:?}"));
+    assert_eq!(
+        format!("{flush:?}"),
+        "WalCheckpoint { busy: false, wal_frames: 0, checkpointed_frames: 0 }"
+    );
+    assert_eq!(flush.complete(), wal.complete());
+    assert_eq!(flush.report(), format!("{wal:?}"));
+
+    let memory = SqliteAudit::open_in_memory().unwrap();
+    assert!(memory.flush_storage().unwrap().is_none());
 }
 
 /// Latency summary of a set of appends: (p50, p99, max).

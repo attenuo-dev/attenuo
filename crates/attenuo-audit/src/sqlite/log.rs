@@ -948,7 +948,7 @@ impl Inner {
 
     /// Tests: note `what` and the `synchronous` level `conn` runs at.
     #[cfg(test)]
-    fn probe_commit(&self, conn: &Connection, what: String) {
+    pub(super) fn probe_commit(&self, conn: &Connection, what: String) {
         if let Some(log) = &self.probe {
             let level: i64 = conn
                 .query_row("PRAGMA synchronous", [], |r| r.get(0))

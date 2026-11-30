@@ -32,6 +32,8 @@ mod export_cursor;
 mod fence;
 pub mod filesystem;
 #[cfg(test)]
+mod golden_edge_tests;
+#[cfg(test)]
 mod golden_tests;
 mod leases;
 mod liveness;

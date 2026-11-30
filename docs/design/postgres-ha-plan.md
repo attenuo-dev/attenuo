@@ -167,6 +167,7 @@ PR 1 --+--> PR 2 --+--> PR 4a --------------+
   13. Concurrency with two handles: two charges on one counter never pass the limit; two decides of one approval have one winner; two `create_approval` for one call make one; two `use_all_once` with one key record one; concurrent appends from both make one chain.
   14. Retention passes: leases, sessions, run state, user windows, each bounded and never deleting a live row.
 - **Security focus.** Moved tests keep asserting the refusals, not only the happy paths.
+- **Left from PR 2.** The engine imports its prune types (`AnchorState`, `PruneExpect`, `PruneGuard`, `PruneLimits`, `PruneOutcome`, `StoredAnchor`) from `crate::sqlite`; move them to a neutral module. The `ApprovalStore::pending_approvals` default reads every pending approval before it truncates; bound that read, or require each backend to override it.
 
 ### PR 4a. Sign after commit (SQLite behaviour change)
 

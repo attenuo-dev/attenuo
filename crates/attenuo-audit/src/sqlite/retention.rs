@@ -890,6 +890,8 @@ impl SqliteAudit {
             )?;
             // A repeat only read: it rolls back.
             if pruned.wrote() {
+                #[cfg(test)]
+                self.inner.probe_commit(&tx, format!("prune {through}"));
                 tx.commit()?;
             }
             Ok::<_, AuditError>((pruned.outcome, pruned.created_before, pruned.created))
