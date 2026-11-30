@@ -17,7 +17,7 @@
 //!   `seq`) first, whole. An evicted result's label stays in the run's taint state, so eviction
 //!   can drop an argument match but never makes a run look untainted. The check costs the same
 //!   in a run of any size: the SQLite store keeps each run's row count in `run_span_counts`
-//!   (schema version 10, kept by triggers on `run_spans`), and both stores read the oldest
+//!   (schema version 10, written by each writer of `run_spans`), and both stores read the oldest
 //!   results only as far as the eviction goes (`evictions`). A lookup returns at most
 //!   [`MAX_SEQS_PER_PROBE`] results per fingerprint, lowest `seq` first, so one fingerprint
 //!   that many results share cannot make one call's lookup large; the server also bounds the

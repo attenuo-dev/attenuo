@@ -1607,6 +1607,23 @@ fn verify_lines(resp: &Value) -> Vec<String> {
             bad["reason"].as_str().unwrap_or("unknown")
         ));
     }
+    // A server from before span counts sends no such member.
+    let wrong = resp["span_count_mismatches"].as_array();
+    for m in wrong.into_iter().flatten().take(20) {
+        out.push(format!(
+            "span count of run {} WRONG: {} recorded, {} rows in its span index",
+            render::escape_controls(m["chain_id"].as_str().unwrap_or("-")),
+            m["recorded"],
+            m["counted"]
+        ));
+    }
+    match wrong.map_or(0, Vec::len) {
+        0 => {}
+        n => out.push(format!(
+            "span counts: {n} runs differ from their span index (restart the server to recount \
+             them; --json lists all)"
+        )),
+    }
     out
 }
 
@@ -2369,6 +2386,33 @@ mod tests {
             lines[2],
             "checkpoint at seq 5 INVALID: signature does not verify"
         );
+    }
+
+    #[test]
+    fn verify_output_names_runs_whose_span_count_differs() {
+        let bad = json!({"entries": 4, "ok": false, "first_bad_seq": null, "checkpoints": 0,
+                         "last_signed_seq": null, "unsigned_tail": 4, "bad_checkpoints": [],
+                         "span_count_mismatches": [
+                             {"chain_id": "run-a", "counted": 7, "recorded": 9},
+                             {"chain_id": "run-b", "counted": 3, "recorded": 0}]});
+        let lines = verify_lines(&bad);
+        assert_eq!(
+            lines[2],
+            "span count of run run-a WRONG: 9 recorded, 7 rows in its span index"
+        );
+        assert_eq!(
+            lines[3],
+            "span count of run run-b WRONG: 0 recorded, 3 rows in its span index"
+        );
+        assert!(
+            lines[4].starts_with("span counts: 2 runs differ"),
+            "{lines:?}"
+        );
+        // An empty list, and a server that sends none, add nothing.
+        let ok = json!({"entries": 1, "ok": true, "first_bad_seq": null, "checkpoints": 0,
+                        "last_signed_seq": null, "unsigned_tail": 1, "bad_checkpoints": [],
+                        "span_count_mismatches": []});
+        assert_eq!(verify_lines(&ok).len(), 2);
     }
 
     #[test]

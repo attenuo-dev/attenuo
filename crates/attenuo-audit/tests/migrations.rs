@@ -525,7 +525,7 @@ const APPROVAL_COLUMNS: &str = "id, chain_id, lease, call_hash, server, tool, ar
 /// except `approvals`, which has version 1's shape and gets each approval's position as its
 /// rowid, `used_credentials` (version 3), `audit_anchors` (version 5), `lease_resources`
 /// (version 7), `lease_cnf` (version 8), `audit_export_cursors` (version 9) and
-/// `run_span_counts` with its triggers (version 10), which are left out,
+/// `run_span_counts` with its trigger (version 10), which are left out,
 /// and `lease_subjects`, without the `issuer` of version 4; every row of every other table;
 /// and `user_version` 1. No
 /// `sqlite_sequence`, as in a real version 1 file.
@@ -747,7 +747,7 @@ fn a_version_2_file_gains_the_replay_table() {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE used_credentials; DROP TABLE audit_anchors; \
-             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 2;",
+             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 2;",
         )
         .unwrap();
         without_subject_issuer(&conn);
@@ -833,7 +833,7 @@ fn a_version_3_file_gains_the_subject_issuer() {
         without_subject_issuer(&conn);
         without_approval_certificate(&conn);
         conn.execute_batch(
-            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update;",
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
@@ -927,7 +927,7 @@ fn a_version_4_file_gains_the_anchor_table() {
         // and the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -999,7 +999,7 @@ fn a_version_5_file_gains_the_approval_certificate() {
         let conn = Connection::open(&path).unwrap();
         without_approval_certificate(&conn);
         conn.execute_batch(
-            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update;",
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 5).unwrap();
@@ -1125,7 +1125,7 @@ fn a_version_6_file_gains_the_lease_resources() {
         // Version 6 is the current schema without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 6;",
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 6;",
         )
         .unwrap();
     }
@@ -1196,7 +1196,7 @@ fn a_version_7_file_gains_the_lease_cnf() {
         // Version 7 is the current schema without migration 8's table.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 7;",
+            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 7;",
         )
         .unwrap();
     }
@@ -1278,7 +1278,7 @@ fn a_version_8_file_gains_the_export_cursors() {
     }
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 8;")
+        conn.execute_batch("DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 8;")
             .unwrap();
     }
     assert!(!objects(&path).iter().any(|o| o == "audit_export_cursors"));
@@ -1311,8 +1311,9 @@ fn a_version_8_file_gains_the_export_cursors() {
 
 /// A version 9 file (log, checkpoints, leases, and the span index of two runs, one at the
 /// cap): every row is kept, the file gains `run_span_counts` filled with each run's row count
-/// and the triggers that keep it, the chain still verifies, and the run at the cap evicts at
-/// the same threshold as before the upgrade.
+/// and the trigger that refuses an update of an index row, the chain still verifies, the run at
+/// the cap evicts at the same threshold as before the upgrade, and the counts stay right after
+/// that write.
 #[test]
 fn a_version_9_file_gains_the_span_counts() {
     use attenuo_audit::MAX_SPANS_PER_RUN;
@@ -1339,11 +1340,10 @@ fn a_version_9_file_gains_the_span_counts() {
         store.add_spans(&id("r2"), 4, &fps("c", 3)).unwrap();
     }
     {
-        // Version 9 is the current schema without migration 10's table and triggers.
+        // Version 9 is the current schema without migration 10's table and trigger.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; \
-             DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
+            "DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
              PRAGMA user_version = 9;",
         )
         .unwrap();
@@ -1389,6 +1389,7 @@ fn a_version_9_file_gains_the_span_counts() {
     store.add_spans(&id("l1"), 7, &fps("d", 1)).unwrap();
     assert_eq!(seqs("l1"), [5, 7]);
     assert_eq!(seqs("r2"), [4]);
+    assert_eq!(store.span_count_mismatches().unwrap(), Vec::new());
 }
 
 /// A SHA-256 thumbprint built at run time: 43 base64url characters.

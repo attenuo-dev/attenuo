@@ -45,6 +45,14 @@ pub(crate) fn audit_backup(db: &Path, out: &Path, json: bool) -> Result<Outcome>
                     for p in &report.checkpoint_problems {
                         errln!("CHECKPOINT DOES NOT FIT: {}", render::escape_controls(p));
                     }
+                    for m in &report.span_count_problems {
+                        errln!(
+                            "SPAN COUNT DOES NOT FIT: run {} records {}, its span index holds {}",
+                            render::escape_controls(&m.chain_id),
+                            m.recorded,
+                            m.counted
+                        );
+                    }
                     errln!(
                         "The copy was kept as evidence; do not restore it as a good state. Run \
                          `attenuo audit verify` against the server."
@@ -100,6 +108,7 @@ fn report_json(r: &BackupReport) -> Value {
         "newest_checkpoint": r.newest_checkpoint.as_ref().map(|(seq, hash)| json!({"seq": seq, "head_hash": hash})),
         "chain": s.chain,
         "checkpoint_problems": r.checkpoint_problems,
+        "span_count_problems": r.span_count_problems,
         "removed_partials": r.removed_partials,
         "tables": s.tables.iter().map(|t| json!({"name": t.name, "rows": t.rows})).collect::<Vec<_>>(),
     })
@@ -152,6 +161,14 @@ fn report_lines(r: &BackupReport) -> Vec<String> {
                     .to_string()
             } else {
                 format!("{} DO NOT FIT", r.checkpoint_problems.len())
+            }
+        ),
+        format!(
+            "span counts:       {}",
+            if r.span_count_problems.is_empty() {
+                "every run's count fits its span index".to_string()
+            } else {
+                format!("{} runs DO NOT FIT", r.span_count_problems.len())
             }
         ),
         "next:              run `attenuo audit verify` against the server next to each backup: \

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use attenuo_audit::{
     AuditError, LeaseRegistry, LeaseStore, MemoryLeaseStore, RunState, SpanHit, SqliteLeaseStore,
-    StoreRetention, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
+    MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
@@ -464,9 +464,7 @@ fn the_limits_hold_on_a_file_whose_index_an_older_schema_wrote() {
     across_reopens(&dir.path().join("a.sqlite"), |path| {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
-            "DROP TRIGGER IF EXISTS run_spans_count_insert;
-             DROP TRIGGER IF EXISTS run_spans_count_delete;
-             DROP TRIGGER IF EXISTS run_spans_no_update;
+            "DROP TRIGGER IF EXISTS run_spans_no_update;
              DROP TABLE IF EXISTS run_span_counts;
              PRAGMA user_version = 9;",
         )
@@ -539,113 +537,5 @@ fn adding_a_result_costs_the_same_on_a_full_run_as_on_a_small_one() {
     assert!(
         half <= small + small / 10 && full <= 3 * small,
         "steps grow with the run: small {small}, half {half}, full {full}"
-    );
-}
-
-/// `(chain_id, spans)` rows, ordered by `chain_id`.
-type Counts = Vec<(String, i64)>;
-
-/// `(chain_id, spans)` of `run_span_counts`, and the same counted from `run_spans`.
-fn counts_and_rows(store: &SqliteLeaseStore) -> (Counts, Counts) {
-    let read = |sql: &str| {
-        store
-            .with_connection(|c| {
-                let mut stmt = c.prepare(sql)?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .unwrap()
-    };
-    (
-        read("SELECT chain_id, spans FROM run_span_counts ORDER BY chain_id"),
-        read("SELECT chain_id, COUNT(*) FROM run_spans GROUP BY chain_id ORDER BY chain_id"),
-    )
-}
-
-fn assert_counts_match(store: &SqliteLeaseStore, what: &str) {
-    let (counts, rows) = counts_and_rows(store);
-    assert_eq!(counts, rows, "{what}");
-}
-
-/// Every writer of `run_spans` keeps `run_span_counts` equal to it: adds with and without
-/// eviction, a seq added again, revocation, the registry's prune, and plain SQL; an update of
-/// an index row is refused, and a failed write leaves both as they were.
-#[test]
-fn sqlite_span_counts_follow_every_write() {
-    let store = SqliteLeaseStore::open_in_memory().unwrap();
-    let a = run(&store, "run-a");
-    let b = run(&store, "run-b");
-    let mut ma = Model::default();
-    let mut mb = Model::default();
-    add(&store, &mut ma, &a, 1, &texts("a1", MAX - 3));
-    add(&store, &mut mb, &b, 1, &texts("b1", 40));
-    assert_counts_match(&store, "two runs");
-    add(&store, &mut ma, &a, 2, &texts("a2", 5));
-    add(&store, &mut ma, &a, 2, &texts("a2b", 7));
-    add(&store, &mut mb, &b, 1, &texts("b1b", 4));
-    assert_counts_match(&store, "evicted and replaced");
-    assert_eq!(
-        counts_and_rows(&store).0,
-        vec![("run-a".to_string(), 7), ("run-b".to_string(), 4)]
-    );
-
-    // Plain SQL, as a restore or an operator's repair would write.
-    store
-        .with_connection(|c| {
-            c.execute_batch(
-                "INSERT INTO run_spans VALUES ('run-b', x'00', 9), ('run-c', x'01', 1);
-                 DELETE FROM run_spans WHERE chain_id = 'run-c';",
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert_counts_match(&store, "plain SQL");
-    let update = store.with_connection(|c| {
-        Ok(c.execute("UPDATE run_spans SET chain_id = 'run-a' WHERE seq = 9", [])?)
-    });
-    assert!(update.is_err(), "{update:?}");
-    assert_counts_match(&store, "a refused update");
-
-    store.revoke(&a, "test", t0()).unwrap();
-    assert_counts_match(&store, "revoked");
-    assert_eq!(counts_and_rows(&store).0, vec![("run-b".to_string(), 5)]);
-
-    // The registry's prune deletes the expired run with its index.
-    let after = t0() + Duration::hours(3);
-    while !store
-        .prune_leases(after, Duration::seconds(1), 100)
-        .unwrap()
-        .wrapped
-    {}
-    assert_counts_match(&store, "pruned");
-    assert!(counts_and_rows(&store).0.is_empty());
-}
-
-/// The plans of the two reads: the run's size by its primary key, and the oldest results in
-/// `seq` order from the `(chain_id, seq)` index with no sort or temporary table, so the rows
-/// come one result at a time and the read stops where the drop does.
-#[test]
-fn sqlite_reads_the_count_by_key_and_the_oldest_results_in_index_order() {
-    let store = SqliteLeaseStore::open_in_memory().unwrap();
-    let plan = |sql: &str| -> Vec<String> {
-        store
-            .with_connection(|c| {
-                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                let rows = stmt
-                    .query_map(["run"], |r| r.get::<_, String>(3))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .unwrap()
-    };
-    assert_eq!(
-        plan("SELECT spans FROM run_span_counts WHERE chain_id = ?1"),
-        ["SEARCH run_span_counts USING PRIMARY KEY (chain_id=?)"]
-    );
-    assert_eq!(
-        plan("SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq ORDER BY seq"),
-        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"]
     );
 }

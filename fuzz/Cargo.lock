@@ -142,6 +142,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "tracing",
 ]
 
 [[package]]

@@ -190,6 +190,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

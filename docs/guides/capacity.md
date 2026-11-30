@@ -6,7 +6,7 @@ The full results, the commands and the machine are in the dated note [2026-11-30
 
 ## The machine
 
-A shared 4 vCPU virtual machine (Intel Xeon @ 2.10 GHz), 15.7 GiB RAM, ext4 on a virtual disk, Linux 6.18. Other builds ran on it during every run (load average 1.7 to 8.9). The load generator, the server and the fake upstream shared the 4 cores. Commit `20fc1a95` of the operations branch, whose request path is the same as `main` after 0.2.1, for database growth, memory and backup; `main` at `11332b8b` with and without the span-count change for calls per second. Release builds.
+A shared 4 vCPU virtual machine (Intel Xeon @ 2.10 GHz), 15.7 GiB RAM, ext4 on a virtual disk, Linux 6.18. Other builds ran on it during every run (load average 1.7 to 8.9). The load generator, the server and the fake upstream shared the 4 cores. Commit `20fc1a95` of the operations branch, whose request path is the same as `main` after 0.2.1, for database growth, memory and backup; `main` at `eb5afdcb` with and without the span-count change for calls per second. Release builds with rustc 1.99.1, the pinned toolchain.
 
 ## Calls per second
 
@@ -14,20 +14,22 @@ A proxied `tools/call` that is allowed, closed loop (each client waits for its a
 
 | audit store | 1 client | 8 clients | 32 clients |
 |---|---|---|---|
-| `memory` (tests only) | 870 to 1,000 | about 2,000 | about 2,600 |
-| SQLite file, `durability = "normal"` | 770 to 780 | 1,050 to 1,100 | 890 to 1,190 |
+| `memory` (tests only) | 890 to 930 | 2,200 to 2,500 | 3,200 to 3,300 |
+| SQLite file, `durability = "normal"` | 570 to 740 | 1,200 to 1,250 | 970 to 1,020 |
 
-In 60 s at 8 clients on a SQLite file the server did 1,096 calls per second (p50 6.0 ms, p99 28 ms). The code before the change, run on the same machine in the same hour, gave 355 to 396 with the memory store and 243 to 292 with the file, at every number of clients, and 273 in the 60 s run; the 0.2.1 server gave the same as that. Token exchange (`POST /token/exchange`) did about 800 per second at 1 client and 1,700 to 1,900 at 8 with the memory store, and 630 to 860 with the file.
+In 60 s at 8 clients on a SQLite file the server did 1,261 calls per second (p50 5.1 ms, p99 29 ms, slowest call 350 ms). The code before the change, run on the same machine in the same hour, gave 355 to 400 with the memory store and 247 to 336 with the file, at every number of clients, and 250 in the 60 s run (slowest call 174 ms); the 0.2.1 server gave the same as that code. Token exchange (`POST /token/exchange`) did about 800 per second at 1 client and 1,700 to 1,900 at 8 with the memory store, and 630 to 860 with the file.
 
 **The span read limit is removed.** Before schema version 10, each tool result read all the result spans its run had stored (up to 20,000) to decide which to evict, under one lock of the lease store, so one busy run held the whole server to a few hundred calls per second (a stack sample showed it; 0.2.1 has the same code). Now the store keeps a count of each run's spans and reads one row; it reads the oldest results only when some must go. The limits and the eviction order are the same.
 
+**Large tool results.** A result's spans are still written one row each, so a large result still costs more than a small one. On a run at the cap, one result of 2,000 spans (the most one result keeps, a text result of about 9 KB) took about 4.9 ms to index in memory and 5.8 to 6.0 ms on a file at the median, against 5.8 to 5.9 ms and 7.1 to 7.2 ms before the change; one of 10 spans took under 0.1 ms, against about 1.3 ms. The bench's results are small, so its numbers above do not include that cost ([the note](../design/bench/2026-11-30-vm-span-counts.md#one-addspans-call-on-a-run-at-the-cap)).
+
 **The next limit.** With the SQLite file, throughput now stops growing after about 8 clients, while the memory store keeps growing to 32. At 8 and 32 clients the largest stages are the two that write to the file: the decision's audit append and the tool result's write. That points at the file's one writer, but it was read from the stage times, not isolated.
 
-Older measurements on a similar shared machine are not a like-for-like comparison: that code was five weeks older and had no run-span store, the cells were shorter, and the machine's load was different. Store by store, from the [dated note](../design/bench/2026-11-30-vm-capacity.md#comparison-with-october): the in-memory store gave 1,261 / 4,227 / 4,862 calls per second at 1 / 8 / 32 clients on 2026-10-23, against about 370 before the span-count change and 870 to 1,000 / 2,000 / 2,600 after it. For the SQLite file store, the runs of 2026-10-23 after that day's WAL work gave 962 to 1,252 at 1 client and 3,110 to 6,254 at 8 and 32, against 770 to 780 / 1,050 to 1,100 / 890 to 1,190 after the change. The file store is still below those October runs at 8 and 32 clients; these runs do not show why.
+Older measurements on a similar shared machine are not a like-for-like comparison: that code was five weeks older and had no run-span store, the cells were shorter, and the machine's load was different. Store by store, from the [dated note](../design/bench/2026-11-30-vm-capacity.md#comparison-with-october): the in-memory store gave 1,261 / 4,227 / 4,862 calls per second at 1 / 8 / 32 clients on 2026-10-23, against about 370 before the span-count change and 890 to 930 / 2,200 to 2,500 / 3,200 to 3,300 after it. For the SQLite file store, the runs of 2026-10-23 after that day's WAL work gave 962 to 1,252 at 1 client and 3,110 to 6,254 at 8 and 32, against 570 to 740 / 1,200 to 1,250 / 970 to 1,020 after the change. The file store is still below those October runs at 8 and 32 clients; these runs do not show why.
 
 What this means for you:
 
-- One server handled about 1,000 proxied calls per second on a SQLite file on this machine, with p50 latency of about 1.2 ms at one client and 6 ms at 8 (mostly the time waiting in line).
+- One server handled about 1,000 to 1,250 proxied calls per second on a SQLite file on this machine, with p50 latency of 1.3 to 1.5 ms at one client and about 5 ms at 8 (mostly the time waiting in line).
 - attenuo fails closed when it is overloaded: calls get slower, and an audit append that waits past its timeout (`[audit] append_timeout_seconds`, 10 s by default) is a deny with `audit_error`. Calls are not let through unchecked.
 - There is one server per database ([Kubernetes hardening](kubernetes-hardening.md#why-one-replica)). Scale up the machine, not out.
 

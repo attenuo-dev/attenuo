@@ -27,7 +27,8 @@
 //!    every row of every table). Check that every stored checkpoint and prune anchor fits
 //!    the entries without keys (seq at or below the head, `head_hash` equal to the entry
 //!    hash at that seq, the anchor rules after a prune); signatures are checked only by
-//!    `audit verify`, which has the keys.
+//!    `audit verify`, which has the keys. Check that every run's span count
+//!    (`run_span_counts`) equals the rows of its span index.
 //! 5. Flush the copy to disk, give it mode 0600 (it holds what the database holds), and put it
 //!    at `out` without replacing anything there.
 //!
@@ -38,6 +39,8 @@
 //! `docs/guides/backup-restore.md` for what was measured.
 
 use std::path::{Path, PathBuf};
+
+use super::span_counts::SpanCountMismatch;
 use std::time::Duration;
 
 use rusqlite::backup::{Backup, StepResult};
@@ -74,17 +77,23 @@ pub struct BackupReport {
     /// Stored checkpoints and anchors that do not fit the entries, checked without keys (see
     /// the module documentation). Empty when they all fit.
     pub checkpoint_problems: Vec<String>,
+    /// The runs whose span count (`run_span_counts`) differs from the rows of their span index
+    /// in the copy. Empty when they all agree. A server that opens the copy recounts them.
+    pub span_count_problems: Vec<SpanCountMismatch>,
     /// Partial files of earlier backups to the same name whose process had died, removed
     /// before this one started.
     pub removed_partials: Vec<PathBuf>,
 }
 
 impl BackupReport {
-    /// The copy's hash chain verifies and its checkpoints and anchors fit its entries. This
-    /// says nothing about the signatures: run `audit verify` for those.
+    /// The copy's hash chain verifies, its checkpoints and anchors fit its entries, and every
+    /// run's span count fits its span index. This says nothing about the signatures: run
+    /// `audit verify` for those.
     #[must_use]
     pub fn consistent(&self) -> bool {
-        self.state.chain.ok && self.checkpoint_problems.is_empty()
+        self.state.chain.ok
+            && self.checkpoint_problems.is_empty()
+            && self.span_count_problems.is_empty()
     }
 }
 
@@ -248,7 +257,7 @@ pub fn backup_with_timeout(
     let tmp = dir.join(format!(".{name}.partial-{}", std::process::id()));
     let result = copy_and_check(&src, &tmp);
     drop(src);
-    let (before, newest_checkpoint, checkpoint_problems) = match result {
+    let (before, newest_checkpoint, checkpoint_problems, span_count_problems) = match result {
         Ok(v) => v,
         Err(e) => {
             remove_partial(&tmp);
@@ -268,12 +277,18 @@ pub fn backup_with_timeout(
         newest_checkpoint,
         state: before,
         checkpoint_problems,
+        span_count_problems,
         removed_partials,
     })
 }
 
 /// Steps 3 and 4: the snapshot's record, the copy into `tmp` and the checks on it.
-type Checked = (CompactState, Option<(u64, String)>, Vec<String>);
+type Checked = (
+    CompactState,
+    Option<(u64, String)>,
+    Vec<String>,
+    Vec<SpanCountMismatch>,
+);
 
 fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> {
     create_private(tmp)?;
@@ -343,6 +358,7 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
         return Err(BackupError::Mismatch { mismatches });
     }
     let problems = checkpoint_problems(&dst)?;
+    let span_counts = super::span_counts::mismatches(&dst)?;
     let newest: Option<(i64, String)> = dst
         .query_row(
             "SELECT seq, head_hash FROM checkpoints ORDER BY seq DESC LIMIT 1",
@@ -359,6 +375,7 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
         before,
         newest.map(|(s, h)| (u64::try_from(s).unwrap_or(0), h)),
         problems,
+        span_counts,
     ))
 }
 

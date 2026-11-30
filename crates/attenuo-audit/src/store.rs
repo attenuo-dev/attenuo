@@ -41,7 +41,7 @@ use crate::lease::{
 };
 use crate::replay::ReplayStore;
 use crate::spans::SpanHit;
-use crate::sqlite::{NewNotice, OutboxNotice};
+use crate::sqlite::{NewNotice, OutboxNotice, SpanCountMismatch};
 use crate::window::WindowPrune;
 #[cfg(doc)]
 use crate::{
@@ -421,6 +421,19 @@ pub trait RunState: Send + Sync {
         chain_id: &LeaseId,
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError>;
+
+    /// Every run whose recorded span count differs from the rows of its span index, ordered by
+    /// run. A store that keeps no separate count (the memory store) has none, the default. The
+    /// SQLite store compares `run_span_counts` with `run_spans` in one read
+    /// (`crates/attenuo-audit/src/sqlite/span_counts.rs`); `GET /admin/audit/verify` reports
+    /// any as a failure.
+    ///
+    /// # Errors
+    ///
+    /// Only a store fault (see [`LeaseStore`]).
+    fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Human approvals of gated calls (ADR-0009): created pending, granted or declined by an
