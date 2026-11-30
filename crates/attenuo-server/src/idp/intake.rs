@@ -78,7 +78,7 @@ use crate::error::{
     LIMIT_SPLIT_AT_ROOT,
 };
 use crate::routes::token::take_actor_token;
-use crate::routes::{audit_issuance_with, no_store, register_issued};
+use crate::routes::{audit_issuance_with, no_store, register_issued, IssueError};
 use crate::state::AppState;
 
 /// Does this `/token` request carry an IdP credential (rather than an attenuo token)?
@@ -459,7 +459,9 @@ pub(crate) async fn handle(
                 None,
                 issued.expires_at,
                 now,
-            )?;
+            )
+            // No parent (a root): nothing above it can be revoked.
+            .map_err(IssueError::of_root)?;
             let mut args = json!({
                 "agent": agent_id,
                 "requested": issued.chain.hops[0].capabilities,

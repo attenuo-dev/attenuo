@@ -92,10 +92,16 @@ pub(crate) enum IssueError {
     Other(ApiError),
 }
 
-impl From<IssueError> for ApiError {
-    fn from(e: IssueError) -> Self {
-        match e {
-            IssueError::AncestorRevoked(e) | IssueError::Other(e) => e,
+impl IssueError {
+    /// The answer of a lease registered with no parent: a root has no ancestor to be
+    /// revoked, so [`IssueError::AncestorRevoked`] cannot happen there, and is a server fault
+    /// if it ever does.
+    pub(crate) fn of_root(self) -> ApiError {
+        match self {
+            IssueError::AncestorRevoked(_) => {
+                ApiError::internal("a root lease was refused for a revoked ancestor")
+            }
+            IssueError::Other(e) => e,
         }
     }
 }
