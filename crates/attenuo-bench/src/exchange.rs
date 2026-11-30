@@ -609,7 +609,6 @@ async fn start_server_once(
     }
     let cfg_path = dir.join(format!("config-{label}.toml"));
     std::fs::write(&cfg_path, cfg)?;
-    let fake_log = dir.join(format!("fake_mcp-{label}.log"));
     let mut fake = match &env.fake_bin {
         Some(bin) => {
             let mut p = Proc {
@@ -617,7 +616,7 @@ async fn start_server_once(
                     Spawn::new(bin)
                         .args(["--port", &up_port.to_string()])
                         .stdout(Stdio::null())
-                        .stderr(std::fs::File::create(&fake_log)?)
+                        .stderr(Stdio::null())
                         .kill_on_drop(true),
                 )
                 .await
@@ -629,7 +628,7 @@ async fn start_server_once(
                 &mut p.child,
                 up,
                 &ports,
-                &fake_log,
+                start::Log::Dropped(up_port),
                 start::START_BUDGET,
             )
             .await?;
@@ -666,12 +665,18 @@ async fn start_server_once(
         &mut server.child,
         start::Probe::Http(&http, &health),
         &ports,
-        &log_path,
+        start::Log::File(&log_path),
         start::START_BUDGET,
     )
     .await?;
     if let Some(p) = fake.as_mut() {
-        start::still_running("fake_mcp", &mut p.child, up_port, &ports, &fake_log)?;
+        start::still_running(
+            "fake_mcp",
+            &mut p.child,
+            up_port,
+            &ports,
+            start::Log::Dropped(up_port),
+        )?;
     }
     Ok(Running {
         _server: server,

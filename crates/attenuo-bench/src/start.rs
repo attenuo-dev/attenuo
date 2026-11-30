@@ -4,6 +4,9 @@
 //! the same time: when the child exits, the wait stops at once instead of running out the
 //! budget. A failed start is a [`StartError`] that says whether the child had exited (and
 //! how) or was still running, the last probe error, the ports it was given and its log.
+//! `fake_mcp` writes a stderr line for every `tools/call`, so its stderr stays in /dev/null
+//! (no file write in the measured path); when it exits during a start, the error says instead
+//! whether its port is held by another process.
 //!
 //! The ports come from [`super::free_port`], which closes its listener before the child
 //! binds the port, so another process can take the port in between (and two calls in a row
@@ -156,6 +159,23 @@ pub(crate) async fn wait_up(
     })
 }
 
+/// Where a started process's stderr goes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Log<'a> {
+    /// A file the start error quotes.
+    File(&'a Path),
+    /// `/dev/null`; the start error says instead whether this port is taken.
+    Dropped(u16),
+}
+
+/// `true` when `port` cannot be bound now because another socket holds it.
+fn port_in_use(port: u16) -> bool {
+    matches!(
+        std::net::TcpListener::bind(("127.0.0.1", port)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+    )
+}
+
 /// A process the bench started did not come up.
 #[derive(Debug)]
 pub(crate) struct StartError {
@@ -167,33 +187,57 @@ pub(crate) struct StartError {
     pub(crate) ports: String,
     /// How the wait ended.
     pub(crate) not_up: NotUp,
-    /// Where the process wrote its stderr.
-    pub(crate) log_path: PathBuf,
-    /// What it wrote there.
+    /// Where the process wrote its stderr; `None` when it went to /dev/null.
+    pub(crate) log_path: Option<PathBuf>,
+    /// What it wrote there, or a note on why there is no log.
     pub(crate) log: String,
+    /// The process exited and its port (with no log to read) is held by another socket.
+    pub(crate) port_taken: bool,
 }
 
 impl StartError {
-    fn new(name: &'static str, target: String, ports: &str, not_up: NotUp, log: &Path) -> Self {
-        let text = match std::fs::read_to_string(log) {
-            Ok(t) => t,
-            Err(e) => format!("(could not read the log: {e})"),
+    fn new(name: &'static str, target: String, ports: &str, not_up: NotUp, log: Log<'_>) -> Self {
+        let failed = not_up.exited.is_some_and(|s| !s.success());
+        let (log_path, text, port_taken) = match log {
+            Log::File(path) => {
+                let text = match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => format!("(could not read the log: {e})"),
+                };
+                (Some(path.to_path_buf()), text, false)
+            }
+            Log::Dropped(port) => {
+                let taken = failed && port_in_use(port);
+                let note = if !failed {
+                    "(stderr not kept: it writes a line per call)".to_string()
+                } else if taken {
+                    format!(
+                        "(stderr not kept: it writes a line per call; port {port} is held by \
+                         another socket now)"
+                    )
+                } else {
+                    format!("(stderr not kept: it writes a line per call; port {port} is free now)")
+                };
+                (None, note, taken)
+            }
         };
         Self {
             name,
             target,
             ports: ports.to_string(),
             not_up,
-            log_path: log.to_path_buf(),
+            log_path,
             log: text,
+            port_taken,
         }
     }
 
-    /// The process exited because a port it was given was already taken. The server and
-    /// `fake_mcp` both stop with `Error: Address already in use (os error N)` then.
+    /// The process exited because a port it was given was already taken. The server stops
+    /// with `Error: Address already in use (os error N)` then; for `fake_mcp`, whose stderr
+    /// is not kept, its port is found held by another socket.
     pub(crate) fn port_clash(&self) -> bool {
         self.not_up.exited.is_some_and(|s| !s.success())
-            && self.log.contains("Address already in use")
+            && (self.port_taken || self.log.contains("Address already in use"))
     }
 }
 
@@ -205,14 +249,17 @@ impl fmt::Display for StartError {
         } else {
             self.log.trim_end()
         };
+        let path = match &self.log_path {
+            Some(p) => format!("log {}", p.display()),
+            None => "log".to_string(),
+        };
         write!(
             f,
-            "{} did not come up ({}): {}; last check: {last}; ports: {}; log {}:\n{log}",
+            "{} did not come up ({}): {}; last check: {last}; ports: {}; {path}:\n{log}",
             self.name,
             self.target,
             self.not_up.state(),
             self.ports,
-            self.log_path.display(),
         )
     }
 }
@@ -225,7 +272,7 @@ pub(crate) async fn wait_started(
     child: &mut Child,
     probe: Probe<'_>,
     ports: &str,
-    log: &Path,
+    log: Log<'_>,
     budget: Duration,
 ) -> Result<()> {
     wait_up(&probe, Some(child), budget)
@@ -241,7 +288,7 @@ pub(crate) fn still_running(
     child: &mut Child,
     port: u16,
     ports: &str,
-    log: &Path,
+    log: Log<'_>,
 ) -> Result<()> {
     match child.try_wait() {
         Ok(Some(status)) => Err(StartError::new(
@@ -388,7 +435,7 @@ mod tests {
             &mut child,
             Probe::Tcp(port),
             "server 1, metrics 2, upstream 3",
-            &log,
+            Log::File(&log),
             budget,
         )
         .await
@@ -421,7 +468,7 @@ mod tests {
             &mut child,
             Probe::Tcp(port),
             "server 1, metrics 2, upstream 3",
-            &log,
+            Log::File(&log),
             Duration::from_millis(300),
         )
         .await
@@ -471,7 +518,7 @@ mod tests {
             &mut child,
             Probe::Http(&http, &url),
             "server 1, metrics 2, upstream 3",
-            &log,
+            Log::File(&log),
             Duration::from_millis(300),
         )
         .await
@@ -508,26 +555,72 @@ mod tests {
         (s, port)
     }
 
+    /// A child whose stderr goes to /dev/null, as `fake_mcp`'s does.
+    fn sh_quiet(script: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_child_that_exits_while_another_process_holds_its_port_is_caught() {
-        let dir = work_dir("other-holder");
         // Another process's listener answers on the port, so the connect works anyway.
         let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = holder.local_addr().unwrap().port();
-        let log = dir.join("child.log");
-        let mut child = sh(
-            "echo 'Error: Address already in use (os error 98)' >&2; exit 1",
-            &log,
-        );
+        let mut child = sh_quiet("exit 1");
         wait_up(&Probe::Tcp(port), None, START_BUDGET)
             .await
             .unwrap();
         child.wait().await.unwrap();
-        let e = still_running("fake_mcp", &mut child, port, "upstream", &log).unwrap_err();
+        let e = still_running("fake_mcp", &mut child, port, "upstream", Log::Dropped(port))
+            .unwrap_err();
         assert!(is_port_clash(&e), "{e:#}");
-        assert!(format!("{e:#}").contains("not from this process"), "{e:#}");
+        let text = format!("{e:#}");
+        assert!(text.contains("not from this process"), "{text}");
+        assert!(text.contains("is held by another socket now"), "{text}");
         drop(holder);
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_a_log_a_held_port_is_a_clash_and_a_free_one_is_not() {
+        let (held, port) = taken_port();
+        let mut child = sh_quiet("exit 1");
+        let e = wait_started(
+            "fake_mcp",
+            &mut child,
+            Probe::Tcp(port),
+            "upstream",
+            Log::Dropped(port),
+            START_BUDGET,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_port_clash(&e), "{e:#}");
+        drop(held);
+
+        // The port is free again: the exit is reported, but not as a port clash.
+        let mut child = sh_quiet("exit 1");
+        let e = wait_started(
+            "fake_mcp",
+            &mut child,
+            Probe::Tcp(port),
+            "upstream",
+            Log::Dropped(port),
+            START_BUDGET,
+        )
+        .await
+        .unwrap_err();
+        assert!(!is_port_clash(&e), "{e:#}");
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("the process exited (exit status: 1)"),
+            "{text}"
+        );
+        assert!(text.contains("stderr not kept"), "{text}");
     }
 
     /// Start this test binary as a child listening on `port`, and wait for it.
@@ -549,7 +642,7 @@ mod tests {
             &mut p.child,
             Probe::Tcp(port),
             &ports,
-            &log,
+            Log::File(&log),
             START_BUDGET,
         )
         .await?;
@@ -631,7 +724,7 @@ mod tests {
                     &mut child,
                     Probe::Tcp(port),
                     "-",
-                    &log,
+                    Log::File(&log),
                     START_BUDGET,
                 )
                 .await

@@ -1414,12 +1414,11 @@ pub async fn run(opts: Opts) -> Result<()> {
                         render_config(ob_port, up_port, policy, &sqlite, durability, metrics_port),
                     )?;
 
-                    let fake_log = dir.join(format!("fake_mcp-{label}.log"));
                     let mut fake = Proc {
                         child: Command::new(fake_bin)
                             .args(["--port", &up_port.to_string()])
                             .stdout(Stdio::null())
-                            .stderr(std::fs::File::create(&fake_log)?)
+                            .stderr(Stdio::null())
                             .kill_on_drop(true)
                             .spawn()
                             .context("start fake_mcp")?,
@@ -1442,7 +1441,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                         &mut fake.child,
                         up,
                         &ports,
-                        &fake_log,
+                        start::Log::Dropped(up_port),
                         start::START_BUDGET,
                     )
                     .await?;
@@ -1458,11 +1457,17 @@ pub async fn run(opts: Opts) -> Result<()> {
                         &mut server.child,
                         probe,
                         &ports,
-                        &log_path,
+                        start::Log::File(&log_path),
                         start::START_BUDGET,
                     )
                     .await?;
-                    start::still_running("fake_mcp", &mut fake.child, up_port, &ports, &fake_log)?;
+                    start::still_running(
+                        "fake_mcp",
+                        &mut fake.child,
+                        up_port,
+                        &ports,
+                        start::Log::Dropped(up_port),
+                    )?;
                     Ok((fake, server, ep))
                 }
             })

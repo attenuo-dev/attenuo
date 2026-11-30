@@ -553,12 +553,11 @@ async fn start(
             let cfg = with_audit_settings(cfg, &args.audit_set)?;
             let cfg_path = dir.join("config.toml");
             std::fs::write(&cfg_path, cfg)?;
-            let fake_log = dir.join("fake_mcp.log");
             let mut fake = Proc {
                 child: Command::new(fake_bin)
                     .args(["--port", &up_port.to_string()])
                     .stdout(Stdio::null())
-                    .stderr(std::fs::File::create(&fake_log)?)
+                    .stderr(Stdio::null())
                     .kill_on_drop(true)
                     .spawn()
                     .context("start fake_mcp")?,
@@ -580,7 +579,7 @@ async fn start(
                 &mut fake.child,
                 start::Probe::Tcp(up_port),
                 &ports,
-                &fake_log,
+                start::Log::Dropped(up_port),
                 start::START_BUDGET,
             )
             .await?;
@@ -595,11 +594,17 @@ async fn start(
                 &mut server.child,
                 start::Probe::Http(http, &health),
                 &ports,
-                &log_path,
+                start::Log::File(&log_path),
                 start::START_BUDGET,
             )
             .await?;
-            start::still_running("fake_mcp", &mut fake.child, up_port, &ports, &fake_log)?;
+            start::still_running(
+                "fake_mcp",
+                &mut fake.child,
+                up_port,
+                &ports,
+                start::Log::Dropped(up_port),
+            )?;
             Ok((fake, server, ep))
         }
     })
