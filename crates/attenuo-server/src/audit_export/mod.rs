@@ -8,9 +8,9 @@
 //! **One batch.** Read up to `max_batch_records` records after the cursor; check that the
 //! first links to the cursor (seq and hash) and each to the one before; keep those `kinds`
 //! allows, as lines ([`wire`]), while the body stays under `max_batch_bytes` (a record larger
-//! than that goes alone). Mark the batch in flight in a synced commit
-//! ([`attenuo_audit::SqliteAudit::export_mark_inflight`], which makes the records durable
-//! first), send it, and retry the same bytes after a jittered, capped exponential backoff
+//! than that goes alone). Mark the batch in flight and sync the WAL
+//! ([`attenuo_audit::SqliteAudit::export_mark_inflight`]; a mark or sync that fails sends
+//! nothing, and counts as a failure), send it, and retry the same bytes after a jittered, capped exponential backoff
 //! until the receiver accepts it. Then commit the cursor
 //! ([`attenuo_audit::SqliteAudit::export_commit`]). A batch whose records the filter left
 //! out entirely moves the cursor without a request.
@@ -27,6 +27,9 @@
 //! sends carries `stream.dropped`. A batch being retried when such a prune lands is given up
 //! before its next attempt, and the next batch is built from the moved cursor. A cursor left below the log's start while the sink was not
 //! configured is moved and counted the same way before anything is sent.
+//!
+//! **Omitted arguments.** With `omit_arguments` the lines carry no plain hash, only
+//! HMAC-SHA256 of each under the sink's blind key, from its cursor row ([`wire`]).
 //!
 //! **Secrets.** Read once here, at start, from a variable or a secret file
 //! (`upstream_credentials::read_secret`); kept in memory that is zeroed on drop, and
@@ -56,7 +59,7 @@ use crate::metrics::{ExportCounters, Metrics};
 use crate::sink::{Backoff, Jitter};
 use config::{ExportFormat, ExportSinkConfig, StartAt};
 use http::{Batch, Transport, TransportParts};
-use wire::{HecFields, StreamInfo};
+use wire::{Blind, HecFields, StreamInfo};
 
 /// Most bytes of a CA or client certificate file.
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
@@ -67,6 +70,8 @@ struct PreparedSink {
     transport: Transport,
     kinds: Option<HashSet<RecordKind>>,
     hec: HecFields,
+    /// With `omit_arguments`: the blind key from the sink's cursor row, set at start.
+    blind: Option<Blind>,
 }
 
 /// Every `[[audit.export]]` sink checked, with its secrets read and its client built, before
@@ -206,6 +211,7 @@ impl Prepared {
                 },
                 transport,
                 cfg: cfg.clone(),
+                blind: None,
             });
         }
         Ok(Self { sinks: out })
@@ -249,8 +255,14 @@ impl Prepared {
             return Ok(None);
         }
         let mut handles = Vec::new();
-        for s in self.sinks {
+        for mut s in self.sinks {
             let cursor = rows.iter().find(|r| r.name == s.cfg.name).cloned();
+            if s.cfg.omit_arguments {
+                let key = audit.export_blind_key(&s.cfg.name)?.ok_or_else(|| {
+                    anyhow::anyhow!("[[audit.export]] `{}` has no cursor row", s.cfg.name)
+                })?;
+                s.blind = Some(Blind::new(key));
+            }
             handles.push(SinkHandle::spawn(
                 s,
                 Arc::downgrade(audit),
@@ -635,14 +647,36 @@ impl Worker {
         &self.sink.cfg.name
     }
 
+    /// The lag now, in the metrics and the status.
+    fn set_lag(&self, records: u64, seconds: u64) {
+        self.counters.lag_records.store(records, Ordering::Relaxed);
+        self.counters.lag_seconds.store(seconds, Ordering::Relaxed);
+        self.shared.update(|s| {
+            s.lag_records = records;
+            s.lag_seconds = seconds;
+        });
+    }
+
+    fn backoff(&self) -> Backoff {
+        Backoff {
+            initial: Duration::from_millis(self.sink.cfg.initial_backoff_ms),
+            max: Duration::from_secs(self.sink.cfg.max_backoff_seconds),
+        }
+    }
+
     async fn run(mut self) {
         let poll = Duration::from_millis(self.sink.cfg.poll_interval_ms);
         let mut halted_logged: Option<String> = None;
+        let mut store_failures: u32 = 0;
         loop {
             if self.shared.left().is_some_and(|l| l.is_zero()) {
                 break;
             }
-            match self.step().await {
+            let step = self.step().await;
+            if !matches!(step, Step::Store(_)) {
+                store_failures = 0;
+            }
+            match step {
                 Step::Progress => {
                     halted_logged = None;
                 }
@@ -673,11 +707,23 @@ impl Worker {
                     self.shared.pause(poll.max(Duration::from_secs(5))).await;
                 }
                 Step::Store(e) => {
+                    // Counted and shown like a failed delivery, and backed off the same way, so
+                    // a store that keeps failing (a sync that cannot be made, say) is visible
+                    // and degrades the sink.
+                    store_failures = store_failures.saturating_add(1);
+                    let wait = self.backoff().delay(store_failures - 1, self.jitter.unit());
                     tracing::warn!(sink = %self.name(), error = %e, "[[audit.export]]: the audit store failed; trying again");
+                    let msg = format!("the audit store failed: {e}");
+                    self.shared.update(|s| {
+                        s.state = SinkState::Retrying;
+                        s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+                        s.last_error = Some(msg);
+                    });
                     if self.shared.stopping() {
                         break;
                     }
-                    self.shared.pause(poll).await;
+                    self.shared.pause(wait.max(poll)).await;
+                    continue;
                 }
                 Step::Stopped => break,
             }
@@ -733,6 +779,7 @@ impl Worker {
             .delivered_seq
             .store(delivered, Ordering::Relaxed);
         if delivered > head {
+            self.set_lag(0, 0);
             return Step::Halted(format!(
                 "the cursor (seq {delivered}) is ahead of the log's head (seq {head})"
             ));
@@ -742,11 +789,13 @@ impl Worker {
             .lag_records
             .store(lag_records, Ordering::Relaxed);
         if lag_records == 0 {
+            // Caught up: nothing is failing any more (a batch given up after a prune moved
+            // the cursor past it leaves its failures behind otherwise).
             self.counters.lag_seconds.store(0, Ordering::Relaxed);
             self.shared.update(|s| {
-                if s.state != SinkState::Retrying {
-                    s.state = SinkState::Ok;
-                }
+                s.state = SinkState::Ok;
+                s.consecutive_failures = 0;
+                s.last_error = None;
                 s.lag_records = 0;
                 s.lag_seconds = 0;
             });
@@ -759,6 +808,9 @@ impl Worker {
         let Some(first) = entries.first() else {
             return Step::Idle;
         };
+        let lag_seconds = u64::try_from((now - first.record.at).whole_seconds()).unwrap_or(0);
+        // Before the continuity check, so a halted sink's lag keeps moving too.
+        self.set_lag(lag_records, lag_seconds);
         if let Some(why) = continuity(&cursor, &entries) {
             // A prune that `max_lag_records` let past the cursor between the read of the
             // cursor and the read of the range moves the cursor: look again, do not halt.
@@ -768,18 +820,11 @@ impl Worker {
                 Err(e) => Step::Store(e.to_string()),
             };
         }
-        let lag_seconds = u64::try_from((now - first.record.at).whole_seconds()).unwrap_or(0);
-        self.counters
-            .lag_seconds
-            .store(lag_seconds, Ordering::Relaxed);
-        self.shared.update(|s| {
-            s.lag_records = lag_records;
-            s.lag_seconds = lag_seconds;
-        });
         let (batch, progress) = build(
             &self.sink.cfg,
             self.sink.kinds.as_ref(),
             &self.sink.hec,
+            self.sink.blind.as_ref(),
             &cursor,
             &entries,
         );
@@ -814,6 +859,7 @@ impl Worker {
                 self.shared.update(|s| {
                     s.state = SinkState::Ok;
                     s.consecutive_failures = 0;
+                    s.last_error = None;
                     s.delivered_since_start += batch.records as u64;
                     if s.possible_duplicates_through
                         .is_some_and(|t| t <= c.delivered_seq)
@@ -833,11 +879,8 @@ impl Worker {
     /// two attempts, a prune moved the cursor past `after` (the batch holds pruned records, so
     /// the next one is built from the new cursor and carries `stream.dropped`).
     async fn deliver(&mut self, batch: &Batch, after: u64, oldest: OffsetDateTime) -> Delivery {
+        let backoff = self.backoff();
         let cfg = &self.sink.cfg;
-        let backoff = Backoff {
-            initial: Duration::from_millis(cfg.initial_backoff_ms),
-            max: Duration::from_secs(cfg.max_backoff_seconds),
-        };
         let mut attempt: u32 = 0;
         loop {
             if self.shared.left().is_some_and(|l| l.is_zero()) {
@@ -884,20 +927,10 @@ impl Worker {
                     }
                     // The log keeps growing while the batch waits: the lag is what it is now.
                     if let Ok(head) = audit.export_head() {
-                        let lag_records = head.saturating_sub(after);
                         let lag_seconds =
                             u64::try_from((self.clock.now_utc() - oldest).whole_seconds())
                                 .unwrap_or(0);
-                        self.counters
-                            .lag_records
-                            .store(lag_records, Ordering::Relaxed);
-                        self.counters
-                            .lag_seconds
-                            .store(lag_seconds, Ordering::Relaxed);
-                        self.shared.update(|s| {
-                            s.lag_records = lag_records;
-                            s.lag_seconds = lag_seconds;
-                        });
+                        self.set_lag(head.saturating_sub(after), lag_seconds);
                     }
                 }
             }
@@ -940,6 +973,7 @@ fn build(
     cfg: &ExportSinkConfig,
     kinds: Option<&HashSet<RecordKind>>,
     hec: &HecFields,
+    blind: Option<&Blind>,
     cursor: &ExportCursor,
     entries: &[AuditEntry],
 ) -> (Option<Batch>, ExportProgress) {
@@ -957,6 +991,7 @@ fn build(
                 prev_seq,
                 dropped,
                 omit_arguments: cfg.omit_arguments,
+                blind,
             };
             let line = match cfg.format {
                 ExportFormat::Webhook => wire::webhook_line(e, &info),
@@ -1095,12 +1130,13 @@ mod tests {
                 prev_seq: 0,
                 dropped: 0,
                 omit_arguments: false,
+                blind: None,
             },
         )
         .len()
             + 1;
         cfg.max_batch_bytes = one * 3 + one / 2;
-        let (batch, progress) = build(&cfg, None, &hec(), &cursor(0, 0, 0), &es);
+        let (batch, progress) = build(&cfg, None, &hec(), None, &cursor(0, 0, 0), &es);
         let batch = batch.unwrap();
         assert_eq!(batch.records, 3);
         assert!(batch.body.len() <= cfg.max_batch_bytes);
@@ -1110,14 +1146,14 @@ mod tests {
         assert_eq!(progress.last_sent, Some(3));
 
         cfg.max_batch_bytes = one / 2;
-        let (batch, progress) = build(&cfg, None, &hec(), &cursor(0, 0, 0), &es);
+        let (batch, progress) = build(&cfg, None, &hec(), None, &cursor(0, 0, 0), &es);
         assert_eq!(batch.unwrap().records, 1, "a large first line goes alone");
         assert_eq!(progress.through, 1);
 
         // Only decisions (odd seqs); the progress reaches the last record read.
         cfg.max_batch_bytes = 1 << 20;
         let kinds: HashSet<RecordKind> = [RecordKind::Decision].into_iter().collect();
-        let (batch, progress) = build(&cfg, Some(&kinds), &hec(), &cursor(0, 0, 4), &es);
+        let (batch, progress) = build(&cfg, Some(&kinds), &hec(), None, &cursor(0, 0, 4), &es);
         let batch = batch.unwrap();
         assert_eq!(batch.records, 5);
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&batch.body)
@@ -1138,7 +1174,14 @@ mod tests {
 
         // Nothing kept: no batch, and the progress still moves.
         let only_search: HashSet<RecordKind> = [RecordKind::Search].into_iter().collect();
-        let (batch, progress) = build(&cfg, Some(&only_search), &hec(), &cursor(0, 0, 0), &es);
+        let (batch, progress) = build(
+            &cfg,
+            Some(&only_search),
+            &hec(),
+            None,
+            &cursor(0, 0, 0),
+            &es,
+        );
         assert!(batch.is_none());
         assert_eq!((progress.through, progress.last_sent), (10, None));
     }
@@ -1162,5 +1205,53 @@ mod tests {
         assert!(continuity(&c, &broken)
             .unwrap()
             .contains("seq 3 does not link"));
+    }
+
+    /// Degraded: halted or failed whatever the lag and the failures; after
+    /// [`DEGRADED_AFTER_FAILURES`] failures in a row; past `degraded_lag_seconds`; and not
+    /// otherwise.
+    #[test]
+    fn what_makes_a_sink_degraded() {
+        let shared = Shared {
+            stop: AtomicBool::new(false),
+            flush_until: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
+            degraded_lag: 300,
+            status: Mutex::new(SinkStatus {
+                name: "s".into(),
+                format: "webhook",
+                host: "h".into(),
+                state: SinkState::Ok,
+                degraded: false,
+                lag_records: 0,
+                lag_seconds: 0,
+                consecutive_failures: 0,
+                last_error: None,
+                delivered_since_start: 0,
+                possible_duplicates_through: None,
+                prune_held_at: None,
+            }),
+        };
+        let degraded = |f: &dyn Fn(&mut SinkStatus)| {
+            shared.update(|s| {
+                s.state = SinkState::Ok;
+                s.lag_seconds = 0;
+                s.consecutive_failures = 0;
+                f(s);
+            });
+            shared.snapshot().degraded
+        };
+        assert!(!degraded(&|_| {}));
+        assert!(degraded(&|s| s.state = SinkState::Halted));
+        assert!(degraded(&|s| s.state = SinkState::Failed));
+        assert!(!degraded(&|s| s.state = SinkState::Retrying));
+        assert!(!degraded(
+            &|s| s.consecutive_failures = DEGRADED_AFTER_FAILURES - 1
+        ));
+        assert!(degraded(
+            &|s| s.consecutive_failures = DEGRADED_AFTER_FAILURES
+        ));
+        assert!(!degraded(&|s| s.lag_seconds = 300));
+        assert!(degraded(&|s| s.lag_seconds = 301));
     }
 }

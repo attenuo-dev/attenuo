@@ -1198,7 +1198,259 @@ async fn kinds_filters_records_and_omit_arguments_leaves_out_the_digest() {
         assert_eq!(l["stream"]["prev_seq"], prev, "{l}");
         assert_eq!(l["stream"]["omitted"], json!(["arguments_digest"]), "{l}");
         assert!(l["record"].get("arguments_digest").is_none(), "{l}");
+        assert!(
+            l.get("entry_hash").is_none() && l.get("prev_hash").is_none(),
+            "{l}"
+        );
+        assert_eq!(l["stream"]["hashes"], "blinded-hmac-sha256", "{l}");
         prev = l["seq"].as_u64().unwrap();
     }
+    srv.down().await;
+}
+
+/// The lines of sink `name`, in the order received.
+fn lines_of(c: &Collector, name: &str) -> Vec<Value> {
+    c.lines()
+        .into_iter()
+        .filter(|l| l["stream"]["sink"] == name)
+        .collect()
+}
+
+/// `blinded_prev_hash` of each line is `blinded_entry_hash` of the line before (the seqs
+/// follow each other: no filter).
+fn assert_blinded_chain(lines: &[Value]) {
+    for w in lines.windows(2) {
+        assert_eq!(w[1]["seq"].as_u64(), w[0]["seq"].as_u64().map(|s| s + 1));
+        assert_eq!(
+            w[1]["blinded_prev_hash"], w[0]["blinded_entry_hash"],
+            "{}",
+            w[1]
+        );
+    }
+    for l in lines {
+        assert!(
+            l.get("entry_hash").is_none() && l.get("prev_hash").is_none(),
+            "{l}"
+        );
+        assert_eq!(l["stream"]["hashes"], "blinded-hmac-sha256", "{l}");
+    }
+}
+
+/// With `omit_arguments` the plain hashes never leave: the blinded ones chain line to line,
+/// across batches and across a restart (the key is kept in the cursor row), are not the
+/// same for two sinks, and the key is in no status, route or log line.
+#[tokio::test]
+async fn omitted_arguments_blind_the_hashes_with_a_key_kept_per_sink() {
+    capture_logs();
+    let (c, rx) = collector(Mode::Accept, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = sink(&rx.url("/ingest"));
+    a.name = "a".into();
+    a.omit_arguments = true;
+    a.max_batch_records = 3;
+    let mut b = sink(&rx.url("/ingest"));
+    b.name = "b".into();
+    b.omit_arguments = true;
+    let cfg = config(&dir, vec![a, b]);
+    let srv = up(&cfg).await;
+    srv.append(10, RecordKind::Admin, now());
+    let head = srv.head();
+    wait_for(|| lines_of(&c, "a").len() as u64 >= head && lines_of(&c, "b").len() as u64 >= head)
+        .await;
+    let key = srv.state.audit.export_blind_key("a").unwrap().unwrap();
+    let shown = srv.sinks().await.to_string();
+    srv.down().await;
+    let la = lines_of(&c, "a");
+    let lb = lines_of(&c, "b");
+    assert_eq!(seqs(&la), (1..=head).collect::<Vec<_>>());
+    assert_blinded_chain(&la);
+    assert_blinded_chain(&lb);
+    assert!(c.got.lock().unwrap().len() >= 4, "several batches");
+    for (x, y) in la.iter().zip(&lb) {
+        assert_ne!(x["blinded_entry_hash"], y["blinded_entry_hash"]);
+    }
+
+    // After a restart the same key: the next line links to the last one before.
+    let srv = up(&cfg).await;
+    srv.append(4, RecordKind::Admin, now());
+    let head = srv.head();
+    wait_for(|| lines_of(&c, "a").len() as u64 >= head).await;
+    srv.down().await;
+    let la = lines_of(&c, "a");
+    assert_eq!(seqs(&la), (1..=head).collect::<Vec<_>>());
+    assert_blinded_chain(&la);
+
+    let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+    for text in [&shown, &logs] {
+        assert!(!text.contains(&hex::encode(key)), "the blind key is shown");
+        assert!(!text.contains("blind_key"));
+    }
+}
+
+/// A WAL sync that fails before a batch fails closed: no request leaves the process, the
+/// error is shown, counted and backed off like a failed delivery, and the sink is degraded;
+/// once syncs work again the records arrive.
+#[tokio::test]
+async fn a_failed_sync_sends_nothing_and_degrades_the_sink() {
+    let (c, rx) = collector(Mode::Accept, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir, vec![sink(&rx.url("/ingest"))]);
+    let srv = up(&cfg).await;
+    srv.state.audit.fail_export_syncs(true);
+    srv.append(3, RecordKind::Admin, now());
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().consecutive_failures >= 5).await;
+    let st = srv.status();
+    assert!(st.degraded, "{st:?}");
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("cannot sync the WAL")),
+        "{st:?}"
+    );
+    assert_eq!(c.attempts(), 0, "nothing was sent");
+    srv.state.audit.fail_export_syncs(false);
+    let head = srv.head();
+    wait_for(|| c.lines().len() as u64 >= head).await;
+    wait_for(|| !srv_ref.status().degraded).await;
+    let st = srv.status();
+    assert_eq!((st.consecutive_failures, st.last_error), (0, None));
+    srv.down().await;
+}
+
+/// A batch given up after a prune moved the cursor past it leaves a sink with five or more
+/// failures and, here, nothing more to send (the filter leaves out what follows): once it is
+/// caught up, it is no longer degraded and its last error is cleared.
+#[tokio::test]
+async fn a_sink_caught_up_after_a_drop_is_no_longer_degraded() {
+    let (c, rx) = collector(Mode::Fail, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sink(&rx.url("/ingest"));
+    s.kinds = Some(vec![RecordKind::Decision]);
+    s.max_lag_records = Some(0);
+    let cfg = prunable(&dir, vec![s]);
+    let srv = up(&cfg).await;
+    srv.append(20, RecordKind::Decision, old());
+    let cs = srv.state.checkpoint_sink.as_ref().unwrap();
+    wait_for(|| cs.delivered_through() >= Some(20)).await;
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().consecutive_failures >= 5).await;
+    assert!(srv.status().degraded);
+    let (status, v) = srv.post("/admin/audit/prune", json!({"through": 20})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    wait_for(|| srv_ref.status().lag_records == 0 && !srv_ref.status().degraded).await;
+    let st = srv.status();
+    assert_eq!(
+        (st.consecutive_failures, &st.last_error),
+        (0, &None),
+        "{st:?}"
+    );
+    assert!(c.lines().is_empty());
+    srv.down().await;
+}
+
+/// A sink taken out of the file while a prune passes its cursor, then put back: before it
+/// sends anything it counts the records it lost and carries the count to the receiver
+/// (`export_skip_pruned`), instead of halting on the gap.
+#[tokio::test]
+async fn a_sink_put_back_after_a_prune_counts_its_gap_and_goes_on() {
+    let (c, rx) = collector(Mode::Fail, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let with = prunable(&dir, vec![sink(&rx.url("/ingest"))]);
+    let srv = up(&with).await;
+    srv.append(25, RecordKind::Admin, old());
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().consecutive_failures >= 1).await;
+    srv.down().await;
+
+    let without = prunable(&dir, Vec::new());
+    let srv = up(&without).await;
+    // A checkpoint shipped by this process, so `[audit.sink]` is known to be caught up.
+    srv.append(10, RecordKind::Admin, old());
+    let cs = srv.state.checkpoint_sink.as_ref().unwrap();
+    wait_for(|| cs.delivered_through() >= Some(30)).await;
+    let (status, v) = srv.post("/admin/audit/prune", json!({"through": 20})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    srv.down().await;
+
+    c.set(Mode::Accept);
+    let srv = up(&with).await;
+    let head = srv.head();
+    wait_for(|| c.lines().last().and_then(|l| l["seq"].as_u64()) >= Some(head)).await;
+    let lines = c.lines();
+    assert_eq!(lines[0]["seq"], 21, "{}", lines[0]);
+    assert_eq!(lines[0]["stream"]["dropped"], 20, "{}", lines[0]);
+    assert_eq!(
+        srv.status().state,
+        attenuo_server::audit_export::SinkState::Ok
+    );
+    srv.down().await;
+}
+
+/// The automatic prune notes a hold too, at both places it can meet one: when its plan is
+/// limited by a sink (skipped before it starts), and when the prune itself is refused
+/// because a sink fell behind between the plan and the prune (here a sink registered at that
+/// moment, through the test hook that runs before the prune's lock).
+#[tokio::test]
+async fn the_automatic_prune_notes_the_sink_that_holds_it_back() {
+    use attenuo_server::auto_prune::OUTCOME_SKIPPED;
+    let (c, rx) = collector(Mode::Fail, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = prunable(&dir, vec![sink(&rx.url("/ingest"))]);
+    cfg.audit.retention.prune = PruneMode::Auto;
+    cfg.audit.retention.keep_seconds = Some(7_776_000);
+    cfg.audit.retention.interval_seconds = Some(86_400);
+    let srv = up(&cfg).await;
+    srv.append(25, RecordKind::Admin, old());
+    srv.append(1, RecordKind::Admin, now() - time::Duration::days(10));
+    let cs = srv.state.checkpoint_sink.as_ref().unwrap();
+    wait_for(|| cs.delivered_through() >= Some(20)).await;
+
+    let run = attenuo_server::auto_prune_once(&srv.state).await;
+    assert_eq!(
+        (run.outcome, run.reason),
+        (OUTCOME_SKIPPED, "export_behind")
+    );
+    assert_eq!(
+        metric(&srv.metrics(), "audit_export_prune_holds_total", "siem"),
+        Some(1)
+    );
+    assert!(srv.status().prune_held_at.is_some());
+
+    c.set(Mode::Accept);
+    let head = srv.head();
+    wait_for(|| c.lines().len() as u64 >= head).await;
+    let srv_ref = &srv;
+    wait_for(|| srv_ref.status().lag_records == 0).await;
+    let audit = srv.state.audit.clone();
+    srv.state.audit.on_next_prune(move || {
+        audit
+            .export_register(
+                &[
+                    attenuo_audit::ExportSinkSpec {
+                        name: "siem".into(),
+                        max_lag_records: None,
+                        start: attenuo_audit::ExportStart::Beginning,
+                    },
+                    attenuo_audit::ExportSinkSpec {
+                        name: "late".into(),
+                        max_lag_records: None,
+                        start: attenuo_audit::ExportStart::Beginning,
+                    },
+                ],
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+    });
+    let run = attenuo_server::auto_prune_once(&srv.state).await;
+    assert_eq!(
+        (run.outcome, run.reason),
+        (OUTCOME_SKIPPED, "export_behind"),
+        "{run:?}"
+    );
+    assert_eq!(
+        metric(&srv.metrics(), "audit_export_prune_holds_total", "late"),
+        Some(1)
+    );
     srv.down().await;
 }

@@ -6,6 +6,13 @@
 //! this one, 0 for its first), `dropped` on the first record after records were pruned before
 //! the sink delivered them, and `omitted` (the paths removed) when the sink leaves members
 //! out. RFC 8785 canonical JSON, so the bytes depend only on the values.
+//!
+//! With `omit_arguments` the line has no `entry_hash` or `prev_hash`: an unsalted hash over
+//! the whole record would let a reader test guesses at the omitted members (rebuild the
+//! record with a guessed argument, hash it, compare). It has `blinded_entry_hash` and
+//! `blinded_prev_hash` instead, HMAC-SHA256 of each hash's hex text under the sink's blind key
+//! ([`Blind`]), and `stream.hashes` is [`BLINDED_HASHES`]. They still link line to line, and a
+//! seq sent again with other contents still shows as a different value.
 
 use attenuo_audit::AuditEntry;
 use serde_json::{json, Map, Value};
@@ -13,13 +20,38 @@ use serde_json::{json, Map, Value};
 /// The `stream.format` of every line.
 pub const STREAM_FORMAT: &str = "attenuo-audit-stream-v1";
 
+/// `stream.hashes` of a line whose hashes are blinded (`omit_arguments`).
+pub const BLINDED_HASHES: &str = "blinded-hmac-sha256";
+
+/// A sink's blind key (32 bytes, from its cursor row): never printed, zeroed on drop.
+pub struct Blind(zeroize::Zeroizing<[u8; 32]>);
+
+impl Blind {
+    /// The key `key`.
+    pub fn new(key: [u8; 32]) -> Self {
+        Self(zeroize::Zeroizing::new(key))
+    }
+
+    /// HMAC-SHA256 of the text of `hash` under the key, in lowercase hex.
+    pub fn hash(&self, hash: &str) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0[..]);
+        hex::encode(ring::hmac::sign(&key, hash.as_bytes()).as_ref())
+    }
+}
+
+impl std::fmt::Debug for Blind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Blind([redacted])")
+    }
+}
+
 /// HEC `source` when `splunk_source` is unset.
 pub const DEFAULT_SPLUNK_SOURCE: &str = "attenuo";
 /// HEC `sourcetype` when `splunk_sourcetype` is unset.
 pub const DEFAULT_SPLUNK_SOURCETYPE: &str = "attenuo:audit";
 
 /// What one line says about the stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct StreamInfo<'a> {
     /// The sink's name.
     pub sink: &'a str,
@@ -27,8 +59,11 @@ pub struct StreamInfo<'a> {
     pub prev_seq: u64,
     /// Records pruned before the sink delivered them, since `prev_seq`; 0 for none.
     pub dropped: u64,
-    /// The members computed from the call's arguments are left out.
+    /// The members computed from the call's arguments are left out, and the hashes are
+    /// blinded with `blind` (both left out when it is `None`).
     pub omit_arguments: bool,
+    /// The sink's blind key; used only with `omit_arguments`.
+    pub blind: Option<&'a Blind>,
 }
 
 /// Remove from a record (as JSON) every member that holds or is computed from the call's
@@ -87,14 +122,26 @@ pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
     if !omitted.is_empty() {
         stream.insert("omitted".into(), json!(omitted));
     }
-    json!({
-        "type": "entry",
-        "seq": entry.seq,
-        "prev_hash": entry.prev_hash,
-        "entry_hash": entry.entry_hash,
-        "record": record,
-        "stream": Value::Object(stream),
-    })
+    let mut line = Map::new();
+    line.insert("type".into(), json!("entry"));
+    line.insert("seq".into(), json!(entry.seq));
+    if info.omit_arguments {
+        // Never the plain hashes: they would let a reader check guesses at what was omitted.
+        if let Some(b) = info.blind {
+            line.insert("blinded_prev_hash".into(), json!(b.hash(&entry.prev_hash)));
+            line.insert(
+                "blinded_entry_hash".into(),
+                json!(b.hash(&entry.entry_hash)),
+            );
+            stream.insert("hashes".into(), json!(BLINDED_HASHES));
+        }
+    } else {
+        line.insert("prev_hash".into(), json!(entry.prev_hash));
+        line.insert("entry_hash".into(), json!(entry.entry_hash));
+    }
+    line.insert("record".into(), record);
+    line.insert("stream".into(), Value::Object(stream));
+    Value::Object(line)
 }
 
 /// RFC 8785 text of `v`.
@@ -183,6 +230,7 @@ mod tests {
             prev_seq: 0,
             dropped: 0,
             omit_arguments: false,
+            blind: None,
         };
         let line = webhook_line(&e, &info);
         let v: Value = serde_json::from_str(&line).unwrap();
@@ -217,11 +265,13 @@ mod tests {
                              "untrusted_args": [{"arg": "to", "seq": 12, "kind": "leaf"}]});
         let r: DecisionRecord = serde_json::from_value(v).unwrap();
         let e = AuditEntry::next(None, r);
+        let blind = Blind::new([7; 32]);
         let info = StreamInfo {
             sink: "siem",
             prev_seq: 41,
             dropped: 3,
             omit_arguments: true,
+            blind: Some(&blind),
         };
         let line = webhook_line(&e, &info);
         let v: Value = serde_json::from_str(&line).unwrap();
@@ -267,6 +317,13 @@ mod tests {
             .clone()
             .unwrap();
         assert!(!line.contains(&call_hash), "{line}");
+        // Nor the plain hashes: the blinded ones, under their own names, and the marker.
+        // (The first entry's `prev_hash` is all zeros, as is this record's `chain_digest`.)
+        assert!(!line.contains(&e.entry_hash), "{line}");
+        assert!(v.get("entry_hash").is_none() && v.get("prev_hash").is_none());
+        assert_eq!(v["blinded_entry_hash"], blind.hash(&e.entry_hash));
+        assert_eq!(v["blinded_prev_hash"], blind.hash(&e.prev_hash));
+        assert_eq!(v["stream"]["hashes"], BLINDED_HASHES);
         assert_eq!(v["stream"]["dropped"], 3);
         assert_eq!(v["stream"]["prev_seq"], 41);
 
@@ -280,10 +337,64 @@ mod tests {
         );
         let w: Value = serde_json::from_str(&whole).unwrap();
         assert!(w["stream"].get("omitted").is_none());
+        assert!(w["stream"].get("hashes").is_none());
+        assert_eq!(w["entry_hash"], e.entry_hash);
         assert_eq!(w["record"]["budget"]["refused"]["requested"], 4321);
         // A record with none of those members lists only what it had.
         let mut bare = json!({"arguments_digest": "x"});
         assert_eq!(omit_arguments(&mut bare), vec!["arguments_digest"]);
+    }
+
+    /// The attack on an unsalted hash: a reader of an `omit_arguments` line guesses the
+    /// arguments, puts back the members they make, hashes the rebuilt record and compares.
+    /// Even given the true `prev_hash` (which the line does not carry), no guess can be
+    /// checked against the line without the blind key: the line has no value any guess hashes
+    /// to. With the key (which a receiver does not have) the right guess does match, so the
+    /// check is not vacuous.
+    #[test]
+    fn guessing_omitted_arguments_fails_without_the_blind_key() {
+        let e = entry();
+        let blind = Blind::new([42; 32]);
+        let info = StreamInfo {
+            sink: "siem",
+            prev_seq: 0,
+            dropped: 0,
+            omit_arguments: true,
+            blind: Some(&blind),
+        };
+        let line: Value = serde_json::from_str(&webhook_line(&e, &info)).unwrap();
+        let text = line.to_string();
+        let mut guesses = Vec::new();
+        for amount in [1, 2, 3, 4, 5, 10] {
+            for to in ["alice", "bob", "carol", "dave", "erin"] {
+                guesses.push(json!({"amount": amount, "to": to}));
+            }
+        }
+        let mut matched_with_key = 0;
+        for g in &guesses {
+            let call = ToolCall::new("bank", "send", g.clone());
+            let mut rebuilt = line["record"].clone();
+            rebuilt["arguments_digest"] = json!(call.arguments_digest());
+            rebuilt["approval"]["call_hash"] = json!(call.call_hash());
+            let r: DecisionRecord = serde_json::from_value(rebuilt).unwrap();
+            // The attacker's best case: the real predecessor hash.
+            let candidate = AuditEntry::next(None, r);
+            assert_eq!(candidate.prev_hash, e.prev_hash);
+            assert!(
+                !text.contains(&candidate.entry_hash),
+                "a guess is checkable without the key: {g}"
+            );
+            if line["blinded_entry_hash"] == blind.hash(&candidate.entry_hash) {
+                matched_with_key += 1;
+                assert_eq!(g, &json!({"amount": 5, "to": "bob"}));
+            }
+        }
+        assert_eq!(guesses.len(), 30);
+        assert_eq!(matched_with_key, 1, "with the key the right guess matches");
+        // Another key gives other values: the receiver of one sink learns nothing for another.
+        let other = Blind::new([43; 32]);
+        assert_ne!(line["blinded_entry_hash"], other.hash(&e.entry_hash));
+        assert_eq!(format!("{blind:?}"), "Blind([redacted])");
     }
 
     #[test]
@@ -294,6 +405,7 @@ mod tests {
             prev_seq: 0,
             dropped: 0,
             omit_arguments: false,
+            blind: None,
         };
         let f = HecFields {
             index: Some("security".into()),

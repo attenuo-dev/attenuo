@@ -186,19 +186,21 @@ fn serialize_url<S: serde::Serializer>(url: &str, serializer: S) -> Result<S::Ok
     serializer.serialize_str(&redacted_url(url))
 }
 
-/// The URL with its query replaced by `[redacted]`, no fragment and no user info: some
-/// collectors take a token in the query. The path is kept so that two sinks can be told apart.
+/// The URL's scheme, host and port only: a path, a query or a fragment becomes `/[redacted]`,
+/// and user info is dropped, since some collectors take a token in the path (a webhook URL
+/// with a secret path) or the query. The sink's `name` tells two sinks apart.
 pub fn redacted_url(url: &str) -> String {
-    let Ok(mut u) = reqwest::Url::parse(url) else {
+    let Ok(u) = reqwest::Url::parse(url) else {
         return "(not a URL)".into();
     };
-    let _ = u.set_username("");
-    let _ = u.set_password(None);
-    u.set_fragment(None);
-    if u.query().is_some() {
-        u.set_query(Some("[redacted]"));
-    }
-    u.to_string()
+    let host = u.host_str().unwrap_or("");
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let rest = if u.path() == "/" && u.query().is_none() && u.fragment().is_none() {
+        "/"
+    } else {
+        "/[redacted]"
+    };
+    format!("{}://{host}{port}{rest}", u.scheme())
 }
 
 /// `sha256:<hex>` of a variable's name, as `[upstreams.credential] secret_env` serializes.
@@ -496,25 +498,34 @@ fn source(at: &str, what: &str, env: Option<&str>, path: Option<&PathBuf>) -> an
 mod tests {
     use super::*;
 
-    /// The serialized URL keeps scheme, host, port and path, and never the query, the
+    /// The serialized URL keeps scheme, host and port only: never the path, the query, the
     /// fragment or user info.
     #[test]
-    fn the_serialized_url_has_no_query() {
+    fn the_serialized_url_has_only_its_host() {
         let hidden = format!("q{}", "7".repeat(20));
         let s = ExportSinkConfig::new(
             "siem",
             ExportFormat::Webhook,
-            format!("https://u:{hidden}@siem.example:8443/in/path?sig={hidden}#{hidden}"),
+            format!("https://u:{hidden}@siem.example:8443/in/{hidden}?sig={hidden}#{hidden}"),
         );
         let text = serde_json::to_string(&s).unwrap();
         assert!(!text.contains(&hidden), "{text}");
         assert!(
-            text.contains("https://siem.example:8443/in/path?[redacted]"),
+            text.contains("\"https://siem.example:8443/[redacted]\""),
             "{text}"
         );
+        assert!(!format!("{s:?}").contains(&hidden));
         assert_eq!(
-            redacted_url("https://siem.example/in"),
-            "https://siem.example/in"
+            redacted_url(&format!("https://siem.example/hooks/{hidden}")),
+            "https://siem.example/[redacted]"
+        );
+        assert_eq!(
+            redacted_url("https://siem.example/"),
+            "https://siem.example/"
+        );
+        assert_eq!(
+            redacted_url("http://[::1]:9000/x"),
+            "http://[::1]:9000/[redacted]"
         );
     }
 
