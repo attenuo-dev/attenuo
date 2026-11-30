@@ -1,5 +1,5 @@
 ---
-status: proposed (amendment proposed 2026-11-30 by ADR-0037, see [More Information](#more-information))
+status: proposed (amendment accepted 2026-11-30, see [the amendment](#amendment-sign-after-commit))
 date: 2026-11-29
 decision-makers: []
 consulted: []
@@ -143,6 +143,8 @@ At start (`vault_signer::connect`): check the section, read the token, build the
 
 ### Latency, availability and failing closed
 
+The [amendment](#amendment-sign-after-commit) of 2026-11-30 moved the checkpoint signatures out of the audit log's transactions. This section describes the design before it; the amendment says what replaced each part.
+
 **Where the time goes.** A root mint waits for two Vault round trips, an exchange for one, a granted approval's answer for one, an audit checkpoint for one. On a LAN a Transit signature should take a few milliseconds. That has not been measured, and a benchmark against a real Vault is a follow-up. A checkpoint is signed inside the audit writer's transaction, so every `checkpoint_every` entries the writer holds its lock for one Vault round trip and other appends wait that long.
 
 **Timeouts and retries.** Each request has `timeout_ms` (default 1000, connection included). A signature is asked up to `max_attempts` times (default 2) when Vault cannot be reached, times out, redirects, or answers `429` or `5xx`, with a jittered pause between attempts (half to all of 25, 50, then 100 ms). A signature is idempotent (deterministic, no side effect in Vault but its audit entry), so retrying is safe. A `4xx` is not retried, a signature that does not verify is never retried, and a refused token gets one more try only after a token file changed.
@@ -233,23 +235,33 @@ What it does not protect:
 4. PKCS#11.
 5. A budget refund and its audit record in one transaction, so that a refund whose record cannot be written is not applied either (above).
 6. The weak-key check for IdP, actor and client JWKS and for DPoP proof keys.
-7. Sign checkpoints after the audit transaction commits instead of inside it, so a slow Vault does not hold the writer's lock (the checkpoint bound would then need a new argument). Proposed in ADR-0037; see the amendment below.
+7. ~~Sign checkpoints after the audit transaction commits instead of inside it.~~ Done: see the amendment below.
 8. Cache an approval's token, so polling a granted approval does not ask Vault each time.
 9. Measure the latency of a mint and of an append at a checkpoint against a real Vault.
 
-### Amendment proposed by ADR-0037 (2026-11-30)
+### Amendment: sign after commit
 
-[ADR-0037](0037-postgres-and-high-availability.md), section 6, proposes follow-up 7 above for both backends: checkpoints are signed after the commit of the entry they name, outside every lock, and inserted by seq. If it is accepted, this ADR changes as follows. The checkpoint bytes, the formats and the verifiers do not change.
+Status: accepted, 2026-11-30. Proposed by [ADR-0037](0037-postgres-and-high-availability.md), section 6, and made for SQLite in PR 4a of the [Postgres and HA plan](../design/postgres-ha-plan.md).
 
-1. `SIGNING_BUDGET` (2500 ms) bounds one signature (a checkpoint or an anchor), and how long an append waits for the signer. It no longer bounds a write transaction, since no transaction signs.
-2. The bound is counted from the newest checkpoint, not from the missed multiple of `checkpoint_every`.
-3. An append batch makes no signature. Ordinary records are taken until the tail reaches `checkpoint_every + min(64, checkpoint_every)` entries past the newest checkpoint. That prefix commits. The rest waits for the signer up to `SIGNING_BUDGET`, then is retried record by record as today, so its `slack_eligible` records may go `min(64, checkpoint_every)` further.
-4. The bound "never `checkpoint_every + min(64, checkpoint_every)` or more entries past the missed multiple" becomes "never `checkpoint_every + 2 x min(64, checkpoint_every)` or more entries past the newest checkpoint". At the default `checkpoint_every` of 1000 that is at most 1,127 unsigned entries instead of 1,063.
-5. One signer thread is level-triggered: it derives what is owed from the store, at start, every second while something is owed, and when the head moves. It is the one probe let through the fail-fast window. When the signer answers again, the head is checkpointed at once, whether or not anything is appended.
-6. The timer and `GET /admin/audit/checkpoint` ask the signer thread and wait; they do not sign in their own transaction.
-7. A prune runs on the writer thread. It signs its "before" checkpoint and its anchor before its transaction, and its "after" checkpoint after it. Appends wait for it at most `2 x SIGNING_BUDGET`.
-8. `cluster.promote` joins `SLACK_TOOLS`, only when its record says no config digest differs from the old leader's.
-9. A slow signer no longer holds the SQLite write lock. A revocation commits at once, but may still wait for its record.
+Checkpoints are signed after the commit of the entries they name, with no transaction open and no lock held while the signer works, and stored by seq. The checkpoint bytes, the formats and the verifiers do not change: a checkpoint at a boundary signs the same `[seq, head_hash, at, kid]` as before, with the boundary entry's own time.
+
+1. `SIGNING_BUDGET` (2500 ms) bounds one signature (a checkpoint or an anchor), and how long an append batch waits for the signer. It no longer bounds a write transaction, since no transaction signs.
+2. The bounds are counted from the newest checkpoint, whatever made it (a boundary, the timer, `GET /admin/audit/checkpoint`, a prune), not from the missed multiple of `checkpoint_every`.
+3. An append batch makes no signature. Ordinary records are taken while the tail stays under `checkpoint_every + min(64, checkpoint_every)` entries past the newest checkpoint. That prefix commits. The rest waits for the signer, at most `SIGNING_BUDGET` for the whole batch, and is committed again; once the wait fails it is tried record by record, so its `slack_eligible` records may go `min(64, checkpoint_every)` further.
+4. The bound "never `checkpoint_every + min(64, checkpoint_every)` or more entries past the missed multiple" becomes "never `checkpoint_every + 2 x min(64, checkpoint_every)` or more entries past the newest checkpoint". At the default `checkpoint_every` of 1000 that is at most 1,127 unsigned entries instead of 1,063. Ordinary records stop at 1,063. The tamper bound is larger: see the [threat model](../spec/threat-model.md).
+5. One signer thread per store is level-triggered: each pass derives what is owed from the store (the "after" checkpoint of the newest prune, the last multiple of `checkpoint_every` past the newest checkpoint, or the head when that multiple was there already when the thread last looked, and a checkpoint of the head when one was asked for). A commit that owes a checkpoint wakes it; while its last pass failed it tries again every second, so the head is checkpointed as soon as the signer answers, with no append. It runs a pass at start, so a checkpoint owed when the process stopped is signed then. Its requests go through the same fail-fast window as every other signature.
+6. A pass stores what it signed in one transaction under the write gate, committed with `synchronous=FULL`, and only then calls the checkpoint hook (the sink). Before storing, it checks each signature against the store as it is then: the `kid` must be the key in force (a key swapped meanwhile is not stored), and the entry at the seq must still have the hash that was signed. It inserts with `INSERT OR IGNORE` and reads the row back: the same seq and hash returns the stored row, another hash at that seq is reported as corruption and neither is used.
+7. The timer and `GET /admin/audit/checkpoint` ask the signer thread and wait for its pass, at most `SIGNING_BUDGET`; they do not sign in their own transaction. The endpoint answers `503 signer_unavailable` when the pass gave no signature in that time.
+8. A prune signs its "before" checkpoint and its anchor before its transaction, each within its own `SIGNING_BUDGET`, and the signer thread signs its "after" checkpoint after the commit. Inside the transaction every guard is checked again against the store, and so are the values it signed: the boundary, the previous anchor, the head and the key. Any change refuses the prune with nothing written. The prune holds the store's connection (not a transaction, not the write gate) from its first read to its commit, so appends on that store wait for it at most `2 x SIGNING_BUDGET`; other writers on the file (the lease store) do not wait.
+9. `cluster.promote` is in `SLACK_TOOLS`, and its record may use the slack only when its reason is `promote_no_config_drift` (no configuration digest differs from the old leader's). Nothing writes that record yet.
+10. A slow signer no longer holds the SQLite write lock. A record appended with `append_with_slack` (an operator's revocation or reload) takes the connection itself instead of queueing behind the writer, so it commits at once even while an ordinary batch waits for the signer at the bound.
+11. Dropping the store stops the thread: its last pass signs what is owed if the signer answers within `SIGNING_BUDGET`, and the drop waits at most one second more. A thread still waiting on a signer that ignores its deadline is then abandoned: it stores nothing more and exits when the signer returns.
+
+Where this differs from ADR-0037, section 6, and why:
+
+- ADR-0037 says a prune runs on the writer thread. Here it runs on its caller's thread holding the store's connection, which keeps every append of the store out for the same time, with less code. The bound on appends is the same.
+- ADR-0037 inserts the "before" checkpoint before the prune's transaction. Here it is inserted inside it, so a prune refused by the second check writes nothing at all. This is the stricter reading.
+- ADR-0037 has the thread look "every second while something is owed". Here it looks on every wake, and every second only while its last pass failed: a pass that succeeds leaves nothing owed but what was committed since, and that commit woke it.
 
 ### Vault API facts used from memory
 
