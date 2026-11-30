@@ -339,7 +339,9 @@ async fn tokens_and_checkpoints_are_signed_by_the_vault_key() {
     // The server's own verifier takes it: renewal checks the token.
     assert_eq!(h.renew(&token).await, StatusCode::OK);
     // ou_sig and the JWS, and the checkpoints the audit records reached: every signature
-    // Vault made was counted, and each one verified.
+    // Vault made was counted, and each one verified. Checkpoints are signed after the
+    // commit, on the signer's thread: wait for them, so that both counts are read at rest.
+    h.state.audit.settle_checkpoints().unwrap();
     let made = h.signs();
     assert!(made >= 5, "{made}");
     assert_eq!(h.metric("ok"), u64::try_from(made).unwrap());

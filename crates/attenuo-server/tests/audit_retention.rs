@@ -105,6 +105,9 @@ impl Harness {
     async fn fill(&self, n: usize) {
         for i in 0..n {
             self.state.audit.append(record(i, old())).unwrap();
+            // Checkpoints are signed after the commit: wait for each one, so that every
+            // boundary has its own.
+            self.state.audit.settle_checkpoints().unwrap();
         }
         let last = (n as u64 / 10) * 10;
         let sink = self.state.checkpoint_sink.as_ref().unwrap();
@@ -493,6 +496,7 @@ async fn every_guard_refuses_through_the_route() {
             .audit
             .append(record(i, OffsetDateTime::now_utc()))
             .unwrap();
+        h.state.audit.settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(30, None).await;
     refuse(status, &body, "prune_too_recent");
@@ -526,6 +530,7 @@ async fn every_guard_refuses_through_the_route() {
     );
     for _ in 0..10 {
         h.state.audit.append(record(0, old())).unwrap();
+        h.state.audit.settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(40, None).await;
     refuse(status, &body, "prune_in_progress");

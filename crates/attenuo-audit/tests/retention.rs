@@ -510,6 +510,7 @@ fn every_guard_refuses_and_writes_nothing() {
     let leases = SqliteLeaseStore::open(&path).unwrap();
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let refuse = |through: u64, limits: &PruneLimits| {
         let before = snapshot(&log);
@@ -674,6 +675,7 @@ fn a_crash_at_each_step_of_the_transaction_leaves_the_old_log() {
         );
         for i in 0..35 {
             log.append(record(i)).unwrap();
+            log.settle_checkpoints().unwrap();
         }
         seen.lock().unwrap().clear();
         let before = snapshot(&log);
@@ -707,6 +709,7 @@ fn a_stop_between_delete_batches_resumes_after_reopen() {
             let log = file_log(&path, &issuer, 10);
             for i in 0..55 {
                 log.append(record(i)).unwrap();
+                log.settle_checkpoints().unwrap();
             }
             prune(&log, 40, Some("cd")).unwrap();
             for _ in 0..batches_before_stop {
@@ -926,6 +929,7 @@ fn concurrent_appends_during_a_prune_are_kept() {
     let log = Arc::new(file_log(&path, &issuer, 50));
     for i in 0..400 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let seqs: Arc<Mutex<Vec<u64>>> = Arc::default();
     let threads: Vec<_> = (0..4)
@@ -1196,6 +1200,7 @@ fn a_verify_that_overlaps_a_prune_walks_again() {
     let log = Arc::new(file_log(&path, &issuer, 10));
     for i in 0..35 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     let during = log.clone();
     log.on_next_verify_walk(move || {
@@ -2116,6 +2121,7 @@ fn an_export_refuses_a_prune_that_commits_while_it_is_written() {
     let log = file_log(&path, &issuer, 10);
     for i in 0..45 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
     // A second handle on the same file, as another server process would be.
     let other = file_log(&path, &issuer, 10);

@@ -14,7 +14,6 @@ use time::macros::datetime;
 
 use super::leases::SqliteLeaseStore;
 use super::log::{SqliteAudit, SqliteTx, SIGNING_BUDGET};
-use crate::PruneLimits;
 use super::signer::{RETRY_EVERY, STOP_WAIT};
 use super::tests::{issuer, own_record, record, revocation};
 use super::{ExportSinkSpec, ExportStart, PruneGuard};
@@ -27,6 +26,7 @@ use crate::checkpoint::Checkpoint;
 use crate::error::AuditError;
 use crate::log::AuditSink;
 use crate::store::LeaseRegistry;
+use crate::PruneLimits;
 
 /// How long a test waits on a channel before it calls the step that should have happened
 /// missing. Never reached when the code is right.
