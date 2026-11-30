@@ -95,6 +95,11 @@ export interface AuditExportFilter {
   chainId?: string;
   /** The record's `tool`, for example `token.exchange`. */
   tool?: string;
+  /**
+   * `allow` also matches an allow that was stopped before the forward (ADR-0037 section 11):
+   * the call's leases were revoked after its allow was recorded, and a later `decision` record,
+   * `deny` with the lease reason, names the allow in its `decision_id`.
+   */
   decision?: Decision;
 }
 
@@ -107,7 +112,12 @@ export interface LeaseStatus {
   revokeReason: string | undefined;
 }
 
-/** One row of the hash-chained audit log; `record` is the decision record. */
+/**
+ * One row of the hash-chained audit log; `record` is the decision record. An allow record means
+ * the call was decided, not that it was forwarded: a call whose leases were revoked after its
+ * allow was recorded is stopped, and a later `decision` record (`deny`, the lease reason) names
+ * the allow in `record.decision_id` (ADR-0037 section 11).
+ */
 export interface AuditEntry {
   seq: number;
   record: Json;
@@ -421,6 +431,11 @@ export interface AuditQuery {
    * `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin`, `search`.
    */
   kind?: string | readonly string[];
+  /**
+   * `allow` also matches an allow that was stopped before the forward (ADR-0037 section 11):
+   * the call's leases were revoked after its allow was recorded, and a later `decision` record,
+   * `deny` with the lease reason, names the allow in its `decision_id`.
+   */
   decision?: Decision;
   reason?: string;
   /** The record's `originating_subject`. */

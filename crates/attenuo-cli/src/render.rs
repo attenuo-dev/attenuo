@@ -286,8 +286,14 @@ fn audit_entry_line(e: &Value) -> String {
         _ => String::new(),
     };
     if detail.is_empty() {
+        // The follow-up `deny` of a call stopped after its allow was recorded (ADR-0037
+        // section 11) names that allow: the only `decision` record with a `decision_id`.
+        let stops = match r["decision_id"].as_str() {
+            Some(allow) if kind == "decision" => format!("  stops allow {allow}"),
+            _ => String::new(),
+        };
         return format!(
-            "#{:<4} {}  {:<5} {}/{}  {} {}  reason={}  id={}",
+            "#{:<4} {}  {:<5} {}/{}  {} {}  reason={}{}  id={}",
             seq,
             s(r, "at"),
             s(r, "decision").to_uppercase(),
@@ -296,6 +302,7 @@ fn audit_entry_line(e: &Value) -> String {
             who,
             s(r, "originating_subject"),
             s(r, "reason"),
+            stops,
             s(r, "id"),
         );
     }
@@ -1156,6 +1163,21 @@ mod tests {
         let mut without = with.clone();
         without["record"].as_object_mut().unwrap().remove("kind");
         assert_eq!(fmt_audit_entry(&without), want);
+    }
+
+    #[test]
+    fn a_follow_up_line_names_the_allow_it_stops() {
+        let e = entry(
+            6,
+            "decision",
+            json!({"decision": "deny", "reason": "lease_revoked", "decision_id": "allow1"}),
+        );
+        assert_eq!(
+            fmt_audit_entry(&e),
+            "#6    2026-10-24T10:00:00Z  DENY  github/read_file  planner > coder for alice  reason=lease_revoked  stops allow allow1  id=rec1"
+        );
+        let view = render_entry_view(&json!({"entry": e}));
+        assert!(view.starts_with(&fmt_audit_entry(&e)), "{view}");
     }
 
     #[test]

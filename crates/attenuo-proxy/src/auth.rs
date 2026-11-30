@@ -487,6 +487,13 @@ pub trait Authorizer: Send + Sync {
 
     /// Decide one call. Implementations must also record the decision (audit) and return the
     /// record's id in [`AuthDecision::decision_id`].
+    ///
+    /// The lease check of a decision runs before its record is written, so a revocation can
+    /// land in between (ADR-0037 section 11). An implementation that checks the chain's
+    /// leases again after its own append, and stops the call there, says so with
+    /// [`Authorizer::rechecks_after_append`]; for any other, the proxy calls
+    /// [`Authorizer::recheck_allowed`] before every forward (or gateway `200`) that carries an
+    /// allowed call.
     async fn authorize(
         &self,
         chain: &DelegationChain,
@@ -497,7 +504,9 @@ pub trait Authorizer: Send + Sync {
     /// [`Authorizer::authorize`] with what the proxy knows about the call besides the chain:
     /// a presented approval token and the calling hop's key binding. The proxy always calls
     /// this. The default ignores the context, so authorizers that know nothing of approval
-    /// tokens keep working; the server's authorizer overrides it.
+    /// tokens keep working; the server's authorizer overrides it. The re-check after the
+    /// append is as for [`Authorizer::authorize`]: an override that re-checks says so with
+    /// [`Authorizer::rechecks_after_append`], and the proxy re-checks for any other.
     async fn authorize_with(
         &self,
         chain: &DelegationChain,
@@ -507,6 +516,56 @@ pub trait Authorizer: Send + Sync {
     ) -> AuthDecision {
         let _ = ctx;
         self.authorize(chain, call, now).await
+    }
+
+    /// Whether [`Authorizer::authorize`] and [`Authorizer::authorize_with`] check the chain's
+    /// leases again after they record an allow, and deny the call when the chain is no longer
+    /// live (ADR-0037 section 11). The default, `false`, makes the proxy call
+    /// [`Authorizer::recheck_allowed`] before every forward that carries an allowed call, so
+    /// an authorizer that knows nothing of this is safe. The server's authorizer re-checks
+    /// inside its decision and answers `true`; the proxy then re-checks only requests whose
+    /// decision is no longer the last check before the forward (a batch).
+    fn rechecks_after_append(&self) -> bool {
+        false
+    }
+
+    /// The lease re-check after the append (ADR-0037 section 11) for allowed calls of `chain`
+    /// that are about to be forwarded: the calls of a JSON-RPC batch, each decided by
+    /// [`Authorizer::authorize_with`] before the messages after it were screened, or any
+    /// allowed call of an authorizer that does not re-check after its own append
+    /// ([`Authorizer::rechecks_after_append`]). The proxy calls this once per request, just
+    /// before the forward. `allowed` pairs each call with the decision id its allow returned.
+    ///
+    /// `Ok` when every lease of `chain` is live. Otherwise `Err` holds one denial per call, in
+    /// order, with the lease reason and the id of the record that stops it; the proxy then
+    /// forwards nothing of the batch. Implementations that keep an audit log must append, for
+    /// each call, a `deny` record whose `decision_id` names the allow. The default calls
+    /// [`Authorizer::check_active`] and records nothing, so it fails closed; the server's
+    /// authorizer overrides it. An `Err` with fewer denials than calls still stops every
+    /// call: those without a denial are refused under a lease refusal record the proxy writes
+    /// ([`Authorizer::record_rejection_checked`]), or with no id when it cannot be written.
+    async fn recheck_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        now: OffsetDateTime,
+    ) -> Result<(), Vec<AuthDecision>> {
+        let Err(e) = self.check_active(chain, now).await else {
+            return Ok(());
+        };
+        Err(allowed
+            .iter()
+            .map(|_| AuthDecision {
+                decision: Decision::Deny,
+                reason: e.reason().to_string(),
+                decision_id: Uuid::new_v4(),
+                approval: None,
+                limit: None,
+                untrusted_args: None,
+                usage: None,
+                declined: None,
+            })
+            .collect())
     }
 
     /// How user subjects are written into the proxy's log lines (`[logging]
@@ -817,6 +876,41 @@ mod challenge_tests {
                 },
                 "{bad:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod recheck_default_tests {
+    use super::*;
+    use crate::testing::{test_chain, StaticAuthorizer};
+    use attenuo_core::Capability;
+
+    /// The default re-check before a batch is forwarded (ADR-0037 section 11) asks
+    /// `check_active`: nothing on a live chain, and one denial per call, with the lease
+    /// reason, once the lease is revoked.
+    #[tokio::test]
+    async fn the_default_recheck_fails_closed_on_a_dead_chain() {
+        let chain = test_chain("alice", "coder", [Capability::new("github", "*")]);
+        let a = StaticAuthorizer::new().with_chain("t", chain.clone());
+        let calls = [
+            (
+                ToolCall::new("github", "read_file", serde_json::json!({})),
+                Uuid::new_v4(),
+            ),
+            (
+                ToolCall::new("github", "create_issue", serde_json::json!({})),
+                Uuid::new_v4(),
+            ),
+        ];
+        let now = OffsetDateTime::now_utc();
+        assert!(a.recheck_allowed(&chain, &calls, now).await.is_ok());
+        a.revoke("t");
+        let stops = a.recheck_allowed(&chain, &calls, now).await.unwrap_err();
+        assert_eq!(stops.len(), 2);
+        for s in stops {
+            assert_eq!(s.decision, Decision::Deny);
+            assert_eq!(s.reason, "lease_revoked");
         }
     }
 }

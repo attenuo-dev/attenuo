@@ -524,6 +524,10 @@ pub struct RefundBody {
 /// decision charged (run-limits design section 3.5) is returned too; `refunded` counts only
 /// token-limit counters, so it is 0 for a call that charged usage alone.
 ///
+/// The id of the follow-up `deny` that stopped an allowed call after its allow was recorded
+/// (ADR-0037 section 11) refunds that allow: the refund, its record and the answer's
+/// `decision_id` are the allow's, as if the allow's id had been given.
+///
 /// As with a revocation, the refund stands if its record cannot be written; the response
 /// then carries `audit_id: null` and the failure is logged.
 ///
@@ -546,15 +550,26 @@ pub async fn refund_budget(
     let now = state.now();
     state
         .blocking(move |state| {
-            let refunded = state
-                .leases
-                .refund(&decision_id, now)
-                .map_err(|e| match e {
-                    // Why there is no charge is in the audit log; the rest is the
-                    // central mapping (409 `already_refunded` included).
-                    AuditError::UnknownCharge(_) => no_charge_refusal(state, &decision_id),
-                    other => other.into(),
-                })?;
+            // Why there is no charge is in the audit log; the rest is the central mapping
+            // (409 `already_refunded` included).
+            let refused = |id: &str, e: AuditError| match e {
+                AuditError::UnknownCharge(_) => no_charge_refusal(state, id),
+                other => ApiError::from(other),
+            };
+            let (decision_id, refunded) = match state.leases.refund(&decision_id, now) {
+                Ok(n) => (decision_id, n),
+                // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
+                // 11) charged nothing: refund the allow it names. Only a decision with no
+                // charge can be one, so no other refusal reads the audit log here.
+                Err(AuditError::UnknownCharge(_)) => match stopped_allow(state, &decision_id) {
+                    Some(allow) => match state.leases.refund(&allow, now) {
+                        Ok(n) => (allow, n),
+                        Err(e) => return Err(refused(&allow, e)),
+                    },
+                    None => return Err(no_charge_refusal(state, &decision_id)),
+                },
+                Err(e) => return Err(e.into()),
+            };
             state.metrics.budget_refunded(RefundSource::Operator);
             tracing::warn!(decision = ?decision_id, reason = ?reason, refunded, "budget refunded");
             // The refund stands without its record (see ADR-0035): the record it would have
@@ -576,6 +591,22 @@ pub async fn refund_budget(
             })))
         })
         .await
+}
+
+/// The allow that the record `id` stopped, when `id` is the follow-up `deny` the lease
+/// re-check after the append writes for a call stopped after its allow (ADR-0037 section
+/// 11): a `decision` record whose `decision_id` names the allow. `None` for any other id,
+/// and when the audit log cannot be read.
+fn stopped_allow(state: &AppState, id: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(id).ok()?;
+    // A failed read is not this refund's answer: the refusal that follows reads the log again
+    // and says so.
+    let entry = state.audit.entry_by_record_id(&id.to_string()).ok()??;
+    let record = entry.record;
+    (record.kind == RecordKind::Decision && record.decision == Decision::Deny)
+        .then_some(record.decision_id)
+        .flatten()
+        .map(|allow| allow.to_string())
 }
 
 /// The refusal of a refund whose decision has no entry in the charge log, told apart by the

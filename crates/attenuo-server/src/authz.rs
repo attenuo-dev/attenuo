@@ -120,6 +120,8 @@ mod budget_tests;
 #[cfg(test)]
 mod outbound_tests;
 #[cfg(test)]
+mod recheck_tests;
+#[cfg(test)]
 mod run_lock_tests;
 #[cfg(test)]
 mod tests;

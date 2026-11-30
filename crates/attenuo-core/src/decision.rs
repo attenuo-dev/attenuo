@@ -181,8 +181,13 @@ pub struct DecisionRecord {
     /// Absent (false) on every other record, which keeps their hashes unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cert_bound: bool,
-    /// For a [`RecordKind::ToolResult`] record: the id of the decision record of the call the
-    /// result answers. Absent on every other kind, which keeps their hashes unchanged.
+    /// The id of another record this one is about. For a [`RecordKind::ToolResult`] record:
+    /// the decision record of the call the result answers. For an approval request or grant:
+    /// the gated decision. For a [`RecordKind::Decision`] record: the allow that this `deny`
+    /// stopped, when the lease re-check after the append found the chain no longer live
+    /// before the call was forwarded (ADR-0037 section 11); the allow stays in the log, and
+    /// the call was not forwarded. No other decision record has it. Absent when there is no
+    /// such record, which keeps the hashes of older records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_id: Option<Uuid>,
     /// For a [`RecordKind::ToolResult`] record: what was recorded about the result. Absent on

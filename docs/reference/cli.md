@@ -484,7 +484,7 @@ would revoke 1 lease(s) if revoked now
 
 ### `budget refund <ID> --reason TEXT`
 
-Give back to every run-limit counter what one allowed decision charged, once, for a call whose effect did not happen (`POST /admin/budgets/refund`). `ID` is the decision record's id: the `id=` that `audit tail` prints for the allowed call, or the AuthZEN `context.decision_id`. `--reason` is required and must not be blank; it is recorded in the `admin.budget.refund` audit record the server appends. The run usage the decision charged is given back too, but `refunded` counts only the token-limit counters, so a call that charged usage alone answers 0. A `distinct` value counts as refunded only when no other unrefunded decision used it (SR-62): until then it stays counted, and a refund that frees nothing answers 0. `--json` prints the server's `{decision_id, refunded, reason, audit_id}`. Needs the admin token.
+Give back to every run-limit counter what one allowed decision charged, once, for a call whose effect did not happen (`POST /admin/budgets/refund`). `ID` is the decision record's id: the `id=` that `audit tail` prints for the allowed call, or the AuthZEN `context.decision_id`. `ID` may also be the id of the `deny` that stopped an allowed call after its allow was recorded (the `id=` of a line that says `stops allow <allow id>`, or the `data.decision_id` the agent got): the refund is then the allow's, and `decision_id` in the answer and the audit record is the allow's id. `--reason` is required and must not be blank; it is recorded in the `admin.budget.refund` audit record the server appends. The run usage the decision charged is given back too, but `refunded` counts only the token-limit counters, so a call that charged usage alone answers 0. A `distinct` value counts as refunded only when no other unrefunded decision used it (SR-62): until then it stays counted, and a refund that frees nothing answers 0. `--json` prints the server's `{decision_id, refunded, reason, audit_id}`. Needs the admin token.
 
 ```console
 $ attenuo budget refund 9f35c2a1-... --reason "upstream timed out"
@@ -516,7 +516,7 @@ Show the most recent audit entries, oldest of them first. Filters keep only matc
 | `-f`, `--follow` | off | Keep polling for new matching entries. |
 | `--interval-ms` | 1000 | Polling interval with `--follow`. |
 | `--kind` | all | Record kind: `decision`, `tool_result`, `approval_request`, `approval_grant`, `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin` or `search`. Repeatable, or comma-separated; any of them matches. |
-| `--decision` | all | `allow` or `deny`. It matches every kind whose record carries that decision: the `tool_result` record of an allowed call is `allow` too, so add `--kind decision` to get only decision records (for example to find the `id=` for `budget refund`). |
+| `--decision` | all | `allow` or `deny`. It matches every kind whose record carries that decision: the `tool_result` record of an allowed call is `allow` too, so add `--kind decision` to get only decision records (for example to find the `id=` for `budget refund`). An allow that the lease re-check stopped before the forward is still an `allow` record; the `deny` that stopped it prints `stops allow <allow id>` (see below). |
 | `--reason` | all | The record's `reason` (`policy_deny`, `lease_revoked`, ...). |
 | `--subject` | all | The originating user. |
 | `--agent` | all | An agent anywhere in the record's chain. |
@@ -525,6 +525,8 @@ Show the most recent audit entries, oldest of them first. Filters keep only matc
 | `--tool` | all | The tool. attenuo's own records use `token.root`, `token.exchange`, `lease.renew` and `admin.*`. |
 | `--chain-id` | all | The delegation chain (the lease id of its first hop). |
 | `--since`, `--until` | | RFC 3339 times: records with `at` in `[since, until)`. |
+
+A call whose leases were revoked (or expired) after its allow was recorded and before it was forwarded is stopped ([audit log](../concepts/audit-log.md#calls-stopped-after-their-allow)): its allow stays in the log, and a later `deny` with the lease reason names it. That line reads `DENY ... reason=lease_revoked  stops allow <allow id>  id=<its own id>`. To list them, `attenuo audit tail --kind decision --decision deny --reason lease_revoked` and look for `stops allow`.
 
 Refused token exchanges and refused lease renewals are kind `decision`, not `exchange` or `lease_renew`, so `--kind exchange` lists issued exchanges only. Find the refusals by tool and decision, then open one by the `decision <id>` the CLI printed under the error:
 
