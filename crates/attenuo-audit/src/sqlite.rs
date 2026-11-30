@@ -48,6 +48,10 @@ mod span_counts;
 mod tests;
 mod wal;
 
+pub use crate::prune::{
+    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
+};
 pub use backup::{backup, backup_with_timeout, BackupError, BackupReport, BACKUP_BUSY_TIMEOUT};
 pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
@@ -66,10 +70,6 @@ pub use log::{
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
-pub use retention::{
-    AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
-    PrunePlan, PruneStep, SinkProgress, StoredAnchor,
-};
 pub use span_counts::SpanCountMismatch;
 pub use wal::{
     WalCheckpoint, WalStats, CHECKPOINT_PRESYNC_LEAD, DEFAULT_WAL_CHECKPOINT_INTERVAL,

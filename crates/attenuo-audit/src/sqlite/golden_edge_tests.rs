@@ -29,11 +29,11 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 
 use super::log::{SqliteAudit, SIGNING_BUDGET};
-use super::retention::{PruneExpect, PruneLimits, SinkProgress};
 use super::{Durability, ExportSinkSpec, ExportStart};
 use crate::audit_store::{AuditExportCursors, AuditRetention};
 use crate::error::AuditError;
 use crate::log::AuditEntry;
+use crate::prune::{PruneExpect, PruneLimits, SinkProgress};
 
 /// The expected events of every run, one section per run, each headed `=== <name>`.
 const GOLDEN: &str = include_str!("golden_edge_events.txt");

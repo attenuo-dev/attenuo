@@ -1592,6 +1592,28 @@ impl ApprovalStore for MemoryLeaseStore {
         self.approvals.lock()?.remove(id);
         Ok(())
     }
+
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        // The `limit` oldest by position, kept in a max-heap of at most `limit` while the map
+        // is scanned, so the read holds no more than `limit` copies.
+        let mut oldest: std::collections::BinaryHeap<(u64, String)> =
+            std::collections::BinaryHeap::new();
+        let approvals = self.approvals.lock()?;
+        for (pos, a) in approvals.values() {
+            if a.state != ApprovalState::Pending {
+                continue;
+            }
+            oldest.push((*pos, a.id.clone()));
+            if oldest.len() > limit {
+                oldest.pop();
+            }
+        }
+        Ok(oldest
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|(_, id)| approvals.get(&id).map(|(_, a)| a.clone()))
+            .collect())
+    }
 }
 
 impl RunLimits for MemoryLeaseStore {

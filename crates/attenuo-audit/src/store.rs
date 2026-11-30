@@ -596,22 +596,19 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Approvals still in state `pending` (expired or not), oldest first (in the order they
     /// were created), at most `limit`. The server's notifier reads them at start to watch for
-    /// their expiry again. The default takes the oldest of
-    /// [`approvals`](Self::approvals) in state `pending`; the SQLite store reads them in one
-    /// query.
+    /// their expiry again. The read must be bounded by `limit`, not by the number of pending
+    /// approvals: the SQLite store reads them in one query with `LIMIT`, the memory store
+    /// keeps at most `limit` of them while it scans.
+    ///
+    /// Required, with no default: [`approvals`](Self::approvals) lists newest first, so a
+    /// default built on it would read every pending approval to find the oldest.
     ///
     /// # Errors
     ///
     /// A store fault (see [`LeaseStore`]), including a row that cannot be read back as an
     /// approval ([`AuditError::Storage`] for an unknown state or method,
     /// [`AuditError::TimeParse`] for a bad timestamp).
-    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
-        let mut pending = self.approvals(None, Some(ApprovalState::Pending), None, usize::MAX)?;
-        // Newest first: the oldest are at the end.
-        pending.reverse();
-        pending.truncate(limit);
-        Ok(pending.into_iter().map(|(_, a)| a).collect())
-    }
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError>;
 }
 
 /// Run limits (ADR-0010): the counters a decision charges and refunds, with the charge log,
