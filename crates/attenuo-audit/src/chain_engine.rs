@@ -427,8 +427,104 @@ pub(crate) fn no_entry_for_record() -> AuditError {
 }
 
 /// What one transaction of [`append_batch`] commits: the entries of the prefix it wrote and
-/// the records refused at the bound (see [`append_in`]), or the error and every record back.
-pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), AppendFailure>;
+/// the records refused at the bound (see [`append_in`]), or why it did not commit, or may not
+/// have.
+pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), CommitFailure>;
+
+/// Why a transaction of [`append_batch`] wrote nothing it can vouch for (ADR-0037 section 10).
+#[derive(Debug)]
+pub(crate) enum CommitFailure {
+    /// Nothing of it is in the store: it failed before its commit and rolled back (a
+    /// statement, a constraint, a latch, the `BEGIN`), so its records may be committed again.
+    /// The error, and the records back, in order.
+    NotCommitted(AuditError, Vec<DecisionRecord>),
+    /// Its commit was sent and the store cannot say whether it is durable: an I/O error, a
+    /// lost connection or a busy timeout at the commit itself. The store looked the
+    /// transaction's first record id up before answering ([`settle_commit`]). It is never
+    /// committed again, whole or record by record: that could store a record id twice.
+    Uncertain(Uncertain),
+}
+
+impl From<AppendFailure> for CommitFailure {
+    fn from((e, records): AppendFailure) -> Self {
+        CommitFailure::NotCommitted(e, records)
+    }
+}
+
+/// A commit whose outcome was open, as its store settled it ([`CommitFailure::Uncertain`]).
+#[derive(Debug)]
+pub(crate) struct Uncertain {
+    /// What the lookup of the first record id found.
+    pub(crate) outcome: Outcome,
+    /// The commit's own error.
+    pub(crate) error: AuditError,
+    /// How many records the transaction held (its entries, in order).
+    pub(crate) written: usize,
+    /// How many records past them were refused at the bound and never in the transaction.
+    pub(crate) rest: usize,
+}
+
+/// What a store found when it looked up the first record id of a transaction whose commit
+/// failed with its outcome open ([`settle_commit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The record is in the store: the transaction committed, every record of it. `ours`:
+    /// the row is the first entry the transaction wrote (same seq and entry hash), so the
+    /// store treats the commit as it treats any other (hands its rows over to the signer).
+    Committed {
+        /// The row found is the transaction's own first entry.
+        ours: bool,
+    },
+    /// The lookup answered and the record is not there: nothing of the transaction committed.
+    Absent,
+    /// The lookup gave no answer: the transaction may have committed or not.
+    Unknown,
+}
+
+/// The rule of ADR-0037 section 10 for a commit whose outcome was open, the same for every
+/// store: `found` is the store's lookup of the first record id of `entries` (the entries the
+/// transaction wrote), as `(seq, entry_hash)` of the row that holds it. A row means the
+/// transaction committed; a lookup that answered with no row means it did not; a lookup that
+/// failed means the outcome stays unknown. A transaction commits whole, so its first record
+/// stands for all of them.
+pub(crate) fn settle_commit(
+    entries: &[AuditEntry],
+    found: Result<Option<(u64, String)>, AuditError>,
+) -> Outcome {
+    let Some(first) = entries.first() else {
+        // Nothing was in the transaction: nothing can have committed.
+        return Outcome::Absent;
+    };
+    match found {
+        Ok(Some((seq, hash))) => Outcome::Committed {
+            ours: seq == first.seq && hash == first.entry_hash,
+        },
+        Ok(None) => Outcome::Absent,
+        Err(_) => Outcome::Unknown,
+    }
+}
+
+/// The error of a record that is confirmed absent after a commit failed: its caller may undo
+/// what it charged, as for any other failed append.
+fn not_committed(e: &AuditError) -> AuditError {
+    AuditError::Storage(format!(
+        "the audit commit failed and its batch is not in the log (its first record id was \
+         looked up): {e}"
+    ))
+}
+
+/// One result per record of a transaction whose commit was uncertain: the records it held
+/// fail with [`AuditError::OutcomeUnknown`] unless the lookup showed them absent, and the
+/// records refused at the bound, never in it, fail as not committed.
+fn refuse_uncertain(u: Uncertain, out: &mut Vec<Result<AuditEntry, AuditError>>) {
+    let held = |u: &Uncertain| match u.outcome {
+        Outcome::Committed { .. } => AuditError::OutcomeUnknown { found: true },
+        Outcome::Unknown => AuditError::OutcomeUnknown { found: false },
+        Outcome::Absent => not_committed(&u.error),
+    };
+    out.extend((0..u.written).map(|_| Err(held(&u))));
+    out.extend((0..u.rest).map(|_| Err(not_committed(&u.error))));
+}
 
 /// Commit `records` in order, as one transaction when possible; one result per record.
 ///
@@ -448,10 +544,15 @@ pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), Appen
 /// - A record tried alone that still does not fit after a wait that answered (other appends
 ///   took the slots the checkpoint freed) waits and is tried again, until `wait` fails: a
 ///   race for the slot is never an error of its own.
-/// - When a transaction fails (a bad record, a store fault), its records are committed again
-///   one transaction each, in the same order, so one record that cannot be written fails only
-///   its own append. A batch of one is not retried, and neither is a transaction refused with
+/// - When a transaction fails before its commit ([`CommitFailure::NotCommitted`]: a bad
+///   record, a store fault), its records are committed again one transaction each, in the
+///   same order, so one record that cannot be written fails only its own append. A batch of
+///   one is not retried, and neither is a transaction refused with
 ///   [`AuditError::SignerLatched`]: every record of it fails with that error.
+/// - A transaction whose commit was uncertain ([`CommitFailure::Uncertain`], ADR-0037
+///   section 10) is never tried again, whole or record by record, and nothing after it in
+///   the batch is tried: its records fail with [`AuditError::OutcomeUnknown`], unless the
+///   store's lookup showed them absent, and every other record left fails as not committed.
 pub(crate) fn append_batch(
     records: Vec<DecisionRecord>,
     slack: &[bool],
@@ -470,12 +571,16 @@ pub(crate) fn append_batch(
             out.extend(entries.into_iter().map(Ok));
             rest
         }
-        Err((e, _)) if n == 1 => return vec![Err(e)],
-        Err((e, records)) if is_latched(&e) => {
+        Err(CommitFailure::Uncertain(u)) => {
+            refuse_uncertain(u, &mut out);
+            return out;
+        }
+        Err(CommitFailure::NotCommitted(e, _)) if n == 1 => return vec![Err(e)],
+        Err(CommitFailure::NotCommitted(e, records)) if is_latched(&e) => {
             refuse_all(&e, records.len(), &mut out);
             return out;
         }
-        Err((_, records)) => {
+        Err(CommitFailure::NotCommitted(_, records)) => {
             one_by_one(records, 0, &flag, &mut commit, &mut gate, &mut out);
             return out;
         }
@@ -507,15 +612,19 @@ pub(crate) fn append_batch(
                 out.extend(entries.into_iter().map(Ok));
                 rest = still;
             }
-            Err((e, _)) if k == 1 => {
+            Err(CommitFailure::Uncertain(u)) => {
+                refuse_uncertain(u, &mut out);
+                break;
+            }
+            Err(CommitFailure::NotCommitted(e, _)) if k == 1 => {
                 out.push(Err(e));
                 break;
             }
-            Err((e, records)) if is_latched(&e) => {
+            Err(CommitFailure::NotCommitted(e, records)) if is_latched(&e) => {
                 refuse_all(&e, records.len(), &mut out);
                 break;
             }
-            Err((_, records)) => {
+            Err(CommitFailure::NotCommitted(_, records)) => {
                 one_by_one(records, from, &flag, &mut commit, &mut gate, &mut out);
                 break;
             }
@@ -566,11 +675,14 @@ impl<F: FnMut() -> Result<(), AuditError>> WaitGate<F> {
 
 /// `e` again, for a second record it refuses. [`AuditError`] is not `Clone` (it wraps database
 /// errors); the errors a wait returns are a signer's, which are, or a store's, kept as text.
+/// [`AuditError::OutcomeUnknown`] is kept as it is: as text it would read as a failure that
+/// may be undone.
 fn copy_error(e: &AuditError) -> AuditError {
     match e {
         AuditError::Signer(s) => AuditError::Signer(s.clone()),
         AuditError::Storage(s) => AuditError::Storage(s.clone()),
         AuditError::SignerLatched { seq } => AuditError::SignerLatched { seq: *seq },
+        AuditError::OutcomeUnknown { found } => AuditError::OutcomeUnknown { found: *found },
         other => AuditError::Storage(other.to_string()),
     }
 }
@@ -580,7 +692,9 @@ fn copy_error(e: &AuditError) -> AuditError {
 /// and is tried again, for as long as the wait answers: other appends can take the slot each
 /// checkpoint frees before it (at `checkpoint_every = 1`, under load), and that is no fault.
 /// The wait itself fails once the batch's deadline has passed (the store's wait returns the
-/// signer's timeout then, a 503 to retry), so this ends.
+/// signer's timeout then, a 503 to retry), so this ends. A commit that was uncertain ends it
+/// too: that record fails as [`refuse_uncertain`] says, and every record after it fails as
+/// not committed, untried.
 fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
     records: Vec<DecisionRecord>,
     from: usize,
@@ -589,9 +703,10 @@ fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
     gate: &mut WaitGate<F>,
     out: &mut Vec<Result<AuditEntry, AuditError>>,
 ) {
-    for (i, r) in records.into_iter().enumerate() {
+    let mut records = records.into_iter().enumerate();
+    while let Some((i, r)) = records.next() {
         let mut record = r;
-        out.push(loop {
+        let result = loop {
             match commit(vec![record], flag(from + i)) {
                 Ok((mut one, mut rest)) => match (one.pop(), rest.pop()) {
                     (Some(entry), _) => break Ok(entry),
@@ -601,9 +716,16 @@ fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
                     },
                     (None, None) => break Err(no_entry_for_record()),
                 },
-                Err((e, _)) => break Err(e),
+                Err(CommitFailure::NotCommitted(e, _)) => break Err(e),
+                Err(CommitFailure::Uncertain(u)) => {
+                    let left = not_committed(&u.error);
+                    refuse_uncertain(u, out);
+                    refuse_all(&left, records.len(), out);
+                    return;
+                }
             }
-        });
+        };
+        out.push(result);
     }
 }
 

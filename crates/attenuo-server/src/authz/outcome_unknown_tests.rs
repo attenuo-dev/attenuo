@@ -1,0 +1,167 @@
+//! A decision whose audit append fails with its outcome open (ADR-0037 section 10): the
+//! store looked the record up, and only a record confirmed absent gives its run-limit charge
+//! and its approval back. The caller is denied (`audit_error`) whatever the outcome. The
+//! failures are injected at the audit log's `COMMIT` (`SqliteAudit::fail_next_commit`).
+
+use std::sync::Arc;
+
+use attenuo_audit::{
+    ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError, AuditLog, CommitFault,
+    LeaseRegistry, MemoryLeaseStore, RunLimits, SqliteAudit,
+};
+use attenuo_core::{
+    AgentId, Capability, CapabilitySet, DelegationChain, LeaseId, Limits, OriginatingUser, ToolCall,
+};
+use attenuo_policy::{PolicyEngineBuilder, ToolAttrs, ToolCatalog};
+use attenuo_proxy::CallContext;
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+
+use super::{Pipeline, SharedPolicy, REASON_AUDIT_ERROR};
+
+/// What the run looks like after the decision whose append failed.
+#[derive(Debug, PartialEq, Eq)]
+struct After {
+    /// The approval the decision took, as it is now.
+    approval: ApprovalState,
+    /// The decision's charge is still there (an operator refund would find it).
+    charged: bool,
+    /// The decision's record is in the audit log.
+    in_log: bool,
+}
+
+/// A gated `bank/send` with a run limit: ask, grant, then the call that takes the approval
+/// and is charged, with its audit commit failing as `fault` says.
+fn run(fault: CommitFault, lookup_answers: bool) -> (After, String) {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(MemoryLeaseStore::new());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let audit = Arc::new(SqliteAudit::open_in_memory().unwrap());
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
+        .with_policies_str(
+            r#"permit(principal, action, resource);
+@id("ask")
+@obligation("approval")
+forbid (principal, action == Action::"bank/send", resource)
+when { !context.approval.present };"#,
+        )
+        .build()
+        .unwrap();
+    let p = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        audit.clone(),
+    );
+    let chain = DelegationChain::root(
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "idp".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([
+            Capability::new("bank", "send").with_limits(Limits::default().with_calls(5))
+        ]),
+        now,
+        Duration::hours(1),
+        LeaseId::new("l1"),
+    )
+    .unwrap();
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let ctx = CallContext {
+        token_presented: true,
+        ..CallContext::default()
+    };
+    let asked = p.decide_with(&chain, &call, &ctx, now);
+    let approval = asked.approval.expect("an approval is opened").approval_id;
+    let operator = Approver {
+        subject: "urn:attenuo:admin".into(),
+        method: ApprovalMethod::AdminToken,
+    };
+    leases
+        .decide_approval(&approval.to_string(), true, &operator, now)
+        .unwrap();
+
+    audit.fail_next_commit(fault, lookup_answers);
+    let d = p.decide_with(&chain, &call, &ctx, now);
+    // Denied whatever the outcome (ADR-0037 section 10, rule 4).
+    assert!(!d.is_allow(), "{d:#?}");
+    assert_eq!(d.reason, REASON_AUDIT_ERROR, "{d:#?}");
+    assert_eq!(d.audit_seq, None);
+
+    let id = d.decision_id.to_string();
+    let charged = match leases.refund(&id, now) {
+        Ok(_) => true,
+        Err(AuditError::ChargeRefunded(_)) => false,
+        Err(e) => panic!("{e}"),
+    };
+    let after = After {
+        approval: leases
+            .approval(&approval.to_string())
+            .unwrap()
+            .unwrap()
+            .state,
+        charged,
+        in_log: audit.entry_by_record_id(&id).unwrap().is_some(),
+    };
+    (after, p.metrics().render())
+}
+
+/// An I/O error at the commit with the record in the log: no refund, no give-back, denied.
+#[test]
+fn a_record_found_after_a_failed_commit_keeps_its_charge_and_its_approval() {
+    let (after, metrics) = run(CommitFault::ErrorAfterCommit, true);
+    assert_eq!(
+        after,
+        After {
+            approval: ApprovalState::Consumed,
+            charged: true,
+            in_log: true,
+        }
+    );
+    assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 1\n"));
+    assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 0\n"));
+}
+
+/// The record confirmed absent: both the refund and the give-back happen, as before.
+#[test]
+fn a_record_confirmed_absent_is_refunded_and_its_approval_given_back() {
+    let (after, metrics) = run(CommitFault::ErrorWithoutCommit, true);
+    assert_eq!(
+        after,
+        After {
+            approval: ApprovalState::Granted,
+            charged: false,
+            in_log: false,
+        }
+    );
+    assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 0\n"));
+    assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 1\n"));
+}
+
+/// No answer from the lookup: nothing is refunded or given back, whether the record is in
+/// the log or not.
+#[test]
+fn no_answer_from_the_lookup_refunds_nothing() {
+    for (fault, in_log) in [
+        (CommitFault::ErrorAfterCommit, true),
+        (CommitFault::ErrorWithoutCommit, false),
+    ] {
+        let (after, metrics) = run(fault, false);
+        assert_eq!(
+            after,
+            After {
+                approval: ApprovalState::Consumed,
+                charged: true,
+                in_log,
+            },
+            "{fault:?}"
+        );
+        assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 1\n"));
+        assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 0\n"));
+    }
+}

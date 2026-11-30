@@ -883,11 +883,17 @@ impl Pipeline {
             Err(e) => {
                 tracing::error!(error = %e, "audit append failed; denying");
                 self.metrics.audit_append_error();
-                if let Some(a) = &taken {
-                    self.give_back(a, decision_id);
-                }
-                if any_charged {
-                    self.refund_unrecorded(decision_id, now);
+                // ADR-0037 section 10: a record that may be in the log keeps its charge and
+                // its approval; only a record confirmed absent gives them back.
+                if e.may_be_in_log() {
+                    self.keep_unsettled(decision_id, any_charged, taken.is_some());
+                } else {
+                    if let Some(a) = &taken {
+                        self.give_back(a, decision_id);
+                    }
+                    if any_charged {
+                        self.refund_unrecorded(decision_id, now);
+                    }
                 }
                 diagnostics.push(format!("audit append failed: {e}"));
                 PipelineDecision {
@@ -1194,6 +1200,21 @@ impl Pipeline {
                 tracing::error!(error = %e, decision = %decision_id, "could not refund an unrecorded charge")
             }
         }
+    }
+
+    /// A decision whose record may be in the log ([`attenuo_audit::AuditError::OutcomeUnknown`]):
+    /// denied, and what it charged and the approval it took are kept (ADR-0037 section 10).
+    /// Counted, and logged with the decision id, so that an operator can reconcile it: look
+    /// the record up (`GET /admin/audit/records/{decision_id}`), and refund the charge
+    /// (`POST /admin/budgets/refund`) when it is not in the log.
+    fn keep_unsettled(&self, decision_id: Uuid, charged: bool, approval: bool) {
+        self.metrics.audit_outcome_unknown();
+        tracing::error!(
+            decision = %decision_id,
+            charged,
+            approval,
+            "audit append outcome unknown; denying, and keeping the charge and the approval"
+        );
     }
 
     /// Undo a take for a decision that did not go through.

@@ -101,10 +101,10 @@ pub use sqlite::{
     DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION, WAL_CHECKPOINT_COMMITS,
     WAL_WRITER_BACKSTOP_FRAMES,
 };
-pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
-pub use sqlite::{WalRound, WalTimings};
+pub use sqlite::{CommitFault, WalRound, WalTimings};
+pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use store::{
     ApprovalStore, LeaseRegistry, LeaseStore, LeaseTree, NodeMarker, NoticeOutbox, RunLimits,
     RunState, ServerStore, StoreRetention,

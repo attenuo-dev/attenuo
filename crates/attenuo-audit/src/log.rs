@@ -196,7 +196,11 @@ pub trait AuditSink: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A sink fault (see [`AuditSink`]); nothing is appended then.
+    /// A sink fault (see [`AuditSink`]); nothing is appended then, with one exception:
+    /// [`AuditError::OutcomeUnknown`], whose record may be in the log
+    /// ([`AuditError::may_be_in_log`]). Only a sink whose commit can fail with its outcome
+    /// open (the SQLite store) gives it; the caller then keeps what it charged for the record
+    /// (ADR-0037 section 10).
     fn append(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError>;
 
     /// The most recent entry, or `None` for an empty log.

@@ -40,6 +40,8 @@ mod liveness;
 mod log;
 mod migrations;
 mod outbox;
+#[cfg(test)]
+mod outcome_tests;
 mod replay;
 mod retention;
 mod schema;
@@ -67,6 +69,8 @@ pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
 pub use leases::SqliteLeaseStore;
+#[cfg(any(test, feature = "testing"))]
+pub use log::CommitFault;
 pub use log::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AppendStats,
     SignerStats, SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,

@@ -282,6 +282,13 @@ A commit whose result the node does not know (connection broken during `COMMIT`,
 
 For SQLite users this is a behaviour change (PR 4b): today a failed commit refunds and gives back at once.
 
+Note of 2026-11-30, as built in PR 4b (the rule is unchanged; this says what it means in the code):
+
+- The rule lives in the chain engine, so every store has it: a store's commit answers `CommitFailure::Uncertain` for a failure of the commit itself, after it looked up the first record id, and `chain_engine::settle_commit` reads the lookup. Every error before the commit (statements, constraints, the latch check, the `BEGIN`) rolls back and is "not committed". The SQLite classification table is in [the server design](../design/server.md#commits-with-an-unknown-outcome).
+- Rule 2, "Absent: it may be retried": a batch confirmed absent is not retried by the store. Its records fail as an ordinary error (refund and give-back), and the caller may send the request again. Nothing after an uncertain commit in the same batch is tried either.
+- Rule 4: a batch found committed is not answered as a success; its callers get `AuditError::OutcomeUnknown { found: true }` and are denied. A batch whose first row is the one it wrote is handed over to the checkpoint signer like any commit (section 6), so the latch still covers its rows.
+- A writer thread that stops after it took a record gives the same answer (`found: false`).
+
 ### 11. Revocation: where a revoked lease is still honoured
 
 - **Decisions in flight.** A decision whose lease check ran before the revocation committed can reach its append. **Decided: an allowed call checks its leases again after its append commits**, before it is forwarded, in the fenced read of section 2. A revoked lease then stops it, and a second record is appended: kind `decision`, decision `deny`, reason `lease_revoked`, `decision_id` naming the allow. If that append fails, it is logged and counted (`lease_recheck_unrecorded_total`). So an allow record means "decided"; "forwarded" means an allow with no such follow-up. The charge is not refunded and the approval not given back (the safe side). The re-check narrows the window; it does not close it: the gap of section 2, rule 4 remains. Both backends (PR 4c).

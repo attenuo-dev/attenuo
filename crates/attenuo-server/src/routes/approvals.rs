@@ -33,7 +33,9 @@
 //! lease store first (which checks the approval is pending and unexpired and its lease live,
 //! in one transaction), then an `approval_grant` record is appended. If the append fails, the
 //! approval is deleted, so no grant exists that the log does not show; the agent's next retry
-//! asks again.
+//! asks again. When the append's outcome is unknown (the record may be in the log, ADR-0037
+//! section 10) the approval is deleted all the same, and the answer is 500 with code
+//! `audit_outcome_unknown`: a grant record with no grant behind it lets nothing through.
 
 use std::sync::Arc;
 
@@ -311,7 +313,12 @@ fn decide(
     {
         state.metrics.audit_append_error();
         // No grant the log does not show: drop the approval; the agent's retry asks again.
+        // Also when the record may be in the log (ADR-0037 section 10): a grant record with
+        // no grant behind it lets nothing through.
         let _ = state.leases.remove_approval(&a.id);
+        if e.may_be_in_log() {
+            return Err(e.into());
+        }
         return Err(ApiError::internal(format!(
             "approval decision could not be recorded: {e}"
         )));

@@ -231,6 +231,8 @@ pub struct Metrics {
     /// [`RUN_STATE_KINDS`].
     run_state_pruned: [AtomicU64; 4],
     audit_append_errors: AtomicU64,
+    /// Appends that failed with their outcome open (`audit_append_outcome_unknown_total`).
+    audit_outcome_unknown: AtomicU64,
     /// When the last audit append failed, as milliseconds since `epoch` plus one; 0 when the
     /// last append succeeded or none has failed (`/readyz`, see
     /// [`audit_append_failing`](Metrics::audit_append_failing)).
@@ -387,6 +389,7 @@ impl Default for Metrics {
             leases_pruned: AtomicU64::default(),
             run_state_pruned: Default::default(),
             audit_append_errors: AtomicU64::default(),
+            audit_outcome_unknown: AtomicU64::default(),
             audit_append_failed_at: AtomicU64::default(),
             epoch: std::time::Instant::now(),
             audit_checkpoints: AtomicU64::default(),
@@ -712,17 +715,33 @@ impl Metrics {
     }
 
     /// Run an audit append, record its duration and note whether it failed (see
-    /// [`audit_append_result`](Self::audit_append_result)).
+    /// [`audit_append_result`](Self::audit_append_result)), and count one that failed with
+    /// its outcome open ([`audit_outcome_unknown`](Self::audit_outcome_unknown)).
     ///
     /// # Errors
     ///
     /// Whatever `append` returns, unchanged.
-    pub fn time_audit_append<T, E>(&self, append: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    pub fn time_audit_append<T>(
+        &self,
+        append: impl FnOnce() -> Result<T, attenuo_audit::AuditError>,
+    ) -> Result<T, attenuo_audit::AuditError> {
         let started = std::time::Instant::now();
         let out = append();
         self.observe_audit_append(started.elapsed());
         self.audit_append_result(out.is_ok());
+        if out
+            .as_ref()
+            .is_err_and(attenuo_audit::AuditError::may_be_in_log)
+        {
+            self.audit_outcome_unknown();
+        }
         out
+    }
+
+    /// Count one audit append whose commit failed with its outcome open and that the store
+    /// could not show absent (`audit_append_outcome_unknown_total`, ADR-0037 section 10).
+    pub fn audit_outcome_unknown(&self) {
+        self.audit_outcome_unknown.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Note how an audit append ended, for `/readyz`: a failure marks the audit log failing,
@@ -1119,6 +1138,14 @@ impl Metrics {
             "audit_append_errors_total",
             "Audit log appends that failed.",
             &self.audit_append_errors,
+        );
+        simple_counter(
+            &mut out,
+            "audit_append_outcome_unknown_total",
+            "Audit appends whose commit failed with its outcome open and that the store could \
+             not show absent: the record may be in the log. Each request was refused and kept \
+             what it charged; the server log names each one, to reconcile.",
+            &self.audit_outcome_unknown,
         );
         let shed = self.append.get().and_then(|a| (a.0)()).unwrap_or_default();
         header_lines(
@@ -2245,9 +2272,9 @@ mod tests {
         m.observe_audit_append(Duration::from_millis(7));
         let slow = m.time_audit_append(|| {
             std::thread::sleep(Duration::from_millis(30));
-            Ok::<_, ()>("done")
+            Ok::<_, attenuo_audit::AuditError>("done")
         });
-        assert_eq!(slow, Ok("done"));
+        assert_eq!(slow.unwrap(), "done");
         m.audit_checkpoint();
         m.audit_checkpoint();
         let text = m.render();
@@ -2582,15 +2609,28 @@ mod tests {
         let m = Metrics::new();
         let hold = Duration::from_secs(30);
         assert!(!m.audit_append_failing(hold));
-        assert_eq!(
-            m.time_audit_append(|| Err::<(), _>("disk full")),
-            Err("disk full")
-        );
+        assert!(m
+            .time_audit_append(|| Err::<(), _>(attenuo_audit::AuditError::Storage(
+                "disk full".into()
+            )))
+            .is_err());
         assert!(m.audit_append_failing(hold));
         assert!(!m.audit_append_failing(Duration::ZERO), "past the hold");
-        assert_eq!(m.time_audit_append(|| Ok::<_, ()>(1)), Ok(1));
+        assert_eq!(m.time_audit_append(|| Ok(1)).unwrap(), 1);
         assert!(!m.audit_append_failing(hold));
         m.audit_append_result(false);
         assert!(m.audit_append_failing(hold));
+        // A failure whose record may be in the log is counted as such; others are not.
+        assert!(m
+            .render()
+            .contains("attenuo_audit_append_outcome_unknown_total 0\n"));
+        assert!(m
+            .time_audit_append(|| Err::<(), _>(attenuo_audit::AuditError::OutcomeUnknown {
+                found: true
+            }))
+            .is_err());
+        assert!(m
+            .render()
+            .contains("attenuo_audit_append_outcome_unknown_total 1\n"));
     }
 }
