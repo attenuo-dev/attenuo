@@ -129,6 +129,7 @@ pub mod telemetry;
 pub(crate) mod tls;
 // Used by the integration tests.
 pub mod upstream_credentials;
+pub(crate) mod vault_signer;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client

@@ -72,6 +72,16 @@ trusted_peers = ["127.0.0.1/32"]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
 
+[issuer.vault]
+address = "https://vault.example:8200"
+key = "attenuo-issuer"
+key_version = 1
+expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
+namespace = "team-a"
+token_env = "VAULT_TOKEN"
+token_path = "/run/secrets/vault-token"
+ca_pem_path = "vault-ca.pem"
+
 [policy]
 policies_path = "policies.cedar"
 catalog_path = "catalog.json"

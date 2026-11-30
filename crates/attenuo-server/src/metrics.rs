@@ -329,7 +329,34 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
+    /// An external signer (`[issuer.vault]`, ADR-0035): signatures asked for, by result (`ok`
+    /// then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// included.
+    signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
+    signer_duration: Histogram,
+    /// Signatures refused at once in the external signer's fail-fast window, without asking it.
+    signer_fail_fast: AtomicU64,
+    /// Operator actions that took effect without their audit record, by tool
+    /// ([`attenuo_audit::SLACK_TOOLS`]).
+    admin_actions_unaudited: [AtomicU64; UNAUDITED_TOOLS.len()],
+    /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
+    /// 2 it failed (for `/readyz`).
+    signer_last: std::sync::atomic::AtomicU8,
+    /// What `/readyz` last showed for the signer (0 nothing, 1 ok, 2 failing), so that it
+    /// logs a change and not every probe.
+    signer_shown: std::sync::atomic::AtomicU8,
 }
+
+/// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
+/// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
+/// refund).
+pub const UNAUDITED_TOOLS: [&str; 5] = [
+    attenuo_audit::SLACK_TOOLS[0],
+    attenuo_audit::SLACK_TOOLS[1],
+    attenuo_audit::SLACK_TOOLS[2],
+    attenuo_audit::SLACK_TOOLS[3],
+    "admin.budget.refund",
+];
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
 pub const LIST_HIDE_REASONS: [&str; 3] = [
@@ -400,6 +427,12 @@ impl Default for Metrics {
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
+            signer_requests: Default::default(),
+            signer_duration: Histogram::new(&BUCKETS),
+            signer_fail_fast: AtomicU64::new(0),
+            admin_actions_unaudited: Default::default(),
+            signer_last: std::sync::atomic::AtomicU8::new(0),
+            signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
@@ -578,6 +611,58 @@ impl Metrics {
     pub fn tls_certificate_not_after(&self, unix: u64) {
         self.tls_certificate_not_after_unix
             .store(unix, Ordering::Relaxed);
+    }
+
+    /// Count one signature asked of the external signer, and its time: `None` when it gave a
+    /// signature that verified, else why not.
+    pub fn signer_request(&self, failed: Option<attenuo_token::SignerErrorKind>, d: Duration) {
+        let i = failed.map_or(0, |k| {
+            1 + attenuo_token::SignerErrorKind::ALL
+                .iter()
+                .position(|x| *x == k)
+                .unwrap_or(0)
+        });
+        self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
+        self.signer_duration.observe(d);
+        self.signer_last
+            .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// Count one operator action (a lease revocation or keys reload,
+    /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
+    /// is not counted.
+    pub fn admin_action_unaudited(&self, tool: &str) {
+        if let Some(i) = UNAUDITED_TOOLS.iter().position(|t| *t == tool) {
+            self.admin_actions_unaudited[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one signature refused in the external signer's fail-fast window.
+    pub fn signer_fail_fast(&self) {
+        self.signer_fail_fast.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the last signature asked of the external signer failed: `None` before any was
+    /// asked (always, with a key file).
+    pub fn signer_failing(&self) -> Option<bool> {
+        match self.signer_last.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    /// Note what `/readyz` shows for the signer now (`failing` or not) and return what it
+    /// showed last (`None` the first time), so that a change is logged once.
+    pub fn signer_shown(&self, failing: bool) -> Option<bool> {
+        match self
+            .signer_shown
+            .swap(if failing { 2 } else { 1 }, Ordering::Relaxed)
+        {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -1218,6 +1303,39 @@ impl Metrics {
         );
         header_lines(
             &mut out,
+            "signer_requests_total",
+            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]), \
+             by result: ok, unavailable, timeout, denied, bad_response, bad_signature. Always \
+             zero with a key file.",
+            "counter",
+        );
+        let results = std::iter::once("ok").chain(
+            attenuo_token::SignerErrorKind::ALL
+                .iter()
+                .map(|k| k.label()),
+        );
+        for (result, c) in results.zip(&self.signer_requests) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_signer_requests_total{{result=\"{result}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        self.signer_duration.render(
+            &mut out,
+            "signer_request_duration_seconds",
+            "Time to get one signature from the external signer, retries included.",
+        );
+        simple_counter(
+            &mut out,
+            "signer_fail_fast_total",
+            "Signatures refused at once, without asking the external signer, in the 2 s after \
+             one failed (one request is then let through as a probe). Always zero with a key \
+             file.",
+            &self.signer_fail_fast,
+        );
+        header_lines(
+            &mut out,
             "proxy_stage_seconds",
             "Time spent in each stage of a proxied call (token verification, lease check, \
              policy, audit append, blocking-pool hop, upstream round trip, response handling, \
@@ -1268,6 +1386,23 @@ impl Metrics {
              certificate of [server.tls] cert_pem_path); 0 without [server.tls].",
             &self.tls_certificate_not_after_unix,
         );
+        header_lines(
+            out,
+            "admin_actions_unaudited_total",
+            "Operator actions that took effect without an audit record, by tool \
+             (admin.lease.revoke, admin.keys.reload, admin.operators.reload, \
+             admin.agents.reload, admin.budget.refund): the audit log failed, or it was at a \
+             checkpoint the external signer could not sign and the checkpoint slack was used \
+             up. The record each would have had is in the error log.",
+            "counter",
+        );
+        for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
         header_lines(
             out,
             "tls_certificate_reloads_total",
@@ -1946,6 +2081,40 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L-7: `/readyz` logs the signer's state when it changes, not on every probe.
+    #[test]
+    fn the_signer_state_shown_is_reported_once_per_change() {
+        let m = Metrics::new();
+        assert_eq!(m.signer_shown(true), None);
+        assert_eq!(m.signer_shown(true), Some(true));
+        assert_eq!(m.signer_shown(false), Some(true));
+        assert_eq!(m.signer_shown(false), Some(false));
+    }
+
+    /// M-2d: an operator action without its audit record is counted by tool; another tool is
+    /// not counted.
+    #[test]
+    fn unaudited_admin_actions_are_counted_by_tool() {
+        let m = Metrics::new();
+        m.admin_action_unaudited("admin.lease.revoke");
+        m.admin_action_unaudited("admin.lease.revoke");
+        m.admin_action_unaudited("admin.keys.reload");
+        m.admin_action_unaudited("admin.budget.refund");
+        m.admin_action_unaudited("admin.policies.reload");
+        let text = m.render();
+        assert!(
+            text.contains("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} 2\n")
+        );
+        assert!(
+            text.contains("attenuo_admin_actions_unaudited_total{tool=\"admin.keys.reload\"} 1\n")
+        );
+        assert!(text
+            .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.budget.refund\"} 1\n"));
+        assert!(text
+            .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.agents.reload\"} 0\n"));
+        assert!(!text.contains("admin.policies.reload"));
+    }
 
     #[test]
     fn renders_counters_and_histogram() {

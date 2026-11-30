@@ -348,6 +348,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
                     G::AlreadyPruned => ApiError::new(StatusCode::GONE, "audit_pruned", detail),
                 }
             }
+            E::Signer(e) => signer_unavailable(&e),
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Sqlite(_)
             | E::Serde(_)
@@ -366,6 +367,30 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::SchemaTooNew { .. }) => ApiError::internal(e),
         }
     }
+}
+
+/// `code` of an answer refused because the external signer that holds the issuer key
+/// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
+pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
+
+/// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`]: the external signer gave no
+/// usable signature. The cause (its category and Vault's words, never a credential) is
+/// logged; the body says only that signing failed and to retry.
+pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
+    tracing::error!(
+        backend = e.backend,
+        kind = e.kind.label(),
+        error = %e.detail,
+        "refused: the external signer gave no usable signature"
+    );
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the issuer's signing key could not be used (the external signer gave no usable \
+         signature); nothing was signed; retry later",
+    )
+    // The literal, as [`SIGNER_UNAVAILABLE`], so the error-code scan of the tests sees it.
+    .with_code("signer_unavailable")
 }
 
 /// Map a token error to an OAuth-style error code and status.
@@ -395,6 +420,7 @@ impl From<attenuo_token::TokenError> for ApiError {
                     .with_description("no_lifetime_left")
             }
             TokenError::Key(_) => return ApiError::internal(e),
+            TokenError::Signer(e) => return signer_unavailable(e),
             // RFC 8707 §2 (ADR-0032).
             TokenError::ResourceNotInParent(resource) => {
                 return crate::resources::exceeds_parent(resource)
@@ -794,6 +820,11 @@ mod tests {
                 dir: "/mnt/nfs/attenuo".into(),
                 fs: "nfs",
             },
+            E::Signer(attenuo_token::SignerError::new(
+                "vault",
+                attenuo_token::SignerErrorKind::Timeout,
+                "no answer within 2000 ms",
+            )),
         ]
     }
 
@@ -835,6 +866,8 @@ mod tests {
                 E::SchemaTooNew { .. } => (22, true),
                 // Only at start-up, which it stops.
                 E::NetworkFilesystem { .. } => (23, true),
+                // Neither: a 503 to retry (below).
+                E::Signer(_) => (24, false),
             }
         }
         let all = one_of_each_audit_error();
@@ -847,7 +880,15 @@ mod tests {
         for e in all {
             let (_, fault) = class(&e);
             let name = format!("{e:?}");
+            let signer = matches!(e, E::Signer(_));
             let got = ApiError::from(e);
+            if signer {
+                // The external signer (ADR-0035): a 503 to retry, with no detail of its own.
+                assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                assert_eq!(got.stable_code(), SIGNER_UNAVAILABLE, "{name}");
+                assert!(!got.detail.contains("2000 ms"), "{name}: {}", got.detail);
+                continue;
+            }
             if fault {
                 assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
                 assert_eq!(got.code, "server_error", "{name}");

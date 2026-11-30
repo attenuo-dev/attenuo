@@ -171,7 +171,9 @@ impl Issuer {
     ///
     /// [`TokenError::Key`] or [`TokenError::Malformed`] if `jsonwebtoken` cannot encode or sign
     /// the claims, which does not happen with the issuer's Ed25519 key;
-    /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`.
+    /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`;
+    /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
+    /// signature.
     pub fn issue_approval(&self, grant: &ApprovalGrant<'_>) -> Result<String, TokenError> {
         let cnf = match (grant.jkt, grant.x5t_s256) {
             (Some(_), Some(_)) => {
@@ -199,7 +201,7 @@ impl Issuer {
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
         header.kid = Some(self.key_id());
-        Ok(jsonwebtoken::encode(&header, &claims, self.encoding_key())?)
+        self.sign_jws(&header, &claims)
     }
 }
 

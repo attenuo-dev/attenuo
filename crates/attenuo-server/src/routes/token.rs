@@ -337,9 +337,12 @@ fn refusal_reason(e: &attenuo_token::TokenError) -> Option<&'static str> {
     use attenuo_core::ChainError;
     use attenuo_token::TokenError;
     Some(match e {
-        TokenError::Key(_) | TokenError::BindingRequired | TokenError::BindingMismatch => {
-            return None
-        }
+        // A signer that gives no signature (Vault down, ADR-0035) is the server's fault, not
+        // the caller's: no `deny` record names the caller for it.
+        TokenError::Key(_)
+        | TokenError::Signer(_)
+        | TokenError::BindingRequired
+        | TokenError::BindingMismatch => return None,
         TokenError::Chain(ChainError::AttenuationViolated { .. }) => REASON_EXCHANGE_WIDENING,
         TokenError::Chain(ChainError::TooDeep { .. }) => REASON_EXCHANGE_TOO_DEEP,
         TokenError::Chain(ChainError::DuplicateAgent { .. }) => REASON_EXCHANGE_DUPLICATE_ACTOR,
@@ -1104,6 +1107,14 @@ mod tests {
                 Some(REASON_EXCHANGE_REFUSED),
             ),
             (TokenError::Key("x".into()), None),
+            (
+                TokenError::Signer(attenuo_token::SignerError::new(
+                    "vault",
+                    attenuo_token::SignerErrorKind::Unavailable,
+                    "x",
+                )),
+                None,
+            ),
             (TokenError::BindingRequired, None),
         ];
         for (e, want) in cases {

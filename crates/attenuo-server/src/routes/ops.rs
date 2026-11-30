@@ -86,6 +86,26 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
             "leases": leases_status,
         },
     });
+    // An external signer (ADR-0035) whose last signature failed: no token can be minted and
+    // the audit log stops at its next checkpoint. Shown, not counted against readiness:
+    // tokens already issued still verify here, and every replica shares the one signer.
+    if let Some(failing) = state.metrics.signer_failing() {
+        body["checks"]["signer"] = json!(if failing { "failing" } else { "ok" });
+        // Logged when it changes, not on every probe: a probe every few seconds during an
+        // outage would fill the log with one line.
+        let before = state.metrics.signer_shown(failing);
+        if failing && before != Some(true) {
+            tracing::warn!(
+                check = "signer",
+                "readiness: the last signature asked of the external signer failed"
+            );
+        } else if !failing && before == Some(true) {
+            tracing::info!(
+                check = "signer",
+                "readiness: the external signer signs again"
+            );
+        }
+    }
     if fenced.is_some() {
         // Moments after a restart, every DPoP proof made now is refused: keep traffic away.
         body["checks"]["dpop_restart_fence"] = json!("fenced");

@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use attenuo_core::Decision;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -14,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
 use super::extract::Body;
-use super::{audit_admin, REASON_ADMIN_ACTION};
+use super::{audit_taken_action, Slack};
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
@@ -45,10 +44,11 @@ pub struct KeysReloadBody {
     pub allow_mismatch: bool,
 }
 
-/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` and
-/// `previous_key_paths` from the config file the server was started with (the paths as the
-/// file on disk gives them now), read those key files, and put the new signing key and the new
-/// verifying keys in force in one step. Tokens signed by a key that is still among the
+/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
+/// and `previous_key_paths` from the config file the server was started with (the paths as the
+/// file on disk gives them now), read those key files (or connect to Vault again, read the
+/// key's versions and run the self-test), and put the new signing key and the new verifying
+/// keys in force in one step. Tokens signed by a key that is still among the
 /// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
 /// anchors are signed with the new key; the JWKS lists the new set. The other settings of
 /// `[issuer]` (`issuer`, `audience`, the lifetimes) stay as they are; a section of the file that
@@ -66,8 +66,9 @@ pub struct KeysReloadBody {
 /// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
-/// `keys_config_invalid` when the file does not parse as the server's config or sets no
-/// `[issuer] private_key_pem_path` (a reload never generates a key); 422
+/// `keys_config_invalid` when the file does not parse as the server's config, sets no
+/// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
+/// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read, holds no Ed25519
 /// key of the kind wanted, or holds the same key as another; 422 `keys_reload_drops_current`
@@ -111,16 +112,29 @@ pub async fn reload_keys(
                 return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
             }
         };
-    let Some(signing_path) = file.issuer.private_key_pem_path.clone() else {
+    if let Err(e) = crate::state::check_key_source(&file.issuer) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
-            format!(
-                "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
-                 from a file and never generates one; {unchanged}"
-            ),
+            format!("{e:#}; {unchanged}"),
         );
         return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+    }
+    let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
+        (Some(vault), _) => Source::Vault(vault.clone()),
+        (None, Some(path)) => Source::File(path.clone()),
+        (None, None) => {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "keys_config_invalid",
+                format!(
+                    "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
+                     from a file and never generates one (or from Vault, with [issuer.vault]); \
+                     {unchanged}"
+                ),
+            );
+            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        }
     };
     // Not expected to fail: the config serialized at startup. Without the comparison the
     // mismatch check cannot be made, so nothing is applied.
@@ -150,13 +164,37 @@ pub async fn reload_keys(
 
     let current = state.keys();
     // The `iss`, `aud` and lifetimes in force: only the keys change.
-    let issuer = match crate::issuer_keys::read_key_files(
-        current.issuer.config().clone(),
-        &signing_path,
-        &file.issuer.previous_key_paths,
-    )
-    .await
-    {
+    let read = match source {
+        Source::Vault(vault) => {
+            // Connecting and the self-test wait on Vault: off the async workers.
+            let config = current.issuer.config().clone();
+            let connected = state
+                .blocking(move |s| crate::state::external_issuer(config, &vault, &s.metrics))
+                .await;
+            let issuer = match connected {
+                Ok(issuer) => issuer,
+                Err(e) => {
+                    let refusal = ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "keys_signer_failed",
+                        format!("{e:#}; {unchanged}"),
+                    );
+                    return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+                }
+            };
+            crate::issuer_keys::read_previous_key_files(issuer, &file.issuer.previous_key_paths)
+                .await
+        }
+        Source::File(signing_path) => {
+            crate::issuer_keys::read_key_files(
+                current.issuer.config().clone(),
+                &signing_path,
+                &file.issuer.previous_key_paths,
+            )
+            .await
+        }
+    };
+    let issuer = match read {
         Ok(issuer) => issuer,
         Err(e) => {
             let detail = format!("{e}; {unchanged}");
@@ -274,10 +312,16 @@ pub async fn reload_keys(
             backquoted(&dropped_audit)
         ));
     }
-    if !changed && new.paths() != current.paths() {
+    // An issuer held by Vault was connected again for this reload: a new token file, CA file,
+    // address or timeout is in the new client, so it goes in force even when the keys are the
+    // same.
+    let reconnected = new.issuer.signer_backend().is_some();
+    // Whether the reload put anything in force: one that did not uses no checkpoint slack.
+    let swapped = changed || reconnected || new.paths() != current.paths();
+    if !changed && !reconnected && new.paths() != current.paths() {
         // The same keys from other files: only what an agents reload compares changes.
         state.keys.swap(new);
-    } else if changed {
+    } else if changed || reconnected {
         // The verifying set first, then the audit signer: a checkpoint signed with the new key
         // is never checked against a set without it. A request in flight finishes with the
         // snapshot it took.
@@ -317,22 +361,14 @@ pub async fn reload_keys(
         "removed": removed,
         "restart_needed": restart_needed,
     });
+    // The reload stands even if it cannot be recorded: it is how a failing signer is put
+    // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]) when it put
+    // something in force. One that changed nothing does not: its record is appended as any
+    // other, and goes unaudited (logged and counted) when that fails.
+    let slack = if swapped { Slack::Use } else { Slack::No };
     let audit_id = state
-        .blocking(move |state| {
-            audit_admin(
-                state,
-                &who,
-                TOOL,
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                Vec::new(),
-                args,
-                now,
-            )
-        })
-        .await
-        .inspect_err(|e| tracing::error!(error = ?e.detail, "keys reload was not audited"))
-        .ok();
+        .blocking(move |state| audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack))
+        .await;
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -348,7 +384,16 @@ pub async fn reload_keys(
     })))
 }
 
+/// Where a reload takes the signing key from.
+enum Source {
+    /// `[issuer.vault]`.
+    Vault(crate::config::VaultSignerSection),
+    /// `[issuer] private_key_pem_path`.
+    File(std::path::PathBuf),
+}
+
 /// The `[issuer]` keys that name key files, as an [`crate::config::EnvOverride`] names them.
+/// (`[issuer.vault]` keys can be set from the environment too; they are not key files.)
 const KEY_PATH_KEYS: [&str; 2] = [
     "[issuer] private_key_pem_path",
     "[issuer] previous_key_paths",

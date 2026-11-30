@@ -1194,7 +1194,13 @@ def _load_keys(src: Mapping[str, Any]) -> dict[str, bytes]:
                 continue
             kid, x = k.get("kid"), k.get("x")
             if isinstance(kid, str) and isinstance(x, str):
-                keys[kid] = _raw_key(kid, x)
+                raw = _raw_key(kid, x)
+                # The server's kid is a digest of the key, so a kid that names another key is
+                # a JWKS that was edited, or is not the server's.
+                own = _key_id(raw)
+                if kid != own:
+                    raise ExportError(f"key `{kid}`: the kid is not the one of its `x` (`{own}`)")
+                keys[kid] = raw
         return keys
     for kid, v in src.items():
         keys[str(kid)] = _raw_key(str(kid), v)
@@ -1205,7 +1211,43 @@ def _raw_key(kid: str, v: Any) -> bytes:
     raw = _b64url_decode(v) if isinstance(v, str) else bytes(v) if isinstance(v, bytes) else None
     if raw is None or len(raw) != 32:
         raise ExportError(f"key `{kid}`: an Ed25519 public key is 32 bytes (raw, or base64url)")
+    # Under a key of small order some signatures verify for every message.
+    if _is_weak_ed25519_key(raw):
+        raise ExportError(
+            f"key `{kid}`: a point of small order or not canonically encoded, refused"
+        )
     return raw
+
+
+#: The DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows it.
+_SPKI_ED25519 = bytes.fromhex("302a300506032b6570032100")
+
+#: The y coordinates (sign bit cleared) of the Ed25519 points of small order that are
+#: canonically encoded.
+_SMALL_ORDER_Y = (
+    bytes(32),
+    b"\x01" + bytes(31),
+    b"\xec" + b"\xff" * 30 + b"\x7f",
+    bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+    bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+)
+
+
+def _key_id(raw: bytes) -> str:
+    """The server's ``kid`` of a raw 32-byte Ed25519 public key: the base64url (no padding)
+    of the first 16 bytes of the SHA-256 of its SubjectPublicKeyInfo DER."""
+    digest = hashlib.sha256(_SPKI_ED25519 + raw).digest()[:16]
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def _is_weak_ed25519_key(raw: bytes) -> bool:
+    """Whether ``raw`` is an Ed25519 public key no honest signer has: a point of small order
+    (either sign bit), or a y coordinate that is not reduced (y at least 2^255 - 19). Under
+    such a key some signatures verify for every message, so a verifier refuses it."""
+    y = bytearray(raw)
+    y[31] &= 0x7F
+    not_reduced = y[31] == 0x7F and all(b == 0xFF for b in y[1:31]) and y[0] >= 0xED
+    return not_reduced or bytes(y) in _SMALL_ORDER_Y
 
 
 def _verify_checkpoint(cp: Mapping[str, Any], keys: dict[str, bytes]) -> str | None:

@@ -2639,6 +2639,23 @@ impl ClientSets {
         (&self.agents_sha256, &self.peps_sha256)
     }
 
+    /// Whether `new` only removes entries from `self`: every entry of `new` is, setting for
+    /// setting as written, one of the same list of `self` (so none is added, and a setting
+    /// written another way with the same effect still counts), and no entry kept reads a file
+    /// whose content changed ([`ClientSets::changes_to`]: a CA file, a CRL). Anything else
+    /// counts as widening. Such a reload is a defensive action (ADR-0035): it is applied even
+    /// when its audit record must use the checkpoint slack.
+    pub fn only_removes(&self, new: &Self) -> bool {
+        let (agents, peps) = self.changes_to(new);
+        let kept = |old: &[AgentConfig], new: &[AgentConfig]| {
+            new.iter().all(|n| old.iter().any(|o| o == n))
+        };
+        kept(&self.agent_entries, &new.agent_entries)
+            && kept(&self.pep_entries, &new.pep_entries)
+            && agents.changed.is_empty()
+            && peps.changed.is_empty()
+    }
+
     /// What changed from `self` to `new`: `(agents, peps)`.
     pub fn changes_to(&self, new: &Self) -> (ClientChanges, ClientChanges) {
         (
@@ -7356,6 +7373,84 @@ mod tests {
             f.bundles[2].outcome,
             Err("too_many_certificate_lookups")
         ));
+    }
+
+    /// `only_removes`: dropping entries of either list only takes away; an added entry, a new
+    /// secret, and any other setting that differs each count as widening.
+    #[test]
+    fn only_dropping_entries_removes() {
+        let secret = |_: &str| sha(&uuid::Uuid::new_v4().to_string());
+        let (a1, a2, p1) = (
+            AgentConfig::with_secret_sha256("a1", secret("a1")),
+            AgentConfig::with_secret_sha256("a2", secret("a2")),
+            AgentConfig::with_secret_sha256("p1", secret("p1")),
+        );
+        let rules = ClientRules::from_config(&crate::config::Config::default());
+        let sets = |agents: &[AgentConfig], peps: &[AgentConfig]| {
+            rules
+                .check(agents, peps, OffsetDateTime::now_utc())
+                .unwrap()
+                .0
+        };
+        let old = sets(&[a1.clone(), a2.clone()], std::slice::from_ref(&p1));
+        let removes =
+            |agents: &[AgentConfig], peps: &[AgentConfig]| old.only_removes(&sets(agents, peps));
+        assert!(removes(
+            &[a1.clone(), a2.clone()],
+            std::slice::from_ref(&p1)
+        ));
+        assert!(removes(
+            std::slice::from_ref(&a1),
+            std::slice::from_ref(&p1)
+        ));
+        assert!(removes(&[a1.clone(), a2.clone()], &[]));
+        assert!(removes(&[], &[]));
+        // Widening: an added agent or PEP, a new secret, another setting.
+        let a3 = AgentConfig::with_secret_sha256("a3", secret("a3"));
+        assert!(!removes(
+            &[a1.clone(), a3.clone()],
+            std::slice::from_ref(&p1)
+        ));
+        assert!(!removes(std::slice::from_ref(&a1), &[p1.clone(), a3]));
+        let rotated = AgentConfig::with_secret_sha256("a1", secret("a1"));
+        assert!(!removes(&[rotated], std::slice::from_ref(&p1)));
+        let other = AgentConfig {
+            jwks: Some(jwks(&[public(&ed_key(), None)])),
+            ..a1.clone()
+        };
+        assert!(!removes(&[other], std::slice::from_ref(&p1)));
+        // An agent moved to the PEP list is added there.
+        assert!(!removes(&[], std::slice::from_ref(&a1)));
+        // The same effect written another way (the default TTL spelled out) is not the same
+        // entry: anything the comparison is unsure of counts as widening.
+        let keys = AgentConfig::with_jwks_url("k1", "https://keys.example/a");
+        let spelled = AgentConfig {
+            jwks_ttl_seconds: Some(300),
+            ..keys.clone()
+        };
+        let old_keys = sets(std::slice::from_ref(&keys), &[]);
+        assert!(old_keys.only_removes(&sets(std::slice::from_ref(&keys), &[])));
+        assert!(!old_keys.only_removes(&sets(&[spelled], &[])));
+        // A file an entry kept reads, with new content: the entry is the same as written,
+        // and still widens (a new CA), in either list.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        let ca_pem = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.self_signed(&key).unwrap().pem()
+        };
+        std::fs::write(&path, ca_pem()).unwrap();
+        let with_ca = AgentConfig {
+            ca_pem_path: Some(path.clone()),
+            ..keys
+        };
+        let one = std::slice::from_ref(&with_ca);
+        let (old_agent, old_pep) = (sets(one, &[]), sets(&[], one));
+        std::fs::write(&path, ca_pem()).unwrap();
+        assert!(!old_agent.only_removes(&sets(one, &[])));
+        assert!(!old_pep.only_removes(&sets(&[], one)));
     }
 
     #[tokio::test]

@@ -64,22 +64,24 @@ pub struct AppState {
     /// alone by a failed one.
     pub loaded_policies: RwLock<LoadedPolicies>,
     /// Held by `POST /admin/policies/reload` from reading the file to the swap, so two
-    /// reloads cannot cross (the one that read the older text swapping last).
-    pub policy_reload: tokio::sync::Mutex<()>,
+    /// reloads cannot cross (the one that read the older text swapping last). Taken owned and
+    /// handed to the blocking task that records and swaps, so a reload whose client went away
+    /// still ends before the next starts.
+    pub policy_reload: Arc<tokio::sync::Mutex<()>>,
     /// The admin credentials in force (`[admin] token` and `[[admin.operators]]`, by digest);
     /// none answers every admin call 403 `admin_disabled`. `POST /admin/operators/reload`
     /// swaps the operators in whole.
     pub admin_credentials: crate::operators::SharedAdminCredentials,
     /// Held by `POST /admin/operators/reload` from reading the file to the swap, so two
-    /// reloads cannot cross.
-    pub operators_reload: tokio::sync::Mutex<()>,
+    /// reloads cannot cross. Taken owned, as `policy_reload`.
+    pub operators_reload: Arc<tokio::sync::Mutex<()>>,
     /// The config file the server was started with ([`Config::source_path`]), which
     /// `POST /admin/operators/reload` and `POST /admin/agents/reload` re-read; `None` when the
     /// config was not read from a file.
     pub config_path: Option<PathBuf>,
     /// Held by `POST /admin/agents/reload` from reading the file to the swap, so two reloads
-    /// cannot cross.
-    pub agents_reload: tokio::sync::Mutex<()>,
+    /// cannot cross. Taken owned, as `policy_reload`.
+    pub agents_reload: Arc<tokio::sync::Mutex<()>>,
     /// What the check of `[[agents]]` and `[[peps]]` reads from the rest of the config in
     /// force: startup and `POST /admin/agents/reload` check the lists with it.
     pub(crate) client_rules: ClientRules,
@@ -265,8 +267,16 @@ impl AppState {
         }
         let lease_maintenance = config.leases.maintenance()?;
         let user_window_retention = config.leases.user_window_retention()?;
-        let issuer = load_issuer(config)?;
-        // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`).
+        // Before the issuer: an external signer counts its requests on it.
+        let metrics = Metrics::new();
+        let issuer = load_issuer(config, &metrics)?;
+        // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
+        // an external signer, by its signature over a fixed message (ADR-0035).
+        let key_secret = zeroize::Zeroizing::new(
+            issuer
+                .secret_material()
+                .context("[issuer.vault]: the key's secret material could not be signed")?,
+        );
         let dpop = crate::dpop::Dpop::new(
             config.token.dpop,
             config.token.dpop_max_age_seconds,
@@ -274,7 +284,7 @@ impl AppState {
             config.server.public_url.clone(),
         )
         .with_future_skew(config.token.dpop_future_skew())
-        .with_nonce(config.token.dpop_nonce, issuer.private_key_pem().as_bytes());
+        .with_nonce(config.token.dpop_nonce, &key_secret);
         let startup_kid = issuer.key_id();
         let mut startup_key_uses = Vec::new();
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
@@ -294,7 +304,6 @@ impl AppState {
         });
         let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
 
-        let metrics = Metrics::new();
         if let Some(tls) = &main_tls {
             metrics.tls_certificate_not_after(tls.current().not_after_unix());
         }
@@ -329,6 +338,7 @@ impl AppState {
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
         )?;
+        check_external_audit_kids(&keys.snapshot(), &audit)?;
         if let Some(sink) = &checkpoint_sink {
             ship_unshipped_anchors(sink, &audit, clock.clone())?;
         }
@@ -381,9 +391,7 @@ impl AppState {
         if trace.is_some() || config.logging.redact_subjects {
             // Keyed like the DPoP nonces, by the issuer's private key (open question 5). The
             // log lines use the same digest as the exported span, so the two can be matched.
-            let digest = crate::telemetry::SubjectDigest::derive(
-                keys.snapshot().issuer.private_key_pem().as_bytes(),
-            );
+            let digest = crate::telemetry::SubjectDigest::derive(&key_secret);
             if config.logging.redact_subjects {
                 let d = digest.clone();
                 pipeline = pipeline
@@ -467,11 +475,11 @@ impl AppState {
             lease_maintenance,
             policies_path: config.policy.policies_path.clone(),
             loaded_policies,
-            policy_reload: tokio::sync::Mutex::new(()),
+            policy_reload: Arc::new(tokio::sync::Mutex::new(())),
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
-            operators_reload: tokio::sync::Mutex::new(()),
+            operators_reload: Arc::new(tokio::sync::Mutex::new(())),
             config_path: config.source_path.clone(),
-            agents_reload: tokio::sync::Mutex::new(()),
+            agents_reload: Arc::new(tokio::sync::Mutex::new(())),
             client_rules,
             config_sections,
             root_grants: config.root_grants.clone(),
@@ -638,22 +646,25 @@ fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
     })
 }
 
-/// Read the issuer key, or generate it (and write it if a path is configured).
-fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
+/// Read the issuer key, or generate it (and write it if a path is configured), or connect to
+/// the external signer that holds it (`[issuer.vault]`, ADR-0035) and check that it signs.
+fn load_issuer(config: &Config, metrics: &Arc<Metrics>) -> anyhow::Result<Issuer> {
     let ic = issuer_config(config)?;
-    let mut issuer = match &config.issuer.private_key_pem_path {
-        Some(path) if path.exists() => {
+    check_key_source(&config.issuer)?;
+    let mut issuer = match (&config.issuer.vault, &config.issuer.private_key_pem_path) {
+        (Some(vault), _) => external_issuer(ic, vault, metrics)?,
+        (None, Some(path)) if path.exists() => {
             let pem = std::fs::read_to_string(path)
                 .with_context(|| format!("reading issuer key {}", path.display()))?;
             crate::issuer_keys::signing_key(ic, path, &pem)?
         }
-        Some(path) => {
+        (None, Some(path)) => {
             let issuer = Issuer::generate(ic);
             write_private_key(path, &issuer.private_key_pem())?;
             tracing::info!(path = %path.display(), "generated a new issuer key");
             issuer
         }
-        None => {
+        (None, None) => {
             tracing::warn!(
                 "issuer.private_key_pem_path is not set; using an ephemeral key \
                  (tokens will not survive a restart)"
@@ -676,6 +687,103 @@ fn load_issuer(config: &Config) -> anyhow::Result<Issuer> {
         "issuer public key"
     );
     Ok(issuer)
+}
+
+/// At most one source of the signing key: a key file or an external signer.
+///
+/// # Errors
+///
+/// When both `private_key_pem_path` and `[issuer.vault]` are set.
+pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
+    if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
+        anyhow::bail!(
+            "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"
+        );
+    }
+    Ok(())
+}
+
+/// The issuer whose key `[issuer.vault]` holds: connect, trust the key's other versions, and
+/// run the self-test, so a signer that cannot sign stops the server before it serves.
+///
+/// # Errors
+///
+/// As [`crate::vault_signer::connect`], and when the self-test fails.
+pub(crate) fn external_issuer(
+    ic: IssuerConfig,
+    vault: &crate::config::VaultSignerSection,
+    metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
+    let signer = Arc::new(crate::vault_signer::connect(
+        vault,
+        &|var| std::env::var_os(var),
+        Some(Arc::clone(metrics)),
+    )?);
+    let mut issuer = Issuer::with_external_signer(ic, signer.clone()).with_context(|| {
+        format!(
+            "[issuer.vault]: the public key of {} version {}",
+            signer.label(),
+            signer.signing_version().version
+        )
+    })?;
+    for v in signer.other_versions() {
+        issuer
+            .trust_previous_public_key(v.public_key)
+            .with_context(|| {
+                format!(
+                    "[issuer.vault]: the public key of {} version {}",
+                    signer.label(),
+                    v.version
+                )
+            })?;
+    }
+    issuer.self_test().with_context(|| {
+        format!(
+            "[issuer.vault]: the self-test signature of {} version {} failed",
+            signer.label(),
+            signer.signing_version().version
+        )
+    })?;
+    tracing::info!(
+        key = %signer.label(),
+        version = signer.signing_version().version,
+        other_versions = ?signer.other_versions().iter().map(|v| v.version).collect::<Vec<_>>(),
+        "the issuer key is held by Vault; the self-test signature verified"
+    );
+    Ok(issuer)
+}
+
+/// With an external signer (ADR-0035), refuse to start when a key that signed an audit
+/// checkpoint or prune anchor the log holds is not among the verifying keys: `audit verify`
+/// would then report them as signed by an unknown key. The keys come from Vault and
+/// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
+/// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
+/// A key file is not checked here, as before external signers.
+fn check_external_audit_kids(keys: &IssuerKeys, audit: &SqliteAudit) -> anyhow::Result<()> {
+    if keys.issuer.signer_backend().is_none() {
+        return Ok(());
+    }
+    let trusted = keys.kids();
+    let missing: Vec<String> = audit
+        .signing_kids()?
+        .into_iter()
+        .filter(|k| !trusted.contains(k))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
+             is not among the verifying keys (Vault's versions that expected_kids lists, and \
+             previous_key_paths), so `audit verify` would fail. Add the kid to expected_kids \
+             if Vault still lists its version, or put the key's public file in \
+             previous_key_paths",
+            missing
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {

@@ -204,7 +204,8 @@ fn checkpoint_signature_is_not_valid_under_another_context() {
     // The same bytes signed under a different context string must not pass as a checkpoint.
     let other = issuer
         .detached_signer()
-        .sign("attenuo-checkpoint-v2", &cp.signing_payload());
+        .sign("attenuo-checkpoint-v2", &cp.signing_payload())
+        .unwrap();
     let swapped = Checkpoint {
         signature: other,
         ..cp
@@ -359,6 +360,31 @@ fn jwks_parsing_skips_foreign_keys_and_rejects_bad_ones() {
     assert!(CheckpointKeys::from_jwks(&json!({"nope": 1})).is_err());
     let short = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k", "x": "AAAA"}]});
     assert!(CheckpointKeys::from_jwks(&short).is_err());
+}
+
+/// A JWKS entry whose `kid` is not the one of its `x`, or whose `x` is a point of small order,
+/// is refused: a checkpoint cannot verify under a key its kid does not name, nor under the
+/// identity point, whose constant signature verifies for every message.
+#[test]
+fn jwks_parsing_refuses_a_kid_that_names_another_key_and_weak_keys() {
+    let (a, b) = (issuer(), issuer());
+    let (ja, jb) = (jwks(&a), jwks(&b));
+    let mut swapped = ja["keys"][0].clone();
+    swapped["x"] = jb["keys"][0]["x"].clone();
+    let err = CheckpointKeys::from_jwks(&json!({"keys": [swapped]})).unwrap_err();
+    assert!(
+        err.to_string().contains("is not the one of its `x`"),
+        "{err}"
+    );
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let kid = Issuer::public_key_id(identity);
+    let weak = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                                "x": URL_SAFE_NO_PAD.encode(identity)}]});
+    let err = CheckpointKeys::from_jwks(&weak).unwrap_err();
+    assert!(err.to_string().contains("small order"), "{err}");
+    // The issuer's own JWKS still loads.
+    assert!(!CheckpointKeys::from_jwks(&ja).unwrap().is_empty());
 }
 
 // ---- group commit under concurrency ----
