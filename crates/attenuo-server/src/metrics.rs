@@ -231,6 +231,9 @@ pub struct Metrics {
     /// [`RUN_STATE_KINDS`].
     run_state_pruned: [AtomicU64; 4],
     audit_append_errors: AtomicU64,
+    /// Allowed calls stopped by the lease re-check after the append whose follow-up `deny`
+    /// record could not be written (ADR-0037 section 11).
+    lease_recheck_unrecorded: AtomicU64,
     /// When the last audit append failed, as milliseconds since `epoch` plus one; 0 when the
     /// last append succeeded or none has failed (`/readyz`, see
     /// [`audit_append_failing`](Metrics::audit_append_failing)).
@@ -387,6 +390,7 @@ impl Default for Metrics {
             leases_pruned: AtomicU64::default(),
             run_state_pruned: Default::default(),
             audit_append_errors: AtomicU64::default(),
+            lease_recheck_unrecorded: AtomicU64::default(),
             audit_append_failed_at: AtomicU64::default(),
             epoch: std::time::Instant::now(),
             audit_checkpoints: AtomicU64::default(),
@@ -589,6 +593,14 @@ impl Metrics {
     /// Count one failed audit append (`audit_append_errors_total`).
     pub fn audit_append_error(&self) {
         self.audit_append_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one allowed call that the lease re-check after the append stopped, whose
+    /// follow-up `deny` record could not be written (`lease_recheck_unrecorded_total`,
+    /// ADR-0037 section 11). The call was still refused.
+    pub fn lease_recheck_unrecorded(&self) {
+        self.lease_recheck_unrecorded
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one HTTP response by route template (`unmatched` for none) and status code.
@@ -1119,6 +1131,13 @@ impl Metrics {
             "audit_append_errors_total",
             "Audit log appends that failed.",
             &self.audit_append_errors,
+        );
+        simple_counter(
+            &mut out,
+            "lease_recheck_unrecorded_total",
+            "Allowed calls stopped by the lease re-check after the append whose follow-up deny \
+             record could not be written; each was still refused.",
+            &self.lease_recheck_unrecorded,
         );
         let shed = self.append.get().and_then(|a| (a.0)()).unwrap_or_default();
         header_lines(

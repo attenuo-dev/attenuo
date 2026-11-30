@@ -405,17 +405,21 @@ impl Authorizer for ServerAuthorizer {
             .metrics()
             .observe_stage(Stage::BlockingPool, hop);
         tracing::debug!(blocking_pool_us = micros(hop), "decision returned");
-        AuthDecision {
-            decision: d.decision,
-            reason: d.reason,
-            decision_id: d.decision_id,
-            approval: d.approval,
-            declined: d.declined,
-            limit: d.limit.as_ref().map(LimitHit::to_json),
-            untrusted_args: (!d.untrusted_args.is_empty())
-                .then(|| untrusted_args_json(&d.untrusted_args)),
-            usage: d.usage.as_ref().map(usage_json),
-        }
+        auth_decision(d)
+    }
+
+    async fn recheck_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        now: OffsetDateTime,
+    ) -> Result<(), Vec<AuthDecision>> {
+        let (chain, allowed) = (chain.clone(), allowed.to_vec());
+        on_blocking_pool(&self.pipeline, move |p| {
+            p.recheck_allowed(&chain, &allowed, now)
+        })
+        .await
+        .map_err(|stops| stops.into_iter().map(auth_decision).collect())
     }
 
     async fn record_result(
@@ -558,5 +562,20 @@ impl Authorizer for ServerAuthorizer {
 
     fn observe_upstream_credential_echo(&self) {
         self.pipeline.metrics().upstream_credential_echo();
+    }
+}
+
+/// What the proxy is told of a pipeline decision.
+fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
+    AuthDecision {
+        decision: d.decision,
+        reason: d.reason,
+        decision_id: d.decision_id,
+        approval: d.approval,
+        declined: d.declined,
+        limit: d.limit.as_ref().map(LimitHit::to_json),
+        untrusted_args: (!d.untrusted_args.is_empty())
+            .then(|| untrusted_args_json(&d.untrusted_args)),
+        usage: d.usage.as_ref().map(usage_json),
     }
 }

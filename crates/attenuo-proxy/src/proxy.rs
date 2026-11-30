@@ -21,8 +21,8 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::auth::{
-    AuthError, Authenticated, Authorizer, CallContext, ClientCertThumbprint, RequestAuth,
-    META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
+    AuthDecision, AuthError, Authenticated, Authorizer, CallContext, ClientCertThumbprint,
+    RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
 use crate::config::ProxyConfig;
 use crate::credential::UpstreamCredential;
@@ -1924,6 +1924,23 @@ struct Screened {
     /// for [`ToolCall::upstream_credential`]. Set before screening; `None` for a gateway's
     /// question (`ext_authz`), whose forwarding the proxy does not do.
     upstream_credential: Option<&'static str>,
+    /// The allowed calls among `forward`, for the re-check before the forward
+    /// ([`recheck_before_forward`]).
+    allowed: Vec<AllowedCall>,
+    /// A message was screened after an allowed call, so that call's own re-check (in its
+    /// decision) is no longer the last check before the forward.
+    recheck: bool,
+}
+
+/// An allowed call of one HTTP request, kept for [`recheck_before_forward`].
+struct AllowedCall {
+    /// Its message's index in [`Screened::forward`].
+    forward_at: usize,
+    /// Its index in [`Screened::decision_ids`], which holds its allow's id.
+    decision_at: usize,
+    /// The JSON-RPC id of its message.
+    id: Value,
+    call: ToolCall,
 }
 
 /// Stage timings of one `POST`, filled in by [`handle_post_inner`] and reported by
@@ -2134,9 +2151,14 @@ async fn handle_post_inner(
         ..Screened::default()
     };
     for msg in messages {
+        // An allowed call before this message was re-checked before it was screened.
+        screened.recheck |= !screened.allowed.is_empty();
         screen_message(state, who, server, session_id, msg, now, &mut screened).await;
     }
     timing.decided = !screened.decision_ids.is_empty();
+    if screened.recheck {
+        recheck_before_forward(state, who, &mut screened).await;
+    }
 
     // A single message that was refused only because the token's lease is inactive is an
     // authentication failure for the whole request.
@@ -2630,6 +2652,12 @@ async fn screen_message(
     );
     out.decision_ids.push(verdict.decision_id);
     if verdict.is_allow() {
+        out.allowed.push(AllowedCall {
+            forward_at: out.forward.len(),
+            decision_at: out.decision_ids.len() - 1,
+            id: id.clone(),
+            call: call.clone(),
+        });
         if LABELLED_METHODS.contains(&method.as_str()) && is_request(&msg) {
             out.results.push(PendingResult {
                 id,
@@ -2665,6 +2693,72 @@ async fn screen_message(
             verdict.declined.as_ref(),
         ));
     }
+}
+
+/// The lease re-check after the append for a request that forwards several messages
+/// (ADR-0037 section 11). Each allowed call was re-checked by its own decision, but the
+/// messages screened after it took time, so the chain (one for the whole request) is checked
+/// once more just before the forward, through [`Authorizer::recheck_allowed`]. If it is no
+/// longer live, nothing of the request is forwarded: each allowed call gets the denial of a
+/// lease refusal, with the id of the record that stops it in place of its allow's, and each
+/// other request the `-32001` lease refusal; notifications are dropped. What the calls
+/// would have answered is no longer awaited, and no list answer is expected.
+async fn recheck_before_forward(state: &AppState, who: &Authenticated, out: &mut Screened) {
+    let allowed = std::mem::take(&mut out.allowed);
+    let calls: Vec<(ToolCall, Uuid)> = allowed
+        .iter()
+        .map(|a| (a.call.clone(), out.decision_ids[a.decision_at]))
+        .collect();
+    let now = state.clock.now_utc();
+    let Err(stops) = state
+        .authorizer
+        .recheck_allowed(&who.chain, &calls, now)
+        .await
+    else {
+        return;
+    };
+    let reason = stops
+        .first()
+        .map(|s| s.reason.clone())
+        .unwrap_or_else(|| "lease_error".to_string());
+    let first = stops.first().map(|s| s.decision_id);
+    tracing::warn!(
+        reason = ?reason,
+        calls = allowed.len(),
+        "request not forwarded: its leases were not live when checked again before the forward"
+    );
+    let mut stops = stops.into_iter();
+    let mut by_forward: HashMap<usize, (AllowedCall, Option<AuthDecision>)> = allowed
+        .into_iter()
+        .map(|a| (a.forward_at, (a, stops.next())))
+        .collect();
+    for (i, msg) in std::mem::take(&mut out.forward).into_iter().enumerate() {
+        match by_forward.remove(&i) {
+            Some((a, stop)) => {
+                // An authorizer that answered too few denials fails closed with the first.
+                let (stop_reason, stop_id) = match &stop {
+                    Some(s) => (s.reason.as_str(), Some(s.decision_id)),
+                    None => (reason.as_str(), first),
+                };
+                if let Some(id) = stop_id {
+                    out.decision_ids[a.decision_at] = id;
+                }
+                out.replies.push(denied_response(
+                    a.id,
+                    stop_reason,
+                    stop_id.unwrap_or_default(),
+                ));
+            }
+            None if is_request(&msg) => out.replies.push(unauthorized_body(
+                id_of(&msg),
+                &AuthError::LeaseInactive(reason.clone()),
+                first,
+            )),
+            None => {}
+        }
+    }
+    out.results.clear();
+    out.list_requests.clear();
 }
 
 /// Remove `params._meta["dev.attenuo/approval"]` from `msg` and return it; drop `_meta` when

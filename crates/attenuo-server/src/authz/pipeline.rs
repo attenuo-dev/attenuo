@@ -31,6 +31,8 @@ use crate::metrics::{ExhaustedAt, Metrics, RefundSource};
 use super::budgets::{distinct_step, read_counters};
 use super::usage::{micros, record_usage, run_usage_charges, UsageInputs};
 use super::windows::{read_windows, user_stripe, USER_LOCK_STRIPES};
+mod recheck;
+
 use super::{
     ArgTaint, BudgetView, CounterSource, LimitHit, RunLabels, SharedPolicy, MAX_ARG_PROBES,
     MAX_UNTRUSTED_ARG_ENTRIES, UNREADABLE_USAGE,
@@ -141,7 +143,15 @@ pub struct Pipeline {
     pub(super) mid_decision_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// `[logging] redact_subjects`: how the decision and rejection log lines name the user.
     subject_log: attenuo_proxy::SubjectLog,
+    /// Tests: run once a decision's records are written, before the re-check after the
+    /// append. See [`Pipeline::set_after_append_hook`].
+    #[cfg(any(test, feature = "testing"))]
+    after_append_hook: Mutex<Option<AfterAppendHook>>,
 }
+
+/// A hook of [`Pipeline::set_after_append_hook`].
+#[cfg(any(test, feature = "testing"))]
+type AfterAppendHook = Box<dyn Fn(&PipelineDecision) + Send + Sync>;
 
 /// The lookups [`Pipeline::arg_taint`] makes for a call: one probe per distinct fingerprint of
 /// the unpinned arguments, with the arguments that carry it (SR-91).
@@ -238,7 +248,20 @@ impl Pipeline {
             subject_log: attenuo_proxy::SubjectLog::clear(),
             #[cfg(test)]
             mid_decision_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "testing"))]
+            after_append_hook: Mutex::new(None),
         }
+    }
+
+    /// Tests: run `hook` in every decision once its records are written and before the lease
+    /// re-check after the append, with the decision as written. A test revokes a lease there
+    /// to land the revocation between the first check and the re-check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_after_append_hook(&self, hook: impl Fn(&PipelineDecision) + Send + Sync + 'static) {
+        *self
+            .after_append_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
     }
 
     /// Tests: run the hook set in `mid_decision_hook`, if any.
@@ -428,8 +451,20 @@ impl Pipeline {
         let entered = span.enter();
         let started = Instant::now();
         let out = self.decide_inner(chain, call, ctx, now);
-        self.metrics.observe_authorize(started.elapsed());
+        // Counted as written; a call the re-check stops counts its follow-up record too.
         self.metrics.decision(out.decision.as_str(), &out.reason);
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = self
+            .after_append_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            hook(&out);
+        }
+        // ADR-0037 section 11: after the append, before the caller forwards or answers.
+        let out = self.recheck_after_append(chain, call, out, now, started);
+        self.metrics.observe_authorize(started.elapsed());
         drop(entered);
         crate::telemetry::record_decision(&span, &out, chain, self.subject_digest.as_ref());
         out
