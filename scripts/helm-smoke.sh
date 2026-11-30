@@ -128,16 +128,6 @@ for want in "port: http" "port: metrics" "port: admin" "team: edge" "team: monit
     "role: operator" "- Egress" "port: 53"; do
     grep -qF -- "$want" <<<"$np" || fail "the NetworkPolicy lacks: $want"
 done
-
-say "a NetworkPolicy without the admin and metrics ports"
-out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${base_values[@]}" \
-    --set networkPolicy.enabled=true)
-np=$(awk '/^kind: NetworkPolicy$/,/^---$/' <<<"$out")
-[ -n "$np" ] || fail "no NetworkPolicy in the render"
-grep -qF "port: http" <<<"$np" || fail "the NetworkPolicy does not open the main port"
-for bad in "port: metrics" "port: admin" "- Egress" "from:"; do
-    if grep -qF -- "$bad" <<<"$np"; then fail "the NetworkPolicy has: $bad"; fi
-done
 ing=$(awk '/^kind: Ingress$/,/^---$/' <<<"$out")
 [ -n "$ing" ] || fail "no Ingress in the render"
 # A host given without paths gets "/".
@@ -148,6 +138,16 @@ lb=$(awk -v RS='---\n' '/type: LoadBalancer/' <<<"$out")
 [ -n "$lb" ] || fail "no LoadBalancer Service in the render"
 if grep -q "metrics\|9100\|9102" <<<"$lb"; then fail "the LoadBalancer Service carries the metrics or admin port"; fi
 if grep -q "name: admin\|9102\|attenuo-admin" <<<"$ing"; then fail "the Ingress routes to the admin port"; fi
+
+say "a NetworkPolicy without the admin and metrics ports"
+out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${base_values[@]}" \
+    --set networkPolicy.enabled=true)
+np=$(awk '/^kind: NetworkPolicy$/,/^---$/' <<<"$out")
+[ -n "$np" ] || fail "no NetworkPolicy in the render"
+grep -qF "port: http" <<<"$np" || fail "the NetworkPolicy does not open the main port"
+for bad in "port: metrics" "port: admin" "- Egress" "from:"; do
+    if grep -qF -- "$bad" <<<"$np"; then fail "the NetworkPolicy has: $bad"; fi
+done
 
 say "values the chart refuses"
 refuses() { # <what the message must contain> <helm arguments...>
