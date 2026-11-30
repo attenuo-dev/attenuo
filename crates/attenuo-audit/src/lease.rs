@@ -1380,8 +1380,13 @@ impl RunState for MemoryLeaseStore {
         let mut hashes = distinct_hashes(&key, spans);
         hashes.truncate(MAX_SPANS_PER_RUN);
         let run = all.runs.entry(chain_id.clone()).or_default();
-        let stored: Vec<(u64, usize)> = run.by_seq.iter().map(|(s, v)| (*s, v.len())).collect();
-        for old in evictions(&stored, hashes.len()) {
+        // `len` is the sum of the sets' sizes; the sets are read only as far as the drop goes.
+        let stored = run
+            .by_seq
+            .iter()
+            .map(|(s, v)| Ok::<_, std::convert::Infallible>((*s, v.len())));
+        let Ok(gone) = evictions(run.len, stored, hashes.len());
+        for old in gone {
             run.remove(old);
         }
         run.remove(seq);

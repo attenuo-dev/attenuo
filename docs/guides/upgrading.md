@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 9 |
+| Unreleased (`main` after 0.2.1) | not released | 10 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -88,6 +88,7 @@ For operators, in the order of an upgrade:
 - **Database, schema 6** (`approvals.x5t_s256`): back up the file first. After the start that migrates it, 0.2.1 refuses it ([Downgrade](#downgrade)).
 - **Database, schema 7** (`lease_resources`): the same. Existing leases stay bound to no resource.
 - **Database, schema 9** (`audit_export_cursors`): back up the file first, as for 6 to 8. The table holds one row per `[[audit.export]]` sink; a file without sinks gets an empty table. Rust code that matches `attenuo_audit::PruneGuard` exhaustively needs the new `ExportBehind` arm.
+- **Database, schema 10** (`run_span_counts`): back up the file first, as for 6 to 9. The table counts each run's span-index rows and is filled at the first start; nothing about limits or eviction changes.
 - **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
 - **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
 - **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.
@@ -160,5 +161,5 @@ Code that builds these structs literally, matches these enums exhaustively, or i
   - `audit verify` passed, entry 10 had the same hash as before, the lease revoked by 0.2.1 was still revoked, and a token 0.2.1 had issued was still allowed. That last one is true for this pair of versions only; plan for tokens to break.
   - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 9.
   - With the stop-and-copy backup put back, the 0.2.1 server started, verified its 10 entries, and refused the token the new server had issued with `lease_unknown`.
-- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 8, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
+- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 9, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
 - Not checked: upgrades from 0.1.0, upgrades in Kubernetes, upgrades between chart versions, and a migration of a large file (how long it takes).

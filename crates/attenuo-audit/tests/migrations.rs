@@ -523,8 +523,8 @@ const APPROVAL_COLUMNS: &str = "id, chain_id, lease, call_hash, server, tool, ar
 /// `source`: every table and index as `source` has it (from its own `CREATE` statements),
 /// except `approvals`, which has version 1's shape and gets each approval's position as its
 /// rowid, `used_credentials` (version 3), `audit_anchors` (version 5), `lease_resources`
-/// (version 7), `lease_cnf` (version 8) and `audit_export_cursors` (version 9), which are left
-/// out,
+/// (version 7), `lease_cnf` (version 8), `audit_export_cursors` (version 9) and
+/// `run_span_counts` with its triggers (version 10), which are left out,
 /// and `lease_subjects`, without the `issuer` of version 4; every row of every other table;
 /// and `user_version` 1. No
 /// `sqlite_sequence`, as in a real version 1 file.
@@ -536,7 +536,8 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors') \
+                 AND type != 'trigger' \
+                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts') \
                  ORDER BY type DESC, name",
             )
             .unwrap();
@@ -553,7 +554,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors')",
+                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts')",
             )
             .unwrap();
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
@@ -745,7 +746,7 @@ fn a_version_2_file_gains_the_replay_table() {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE used_credentials; DROP TABLE audit_anchors; \
-             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; PRAGMA user_version = 2;",
+             DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 2;",
         )
         .unwrap();
         without_subject_issuer(&conn);
@@ -831,7 +832,7 @@ fn a_version_3_file_gains_the_subject_issuer() {
         without_subject_issuer(&conn);
         without_approval_certificate(&conn);
         conn.execute_batch(
-            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors;",
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
@@ -925,7 +926,7 @@ fn a_version_4_file_gains_the_anchor_table() {
         // and the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+            "DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -997,7 +998,7 @@ fn a_version_5_file_gains_the_approval_certificate() {
         let conn = Connection::open(&path).unwrap();
         without_approval_certificate(&conn);
         conn.execute_batch(
-            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors;",
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 5).unwrap();
@@ -1123,7 +1124,7 @@ fn a_version_6_file_gains_the_lease_resources() {
         // Version 6 is the current schema without the tables of migrations 7 and 8.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; PRAGMA user_version = 6;",
+            "DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 6;",
         )
         .unwrap();
     }
@@ -1194,7 +1195,7 @@ fn a_version_7_file_gains_the_lease_cnf() {
         // Version 7 is the current schema without migration 8's table.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; PRAGMA user_version = 7;",
+            "DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 7;",
         )
         .unwrap();
     }
@@ -1276,7 +1277,7 @@ fn a_version_8_file_gains_the_export_cursors() {
     }
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE audit_export_cursors; PRAGMA user_version = 8;")
+        conn.execute_batch("DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; PRAGMA user_version = 8;")
             .unwrap();
     }
     assert!(!objects(&path).iter().any(|o| o == "audit_export_cursors"));
@@ -1305,6 +1306,88 @@ fn a_version_8_file_gains_the_export_cursors() {
     assert_eq!(log.schema().migrated_from, None);
     let c = log.export_cursor("siem").unwrap().unwrap();
     assert_eq!((c.delivered_seq, c.active), (0, true));
+}
+
+/// A version 9 file (log, checkpoints, leases, and the span index of two runs, one at the
+/// cap): every row is kept, the file gains `run_span_counts` filled with each run's row count
+/// and the triggers that keep it, the chain still verifies, and the run at the cap evicts at
+/// the same threshold as before the upgrade.
+#[test]
+fn a_version_9_file_gains_the_span_counts() {
+    use attenuo_audit::MAX_SPANS_PER_RUN;
+    use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
+    let fps = |prefix: &str, n: usize| -> Vec<Fingerprint> {
+        (0..n)
+            .map(|i| Fingerprint::of(FingerprintKind::Leaf, &format!("{prefix}-{i}")))
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v9.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 12);
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+        store
+            .register(&id("r2"), None, t0() + Duration::hours(1))
+            .unwrap();
+        store
+            .add_spans(&id("l1"), 3, &fps("a", MAX_SPANS_PER_RUN - 10))
+            .unwrap();
+        store.add_spans(&id("l1"), 5, &fps("b", 10)).unwrap();
+        store.add_spans(&id("r2"), 4, &fps("c", 3)).unwrap();
+    }
+    {
+        // Version 9 is the current schema without migration 10's table and triggers.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; \
+             DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+    }
+    assert!(!objects(&path).iter().any(|o| o.contains("run_span")
+        && o != "table run_spans"
+        && o != "index run_spans_seq_idx"));
+    let rows = dump(&path);
+    assert_eq!(rows["run_spans"].1.len(), MAX_SPANS_PER_RUN + 3);
+    let head_before = head(&path);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, SCHEMA_VERSION);
+    assert_eq!(store.schema().migrated_from, Some(9));
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, None);
+    assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
+    assert_eq!(objects(&path), current_objects());
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    for (table, content) in &rows {
+        assert_eq!(&after[table], content, "{table} is untouched");
+    }
+    assert_eq!(
+        after["run_span_counts"].1,
+        vec![
+            format!("t:{}|i:{MAX_SPANS_PER_RUN}", hex::encode("l1")),
+            format!("t:{}|i:3", hex::encode("r2")),
+        ]
+    );
+    assert_eq!(head(&path), head_before);
+    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+
+    // At the cap the next result drops the oldest one, as before the upgrade.
+    let seqs = |run: &str| -> Vec<i64> {
+        let conn = Connection::open(&path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT seq FROM run_spans WHERE chain_id = ?1 ORDER BY seq")
+            .unwrap();
+        let rows = stmt.query_map([run], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    store.add_spans(&id("l1"), 7, &fps("d", 1)).unwrap();
+    assert_eq!(seqs("l1"), [5, 7]);
+    assert_eq!(seqs("r2"), [4]);
 }
 
 /// A SHA-256 thumbprint built at run time: 43 base64url characters.

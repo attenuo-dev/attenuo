@@ -45,7 +45,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -122,6 +122,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       prune dropped before it delivered them, and whether it is configured \
                       (ADR-0036); empty until a sink is configured",
         apply: v9_audit_export_cursors,
+    },
+    Migration {
+        version: 10,
+        description: "`run_span_counts`: how many span-index rows each run holds, filled from \
+                      `run_spans` and kept equal to it by triggers, so a tool result checks the \
+                      run's cap without reading the run's whole index",
+        apply: v10_run_span_counts,
     },
 ];
 
@@ -391,6 +398,40 @@ fn v9_audit_export_cursors(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(EXPORT_CURSOR_SCHEMA)?;
     Ok(())
 }
+
+/// Migration 10: `run_span_counts`, one row per run that has span-index rows, with how many
+/// (`crate::spans`). `add_spans` read the run's whole index (up to `MAX_SPANS_PER_RUN` rows)
+/// on every tool result to learn the run's size, which made one busy run the server's ceiling.
+/// The table is filled from the rows the file holds, and kept equal to them by triggers, in
+/// the transaction of each write, whichever code path writes: an insert adds one, a delete
+/// takes one away and removes the row at zero, and an update of an index row is refused (no
+/// code updates one; a changed `chain_id` would move a row between counts). `run_spans` rows are
+/// written with `INSERT OR IGNORE`, whose ignored rows fire no trigger. No other row changes.
+fn v10_run_span_counts(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(SPAN_COUNT_SCHEMA)?;
+    Ok(())
+}
+
+/// The DDL of migration 10.
+const SPAN_COUNT_SCHEMA: &str = "
+CREATE TABLE run_span_counts (
+    chain_id TEXT    PRIMARY KEY,
+    spans    INTEGER NOT NULL CHECK (spans > 0)
+) WITHOUT ROWID;
+INSERT INTO run_span_counts (chain_id, spans)
+    SELECT chain_id, COUNT(*) FROM run_spans GROUP BY chain_id;
+CREATE TRIGGER run_spans_count_insert AFTER INSERT ON run_spans BEGIN
+    INSERT INTO run_span_counts (chain_id, spans) VALUES (NEW.chain_id, 1)
+        ON CONFLICT (chain_id) DO UPDATE SET spans = spans + 1;
+END;
+CREATE TRIGGER run_spans_count_delete AFTER DELETE ON run_spans BEGIN
+    DELETE FROM run_span_counts WHERE chain_id = OLD.chain_id AND spans = 1;
+    UPDATE run_span_counts SET spans = spans - 1 WHERE chain_id = OLD.chain_id;
+END;
+CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans BEGIN
+    SELECT RAISE(ABORT, 'run_spans rows are never updated (run_span_counts counts them)');
+END;
+";
 
 /// Bring a file written before schema versions (`user_version` 0, tables present) to version 1,
 /// inside the caller's transaction. This is where the ad-hoc upgrades the stores used to run at

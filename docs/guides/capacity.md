@@ -2,30 +2,32 @@
 
 This page says what one attenuo server did on one machine: calls per second, database growth, memory, and backup time. It also says how to measure your own. **These are single-machine numbers from a shared development machine, not a guarantee.** Measure on your own hardware with your own policies before you size anything.
 
-The full results, the commands and the machine are in the dated note [2026-11-30 capacity](../design/bench/2026-11-30-vm-capacity.md), with the raw JSON next to it. Older measurements of single stages are in [Performance](../design/performance.md).
+The full results, the commands and the machine are in the dated note [2026-11-30 capacity](../design/bench/2026-11-30-vm-capacity.md), with the raw JSON next to it. The calls per second below were measured again after the span-count change (schema version 10), in [2026-11-30 span counts](../design/bench/2026-11-30-vm-span-counts.md). Older measurements of single stages are in [Performance](../design/performance.md).
 
 ## The machine
 
-A shared 4 vCPU virtual machine (Intel Xeon @ 2.10 GHz), 15.7 GiB RAM, ext4 on a virtual disk, Linux 6.18. Other builds ran on it during every run (load average 1.7 to 8.9). The load generator, the server and the fake upstream shared the 4 cores. Commit `20fc1a95` of the operations branch, whose request path is the same as `main` after 0.2.1. Release builds.
+A shared 4 vCPU virtual machine (Intel Xeon @ 2.10 GHz), 15.7 GiB RAM, ext4 on a virtual disk, Linux 6.18. Other builds ran on it during every run (load average 1.7 to 8.9). The load generator, the server and the fake upstream shared the 4 cores. Commit `20fc1a95` of the operations branch, whose request path is the same as `main` after 0.2.1, for database growth, memory and backup; `main` at `11332b8b` with and without the span-count change for calls per second. Release builds.
 
 ## Calls per second
 
-A proxied `tools/call` that is allowed, closed loop (each client waits for its answer before the next call), all on loopback:
+A proxied `tools/call` that is allowed, closed loop (each client waits for its answer before the next call), all on loopback, two passes of 10 s per cell, with schema version 10:
 
 | audit store | 1 client | 8 clients | 32 clients |
 |---|---|---|---|
-| `memory` (tests only) | about 370 | about 360 | about 360 |
-| SQLite file, `durability = "normal"` | about 330 | about 260 | about 300 |
+| `memory` (tests only) | 870 to 1,000 | about 2,000 | about 2,600 |
+| SQLite file, `durability = "normal"` | 770 to 780 | 1,050 to 1,100 | 890 to 1,190 |
 
-The 0.2.1 server gave the same numbers within the noise. Token exchange (`POST /token/exchange`) did about 800 per second at 1 client and 1,700 to 1,900 at 8 with the memory store, and 630 to 860 with the file.
+In 60 s at 8 clients on a SQLite file the server did 1,096 calls per second (p50 6.0 ms, p99 28 ms). The code before the change, run on the same machine in the same hour, gave 355 to 396 with the memory store and 243 to 292 with the file, at every number of clients, and 273 in the 60 s run; the 0.2.1 server gave the same as that. Token exchange (`POST /token/exchange`) did about 800 per second at 1 client and 1,700 to 1,900 at 8 with the memory store, and 630 to 860 with the file.
 
-**Throughput does not grow with clients here. This is a known limit.** Each tool result of a run reads all the result spans the run has stored (up to 20,000) to decide which to evict, under one lock of the lease store. That is what a stack sample of the server under load showed, and the 0.2.1 release has the same code. In the bench every client works in one run, so that run is at the cap within seconds, and every call waits for that read. From a fresh server, one client got 873 calls per second in the first second and 434 on average over 10 seconds. Many agents in many short runs will see less of this; one long, busy run will see all of it. It is not fixed in this version; a change to how spans are counted is planned.
+**The span read limit is removed.** Before schema version 10, each tool result read all the result spans its run had stored (up to 20,000) to decide which to evict, under one lock of the lease store, so one busy run held the whole server to a few hundred calls per second (a stack sample showed it; 0.2.1 has the same code). Now the store keeps a count of each run's spans and reads one row; it reads the oldest results only when some must go. The limits and the eviction order are the same.
 
-Older measurements on a similar shared machine are not a like-for-like comparison: that code was five weeks older and had no run-span store, the cells were shorter, and the machine's load was different. Store by store, from the [dated note](../design/bench/2026-11-30-vm-capacity.md#comparison-with-october): the in-memory store gave 1,261 / 4,227 / 4,862 calls per second at 1 / 8 / 32 clients on 2026-10-23, against about 370 here. For the SQLite file store, the first 2026-10-23 run gave 367 / 480 / 412, about what it does here (about 330 / 260 / 300); but that run was before the WAL work of the same day, and the runs after it gave 962 to 1,252 at 1 client and 3,110 to 6,254 at 8 and 32. So this run does not show whether the file-store path got slower since October, and does not prove that the span read is a regression. What it shows is that the span read is a real cost under one busy run now.
+**The next limit.** With the SQLite file, throughput now stops growing after about 8 clients, while the memory store keeps growing to 32. At 8 and 32 clients the largest stages are the two that write to the file: the decision's audit append and the tool result's write. That points at the file's one writer, but it was read from the stage times, not isolated.
+
+Older measurements on a similar shared machine are not a like-for-like comparison: that code was five weeks older and had no run-span store, the cells were shorter, and the machine's load was different. Store by store, from the [dated note](../design/bench/2026-11-30-vm-capacity.md#comparison-with-october): the in-memory store gave 1,261 / 4,227 / 4,862 calls per second at 1 / 8 / 32 clients on 2026-10-23, against about 370 before the span-count change and 870 to 1,000 / 2,000 / 2,600 after it. For the SQLite file store, the runs of 2026-10-23 after that day's WAL work gave 962 to 1,252 at 1 client and 3,110 to 6,254 at 8 and 32, against 770 to 780 / 1,050 to 1,100 / 890 to 1,190 after the change. The file store is still below those October runs at 8 and 32 clients; these runs do not show why.
 
 What this means for you:
 
-- One server handled a few hundred proxied calls per second on this machine, with p50 latency of 2.5 to 3 ms at one client and 20 to 30 ms at 8 (the time waiting in line).
+- One server handled about 1,000 proxied calls per second on a SQLite file on this machine, with p50 latency of about 1.2 ms at one client and 6 ms at 8 (mostly the time waiting in line).
 - attenuo fails closed when it is overloaded: calls get slower, and an audit append that waits past its timeout (`[audit] append_timeout_seconds`, 10 s by default) is a deny with `audit_error`. Calls are not let through unchecked.
 - There is one server per database ([Kubernetes hardening](kubernetes-hardening.md#why-one-replica)). Scale up the machine, not out.
 

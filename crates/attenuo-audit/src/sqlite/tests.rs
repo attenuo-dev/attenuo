@@ -870,7 +870,7 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
         log.with_connection(|c| {
             Ok(c.execute_batch(
                 "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
                  ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?)
         })
@@ -887,7 +887,7 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
     log.with_connection(|c| {
         c.execute_batch(
             "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-             DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+             DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_count_insert; DROP TRIGGER run_spans_count_delete; DROP TRIGGER run_spans_no_update; \
              ALTER TABLE lease_subjects DROP COLUMN issuer; \
              UPDATE audit SET record_json = '{not json' WHERE seq = 2; \
              PRAGMA user_version = 0;",

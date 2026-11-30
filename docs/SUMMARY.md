@@ -37,6 +37,7 @@
 - [Performance](design/performance.md)
   - [End-to-end benchmark, 2026-10-23](design/bench/2026-10-23-vm.md)
   - [Capacity, 2026-11-30](design/bench/2026-11-30-vm-capacity.md)
+  - [Span counts, 2026-11-30](design/bench/2026-11-30-vm-span-counts.md)
 - [Fuzzing](design/fuzzing.md)
   - [Fuzzing, round 2](research/fuzzing-2026-10-24-round2.md)
   - [Fuzzing, round 3](research/fuzz-round-3-2026-10-25.md)

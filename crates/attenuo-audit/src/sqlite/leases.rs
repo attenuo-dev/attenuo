@@ -1204,25 +1204,38 @@ impl RunState for SqliteLeaseStore {
         if hashes.is_empty() {
             return Ok(());
         }
-        let stored: Vec<(u64, usize)> = tx
-            .prepare_cached(
+        // The run's size comes from its row in `run_span_counts`, which triggers on `run_spans`
+        // keep equal to its row count in the same transaction (schema version 10), so the
+        // check reads one row however large the run is. Only when the new set does not fit
+        // are the oldest results read, in `seq` order, and only as far as the drop goes.
+        let total: Option<i64> = tx
+            .prepare_cached("SELECT spans FROM run_span_counts WHERE chain_id = ?1")?
+            .query_row(params![chain_id.0], |r| r.get(0))
+            .optional()?;
+        let total = usize::try_from(total.unwrap_or(0)).map_err(|_| {
+            AuditError::Storage(format!("span count of {} is negative", chain_id.0))
+        })?;
+        let gone = {
+            let mut oldest = tx.prepare_cached(
                 "SELECT seq, COUNT(*) FROM run_spans WHERE chain_id = ?1 GROUP BY seq ORDER BY seq",
-            )?
-            .query_map(params![chain_id.0], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .map(|row| {
-                let (s, n) = row?;
-                Ok((
-                    u64::try_from(s).unwrap_or_default(),
-                    usize::try_from(n).unwrap_or_default(),
-                ))
-            })
-            .collect::<Result<_, AuditError>>()?;
+            )?;
+            let rows = oldest
+                .query_map(params![chain_id.0], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .map(|row| {
+                    let (s, n) = row?;
+                    Ok::<_, AuditError>((
+                        u64::try_from(s).unwrap_or_default(),
+                        usize::try_from(n).unwrap_or_default(),
+                    ))
+                });
+            evictions(total, rows, hashes.len())?
+        };
         {
             let mut delete =
                 tx.prepare_cached("DELETE FROM run_spans WHERE chain_id = ?1 AND seq = ?2")?;
-            for old in evictions(&stored, hashes.len()) {
+            for old in gone {
                 delete.execute(params![chain_id.0, i64::try_from(old).unwrap_or(i64::MAX)])?;
             }
             delete.execute(params![chain_id.0, seq])?;
