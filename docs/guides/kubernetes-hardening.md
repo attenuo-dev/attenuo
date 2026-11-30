@@ -1,0 +1,86 @@
+# Kubernetes hardening
+
+This page lists what the Helm chart in `deploy/helm/attenuo` does by default, what to add for production, and why it runs one replica. The install itself is in [Deploying](deploying.md#kubernetes-helm).
+
+**How this page was checked.** Every default below was read from the chart's templates and `values.yaml` at the commit that added this page. `helm` and `kubectl` are not installed on the machine this page was written on, so the chart was **not rendered** here. `scripts/helm-smoke.sh --template` checks the rendered output for each default named here, and CI runs it (job `helm chart`), together with an install into a kind cluster. The values marked *new* were added after 0.2.1 and are not in the chart of the 0.2.1 tag.
+
+## What the chart does by default
+
+| Area | Default | Notes |
+|---|---|---|
+| Replicas | exactly 1, `strategy: Recreate` | No value changes it. See [Why one replica](#why-one-replica). |
+| User | `runAsNonRoot: true`, uid and gid 10001, `fsGroup: 10001` (`OnRootMismatch`) | The image's `attenuo` user. |
+| Privilege | `allowPrivilegeEscalation: false`, `privileged: false` (*new*: explicit), `capabilities: drop: ["ALL"]` | The server needs no capability: it listens on ports above 1024. |
+| Seccomp | `RuntimeDefault` on the pod | |
+| Root filesystem | `readOnlyRootFilesystem: true` | The only writable place is the data volume at `/var/lib/attenuo`, which is also the working directory. SQLite falls back to the working directory for temporary files when `/tmp` is not writable, so `audit compact` and `audit backup` run inside the pod. |
+| Service account | its own, `automountServiceAccountToken: false` | The server never talks to the Kubernetes API. It needs no Role. |
+| Service links | `enableServiceLinks: false` (*new*) | Before, Kubernetes put `<SERVICE>_PORT` style variables for every Service in the namespace into the container. A Service named `attenuo--<x>` makes `ATTENUO__<X>_...` variables, which the server reads as config overrides and refuses at start. This was checked by starting the server with such variables: it exits with `environment overrides refused`. |
+| Admin API | listens on `127.0.0.1:9102` in the pod | No Service, no Ingress. Reach it with `kubectl port-forward`. `admin.service.enabled=true` opens it to the cluster; then add a NetworkPolicy. |
+| Metrics | off; when on, port 9100 with a ClusterIP Service of its own | Never on the main Service. No authentication: restrict it with a NetworkPolicy. |
+| Probes | startup `/healthz` (up to 5 minutes, for migrations), liveness `/healthz`, readiness `/readyz` | `/readyz` fails when the audit log or lease store does not answer, or the last append failed (a full disk). |
+| Shutdown | `terminationGracePeriodSeconds: 35` | 10 s drain, then the checkpoint sink and notifiers. |
+| Resources | *new*: requests `cpu: 100m`, `memory: 128Mi`; limit `memory: 1Gi`. Before: none. | No CPU limit, so the server is not throttled under a burst. See [capacity](capacity.md#memory) for what it used under load. |
+| Secrets | config in a Secret (mode `0440`); admin token from a Secret you create, as an environment variable; issuer key from a Secret you create (mode `0440`), mounted read-only | Without `issuerKey.existingSecret` the server creates the key on the data volume. |
+| Data volume | a `ReadWriteOnce` claim of 2 Gi, kept on `helm uninstall` | `ReadWriteMany` and any other mode are refused by the chart. |
+| Image | `ghcr.io/attenuo-dev/attenuo` at the chart's `appVersion`, `IfNotPresent` | *new*: `image.digest` pins a digest. |
+| NetworkPolicy | none (*new*: optional, `networkPolicy.enabled`) | |
+| PodDisruptionBudget | none (*new*: optional, `podDisruptionBudget.enabled`) | See [Disruptions](#disruptions). |
+
+The pod as rendered meets the `restricted` Pod Security Standard by reading: non-root, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp, and only Secret, ConfigMap, PVC and emptyDir volumes. This was not checked against an admission controller.
+
+## What to add for production
+
+1. **Label the namespace** for Pod Security Admission: `kubectl label ns attenuo pod-security.kubernetes.io/enforce=restricted`.
+2. **Manage the issuer key yourself**: `issuerKey.existingSecret`. The default key on the data volume is lost with the volume, and then every token and every checkpoint signature stops verifying. Back it up apart from the database ([Backup and restore](backup-restore.md)).
+3. **Pin the image by digest** (`image.digest=sha256:...`) after checking its signature with `cosign verify` ([0.2.1 release notes](../release/0.2.1.md#verifying-the-container-image)). A tag can be moved; a digest cannot.
+4. **Turn on the NetworkPolicy** and name your peers:
+
+   ```yaml
+   networkPolicy:
+     enabled: true
+     ingressFrom:            # who reaches the main port; empty means everyone
+       - namespaceSelector:
+           matchLabels:
+             kubernetes.io/metadata.name: ingress-nginx
+     metricsFrom:            # who scrapes /metrics (needs metrics.enabled)
+       - namespaceSelector:
+           matchLabels:
+             kubernetes.io/metadata.name: monitoring
+     adminFrom: []           # who reaches the admin API (needs admin.service.enabled); empty means nobody
+     egress:                 # empty means egress is not limited
+       - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+       - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mcp-servers}}}]
+       - to: [{ipBlock: {cidr: 0.0.0.0/0}}]   # the IdP's JWKS and the sink, if outside the cluster
+         ports: [{port: 443, protocol: TCP}]
+   ```
+
+   With `egress` set, include DNS, every upstream MCP server, every IdP JWKS URL, the audit sink, the notifiers and the OpenTelemetry collector. Whether the kubelet's probes pass the policy depends on the CNI; most allow traffic from the node.
+5. **Use `ReadWriteOncePod`** if your CSI driver supports it (`persistence.accessModes[0]=ReadWriteOncePod`). `ReadWriteOnce` lets two pods on one node mount the volume; the server's lock file still keeps a second server out, but `ReadWriteOncePod` makes the cluster refuse it too.
+6. **Use an encrypted StorageClass** for the data volume. The database holds user subjects, approval arguments and the lease registry.
+7. **Size the volume and watch it.** The audit log grows until you prune it ([capacity](capacity.md#database-growth)). A full disk turns every call into a deny with `audit_error`. Alert on `/readyz`, on `audit_db_size_bytes`, and on the volume's free space.
+8. **Set resources for your load.** The defaults are small. Raise the memory limit if you raise `[limits]` or expect many concurrent streams.
+9. **Ship checkpoints off the cluster** (`[audit.sink]`), with credentials that can add but not overwrite.
+10. **Prefer named operators** (`[[admin.operators]]`) over the static admin token, so the audit log says which person acted ([Deploying](deploying.md)). Any environment variable, the admin token included, is readable by processes of the same user in the container.
+11. **Set a `priorityClassName`**, so the pod is not the first one evicted under node pressure.
+
+## Why one replica
+
+One server process owns one SQLite file. At start it takes an exclusive lock on `<sqlite_path>.lock`, and a second server on the same file exits ([One process per file](deploying.md#one-process-per-file)). A second replica with its own copy of the file is worse: it would not see revocations, approvals or run-limit charges made on the first. Several things are also kept in process memory: the DPoP proof cache, the run lock that serialises a run's budgeted decisions, the MCP session table and the loaded policy. The [multi-replica design](../design/multi-replica.md) lists each one and what a second replica would break. It is proposed, not built.
+
+So the chart has no replica count and uses `Recreate`: the old pod is gone before the new one starts. `RollingUpdate` would start the new pod first; it would fail on the lock and restart until the old pod exited.
+
+What this costs:
+
+- **A gap at every rollout and restart.** The old pod drains for up to 10 seconds, the volume may move to another node, the new pod runs migrations, and when it starts within about 20 seconds of the old one, `/readyz` answers 503 for up to about 20 seconds more (the DPoP restart fence). In the upgrade smoke test (`scripts/upgrade-smoke.sh`, not in Kubernetes) the new server was ready about 21 seconds after it started. attenuo fails closed, so agents see errors during the gap, not unchecked calls.
+- **No horizontal scaling.** Do not add a HorizontalPodAutoscaler. Scale up the pod instead ([capacity](capacity.md)).
+- **A node failure is an outage** until Kubernetes gives up on the node and the volume can attach elsewhere. For a `ReadWriteOnce` cloud volume that can take minutes.
+
+## Disruptions
+
+With one replica, a PodDisruptionBudget can only say "never evict" (`maxUnavailable: 0`). That is what `podDisruptionBudget.enabled=true` renders. Then `kubectl drain` and unattended node upgrades wait until someone deletes the pod by hand, at a time they choose. Without it, a drain evicts the pod at once and it restarts elsewhere with the gap above. Pick the one that fits how you run node maintenance. Both are off by default because a budget that blocks drains surprises cluster operators.
+
+## Not covered here
+
+- `[server.tls]` (TLS in attenuo itself) is not supported by the chart: its probes use plain HTTP ([Deploying](deploying.md#tls-in-attenuo-itself)). Terminate TLS at the ingress or a gateway.
+- The chart is not published to a chart repository. Install it from a checkout of the release you run.
+- Not tested: a cloud provider's cluster, an ingress controller, an admission controller, a NetworkPolicy with a real CNI, and upgrades between chart versions.

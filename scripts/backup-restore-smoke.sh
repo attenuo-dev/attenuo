@@ -17,8 +17,9 @@
 #     entries of the backup plus what the new server wrote; alice's token still works; bob's
 #     revoked lease is live again (the rollback the guide warns about), until it is revoked
 #     again; carol's token, minted after the backup, is refused with lease_unknown; the
-#     offline verify of an export against the checkpoints the first server shipped reports
-#     what it reports (printed).
+#     offline verify of an export against the checkpoints the first server shipped fails
+#     with `RE-SIGNED after shipping` (exit 2), and passes against that file cut at the
+#     backup's head plus what the new server shipped.
 #
 # Needs cargo, curl, jq, openssl and python3. Builds debug binaries unless BIN_DIR names a
 # directory that holds attenuo-server, attenuo and fake_mcp. KEEP=1 keeps the temp dir.
@@ -267,6 +268,12 @@ cli audit verify --file "$WORK/export.jsonl" --jwks "$WORK/jwks.json" --allow-un
   --checkpoints "$A/shipped.jsonl" 2>&1 || rc=$?
 echo "exit status $rc"
 [ "$rc" = 2 ] || fail "the shipped checkpoints of the first server should show the rewind (exit 2), got $rc"
+echo "   the rewind shows. Split the shipped file at the backup's head, add the new server's:"
+jq -c --argjson n "$BACKUP_ENTRIES" 'select(.checkpoint.seq <= $n)' "$A/shipped.jsonl" \
+  >"$WORK/shipped-baseline.jsonl"
+cat "$B/shipped.jsonl" >>"$WORK/shipped-baseline.jsonl"
+cli audit verify --file "$WORK/export.jsonl" --jwks "$WORK/jwks.json" --allow-unsigned-tail \
+  --checkpoints "$WORK/shipped-baseline.jsonl" || fail "the split shipped file does not verify"
 
 say "a file from a newer schema is refused by the backup"
 cp "$WORK/backups/attenuo.sqlite" "$WORK/newer.sqlite"

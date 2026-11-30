@@ -1,0 +1,143 @@
+# Backup and restore
+
+This page says what state an attenuo server keeps, how to back it up while it runs, how to restore it, how to check a restore, and what a restore of an older backup gives back to an attacker. Read the last part before you need it.
+
+`scripts/backup-restore-smoke.sh` runs every step on this page against a real server and checks the results. The integration test `crates/attenuo-cli/tests/audit_backup.rs` covers the same path in `cargo test`.
+
+`attenuo audit backup` is **not in 0.2.1**. It was added after it (CHANGELOG, Unreleased). With 0.2.1, use [stop and copy](#stop-and-copy) or SQLite's own backup.
+
+## What to back up
+
+| What | Where | Notes |
+|---|---|---|
+| The database | `[audit] sqlite_path`, with `-wal` and `-shm` next to it | One SQLite file holds the audit log, its checkpoints and prune anchors, the lease registry (leases, chain bindings, subjects, sessions, resources, token bindings), run labels, approvals, run-limit counters and charges with their HMAC keys, per-user windows, the single-use credential markers, the notice outbox and the DPoP restart marker. Back it up with `attenuo audit backup` or by stop and copy. Never copy the three files of a running server one by one. The `.lock` file is not state. |
+| The issuer key | `[issuer] private_key_pem_path`, and every file in `previous_key_paths` | The most sensitive file. It signs tokens, checkpoints and prune anchors. Without it, every token stops working and `audit verify` reports the old checkpoints invalid. With the Helm chart and no `issuerKey.existingSecret`, it is on the data volume (`/var/lib/attenuo/data/issuer.pem`), next to the database. When `private_key_pem_path` is unset, the key is new at every start and there is nothing to back up. |
+| The config | the file passed with `--config`, plus every `ATTENUO__...` override | It holds the agent and operator secret hashes and, unless you use the environment, the admin token. Keep the secrets from the environment (`ATTENUO_ADMIN_TOKEN`, `ATTENUO_LEASE_NOTIFY_SECRET`, `ATTENUO_APPROVAL_NOTIFY_SECRET`, `ATTENUO_AUDIT_SINK_TOKEN`) in your secret store. |
+| Policy files | `[policy] policies_path`, `catalog_path`, `schema_path` | Usually in version control already. |
+| TLS files | `[server.tls]` `cert_pem_path` and `key_pem_path`; the `ca_pem_path`, `tls_client_ca_pem_path` and CRL files of agents, PEPs, upstreams, IdPs and the sink | Back up the private key like the issuer key. |
+| State files | `tls_client_spiffe_bundle_state_path` (not in 0.2.1) | The last SPIFFE bundle fetched. After a restore, prefer a fresh bootstrap bundle from SPIRE over an old state file: an old one may still trust a root SPIRE has removed. |
+| Audit archives | `[audit.retention] archive_dir`, and the files `attenuo audit prune --archive` wrote | After a prune these are the only copy of the pruned entries. Copy them off the host. They are not in the database backup. |
+| Shipped checkpoints | wherever `[audit.sink]` sends them | Not state to restore. They are the reference a restore is checked against, so keep them where the server's host cannot write. |
+
+Protect database backups like the database. A backup holds user subjects, the arguments of calls that asked for an approval, the run-limit HMAC keys and the whole lease registry. Anyone who can put an old backup in place can bring back revoked leases (see [What a restore of an older backup means](#what-a-restore-of-an-older-backup-means)). `attenuo audit backup` writes the copy with mode `0600`.
+
+## Taking a backup
+
+### While the server runs: `attenuo audit backup`
+
+```sh
+attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /backups/attenuo-$(date -u +%F).sqlite
+```
+
+Run it on the server's host, as the user the server runs as (the database is mode `0600`). It needs no token and talks to no server. Use the same attenuo version as the server: it refuses a file at another schema version.
+
+What it does ([CLI reference](../reference/cli.md#audit-backup---db-path---out-path)):
+
+- It opens the file as a reader. In WAL mode a reader does not block the server, so calls go on during the backup.
+- In one read transaction it reads the schema version, the entry count and the chain head, and copies every page with SQLite's online backup API. The copy is one consistent snapshot, whatever the server commits meanwhile. Nothing else runs in that transaction.
+- It switches the copy out of WAL mode, so the backup is one file. The server switches it back when it opens it.
+- It checks the copy: `PRAGMA integrity_check`, and the schema version, entry count and chain head equal those of the snapshot. It walks the copy's hash chain. Then it flushes the file and puts it at `--out`, never over an existing file.
+- It prints the size, the SHA-256 of the file, the entry count and head, the newest signed checkpoint, and whether the hash chain verifies. Keep that output with the backup. The head and the newest checkpoint are what you compare after a restore.
+
+Exit status 0 means the copy is written and its chain verifies. 2 means refused (nothing written), or the chain does not verify (the copy is kept as evidence; do not treat it as a known good state). 1 is any other error.
+
+Cost: it reads the file twice (the copy and the check) and needs free space for one more copy. While it copies the pages, the server cannot checkpoint its WAL past the snapshot, so the `-wal` file grows for that long. If the WAL reaches the writer's backstop (128 MiB) meanwhile, audit appends wait for the copy to end, up to 5 seconds each. On a shared test machine a 251 MB database took 4.4 seconds with the server idle and 5.6 seconds under load, and a 507 MB one 8.1 seconds idle ([Capacity](capacity.md#backup-time)). Run it when traffic is low.
+
+**Kubernetes.** The release image has the `attenuo` CLI, and the data volume is the only writable place in the pod:
+
+```sh
+kubectl -n attenuo exec deploy/attenuo -- \
+  attenuo audit backup --db /var/lib/attenuo/data/attenuo.sqlite \
+  --out /var/lib/attenuo/data/backup.sqlite
+kubectl -n attenuo cp attenuo/<pod>:/var/lib/attenuo/data/backup.sqlite ./attenuo-backup.sqlite
+kubectl -n attenuo exec deploy/attenuo -- rm /var/lib/attenuo/data/backup.sqlite
+```
+
+The volume needs free space for the copy. `kubectl cp` needs `tar` in the image; the release image is Debian slim and has it. These Kubernetes commands were not run in a cluster for this page.
+
+### Stop and copy
+
+This works with every version, 0.2.1 included.
+
+1. Stop the server and wait until it has exited. It holds `<sqlite_path>.lock` while it runs.
+2. Copy `attenuo.sqlite`, and `attenuo.sqlite-wal` if it is there and not empty, together. After a clean `SIGTERM` the server has emptied the WAL, so the main file alone is the whole state.
+3. Start the server again.
+
+### Other ways
+
+- **`sqlite3 attenuo.sqlite ".backup '/backups/x.sqlite'"`** uses the same online backup API as `attenuo audit backup`, without the checks after the copy. The `sqlite3` tool is not in the release image. Not tested for this page.
+- **A volume snapshot** (a CSI `VolumeSnapshot`, LVM, ZFS) is safe only when it captures the database, its `-wal` and its `-shm` in one atomic snapshot. SQLite then sees it as a power cut: with `durability = "normal"` the last few commits may be missing, and the log that remains is a clean prefix. Not tested for this page.
+- **A plain `cp` of a running server's files is not a backup.** The newest commits are in the `-wal` file, and files copied at different moments can be torn.
+
+### When
+
+- Before every upgrade ([Upgrading](upgrading.md)), before `audit compact`, and before a prune if you want to be able to undo it.
+- On a schedule. How often is a trade-off: an older backup brings back more of the past (next section). Ship checkpoints off the host (`[audit.sink]`) in any case. They tell you, after a restore, exactly what was lost.
+
+## Restoring
+
+1. **Stop the server** and wait until it has exited. In Kubernetes: `kubectl -n attenuo scale deploy/attenuo --replicas=0`, and wait for the pod to go.
+2. **Move the current files aside.** Move `attenuo.sqlite`, `-wal` and `-shm` to another directory. Do not delete them: they are evidence of what happened after the backup.
+3. **Put the backup in place** at `sqlite_path`, owned by the server's user, mode `0600`. Make sure no `-wal` or `-shm` file is left next to it. SQLite applies a `-wal` it finds on top of the file: in a test with SQLite, a stale WAL left next to a restored file was replayed onto it, so the "restored" file held the newer state, not the backup.
+4. **Restore the issuer key** if it was lost, and every key in `previous_key_paths`. The server logs `issuer public key ... kid=...` at start; check that the `kid` is the one from before. A new key means old tokens fail and old checkpoints do not verify.
+5. **Start the same attenuo version**, or a newer one. A newer one migrates the file. An older one refuses a file a newer one wrote ([Upgrading](upgrading.md#downgrade)).
+6. **Expect `/readyz` to answer 503 for up to about 20 seconds** when the backup is recent. The file holds the DPoP restart marker of the server that wrote it, and the server holds back until that has passed (the log says `a server used this database moments ago`). In the smoke script this took 18 seconds.
+
+## Checking a restore
+
+1. `attenuo audit verify` must exit 0. It walks the hash chain and checks every stored checkpoint with the server's keys.
+2. The head must be the backup's head. `attenuo audit show <head seq>` must show the `entry_hash` that `audit backup` printed.
+3. Compare with the checkpoints you shipped off the host. Export the log and verify the export against them, with a JWKS you saved yourself:
+
+   ```sh
+   attenuo audit export --out restored.jsonl
+   attenuo audit verify --file restored.jsonl --jwks saved-jwks.json --allow-unsigned-tail \
+     --checkpoints shipped.jsonl
+   ```
+
+   This shows the rewind. The old server shipped checkpoints for entries the backup does not have. Once the restored server signs a checkpoint at one of those seqs, the check fails with `MISMATCH: RE-SIGNED after shipping` and exits 2, and it will keep failing. Until then it prints a note that shipped checkpoints are newer than the export. That is the design working: shipped checkpoints make a rewind visible.
+
+4. Record the restore: the time, the backup's head seq and hash, and the last seq the old server shipped. Then split the shipped file at the backup's head. Keep the part after it as the record of what was lost, and verify from now on against the part up to the head plus what the restored server ships:
+
+   ```sh
+   jq -c --argjson n <backup head seq> 'select(.checkpoint.seq <= $n)' shipped.jsonl > shipped-baseline.jsonl
+   cat shipped-after-restore.jsonl >> shipped-baseline.jsonl
+   attenuo audit verify --file restored.jsonl --jwks saved-jwks.json --allow-unsigned-tail \
+     --checkpoints shipped-baseline.jsonl
+   ```
+
+   Point `[audit.sink]` at a new file or prefix for the restored server, so the two histories do not mix. This filter keeps checkpoint lines only. If the old server pruned after the backup, also keep only the anchor lines whose `through_seq` is at or below the head. The smoke script runs both checks.
+
+## What a restore of an older backup means
+
+A restore puts the whole database back to the moment of the backup. Everything below follows from that. The smoke script shows the first three.
+
+| State | After the restore |
+|---|---|
+| **Revocations made after the backup** | Gone. A lease revoked after the backup is live again, and its token works again until the token's own `exp`. If the lease lapsed meanwhile (`[issuer] lease_interval_seconds`, 300 by default), a renewal (`POST /token/renew`) brings it back while the token is valid. In the smoke script, a token revoked after the backup was allowed again after the restore. |
+| **Tokens issued after the backup** | Refused with `lease_unknown`: their leases are not in the backup. This fails closed. Agents get new tokens. |
+| **The audit log** | Ends at the backup's head. Entries after it are gone from the server. The restored server continues from the backup's head, so new entries reuse those seq numbers. The shipped checkpoints show it (above). |
+| **Run-limit counters and charges** | Rolled back. A run can spend again what it spent after the backup, up to its limit. Refunds made after the backup are gone too. |
+| **Per-user windows** | Rolled back. A user can use again, in the current window, what they used after the backup. These are not tied to a token, so waiting for tokens to expire does not end this. |
+| **Run labels** | Labels a run picked up after the backup (for example `untrusted` from a tool result) are gone. A policy that forbids a call after untrusted input allows it again for that run. |
+| **Approvals** | Rolled back. An approval granted before the backup and used after it is granted and unused again, until it expires (`[approvals] ttl_seconds`, 120 by default, at most a day). Approvals asked for or granted after the backup are gone. |
+| **Single-use credentials** | Markers written after the backup are gone. An ID token, ID-JAG, actor token, approval ID token or exchange (a parent token delegated to one actor) used after the backup can be used once more, until it expires. |
+| **DPoP proofs** | The proof cache is in memory and every restart forgets it. The restart fence uses the marker in the file, and an older file has an older marker, so it does not fence proofs the old server saw after the backup. Such a proof is accepted only within `[token] dpop_max_age_seconds` (300 by default) of its `iat`, so this matters only when the restore is that quick. |
+| **Notices** | Notices queued after the backup are lost. Notices queued before it and delivered after it are sent again. Receivers should drop duplicates by event id. A `lease.revoked` notice for a revocation after the backup is not sent again. |
+
+### What to do about it
+
+Pick one of these, strongest first:
+
+1. **Wait out the old tokens.** Keep the restored server away from agents (do not route traffic to it, or keep the ingress closed) until the longest lifetime of any token the old server issued has passed since it last served. That is `[issuer] default_ttl_seconds` (900 by default), or longer if a root mint asked for a longer `ttl_seconds`; a child token never outlives its parent. After that, every token from before has expired, so no revoked lease, rolled-back counter, label or approval can be used. Per-user windows stay rolled back for the rest of the current window. With default settings this is 15 minutes.
+2. **Re-apply what you know.** Revoke again every lease, user or session revoked after the backup: `attenuo lease revoke <lease>` works, because those leases are in the backup (the smoke script does this). Find them in what you kept off the host: the `lease.revoked` notices (`[leases.notify]`), the server's logs (`lease revoked lease=...` at warn level), an OpenTelemetry export, or your ticket system. Anything you missed stays live until its token expires.
+3. **Replace the issuer key.** Put in a new key, leave the old one out of `previous_key_paths`, and run `attenuo admin key reload --allow-drop-current --allow-drop-audit-key` (or restart). Every token from before stops verifying at once, and agents log in again. The cost: the server no longer publishes the old key, so `attenuo audit verify` against the server reports the old checkpoints invalid. Verify the old part of the log offline with a JWKS you saved before (`attenuo audit verify --file ... --jwks saved-jwks.json`).
+
+Either way, record the restore as an incident: when, which backup, its head, and what was lost.
+
+## What was checked, and how
+
+- `scripts/backup-restore-smoke.sh` (run for this page on 2026-11-30, on the final tree, with debug builds): a server under a loop of calls, `attenuo audit backup` of its file, a second backup to the same path refused, a revocation and a new token after the backup, the server stopped, the backup and the key restored into a new directory, a new server started there. Then: `audit verify` exit 0, the same `kid`, the backup's head at its seq, the old token allowed, the revoked one allowed again until revoked again, the newer token refused with `lease_unknown`, the export against the old shipped checkpoints exit 2 (`RE-SIGNED after shipping`), and against the split file exit 0. Last, a file with a newer schema version refused by the backup.
+- `crates/attenuo-cli/tests/audit_backup.rs`: the backup taken while another thread appends; one file, mode `0600`, the digest the report gives, no partial file left; refused over an existing file; a server started on the restored copy has the backup's head, passes `audit verify`, and has both leases live although the root was revoked after the backup; a newer schema refused; a missing file is an error and creates nothing.
+- The stale WAL case (restore step 3) was checked with SQLite from Python, not with attenuo.
+- Not checked: the Kubernetes commands, volume snapshots, the `sqlite3` shell, and restores across attenuo versions.
