@@ -26,6 +26,7 @@
 )]
 
 pub mod approval;
+pub mod audit_store;
 pub mod budget;
 pub mod checkpoint;
 pub mod error;
@@ -46,6 +47,7 @@ pub use approval::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
     LeaseCnf, MAX_PENDING_APPROVALS_PER_RUN,
 };
+pub use audit_store::{AuditExportCursors, AuditLog, AuditRetention, AuditStore};
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
@@ -98,5 +100,8 @@ pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, Expor
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use sqlite::{WalRound, WalTimings};
-pub use store::{ApprovalStore, LeaseRegistry, LeaseStore, RunLimits, RunState, StoreRetention};
+pub use store::{
+    ApprovalStore, LeaseRegistry, LeaseStore, LeaseTree, NodeMarker, NoticeOutbox, RunLimits,
+    RunState, ServerStore, StoreRetention,
+};
 pub use window::{window_prunable, WindowPrune};

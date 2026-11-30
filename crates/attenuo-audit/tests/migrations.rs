@@ -13,9 +13,10 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, AuditError, AuditSink, CheckpointKeys, LeaseCnf,
-    LeaseRegistry, NewNotice, ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore,
-    ENTRY_HASH_VERSION, SCHEMA_VERSION,
+    Approval, ApprovalState, ApprovalStore, AuditError, AuditExportCursors, AuditLog,
+    AuditRetention, AuditSink, CheckpointKeys, LeaseCnf, LeaseRegistry, NewNotice, NoticeOutbox,
+    ReplayOutcome, ReplayStore, RunState, SqliteAudit, SqliteLeaseStore, ENTRY_HASH_VERSION,
+    SCHEMA_VERSION,
 };
 use attenuo_core::LeaseId;
 use attenuo_token::{Confirmation, Issuer, IssuerConfig};

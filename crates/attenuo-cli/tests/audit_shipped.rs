@@ -7,7 +7,7 @@ mod audit_common;
 mod common;
 
 use attenuo_audit::{
-    checkpoint_line, entry_line, header_line, AuditSink, ExportHeader, ShippedCheckpoint,
+    checkpoint_line, entry_line, header_line, AuditLog, AuditSink, ExportHeader, ShippedCheckpoint,
     SqliteAudit,
 };
 use attenuo_token::{Issuer, IssuerConfig};

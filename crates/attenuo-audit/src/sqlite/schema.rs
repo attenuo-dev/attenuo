@@ -219,7 +219,7 @@ INSERT OR IGNORE INTO budget_meta (key, value) VALUES ('user_key', lower(hex(ran
 /// The record id (`DecisionRecord::id`) of a row, as SQL. `record_json` is the hashed text
 /// and is only read here. `json_valid` keeps a row whose JSON was damaged from failing the
 /// index build (and so the open): such a row indexes as NULL and `verify` reports it.
-/// The index and [`SqliteAudit::entry_by_record_id`](super::SqliteAudit::entry_by_record_id) both use this one expression, which is
+/// The index and [`SqliteAudit::entry_by_record_id`](crate::AuditLog::entry_by_record_id) both use this one expression, which is
 /// what lets SQLite answer the lookup from the index.
 pub(super) const RECORD_ID_EXPR: &str =
     "CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END";

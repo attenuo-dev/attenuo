@@ -18,6 +18,7 @@ use rusqlite::{params, OptionalExtension};
 use super::connection::{relaxed_sync_of, with_full_sync};
 use super::leases::SqliteLeaseStore;
 use crate::error::AuditError;
+use crate::store::NodeMarker;
 
 /// The `audit_meta` key of the marker.
 const KEY: &str = "dpop_max_iat";
@@ -27,29 +28,13 @@ const EXTEND: &str = "INSERT INTO audit_meta (key, value) VALUES (?1, ?2) \
     ON CONFLICT (key) DO UPDATE SET value = excluded.value \
     WHERE CAST(audit_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)";
 
-impl SqliteLeaseStore {
-    /// The stored `dpop_max_iat` second, or `None` when no server has written one (a new
-    /// file, a file written by a build from before the marker, or an in-memory store).
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Sqlite`] when the row cannot be read, and [`AuditError::Storage`] when it
-    /// is not a decimal integer (the file was changed outside attenuo).
-    pub fn dpop_max_iat(&self) -> Result<Option<i64>, AuditError> {
+impl NodeMarker for SqliteLeaseStore {
+    fn dpop_max_iat(&self) -> Result<Option<i64>, AuditError> {
         let conn = self.conn.lock()?;
         read(&conn)
     }
 
-    /// Move `dpop_max_iat` to `until`, or keep the stored value when it is later, and
-    /// return the value now stored. One small `IMMEDIATE` transaction under the file's write
-    /// gate, committed with `synchronous=FULL`: when this returns `Ok`, the returned value is
-    /// on disk.
-    ///
-    /// # Errors
-    ///
-    /// As [`dpop_max_iat`](Self::dpop_max_iat), and [`AuditError::Sqlite`] when the
-    /// write or the commit fails (nothing is changed then).
-    pub fn extend_dpop_max_iat(&self, until: i64) -> Result<i64, AuditError> {
+    fn extend_dpop_max_iat(&self, until: i64) -> Result<i64, AuditError> {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let relaxed = relaxed_sync_of(&conn)?;

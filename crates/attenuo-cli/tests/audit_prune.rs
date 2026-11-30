@@ -20,7 +20,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use attenuo_audit::{parse_shipped, parse_shipped_anchors, AuditSink};
+use attenuo_audit::{parse_shipped, parse_shipped_anchors};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::{PruneMode, SinkKind, SinkSection};
 use attenuo_server::{AppState, Config};

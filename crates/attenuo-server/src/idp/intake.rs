@@ -57,7 +57,6 @@
 //! entry in the record's arguments, and, under `[idps.id_jag_ceiling]`, the record's
 //! `id_jag_ceiling` member (the claims that narrowed and a digest of their values, SR-126).
 
-use attenuo_audit::LeaseRegistry;
 use attenuo_core::{AgentId, CapabilitySet, CeilingInfo};
 use attenuo_token::{ExchangeResponse, AUTHORIZATION_DETAILS_TYPE, TOKEN_EXCHANGE_GRANT_TYPE};
 use axum::http::HeaderMap;

@@ -63,9 +63,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use attenuo_audit::{
-    Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, SqliteLeaseStore,
-};
+use attenuo_audit::{Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, ServerStore};
 use attenuo_core::{Clock, LeaseId};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -342,7 +340,7 @@ impl QueueItem for Notice {
 #[derive(Debug)]
 pub struct OutboxSettle {
     stream: NoticeStream,
-    store: Arc<SqliteLeaseStore>,
+    store: Arc<dyn ServerStore>,
     metrics: Arc<Metrics>,
     backlog: Arc<Backlog>,
     clock: Arc<dyn Clock>,
@@ -459,7 +457,7 @@ impl Settle<Notice> for OutboxSettle {
 struct Emitter {
     stream: NoticeStream,
     queue: QueueHandle<Notice>,
-    store: Arc<SqliteLeaseStore>,
+    store: Arc<dyn ServerStore>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
     backlog: Arc<Backlog>,
@@ -663,13 +661,14 @@ impl LeaseRevocation {
     /// other match of this request covers it. At most [`MAX_LEASE_NOTICE_IDS`] are listed;
     /// the walk stops as soon as one more is found, and sets `truncated`.
     ///
-    /// Parents are read in batches ([`SqliteLeaseStore::parents`]), so `n` matches cost
+    /// Parents are read in batches
+    /// ([`LeaseTree::parents`](attenuo_audit::LeaseTree::parents)), so `n` matches cost
     /// about `n / 200` queries, and each chain root a few more per level of delegation for
     /// all tops at once. It runs after the revocation committed and takes no write gate. A
     /// lease or chain that cannot be read is logged and left out; nothing here fails the
     /// revocation.
     pub fn tops(
-        store: &SqliteLeaseStore,
+        store: &dyn ServerStore,
         matched: &[LeaseId],
         revoked: &[LeaseId],
     ) -> (Vec<LeaseId>, Vec<LeaseId>, bool) {
@@ -709,10 +708,10 @@ const TOPS_PER_READ: usize = 200;
 
 /// The root of the chain of each of `leases` (its topmost ancestor, which is the audit
 /// records' `chain_id`), each root once, in the order first reached. All leases climb one
-/// level per batched read ([`SqliteLeaseStore::parents`]), so the cost is the chain depth
-/// times a few queries, not one query per hop per lease. A lease whose chain cannot be read
-/// is logged and left out.
-fn chain_roots(store: &SqliteLeaseStore, leases: &[LeaseId]) -> Vec<LeaseId> {
+/// level per batched read ([`LeaseTree::parents`](attenuo_audit::LeaseTree::parents)), so
+/// the cost is the chain depth times a few queries, not one query per hop per lease. A lease
+/// whose chain cannot be read is logged and left out.
+fn chain_roots(store: &dyn ServerStore, leases: &[LeaseId]) -> Vec<LeaseId> {
     // Each lease's current position on its way up, and the ids already passed (a cycle no
     // real tree has stops where it closes).
     let mut at: Vec<Option<LeaseId>> = leases.iter().cloned().map(Some).collect();
@@ -991,10 +990,10 @@ impl Channel {
         limits: SinkLimits,
         max_attempts: u32,
         metrics: Arc<Metrics>,
-        store: Arc<SqliteLeaseStore>,
+        store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
-        let backlog = Arc::new(backlog_at_start(stream, &store));
+        let backlog = Arc::new(backlog_at_start(stream, &*store));
         let settle = OutboxSettle {
             stream,
             store: store.clone(),
@@ -1177,7 +1176,7 @@ impl ApprovalNotifier {
     pub fn start(
         cfg: &NotifySection<ForApprovals>,
         metrics: Arc<Metrics>,
-        leases: Arc<SqliteLeaseStore>,
+        leases: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let (deliver, limits) = webhook_from_config(NoticeStream::Approvals, cfg)?;
@@ -1208,7 +1207,7 @@ impl ApprovalNotifier {
         max_attempts: u32,
         outbox_retention: Duration,
         metrics: Arc<Metrics>,
-        store: Arc<SqliteLeaseStore>,
+        store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
@@ -1297,7 +1296,7 @@ impl LeaseNotifier {
     pub fn start(
         cfg: &LeaseNotifySection,
         metrics: Arc<Metrics>,
-        leases: Arc<SqliteLeaseStore>,
+        leases: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let (deliver, limits) = webhook_from_config(NoticeStream::Leases, cfg)?;
@@ -1328,7 +1327,7 @@ impl LeaseNotifier {
         max_attempts: u32,
         outbox_retention: Duration,
         metrics: Arc<Metrics>,
-        store: Arc<SqliteLeaseStore>,
+        store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
@@ -1388,7 +1387,7 @@ impl Drop for LeaseNotifier {
 /// queue a batch at a time (SR-93), with new notices waiting behind them ([`Backlog`]). Read
 /// before the queue starts, so before any new notice is stored. A read that fails is logged
 /// and leaves the backlog empty: those rows wait for the next restart.
-fn backlog_at_start(stream: NoticeStream, store: &SqliteLeaseStore) -> Backlog {
+fn backlog_at_start(stream: NoticeStream, store: &dyn ServerStore) -> Backlog {
     let draining = match store.outbox_last_open_id_of(stream.kind_prefix()) {
         Ok(last) => last.is_some(),
         Err(e) => {
@@ -1502,7 +1501,9 @@ fn expire_if_pending(watch: &Watch, emit: &Emitter, id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use attenuo_audit::{ApprovalLabel, ApprovalMethod, Approver};
+    use attenuo_audit::{
+        ApprovalLabel, ApprovalMethod, Approver, LeaseTree, NoticeOutbox, SqliteLeaseStore,
+    };
     use attenuo_core::{AgentId, Capability, DelegationChain, Hop, LeaseId, OriginatingUser};
 
     fn approval(state: ApprovalState) -> Approval {

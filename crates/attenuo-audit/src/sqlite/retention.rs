@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use super::connection::with_full_sync;
 use super::log::{checkpoint_at, checkpoint_from_row, head_link, insert_checkpoint, insert_entry};
 use super::{parse_time, seq_to_i64, usize_to_i64, SqliteAudit};
+use crate::audit_store::{AuditLog, AuditRetention};
 use crate::checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
     Start,
@@ -511,49 +512,22 @@ fn check_guards(
     Ok(cp)
 }
 
-impl SqliteAudit {
-    /// The last seq pruned (the newest anchor's `through_seq`), or `None` for a log never
-    /// pruned.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn pruned_through(&self) -> Result<Option<u64>, AuditError> {
+impl AuditRetention for SqliteAudit {
+    fn pruned_through(&self) -> Result<Option<u64>, AuditError> {
         let conn = self.read_conn()?;
         Ok(newest_anchor(&conn)?.map(|a| a.anchor.through_seq))
     }
 
-    /// The first seq every read starts at: one above [`pruned_through`](Self::pruned_through),
-    /// 1 for a log never pruned.
-    ///
-    /// # Errors
-    ///
-    /// As [`pruned_through`](Self::pruned_through).
-    pub fn first_retained_seq(&self) -> Result<u64, AuditError> {
+    fn first_retained_seq(&self) -> Result<u64, AuditError> {
         Ok(self.pruned_through()?.map_or(1, |b| b.saturating_add(1)))
     }
 
-    /// The newest anchor and its state, if the log was ever pruned.
-    ///
-    /// # Errors
-    ///
-    /// As [`pruned_through`](Self::pruned_through).
-    pub fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
+    fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
         let conn = self.read_conn()?;
         newest_anchor(&conn)
     }
 
-    /// Up to `limit` anchors with `through_seq < before`, newest first.
-    ///
-    /// # Errors
-    ///
-    /// As [`pruned_through`](Self::pruned_through).
-    pub fn anchors_before(
-        &self,
-        before: u64,
-        limit: usize,
-    ) -> Result<Vec<StoredAnchor>, AuditError> {
+    fn anchors_before(&self, before: u64, limit: usize) -> Result<Vec<StoredAnchor>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {ANCHOR_COLUMNS} FROM audit_anchors WHERE through_seq < ?1 \
@@ -569,13 +543,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The anchors `[audit.sink]` has not delivered yet (`shipped_at` null), oldest first: the
-    /// server queues them again at start-up.
-    ///
-    /// # Errors
-    ///
-    /// As [`pruned_through`](Self::pruned_through).
-    pub fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
+    fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {ANCHOR_COLUMNS} FROM audit_anchors WHERE shipped_at IS NULL \
@@ -585,19 +553,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Record that `[audit.sink]` delivered the anchor through `through_seq` at `at`. Only the
-    /// first delivery is kept; an unknown anchor changes nothing. `shipped_at` is not signed:
-    /// it only drives the re-queueing and the `sink_behind` guard.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the update fails.
-    pub fn mark_anchor_shipped(
-        &self,
-        through_seq: u64,
-        at: OffsetDateTime,
-    ) -> Result<(), AuditError> {
+    fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
         let conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         conn.execute(
@@ -608,6 +564,139 @@ impl SqliteAudit {
         Ok(())
     }
 
+    fn prune_plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError> {
+        self.plan_with_scan(bound, limits, PLAN_SCAN)
+    }
+
+    fn prune_through_expecting(
+        &self,
+        through: u64,
+        archive_sha256: Option<String>,
+        expect: &PruneExpect,
+        limits: &PruneLimits,
+        record: &dyn Fn(&Value) -> DecisionRecord,
+    ) -> Result<PruneOutcome, AuditError> {
+        SqliteAudit::prune_through_expecting(self, through, archive_sha256, expect, limits, record)
+    }
+
+    fn verify_retained_through(
+        &self,
+        through: u64,
+        keys: &CheckpointKeys,
+    ) -> Result<SignedVerifyReport, AuditError> {
+        let (head, checkpoints, anchors) = self.verify_snapshot()?;
+        let newest_prune = anchors.last().map_or(0, |a| a.anchor.prune_seq);
+        let upper = i64::try_from(through.max(newest_prune))
+            .unwrap_or(i64::MAX)
+            .min(head);
+        let checkpoints: Vec<Checkpoint> = checkpoints
+            .into_iter()
+            .filter(|c| i64::try_from(c.seq).is_ok_and(|s| s <= upper))
+            .collect();
+        self.verify_signed_from(upper, &checkpoints, &anchors, keys)
+    }
+
+    fn write_export(
+        &self,
+        from: u64,
+        through: u64,
+        exported_at: String,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64, AuditError> {
+        const PAGE: usize = 1_000;
+        let io = |e: std::io::Error| AuditError::Storage(format!("writing the export: {e}"));
+        let head = crate::log::AuditSink::head(self)?.map_or(0, |h| h.seq);
+        if from == 0 || through < from || through > head {
+            return Err(AuditError::Export(format!(
+                "cannot export seq {from}..={through} of a log whose head is {head}"
+            )));
+        }
+        let anchor = self.newest_anchor()?.map(|a| a.anchor);
+        let floor = anchor.as_ref().map(|a| a.through_seq);
+        if floor.is_some_and(|f| from <= f) {
+            return Err(AuditError::Export(format!(
+                "seq {from} is pruned: the log starts after seq {}",
+                floor.unwrap_or(0)
+            )));
+        }
+        let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
+        let header =
+            crate::ExportHeader::new(from, through, exported_at).with_anchor(header_anchor);
+        out.write_all(crate::header_line(&header).as_bytes())
+            .map_err(io)?;
+        let all = crate::RecordFilter::default();
+        let mut next = from;
+        let mut written = 0u64;
+        #[cfg(any(test, feature = "testing"))]
+        self.run_export_page_hook();
+        while next <= through {
+            let want = usize::try_from(through - next + 1)
+                .unwrap_or(PAGE)
+                .min(PAGE);
+            let page = self.range_filtered(next, through, &all, want)?;
+            if self.pruned_through()? != floor {
+                return Err(AuditError::Export(
+                    "the log was pruned while the export was written".to_string(),
+                ));
+            }
+            let Some(last) = page.last().map(|e| e.seq) else {
+                break;
+            };
+            let mut text = String::new();
+            for e in page.iter().filter(|e| e.seq <= through) {
+                text.push_str(&crate::entry_line(e));
+                written += 1;
+            }
+            out.write_all(text.as_bytes()).map_err(io)?;
+            next = last + 1;
+        }
+        let mut text = String::new();
+        for c in self.checkpoints_between(from, through)? {
+            text.push_str(&crate::checkpoint_line(&c));
+        }
+        out.write_all(text.as_bytes()).map_err(io)?;
+        Ok(written)
+    }
+
+    fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
+        // Most ticks find nothing to delete: say so from the reader, without a write
+        // transaction. A prune that commits meanwhile is found by the next tick.
+        if self.reader.is_some() && deleting_anchor(&*self.read_conn()?)?.is_none() {
+            return Ok(PruneStep::default());
+        }
+        let mut conn = self.inner.conn.lock()?;
+        let _gate = self.inner.gate.hold();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(a) = deleting_anchor(&tx)? else {
+            return Ok(PruneStep::default());
+        };
+        let b = seq_to_i64(a.anchor.through_seq)?;
+        let n = usize_to_i64(batch_rows.max(1));
+        let deleted = tx
+            .prepare_cached(
+                "DELETE FROM audit WHERE seq IN \
+                 (SELECT seq FROM audit WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
+            )?
+            .execute(params![b, n])?;
+        let deleted = deleted as u64;
+        let done = deleted < u64_of(n);
+        if done {
+            tx.execute("DELETE FROM checkpoints WHERE seq < ?1", [b])?;
+            tx.execute(
+                "UPDATE audit_anchors SET state = 'done' WHERE through_seq = ?1",
+                [b],
+            )?;
+        }
+        tx.commit()?;
+        Ok(PruneStep {
+            through_seq: Some(a.anchor.through_seq),
+            deleted,
+            done,
+        })
+    }
+}
+
+impl SqliteAudit {
     /// The size of the database file as SQLite sees it, `(page_count * page_size,
     /// freelist_count * page_size)` in bytes: the second is the part a `DELETE` freed, which
     /// new rows reuse. The server never shrinks the file; `attenuo audit compact` does,
@@ -639,22 +728,6 @@ impl SqliteAudit {
             Err(std::sync::TryLockError::WouldBlock) => Ok(None),
             Err(std::sync::TryLockError::Poisoned(_)) => Err(AuditError::Poisoned),
         }
-    }
-
-    /// The largest boundary the guards allow at or below `bound` (see [`PrunePlan`]). Reads
-    /// only. A log with nothing to prune answers `through: None`.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, and [`AuditError::TimeParse`] when a stored
-    /// time does not parse.
-    pub fn prune_plan(
-        &self,
-        bound: PlanBound,
-        limits: &PruneLimits,
-    ) -> Result<PrunePlan, AuditError> {
-        self.plan_with_scan(bound, limits, PLAN_SCAN)
     }
 
     /// Tests: [`prune_plan`](Self::prune_plan) looking at most `scan` checkpoints.
@@ -1029,162 +1102,6 @@ impl SqliteAudit {
             }
         }
         Ok(out)
-    }
-
-    /// Verify the part of the log a prune through `through` removes, before an automatic
-    /// prune makes it (`[audit.retention] prune = "auto"`), as
-    /// [`verify_chain_signed`](Self::verify_chain_signed) does for the whole log but
-    /// stopping at `through`: from the newest anchor (or genesis) the chain, every stored
-    /// checkpoint up to there, and the anchors. When the newest anchor's prune record lies
-    /// above `through`, the walk goes on to it, so that the anchor is checked whole. Reads only,
-    /// on the reader, so appends are not held up.
-    ///
-    /// The prefix is safe to prune when the report is `ok`, its `last_signed_seq` is at least
-    /// `through` (a checkpoint at or past it verified) and its `pruned_through` is the log's
-    /// boundary.
-    ///
-    /// # Errors
-    ///
-    /// As [`verify_chain_signed`](Self::verify_chain_signed).
-    pub fn verify_retained_through(
-        &self,
-        through: u64,
-        keys: &CheckpointKeys,
-    ) -> Result<SignedVerifyReport, AuditError> {
-        let (head, checkpoints, anchors) = self.verify_snapshot()?;
-        let newest_prune = anchors.last().map_or(0, |a| a.anchor.prune_seq);
-        let upper = i64::try_from(through.max(newest_prune))
-            .unwrap_or(i64::MAX)
-            .min(head);
-        let checkpoints: Vec<Checkpoint> = checkpoints
-            .into_iter()
-            .filter(|c| i64::try_from(c.seq).is_ok_and(|s| s <= upper))
-            .collect();
-        self.verify_signed_from(upper, &checkpoints, &anchors, keys)
-    }
-
-    /// Write the export of `from..=through` to `out`, a page of entries at a time, in the
-    /// format of `GET /admin/audit/export` (the same [`header_line`](crate::header_line),
-    /// [`entry_line`](crate::entry_line) and [`checkpoint_line`](crate::checkpoint_line)):
-    /// the header (with the newest anchor when `from` is the first retained seq), the
-    /// entries, then the checkpoints inside the range. `exported_at` goes in the header as
-    /// given, so two writes of the same range with the same `exported_at` give the same
-    /// bytes. Answers the number of entries written.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Export`] when `from` is 0, `through` is below `from` or above the head,
-    /// `from` is at or below a prune's boundary, or a prune commits while the export is
-    /// written (the rows it covers would be missing); [`AuditError::Storage`] when `out`
-    /// fails; and the errors of the reads.
-    pub fn write_export(
-        &self,
-        from: u64,
-        through: u64,
-        exported_at: String,
-        out: &mut impl std::io::Write,
-    ) -> Result<u64, AuditError> {
-        const PAGE: usize = 1_000;
-        let io = |e: std::io::Error| AuditError::Storage(format!("writing the export: {e}"));
-        let head = crate::log::AuditSink::head(self)?.map_or(0, |h| h.seq);
-        if from == 0 || through < from || through > head {
-            return Err(AuditError::Export(format!(
-                "cannot export seq {from}..={through} of a log whose head is {head}"
-            )));
-        }
-        let anchor = self.newest_anchor()?.map(|a| a.anchor);
-        let floor = anchor.as_ref().map(|a| a.through_seq);
-        if floor.is_some_and(|f| from <= f) {
-            return Err(AuditError::Export(format!(
-                "seq {from} is pruned: the log starts after seq {}",
-                floor.unwrap_or(0)
-            )));
-        }
-        let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-        let header =
-            crate::ExportHeader::new(from, through, exported_at).with_anchor(header_anchor);
-        out.write_all(crate::header_line(&header).as_bytes())
-            .map_err(io)?;
-        let all = crate::RecordFilter::default();
-        let mut next = from;
-        let mut written = 0u64;
-        #[cfg(any(test, feature = "testing"))]
-        self.run_export_page_hook();
-        while next <= through {
-            let want = usize::try_from(through - next + 1)
-                .unwrap_or(PAGE)
-                .min(PAGE);
-            let page = self.range_filtered(next, through, &all, want)?;
-            if self.pruned_through()? != floor {
-                return Err(AuditError::Export(
-                    "the log was pruned while the export was written".to_string(),
-                ));
-            }
-            let Some(last) = page.last().map(|e| e.seq) else {
-                break;
-            };
-            let mut text = String::new();
-            for e in page.iter().filter(|e| e.seq <= through) {
-                text.push_str(&crate::entry_line(e));
-                written += 1;
-            }
-            out.write_all(text.as_bytes()).map_err(io)?;
-            next = last + 1;
-        }
-        let mut text = String::new();
-        for c in self.checkpoints_between(from, through)? {
-            text.push_str(&crate::checkpoint_line(&c));
-        }
-        out.write_all(text.as_bytes()).map_err(io)?;
-        Ok(written)
-    }
-
-    /// One batch of the deletes of the prune that is `deleting`, if any: at most
-    /// `batch_rows` entries at or below its boundary, in one short transaction under the
-    /// write gate. The batch that finds no more rows also deletes the checkpoints below the
-    /// boundary (the one at it stays) and sets the anchor `done`. Safe to call at any time
-    /// and after a restart: the state is in the file.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the transaction fails (it rolls back; the next call
-    /// retries).
-    pub fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
-        // Most ticks find nothing to delete: say so from the reader, without a write
-        // transaction. A prune that commits meanwhile is found by the next tick.
-        if self.reader.is_some() && deleting_anchor(&*self.read_conn()?)?.is_none() {
-            return Ok(PruneStep::default());
-        }
-        let mut conn = self.inner.conn.lock()?;
-        let _gate = self.inner.gate.hold();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(a) = deleting_anchor(&tx)? else {
-            return Ok(PruneStep::default());
-        };
-        let b = seq_to_i64(a.anchor.through_seq)?;
-        let n = usize_to_i64(batch_rows.max(1));
-        let deleted = tx
-            .prepare_cached(
-                "DELETE FROM audit WHERE seq IN \
-                 (SELECT seq FROM audit WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
-            )?
-            .execute(params![b, n])?;
-        let deleted = deleted as u64;
-        let done = deleted < u64_of(n);
-        if done {
-            tx.execute("DELETE FROM checkpoints WHERE seq < ?1", [b])?;
-            tx.execute(
-                "UPDATE audit_anchors SET state = 'done' WHERE through_seq = ?1",
-                [b],
-            )?;
-        }
-        tx.commit()?;
-        Ok(PruneStep {
-            through_seq: Some(a.anchor.through_seq),
-            deleted,
-            done,
-        })
     }
 
     /// Tests: make step `step` (1 to 6) of the next prune transactions fail, so that it rolls

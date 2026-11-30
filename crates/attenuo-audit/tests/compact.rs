@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 
 use attenuo_audit::HopLimit;
 use attenuo_audit::{
-    compact, Approval, ApprovalState, ApprovalStore, AuditSink, CheckpointKeys, CompactError,
-    CompactOptions, EntryFilter, LeaseRegistry, NewNotice, Order, PruneLimits, ReplayOutcome,
-    ReplayStore, RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
-    AFTER_VACUUM_STEPS, PRUNE_TOOL,
+    compact, Approval, ApprovalState, ApprovalStore, AuditLog, AuditRetention, AuditSink,
+    CheckpointKeys, CompactError, CompactOptions, EntryFilter, LeaseRegistry, LeaseTree, NewNotice,
+    NodeMarker, NoticeOutbox, Order, PruneLimits, ReplayOutcome, ReplayStore, RunLabel, RunLimits,
+    RunState, SqliteAudit, SqliteLeaseStore, WriterFence, AFTER_VACUUM_STEPS, PRUNE_TOOL,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;

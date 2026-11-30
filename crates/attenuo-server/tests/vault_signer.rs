@@ -1509,7 +1509,7 @@ fn assert_not_audited(status: StatusCode, v: &Value) {
 /// Vault is down the approval is shown without one.
 #[tokio::test]
 async fn an_approval_token_is_signed_by_vault() {
-    use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver};
+    use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver};
     let h = Harness::start().await;
     let token = h.token().await;
     let now = time::OffsetDateTime::now_utc();

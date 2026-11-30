@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    compute_entry_hash, AuditSink, MemoryAudit, SqliteAudit, VerifyReport, GENESIS_HASH,
+    compute_entry_hash, AuditLog, AuditSink, MemoryAudit, SqliteAudit, VerifyReport, GENESIS_HASH,
 };
 use attenuo_audit::{ExportHeader, RecordFilter};
 use attenuo_core::{Decision, LeaseId, RecordKind};

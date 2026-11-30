@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use attenuo_audit::{
     checkpoint_line, cross_check, entry_line, header_line, parse_export, parse_shipped,
-    verify_export, AnchorState, AuditEntry, AuditError, AuditSink, Checkpoint, CheckpointKeys,
-    ExportHeader, LeaseRegistry, PlanBound, PruneGuard, PruneLimits, ShippedAnchor,
-    ShippedCheckpoint, SinkProgress, SqliteAudit, SqliteLeaseStore, PRUNE_TOOL,
+    verify_export, AnchorState, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink,
+    Checkpoint, CheckpointKeys, ExportHeader, LeaseRegistry, PlanBound, PruneGuard, PruneLimits,
+    ShippedAnchor, ShippedCheckpoint, SinkProgress, SqliteAudit, SqliteLeaseStore, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, ToolCall};
 use attenuo_token::{Issuer, IssuerConfig};

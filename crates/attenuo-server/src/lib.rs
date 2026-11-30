@@ -850,7 +850,6 @@ pub async fn prune_session_bindings(state: &Arc<AppState>) -> u64 {
         state,
         "session bindings",
         move |s, now| {
-            use attenuo_audit::StoreRetention;
             let batch = s.lease_maintenance.batch_rows;
             let p = s.leases.prune_sessions(now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
@@ -879,7 +878,6 @@ pub async fn prune_lease_registry(state: &Arc<AppState>) -> u64 {
         state,
         "leases",
         move |s, now| {
-            use attenuo_audit::StoreRetention;
             let batch = s.lease_maintenance.batch_rows;
             let p = s.leases.prune_leases(now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
@@ -907,7 +905,6 @@ pub async fn prune_run_state(state: &Arc<AppState>) -> u64 {
         state,
         "run-limit counters, charges and approvals",
         move |s, now| {
-            use attenuo_audit::StoreRetention;
             let batch = s.lease_maintenance.batch_rows;
             let p = s.leases.prune_run_state(now, retention, batch)?;
             Ok((p, p.wrapped))
@@ -934,7 +931,6 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
         state,
         "per-user windows",
         move |s, now| {
-            use attenuo_audit::StoreRetention;
             let batch = s.lease_maintenance.batch_rows;
             let p = s.leases.prune_user_windows(now, retention, batch)?;
             Ok((p, p.wrapped))
@@ -1668,7 +1664,6 @@ mod shutdown_tests {
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
-    use attenuo_audit::LeaseRegistry;
     use attenuo_core::LeaseId;
 
     /// A server on an in-memory store with a lease retention of 1 s, the given

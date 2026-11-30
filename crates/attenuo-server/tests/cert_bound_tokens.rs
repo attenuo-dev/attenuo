@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use attenuo_audit::{ApprovalStore, LeaseCnf, LeaseRegistry};
+use attenuo_audit::LeaseCnf;
 use attenuo_policy::{ArgType, ToolAttrs};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::{ExtAuthzRoute, UpstreamConfig};
@@ -2740,7 +2740,6 @@ impl Harness {
     /// A root token for `agent` bound to `cert` with the full TTL (900 s), signed and
     /// registered directly, without the cap at the certificate's `notAfter`.
     fn bound_root_without_cap(&self, cert: &ClientCert, agent: &str) -> String {
-        use attenuo_audit::LeaseRegistry;
         let now = self.state.now();
         let issued = self
             .state
