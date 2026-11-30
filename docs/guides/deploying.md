@@ -565,13 +565,21 @@ Watch `signer_requests_total{result}` (alert on anything but `ok`; `bad_signatur
 
 ### When the checkpoint signer finds a bad audit row
 
-Before it signs, the checkpoint signer makes two checks. What it finds, and what you do, depends on which one fails.
+The server makes two checks before rows are signed. What it finds, and what you do, depends on which one fails.
 
-**A row this process wrote was changed.** The server remembers the hash of the newest rows it wrote itself (the newest multiple of `checkpoint_every` and the head). If one of them, not yet covered by a checkpoint, no longer holds that hash, something wrote to the database file behind the server, however well the change holds together. The signer then stops for good, in this process:
+**A row this process wrote was changed.** The server remembers the hash of the newest rows it wrote itself (the newest multiple of `checkpoint_every` and the head). It compares them with the file in every append, in every attempt of the checkpoint signer, and in both transactions of a prune. If one of them, not yet covered by a checkpoint this process stored, no longer holds that hash, something wrote to the database file behind the server, however well the change holds together. The signer then latches, for good, in this process:
 
-- The error log says `an audit row this process committed was changed before its checkpoint was signed`, with the seq. `audit_checkpoint_signer_latched` is 1, `audit_checkpoint_signer_failing` is 1, and `audit_checkpoint_refused_rows_total` goes up by one.
-- No checkpoint at or past that seq is signed, not even of a later head, and a prune is refused. Appends go on until the log reaches its bound of unsigned entries; then every call is refused (`audit_error`).
-- Nothing in the running server clears this. A restart does, but a restart trusts the file as it is: it does not know what this process wrote, so it would sign over the changed row. So before you start the server again, treat it as an incident: keep a copy of the file, run `attenuo audit verify` to find every bad seq, compare with what the sink shipped, and restore the database from the last good backup (see [SQLite file: placement and backup](#sqlite-file-placement-and-backup)).
+- The append or prune that found it writes nothing. The error log says `an audit row this process committed was changed before its checkpoint was signed`, with the seq. `audit_checkpoint_signer_latched` is 1, `audit_checkpoint_signer_failing` is 1, `audit_checkpoint_refused_rows_total` goes up by one, and `/readyz` has `"degraded": true` and `checks.audit_checkpoint_signer` `"latched"`.
+- No checkpoint at or past that seq is signed, not even of a later head, and a prune is refused: `GET /admin/audit/checkpoint`, `attenuo audit checkpoint` and the prune routes answer 500 `server_error` with code `audit_signer_latched`. Appends go on until the log reaches its bound of unsigned entries; then every call is refused (`audit_error`). With `checkpoint_every = 0` there is no bound: appends go on, and only checkpoints and prunes stop.
+- Nothing in the running server clears this. A restart does, but a restart trusts the file as it is: it does not know what this process wrote, so it would sign over the changed row.
+
+So before you start the server again, treat it as an incident. A clean `attenuo audit verify` does not clear it: a change that holds together, made to entries that no checkpoint covers yet, passes verify, because nothing signed says what those entries were. Instead:
+
+1. Stop the server and keep a copy of the file as it is.
+2. Run `attenuo audit verify` to find any row that does not hold together, or does not match its checkpoint.
+3. Check that the newest checkpoint in the file is the newest one your `[audit.sink]` received, with the same `head_hash`: a checkpoint added or removed on the host shows there.
+4. Compare the entries past that checkpoint, by `seq` and `entry_hash`, with a copy kept off the host: the last good backup of the database, or the records your `[[audit.export]]` SIEM received (each carries its `entry_hash`, unless the sink blinds it with `omit_arguments`). Any seq whose hash differs was changed.
+5. Restore the database from the last good backup (see [SQLite file: placement and backup](#sqlite-file-placement-and-backup)), then start the server.
 
 **A row does not hold together.** The entry a checkpoint would sign must decode, its hash must recompute from its record, and it must link to the entry before it. A row that fails this was damaged or edited carelessly, and `attenuo audit verify` reports it on its own:
 
