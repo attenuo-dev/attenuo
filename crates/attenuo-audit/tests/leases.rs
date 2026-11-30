@@ -576,8 +576,10 @@ fn revoke_by_chain_revokes_the_whole_chain_only() {
     }
 }
 
-/// Part of a chain revoked earlier: the chain revocation takes the rest. A chain whose root
-/// is revoked but which still has an unrevoked lease under it gets that lease.
+/// Part of a chain revoked earlier: the chain revocation takes the rest. A lease registered
+/// under the revoked chain afterwards is refused, so a second chain revocation finds nothing.
+/// A chain whose root is revoked but which still has an unrevoked lease under it (a file
+/// written before the store refused such a register) gets that lease.
 #[test]
 fn revoke_by_chain_after_a_partial_revocation() {
     for (name, store) in stores() {
@@ -585,12 +587,32 @@ fn revoke_by_chain_after_a_partial_revocation() {
         assert_eq!(store.revoke(&id("a2"), "earlier", t0()).unwrap(), 2);
         let out = store.revoke_selected(&chain("root"), "rest", t0()).unwrap();
         assert_eq!(ids_of(&out.revoked), ["a", "a1", "b", "root"], "{name}");
-        store
-            .register(&id("late"), Some(&id("b")), t0() + Duration::hours(1))
-            .unwrap();
+        let late = store.register(&id("late"), Some(&id("b")), t0() + Duration::hours(1));
+        assert!(
+            matches!(&late, Err(AuditError::LeaseRevoked(l)) if l == "b"),
+            "{name}: {late:?}"
+        );
         let out = store.revoke_selected(&chain("root"), "late", t0()).unwrap();
-        assert_eq!(ids_of(&out.revoked), ["late"], "{name}");
+        assert!(out.revoked.is_empty(), "{name}: {out:?}");
     }
+    // The unrevoked lease under a revoked chain, as an older build could leave it.
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    tree(&store);
+    store.revoke_selected(&chain("root"), "rest", t0()).unwrap();
+    store
+        .with_connection(|c| {
+            c.execute(
+                "INSERT INTO leases (id, parent, expires_at) VALUES ('late', 'b', ?1)",
+                [(t0() + Duration::hours(1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.is_active(&id("late"), t0()).unwrap());
+    let out = store.revoke_selected(&chain("root"), "late", t0()).unwrap();
+    assert_eq!(ids_of(&out.revoked), ["late"]);
 }
 
 /// A file store opened by an older server has no `lease_subjects` table: it is created at

@@ -87,11 +87,20 @@ pub trait LeaseRegistry: Send + Sync {
     /// Record a lease. Registering an id that already exists overwrites its parent and expiry
     /// but never clears a revocation.
     ///
+    /// Refused when `parent` or any lease above it is revoked, checked in the same transaction
+    /// (or under the same lock) as the write, so a lease is never left unrevoked under a
+    /// revoked ancestor, whichever of the register and a revocation of an ancestor comes
+    /// first. The walk up the parent links reads one lease by id per step and stops at a root
+    /// or at a lease the store does not know. An unknown or expired ancestor is not refused
+    /// here: the caller checks the whole chain at its own `now` before it registers (the
+    /// server does, before it mints), and the store is not stricter than that.
+    ///
     /// # Errors
     ///
+    /// [`AuditError::LeaseRevoked`] naming the nearest revoked ancestor;
     /// [`AuditError::UnknownLease`] when `lease` belongs to a tree that
-    /// [`prune_leases`](StoreRetention::prune_leases) has started deleting, or a store fault (see
-    /// [`LeaseStore`]).
+    /// [`prune_leases`](StoreRetention::prune_leases) has started deleting; or a store fault
+    /// (see [`LeaseStore`]).
     fn register(
         &self,
         lease: &LeaseId,
@@ -1144,6 +1153,12 @@ impl dyn ServerStore {
     /// As the SQLite store's [`outbox_open_count`](crate::SqliteLeaseStore::outbox_open_count).
     pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
         self.sqlite().outbox_open_count()
+    }
+
+    /// Tests: the SQLite store's
+    /// [`before_next_register`](crate::SqliteLeaseStore::before_next_register).
+    pub fn before_next_register(&self, f: impl FnOnce() + Send + 'static) {
+        self.sqlite().before_next_register(f);
     }
 
     fn sqlite(&self) -> &crate::SqliteLeaseStore {

@@ -135,7 +135,7 @@ pub struct Narrowed {
 pub const NARROWED: &[Narrowed] = &[Narrowed {
     backend: "memory",
     cases: "two_handles_* (but two_handles_one_after_the_other), \
-            register_race_concurrent_never_leaves_an_active_chain, \
+            register_race_concurrent_ends_revoked_or_refused, \
             audit_gap_free_under_concurrent_appends",
     how: "with no second handle, both threads share the one store, so these check the \
           store's own locking, not two handles on one database",

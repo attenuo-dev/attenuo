@@ -95,8 +95,8 @@ macro_rules! with_cases {
             leases_a_wide_run_being_deleted_cannot_be_revived => cases::leases::a_wide_run_being_deleted_cannot_be_revived, [];
             leases_a_second_handle_sees_registrations_and_revocations => cases::selectors::a_second_handle_sees_registrations_and_revocations, [SecondHandle];
             // Item 2. A register racing a revoke of its parent or grandparent.
-            register_race_either_order_leaves_no_active_chain => cases::race::either_order_leaves_no_active_chain, [];
-            register_race_concurrent_never_leaves_an_active_chain => cases::race::concurrent_never_leaves_an_active_chain, [];
+            register_race_either_order_ends_revoked_or_refused => cases::race::either_order_ends_revoked_or_refused, [];
+            register_race_concurrent_ends_revoked_or_refused => cases::race::concurrent_ends_revoked_or_refused, [];
             // Item 3. Write-once records.
             write_once_bindings => cases::leases::bindings_are_write_once, [];
             write_once_subjects => cases::leases::subjects_are_write_once_and_only_for_known_leases, [];

@@ -878,6 +878,92 @@ async fn revoking_root_lease_cascades_to_child() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+/// A revocation of the subject token's parent, or of a lease above it, that lands after the
+/// exchange's chain check and before the child's lease is registered: the store refuses the
+/// register, and the exchange answers exactly as the chain check answers a revoked chain (400
+/// `invalid_grant`, code `lease_revoked`, one `deny` record). No token is returned, no lease
+/// is registered for it and no issuance is recorded. The revocation runs in the store's hook
+/// at the start of the register, so the interleaving is forced, not hoped for.
+#[tokio::test]
+async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_exchange() {
+    let h = Harness::start().await;
+    let leases = |h: &Harness| -> i64 {
+        h.state
+            .leases
+            .with_connection(|c| Ok(c.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    // The parent: exchange from the root's token, the root revoked in between. The
+    // grandparent: exchange from a child's token, the root revoked in between.
+    for grandparent in [false, true] {
+        let root = h.mint_root("alice", "planner", &["github:*"]).await;
+        let subject = if grandparent {
+            h.exchange(&root.token, "coder", &["github:read_file"])
+                .await
+        } else {
+            Minted {
+                token: root.token.clone(),
+                lease: root.lease.clone(),
+            }
+        };
+        let actor = if grandparent { "reviewer" } else { "coder" };
+        let before = h.audit_entries().await.len();
+        let rows = leases(&h);
+        let state = h.state.clone();
+        let revoked = root.lease.clone();
+        h.state.leases.before_next_register(move || {
+            state
+                .leases
+                .revoke(
+                    &LeaseId::new(&revoked),
+                    "incident",
+                    OffsetDateTime::now_utc(),
+                )
+                .unwrap();
+        });
+        let resp = h
+            .exchange_raw(&subject.token, actor, &["github:read_file"])
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{grandparent}");
+        let id = resp.headers()["x-attenuo-decision-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["error"], "invalid_grant", "{err}");
+        assert_eq!(err["code"], "lease_revoked", "{err}");
+        assert!(err.get("access_token").is_none(), "{err}");
+        let detail = err["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("subject token cannot delegate: lease_revoked (revoked leases: "),
+            "{err}"
+        );
+        assert!(
+            detail.contains(&subject.lease),
+            "the nearest revoked lease: {err}"
+        );
+        assert_eq!(leases(&h), rows, "{grandparent}: no lease registered");
+        let entries = h.audit_entries().await;
+        assert_eq!(
+            entries.len(),
+            before + 1,
+            "{grandparent}: one deny, no issuance"
+        );
+        let r = &entries.last().unwrap()["record"];
+        assert_eq!(r["id"], id);
+        assert_eq!(r["decision"], "deny");
+        assert_eq!(r["reason"], "lease_revoked");
+        assert_eq!(r["kind"], "decision");
+        // The subject token's own lease is revoked now, so a retry meets the chain check.
+        let retry = h
+            .exchange_raw(&subject.token, actor, &["github:read_file"])
+            .await;
+        assert_eq!(retry.status(), StatusCode::BAD_REQUEST);
+        let err: Value = retry.json().await.unwrap();
+        assert_eq!(err["code"], "lease_revoked", "{err}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Scenario 4: the AuthZEN endpoint agrees with the proxy.
 // ---------------------------------------------------------------------------------------------

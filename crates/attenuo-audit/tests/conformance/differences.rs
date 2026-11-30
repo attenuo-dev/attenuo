@@ -2,8 +2,8 @@
 //! to either one is seen. The cases of the suite avoid these inputs; PR 5 decides, for each
 //! one, which answer Postgres gives (and whether the others change).
 //!
-//! Two of the tests here are not differences but known gaps that every backend shares today,
-//! named `known_gap_*` and asserted as they are, for the same reason.
+//! One test here is not a difference but a known gap of SQLite, named `known_gap_*` and
+//! asserted as it is, for the same reason.
 
 use attenuo_audit::{AuditError, LeaseStore, ReplayOutcome, RunLabel};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
@@ -127,29 +127,6 @@ fn expired_replay_markers_are_deleted_at_different_times() {
     };
     assert_eq!(count(&Memory), 2, "memory keeps the expired marker");
     assert_eq!(count(&Sqlite), 1, "SQLite deleted it");
-}
-
-/// Known gap, every backend: `register` does not look at the parent's row, so a lease
-/// registered under a revoked parent is stored unrevoked and `is_active` on it alone says
-/// yes. What keeps it from use is the chain check (`check_all` over the whole chain, which the
-/// server runs on every request) and the server's own check of the parent before an exchange.
-/// The register race cases (plan item 2) assert at that level for this reason.
-#[test]
-fn known_gap_register_does_not_check_its_parent() {
-    for f in [&Memory as &dyn Factory, &Sqlite] {
-        let name = f.name();
-        let db = f.open();
-        let s = &*db.leases;
-        let exp = t0() + Duration::hours(1);
-        let parent = run(s, "parent");
-        s.revoke(&parent, "incident", t0()).unwrap();
-        let child = LeaseId::new("child");
-        s.register(&child, Some(&parent), exp).unwrap();
-        assert!(s.is_active(&child, t0()).unwrap(), "{name}: the row alone");
-        let chain = s.check_all(&[&parent, &child], t0()).unwrap();
-        assert!(!chain.active, "{name}");
-        assert_eq!(chain.revoked, vec![parent.clone()], "{name}");
-    }
 }
 
 /// Known gap, SQLite: the state of a lease-prune sweep (which run is being deleted) lives in

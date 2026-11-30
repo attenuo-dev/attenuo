@@ -97,6 +97,9 @@ pub struct SqliteLeaseStore {
     /// count was found wrong, before (`.0`) and after (`.1`) it counts the run's rows.
     #[cfg(any(test, feature = "testing"))]
     span_redo: (RedoHook, RedoHook),
+    /// Tests: run once by `register` before it takes any lock of this store.
+    #[cfg(any(test, feature = "testing"))]
+    before_register: AfterRead,
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -241,6 +244,8 @@ impl SqliteLeaseStore {
             during_count_check: AfterRead::default(),
             #[cfg(any(test, feature = "testing"))]
             span_redo: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            before_register: AfterRead::default(),
         })
     }
 
@@ -935,8 +940,10 @@ impl LeaseRegistry for SqliteLeaseStore {
         parent: Option<&LeaseId>,
         expires_at: OffsetDateTime,
     ) -> Result<(), AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        self.run_before_register()?;
         let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
+        let mut conn = self.conn.lock()?;
         {
             let mut prune = self.lease_prune.lock()?;
             prune.before_revival(lease)?;
@@ -944,7 +951,14 @@ impl LeaseRegistry for SqliteLeaseStore {
                 prune.after_write(p);
             }
         }
-        conn.prepare_cached(
+        // One `BEGIN IMMEDIATE` transaction for the ancestors' read and the insert, so a
+        // revocation by another handle commits wholly before (and is seen here) or wholly
+        // after (and its cascade reaches this lease). One lookup by primary key per ancestor.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(revoked) = crate::lease::revoked_ancestor(parent, |id| get_in(&tx, id))? {
+            return Err(AuditError::LeaseRevoked(revoked.0));
+        }
+        tx.prepare_cached(
             "INSERT INTO leases (id, parent, expires_at) VALUES (?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, \
              expires_at = excluded.expires_at",
@@ -954,6 +968,7 @@ impl LeaseRegistry for SqliteLeaseStore {
             parent.map(|p| p.0.as_str()),
             fmt_time(expires_at)?
         ])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2134,6 +2149,26 @@ impl SqliteLeaseStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Run `f` once, at the start of the next [`register`](LeaseRegistry::register), before
+    /// it takes any lock of this store: what another request (a revocation, say) does between
+    /// a caller's checks and its register. For tests.
+    #[doc(hidden)]
+    pub fn before_next_register(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .before_register
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    fn run_before_register(&self) -> Result<(), AuditError> {
+        let hook = self.before_register.0.lock()?.take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(())
     }
 
     fn run_after_approval_read(&self) -> Result<(), AuditError> {
