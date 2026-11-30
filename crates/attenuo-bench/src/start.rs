@@ -197,6 +197,19 @@ pub(crate) struct StartError {
 
 impl StartError {
     fn new(name: &'static str, target: String, ports: &str, not_up: NotUp, log: Log<'_>) -> Self {
+        Self::with_port_check(name, target, ports, not_up, log, port_in_use)
+    }
+
+    /// [`StartError::new`] with the check that tells whether a port is held passed in, so a
+    /// test can give the answer without touching a real port.
+    fn with_port_check(
+        name: &'static str,
+        target: String,
+        ports: &str,
+        not_up: NotUp,
+        log: Log<'_>,
+        in_use: impl Fn(u16) -> bool,
+    ) -> Self {
         let failed = not_up.exited.is_some_and(|s| !s.success());
         let (log_path, text, port_taken) = match log {
             Log::File(path) => {
@@ -207,7 +220,7 @@ impl StartError {
                 (Some(path.to_path_buf()), text, false)
             }
             Log::Dropped(port) => {
-                let taken = failed && port_in_use(port);
+                let taken = failed && in_use(port);
                 let note = if !failed {
                     "(stderr not kept: it writes a line per call)".to_string()
                 } else if taken {
@@ -586,8 +599,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_log_a_held_port_is_a_clash_and_a_free_one_is_not() {
-        let (held, port) = taken_port();
+    async fn without_a_log_a_held_port_is_a_clash() {
+        // A socket this test holds cannot be taken away, so the real check sees it held.
+        let (_held, port) = taken_port();
         let mut child = sh_quiet("exit 1");
         let e = wait_started(
             "fake_mcp",
@@ -600,27 +614,50 @@ mod tests {
         .await
         .unwrap_err();
         assert!(is_port_clash(&e), "{e:#}");
-        drop(held);
+    }
 
-        // The port is free again: the exit is reported, but not as a port clash.
-        let mut child = sh_quiet("exit 1");
-        let e = wait_started(
+    async fn exited_with_failure() -> NotUp {
+        let status = sh_quiet("exit 1").wait().await.unwrap();
+        NotUp {
+            exited: Some(status),
+            watched: true,
+            last_error: None,
+            waited: Duration::ZERO,
+            budget: START_BUDGET,
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_log_a_free_port_is_not_a_clash() {
+        // The answer of the port check is given, so no real port is involved.
+        let e = StartError::with_port_check(
             "fake_mcp",
-            &mut child,
-            Probe::Tcp(port),
-            "upstream",
-            Log::Dropped(port),
-            START_BUDGET,
-        )
-        .await
-        .unwrap_err();
-        assert!(!is_port_clash(&e), "{e:#}");
-        let text = format!("{e:#}");
+            "tcp 127.0.0.1:1".into(),
+            "upstream 1",
+            exited_with_failure().await,
+            Log::Dropped(1),
+            |_| false,
+        );
+        assert!(!e.port_clash(), "{e}");
+        let text = e.to_string();
         assert!(
             text.contains("the process exited (exit status: 1)"),
             "{text}"
         );
-        assert!(text.contains("stderr not kept"), "{text}");
+        assert!(text.contains("port 1 is free now"), "{text}");
+
+        let e = StartError::with_port_check(
+            "fake_mcp",
+            "tcp 127.0.0.1:1".into(),
+            "upstream 1",
+            exited_with_failure().await,
+            Log::Dropped(1),
+            |p| p == 1,
+        );
+        assert!(e.port_clash(), "{e}");
+        assert!(e
+            .to_string()
+            .contains("port 1 is held by another socket now"));
     }
 
     /// Start this test binary as a child listening on `port`, and wait for it.
