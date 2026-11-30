@@ -92,8 +92,10 @@ pub async fn reload_keys(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
-    // One reload at a time, from reading the file to the swap.
-    let _reloading = state.keys_reload.lock().await;
+    // One reload at a time, from reading the file to the swap and its audit record. An owned
+    // guard, moved into the blocking task below: it is freed when that task ends, even when
+    // this request is dropped while the task runs.
+    let reloading = std::sync::Arc::clone(&state.keys_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -360,6 +362,7 @@ pub async fn reload_keys(
     let restart = restart_needed.clone();
     let (audit_signing_kid, audit_id) = state
         .blocking(move |state| {
+            let _reloading = reloading;
             if !changed && !reconnected && other_paths {
                 // The same keys from other files: only what an agents reload compares changes.
                 state.keys.swap(new);

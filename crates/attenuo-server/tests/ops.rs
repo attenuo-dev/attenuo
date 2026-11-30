@@ -611,3 +611,63 @@ async fn a_latched_checkpoint_signer_answers_its_code_and_degrades_readyz() {
         "{text}"
     );
 }
+
+/// Review 4 L-A: once latched, a route whose audit record is refused at the bound answers the
+/// stable code `audit_signer_latched`, not a bare store error.
+#[tokio::test]
+async fn a_route_refused_at_the_bound_while_latched_answers_the_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+    cfg.audit.checkpoint_every = 4;
+    cfg.admin.token = Some("admin".into());
+    cfg.dev.allow_root_mint = true;
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let server = spawn_router(router).await.unwrap();
+    let h = Harness {
+        server,
+        state,
+        _dir: dir,
+    };
+    let mint = || async {
+        reqwest::Client::new()
+            .post(h.server.url("/admin/root-token"))
+            .bearer_auth("admin")
+            .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                          "agent": "planner", "capabilities": ["github:*"]}))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert!(mint().await.status().is_success());
+    let changed = "0".repeat(64);
+    h.state
+        .audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit SET entry_hash = ?1 WHERE seq = (SELECT MAX(seq) FROM audit)",
+                [&changed],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // The first mint finds the change and is refused; the next ones run to the bound.
+    let mut last = None;
+    for _ in 0..20 {
+        let r = mint().await;
+        if r.status().is_success() {
+            continue;
+        }
+        let status = r.status();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["code"], "audit_signer_latched", "{v}");
+        last = Some(v);
+    }
+    assert!(last.is_some(), "no mint was refused");
+    let stats = h.state.metrics.checkpoint_signer_stats().unwrap();
+    assert!(stats.latched_at.is_some(), "{stats:?}");
+    // The last ones are refused at the bound (no more rows written).
+    let r = mint().await;
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}

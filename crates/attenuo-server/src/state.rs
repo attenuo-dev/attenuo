@@ -25,9 +25,10 @@ pub struct AppState {
     /// keys, the JWKS and the keys audit checkpoints are checked with. `POST /admin/keys/reload`
     /// swaps them in whole; a request takes one snapshot ([`AppState::keys`]).
     pub keys: SharedKeys,
-    /// Held by `POST /admin/keys/reload` from reading the files to the swap, so two reloads
-    /// cannot cross.
-    pub keys_reload: tokio::sync::Mutex<()>,
+    /// Held by `POST /admin/keys/reload` from reading the files to the swap and its audit
+    /// record, so two reloads cannot cross. Shared so that the reload can move its guard into
+    /// the blocking task that swaps: a dropped request does not free it before that task ends.
+    pub keys_reload: Arc<tokio::sync::Mutex<()>>,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
     pub startup_kid: String,
@@ -459,7 +460,7 @@ impl AppState {
 
         Ok(Self {
             keys,
-            keys_reload: tokio::sync::Mutex::new(()),
+            keys_reload: Arc::new(tokio::sync::Mutex::new(())),
             startup_kid,
             startup_key_uses,
             pipeline,
