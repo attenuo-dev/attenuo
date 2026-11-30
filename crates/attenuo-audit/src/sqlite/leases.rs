@@ -36,7 +36,7 @@ use crate::lease::{
 use crate::spans::{
     distinct_hashes, evictions, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
-use crate::store::{ApprovalStore, LeaseRegistry, RunLimits, RunState, StoreRetention};
+use crate::store::{ApprovalStore, LeaseRegistry, LeaseTree, RunLimits, RunState, StoreRetention};
 use crate::window::{UserKey, WindowPrune};
 
 /// Lease registry in SQLite.
@@ -230,30 +230,15 @@ impl SqliteLeaseStore {
             .pragma_update(None, "wal_autocheckpoint", 0)?;
         Ok(self)
     }
+}
 
-    /// One lease's row, if known.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the row. An
-    /// unknown lease is `Ok(None)`.
-    pub fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+impl LeaseTree for SqliteLeaseStore {
+    fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
         let conn = self.conn.lock()?;
         get_in(&conn, lease)
     }
 
-    /// The parent of each known lease in `leases` (`None` for a root), read with one
-    /// `SELECT id, parent ... WHERE id IN (...)` per 200 leases, so `n` leases cost about
-    /// `n / 200` queries. Unknown ids are absent from the
-    /// result. The store's lock is taken per query, and the write gate not at all, so a
-    /// long list does not hold writers back.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] from a query.
-    pub fn parents(
+    fn parents(
         &self,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
@@ -279,18 +264,7 @@ impl SqliteLeaseStore {
         Ok(out)
     }
 
-    /// What revoking `lease` would touch, without changing anything; `None` for an unknown
-    /// lease. A dry run of [`revoke`](LeaseRegistry::revoke): it reads the subtree through the
-    /// same recursive query over `leases_parent_idx`, so `would_revoke` is the count a
-    /// revocation run now would return. `nodes` holds at most `max_nodes` leases (at least 1),
-    /// found breadth-first; `would_revoke` counts the whole subtree regardless of the cap.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the subtree. An
-    /// unknown lease is `Ok(None)`.
-    pub fn subtree(
+    fn subtree(
         &self,
         lease: &LeaseId,
         max_nodes: usize,

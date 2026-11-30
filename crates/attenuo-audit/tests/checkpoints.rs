@@ -5,7 +5,9 @@ mod common;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use attenuo_audit::{AuditError, AuditSink, Checkpoint, CheckpointKeys, SqliteAudit, GENESIS_HASH};
+use attenuo_audit::{
+    AuditError, AuditLog, AuditSink, Checkpoint, CheckpointKeys, SqliteAudit, GENESIS_HASH,
+};
 use attenuo_token::{Issuer, IssuerConfig};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;

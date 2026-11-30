@@ -9,7 +9,6 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use attenuo_audit::AuditSink;
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::spawn_router;
 use attenuo_server::audit_export::config::{ExportFormat, ExportSinkConfig};

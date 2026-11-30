@@ -117,6 +117,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `ApprovalStore::take_approval` and `take_approval_by_id` take a `Holder` and return `ApprovalTake`; new `x5t_s256` fields.
 - `RecordBudget::refused`, new fields of `LimitHit` and `ChargeOutcome::Exhausted`.
 - `AuthDecision::declined`, `PipelineDecision::declined`, `ApprovalInfo::blocked_until` and `Holder::is_holder_of`.
+- The server's stores are trait objects: `AppState::audit` is `Arc<dyn AuditStore>` and `AppState::leases` is `Arc<dyn ServerStore>`. The `SqliteAudit` and `SqliteLeaseStore` methods the server calls moved into the traits `AuditLog`, `AuditRetention`, `AuditExportCursors`, `LeaseTree`, `NoticeOutbox` (with `pending_approvals`) and `NodeMarker`; bring the trait into scope to call one. `write_export` takes `&mut dyn Write`, and `prune_through_expecting` is the trait's only, with the record builder as `&dyn Fn`. A store of your own must be `'static`.
 
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 

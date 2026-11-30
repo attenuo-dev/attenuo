@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditEntry, AuditError, AuditSink, EntryFilter, LeaseNode, LeaseRegistry, LeaseSelector, Order,
-    RunLimits, RunState, SelectorRevocation, SignedVerifyReport,
+    AuditEntry, AuditError, EntryFilter, LeaseNode, LeaseSelector, Order, RunLimits,
+    SelectorRevocation, SignedVerifyReport,
 };
 use attenuo_core::{AgentId, LeaseId, RecordKind};
 use axum::body::Bytes;
@@ -244,7 +244,7 @@ fn notify_revoked(
         return;
     }
     let (lease_ids, chain_ids, truncated) =
-        LeaseRevocation::tops(&state.leases, matched, revoked_ids);
+        LeaseRevocation::tops(&*state.leases, matched, revoked_ids);
     n.revoked(&LeaseRevocation {
         lease_ids,
         chain_ids,
@@ -721,8 +721,9 @@ pub struct TreeQuery {
 ///
 /// Each node carries its registry row, whether it is active now, `chain_id` (the chain's
 /// first-hop lease, the same as `root`; the selector `POST /admin/leases/revoke` takes),
-/// `subject` (the originating user recorded at issue, [`LeaseRegistry::subject`], read for all
-/// nodes in one store call; null for a lease registered before subjects were recorded),
+/// `subject` (the originating user recorded at issue,
+/// [`LeaseRegistry::subject`](attenuo_audit::LeaseRegistry::subject), read for all nodes in
+/// one store call; null for a lease registered before subjects were recorded),
 /// `agent`, `issued_at` and `issued_seq` from the audit record that issued it (null when none
 /// is found), and `budget`, the hop's run limits and what is left of them (see `hop_budget`;
 /// null when the hop has no limits and nothing was charged under its lease). Nothing is

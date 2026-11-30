@@ -15,7 +15,7 @@ pub mod tls_reload;
 pub mod token;
 pub mod wellknown;
 
-use attenuo_audit::{HopLimit, LeaseRegistry, RunLimits};
+use attenuo_audit::HopLimit;
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, ToolCall};
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -203,7 +203,7 @@ pub(crate) enum Slack {
 /// that only removes or narrows entries (how a leaked credential is taken away), and a
 /// budget refund (two stores, see ADR-0035). The record is allowed (`admin_action`). With
 /// [`Slack::Use`] it uses the audit log's checkpoint slack
-/// ([`attenuo_audit::SqliteAudit::append_with_slack`]): while the external signer cannot sign
+/// ([`attenuo_audit::AuditLog::append_with_slack`]): while the external signer cannot sign
 /// the checkpoint the log is at, up to `min(64, checkpoint_every)` such records are written
 /// anyway. Only those actions, and only when they changed something, use it; nothing an agent
 /// or an unauthenticated caller can cause does.

@@ -27,6 +27,7 @@ use time::OffsetDateTime;
 use super::{approval_from_row, SqliteLeaseStore, APPROVAL_COLUMNS};
 use crate::approval::Approval;
 use crate::error::AuditError;
+use crate::store::NoticeOutbox;
 
 /// Part of schema version 1 (migration 1, see `migrations.rs`).
 pub(super) const OUTBOX_SCHEMA: &str = r#"
@@ -104,16 +105,8 @@ fn of_kind(n: u8) -> String {
 /// Every row: the prefix the methods without `_of` pass.
 const ALL_KINDS: &str = "";
 
-impl SqliteLeaseStore {
-    /// Store a notice to deliver. `Ok(None)` when a notice with this `event_id` is already
-    /// stored (open, delivered or given up): it is not stored again.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the insert fails. A duplicate `event_id` is `Ok(None)`, not an
-    /// error.
-    pub fn outbox_insert(
+impl NoticeOutbox for SqliteLeaseStore {
+    fn outbox_insert(
         &self,
         n: NewNotice<'_>,
         now: OffsetDateTime,
@@ -128,6 +121,105 @@ impl SqliteLeaseStore {
         Ok((added == 1).then(|| conn.last_insert_rowid()))
     }
 
+    fn outbox_open_between_of(
+        &self,
+        prefix: &str,
+        after: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboxNotice>, AuditError> {
+        let conn = self.conn.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+             WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} ORDER BY id LIMIT ?3",
+            of_kind(4)
+        ))?;
+        let rows = stmt.query_map(params![after, through, limit, prefix], outbox_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
+        let conn = self.conn.lock()?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT max(id) FROM notice_outbox WHERE {OPEN} AND {}",
+                of_kind(1)
+            ),
+            [prefix],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
+        let conn = self.conn.lock()?;
+        let n: i64 = conn.query_row(
+            &format!(
+                "SELECT count(*) FROM notice_outbox WHERE {OPEN} AND {}",
+                of_kind(1)
+            ),
+            [prefix],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
+        self.outbox_settle(id, "delivered_at", None, now)
+    }
+
+    fn outbox_given_up(
+        &self,
+        id: i64,
+        attempts: u32,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        self.outbox_settle(id, "given_up_at", Some(attempts), now)
+    }
+
+    fn outbox_retry(&self, id: i64, attempts: u32, next: OffsetDateTime) -> Result<(), AuditError> {
+        let _gate = self.gate.hold();
+        let conn = self.conn.lock()?;
+        conn.execute(
+            &format!(
+                "UPDATE notice_outbox SET attempts = ?2, next_attempt_at = ?3 \
+                 WHERE id = ?1 AND {OPEN}"
+            ),
+            params![id, attempts, ms(next)],
+        )?;
+        Ok(())
+    }
+
+    fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
+        let _gate = self.gate.hold();
+        let conn = self.conn.lock()?;
+        let n = conn.execute(
+            &format!(
+                "DELETE FROM notice_outbox WHERE coalesce(delivered_at, given_up_at) < ?1 AND {}",
+                of_kind(2)
+            ),
+            params![ms(before), prefix],
+        )?;
+        Ok(n as u64)
+    }
+
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        let conn = self.conn.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' \
+             ORDER BY rowid LIMIT ?1"
+        ))?;
+        let mut rows = stmt.query([limit])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(approval_from_row(r)?);
+        }
+        Ok(out)
+    }
+}
+
+impl SqliteLeaseStore {
     /// The open notices, oldest first, at most `limit`.
     ///
     /// # Errors
@@ -143,6 +235,28 @@ impl SqliteLeaseStore {
         ))?;
         let rows = stmt.query_map([limit], outbox_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The row id of the newest open notice, or `None` when none is open. An open row is
+    /// never pruned, and SQLite gives a new row an id above every id in the table, so a
+    /// notice stored after this was read has a higher id.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
+        self.outbox_last_open_id_of(ALL_KINDS)
+    }
+
+    /// How many notices are open.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
+        self.outbox_open_count_of(ALL_KINDS)
     }
 
     /// The open notices with a row id in `(after, through]`, oldest first, at most `limit`.
@@ -164,117 +278,6 @@ impl SqliteLeaseStore {
         self.outbox_open_between_of(ALL_KINDS, after, through, limit)
     }
 
-    /// [`outbox_open_between`](Self::outbox_open_between) for the rows whose `kind` starts
-    /// with `prefix` only (one notifier's rows, see the module docs).
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
-    pub fn outbox_open_between_of(
-        &self,
-        prefix: &str,
-        after: i64,
-        through: i64,
-        limit: usize,
-    ) -> Result<Vec<OutboxNotice>, AuditError> {
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
-             WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} ORDER BY id LIMIT ?3",
-            of_kind(4)
-        ))?;
-        let rows = stmt.query_map(params![after, through, limit, prefix], outbox_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// The row id of the newest open notice, or `None` when none is open. An open row is
-    /// never pruned, and SQLite gives a new row an id above every id in the table, so a
-    /// notice stored after this was read has a higher id.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
-        self.outbox_last_open_id_of(ALL_KINDS)
-    }
-
-    /// [`outbox_last_open_id`](Self::outbox_last_open_id) among the rows whose `kind` starts
-    /// with `prefix`.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
-        let conn = self.conn.lock()?;
-        Ok(conn.query_row(
-            &format!(
-                "SELECT max(id) FROM notice_outbox WHERE {OPEN} AND {}",
-                of_kind(1)
-            ),
-            [prefix],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// How many notices are open.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
-        self.outbox_open_count_of(ALL_KINDS)
-    }
-
-    /// How many notices whose `kind` starts with `prefix` are open.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
-        let conn = self.conn.lock()?;
-        let n: i64 = conn.query_row(
-            &format!(
-                "SELECT count(*) FROM notice_outbox WHERE {OPEN} AND {}",
-                of_kind(1)
-            ),
-            [prefix],
-            |r| r.get(0),
-        )?;
-        Ok(u64::try_from(n).unwrap_or(0))
-    }
-
-    /// Mark notice `id` delivered. `false` when it was not open (already settled, or pruned).
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
-    pub fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError> {
-        self.outbox_settle(id, "delivered_at", None, now)
-    }
-
-    /// Mark notice `id` given up after `attempts` failed attempts. `false` when it was not
-    /// open.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
-    pub fn outbox_given_up(
-        &self,
-        id: i64,
-        attempts: u32,
-        now: OffsetDateTime,
-    ) -> Result<bool, AuditError> {
-        self.outbox_settle(id, "given_up_at", Some(attempts), now)
-    }
-
     fn outbox_settle(
         &self,
         id: i64,
@@ -294,31 +297,6 @@ impl SqliteLeaseStore {
         Ok(changed == 1)
     }
 
-    /// Record a failed attempt of notice `id`: `attempts` so far, the next try at `next`.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is left alone and is
-    /// `Ok(())`.
-    pub fn outbox_retry(
-        &self,
-        id: i64,
-        attempts: u32,
-        next: OffsetDateTime,
-    ) -> Result<(), AuditError> {
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        conn.execute(
-            &format!(
-                "UPDATE notice_outbox SET attempts = ?2, next_attempt_at = ?3 \
-                 WHERE id = ?1 AND {OPEN}"
-            ),
-            params![id, attempts, ms(next)],
-        )?;
-        Ok(())
-    }
-
     /// Delete the notices delivered or given up before `before`. Returns how many.
     ///
     /// # Errors
@@ -327,26 +305,6 @@ impl SqliteLeaseStore {
     /// [`AuditError::Sqlite`] when the delete fails.
     pub fn outbox_prune(&self, before: OffsetDateTime) -> Result<u64, AuditError> {
         self.outbox_prune_of(ALL_KINDS, before)
-    }
-
-    /// [`outbox_prune`](Self::outbox_prune) for the rows whose `kind` starts with `prefix`,
-    /// so that each notifier applies its own `outbox_retention_seconds` to its own rows.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the delete fails.
-    pub fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        let n = conn.execute(
-            &format!(
-                "DELETE FROM notice_outbox WHERE coalesce(delivered_at, given_up_at) < ?1 AND {}",
-                of_kind(2)
-            ),
-            params![ms(before), prefix],
-        )?;
-        Ok(n as u64)
     }
 
     /// The `id` of the open notice with `event_id`, if any (tests and tooling).
@@ -365,30 +323,6 @@ impl SqliteLeaseStore {
                 |r| r.get(0),
             )
             .optional()?)
-    }
-
-    /// Approvals still in state `pending` (expired or not), oldest first, at most `limit`.
-    /// The notifier reads them at start to watch for their expiry again.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or a row that cannot be read back as an
-    /// approval ([`AuditError::Storage`] for an unknown state or method, [`AuditError::TimeParse`]
-    /// for a bad timestamp).
-    pub fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' \
-             ORDER BY rowid LIMIT ?1"
-        ))?;
-        let mut rows = stmt.query([limit])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(approval_from_row(r)?);
-        }
-        Ok(out)
     }
 }
 

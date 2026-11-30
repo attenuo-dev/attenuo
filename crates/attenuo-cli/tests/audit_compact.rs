@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use attenuo_audit::AuditSink;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::{PruneMode, SinkKind, SinkSection};
 use attenuo_server::{AppState, Config};

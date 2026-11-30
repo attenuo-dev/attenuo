@@ -6,8 +6,8 @@
 mod common;
 
 use attenuo_audit::{
-    AuditError, AuditSink, ExportProgress, ExportSinkSpec, ExportStart, PlanBound, PruneGuard,
-    PruneLimits, SqliteAudit, PRUNE_TOOL,
+    AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink, ExportProgress,
+    ExportSinkSpec, ExportStart, PlanBound, PruneGuard, PruneLimits, SqliteAudit, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_token::{Issuer, IssuerConfig};

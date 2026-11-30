@@ -4,9 +4,9 @@
 mod common;
 
 use attenuo_audit::{
-    AuditError, AuditSink, Holder, LeaseCnf, LeaseNode, LeasePrune, LeaseRegistry, LeaseSelector,
-    LeaseStatus, LeaseStore, LeaseSubtree, MemoryLeaseStore, RunState, SessionBinding, SqliteAudit,
-    SqliteLeaseStore,
+    AuditError, AuditLog, AuditSink, Holder, LeaseCnf, LeaseNode, LeasePrune, LeaseRegistry,
+    LeaseSelector, LeaseStatus, LeaseStore, LeaseSubtree, LeaseTree, MemoryLeaseStore, RunState,
+    SessionBinding, SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
 use attenuo_core::{Decision, DelegationChain, RecordKind};

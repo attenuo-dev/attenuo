@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     cross_check, parse_export, parse_shipped, parse_shipped_anchors, verify_export, AnchorState,
-    AuditSink, PRUNE_TOOL,
+    AuditRetention, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::{spawn_router, Spawned};

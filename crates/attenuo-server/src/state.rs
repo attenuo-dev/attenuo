@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
-use attenuo_audit::{SqliteAudit, SqliteLeaseStore};
+use attenuo_audit::{AuditLog, AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
 use attenuo_policy::{PolicyEngine, PolicyEngineBuilder};
 use attenuo_token::{Issuer, IssuerConfig};
 use sha2::Digest;
@@ -37,11 +37,11 @@ pub struct AppState {
     /// The decision pipeline the proxy and the AuthZEN endpoints share.
     pub pipeline: Arc<Pipeline>,
     /// The hash-chained audit log.
-    pub audit: Arc<SqliteAudit>,
+    pub audit: Arc<dyn AuditStore>,
     /// `[audit] checkpoint_interval_seconds`; zero means no timer.
     pub checkpoint_interval: std::time::Duration,
     /// The lease registry. It shares the audit log's SQLite file unless that is `:memory:`.
-    pub leases: Arc<SqliteLeaseStore>,
+    pub leases: Arc<dyn ServerStore>,
     /// `[leases] session_retention_seconds`; `None` when session bindings are never pruned.
     pub session_retention: Option<Duration>,
     /// `[leases] retention_seconds`; `None` when lease trees are never pruned.
@@ -338,7 +338,7 @@ impl AppState {
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
         )?;
-        check_external_audit_kids(&keys.snapshot(), &audit)?;
+        check_external_audit_kids(&keys.snapshot(), &*audit)?;
         if let Some(sink) = &checkpoint_sink {
             ship_unshipped_anchors(sink, &audit, clock.clone())?;
         }
@@ -759,7 +759,7 @@ pub(crate) fn external_issuer(
 /// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
 /// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
 /// A key file is not checked here, as before external signers.
-fn check_external_audit_kids(keys: &IssuerKeys, audit: &SqliteAudit) -> anyhow::Result<()> {
+fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
     if keys.issuer.signer_backend().is_none() {
         return Ok(());
     }
@@ -910,7 +910,7 @@ fn warn_if_same_mount(sink_path: &Path, sqlite_path: &str) {
 /// the first write, which may replace it. A failed first write stops the start-up.
 fn restart_fence(
     dpop: crate::dpop::Dpop,
-    leases: &Arc<SqliteLeaseStore>,
+    leases: &Arc<dyn ServerStore>,
     clock: Arc<dyn attenuo_core::Clock>,
 ) -> anyhow::Result<(crate::dpop::Dpop, crate::dpop::LivenessHeartbeat)> {
     use crate::dpop::{
@@ -970,7 +970,7 @@ fn restart_fence(
 /// the sink's thread does not keep the store alive.
 fn ship_unshipped_anchors(
     sink: &crate::sink::CheckpointSink,
-    audit: &Arc<SqliteAudit>,
+    audit: &Arc<dyn AuditStore>,
     clock: Arc<dyn attenuo_core::Clock>,
 ) -> anyhow::Result<()> {
     let weak = Arc::downgrade(audit);
@@ -1005,16 +1005,20 @@ fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     metrics.set_db_size_source(move || weak.upgrade().and_then(|a| a.try_db_size().ok().flatten()));
 }
 
+/// What [`open_storage`] opens: the audit log, the lease store and, for a file, the
+/// single-writer fence.
+type OpenedStores = (
+    Arc<dyn AuditStore>,
+    Arc<dyn ServerStore>,
+    Option<attenuo_audit::WriterFence>,
+);
+
 fn open_storage(
     cfg: &crate::config::AuditSection,
     signer: attenuo_token::DetachedSigner,
     metrics: Arc<Metrics>,
     sink: Option<crate::sink::SinkHandle>,
-) -> anyhow::Result<(
-    Arc<SqliteAudit>,
-    Arc<SqliteLeaseStore>,
-    Option<attenuo_audit::WriterFence>,
-)> {
+) -> anyhow::Result<OpenedStores> {
     let (append_queue, append_timeout) = cfg.append_limits()?;
     let wal_metrics = Arc::clone(&metrics);
     // A prune's anchor, after its commit, between the two checkpoints of the prune.
@@ -1044,7 +1048,8 @@ fn open_storage(
         );
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
-        return Ok((audit, Arc::new(SqliteLeaseStore::open_in_memory()?), None));
+        let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
+        return Ok((audit, leases, None));
     }
     let p = Path::new(path);
     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1101,7 +1106,8 @@ fn open_storage(
         schema_version = schema.version,
         "audit store opened (WAL)"
     );
-    Ok((audit, Arc::new(leases), Some(fence)))
+    let leases: Arc<dyn ServerStore> = Arc::new(leases);
+    Ok((audit, leases, Some(fence)))
 }
 
 /// Refuse a database whose directory is on a network filesystem, unless `allow` (the

@@ -11,7 +11,7 @@
 //!    The monotonic clock does not count a suspend or a VM pause (on Linux), so after one
 //!    this check can report a jump that was none.
 //! 1. Plan, as `GET /admin/audit/prune/plan` does with no bound, but with only entries older
-//!    than the run's cutoff old enough ([`attenuo_audit::SqliteAudit::prune_plan`]). The
+//!    than the run's cutoff old enough ([`attenuo_audit::AuditRetention::prune_plan`]). The
 //!    cutoff is `min(now, newest entry, bound) - keep_seconds`. The newest entry is the
 //!    newest one that is not a prune record, so on an idle server the last `keep_seconds`
 //!    before it stay. The bound is the wall time at start plus the monotonic time since, so
@@ -27,7 +27,7 @@
 //!    from the same first seq (a crash before its commit) sets the boundary, so that the file
 //!    is used and not left beside a second one.
 //! 2. Verify the prefix the prune would remove, on the reader
-//!    ([`attenuo_audit::SqliteAudit::verify_retained_through`]): the chain from the newest
+//!    ([`attenuo_audit::AuditRetention::verify_retained_through`]): the chain from the newest
 //!    anchor (or genesis), every checkpoint, and the anchors. It must pass, and a checkpoint at
 //!    or past the boundary must verify. A failure is `failed` (`verify_failed`) and nothing is
 //!    pruned: a broken prefix is evidence, and the server keeps it.
@@ -43,7 +43,7 @@
 //!    (`concurrent_prune`) when another prune moved the boundary meanwhile, and nothing is
 //!    pruned. A file this run wrote is removed again when the prune was refused; after a
 //!    store error, which may come after the commit, it stays for the next run.
-//! 4. Prune ([`attenuo_audit::SqliteAudit::prune_through_expecting`]), with the plan's first
+//! 4. Prune ([`attenuo_audit::AuditRetention::prune_through_expecting`]), with the plan's first
 //!    seq and the boundary's hash as the expected archive, so a prune that something else made
 //!    in between refuses this one. The guards are checked again inside the transaction. The
 //!    prune record names [`AUTO_PRUNE_SUBJECT`] as its subject. With `archive_dir` the
@@ -68,8 +68,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use attenuo_audit::{
-    Anchor, AuditError, AuditSink, Checkpoint, PlanBound, PruneExpect, PruneGuard, PruneLimits,
-    PrunePlan, VerifyOptions, PRUNE_TOOL,
+    Anchor, AuditError, Checkpoint, PlanBound, PruneExpect, PruneGuard, PruneLimits, PrunePlan,
+    VerifyOptions, PRUNE_TOOL,
 };
 use attenuo_core::Decision;
 use futures_util::FutureExt;
@@ -696,7 +696,7 @@ async fn attempt(state: &Arc<AppState>, started: OffsetDateTime) -> AutoPruneRun
             let now = limits.now;
             let out = s
                 .audit
-                .prune_through_expecting(through, digest, &expect, &limits, |args| {
+                .prune_through_expecting(through, digest, &expect, &limits, &|args| {
                     let mut r = admin_record(
                         &AdminIdentity::legacy(),
                         PRUNE_TOOL,

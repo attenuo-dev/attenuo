@@ -280,7 +280,7 @@ pub struct Metrics {
     run_lock_wait: Histogram,
     /// The background WAL checkpointer of the audit store, when there is one.
     wal: OnceLock<WalSource>,
-    /// The audit store's shed appends ([`attenuo_audit::SqliteAudit::append_stats`]).
+    /// The audit store's shed appends (the SQLite store's `append_stats`, set at start).
     append: OnceLock<AppendSource>,
     /// The audit database's size, read at render time when the store is free.
     db_size: OnceLock<DbSizeSource>,

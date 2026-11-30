@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use attenuo_audit::LeaseRegistry;
 use attenuo_core::{LeaseId, RecordKind};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::LeaseNotifySection;
@@ -760,7 +759,6 @@ fn startup_fails_without_the_signing_secret_and_names_only_the_variable() {
 /// it (a session by its tag and chains, never its raw id).
 #[tokio::test]
 async fn a_chain_selector_and_a_session_selector_each_send_one_notice() {
-    use attenuo_audit::RunState;
     use attenuo_proxy::session::{session_digest, session_tag};
     const RAW: &str = "lease-notifier-raw-session-id-7c2e";
     let (r, _hook, url) = receiver(0).await;

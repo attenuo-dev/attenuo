@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use attenuo_audit::AuditSink;
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_server::audit_export::config::{ExportFormat, ExportSinkConfig};
 use attenuo_server::{AppState, Config};

@@ -37,9 +37,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{
-    Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError, LeaseRegistry,
-};
+use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, AuditError};
 use attenuo_core::{
     ApprovalInfo, Decision, DecisionRecord, LeaseId, RecordKind, ToolCall,
     REASON_APPROVAL_DECLINED, REASON_APPROVAL_GRANTED,
@@ -159,7 +157,8 @@ pub fn binding_json(a: &Approval) -> Value {
 /// but are consumed by different requests: granting the wrong one lets the other holder
 /// through (ADR-0027). Only a live `a` is looked at, so a finished row costs nothing;
 /// `lookup` reads one state of the run's approvals for the call
-/// ([`ApprovalStore::approvals_for_call`], an index lookup in SQLite).
+/// ([`ApprovalStore::approvals_for_call`](attenuo_audit::ApprovalStore::approvals_for_call),
+/// an index lookup in SQLite).
 fn same_call_waiting(
     a: &Approval,
     now: OffsetDateTime,

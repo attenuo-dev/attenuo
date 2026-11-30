@@ -27,6 +27,7 @@ use time::OffsetDateTime;
 
 use super::log::head_link;
 use super::{fmt_time, seq_to_i64, SqliteAudit};
+use crate::audit_store::AuditExportCursors;
 use crate::error::AuditError;
 
 /// Where a new sink's cursor starts (`[[audit.export]] start`). Read only when its row is
@@ -294,19 +295,8 @@ pub static EXPORT_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static EXPORT_SYNC_FAILS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-impl SqliteAudit {
-    /// Register the configured sinks: create a row for each new one (at the first retained
-    /// record, or after the head, as its `start` says), set each one's `max_lag_records` and
-    /// mark it active, and mark every other row inactive. One transaction under the write
-    /// gate. Returns every row, oldest name first.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a statement or the commit fails (nothing changes then),
-    /// [`AuditError::TimeFormat`] when `now` cannot be written, and [`AuditError::Storage`]
-    /// for a `max_lag_records` above `i64::MAX`.
-    pub fn export_register(
+impl AuditExportCursors for SqliteAudit {
+    fn export_register(
         &self,
         sinks: &[ExportSinkSpec],
         now: OffsetDateTime,
@@ -357,23 +347,12 @@ impl SqliteAudit {
         Ok(rows)
     }
 
-    /// The cursor of sink `name`, if it has a row.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
-    pub fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError> {
+    fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError> {
         let conn = self.read_conn()?;
         cursor_in(&conn, name)
     }
 
-    /// Every cursor row, active or not, by name.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_cursor`](Self::export_cursor).
-    pub fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError> {
+    fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM audit_export_cursors ORDER BY name"
@@ -382,17 +361,7 @@ impl SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Before a batch of sink `name` through `through` is sent: record `through` as in
-    /// flight, then sync the WAL with no lock held (see the module docs), so every record of
-    /// the batch, and the mark, are on disk before the batch leaves the host.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the write or the commit fails, and
-    /// [`AuditError::Storage`] when the sink has no row or the sync fails (the batch is then
-    /// not sent).
-    pub fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
+    fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
         {
             let mut conn = self.inner.conn.lock()?;
             let _gate = self.inner.gate.hold();
@@ -409,6 +378,107 @@ impl SqliteAudit {
         self.export_sync()
     }
 
+    fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
+        let conn = self.read_conn()?;
+        let v: Option<Vec<u8>> = conn
+            .prepare_cached("SELECT blind_key FROM audit_export_cursors WHERE name = ?1")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
+        v.map(|mut v| {
+            let key = <[u8; 32]>::try_from(v.as_slice()).map_err(|_| {
+                AuditError::Storage(format!("audit export sink `{name}`: bad blind key"))
+            });
+            v.fill(0);
+            key
+        })
+        .transpose()
+    }
+
+    fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
+        let conn = self.read_conn()?;
+        let (head, _) = head_link(&conn)?;
+        prune_bound(&conn, head)
+    }
+
+    fn export_commit(
+        &self,
+        name: &str,
+        p: &ExportProgress,
+        now: OffsetDateTime,
+    ) -> Result<ExportCursor, AuditError> {
+        let mut conn = self.inner.conn.lock()?;
+        let _gate = self.inner.gate.hold();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let c = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
+        let at = fmt_time(now)?;
+        let raced = c.delivered_seq != p.after;
+        let last_sent = p.last_sent.unwrap_or(c.last_sent_seq).max(c.last_sent_seq);
+        let pending = if raced || p.last_sent.is_none() {
+            c.pending_dropped
+        } else {
+            0
+        };
+        if p.through > c.delivered_seq {
+            tx.execute(
+                "UPDATE audit_export_cursors SET delivered_seq = ?2, delivered_hash = ?3, \
+                 last_sent_seq = ?4, pending_dropped = ?5, inflight_through = NULL, \
+                 delivered_at = ?6 WHERE name = ?1",
+                params![
+                    name,
+                    seq_to_i64(p.through)?,
+                    p.through_hash,
+                    seq_to_i64(last_sent)?,
+                    seq_to_i64(pending)?,
+                    at
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE audit_export_cursors SET last_sent_seq = ?2, pending_dropped = ?3, \
+                 inflight_through = NULL, delivered_at = ?4 WHERE name = ?1",
+                params![name, seq_to_i64(last_sent)?, seq_to_i64(pending)?, at],
+            )?;
+        }
+        let out = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn export_skip_pruned(
+        &self,
+        name: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<(u64, u64)>, AuditError> {
+        // A read first: the write below is needed only after a prune that passed the cursor
+        // while the sink was not active, which is rare.
+        {
+            let conn = self.read_conn()?;
+            let c = cursor_in(&conn, name)?.ok_or_else(|| no_row(name))?;
+            if c.delivered_seq >= floor_of(&conn)?.0 {
+                return Ok(None);
+            }
+        }
+        let mut conn = self.inner.conn.lock()?;
+        let _gate = self.inner.gate.hold();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let c = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
+        let (floor, floor_hash) = floor_of(&tx)?;
+        if c.delivered_seq >= floor {
+            return Ok(None);
+        }
+        let from = c.delivered_seq + 1;
+        drop_through(&tx, &c, from, floor, floor_hash.as_deref(), now)?;
+        tx.commit()?;
+        Ok(Some((from, floor)))
+    }
+
+    fn export_head(&self) -> Result<u64, AuditError> {
+        let conn = self.read_conn()?;
+        Ok(head_link(&conn)?.0)
+    }
+}
+
+impl SqliteAudit {
     /// Make every commit so far durable, holding no lock: `fsync` of the WAL file from a
     /// descriptor of our own, which writes out every dirty page of that file whichever
     /// connection wrote it. Frames a checkpoint already copied out are in the database file,
@@ -465,146 +535,6 @@ impl SqliteAudit {
         if fail {
             set.push(db);
         }
-    }
-
-    /// The blind key of sink `name`: 32 random bytes made when its row was created, kept in
-    /// the row and never shown (not in [`ExportCursor`], the status or a log). With
-    /// `omit_arguments` the sink sends HMAC-SHA256 of each hash under it instead of the hash,
-    /// so a receiver cannot test guesses at the omitted members against `entry_hash`. `None`
-    /// when the sink has no row.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_cursor`](Self::export_cursor), and [`AuditError::Storage`] for a stored key
-    /// that is not 32 bytes.
-    pub fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
-        let conn = self.read_conn()?;
-        let v: Option<Vec<u8>> = conn
-            .prepare_cached("SELECT blind_key FROM audit_export_cursors WHERE name = ?1")?
-            .query_row([name], |r| r.get(0))
-            .optional()?;
-        v.map(|mut v| {
-            let key = <[u8; 32]>::try_from(v.as_slice()).map_err(|_| {
-                AuditError::Storage(format!("audit export sink `{name}`: bad blind key"))
-            });
-            v.fill(0);
-            key
-        })
-        .transpose()
-    }
-
-    /// The sink that holds a prune back most with the log as it is now, and the seq it lets a
-    /// prune reach (its cursor, or `head - max_lag_records` when that is further); `None`
-    /// when no sink is active. Reads only.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_cursor`](Self::export_cursor).
-    pub fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
-        let conn = self.read_conn()?;
-        let (head, _) = head_link(&conn)?;
-        prune_bound(&conn, head)
-    }
-
-    /// Record that sink `name` delivered a batch: the cursor moves to `p.through` (never
-    /// back), `last_sent_seq` to `p.last_sent` when the batch sent a record, and
-    /// `pending_dropped` and `inflight_through` are cleared. When a prune moved the cursor
-    /// past `p.after` meanwhile (a drop), the drop's count is kept for the next record.
-    /// Returns the row as it is now. Not synced: a cursor lost to a power failure sends its
-    /// batch again, which at-least-once allows.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_mark_inflight`](Self::export_mark_inflight), and
-    /// [`AuditError::TimeFormat`] when `now` cannot be written.
-    pub fn export_commit(
-        &self,
-        name: &str,
-        p: &ExportProgress,
-        now: OffsetDateTime,
-    ) -> Result<ExportCursor, AuditError> {
-        let mut conn = self.inner.conn.lock()?;
-        let _gate = self.inner.gate.hold();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let c = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
-        let at = fmt_time(now)?;
-        let raced = c.delivered_seq != p.after;
-        let last_sent = p.last_sent.unwrap_or(c.last_sent_seq).max(c.last_sent_seq);
-        let pending = if raced || p.last_sent.is_none() {
-            c.pending_dropped
-        } else {
-            0
-        };
-        if p.through > c.delivered_seq {
-            tx.execute(
-                "UPDATE audit_export_cursors SET delivered_seq = ?2, delivered_hash = ?3, \
-                 last_sent_seq = ?4, pending_dropped = ?5, inflight_through = NULL, \
-                 delivered_at = ?6 WHERE name = ?1",
-                params![
-                    name,
-                    seq_to_i64(p.through)?,
-                    p.through_hash,
-                    seq_to_i64(last_sent)?,
-                    seq_to_i64(pending)?,
-                    at
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE audit_export_cursors SET last_sent_seq = ?2, pending_dropped = ?3, \
-                 inflight_through = NULL, delivered_at = ?4 WHERE name = ?1",
-                params![name, seq_to_i64(last_sent)?, seq_to_i64(pending)?, at],
-            )?;
-        }
-        let out = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
-        tx.commit()?;
-        Ok(out)
-    }
-
-    /// When the log was pruned past sink `name`'s cursor while the sink was not active (a
-    /// prune only moves active cursors), count the records it lost as dropped and move the
-    /// cursor to the prune's boundary. Returns `(from, through)` of the drop, or `None` when
-    /// the cursor is not below the log's start.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_commit`](Self::export_commit).
-    pub fn export_skip_pruned(
-        &self,
-        name: &str,
-        now: OffsetDateTime,
-    ) -> Result<Option<(u64, u64)>, AuditError> {
-        // A read first: the write below is needed only after a prune that passed the cursor
-        // while the sink was not active, which is rare.
-        {
-            let conn = self.read_conn()?;
-            let c = cursor_in(&conn, name)?.ok_or_else(|| no_row(name))?;
-            if c.delivered_seq >= floor_of(&conn)?.0 {
-                return Ok(None);
-            }
-        }
-        let mut conn = self.inner.conn.lock()?;
-        let _gate = self.inner.gate.hold();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let c = cursor_in(&tx, name)?.ok_or_else(|| no_row(name))?;
-        let (floor, floor_hash) = floor_of(&tx)?;
-        if c.delivered_seq >= floor {
-            return Ok(None);
-        }
-        let from = c.delivered_seq + 1;
-        drop_through(&tx, &c, from, floor, floor_hash.as_deref(), now)?;
-        tx.commit()?;
-        Ok(Some((from, floor)))
-    }
-
-    /// The seq of the newest record (0 for an empty log), read without decoding it.
-    ///
-    /// # Errors
-    ///
-    /// As [`export_cursor`](Self::export_cursor).
-    pub fn export_head(&self) -> Result<u64, AuditError> {
-        let conn = self.read_conn()?;
-        Ok(head_link(&conn)?.0)
     }
 }
 

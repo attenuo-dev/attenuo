@@ -1455,7 +1455,6 @@ async fn jwks_verifies_issued_tokens_and_health_is_ok() {
 // Scenario 7: lease renewal and expiry.
 // ---------------------------------------------------------------------------------------------
 
-use attenuo_audit::LeaseRegistry;
 use attenuo_core::LeaseId;
 use time::{Duration, OffsetDateTime};
 
@@ -2922,7 +2921,6 @@ async fn export_text(h: &Harness, query: &str) -> String {
 
 /// Append `n` synthetic records straight to the log (cheaper than `n` HTTP calls).
 fn append_synthetic(h: &Harness, n: usize) {
-    use attenuo_audit::AuditSink;
     for i in 0..n {
         let record = attenuo_core::DecisionRecord {
             id: uuid::Uuid::new_v4(),
