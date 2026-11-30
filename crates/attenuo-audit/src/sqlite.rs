@@ -37,6 +37,7 @@ mod outbox;
 mod replay;
 mod retention;
 mod schema;
+mod span_counts;
 #[cfg(test)]
 mod tests;
 mod wal;
@@ -64,6 +65,7 @@ pub use retention::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
     PrunePlan, PruneStep, SinkProgress, StoredAnchor,
 };
+pub use span_counts::SpanCountMismatch;
 pub use wal::{
     WalCheckpoint, WalStats, CHECKPOINT_PRESYNC_LEAD, DEFAULT_WAL_CHECKPOINT_INTERVAL,
     WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,

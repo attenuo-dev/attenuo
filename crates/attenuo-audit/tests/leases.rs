@@ -1139,7 +1139,7 @@ fn sqlite_store_from_before_subjects_gains_the_table_at_open() {
             // no schema version.
             c.execute_batch(
                 "DROP TABLE lease_subjects; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
                  PRAGMA user_version = 0;",
             )?;
             Ok(())
@@ -1317,7 +1317,7 @@ fn sqlite_store_from_before_sessions_gains_the_table_at_open() {
             // (version 7), no cnf table (version 8), and no schema version.
             c.execute_batch(
                 "DROP TABLE lease_sessions; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
                  ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?;
             Ok(())

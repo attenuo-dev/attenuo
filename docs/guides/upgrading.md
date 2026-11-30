@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 9 |
+| Unreleased (`main` after 0.2.1) | not released | 10 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -47,7 +47,7 @@ What each schema version adds, and what it means for live state (for example ver
 Error: opening audit log /var/lib/attenuo/attenuo.sqlite
 
 Caused by:
-    the database has schema version 9, written by a newer attenuo; this build reads schema versions up to 5. Run the newer binary, or restore the backup taken before upgrading: there is no downgrade
+    the database has schema version 10, written by a newer attenuo; this build reads schema versions up to 5. Run the newer binary, or restore the backup taken before upgrading: there is no downgrade
 ```
 
 The file is left as it was. To go back, restore the backup you took before the upgrade ([Backup and restore](backup-restore.md)). Everything that happened after the upgrade is not in that backup: decisions, revocations, approvals and run-limit charges. Read [what a restore of an older backup means](backup-restore.md#what-a-restore-of-an-older-backup-means) before you do it.
@@ -88,6 +88,7 @@ For operators, in the order of an upgrade:
 - **Database, schema 6** (`approvals.x5t_s256`): back up the file first. After the start that migrates it, 0.2.1 refuses it ([Downgrade](#downgrade)).
 - **Database, schema 7** (`lease_resources`): the same. Existing leases stay bound to no resource.
 - **Database, schema 9** (`audit_export_cursors`): back up the file first, as for 6 to 8. The table holds one row per `[[audit.export]]` sink; a file without sinks gets an empty table. Rust code that matches `attenuo_audit::PruneGuard` exhaustively needs the new `ExportBehind` arm.
+- **Database, schema 10** (`run_span_counts`): back up the file first, as for 6 to 9. The table counts each run's span-index rows and is filled at the first start; nothing about limits or eviction changes. `audit verify` and `audit backup` now also fail (exit 2) on a span count that differs from its index; `GET /admin/audit/verify` reports it in the new members `span_counts_ok` and `span_count_mismatches`, and its `ok` stays the chain's verdict. Rust code that builds `attenuo_audit::BackupReport` literally needs its new field `span_count_problems`.
 - **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
 - **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
 - **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.
@@ -155,11 +156,11 @@ Code that builds these structs literally, matches these enums exhaustively, or i
 
 ## What was checked
 
-- `scripts/upgrade-smoke.sh`, run for this page on 2026-11-30, last on the tree that includes the audit export (schema 9), with the script building the `v0.2.1` tag itself in a temporary worktree and debug builds of this checkout:
+- `scripts/upgrade-smoke.sh`, run for this page on 2026-11-30, last on the tree that includes the span counts in their final shape (schema 10, with the check that a count is a positive integer and the per-run comparison at every start), with the script building the `v0.2.1` tag itself in a temporary worktree and a release build of this checkout:
   - The 0.2.1 server wrote 10 entries at schema version 5, with one allowed call and one revoked lease.
-  - This checkout's server on the same file logged `database schema migrated ... from=5 to=9` and was ready 20.3 seconds after it started (the restart fence; the migration of a small file is quick). An earlier run, at schema 8 with release builds, took 20.6 seconds.
+  - This checkout's server on the same file logged `database schema migrated ... from=5 to=10` and was ready 20.1 seconds after it started (the restart fence; the migration of a small file is quick). Earlier runs took 20.8 seconds (an earlier shape of schema 10), 20.3 seconds (schema 9, debug builds) and 20.6 seconds (schema 8, release builds).
   - `audit verify` passed, entry 10 had the same hash as before, the lease revoked by 0.2.1 was still revoked, and a token 0.2.1 had issued was still allowed. That last one is true for this pair of versions only; plan for tokens to break.
-  - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 9.
+  - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 10.
   - With the stop-and-copy backup put back, the 0.2.1 server started, verified its 10 entries, and refused the token the new server had issued with `lease_unknown`.
-- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 8, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
+- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 9, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
 - Not checked: upgrades from 0.1.0, upgrades in Kubernetes, upgrades between chart versions, and a migration of a large file (how long it takes).

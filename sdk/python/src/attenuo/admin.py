@@ -139,10 +139,30 @@ class AuditEntry:
 
 
 @dataclass(frozen=True)
+class SpanCountMismatch:
+    """A run whose recorded span count differs from the rows of its span index
+    (``GET /admin/audit/verify``): ``counted`` rows, ``recorded`` in the count (0 when there is
+    none), and ``recorded_unreadable`` when the stored count is not a positive whole number."""
+
+    chain_id: str
+    counted: int
+    recorded: int
+    recorded_unreadable: bool = False
+
+
+@dataclass(frozen=True)
 class VerifyReport:
+    """``GET /admin/audit/verify``. ``ok`` is the audit chain's verdict only.
+    ``span_counts_ok`` is a separate verdict on the lease store: false when some run's span
+    count differs from its span index, listed in ``span_count_mismatches`` (the server
+    recounts them at its next start). A server from before span counts sends neither, and
+    they read as true and empty."""
+
     ok: bool
     entries: int
     first_bad_seq: int | None
+    span_counts_ok: bool = True
+    span_count_mismatches: list[SpanCountMismatch] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -798,11 +818,31 @@ def _root_body(
     return body
 
 
+def _span_count_mismatches(v: Any) -> list[SpanCountMismatch]:
+    out: list[SpanCountMismatch] = []
+    for m in v if isinstance(v, list) else []:
+        if not isinstance(m, dict):
+            continue
+        counted, recorded = m.get("counted"), m.get("recorded")
+        out.append(
+            SpanCountMismatch(
+                chain_id=str(m.get("chain_id", "")),
+                counted=counted if isinstance(counted, int) else 0,
+                recorded=recorded if isinstance(recorded, int) else 0,
+                recorded_unreadable=m.get("recorded_unreadable") is True,
+            )
+        )
+    return out
+
+
 def _verify_report(body: dict[str, Any]) -> VerifyReport:
+    mismatches = _span_count_mismatches(body.get("span_count_mismatches"))
     return VerifyReport(
         ok=body.get("ok") is True,
         entries=int(body.get("entries", 0)),
         first_bad_seq=body.get("first_bad_seq"),
+        span_counts_ok=body.get("span_counts_ok") is not False and not mismatches,
+        span_count_mismatches=mismatches,
     )
 
 
@@ -1455,7 +1495,9 @@ class AdminClient:
                     yield _export_line(line)
 
     def audit_verify(self) -> VerifyReport:
-        """Walk the whole hash chain. ``ok`` is false (not an exception) if it is broken."""
+        """Walk the whole hash chain. ``ok`` is false (not an exception) if it is broken.
+        ``span_counts_ok`` is false if a run's span count is wrong, which is not a chain
+        failure."""
         return _verify_report(w.json_body(self._http.get("/admin/audit/verify")))
 
     def policy_reload(self) -> PolicyReload:

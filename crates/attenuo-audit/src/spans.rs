@@ -15,7 +15,10 @@
 //!   [`attenuo_core::fingerprint::MAX_FINGERPRINTS_PER_VALUE`] per result. A result whose
 //!   fingerprints would take the run past the cap evicts the oldest results' sets (smallest
 //!   `seq`) first, whole. An evicted result's label stays in the run's taint state, so eviction
-//!   can drop an argument match but never makes a run look untainted. A lookup returns at most
+//!   can drop an argument match but never makes a run look untainted. The check costs the same
+//!   in a run of any size: the SQLite store keeps each run's row count in `run_span_counts`
+//!   (schema version 10, written by each writer of `run_spans`), and both stores read the oldest
+//!   results only as far as the eviction goes (`evictions`). A lookup returns at most
 //!   [`MAX_SEQS_PER_PROBE`] results per fingerprint, lowest `seq` first, so one fingerprint
 //!   that many results share cannot make one call's lookup large; the server also bounds the
 //!   fingerprints it looks up per call (`MAX_ARG_PROBES` in `attenuo-server`, SR-91).
@@ -92,33 +95,72 @@ pub(crate) fn distinct_hashes(key: &SpanKey, spans: &[Fingerprint]) -> Vec<[u8; 
 }
 
 /// The `seq`s of the oldest results to drop so that `incoming` more fingerprints fit under
-/// [`MAX_SPANS_PER_RUN`], given each stored result's `(seq, count)` in ascending `seq`.
-pub(crate) fn evictions(stored: &[(u64, usize)], incoming: usize) -> Vec<u64> {
-    let mut total: usize = stored.iter().map(|(_, n)| n).sum();
+/// [`MAX_SPANS_PER_RUN`], given `total`, the fingerprints the run holds now, and each stored
+/// result's `(seq, count)` in ascending `seq`. `stored` is read only as far as the drop goes:
+/// a result that fits reads none of it, so callers pass it lazily (the SQLite store passes
+/// its query's rows, so a call reads only the rows it then deletes, and one more).
+pub(crate) fn evictions<E>(
+    mut total: usize,
+    stored: impl IntoIterator<Item = Result<(u64, usize), E>>,
+    incoming: usize,
+) -> Result<Vec<u64>, E> {
+    let mut stored = stored.into_iter();
     let mut out = Vec::new();
-    for (seq, n) in stored {
-        if total + incoming <= MAX_SPANS_PER_RUN {
-            break;
-        }
-        total -= n;
-        out.push(*seq);
+    while total.saturating_add(incoming) > MAX_SPANS_PER_RUN {
+        let Some(row) = stored.next() else { break };
+        let (seq, n) = row?;
+        total = total.saturating_sub(n);
+        out.push(seq);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn drop_from(stored: &[(u64, usize)], incoming: usize) -> Vec<u64> {
+        let total = stored.iter().map(|(_, n)| n).sum();
+        let rows = stored.iter().map(|&r| Ok::<_, ()>(r));
+        evictions(total, rows, incoming).unwrap()
+    }
+
     #[test]
     fn evicts_oldest_whole_results_until_it_fits() {
         let half = MAX_SPANS_PER_RUN / 2;
-        assert!(evictions(&[(1, half)], half).is_empty());
-        assert_eq!(evictions(&[(1, half), (2, half)], 1), vec![1]);
+        assert!(drop_from(&[(1, half)], half).is_empty());
+        assert_eq!(drop_from(&[(1, half), (2, half)], 1), vec![1]);
         assert_eq!(
-            evictions(&[(1, 10), (2, 10), (3, half + half - 20)], 15),
+            drop_from(&[(1, 10), (2, 10), (3, half + half - 20)], 15),
             vec![1, 2]
         );
-        assert!(evictions(&[], MAX_SPANS_PER_RUN).is_empty());
+        assert!(drop_from(&[], MAX_SPANS_PER_RUN).is_empty());
+        assert_eq!(drop_from(&[(1, 1)], MAX_SPANS_PER_RUN), vec![1]);
+    }
+
+    /// The stored results are read only while something must go: none for a result that
+    /// fits, and none past the last one dropped.
+    #[test]
+    fn reads_the_stored_results_only_as_far_as_it_drops() {
+        let read = std::cell::Cell::new(0);
+        let rows = |stored: Vec<(u64, usize)>| {
+            stored.into_iter().map(|r| {
+                read.set(read.get() + 1);
+                Ok::<_, ()>(r)
+            })
+        };
+        let full: Vec<(u64, usize)> = (1..=10_000).map(|s| (s, 2)).collect();
+        assert!(evictions(MAX_SPANS_PER_RUN - 2, rows(full.clone()), 2)
+            .unwrap()
+            .is_empty());
+        assert_eq!(read.get(), 0);
+        assert_eq!(
+            evictions(MAX_SPANS_PER_RUN, rows(full), 3).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(read.get(), 2);
+        // A row that cannot be read is the call's error, never a smaller drop.
+        let failing = [Ok((1, 5)), Err("unreadable")];
+        assert_eq!(evictions(MAX_SPANS_PER_RUN, failing, 6), Err("unreadable"));
     }
 }

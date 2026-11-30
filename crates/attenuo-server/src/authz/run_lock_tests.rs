@@ -162,6 +162,10 @@ impl RunState for Rendezvous {
     fn find_spans(&self, c: &LeaseId, f: &[Fingerprint]) -> Result<Vec<SpanHit>, AuditError> {
         self.inner.find_spans(c, f)
     }
+
+    fn span_count_mismatches(&self) -> Result<Vec<attenuo_audit::SpanCountMismatch>, AuditError> {
+        self.inner.span_count_mismatches()
+    }
 }
 
 impl ApprovalStore for Rendezvous {

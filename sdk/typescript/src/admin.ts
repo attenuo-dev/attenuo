@@ -142,10 +142,30 @@ export interface AuditPage {
 /** One parsed JSON Lines object of an audit export, tagged with `type`. */
 export type AuditExportLine = { type: string; [key: string]: unknown };
 
+/**
+ * A run whose recorded span count differs from the rows of its span index: `counted` rows,
+ * `recorded` in the count (0 when there is none), `recordedUnreadable` when the stored count is
+ * not a positive whole number.
+ */
+export interface SpanCountMismatch {
+  chainId: string;
+  counted: number;
+  recorded: number;
+  recordedUnreadable: boolean;
+}
+
+/**
+ * `GET /admin/audit/verify`. `ok` is the audit chain's verdict only. `spanCountsOk` is a
+ * separate verdict on the lease store: false when some run's span count differs from its span
+ * index, listed in `spanCountMismatches` (the server recounts them at its next start). A server
+ * from before span counts sends neither, and they read as true and empty.
+ */
 export interface VerifyReport {
   ok: boolean;
   entries: number;
   firstBadSeq: number | undefined;
+  spanCountsOk: boolean;
+  spanCountMismatches: SpanCountMismatch[];
 }
 
 export interface AuditCheckpoint {
@@ -764,6 +784,19 @@ function opt<T>(v: unknown): T | undefined {
   return v === null || v === undefined ? undefined : (v as T);
 }
 
+function spanCountMismatchesOf(v: unknown): SpanCountMismatch[] {
+  if (!Array.isArray(v)) return [];
+  const whole = (n: unknown): number => (typeof n === "number" && Number.isInteger(n) ? n : 0);
+  return v
+    .filter((m): m is Json => typeof m === "object" && m !== null && !Array.isArray(m))
+    .map((m) => ({
+      chainId: typeof m.chain_id === "string" ? m.chain_id : String(m.chain_id ?? ""),
+      counted: whole(m.counted),
+      recorded: whole(m.recorded),
+      recordedUnreadable: m.recorded_unreadable === true,
+    }));
+}
+
 function headOf(page: Json): number {
   const h = page.head;
   return typeof h === "number" && Number.isInteger(h) && h >= 0 ? h : 0;
@@ -1356,14 +1389,20 @@ export class AdminClient {
     return w.asObject(await w.jsonBody(res), "checkpoint") as AuditCheckpoint;
   }
 
-  /** Walk the whole hash chain. `ok` is false (not an exception) if it is broken. */
+  /**
+   * Walk the whole hash chain. `ok` is false (not an exception) if it is broken. `spanCountsOk`
+   * is false if a run's span count is wrong, which is not a chain failure.
+   */
   async auditVerify(): Promise<VerifyReport> {
     const res = await this.http.get("/admin/audit/verify");
     const b = w.asObject(await w.jsonBody(res), "verify");
+    const mismatches = spanCountMismatchesOf(b.span_count_mismatches);
     return {
       ok: b.ok === true,
       entries: Number(b.entries ?? 0),
       firstBadSeq: opt<number>(b.first_bad_seq),
+      spanCountsOk: b.span_counts_ok !== false && mismatches.length === 0,
+      spanCountMismatches: mismatches,
     };
   }
 

@@ -45,7 +45,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -122,6 +122,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       prune dropped before it delivered them, and whether it is configured \
                       (ADR-0036); empty until a sink is configured",
         apply: v9_audit_export_cursors,
+    },
+    Migration {
+        version: 10,
+        description: "`run_span_counts`: how many span-index rows each run holds, filled from \
+                      `run_spans` and written by each writer of it, so a tool result checks the \
+                      run's cap without reading the run's whole index; an update of a \
+                      `run_spans` row is refused",
+        apply: v10_run_span_counts,
     },
 ];
 
@@ -391,6 +399,54 @@ fn v9_audit_export_cursors(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(EXPORT_CURSOR_SCHEMA)?;
     Ok(())
 }
+
+/// Migration 10: `run_span_counts`, one row per run that has span-index rows, with how many
+/// ([`super::span_counts`]). `add_spans` read the run's whole index (up to `MAX_SPANS_PER_RUN`
+/// rows) on every tool result to learn the run's size, which made one busy run the server's
+/// ceiling. The table is filled from the rows the file holds; from then on each writer of
+/// `run_spans` writes the count in its own transaction. A trigger refuses an `UPDATE` of an
+/// index row (no code updates one; a changed `chain_id` would move a row between counts); it
+/// fires on `UPDATE` only, so inserts and deletes cost what they did. No other row changes.
+fn v10_run_span_counts(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(SPAN_COUNT_TABLE)?;
+    conn.execute_batch(SPAN_COUNT_TRIGGER)?;
+    Ok(())
+}
+
+/// Migration 10's objects created again on a current file that lost them (a table dropped by
+/// hand), inside the caller's transaction: the table filled from the index, and the trigger.
+/// The store does this at open ([`super::span_counts::repair_at_open`]).
+pub(super) fn restore_span_counts(
+    conn: &Connection,
+    table: bool,
+    trigger: bool,
+) -> Result<(), AuditError> {
+    if table {
+        conn.execute_batch(SPAN_COUNT_TABLE)?;
+    }
+    if trigger {
+        conn.execute_batch(SPAN_COUNT_TRIGGER)?;
+    }
+    Ok(())
+}
+
+/// The table of migration 10, filled from the index. The check refuses a count that is not a
+/// positive integer: the table is not `STRICT`, so `INTEGER` alone would keep `'abc'` or 99.5.
+const SPAN_COUNT_TABLE: &str = "
+CREATE TABLE run_span_counts (
+    chain_id TEXT    PRIMARY KEY,
+    spans    INTEGER NOT NULL CHECK (typeof(spans) = 'integer' AND spans > 0)
+) WITHOUT ROWID;
+INSERT INTO run_span_counts (chain_id, spans)
+    SELECT chain_id, COUNT(*) FROM run_spans GROUP BY chain_id;
+";
+
+/// The trigger of migration 10.
+const SPAN_COUNT_TRIGGER: &str = "
+CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans BEGIN
+    SELECT RAISE(ABORT, 'run_spans rows are never updated (run_span_counts counts them)');
+END;
+";
 
 /// Bring a file written before schema versions (`user_version` 0, tables present) to version 1,
 /// inside the caller's transaction. This is where the ad-hoc upgrades the stores used to run at

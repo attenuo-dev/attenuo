@@ -92,8 +92,8 @@ pub use sqlite::{
     PrunePlan, PruneStep, SinkProgress, StoredAnchor,
 };
 pub use sqlite::{
-    AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SqliteAudit,
-    SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD,
+    AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SpanCountMismatch,
+    SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence, CHECKPOINT_PRESYNC_LEAD,
     DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
     WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };

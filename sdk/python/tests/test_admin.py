@@ -37,6 +37,7 @@ from attenuo import (
     PruneResult,
     PruneShipped,
     RevokeResult,
+    SpanCountMismatch,
     StatedApproval,
     StatedBudget,
     StatedSession,
@@ -339,6 +340,60 @@ async def test_audit_verify(make: Any) -> None:
     )
     rep = await call(client, "audit_verify")
     assert not rep.ok and rep.first_bad_seq == 3
+    # A server from before span counts sends neither member: they read as true and empty.
+    assert rep.span_counts_ok and rep.span_count_mismatches == []
+
+
+async def test_audit_verify_span_counts(make: Any) -> None:
+    body = {
+        "entries": 5,
+        "ok": True,
+        "first_bad_seq": None,
+        "span_counts_ok": False,
+        "span_count_mismatches": [
+            {"chain_id": "run-a", "counted": 7, "recorded": 9},
+            {"chain_id": "run-b", "counted": 2, "recorded": 0, "recorded_unreadable": True},
+            "not an object",
+            {"chain_id": "run-c", "counted": "x", "recorded": None, "later": 1},
+        ],
+    }
+    client, _ = make(lambda r: httpx.Response(200, json=body))
+    rep = await call(client, "audit_verify")
+    # Two verdicts: the chain verifies, the span counts do not.
+    assert rep.ok and not rep.span_counts_ok
+    assert rep.span_count_mismatches == [
+        SpanCountMismatch("run-a", 7, 9),
+        SpanCountMismatch("run-b", 2, 0, recorded_unreadable=True),
+        SpanCountMismatch("run-c", 0, 0),
+    ]
+    client, _ = make(
+        lambda r: httpx.Response(
+            200,
+            json={
+                "entries": 5,
+                "ok": True,
+                "first_bad_seq": None,
+                "span_counts_ok": True,
+                "span_count_mismatches": [],
+            },
+        )
+    )
+    rep = await call(client, "audit_verify")
+    assert rep.ok and rep.span_counts_ok and rep.span_count_mismatches == []
+    # A list of runs with no flag still fails the span counts.
+    client, _ = make(
+        lambda r: httpx.Response(
+            200,
+            json={
+                "entries": 5,
+                "ok": True,
+                "first_bad_seq": None,
+                "span_count_mismatches": [{"chain_id": "r", "counted": 1, "recorded": 2}],
+            },
+        )
+    )
+    rep = await call(client, "audit_verify")
+    assert rep.ok and not rep.span_counts_ok
 
 
 async def test_policy_reload(make: Any) -> None:

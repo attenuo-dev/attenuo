@@ -871,7 +871,7 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
         log.with_connection(|c| {
             Ok(c.execute_batch(
                 "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+                 DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
                  ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
             )?)
         })
@@ -888,7 +888,7 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
     log.with_connection(|c| {
         c.execute_batch(
             "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
-             DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; \
+             DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
              ALTER TABLE lease_subjects DROP COLUMN issuer; \
              UPDATE audit SET record_json = '{not json' WHERE seq = 2; \
              PRAGMA user_version = 0;",
@@ -2511,4 +2511,63 @@ fn a_backup_removes_stale_partial_files() {
     assert_eq!(got, want);
     assert!(stale.iter().all(|p| !p.exists()));
     assert!(kept.iter().all(|p| p.exists()));
+}
+
+/// The plans of the statements `add_spans` prepares, explained from the same constants: the
+/// run's count by its primary key, the probe and the recount from the `(chain_id, seq)` index,
+/// the oldest results in `seq` order from that index with no sort or temporary table (so the
+/// rows come one result at a time and the read stops where the eviction does), and the writes
+/// by key.
+#[test]
+fn add_spans_reads_and_writes_by_key_and_index() {
+    use super::span_counts::{
+        DELETE_COUNT, DELETE_RESULT, HAS_ROWS, INSERT_SPAN, OLDEST_RESULTS, READ_COUNT, RECOUNT,
+        WRITE_COUNT,
+    };
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        store
+            .with_connection(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = stmt
+                    .query_map(params, |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    };
+    let run: &dyn rusqlite::ToSql = &"run";
+    let seq: &dyn rusqlite::ToSql = &1_i64;
+    let hash: &dyn rusqlite::ToSql = &vec![0_u8; 32];
+    assert_eq!(
+        plan(READ_COUNT, &[run]),
+        ["SEARCH run_span_counts USING PRIMARY KEY (chain_id=?)"]
+    );
+    assert_eq!(
+        plan(HAS_ROWS, &[run]),
+        [
+            "SCAN CONSTANT ROW",
+            "SCALAR SUBQUERY 1",
+            "SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"
+        ]
+    );
+    assert_eq!(
+        plan(RECOUNT, &[run]),
+        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"]
+    );
+    assert_eq!(
+        plan(OLDEST_RESULTS, &[run]),
+        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"]
+    );
+    assert_eq!(
+        plan(DELETE_RESULT, &[run, seq]),
+        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=? AND seq=?)"]
+    );
+    assert_eq!(
+        plan(DELETE_COUNT, &[run]),
+        ["SEARCH run_span_counts USING PRIMARY KEY (chain_id=?)"]
+    );
+    // An insert has no plan rows; it must at least prepare against the schema.
+    assert!(plan(INSERT_SPAN, &[run, hash, seq]).is_empty());
+    assert!(plan(WRITE_COUNT, &[run, seq]).is_empty());
 }

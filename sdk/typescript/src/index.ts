@@ -114,6 +114,7 @@ export type {
   RevokeBySelectorOptions,
   RevokeResult,
   SelectorRevocation,
+  SpanCountMismatch,
   StatedApproval,
   StatedBudget,
   StatedSession,
