@@ -142,6 +142,7 @@ macro_rules! with_cases {
             limits_windows_outlive_a_revocation => cases::windows::revoking_a_run_does_not_reset_the_window, [];
             limits_console_hop_limits_and_summaries => cases::limits::hop_limits_and_counter_summaries_for_the_console, [];
             limits_a_deferred_sync_charges_as_charge_does => cases::limits::a_deferred_sync_charges_as_charge_does, [];
+            limits_the_sink_names_the_file_its_store_does => cases::limits::the_sink_names_the_file_its_store_does, [];
             // Item 7. Replay markers.
             replay_first_use_then_refused_until_expiry => cases::replay::first_use_then_refused_until_expiry, [];
             replay_duplicates_and_all_or_none => cases::replay::duplicates_and_all_or_none, [];

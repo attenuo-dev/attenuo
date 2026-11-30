@@ -422,6 +422,23 @@ pub fn hop_limits_and_counter_summaries_for_the_console(f: &dyn Factory) {
     }
 }
 
+/// The audit sink's `sync_file` names the database file it appends to, and the lease store of
+/// the same database names the same one: the pipeline leaves a `sum` charge's sync to the
+/// decision's append only when the two match. A sink with no file names none. A named file is
+/// the canonical path of a file that exists.
+pub fn the_sink_names_the_file_its_store_does(f: &dyn Factory) {
+    let db = f.open();
+    let sink = db.log.sync_file();
+    assert_eq!(sink, db.leases.sync_file(), "{}", f.name());
+    if let Some(path) = sink {
+        assert!(path.is_file(), "{}: {}", f.name(), path.display());
+        assert_eq!(path, path.canonicalize().unwrap(), "{}", f.name());
+    }
+    // An append does not change the answer.
+    db.log.append(crate::common::record(0)).unwrap();
+    assert_eq!(db.log.sync_file(), sink, "{}", f.name());
+}
+
 /// `charge_sync_deferred` charges as `charge` does; it may leave the sync to the caller only
 /// on a store that names the file whose sync covers it (`sync_file`).
 pub fn a_deferred_sync_charges_as_charge_does(f: &dyn Factory) {

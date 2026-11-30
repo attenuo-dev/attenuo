@@ -12,6 +12,8 @@
 //! unreachable database a failure instead of a skip with a hint, so that CI cannot pass
 //! with the Postgres cases quietly not run.
 
+use std::ffi::OsStr;
+
 use crate::factory::Factory;
 use crate::{run, CASES};
 
@@ -77,20 +79,20 @@ fn decide(availability: Availability, required: bool) -> Plan {
 }
 
 /// Whether the Postgres cases are required: [`REQUIRE_ENV`] unset or empty means no, `1`
-/// means yes, and anything else (`true`, `yes`, `0`) is refused, so that a value meant to
-/// require them can never be read as not required.
-fn required_from(value: Option<&str>) -> Result<bool, String> {
-    match value {
-        None | Some("") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!(
+/// means yes, and anything else (`true`, `yes`, `0`, or a value that is not UTF-8) is refused,
+/// so that a value meant to require them can never be read as not required.
+fn required_from(value: Option<&OsStr>) -> Result<bool, String> {
+    match value.map(|v| (v, v.to_str())) {
+        None | Some((_, Some(""))) => Ok(false),
+        Some((_, Some("1"))) => Ok(true),
+        Some((other, _)) => Err(format!(
             "{REQUIRE_ENV}={other:?}: set it to 1 to require the Postgres cases, or leave it unset"
         )),
     }
 }
 
 fn required() -> bool {
-    let value = std::env::var(REQUIRE_ENV).ok();
+    let value = std::env::var_os(REQUIRE_ENV);
     required_from(value.as_deref()).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -157,14 +159,22 @@ fn not_built_plus_required_must_fail_once_a_factory_exists() {
     );
 }
 
-/// Only `1` requires the Postgres cases; unset or empty does not; any other value is refused.
+/// Only `1` requires the Postgres cases; unset or empty does not; any other value, UTF-8 or
+/// not, is refused.
 #[test]
 fn require_env_accepts_only_1() {
     assert_eq!(required_from(None), Ok(false));
-    assert_eq!(required_from(Some("")), Ok(false));
-    assert_eq!(required_from(Some("1")), Ok(true));
+    assert_eq!(required_from(Some(OsStr::new(""))), Ok(false));
+    assert_eq!(required_from(Some(OsStr::new("1"))), Ok(true));
     for v in ["true", "yes", "0", " 1", "TRUE"] {
-        let err = required_from(Some(v)).unwrap_err();
+        let err = required_from(Some(OsStr::new(v))).unwrap_err();
+        assert!(err.contains(REQUIRE_ENV), "{err}");
+    }
+    // A value that is not UTF-8 is refused too, never read as unset.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let err = required_from(Some(OsStr::from_bytes(b"1\xff"))).unwrap_err();
         assert!(err.contains(REQUIRE_ENV), "{err}");
     }
 }

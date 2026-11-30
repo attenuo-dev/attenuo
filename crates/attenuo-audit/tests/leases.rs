@@ -234,8 +234,32 @@ fn max_nodes_truncates_breadth_first_but_would_revoke_counts_everything() {
 
 /// A parent cycle cannot come from the issuer, but a store edited by hand could hold one.
 /// Neither the descendant query nor the ancestor walk may loop on it.
+/// Runs `f` on its own thread and fails if it has not finished within a minute, so a test of
+/// a loop that must end fails instead of hanging the run.
+fn within_a_minute(f: impl FnOnce() + Send + 'static) {
+    let (done, on_done) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    match on_done.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(()) => worker.join().unwrap(),
+        // The sender dropped without sending: `f` panicked. Pass its panic on.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("did not finish in a minute"),
+    }
+}
+
 #[test]
 fn a_parent_cycle_terminates() {
+    within_a_minute(a_parent_cycle_terminates_body);
+}
+
+fn a_parent_cycle_terminates_body() {
     let both = Both::new();
     let exp = t0() + Duration::hours(1);
     for (_, s) in both.each() {
@@ -273,6 +297,10 @@ fn a_parent_cycle_terminates() {
 /// (bypassing `register`) is covered too.
 #[test]
 fn sqlite_subtree_survives_a_cycle_written_with_sql() {
+    within_a_minute(sqlite_subtree_survives_a_cycle_written_with_sql_body);
+}
+
+fn sqlite_subtree_survives_a_cycle_written_with_sql_body() {
     let store = SqliteLeaseStore::open_in_memory().unwrap();
     store
         .with_connection(|c| {
@@ -1134,4 +1162,60 @@ fn writes_during_a_wide_runs_walk_keep_it_whole() {
         assert_eq!(pruned, 112, "{name}: the late child went with the run");
         assert!(known(s, &strs(&all)).is_empty(), "{name}");
     }
+}
+
+/// The SQLite register reads the ancestors and inserts the lease in one `BEGIN IMMEDIATE`
+/// transaction. Another handle holds the write lock and revokes the parent; the register
+/// waits for that lock and must then see the revocation: refused, and no child row. With the
+/// read before the transaction, or in a deferred one, the register reads the old parent and
+/// either inserts the child or fails with a busy error.
+#[test]
+fn sqlite_register_waits_for_a_revocation_in_flight_and_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leases.sqlite");
+    let store = std::sync::Arc::new(SqliteLeaseStore::open(&path).unwrap());
+    let exp = t0() + Duration::hours(1);
+    store.register(&id("parent"), None, exp).unwrap();
+
+    let mut raw = rusqlite::Connection::open(&path).unwrap();
+    let tx = raw
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE leases SET revoked_at = '2026-10-23T00:00:00Z', revoke_reason = 'race' \
+         WHERE id = 'parent'",
+        [],
+    )
+    .unwrap();
+
+    let (started, on_start) = std::sync::mpsc::channel();
+    store.before_next_register(move || started.send(()).unwrap());
+    let registering = std::sync::Arc::clone(&store);
+    let child =
+        std::thread::spawn(move || registering.register(&id("child"), Some(&id("parent")), exp));
+    on_start
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("register started");
+    // Give the register time to reach the write lock and wait on it (its busy timeout is
+    // seconds, far longer than this).
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if child.is_finished() {
+        panic!(
+            "the register did not wait for the write lock: {:?}",
+            child.join().unwrap()
+        );
+    }
+    tx.commit().unwrap();
+
+    let answer = child.join().unwrap();
+    assert!(
+        matches!(&answer, Err(AuditError::LeaseRevoked(p)) if p == "parent"),
+        "{answer:?}"
+    );
+    let rows: i64 = raw
+        .query_row("SELECT count(*) FROM leases WHERE id = 'child'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "no child row");
 }

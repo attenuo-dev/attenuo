@@ -5,8 +5,11 @@
 //! fails here, and so does an [`OWED`] entry a case now calls.
 //!
 //! What it cannot see: whether a call asserts anything about the answer, and which receiver
-//! a call has (a method named `get` is matched by any `.get(`, `LeaseTree::get` included). It is a tripwire for
-//! a method nobody calls, not a proof that every method is tested well.
+//! a call has. Two trait methods share a name with another: `get` (matched by any `.get(`,
+//! `LeaseTree::get` included) and `sync_file` (on both `AuditSink` and `RunLimits`, so a
+//! call on either counts for both; a case calls each). It is a tripwire for a method nobody
+//! calls, not a proof that every method is tested well. Lines that are `//` comments are
+//! not read, so a method named only in a comment does not count.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -57,14 +60,23 @@ fn methods(source: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every `.name(` in the case files.
+/// Every `.name(` in the case files, outside `//` comment lines.
 fn called() -> BTreeSet<String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/cases");
     let mut out = BTreeSet::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        for (i, _) in text.match_indices('.') {
-            let rest = &text[i + 1..];
+        out.extend(called_in(&text));
+    }
+    out
+}
+
+/// Every `.name(` in `text`, skipping lines that are `//` comments (doc comments included).
+fn called_in(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        for (i, _) in line.match_indices('.') {
+            let rest = &line[i + 1..];
             let ident: String = rest
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -75,6 +87,12 @@ fn called() -> BTreeSet<String> {
         }
     }
     out
+}
+
+#[test]
+fn a_call_in_a_comment_line_does_not_count() {
+    let text = "// store.in_line_comment(x)\n    /// doc.in_doc_comment()\n    s.real(1);\n";
+    assert_eq!(called_in(text), BTreeSet::from(["real".to_string()]));
 }
 
 #[test]
