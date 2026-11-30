@@ -33,6 +33,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::connection::{file_of, WriteGate};
+use super::export_cursor::EXPORT_CURSOR_SCHEMA;
 use super::outbox::OUTBOX_SCHEMA;
 use super::replay::REPLAY_SCHEMA;
 use super::schema::{
@@ -44,7 +45,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(super) struct Migration {
@@ -113,6 +114,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       PEP's unsigned chain cannot open an unbound twin of a bound hop's \
                       approval (ADR-0033); no row for a lease issued before",
         apply: v8_lease_cnf,
+    },
+    Migration {
+        version: 9,
+        description: "`audit_export_cursors`: one row per `[[audit.export]]` sink, how far it \
+                      has delivered the log (seq and hash), the batch in flight, the records a \
+                      prune dropped before it delivered them, and whether it is configured \
+                      (ADR-0036); empty until a sink is configured",
+        apply: v9_audit_export_cursors,
     },
 ];
 
@@ -373,6 +382,13 @@ fn v8_lease_cnf(conn: &Connection) -> Result<(), AuditError> {
              CHECK ((member IS NULL) = (thumbprint IS NULL))
          );",
     )?;
+    Ok(())
+}
+
+/// Migration 9: `audit_export_cursors` ([`super::export_cursor`]), keyed by sink name. It
+/// starts empty: a sink gets its row at the first start that configures it. No row changes.
+fn v9_audit_export_cursors(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(EXPORT_CURSOR_SCHEMA)?;
     Ok(())
 }
 

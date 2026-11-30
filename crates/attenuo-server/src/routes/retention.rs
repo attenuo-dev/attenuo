@@ -238,6 +238,15 @@ pub async fn prune(
                     )
                 },
             );
+            if matches!(
+                &done,
+                Err(AuditError::PruneRefused {
+                    guard: PruneGuard::ExportBehind,
+                    ..
+                })
+            ) {
+                crate::audit_export::note_prune_held(s);
+            }
             // Below the boundary: answer with it, as every other 410 `audit_pruned` does.
             Ok::<_, AuditError>(match done {
                 Err(AuditError::PruneRefused {

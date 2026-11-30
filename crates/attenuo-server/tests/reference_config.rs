@@ -117,6 +117,33 @@ interval_seconds = 3600
 archive_dir = "/var/lib/attenuo/audit-archive"
 max_entries_per_run = 1000000
 
+[[audit.export]]
+name = "siem"
+format = "splunk_hec"
+url = "https://hec.example:8088/services/collector/event"
+token_env = "HEC_TOKEN"
+token_path = "hec-token"
+hmac_secret_env = "HMAC"
+hmac_secret_path = "hmac"
+ca_pem_path = "siem-ca.pem"
+client_cert_pem_path = "client.crt"
+client_key_pem_path = "client.key"
+kinds = ["decision"]
+omit_arguments = true
+start = "now"
+max_lag_records = 1000
+max_batch_records = 500
+max_batch_bytes = 524288
+poll_interval_ms = 1000
+timeout_seconds = 10
+initial_backoff_ms = 500
+max_backoff_seconds = 60
+degraded_lag_seconds = 300
+splunk_index = "security"
+splunk_source = "attenuo"
+splunk_sourcetype = "attenuo:audit"
+splunk_host = "attenuo-1"
+
 [admin]
 token = "t"
 listen = "127.0.0.1:9102"

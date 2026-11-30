@@ -68,8 +68,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use attenuo_audit::{
-    Anchor, AuditError, AuditSink, Checkpoint, PlanBound, PruneExpect, PruneLimits, PrunePlan,
-    VerifyOptions, PRUNE_TOOL,
+    Anchor, AuditError, AuditSink, Checkpoint, PlanBound, PruneExpect, PruneGuard, PruneLimits,
+    PrunePlan, VerifyOptions, PRUNE_TOOL,
 };
 use attenuo_core::Decision;
 use futures_util::FutureExt;
@@ -512,6 +512,9 @@ async fn prepare(
         .map_err(failed)?;
     if plan.through.is_none() {
         let reason = plan.guards.limited_by.unwrap_or(RUN_NOTHING_TO_PRUNE);
+        if reason == PruneGuard::ExportBehind.code() {
+            state.blocking(crate::audit_export::note_prune_held).await;
+        }
         return Err(run(OUTCOME_SKIPPED, reason, None, None));
     }
     let mut plan = capped(
@@ -738,6 +741,9 @@ async fn attempt(state: &Arc<AppState>, started: OffsetDateTime) -> AutoPruneRun
                     Some(format!("another prune committed first: {detail}")),
                 ),
                 AuditError::PruneRefused { guard, detail } => {
+                    if guard == PruneGuard::ExportBehind {
+                        state.blocking(crate::audit_export::note_prune_held).await;
+                    }
                     run(OUTCOME_SKIPPED, guard.code(), Some(detail))
                 }
                 e => run(OUTCOME_FAILED, RUN_ERROR, Some(e.to_string())),

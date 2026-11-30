@@ -208,6 +208,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("dpop_with_certificate_binding", &[r(400, "invalid_request"), r(401, "invalid_token")], &[j(UNAUTHORIZED, 401)], "A DPoP proof (or the `DPoP` scheme) came with a token that is bound to a TLS client certificate, or with a `POST /token` request whose new token is bound to one: a token has one binding."),
     e("duplicate_actor", BAD_REQUEST, NO_RPC, "The `actor` is already in the chain."),
     e("expired", CREDENTIAL, NO_RPC, "The credential has expired."),
+    e("export_behind", &[r(409, "export_behind")], NO_RPC, "An `[[audit.export]]` sink has not delivered the records through the requested boundary, and its `max_lag_records` does not let the prune drop them."),
     e("ext_authz_ambiguous_body", NONE, &[j(INVALID_REQUEST, 400)], "A gateway forwarded a body with a duplicate member, two member names that differ only in case, or a number not written as it is read (`/ext-authz/v1/mcp/{server}`)."),
     e("ext_authz_batch_unsupported", NONE, &[j(INVALID_REQUEST, 400)], "A gateway forwarded a JSON-RPC batch, which `/ext-authz/v1/mcp/{server}` does not decide."),
     e("ext_authz_body_incomplete", NONE, &[j(INVALID_REQUEST, 403)], "A gateway did not send the whole body (`x-envoy-auth-partial-body` is not `false`)."),

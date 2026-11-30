@@ -75,6 +75,8 @@ pub use shipped::{
     ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+#[cfg(any(test, feature = "testing"))]
+pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{
     backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
     CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, AFTER_VACUUM_STEPS,
@@ -93,6 +95,7 @@ pub use sqlite::{
     DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION,
     WAL_CHECKPOINT_COMMITS, WAL_WRITER_BACKSTOP_FRAMES,
 };
+pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use sqlite::{WalRound, WalTimings};

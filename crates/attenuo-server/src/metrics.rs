@@ -243,6 +243,8 @@ pub struct Metrics {
     approval_notify: NotifyCounters,
     /// `[leases.notify]`: the same, for `lease.revoked` notices.
     lease_notify: NotifyCounters,
+    /// `[[audit.export]]`: one set of series per sink, by name, in configuration order.
+    audit_export: Mutex<Vec<(String, Arc<ExportCounters>)>>,
     /// Time to decide one tool call.
     authorize: Histogram,
     /// Time for one audit append, lock wait and commit included.
@@ -385,6 +387,7 @@ impl Default for Metrics {
             audit_sink_oldest_unix: AtomicU64::default(),
             approval_notify: NotifyCounters::default(),
             lease_notify: NotifyCounters::default(),
+            audit_export: Mutex::new(Vec::new()),
             authorize: Histogram::new(&BUCKETS),
             audit_append: Histogram::new(&BUCKETS),
             stages: std::array::from_fn(|_| Histogram::new(&STAGE_BUCKETS)),
@@ -906,6 +909,92 @@ impl Metrics {
         &self.lease_notify
     }
 
+    /// The series of `[[audit.export]]` sink `name`, registered on first use. Sink names are
+    /// operator configuration (at most 16, letters, digits, `-` and `_`), so the `sink` label
+    /// has a fixed set of values.
+    pub fn audit_export_sink(&self, name: &str) -> Arc<ExportCounters> {
+        let mut sinks = self
+            .audit_export
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, c)) = sinks.iter().find(|(n, _)| n == name) {
+            return c.clone();
+        }
+        let c = Arc::new(ExportCounters::default());
+        sinks.push((name.to_owned(), c.clone()));
+        c
+    }
+
+    fn render_audit_export(&self, out: &mut String) {
+        type Pick = fn(&ExportCounters) -> &AtomicU64;
+        let series: [(&str, &str, &str, Pick); 7] = [
+            (
+                "audit_export_records_delivered_total",
+                "counter",
+                "Audit records an [[audit.export]] sink delivered (accepted by the receiver), \
+                 since the server started.",
+                |c| &c.delivered,
+            ),
+            (
+                "audit_export_failures_total",
+                "counter",
+                "Batch deliveries by an [[audit.export]] sink that failed and will be retried.",
+                |c| &c.failures,
+            ),
+            (
+                "audit_export_dropped_records_total",
+                "counter",
+                "Audit records a prune deleted before an [[audit.export]] sink delivered them \
+                 (max_lag_records), in all, as recorded in the database.",
+                |c| &c.dropped,
+            ),
+            (
+                "audit_export_lag_records",
+                "gauge",
+                "Records in the audit log after the last one an [[audit.export]] sink has \
+                 delivered.",
+                |c| &c.lag_records,
+            ),
+            (
+                "audit_export_lag_seconds",
+                "gauge",
+                "Age in seconds of the oldest audit record an [[audit.export]] sink has not \
+                 delivered; 0 when it has delivered every record.",
+                |c| &c.lag_seconds,
+            ),
+            (
+                "audit_export_delivered_seq",
+                "gauge",
+                "The seq of the last audit record an [[audit.export]] sink has delivered (its \
+                 cursor).",
+                |c| &c.delivered_seq,
+            ),
+            (
+                "audit_export_prune_holds_total",
+                "counter",
+                "Prunes of the audit log, manual or automatic, refused or skipped because an \
+                 [[audit.export]] sink had not delivered the records (export_behind).",
+                |c| &c.prune_holds,
+            ),
+        ];
+        let sinks = self
+            .audit_export
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        for (name, kind, help, pick) in series {
+            header_lines(out, name, help, kind);
+            for (sink, c) in &sinks {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_{name}{{sink=\"{}\"}} {}",
+                    escape(sink),
+                    pick(c).load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
     /// Prometheus text exposition format (version 0.0.4).
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -1118,6 +1207,7 @@ impl Metrics {
             "Unix time the oldest undelivered checkpoint was queued; 0 when none.",
             &self.audit_sink_oldest_unix,
         );
+        self.render_audit_export(&mut out);
         self.approval_notify.render(
             &mut out,
             "approval_notify",
@@ -1586,6 +1676,25 @@ fn unix_secs(t: std::time::SystemTime) -> u64 {
 fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# HELP {PREFIX}_{name} {help}");
     let _ = writeln!(out, "# TYPE {PREFIX}_{name} {kind}");
+}
+
+/// The series of one `[[audit.export]]` sink ([`Metrics::audit_export_sink`]).
+#[derive(Debug, Default)]
+pub struct ExportCounters {
+    /// Records delivered since start.
+    pub delivered: AtomicU64,
+    /// Failed delivery attempts since start.
+    pub failures: AtomicU64,
+    /// Records dropped in all (from the cursor row).
+    pub dropped: AtomicU64,
+    /// Records after the cursor.
+    pub lag_records: AtomicU64,
+    /// Age of the oldest record not delivered.
+    pub lag_seconds: AtomicU64,
+    /// The cursor.
+    pub delivered_seq: AtomicU64,
+    /// Prunes refused or skipped because the sink had not delivered the records.
+    pub prune_holds: AtomicU64,
 }
 
 /// The `kind` label values of `run_state_pruned_total`, in [`Metrics::run_state_pruned`]'s
