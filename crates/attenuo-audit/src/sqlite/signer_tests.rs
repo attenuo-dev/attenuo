@@ -853,8 +853,10 @@ fn is_corrupt_at(r: &Result<(), AuditError>, seq: u64) -> bool {
 }
 
 /// How far past `every` the unsigned tail may go with a healthy signer under load: the
-/// appends that commit while the signer waits for the connection once, a few batches.
-const HEALTHY_TAIL_SLACK: u64 = 32;
+/// appends that commit while one signature is made, with no lock held. Measured at 10 to 21
+/// alone and up to 33 with the rest of the suite running beside it on four cores; without the
+/// priority the tail reaches the bound, `every + 63`.
+const HEALTHY_TAIL_SLACK: u64 = 48;
 
 /// Review M2: with a healthy signer, eight threads appending as fast as they can do not
 /// starve the signer of the connection: appends yield to it, so the unsigned tail stays near
