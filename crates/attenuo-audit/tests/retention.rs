@@ -2099,6 +2099,41 @@ fn the_prefix_verify_sees_the_prefix_only() {
     assert_eq!(r.pruned_through, None);
 }
 
+/// A prune that commits while `write_export` is writing: the export is refused, and nothing
+/// past the header is written, instead of an export that starts after the pruned rows
+/// without the anchor in its header.
+#[test]
+fn an_export_refuses_a_prune_that_commits_while_it_is_written() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let log = file_log(&path, &issuer, 10);
+    for i in 0..45 {
+        log.append(record(i)).unwrap();
+    }
+    // A second handle on the same file, as another server process would be.
+    let other = file_log(&path, &issuer, 10);
+    log.on_next_export_page(move || {
+        prune(&other, 20, None).unwrap();
+    });
+    let mut out = Vec::new();
+    let err = log
+        .write_export(1, 45, "2026-01-01T00:00:00Z".to_string(), &mut out)
+        .unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Export(m) if m.contains("pruned while the export was written")),
+        "{err}"
+    );
+    assert_eq!(
+        log.pruned_through().unwrap(),
+        Some(20),
+        "the prune committed"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1, "only the header: {text}");
+    assert!(!text.contains("\"seq\":21"), "{text}");
+}
+
 /// `write_export` writes what the server's export route writes (a header, the entries, the
 /// checkpoints of the range), the same bytes for the same `exported_at`, and with the anchor
 /// in the header after a prune. `verify_export_file` reads such a file in two passes and

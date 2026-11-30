@@ -121,17 +121,6 @@ impl NoticeOutbox for SqliteLeaseStore {
         Ok((added == 1).then(|| conn.last_insert_rowid()))
     }
 
-    fn outbox_open(&self, limit: usize) -> Result<Vec<OutboxNotice>, AuditError> {
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
-             WHERE {OPEN} ORDER BY id LIMIT ?1"
-        ))?;
-        let rows = stmt.query_map([limit], outbox_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
     fn outbox_open_between_of(
         &self,
         prefix: &str,
@@ -150,10 +139,6 @@ impl NoticeOutbox for SqliteLeaseStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
-        self.outbox_last_open_id_of(ALL_KINDS)
-    }
-
     fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
         let conn = self.conn.lock()?;
         Ok(conn.query_row(
@@ -164,10 +149,6 @@ impl NoticeOutbox for SqliteLeaseStore {
             [prefix],
             |r| r.get(0),
         )?)
-    }
-
-    fn outbox_open_count(&self) -> Result<u64, AuditError> {
-        self.outbox_open_count_of(ALL_KINDS)
     }
 
     fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
@@ -239,6 +220,45 @@ impl NoticeOutbox for SqliteLeaseStore {
 }
 
 impl SqliteLeaseStore {
+    /// The open notices, oldest first, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    pub fn outbox_open(&self, limit: usize) -> Result<Vec<OutboxNotice>, AuditError> {
+        let conn = self.conn.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+             WHERE {OPEN} ORDER BY id LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], outbox_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The row id of the newest open notice, or `None` when none is open. An open row is
+    /// never pruned, and SQLite gives a new row an id above every id in the table, so a
+    /// notice stored after this was read has a higher id.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
+        self.outbox_last_open_id_of(ALL_KINDS)
+    }
+
+    /// How many notices are open.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
+    /// [`AuditError::Sqlite`] when the query fails.
+    pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
+        self.outbox_open_count_of(ALL_KINDS)
+    }
+
     /// The open notices with a row id in `(after, through]`, oldest first, at most `limit`.
     /// The notifier reads the rows left open by the last process in batches of this, so that
     /// none is dropped for lack of room in its queue, and never past the last row that was

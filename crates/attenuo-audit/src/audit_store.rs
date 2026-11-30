@@ -54,23 +54,6 @@ pub trait AuditLog: AuditSink {
     /// As [`AuditSink::append_synced`].
     fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError>;
 
-    /// Number of retained entries (all of them for a log never pruned).
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the count query fails.
-    fn len(&self) -> Result<u64, AuditError>;
-
-    /// Whether the log has no entries.
-    ///
-    /// # Errors
-    ///
-    /// As [`len`](Self::len).
-    fn is_empty(&self) -> Result<bool, AuditError> {
-        Ok(self.len()? == 0)
-    }
-
     /// Sign the checkpoints and anchors made from now on with `signer` instead of the one
     /// given to [`SqliteAudit::with_checkpointing`] (a key rotation). What is already signed
     /// is kept as it is: each checkpoint and anchor names its own `kid`, so the old ones verify
@@ -152,8 +135,10 @@ pub trait AuditLog: AuditSink {
 
     /// Walk the chain and verify every stored checkpoint against `keys`.
     ///
-    /// The walk covers the log as it was when the call began (see "Reads" on [`SqliteAudit`]):
-    /// appends made meanwhile are neither walked nor waited for, and are not held up.
+    /// The walk must cover the log as it was when the call began, one consistent view:
+    /// appends made meanwhile are neither walked nor waited for, and are not held up. The
+    /// SQLite store reads in one read transaction on its reader connection (see "Reads" on
+    /// [`SqliteAudit`]).
     ///
     /// # Errors
     ///
@@ -182,18 +167,19 @@ pub trait AuditLog: AuditSink {
     /// Fewer than `limit` entries means the whole window was read. A full page stops at its
     /// last entry, so the next page in the same direction starts just past that entry's seq.
     ///
-    /// The SQL narrows rows by the `seq` range (the primary key) and by the denormalized
-    /// columns, compared with `=`, never as patterns. `agent` and `lease` live in JSON array
-    /// columns and are found with a `LIKE` on the element as a quoted JSON string, with its
-    /// `%`, `_` and `\` escaped, so `l1` does not match `l10`. The time window is compared
-    /// with `julianday` and a one-second margin. Both are only a first cut: every row the SQL
-    /// returns is decoded (and cross-checked against `record_json`) and must also pass
-    /// [`EntryFilter::matches`].
+    /// A store may narrow the rows first by whatever it indexes, but only as a first cut:
+    /// every entry it returns must be decoded, checked against the record it stored, and
+    /// pass [`EntryFilter::matches`]. A long scan must hold up neither appends nor other reads
+    /// for long. The cost grows with the window, not the page: callers bound the window.
     ///
-    /// Rows are read on the reader connection (see "Reads" on [`SqliteAudit`]) in batches of
-    /// `limit`, and its lock is released between batches, so a long scan holds up neither
-    /// appends nor other reads for long. The cost grows with the window, not the page:
-    /// callers bound the window.
+    /// The SQLite store narrows rows by the `seq` range (the primary key) and by the
+    /// denormalized columns, compared with `=`, never as patterns. `agent` and `lease` live in
+    /// JSON array columns and are found with a `LIKE` on the element as a quoted JSON string,
+    /// with its `%`, `_` and `\` escaped, so `l1` does not match `l10`. The time window is
+    /// compared with `julianday` and a one-second margin. Every row the SQL returns is
+    /// cross-checked against `record_json`. Rows are read on the reader connection (see
+    /// "Reads" on [`SqliteAudit`]) in batches of `limit`, and its lock is released between
+    /// batches.
     ///
     /// # Errors
     ///
@@ -349,7 +335,8 @@ pub trait AuditRetention: Send + Sync {
     /// Prune the log through `through`, as [`SqliteAudit::prune_through`] does, refusing with
     /// [`PruneGuard::ArchiveMismatch`] unless the archive `expect` describes is the prefix the
     /// prune removes: `expect.from` is the first retained seq and `expect.through_hash` the
-    /// entry hash at `through`, both checked inside the transaction. A repeat of a request that
+    /// entry hash at `through`, both checked atomically with the prune (the SQLite store checks
+    /// them inside the prune's transaction). A repeat of a request that
     /// succeeded compares them with the stored anchor (`previous_through_seq + 1`, or 1, and
     /// `through_hash`). `record` builds the prune record from the prune's arguments; it is
     /// called at most once.
@@ -372,8 +359,8 @@ pub trait AuditRetention: Send + Sync {
     /// [`AuditLog::verify_chain_signed`] does for the whole log but stopping at `through`:
     /// from the newest anchor (or genesis) the chain, every stored checkpoint up to there, and
     /// the anchors. When the newest anchor's prune record lies above `through`, the walk goes
-    /// on to it, so that the anchor is checked whole. Reads only, on the reader, so appends are
-    /// not held up.
+    /// on to it, so that the anchor is checked whole. Reads only, and must not hold up appends
+    /// (the SQLite store reads on its reader connection).
     ///
     /// The prefix is safe to prune when the report is `ok`, its `last_signed_seq` is at least
     /// `through` (a checkpoint at or past it verified) and its `pruned_through` is the log's
@@ -411,10 +398,11 @@ pub trait AuditRetention: Send + Sync {
     ) -> Result<u64, AuditError>;
 
     /// One batch of the deletes of the prune that is `deleting`, if any: at most
-    /// `batch_rows` entries at or below its boundary, in one short transaction under the
+    /// `batch_rows` entries at or below its boundary. Each batch must be atomic and short, so
+    /// that appends wait little; the SQLite store runs it as one transaction under the file's
     /// write gate. The batch that finds no more rows also deletes the checkpoints below the
     /// boundary (the one at it stays) and sets the anchor `done`. Safe to call at any time
-    /// and after a restart: the state is in the file.
+    /// and after a restart: the state of the prune is kept in the store.
     ///
     /// # Errors
     ///
@@ -433,8 +421,8 @@ pub trait AuditRetention: Send + Sync {
 pub trait AuditExportCursors: Send + Sync {
     /// Register the configured sinks: create a row for each new one (at the first retained
     /// record, or after the head, as its `start` says), set each one's `max_lag_records` and
-    /// mark it active, and mark every other row inactive. One transaction under the write
-    /// gate. Returns every row, oldest name first.
+    /// mark it active, and mark every other row inactive. All of it or nothing; the SQLite
+    /// store uses one transaction under the write gate. Returns every row, oldest name first.
     ///
     /// # Errors
     ///
@@ -464,8 +452,9 @@ pub trait AuditExportCursors: Send + Sync {
     fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError>;
 
     /// Before a batch of sink `name` through `through` is sent: record `through` as in
-    /// flight, then sync the WAL with no lock held, so every record of the batch, and the
-    /// mark, are on disk before the batch leaves the host.
+    /// flight, then make every record of the batch, and the mark, durable before this
+    /// returns, so that they are on stable storage before the batch leaves the host. The
+    /// SQLite store syncs its WAL with no lock held.
     ///
     /// # Errors
     ///
@@ -500,8 +489,9 @@ pub trait AuditExportCursors: Send + Sync {
     /// back), `last_sent_seq` to `p.last_sent` when the batch sent a record, and
     /// `pending_dropped` and `inflight_through` are cleared. When a prune moved the cursor
     /// past `p.after` meanwhile (a drop), the drop's count is kept for the next record.
-    /// Returns the row as it is now. Not synced: a cursor lost to a power failure sends its
-    /// batch again, which at-least-once allows.
+    /// Returns the row as it is now. Need not be durable when this returns (the SQLite store
+    /// does not sync it): a cursor lost to a power failure sends its batch again, which
+    /// at-least-once allows.
     ///
     /// # Errors
     ///
@@ -543,18 +533,51 @@ pub trait AuditExportCursors: Send + Sync {
 /// # Errors
 ///
 /// Store faults are listed on [`AuditSink`].
-pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors + std::any::Any {}
+pub trait AuditStore: AuditLog + AuditRetention + AuditExportCursors {
+    /// Tests: the store as [`Any`](std::any::Any), so that the test hooks below can reach
+    /// the SQLite store. Not in a build without the `testing` feature, so code outside the
+    /// tests cannot get the concrete store back from the trait object.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    fn as_any(&self) -> &dyn std::any::Any;
+}
 
-impl<T> AuditStore for T where T: AuditLog + AuditRetention + AuditExportCursors + 'static {}
+impl<T> AuditStore for T
+where
+    T: AuditLog + AuditRetention + AuditExportCursors + 'static,
+{
+    #[cfg(any(test, feature = "testing"))]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 /// Tests: the SQLite store's test hooks, reached through the trait object the server holds.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 impl dyn AuditStore {
     fn sqlite(&self) -> &crate::sqlite::SqliteAudit {
-        let any: &dyn std::any::Any = self;
-        any.downcast_ref()
+        self.as_any()
+            .downcast_ref()
             .expect("the test hooks are those of the SQLite audit store")
+    }
+
+    /// Tests: [`SqliteAudit::len`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteAudit::len`].
+    pub fn len(&self) -> Result<u64, AuditError> {
+        self.sqlite().len()
+    }
+
+    /// Tests: [`SqliteAudit::is_empty`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SqliteAudit::is_empty`].
+    pub fn is_empty(&self) -> Result<bool, AuditError> {
+        self.sqlite().is_empty()
     }
 
     /// Tests: [`SqliteAudit::fail_prune_at_step`].

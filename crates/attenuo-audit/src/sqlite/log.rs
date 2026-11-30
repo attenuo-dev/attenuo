@@ -1738,7 +1738,19 @@ impl AuditLog for SqliteAudit {
         Ok(found.into_values().collect())
     }
 
-    fn len(&self) -> Result<u64, AuditError> {
+    fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.append_with(record, true, true)
+    }
+}
+
+impl SqliteAudit {
+    /// Number of retained entries (all of them for a log never pruned).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
+    /// [`AuditError::Sqlite`] when the count query fails.
+    pub fn len(&self) -> Result<u64, AuditError> {
         let conn = self.read_conn()?;
         // Every row, counted on the smallest covering index as before retention, less the
         // rows a prune still has to delete (none once its deletes are done), counted on the
@@ -1747,12 +1759,15 @@ impl AuditLog for SqliteAudit {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    fn append_with_slack(&self, record: DecisionRecord) -> Result<AuditEntry, AuditError> {
-        self.append_with(record, true, true)
+    /// Whether the log has no entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`len`](Self::len).
+    pub fn is_empty(&self) -> Result<bool, AuditError> {
+        Ok(self.len()? == 0)
     }
-}
 
-impl SqliteAudit {
     /// The shared state, for the builders. They run before the first append starts the writer
     /// thread (which holds the other reference), so the `Arc` is still unique.
     fn inner_mut(&mut self) -> &mut Inner {

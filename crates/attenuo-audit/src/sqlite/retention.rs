@@ -576,7 +576,7 @@ impl AuditRetention for SqliteAudit {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        SqliteAudit::prune_through_expecting(self, through, archive_sha256, expect, limits, record)
+        self.prune_expecting(through, archive_sha256, expect, limits, record)
     }
 
     fn verify_retained_through(
@@ -925,7 +925,7 @@ impl SqliteAudit {
         limits: &PruneLimits,
         record: impl FnOnce(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        self.prune_through_expecting(
+        self.prune_expecting(
             through,
             archive_sha256,
             &PruneExpect::default(),
@@ -944,7 +944,11 @@ impl SqliteAudit {
     ///
     /// As [`Self::prune_through`], and [`AuditError::PruneRefused`] with
     /// [`PruneGuard::ArchiveMismatch`].
-    pub fn prune_through_expecting(
+    ///
+    /// [`AuditRetention::prune_through_expecting`] is this with the record builder as
+    /// `&dyn Fn`. The two have different names so that the trait method can never call
+    /// itself.
+    fn prune_expecting(
         &self,
         through: u64,
         archive_sha256: Option<String>,
