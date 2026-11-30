@@ -217,7 +217,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let names: Vec<&str> = tools.iter().map(String::as_str).collect();
     let script = Script::default();
+    // Nothing reads the recorded requests of this process, and a benchmark sends millions.
     let mut fake = FakeMcpServer::new(&names)
+        .without_recording()
         .with_sse(sse)
         .with_sse_event_per_response(sse);
     if let Some((name, value)) = &required {

@@ -2,7 +2,8 @@ apiVersion: v2
 name: attenuo
 description: Authorization layer for AI agents that call tools over MCP (self-hosted server and proxy).
 type: application
-# The chart's own version; bumped on every chart change.
+# The chart's own version. It is set with each attenuo release, to the release's version;
+# chart changes between releases ship with the next one (see CHANGELOG, Unreleased).
 version: 0.2.1
 # The attenuo release the chart deploys by default (the image tag).
 appVersion: "0.2.1"

@@ -22,6 +22,7 @@ use time::OffsetDateTime;
 use crate::error::AuditError;
 
 mod approvals;
+mod backup;
 mod budgets;
 mod compact;
 mod connection;
@@ -41,6 +42,7 @@ mod tests;
 mod wal;
 
 use approvals::{approval_from_row, APPROVAL_COLUMNS};
+pub use backup::{backup, backup_with_timeout, BackupError, BackupReport, BACKUP_BUSY_TIMEOUT};
 pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
     TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,

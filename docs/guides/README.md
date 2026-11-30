@@ -15,6 +15,11 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Observability](observability.md) | Send traces of each MCP call to an OpenTelemetry collector, scrape the metrics into it, and follow a span to its signed audit record. The collector configuration was run against OpenTelemetry Collector 0.165.0, and with Jaeger 2.23.0 behind it |
 | [Audit records to a SIEM](audit-to-siem.md) | Stream every audit record to Splunk (HTTP Event Collector) or to a signed HTTPS webhook, check the signature, drop duplicates and notice gaps on the receiving side. Untested against a real SIEM |
 | [agentgateway](agentgateway.md) | Let agentgateway ask attenuo before it forwards each MCP request (its HTTP `extAuthz` mode), and know what attenuo does not see that way. Run once against agentgateway v1.7.0, on loopback |
+| [Production checklist](production-checklist.md) | Go through what a production deployment needs, with links to the four pages below |
+| [Backup and restore](backup-restore.md) | Back up a running server (`attenuo audit backup`, not in 0.2.1), restore it, check the restore, and know what restoring an older backup brings back (revoked leases, spent budgets) |
+| [Upgrading](upgrading.md) | Know what versions promise before 1.0, how the database is migrated, why there is no downgrade and no rolling upgrade, and what to check before and after |
+| [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), and why it runs one replica |
+| [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |
 | [Admin console](admin-console.md) | Look at the audit log, a decision, a lease tree, the loaded policies and the chain's signatures in a browser; revoke or reload from it if you allow writes |
 
 Suggested order: Getting started, then Identity providers and Integrating MCP clients, then Deploying.

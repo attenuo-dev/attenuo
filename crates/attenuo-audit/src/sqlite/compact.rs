@@ -687,7 +687,7 @@ fn u64_of(v: i64) -> u64 {
 }
 
 /// Record everything [`compact`] compares.
-fn state(conn: &Connection) -> Result<CompactState, CompactError> {
+pub(super) fn state(conn: &Connection) -> Result<CompactState, CompactError> {
     let page_size = pragma_u64(conn, "page_size")?;
     let anchors = all_anchors(conn)?;
     let head: Option<(i64, String)> = conn

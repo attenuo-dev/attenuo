@@ -18,6 +18,7 @@
 #[macro_use]
 mod out;
 
+mod backup_cmd;
 mod cli;
 mod client;
 mod client_key;
@@ -682,6 +683,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
             };
             audit_prune(&client?, &args, json).await
         }
+        // Works on the file, talks to no server; the server may be running.
+        Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)

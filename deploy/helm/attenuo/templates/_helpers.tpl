@@ -70,6 +70,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and .Values.policy .Values.existingPolicyConfigMap }}
 {{- fail "set policy or existingPolicyConfigMap, not both" }}
 {{- end }}
+{{- with .Values.image.digest }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .) }}
+{{- fail "image.digest must be sha256: followed by 64 lowercase hex digits, as cosign verify and the registry print it" }}
+{{- end }}
+{{- end }}
 {{- range .Values.persistence.accessModes }}
 {{- if ne . "ReadWriteOnce" }}{{- if ne . "ReadWriteOncePod" }}
 {{- fail "persistence.accessModes must be ReadWriteOnce or ReadWriteOncePod: one attenuo process per database file, and never a network filesystem" }}
