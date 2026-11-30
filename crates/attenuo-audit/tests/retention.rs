@@ -450,7 +450,8 @@ fn a_head_with_a_checkpoint_gets_no_second_one() {
 
 /// The table emptied by hand after a prune: the next append continues from the anchor's prune
 /// record, so no seq is given twice; and from a stored checkpoint above it, when the log grew
-/// past the prune record before it was emptied.
+/// past the prune record before it was emptied. Rows this process wrote that no checkpoint
+/// covers, deleted with the table, are a change behind it: that append latches instead.
 #[test]
 fn head_link_on_an_empty_table_continues_from_the_anchor() {
     let issuer = issuer();
@@ -469,11 +470,31 @@ fn head_link_on_an_empty_table_continues_from_the_anchor() {
         log.append(record(100 + i)).unwrap();
     }
     log.settle_checkpoints().unwrap();
-    let cp = log.last_checkpoint().unwrap().unwrap();
+    // The head is signed, so every row deleted below is covered by a checkpoint.
+    let cp = log.checkpoint_signed(t0()).unwrap();
     assert!(cp.seq > out.anchor.anchor.prune_seq, "{cp:?}");
     exec(&log, "DELETE FROM audit;");
     let e = log.append(record(1)).unwrap();
     assert_eq!((e.seq, e.prev_hash), (cp.seq + 1, cp.head_hash));
+
+    // The same with the head unsigned: the rows past the newest checkpoint are gone from
+    // under the head this process wrote, and the append writes nothing.
+    let log = log_of(&issuer, 10, 30);
+    prune(&log, 20, None).unwrap();
+    finish(&log, 100);
+    let mut head = 0;
+    for i in 0..15 {
+        head = log.append(record(100 + i)).unwrap().seq;
+    }
+    log.settle_checkpoints().unwrap();
+    let cp = log.last_checkpoint().unwrap().unwrap();
+    assert!(cp.seq < head, "{cp:?}");
+    exec(&log, "DELETE FROM audit;");
+    let r = log.append(record(1));
+    assert!(
+        matches!(r, Err(AuditError::SignerLatched { seq }) if seq == head),
+        "{r:?}"
+    );
 }
 
 /// A repeated request answers with the stored anchor and `already: true`, and writes nothing;
