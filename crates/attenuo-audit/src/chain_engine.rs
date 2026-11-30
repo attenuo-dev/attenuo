@@ -553,8 +553,8 @@ fn copy_error(e: &AuditError) -> AuditError {
     }
 }
 
-/// Commit `records` one transaction each, in order, each with its own slack flag (`flag(from
-/// + i)` for `records[i]`). A record refused at the bound waits for the signer ([`WaitGate`])
+/// Commit `records` one transaction each, in order, each with its own slack flag
+/// (`flag(from + i)` for `records[i]`). A record refused at the bound waits for the signer ([`WaitGate`])
 /// and is tried again, for as long as the wait answers: other appends can take the slot each
 /// checkpoint frees before it (at `checkpoint_every = 1`, under load), and that is no fault.
 /// The wait itself fails once the batch's deadline has passed (the store's wait returns the
