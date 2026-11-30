@@ -320,49 +320,75 @@ pub const SIGNING_BUDGET: Duration = Duration::from_millis(2500);
 /// The most [`checkpoint_slack`] can be.
 pub const CHECKPOINT_SLACK_MAX: u64 = 64;
 
-/// How many entries past a checkpoint that cannot be signed the log takes anyway, for records
-/// appended with [`SqliteAudit::append_with_slack`] alone: `min(64, every)`. Fixed, not
-/// configurable. With it the log holds fewer than `every + checkpoint_slack(every)` entries
-/// past its newest signed checkpoint.
+/// How many entries the log takes anyway from a checkpoint boundary that cannot be signed
+/// (the boundary's own entry included), for records appended with
+/// [`SqliteAudit::append_with_slack`] alone: `min(64, every)`. Fixed, not configurable. With it
+/// the log holds fewer than `every + checkpoint_slack(every)` entries past its newest signed
+/// checkpoint.
 pub fn checkpoint_slack(every: u64) -> u64 {
     every.min(CHECKPOINT_SLACK_MAX)
 }
 
 /// The tools of the records [`SqliteAudit::append_with_slack`] takes past a checkpoint that
-/// cannot be signed: an operator's lease revocation and keys reload, both defensive or
-/// recovery actions that have taken effect before their record is written. Only allowed
-/// records of server `attenuo` (the server's own) of these tools and kinds qualify.
-pub const SLACK_TOOLS: [&str; 2] = ["admin.lease.revoke", "admin.keys.reload"];
+/// cannot be signed: an operator's lease revocation, keys reload, and an operators or agents
+/// reload that only removes or narrows entries. All are defensive or recovery actions that
+/// have taken effect before their record is written. Only allowed records of server `attenuo`
+/// (the server's own) of these tools and kinds, made by an operator, qualify.
+pub const SLACK_TOOLS: [&str; 4] = [
+    "admin.lease.revoke",
+    "admin.keys.reload",
+    "admin.operators.reload",
+    "admin.agents.reload",
+];
 
-/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo` that
-/// is a lease revocation (kind `lease_revoke`, tool `admin.lease.revoke`) or a keys reload
-/// (kind `admin`, tool `admin.keys.reload`). A check on the record itself, behind the choice of
-/// [`SqliteAudit::append_with_slack`] by the caller.
+/// The subject of `[admin] token` in the audit log; a named operator's is this, `:`, and its
+/// name. Under the reserved `urn:attenuo:` prefix, which no user can have.
+const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
+
+/// Whether `record` may use the checkpoint slack: an allowed record of server `attenuo`, with
+/// reason `admin_action`, made by an operator (subject `urn:attenuo:admin` or
+/// `urn:attenuo:admin:<name>`), that is a lease revocation (kind `lease_revoke`, tool
+/// `admin.lease.revoke`) or one of the reloads of [`SLACK_TOOLS`] (kind `admin`). A check on
+/// the record itself, behind the choice of [`SqliteAudit::append_with_slack`] by the caller.
 pub fn slack_eligible(record: &DecisionRecord) -> bool {
     use attenuo_core::{Decision, RecordKind};
+    let by_operator = record
+        .originating_subject
+        .strip_prefix(ADMIN_SUBJECT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
     record.server == "attenuo"
         && record.decision == Decision::Allow
+        && record.reason == "admin_action"
+        && by_operator
         && match record.kind {
             RecordKind::LeaseRevoke => record.tool == SLACK_TOOLS[0],
-            RecordKind::Admin => record.tool == SLACK_TOOLS[1],
+            RecordKind::Admin => SLACK_TOOLS[1..].contains(&record.tool.as_str()),
             _ => false,
         }
 }
 
 /// The seq an append transaction must sign a checkpoint at, if any, when it takes the log
-/// from head `before` to head `head`, the newest checkpoint being at `last` (0 for none):
-/// the last multiple of `every` the batch reaches, or, when it reaches none but the log has
-/// `every` or more entries past `last` (a checkpoint was missed, by slack or a change of
-/// `every`), the new head. One signature per transaction at most. `None` with `every` 0.
+/// from head `before` to head `head`, the newest checkpoint being at `last` (0 for none). A
+/// checkpoint is owed whenever a multiple of `every` in `(last, head]` has none: the last
+/// multiple the batch reaches when it reaches one, or else the new head (a boundary was
+/// missed before the batch, by slack or a change of `every`). One signature per transaction
+/// at most. `None` with `every` 0. A checkpoint at the head made between boundaries (by the
+/// timer or an admin call) covers the multiples before it, not the next one.
 pub(super) fn checkpoint_owed(before: u64, head: u64, last: u64, every: u64) -> Option<u64> {
     if every == 0 || head <= before {
         return None;
     }
     let multiple = head - head % every;
-    if multiple > before {
-        return Some(multiple);
+    if multiple <= last {
+        return None;
     }
-    (head.saturating_sub(last) >= every).then_some(head)
+    Some(if multiple > before { multiple } else { head })
+}
+
+/// The first multiple of `every` past the newest checkpoint `last`: the boundary a log whose
+/// signer fails stops at, and where its [`checkpoint_slack`] is counted from. `every` is not 0.
+pub(super) fn first_boundary_after(last: u64, every: u64) -> u64 {
+    (last / every + 1) * every
 }
 
 /// Default of [`SqliteAudit::with_append_limits`]'s queue: appends that may wait for the
@@ -874,9 +900,11 @@ impl Inner {
     ///
     /// The batch signs one checkpoint at most ([`checkpoint_owed`]), within
     /// [`SIGNING_BUDGET`]. When that signature cannot be had the batch fails whole, unless
-    /// `slack` is set, every record in it is [`slack_eligible`], and the log would still hold
-    /// fewer than `every + checkpoint_slack(every)` entries past its newest checkpoint: then
-    /// it commits without the checkpoint, and the next batch signs one at its head.
+    /// `slack` is set, every record in it is [`slack_eligible`], and its head is within
+    /// `checkpoint_slack(every)` entries from the first boundary past the newest checkpoint
+    /// ([`first_boundary_after`], that entry included): then it commits without the
+    /// checkpoint. Until one is signed every other batch owes it and fails, and the next batch
+    /// that can sign checkpoints its head.
     fn commit_tx(
         &self,
         conn: &mut Connection,
@@ -954,13 +982,17 @@ impl Inner {
                     Err(AuditError::Signer(e))
                         if slack
                             && entries.iter().all(|e| slack_eligible(&e.record))
-                            && seq.saturating_sub(last) < c.every + checkpoint_slack(c.every) =>
+                            && seq
+                                < first_boundary_after(last, c.every)
+                                    + checkpoint_slack(c.every) =>
                     {
+                        // The audit crate has no logging of its own (no `tracing` or `log`):
+                        // this goes to stderr like its other notices.
                         eprintln!(
                             "attenuo-audit: checkpoint at seq {at} not signed ({e}); seq {}..={seq} \
-                             written in the checkpoint slack ({} entries past seq {last} at most)",
+                             written in the checkpoint slack (up to seq {} at most)",
                             before + 1,
-                            c.every + checkpoint_slack(c.every) - 1,
+                            first_boundary_after(last, c.every) + checkpoint_slack(c.every) - 1,
                         );
                         Ok(())
                     }
@@ -2107,14 +2139,14 @@ impl SqliteAudit {
     }
 
     /// [`AuditSink::append_synced`] of the record of a defensive or recovery action that has
-    /// already taken effect (an operator's lease revocation or keys reload,
-    /// [`slack_eligible`]). When the log is at a checkpoint that cannot be signed (the external
-    /// signer is down), such a record is written anyway, without the checkpoint, while the
-    /// log holds fewer than `every + checkpoint_slack(every)` entries past its newest
-    /// checkpoint; the next batch that can sign checkpoints the head. Any other record, and any
-    /// record past the slack, fails as with [`AuditSink::append`]. Only the server's admin
-    /// routes of those two actions call this: nothing an agent or an unauthenticated caller
-    /// can cause may use the slack.
+    /// already taken effect (an operator's lease revocation, keys reload, or a reload that only
+    /// removes or narrows entries, [`slack_eligible`]). When the log is at a checkpoint that
+    /// cannot be signed (the external signer is down), up to `checkpoint_slack(every)` such
+    /// records are written anyway from the missed boundary on, without the checkpoint; the
+    /// next batch that can sign checkpoints the head. Any other record, and any record past the
+    /// slack, fails as with [`AuditSink::append`]. Only the server's admin routes of those
+    /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
+    /// slack.
     ///
     /// # Errors
     ///
