@@ -487,6 +487,13 @@ pub trait Authorizer: Send + Sync {
 
     /// Decide one call. Implementations must also record the decision (audit) and return the
     /// record's id in [`AuthDecision::decision_id`].
+    ///
+    /// The lease check of a decision runs before its record is written, so a revocation can
+    /// land in between (ADR-0037 section 11). An implementation that checks the chain's
+    /// leases again after its own append, and stops the call there, says so with
+    /// [`Authorizer::rechecks_after_append`]; for any other, the proxy calls
+    /// [`Authorizer::recheck_allowed`] before every forward (or gateway `200`) that carries an
+    /// allowed call.
     async fn authorize(
         &self,
         chain: &DelegationChain,
@@ -497,7 +504,9 @@ pub trait Authorizer: Send + Sync {
     /// [`Authorizer::authorize`] with what the proxy knows about the call besides the chain:
     /// a presented approval token and the calling hop's key binding. The proxy always calls
     /// this. The default ignores the context, so authorizers that know nothing of approval
-    /// tokens keep working; the server's authorizer overrides it.
+    /// tokens keep working; the server's authorizer overrides it. The re-check after the
+    /// append is as for [`Authorizer::authorize`]: an override that re-checks says so with
+    /// [`Authorizer::rechecks_after_append`], and the proxy re-checks for any other.
     async fn authorize_with(
         &self,
         chain: &DelegationChain,
@@ -509,11 +518,23 @@ pub trait Authorizer: Send + Sync {
         self.authorize(chain, call, now).await
     }
 
+    /// Whether [`Authorizer::authorize`] and [`Authorizer::authorize_with`] check the chain's
+    /// leases again after they record an allow, and deny the call when the chain is no longer
+    /// live (ADR-0037 section 11). The default, `false`, makes the proxy call
+    /// [`Authorizer::recheck_allowed`] before every forward that carries an allowed call, so
+    /// an authorizer that knows nothing of this is safe. The server's authorizer re-checks
+    /// inside its decision and answers `true`; the proxy then re-checks only requests whose
+    /// decision is no longer the last check before the forward (a batch).
+    fn rechecks_after_append(&self) -> bool {
+        false
+    }
+
     /// The lease re-check after the append (ADR-0037 section 11) for allowed calls of `chain`
-    /// that are about to be forwarded together: the calls of a JSON-RPC batch, each decided
-    /// (and re-checked) by [`Authorizer::authorize_with`] before the messages after it were
-    /// screened. The proxy calls this once, just before it forwards such a batch. `allowed`
-    /// pairs each call with the decision id its allow returned.
+    /// that are about to be forwarded: the calls of a JSON-RPC batch, each decided by
+    /// [`Authorizer::authorize_with`] before the messages after it were screened, or any
+    /// allowed call of an authorizer that does not re-check after its own append
+    /// ([`Authorizer::rechecks_after_append`]). The proxy calls this once per request, just
+    /// before the forward. `allowed` pairs each call with the decision id its allow returned.
     ///
     /// `Ok` when every lease of `chain` is live. Otherwise `Err` holds one denial per call, in
     /// order, with the lease reason and the id of the record that stops it; the proxy then

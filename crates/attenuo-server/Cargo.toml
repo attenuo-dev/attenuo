@@ -32,8 +32,6 @@ otel = [
 ]
 # Wrappers over crate-private ceiling code for the cargo-fuzz targets in `fuzz/`. Not an API.
 fuzzing = []
-# Test hooks (`Pipeline::set_after_append_hook`) for tests that force an interleaving. Not an API.
-testing = []
 
 [dependencies]
 attenuo-core = { workspace = true }

@@ -145,12 +145,12 @@ pub struct Pipeline {
     subject_log: attenuo_proxy::SubjectLog,
     /// Tests: run once a decision's records are written, before the re-check after the
     /// append. See [`Pipeline::set_after_append_hook`].
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     after_append_hook: Mutex<Option<AfterAppendHook>>,
 }
 
 /// A hook of [`Pipeline::set_after_append_hook`].
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 type AfterAppendHook = Box<dyn Fn(&PipelineDecision) + Send + Sync>;
 
 /// The lookups [`Pipeline::arg_taint`] makes for a call: one probe per distinct fingerprint of
@@ -248,7 +248,7 @@ impl Pipeline {
             subject_log: attenuo_proxy::SubjectLog::clear(),
             #[cfg(test)]
             mid_decision_hook: Mutex::new(None),
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(test)]
             after_append_hook: Mutex::new(None),
         }
     }
@@ -256,7 +256,7 @@ impl Pipeline {
     /// Tests: run `hook` in every decision once its records are written and before the lease
     /// re-check after the append, with the decision as written. A test revokes a lease there
     /// to land the revocation between the first check and the re-check.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn set_after_append_hook(&self, hook: impl Fn(&PipelineDecision) + Send + Sync + 'static) {
         *self
             .after_append_hook
@@ -453,7 +453,7 @@ impl Pipeline {
         let out = self.decide_inner(chain, call, ctx, now);
         // Counted as written; a call the re-check stops counts its follow-up record too.
         self.metrics.decision(out.decision.as_str(), &out.reason);
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(test)]
         if let Some(hook) = self
             .after_append_hook
             .lock()

@@ -120,6 +120,9 @@ function verdict(entry) {
       ['Kind', h('span', { class: 'tag' }, r.kind)],
       ['Server / tool', mono(`${r.server} / ${r.tool}`)],
       ['Record id', mono(r.id)],
+      // A deny that stopped an allowed call before the forward names the allow (ADR-0037).
+      ['Stops allow', r.kind === 'decision' && r.decision_id
+        ? link(['record', r.decision_id], mono(r.decision_id)) : undefined],
       ['Session', r.session_id ? mono(r.session_id) : undefined],
       ['DPoP-bound', r.dpop_bound ? 'yes' : 'no'],
       ['Certificate-bound', r.cert_bound ? 'yes' : undefined],

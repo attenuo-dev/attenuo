@@ -408,6 +408,11 @@ impl Authorizer for ServerAuthorizer {
         auth_decision(d)
     }
 
+    /// `Pipeline::decide_with` re-checks after the append (ADR-0037 section 11).
+    fn rechecks_after_append(&self) -> bool {
+        true
+    }
+
     async fn recheck_allowed(
         &self,
         chain: &DelegationChain,

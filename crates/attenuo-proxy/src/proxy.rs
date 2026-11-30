@@ -1640,6 +1640,15 @@ async fn passthrough_request(
                 Ok(o) => o,
                 Err(resp) => return resp,
             };
+        // The lease check above ran before the client-paced body read and the session gate:
+        // check again just before the send, at the time it happens, so a lease revoked or
+        // expired meanwhile forwards nothing (ADR-0037 section 11).
+        let at = state.clock.now_utc();
+        if let Err(e) = state.authorizer.check_active(&chain, at).await {
+            let id =
+                record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, at).await;
+            return unauthorized_with(e, id, state.challenge_extras(&server));
+        }
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
@@ -2039,6 +2048,9 @@ async fn post_request(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    // The client paces the body: decide at the time it arrived, not when the headers did, so
+    // a lease that expired during the upload is refused.
+    let now = state.clock.now_utc();
     let span = request_span(state, server, chain, session_id.as_deref());
     async {
         let owner = match session_gate_traced(
@@ -2153,11 +2165,16 @@ async fn handle_post_inner(
     for msg in messages {
         // An allowed call before this message was re-checked before it was screened.
         screened.recheck |= !screened.allowed.is_empty();
+        // A decision written after the lease check cached for earlier undecided messages:
+        // that check is no longer the last one before the forward.
+        let checked = matches!(screened.lease_check, Some(Ok(())));
+        let decided = screened.decision_ids.len();
         screen_message(state, who, server, session_id, msg, now, &mut screened).await;
+        screened.recheck |= checked && screened.decision_ids.len() > decided;
     }
     timing.decided = !screened.decision_ids.is_empty();
-    if screened.recheck {
-        recheck_before_forward(state, who, &mut screened).await;
+    if needs_recheck(state, &screened) {
+        recheck_before_forward(state, who, server, session_id, &mut screened).await;
     }
 
     // A single message that was refused only because the token's lease is inactive is an
@@ -2695,68 +2712,104 @@ async fn screen_message(
     }
 }
 
-/// The lease re-check after the append for a request that forwards several messages
-/// (ADR-0037 section 11). Each allowed call was re-checked by its own decision, but the
-/// messages screened after it took time, so the chain (one for the whole request) is checked
-/// once more just before the forward, through [`Authorizer::recheck_allowed`]. If it is no
-/// longer live, nothing of the request is forwarded: each allowed call gets the denial of a
-/// lease refusal, with the id of the record that stops it in place of its allow's, and each
-/// other request the `-32001` lease refusal; notifications are dropped. What the calls
-/// would have answered is no longer awaited, and no list answer is expected.
-async fn recheck_before_forward(state: &AppState, who: &Authenticated, out: &mut Screened) {
+/// Whether the request must have its chain checked once more just before the forward
+/// (ADR-0037 section 11): a message was screened after an allowed call or after the cached
+/// lease check of an undecided message ([`Screened::recheck`]), or the request carries an
+/// allowed call and the authorizer does not re-check after its own append
+/// ([`Authorizer::rechecks_after_append`]).
+fn needs_recheck(state: &AppState, screened: &Screened) -> bool {
+    !screened.forward.is_empty()
+        && (screened.recheck
+            || (!screened.allowed.is_empty() && !state.authorizer.rechecks_after_append()))
+}
+
+/// The lease re-check just before the forward (ADR-0037 section 11), for a request whose
+/// last check is behind it ([`needs_recheck`]). The chain (one for the whole request) is
+/// checked again: through [`Authorizer::recheck_allowed`] when the request carries allowed
+/// calls, which records a follow-up for each when the chain is dead, else through
+/// [`Authorizer::check_active`]. If the chain is no longer live, nothing of the request is
+/// forwarded: each allowed call gets the denial of a lease refusal, with the id of the record
+/// that stops it in place of its allow's; the undecided messages are refused as
+/// [`lease_live`] refuses them, under one lease refusal record ([`record_lease_refusal`]),
+/// requests with the `-32001` reply and notifications dropped. What the calls would have
+/// answered is no longer awaited, and no list answer is expected.
+async fn recheck_before_forward(
+    state: &AppState,
+    who: &Authenticated,
+    server: &str,
+    session_id: Option<&str>,
+    out: &mut Screened,
+) {
     let allowed = std::mem::take(&mut out.allowed);
-    let calls: Vec<(ToolCall, Uuid)> = allowed
-        .iter()
-        .map(|a| (a.call.clone(), out.decision_ids[a.decision_at]))
-        .collect();
     let now = state.clock.now_utc();
-    let Err(stops) = state
-        .authorizer
-        .recheck_allowed(&who.chain, &calls, now)
-        .await
-    else {
-        return;
+    let (err, stops) = if allowed.is_empty() {
+        match state.authorizer.check_active(&who.chain, now).await {
+            Ok(()) => return,
+            Err(e) => (e, Vec::new()),
+        }
+    } else {
+        let calls: Vec<(ToolCall, Uuid)> = allowed
+            .iter()
+            .map(|a| (a.call.clone(), out.decision_ids[a.decision_at]))
+            .collect();
+        match state
+            .authorizer
+            .recheck_allowed(&who.chain, &calls, now)
+            .await
+        {
+            Ok(()) => return,
+            Err(stops) => {
+                let reason = stops
+                    .first()
+                    .map(|s| s.reason.clone())
+                    .unwrap_or_else(|| "lease_error".to_string());
+                (AuthError::LeaseInactive(reason), stops)
+            }
+        }
     };
-    let reason = stops
-        .first()
-        .map(|s| s.reason.clone())
-        .unwrap_or_else(|| "lease_error".to_string());
-    let first = stops.first().map(|s| s.decision_id);
     tracing::warn!(
-        reason = ?reason,
+        reason = ?err.reason(),
         calls = allowed.len(),
         "request not forwarded: its leases were not live when checked again before the forward"
     );
+    let forward = std::mem::take(&mut out.forward);
+    let decided: std::collections::HashSet<usize> = allowed.iter().map(|a| a.forward_at).collect();
+    // One record for the undecided messages, under the method of the first, as for a failed
+    // cached check.
+    let undecided = forward
+        .iter()
+        .enumerate()
+        .find(|(i, _)| !decided.contains(i))
+        .map(|(_, m)| refused_tool_name(method_of(m)));
+    let refusal = match undecided {
+        Some(tool) => record_lease_refusal(state, who, server, session_id, tool, &err, now).await,
+        None => None,
+    };
     let mut stops = stops.into_iter();
     let mut by_forward: HashMap<usize, (AllowedCall, Option<AuthDecision>)> = allowed
         .into_iter()
         .map(|a| (a.forward_at, (a, stops.next())))
         .collect();
-    for (i, msg) in std::mem::take(&mut out.forward).into_iter().enumerate() {
+    for (i, msg) in forward.into_iter().enumerate() {
         match by_forward.remove(&i) {
             Some((a, stop)) => {
-                // An authorizer that answered too few denials fails closed with the first.
+                // An authorizer that answered too few denials fails closed with the reason.
                 let (stop_reason, stop_id) = match &stop {
-                    Some(s) => (s.reason.as_str(), Some(s.decision_id)),
-                    None => (reason.as_str(), first),
+                    Some(s) => (s.reason.as_str(), s.decision_id),
+                    None => (err.reason(), refusal.unwrap_or_default()),
                 };
-                if let Some(id) = stop_id {
-                    out.decision_ids[a.decision_at] = id;
-                }
-                out.replies.push(denied_response(
-                    a.id,
-                    stop_reason,
-                    stop_id.unwrap_or_default(),
-                ));
+                out.decision_ids[a.decision_at] = stop_id;
+                out.replies
+                    .push(denied_response(a.id, stop_reason, stop_id));
             }
-            None if is_request(&msg) => out.replies.push(unauthorized_body(
-                id_of(&msg),
-                &AuthError::LeaseInactive(reason.clone()),
-                first,
-            )),
+            None if is_request(&msg) => {
+                out.replies
+                    .push(unauthorized_body(id_of(&msg), &err, refusal));
+            }
             None => {}
         }
     }
+    out.lease_refusal = refusal;
     out.results.clear();
     out.list_requests.clear();
 }

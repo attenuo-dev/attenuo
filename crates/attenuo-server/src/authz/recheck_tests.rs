@@ -2,7 +2,9 @@
 //!
 //! Every test lands a revocation (or an expiry) at a fixed point with
 //! [`Pipeline::set_after_append_hook`], which runs once a decision's records are written and
-//! before the re-check: no sleeps, no timing. The first part drives the pipeline over memory
+//! before the re-check, or, for a request whose body is still on its way, at the server's
+//! `100 Continue` (sent when the handler starts to read the body): no sleeps, no timing. The
+//! first part drives the pipeline over memory
 //! stores; the second drives the whole server over HTTP in front of a fake MCP server, once
 //! per forward path, and counts what reached the upstream.
 
@@ -15,8 +17,8 @@ use attenuo_audit::{
     RunLimits, VerifyReport,
 };
 use attenuo_core::{
-    AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain, LeaseId, Limits,
-    ManualClock, OriginatingUser, RecordKind, ToolCall,
+    AgentId, Capability, CapabilitySet, Clock, Decision, DecisionRecord, DelegationChain, LeaseId,
+    Limits, ManualClock, OriginatingUser, RecordKind, ToolCall,
 };
 use attenuo_policy::{ArgType, PolicyEngineBuilder, ToolAttrs};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
@@ -106,6 +108,14 @@ fn pipeline(
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
+    pipeline_over(leases, audit)
+}
+
+/// The pipeline over any lease store, which must hold `l1` already.
+fn pipeline_over(
+    leases: Arc<dyn attenuo_audit::LeaseStore>,
+    audit: Arc<dyn AuditSink>,
+) -> Pipeline {
     let catalog = ["send", "close", "balance", "history"]
         .into_iter()
         .fold(attenuo_policy::ToolCatalog::new(), |c, t| {
@@ -360,6 +370,82 @@ fn a_stopped_call_is_not_refunded_and_its_approval_not_given_back() {
     leases.refund(&allow.id.to_string(), now).unwrap();
 }
 
+/// A lease store that cannot be read from the hook onward (`lease_error`): the re-check
+/// fails closed, so the allowed call is stopped with a follow-up whose reason is `lease_error`.
+#[test]
+fn a_store_error_at_the_recheck_stops_the_allowed_call() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(super::run_lock_tests::Rendezvous::plain());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let audit = Arc::new(MemoryAudit::new());
+    let p = pipeline_over(leases.clone(), audit.clone());
+    let broken = leases.clone();
+    p.set_after_append_hook(move |d| {
+        if d.is_allow() {
+            broken.no_check.store(true, Ordering::SeqCst);
+        }
+    });
+    let d = p.decide(
+        &root(now),
+        &ToolCall::new("bank", "balance", json!({})),
+        now,
+    );
+    assert_eq!(d.decision, Decision::Deny, "{d:#?}");
+    assert_eq!(d.reason, REASON_LEASE_ERROR);
+    let entries = audit.snapshot().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].record.decision, Decision::Allow);
+    assert_eq!(entries[1].record.reason, REASON_LEASE_ERROR);
+    assert_eq!(entries[1].record.decision_id, Some(entries[0].record.id));
+    assert_eq!(d.decision_id, entries[1].record.id);
+}
+
+/// The same through `Pipeline::recheck_allowed`: an unreadable store stops every call.
+#[test]
+fn recheck_allowed_fails_closed_on_a_store_error() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(super::run_lock_tests::Rendezvous::plain());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let audit = Arc::new(MemoryAudit::new());
+    let p = pipeline_over(leases.clone(), audit.clone());
+    let allow = Uuid::new_v4();
+    let calls = [(ToolCall::new("bank", "balance", json!({})), allow)];
+    assert!(p.recheck_allowed(&root(now), &calls, now).is_ok());
+    leases.no_check.store(true, Ordering::SeqCst);
+    let stops = p.recheck_allowed(&root(now), &calls, now).unwrap_err();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].decision, Decision::Deny);
+    assert_eq!(stops[0].reason, REASON_LEASE_ERROR);
+    let entries = audit.snapshot().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].record.reason, REASON_LEASE_ERROR);
+    assert_eq!(entries[0].record.decision_id, Some(allow));
+    assert_eq!(stops[0].decision_id, entries[0].record.id);
+}
+
+/// A follow-up that cannot be written through `Pipeline::recheck_allowed` is counted, and
+/// the call is still stopped, with no record behind its id.
+#[test]
+fn recheck_allowed_counts_a_failed_follow_up() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(MemoryLeaseStore::new());
+    let audit = Arc::new(NoFollowUp::default());
+    audit.fail.store(true, Ordering::SeqCst);
+    let p = pipeline(leases.clone(), audit.clone(), now);
+    leases.revoke(&LeaseId::new("l1"), "test", now).unwrap();
+    let calls = [(ToolCall::new("bank", "balance", json!({})), Uuid::new_v4())];
+    let stops = p.recheck_allowed(&root(now), &calls, now).unwrap_err();
+    assert_eq!(stops[0].decision, Decision::Deny);
+    assert_eq!(stops[0].reason, REASON_LEASE_REVOKED);
+    assert_eq!(stops[0].audit_seq, None);
+    assert_eq!(audit.inner.len().unwrap(), 0);
+    assert!(metric(&p, "attenuo_lease_recheck_unrecorded_total 1\n"));
+}
+
 /// `Pipeline::recheck_allowed`, the re-check of calls decided earlier: nothing on a live
 /// chain, and one follow-up per call, in order, on a dead one.
 #[test]
@@ -408,6 +494,7 @@ struct Server {
     _upstream_task: Spawned,
     server: Spawned,
     state: Arc<AppState>,
+    clock: Arc<ManualClock>,
     client: reqwest::Client,
     _dir: tempfile::TempDir,
 }
@@ -441,13 +528,15 @@ impl Server {
             secret_sha256: attenuo_core::digest::sha256_bytes(GATEWAY_SECRET.as_bytes()),
             dpop_url: None,
         }];
-        let (router, state) = crate::build_with_clock(&cfg, ManualClock::new()).unwrap();
+        let clock = ManualClock::new();
+        let (router, state) = crate::build_with_clock(&cfg, clock.clone()).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self {
             upstream,
             _upstream_task: upstream_task,
             server,
             state,
+            clock,
             client: reqwest::Client::new(),
             _dir: dir,
         }
@@ -530,6 +619,63 @@ impl Server {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         resp.json().await.unwrap()
+    }
+
+    /// Send `method path` with `Expect: 100-continue` and wait for the server's `100 Continue`,
+    /// which it sends when the handler starts to read the body: every check made before the
+    /// body read has run by then. Then run `pending` (the body is still on its way), send
+    /// the body, and return the status and the text of the answer.
+    async fn paced(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        pending: impl FnOnce(),
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(self.server.addr)
+            .await
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
+             accept: application/json, text/event-stream\r\ncontent-length: {}\r\n\
+             expect: 100-continue\r\nconnection: close\r\n",
+            self.server.addr,
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        conn.write_all(head.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        while !got.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            assert_eq!(conn.read(&mut byte).await.unwrap(), 1, "closed: {got:?}");
+            got.push(byte[0]);
+        }
+        let interim = String::from_utf8(got).unwrap();
+        assert!(interim.starts_with("HTTP/1.1 100"), "{interim}");
+        pending();
+        conn.write_all(body.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).await.unwrap();
+        let status = answer
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("{answer}"));
+        (status, answer)
+    }
+
+    /// Set `lease` to expire a minute from the server's clock.
+    fn expire_in_a_minute(&self, lease: &str) {
+        let now = self.clock.now_utc();
+        self.state
+            .leases
+            .renew(&LeaseId::new(lease), now + Duration::minutes(1), now)
+            .unwrap();
     }
 
     /// Every decision record of `github`, in log order.
@@ -689,11 +835,142 @@ async fn a_batch_with_undecided_messages_is_not_forwarded_once_the_chain_is_dead
     assert_lease_denial(by_id(1), follow[0].id);
     assert_eq!(by_id(2)["error"]["code"], json!(-32001), "{body}");
     assert_eq!(by_id(2)["error"]["data"]["reason"], REASON_LEASE_REVOKED);
+    // The `ping` names its own lease refusal record, not the follow-up of the allowed call.
+    assert_lease_refusal(&records, by_id(2), "ping");
     assert_eq!(
         by_id(3)["error"]["data"]["reason"],
         attenuo_policy::REASON_POLICY_DENY
     );
     s.upstream_saw_nothing();
+}
+
+/// The `-32001` of an undecided message names the lease refusal record written for it: a
+/// `deny` with the lease reason under the message's method, which names no allow.
+fn assert_lease_refusal(records: &[DecisionRecord], reply: &Value, tool: &str) {
+    let id = reply["error"]["data"]["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no decision id: {reply}"));
+    let record = records
+        .iter()
+        .find(|r| r.id.to_string() == id)
+        .unwrap_or_else(|| panic!("{id} is not a record of the log: {records:#?}"));
+    assert_eq!(record.decision, Decision::Deny);
+    assert_eq!(record.reason, REASON_LEASE_REVOKED);
+    assert_eq!(record.tool, tool);
+    assert_eq!(record.decision_id, None);
+}
+
+/// A batch with no allowed call: a `ping` (its lease check cached as live) and a call the
+/// policy denies, with the revocation landing at that denial. The cached check is no longer
+/// the last one before the forward, so the chain is checked again: the `ping` gets the lease
+/// refusal (its own record) and nothing reaches the upstream.
+#[tokio::test]
+async fn a_batch_without_allowed_calls_is_checked_again_after_its_decisions() {
+    let s = Server::start(FakeMcpServer::new(&["delete_repo"])).await;
+    let (token, lease) = s.mint().await;
+    s.revoke_at_decision(1, &lease);
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        call(2, "delete_repo"),
+    ]);
+    let (_, _, body) = s.post(&token, batch).await;
+    let replies = body.as_array().unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(replies.len(), 2, "{body}");
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(by_id(1)["error"]["code"], json!(-32001), "{body}");
+    let records = s.decisions();
+    assert_lease_refusal(&records, by_id(1), "ping");
+    assert_eq!(
+        by_id(2)["error"]["data"]["reason"],
+        attenuo_policy::REASON_POLICY_DENY
+    );
+    assert!(stopped(&records).is_empty());
+    s.upstream_saw_nothing();
+}
+
+/// `GET /mcp/github` with a body the client paces: the lease is revoked after the first
+/// check, while the body is on its way. The check just before the send refuses it, and the
+/// upstream sees no request. With a live lease the same request is forwarded.
+#[tokio::test]
+async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
+    let s = Server::start(FakeMcpServer::new(&["read_file"])).await;
+    let (token, lease) = s.mint().await;
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+    let gets = || {
+        s.upstream
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count()
+    };
+    let _ = s.paced("GET", "/mcp/github", &auth, "{}", || {}).await;
+    assert_eq!(gets(), 1, "the live request was forwarded");
+
+    let (status, answer) = s
+        .paced("GET", "/mcp/github", &auth, "{}", || {
+            s.state
+                .leases
+                .revoke(&LeaseId::new(&lease), "test", OffsetDateTime::now_utc())
+                .unwrap();
+        })
+        .await;
+    assert_eq!(status, 401, "{answer}");
+    assert!(answer.contains(REASON_LEASE_REVOKED), "{answer}");
+    assert_eq!(gets(), 1, "the refused request reached the upstream");
+    let records = s.decisions();
+    assert_eq!(records.last().map(|r| r.tool.as_str()), Some("http.GET"));
+}
+
+/// A call whose lease expires while the client sends the body is decided at the time the
+/// body arrived: refused, and nothing reaches the upstream.
+#[tokio::test]
+async fn a_call_whose_lease_expires_during_its_body_is_refused() {
+    let s = Server::start(FakeMcpServer::new(&["read_file"])).await;
+    let (token, lease) = s.mint().await;
+    s.expire_in_a_minute(&lease);
+    let bearer = format!("Bearer {token}");
+    let (_, answer) = s
+        .paced(
+            "POST",
+            "/mcp/github",
+            &[("authorization", bearer.as_str())],
+            &call(1, "read_file").to_string(),
+            || s.clock.advance(std::time::Duration::from_secs(120)),
+        )
+        .await;
+    assert!(answer.contains("lease_expired"), "{answer}");
+    s.upstream_saw_nothing();
+    let records = s.decisions();
+    assert_eq!(records.len(), 1, "{records:#?}");
+    assert_eq!(records[0].reason, "lease_expired");
+}
+
+/// The same through the gateway route: no `200` for a lease that expired during the body.
+#[tokio::test]
+async fn the_gateway_route_decides_at_the_time_the_body_arrived() {
+    let s = Server::start(FakeMcpServer::new(&["read_file"])).await;
+    let (token, lease) = s.mint().await;
+    s.expire_in_a_minute(&lease);
+    let bearer = format!("Bearer {token}");
+    let (status, answer) = s
+        .paced(
+            "POST",
+            "/ext-authz/v1/mcp/github",
+            &[
+                ("authorization", bearer.as_str()),
+                ("x-attenuo-gateway-secret", GATEWAY_SECRET),
+                ("x-envoy-auth-partial-body", "false"),
+            ],
+            &call(1, "read_file").to_string(),
+            || s.clock.advance(std::time::Duration::from_secs(120)),
+        )
+        .await;
+    assert_ne!(status, 200, "{answer}");
+    assert!(answer.contains("lease_expired"), "{answer}");
+    let records = s.decisions();
+    assert_eq!(records.len(), 1, "{records:#?}");
+    assert_eq!(records[0].reason, "lease_expired");
 }
 
 /// A batch whose chain stays live is forwarded whole.
@@ -710,6 +987,77 @@ async fn a_live_batch_is_forwarded() {
     assert_eq!(body.as_array().unwrap().len(), 2, "{body}");
     assert_eq!(s.upstream.recorded_calls().len(), 2);
     assert!(stopped(&s.decisions()).is_empty());
+}
+
+/// `budget refund` with the follow-up's id refunds the allow it names: the operator has the
+/// id the agent was answered with, and the follow-up itself charged nothing.
+#[tokio::test]
+async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
+    let s = Server::start(FakeMcpServer::new(&["read_file"])).await;
+    let v: Value = s
+        .client
+        .post(s.server.url("/admin/root-token"))
+        .bearer_auth(ADMIN)
+        .json(&json!({
+            "subject": "alice",
+            "issuer": "https://idp.example",
+            "agent": "coder",
+            "capabilities": [{"server": "github", "tool": "read_file", "limits": {"calls": 10}}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (token, lease) = (
+        v["access_token"].as_str().unwrap(),
+        v["lease"].as_str().unwrap(),
+    );
+    s.revoke_at_decision(1, lease);
+    let (_, _, body) = s.post(token, call(1, "read_file")).await;
+    let records = s.decisions();
+    let follow = stopped(&records);
+    assert_eq!(follow.len(), 1);
+    assert_lease_denial(&body, follow[0].id);
+    let allow = follow[0].decision_id.unwrap();
+    let refund = |id: Uuid| {
+        let s = &s;
+        async move {
+            let resp = s
+                .client
+                .post(s.server.url("/admin/budgets/refund"))
+                .bearer_auth(ADMIN)
+                .json(&json!({"decision_id": id}))
+                .send()
+                .await
+                .unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, v) = refund(follow[0].id).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["decision_id"], json!(allow), "{v}");
+    assert_eq!(v["refunded"], 1, "{v}");
+    // The admin record names the allow, as a refund by the allow's id does.
+    let audit_id = v["audit_id"].as_str().unwrap();
+    let record = s
+        .state
+        .audit
+        .entry_by_record_id(audit_id)
+        .unwrap()
+        .unwrap()
+        .record;
+    assert_eq!(record.tool, "admin.budget.refund");
+    let named = ToolCall::new(
+        "attenuo",
+        "admin.budget.refund",
+        json!({"decision_id": allow.to_string(), "reason": v["reason"], "refunded": 1}),
+    );
+    assert_eq!(record.arguments_digest, named.arguments_digest());
+    // Once: the allow's own id is now refused as refunded.
+    let (status, v) = refund(allow).await;
+    assert_eq!(status, 409, "{v}");
 }
 
 /// The gateway route: the re-check runs before the `200` the gateway would forward on.
