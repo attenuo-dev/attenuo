@@ -154,12 +154,11 @@ Code that builds these structs literally, matches these enums exhaustively, or i
 
 ## What was checked
 
-- `scripts/upgrade-smoke.sh`, run for this page on 2026-11-30 with release builds of the `v0.2.1` tag and of this checkout:
+- `scripts/upgrade-smoke.sh`, run for this page on 2026-11-30, last on the tree that includes the audit export (schema 9), with the script building the `v0.2.1` tag itself in a temporary worktree and debug builds of this checkout:
   - The 0.2.1 server wrote 10 entries at schema version 5, with one allowed call and one revoked lease.
-  - This checkout's server on the same file logged `database schema migrated ... from=5 to=8` and was ready 20.6 seconds after it started (the restart fence; the migration of a small file is quick).
+  - This checkout's server on the same file logged `database schema migrated ... from=5 to=9` and was ready 20.3 seconds after it started (the restart fence; the migration of a small file is quick). An earlier run, at schema 8 with release builds, took 20.6 seconds.
   - `audit verify` passed, entry 10 had the same hash as before, the lease revoked by 0.2.1 was still revoked, and a token 0.2.1 had issued was still allowed. That last one is true for this pair of versions only; plan for tokens to break.
-  - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 8.
+  - The 0.2.1 server then refused the migrated file with the message above, and the file stayed at version 9.
   - With the stop-and-copy backup put back, the 0.2.1 server started, verified its 10 entries, and refused the token the new server had issued with `lease_unknown`.
-  - The script can build the old tag itself in a temporary worktree; for this run the binaries were built beforehand and passed with `OLD_BIN_DIR`.
-- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 7, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
+- Unit and integration tests in `crates/attenuo-audit/tests/migrations.rs` build a file at each schema version from 0 to 8, with rows in every table, migrate it, and check every row value for value, the chain head and the checkpoint signatures. `a_version_5_file_gains_the_approval_certificate` starts from version 5, the schema of 0.2.1. Those fixtures are made by removing the newer parts from a current file, not by a released binary; the smoke script covers that.
 - Not checked: upgrades from 0.1.0, upgrades in Kubernetes, upgrades between chart versions, and a migration of a large file (how long it takes).
