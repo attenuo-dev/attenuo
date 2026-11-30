@@ -8,7 +8,8 @@
 # Template checks (need `helm`): `helm lint`, a render with the test values, a render with
 # every optional part on, and each value the chart must refuse (no publicUrl, an http://
 # publicUrl without allowInsecureHttp, no config, no policy, config together with
-# existingConfigSecret, an access mode that is not ReadWriteOnce). They also check what the
+# existingConfigSecret, an access mode that is not ReadWriteOnce, an image digest that is not
+# sha256:<64 hex>). They also check what the
 # rendered Deployment must always say: one replica, strategy Recreate, a non-root user, a
 # read-only root filesystem, no privilege, every capability dropped, the runtime's seccomp
 # profile, no service account token and no Service environment variables, resource requests
@@ -167,6 +168,10 @@ refuses "not both" --set publicUrl=https://a.example --set config=x --set existi
 refuses "not both" --set publicUrl=https://a.example --set config=x --set policy=x --set existingPolicyConfigMap=c
 refuses "ReadWriteOnce" --set publicUrl=https://a.example --set config=x --set policy=x \
     --set 'persistence.accessModes[0]=ReadWriteMany'
+refuses "image.digest must be sha256:" --set publicUrl=https://a.example --set config=x --set policy=x \
+    --set image.digest=latest
+refuses "image.digest must be sha256:" --set publicUrl=https://a.example --set config=x --set policy=x \
+    --set "image.digest=sha256:$(printf 'AB%.0s' $(seq 32))"
 echo "template checks passed"
 
 if [ "${1:-}" = "--template" ]; then

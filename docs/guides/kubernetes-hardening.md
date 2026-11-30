@@ -19,10 +19,10 @@ This page lists what the Helm chart in `deploy/helm/attenuo` does by default, wh
 | Metrics | off; when on, port 9100 with a ClusterIP Service of its own | Never on the main Service. No authentication: restrict it with a NetworkPolicy. |
 | Probes | startup `/healthz` (up to 5 minutes, for migrations), liveness `/healthz`, readiness `/readyz` | `/readyz` fails when the audit log or lease store does not answer, or the last append failed (a full disk). |
 | Shutdown | `terminationGracePeriodSeconds: 35` | 10 s drain, then the checkpoint sink and notifiers. |
-| Resources | *new*: requests `cpu: 100m`, `memory: 128Mi`; limit `memory: 1Gi`. Before: none. | No CPU limit, so the server is not throttled under a burst. See [capacity](capacity.md#memory) for what it used under load. |
+| Resources | *new*: requests `cpu: 100m`, `memory: 128Mi`; limit `memory: 1Gi`. Before: none. This is a breaking change for a pod that used more than 1 GiB ([upgrading](upgrading.md#every-breaking-change-since-021)). | No CPU limit, so the server is not throttled under a burst. See [capacity](capacity.md#memory) for what it used under load. |
 | Secrets | config in a Secret (mode `0440`); admin token from a Secret you create, as an environment variable; issuer key from a Secret you create (mode `0440`), mounted read-only | Without `issuerKey.existingSecret` the server creates the key on the data volume. |
 | Data volume | a `ReadWriteOnce` claim of 2 Gi, kept on `helm uninstall` | `ReadWriteMany` and any other mode are refused by the chart. |
-| Image | `ghcr.io/attenuo-dev/attenuo` at the chart's `appVersion`, `IfNotPresent` | *new*: `image.digest` pins a digest. |
+| Image | `ghcr.io/attenuo-dev/attenuo` at the chart's `appVersion`, `IfNotPresent` | *new*: `image.digest` pins a digest; the render fails unless it is `sha256:` and 64 lowercase hex digits. |
 | NetworkPolicy | none (*new*: optional, `networkPolicy.enabled`) | |
 | PodDisruptionBudget | none (*new*: optional, `podDisruptionBudget.enabled`) | See [Disruptions](#disruptions). |
 
@@ -50,9 +50,14 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
      egress:                 # empty means egress is not limited
        - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
        - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mcp-servers}}}]
-       - to: [{ipBlock: {cidr: 0.0.0.0/0}}]   # the IdP's JWKS and the sink, if outside the cluster
+       - to:                                 # the IdP's JWKS and the sink, outside the cluster
+           - ipBlock:
+               cidr: 0.0.0.0/0
+               except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]   # your pod and service CIDRs
          ports: [{port: 443, protocol: TCP}]
    ```
+
+   A plain `0.0.0.0/0` would also open port 443 of every pod and Service in the cluster. The `except` list keeps the cluster's own ranges out; put your cluster's pod and Service CIDRs there (the private ranges above are an example, and also exclude private hosts outside the cluster, such as an internal IdP, which then need a rule of their own). How a CNI treats Service IPs in `ipBlock` differs; check yours.
 
    With `egress` set, include DNS, every upstream MCP server, every IdP JWKS URL, the audit sink, the notifiers and the OpenTelemetry collector. Whether the kubelet's probes pass the policy depends on the CNI; most allow traffic from the node.
 5. **Use `ReadWriteOncePod`** if your CSI driver supports it (`persistence.accessModes[0]=ReadWriteOncePod`). `ReadWriteOnce` lets two pods on one node mount the volume; the server's lock file still keeps a second server out, but `ReadWriteOncePod` makes the cluster refuse it too.

@@ -79,13 +79,51 @@ In `scripts/upgrade-smoke.sh`, the new server was ready about 21 seconds after i
 
 ## Upgrading from 0.2.1 to the next release
 
-The CHANGELOG's Unreleased section lists every change. Three of them change what an operator or a program sees, beyond the schema 8 migration above:
+The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
-- **Admin reloads change nothing when their audit record cannot be written** (`BREAKING (admin API)`). `POST /admin/policies/reload`, `POST /admin/operators/reload` and `POST /admin/agents/reload` (`attenuo policy reload`, `attenuo admin operator reload`, `attenuo admin agent reload`) now write their audit record first. When it cannot be written they apply nothing and answer the new code `admin_action_not_audited`: `503 temporarily_unavailable` while the log waits at a checkpoint the external signer cannot sign (`[issuer.vault]` with Vault down), `500 server_error` when the audit log itself fails. In 0.2.1 they applied the change and answered `200` with `"audit_id": null`. A script that reloads must now treat these answers as "not applied" and try again later. The exception: an operators or agents reload that only takes away (removes entries, lowers a role, brings an `expires_at` forward) is still applied, and its record may use the checkpoint slack, so a leaked credential can be removed while Vault is down. `POST /admin/tls/reload` already changed nothing on failure; its error now carries the same code. `POST /admin/budgets/refund` still takes effect with `"audit_id": null` when its record cannot be written.
-- **Checkpoints at any seq.** An append batch that reaches several multiples of `[audit] checkpoint_every` signs one checkpoint, at the last; after a missed checkpoint the next append signs one of the head, which need not be a multiple. `attenuo audit verify` and the SDK verifiers accepted checkpoints at any seq already. A tool of your own that expects checkpoints only at multiples of `checkpoint_every` must not.
-- **The Rust library API** (`BREAKING (Rust API)`), for programs that link the crates: `attenuo_token::DetachedSigner::sign` returns `Result<String, TokenError>`; `TokenError` and `AuditError` have a new variant `Signer` (a `match` without a wildcard arm no longer compiles); `Issuer::private_key_pem` panics for an issuer made with `Issuer::with_external_signer` (use `try_private_key_pem`); `Issuer::with_external_signer` and `Issuer::trust_previous_public_key` return a `Result` and refuse a weak public key; `CheckpointKeys::from_jwks` refuses a weak Ed25519 key or a `kid` that does not match its `x`. Contexts that start with `attenuo-signer-` are reserved. The Python and TypeScript verifiers refuse the same weak keys and mismatched `kid`s.
+### Every BREAKING change since 0.2.1
 
-`[issuer.vault]` itself is new and optional: a config without it behaves as before. Moving an existing server's key to Vault is a key change, with its own steps ([Moving from a key file](deploying.md#moving-from-a-key-file)); do it apart from the upgrade, not in the same restart.
+For operators, in the order of an upgrade:
+
+- **Database, schema 6** (`approvals.x5t_s256`): back up the file first. After the start that migrates it, 0.2.1 refuses it ([Downgrade](#downgrade)).
+- **Database, schema 7** (`lease_resources`): the same. Existing leases stay bound to no resource.
+- **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
+- **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
+- **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.
+- **Admin API**: `POST /admin/policies/reload`, `/admin/operators/reload` and `/admin/agents/reload` (`attenuo policy reload`, `attenuo admin operator reload`, `attenuo admin agent reload`) now apply nothing when their audit record cannot be written, and answer `admin_action_not_audited` (503 while the log waits on a checkpoint the external signer cannot sign, 500 when the log fails). In 0.2.1 they applied the change and answered `200` with `"audit_id": null`. Scripts must treat these answers as "not applied" and try again. An operators or agents reload that only takes away is still applied. `POST /admin/tls/reload` uses the same code; `POST /admin/budgets/refund` still takes effect with `"audit_id": null`.
+- **MCP proxy**: an upstream's `401` (and a `407` that reaches attenuo) is now answered `502` with `upstream_auth_refused`, without the upstream's body. Fix the credential attenuo sends to that upstream (`[upstreams.credential]`); clients and SDKs that handled an upstream `401` now see a `502`.
+- **AuthZEN, `[authzen] allow_unsigned_chain`**: a PEP that asks for an approval for a DPoP-bound or certificate-bound hop on the unsigned path gets `approval_holder_required` and no approval. Have the hop ask with its own token, or have the PEP send the agent's token as the bearer.
+- **Approvals bound to the requester's key or certificate**: only a request that proves the same DPoP key or TLS client certificate consumes an approval, by identical retry too; a mismatch is `approval_invalid`. Agents must retry with the same key. Pass `--x5t-s256` / `x5t_s256` / `x5tS256` to `attenuo approval verify` and the SDK verifiers for an approval token of a certificate-bound hop.
+- **TypeScript SDK types**: `ApprovalClaims` has a required `x5tS256` property (`string | undefined`); code that builds one literally must set it.
+- **Server names `.` and `..`** are refused in `[[upstreams]]`, the catalog, `[[root_grants]]` and token capabilities. Rename such an upstream before the upgrade; tokens that name it stop verifying.
+- **ID-JAG `cnf`**: it must hold exactly one of `jkt` and `x5t#S256`, and nothing else; other shapes are `credential_cnf_unsupported`, and some refusal codes and their order changed. Make the IdP issue one of the two, and update anything that matched the old codes.
+- **Token `cnf`**: a token whose `cnf` holds `jkt` and another member is refused. attenuo never issued one; a third-party token of that shape stops working.
+- **Audit log readers, `upstream_credential`**: with `[upstreams.credential]` set, allowed records carry it, and an older `audit verify` reports the chain broken there. Upgrade every reader of the log (the CLI, the SDKs, your own) with the server.
+- **Audit log readers, `budget.refused`**: a `budget_exhausted` record has a `budget` member with `refused` only, which 0.1.0 to 0.2.1 report as corrupt. Upgrade the readers with the server, and do not run an older server or `audit verify` on the newer log. Test `budget.charged`, not the presence of `budget`, to see whether a call charged run limits.
+- **Audit log readers, `approval.blocked_until`**: with `[approvals] decline_blocks_retry_seconds` on, refused re-asks carry it, and an older `audit verify` reports the chain broken there. Upgrade the readers with the server.
+
+For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entry of the CHANGELOG, which names every field and type:
+
+- External signers: `DetachedSigner::sign` returns a `Result`; `TokenError` and `AuditError` have a `Signer` variant; `Issuer::private_key_pem` panics for an external signer (use `try_private_key_pem`); `with_external_signer` and `trust_previous_public_key` return a `Result`.
+- `LeaseRegistry` gains `record_cnf` and `lease_cnf`, and `CallContext` the field `token_presented` (set it to `true` only for the chain of the token the request presented).
+- `LeaseRegistry` gains `record_resources` and `resources`.
+- `Verifier::verify` refuses a token bound to resources: use `verify_for` or the named opt-out `verify_ignoring_resources`.
+- Resource fields on `Claims`, `IssueOptions`, `IssuedToken`, `ExchangeRequest`, `ProxyConfig` and `Authenticated`, new `TokenError` and `AuthError` variants, and `TokenSection::resource_indicators`.
+- `UpstreamConfig::credential`, `ProxyConfig::credentials`, `ToolCall::upstream_credential` and `DecisionRecord::upstream_credential`.
+- `NameError::DotSegment`.
+- `ReplayStore::is_used` (required).
+- `Confirmation` is an enum; new certificate-binding fields and the `AuthError::CertificateBinding` variant.
+- `ApprovalStore::take_approval` and `take_approval_by_id` take a `Holder` and return `ApprovalTake`; new `x5t_s256` fields.
+- `RecordBudget::refused`, new fields of `LimitHit` and `ChargeOutcome::Exhausted`.
+- `AuthDecision::declined`, `PipelineDecision::declined`, `ApprovalInfo::blocked_until` and `Holder::is_holder_of`.
+
+Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
+
+### Other changes to know about
+
+- **Checkpoints at any seq.** An append batch that reaches several multiples of `[audit] checkpoint_every` signs one checkpoint, at the last; after a missed checkpoint the next append signs one of the head, which need not be a multiple. `attenuo audit verify` and the SDK verifiers accepted checkpoints at any seq already; a tool of your own that expects only multiples must not.
+- **The SDK verifiers and `CheckpointKeys::from_jwks`** refuse a weak Ed25519 key and a JWKS entry whose `kid` does not match its `x`, as `attenuo audit verify` does.
+- **`[issuer.vault]`** is new and optional: a config without it behaves as before. Moving a key to Vault is a key change with its own steps ([Moving from a key file](deploying.md#moving-from-a-key-file)); do it apart from the upgrade.
 
 ## Before you upgrade
 

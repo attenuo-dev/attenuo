@@ -6,8 +6,9 @@ image:
   repository: ghcr.io/attenuo-dev/attenuo
   # Defaults to the chart's appVersion.
   tag: ""
-  # An image digest (sha256:<hex>). When set it is used in place of the tag, so the pod
-  # runs exactly the image you checked, even if the tag is moved.
+  # An image digest (sha256:<64 lowercase hex digits>; anything else fails the render).
+  # When set it is used in place of the tag, so the pod runs exactly the image you checked,
+  # even if the tag is moved.
   digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
