@@ -26,7 +26,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use clap::{Args, Subcommand};
 use hdrhistogram::Histogram;
 use serde::Serialize;
@@ -38,8 +38,8 @@ use tokio::time::Instant;
 
 use super::{
     check_answer, command_output, default_bin_dir, find_bin, free_port, mint_chain, post_json,
-    render_config, round1, wait_http, wait_tcp, AuditMode, Expect, Opts, Outcome, Proc, Stats,
-    WorkDir, ADMIN_TOKEN, POLICY, UPSTREAM,
+    render_config, round1, start, AuditMode, Expect, Opts, Outcome, Proc, Stats, WorkDir,
+    ADMIN_TOKEN, POLICY, UPSTREAM,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -573,9 +573,24 @@ async fn spawn_retrying(cmd: &mut Spawn) -> std::io::Result<tokio::process::Chil
 }
 
 async fn start_server(env: &Env, mode: AuditMode, so: ServerOpts) -> Result<Running> {
+    start::with_fresh_ports(mode.label(), |attempt| {
+        start_server_once(env, mode, so, attempt)
+    })
+    .await
+}
+
+/// One start attempt with fresh ports; [`start::with_fresh_ports`] tries again on a port clash.
+async fn start_server_once(
+    env: &Env,
+    mode: AuditMode,
+    so: ServerOpts,
+    attempt: u32,
+) -> Result<Running> {
     let label = mode.label();
-    let (sqlite, durability) = mode.settings(&env.work.0);
+    let dir = start::attempt_dir(&env.work.0, attempt)?;
+    let (sqlite, durability) = mode.settings(&dir);
     let (ob_port, up_port, metrics_port) = (free_port()?, free_port()?, free_port()?);
+    let ports = start::ports_text(ob_port, metrics_port, up_port);
     let mut cfg = render_config(
         ob_port,
         up_port,
@@ -592,11 +607,11 @@ async fn start_server(env: &Env, mode: AuditMode, so: ServerOpts) -> Result<Runn
             &format!("lease_interval_seconds = {s}"),
         );
     }
-    let cfg_path = env.work.0.join(format!("config-{label}.toml"));
+    let cfg_path = dir.join(format!("config-{label}.toml"));
     std::fs::write(&cfg_path, cfg)?;
-    let fake = match &env.fake_bin {
+    let mut fake = match &env.fake_bin {
         Some(bin) => {
-            let p = Proc {
+            let mut p = Proc {
                 child: spawn_retrying(
                     Spawn::new(bin)
                         .args(["--port", &up_port.to_string()])
@@ -607,13 +622,22 @@ async fn start_server(env: &Env, mode: AuditMode, so: ServerOpts) -> Result<Runn
                 .await
                 .context("start fake_mcp")?,
             };
-            wait_tcp(up_port).await?;
+            let up = start::Probe::Tcp(up_port);
+            start::wait_started(
+                "fake_mcp",
+                &mut p.child,
+                up,
+                &ports,
+                start::Log::Dropped(up_port),
+                start::START_BUDGET,
+            )
+            .await?;
             Some(p)
         }
         None => None,
     };
-    let log_path = env.work.0.join(format!("server-{label}.log"));
-    let server = Proc {
+    let log_path = dir.join(format!("server-{label}.log"));
+    let mut server = Proc {
         child: spawn_retrying(
             Spawn::new(&env.server_bin)
                 .arg("--config")
@@ -635,9 +659,24 @@ async fn start_server(env: &Env, mode: AuditMode, so: ServerOpts) -> Result<Runn
         .timeout(Duration::from_secs(30))
         .build()?;
     let base = format!("http://127.0.0.1:{ob_port}");
-    if let Err(e) = wait_http(&http, &format!("{base}/healthz")).await {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        bail!("{e}; server log:\n{log}");
+    let health = format!("{base}/healthz");
+    start::wait_started(
+        "attenuo-server",
+        &mut server.child,
+        start::Probe::Http(&http, &health),
+        &ports,
+        start::Log::File(&log_path),
+        start::START_BUDGET,
+    )
+    .await?;
+    if let Some(p) = fake.as_mut() {
+        start::still_running(
+            "fake_mcp",
+            &mut p.child,
+            up_port,
+            &ports,
+            start::Log::Dropped(up_port),
+        )?;
     }
     Ok(Running {
         _server: server,
