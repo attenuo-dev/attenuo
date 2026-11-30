@@ -440,6 +440,40 @@ impl AdminCredentials {
         out
     }
 
+    /// Whether `new` only takes away from `self`: every credential of `new` is one of `self`
+    /// (the same name and the same `token_sha256`) with the same role or a lower one, and an
+    /// `expires_at` no later (a credential that expires is never made one that does not), and
+    /// `[admin] token` is the same. Removing operators, demoting them and bringing their expiry
+    /// forward pass; anything else (a new operator, a new token, a higher role, a later or
+    /// dropped expiry) does not. Such a reload is a defensive action (ADR-0035): it is applied
+    /// even when its audit record must use the checkpoint slack.
+    pub fn only_narrows(&self, new: &Self) -> bool {
+        let legacy = |s: &Self| {
+            s.creds
+                .iter()
+                .find(|c| c.identity.name == LEGACY_OPERATOR)
+                .map(|c| (c.sha256, c.identity.role, c.identity.expires_at))
+        };
+        if legacy(self) != legacy(new) {
+            return false;
+        }
+        new.creds
+            .iter()
+            .filter(|n| n.identity.name != LEGACY_OPERATOR)
+            .all(|n| {
+                self.creds.iter().any(|o| {
+                    o.identity.name == n.identity.name
+                        && ct_eq32(&o.sha256, &n.sha256)
+                        && n.identity.role <= o.identity.role
+                        && match (o.identity.expires_at, n.identity.expires_at) {
+                            (_, None) => o.identity.expires_at.is_none(),
+                            (None, Some(_)) => true,
+                            (Some(was), Some(now)) => now <= was,
+                        }
+                })
+            })
+    }
+
     /// The identity whose token is `token`, if it has not expired at `now`.
     ///
     /// The token is hashed once, and the digest is compared with every credential in constant
@@ -767,6 +801,58 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    /// `only_narrows`: removing an operator, lowering a role and bringing an expiry forward
+    /// only take away; a new operator, a new token, a higher role, a later expiry and a
+    /// dropped expiry each widen.
+    #[test]
+    fn only_removing_lowering_or_shortening_narrows() {
+        let tok: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let base = [
+            op("alice", &tok[0], AdminRole::Operator),
+            expiring("bob", &tok[1], AdminRole::Admin, "2027-01-01T00:00:00Z"),
+            op("carol", &tok[2], AdminRole::Viewer),
+        ];
+        let old = AdminCredentials::from_config(&AdminSection {
+            operators: base.to_vec(),
+            ..AdminSection::default()
+        })
+        .unwrap();
+        let narrows = |ops: &[AdminOperator]| old.only_narrows(&old.with_operators(ops).unwrap());
+        let bob = |role, until: &str| expiring("bob", &tok[1], role, until);
+        // Taking away.
+        assert!(narrows(&base));
+        assert!(narrows(&base[..2]));
+        assert!(narrows(&[]));
+        assert!(narrows(&[
+            op("alice", &tok[0], AdminRole::Viewer),
+            bob(AdminRole::Admin, "2026-12-01T00:00:00Z"),
+        ]));
+        assert!(narrows(&[expiring(
+            "alice",
+            &tok[0],
+            AdminRole::Operator,
+            "2026-12-01T00:00:00Z"
+        )]));
+        // Widening.
+        assert!(!narrows(&[op("alice", &tok[0], AdminRole::Admin)]));
+        assert!(!narrows(&[op("dave", &tok[3], AdminRole::Viewer)]));
+        assert!(!narrows(&[op("alice", &tok[3], AdminRole::Operator)]));
+        assert!(!narrows(&[bob(AdminRole::Admin, "2027-06-01T00:00:00Z")]));
+        assert!(!narrows(&[op("bob", &tok[1], AdminRole::Admin)]));
+        // A name that changes hands with the token is a new operator.
+        assert!(!narrows(&[op("dave", &tok[2], AdminRole::Viewer)]));
+        // `[admin] token` is never narrowed by an operators reload: a different one is not
+        // the same set.
+        let with_legacy = AdminCredentials::from_config(&AdminSection {
+            token: Some(tok[3].clone()),
+            operators: base.to_vec(),
+            ..AdminSection::default()
+        })
+        .unwrap();
+        assert!(!old.only_narrows(&with_legacy));
+        assert!(!with_legacy.only_narrows(&old));
     }
 
     /// A reload keeps `[admin] token`, checks the new list as at startup against it, and

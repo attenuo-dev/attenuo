@@ -64,7 +64,8 @@ impl Checkpoint {
     /// # Errors
     ///
     /// [`AuditError::TimeFormat`] when `now` cannot be written as RFC 3339 (a year outside
-    /// 0000..=9999).
+    /// 0000..=9999); [`AuditError::Signer`] when an external signer holds the key and gives no
+    /// usable signature.
     pub fn sign(
         signer: &attenuo_token::DetachedSigner,
         seq: u64,
@@ -78,8 +79,18 @@ impl Checkpoint {
             kid: signer.kid(),
             signature: String::new(),
         };
-        cp.signature = signer.sign(CHECKPOINT_CONTEXT, &cp.signing_payload());
+        cp.signature = signer
+            .sign(CHECKPOINT_CONTEXT, &cp.signing_payload())
+            .map_err(signer_error)?;
         Ok(cp)
+    }
+}
+
+/// A signing failure as an [`AuditError`]: an external signer's, the only kind there is.
+fn signer_error(e: attenuo_token::TokenError) -> AuditError {
+    match e {
+        attenuo_token::TokenError::Signer(e) => AuditError::Signer(e),
+        other => AuditError::Storage(format!("checkpoint not signed: {other}")),
     }
 }
 
@@ -171,7 +182,7 @@ impl Anchor {
     /// # Errors
     ///
     /// [`AuditError::TimeFormat`] when `now` cannot be written as RFC 3339 (a year outside
-    /// 0000..=9999).
+    /// 0000..=9999); [`AuditError::Signer`] as for [`Checkpoint::sign`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer: &attenuo_token::DetachedSigner,
@@ -194,7 +205,9 @@ impl Anchor {
             kid: signer.kid(),
             signature: String::new(),
         };
-        a.signature = signer.sign(ANCHOR_CONTEXT, &a.signing_payload());
+        a.signature = signer
+            .sign(ANCHOR_CONTEXT, &a.signing_payload())
+            .map_err(signer_error)?;
         Ok(a)
     }
 
@@ -259,7 +272,9 @@ impl CheckpointKeys {
     /// # Errors
     ///
     /// [`AuditError::Jwks`] when the document has no `keys` array, or when an Ed25519 OKP entry's
-    /// `x` is not base64url or does not decode to 32 bytes.
+    /// `x` is not base64url, does not decode to 32 bytes, is a weak key
+    /// ([`attenuo_token::is_weak_ed25519_key`]), or is not the key its `kid` names (the
+    /// server's `kid` is the first 16 bytes of the SHA-256 of the key's SPKI DER, base64url).
     pub fn from_jwks(jwks: &Value) -> Result<Self, AuditError> {
         let list = jwks
             .get("keys")
@@ -277,10 +292,24 @@ impl CheckpointKeys {
             let raw = URL_SAFE_NO_PAD
                 .decode(x)
                 .map_err(|e| AuditError::Jwks(format!("key `{kid}`: bad `x`: {e}")))?;
-            if raw.len() != 32 {
+            let Ok(x32) = <[u8; 32]>::try_from(raw.as_slice()) else {
                 return Err(AuditError::Jwks(format!(
                     "key `{kid}`: Ed25519 key must be 32 bytes, got {}",
                     raw.len()
+                )));
+            };
+            // Under a key of small order some signatures verify for every message.
+            if attenuo_token::is_weak_ed25519_key(&x32) {
+                return Err(AuditError::Jwks(format!(
+                    "key `{kid}`: a point of small order or not canonically encoded, refused"
+                )));
+            }
+            // The server's kid is a digest of the key, so a kid that names another key is a
+            // JWKS that was edited, or is not the server's.
+            let own = attenuo_token::Issuer::public_key_id(x32);
+            if kid != own {
+                return Err(AuditError::Jwks(format!(
+                    "key `{kid}`: the kid is not the one of its `x` (`{own}`)"
                 )));
             }
             keys.insert(kid.to_string(), raw);

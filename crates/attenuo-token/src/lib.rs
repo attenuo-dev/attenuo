@@ -1,8 +1,8 @@
 //! Delegation tokens for `attenuo`: RFC 8693-style token exchange carrying a signed
 //! [`DelegationChain`](attenuo_core::DelegationChain).
 //!
-//! An [`Issuer`] holds an Ed25519 key and mints short-lived JWTs (`alg` = EdDSA,
-//! `typ` = `attenuo+jwt`). A [`Verifier`] holds only the public key and checks tokens
+//! An [`Issuer`] holds an Ed25519 key (or an [`ExternalSigner`] that holds it, ADR-0035) and
+//! mints short-lived JWTs (`alg` = EdDSA, `typ` = `attenuo+jwt`). A [`Verifier`] holds only the public key and checks tokens
 //! strictly. The guarantees are:
 //!
 //! 1. **The originating-user block is signed once.** At [`Issuer::issue_root`] the issuer signs
@@ -88,6 +88,7 @@ pub mod error;
 pub mod exchange;
 pub mod issuer;
 mod keys;
+pub mod signer;
 pub mod verifier;
 
 pub use approval::{ApprovalClaims, ApprovalGrant, ApprovalMismatch, APPROVAL_TOKEN_TYPE};
@@ -103,4 +104,6 @@ pub use exchange::{
     TOKEN_EXCHANGE_GRANT_TYPE,
 };
 pub use issuer::{IssueOptions, IssuedToken, Issuer, IssuerConfig};
+pub use keys::is_weak_ed25519_key;
+pub use signer::{ExternalSigner, SignerError, SignerErrorKind};
 pub use verifier::{VerifiedToken, Verifier};

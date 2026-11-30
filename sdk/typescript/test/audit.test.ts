@@ -25,6 +25,8 @@ import {
   EXPORT_FORMAT,
   GENESIS_HASH,
   isBlank,
+  isWeakEd25519Key,
+  keyId,
   lastShippedSeq,
   type ShippedLine,
 } from "../src/audit.js";
@@ -36,7 +38,8 @@ type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-exp
 let priv: CryptoKey;
 let jwks: { keys: Obj[] };
 let rawPub: Uint8Array;
-const KID = "k1";
+// The server's kid of the key, set below: a JWKS whose kid names another key is refused.
+let KID: string;
 
 beforeAll(async () => {
   const pair = (await crypto.subtle.generateKey("Ed25519", true, [
@@ -45,6 +48,7 @@ beforeAll(async () => {
   ])) as CryptoKeyPair;
   priv = pair.privateKey;
   rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  KID = await keyId(rawPub);
   jwks = { keys: [{ kty: "OKP", crv: "Ed25519", kid: KID, x: b64(rawPub) }] };
 });
 
@@ -1259,5 +1263,53 @@ describe("lastShippedSeq", () => {
     expect(() => Math.max(...seqs)).toThrow(RangeError);
     expect(lastShippedSeq(many)).toBe(n - 1);
     expect(lastShippedSeq([])).toBeUndefined();
+  });
+});
+
+// The same vectors as the Rust test of `is_weak_ed25519_key` and the Python SDK's: the eight
+// points of small order (with either sign bit, those that are canonically encoded) and
+// y = p - 1, p, p + 1.
+const WEAK_KEYS = [
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000080",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+];
+
+const fromHex = (h: string): Uint8Array =>
+  Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
+
+describe("checkpoint keys", () => {
+  it.each(WEAK_KEYS)("refuses the weak key %s in a JWKS and a kid map", async (hex) => {
+    const raw = fromHex(hex);
+    expect(isWeakEd25519Key(raw)).toBe(true);
+    const weak = { keys: [{ kty: "OKP", crv: "Ed25519", kid: await keyId(raw), x: b64(raw) }] };
+    const text = lines(await makeExport()).join("");
+    for (const keys of [weak, { k: raw }]) {
+      await expect(verifyExport(text, { checkpointPublicKeys: keys })).rejects.toThrow(
+        /small order/,
+      );
+    }
+  });
+
+  it("refuses a JWKS kid that names another key", async () => {
+    expect(isWeakEd25519Key(rawPub)).toBe(false);
+    const other = (await crypto.subtle.generateKey("Ed25519", true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const otherRaw = new Uint8Array(await crypto.subtle.exportKey("raw", other.publicKey));
+    const swapped = { keys: [{ ...jwks.keys[0], x: b64(otherRaw) }] };
+    const text = lines(await makeExport()).join("");
+    await expect(verifyExport(text, { checkpointPublicKeys: swapped })).rejects.toThrow(
+      /is not the one of its `x`/,
+    );
+    expect((await verifyExport(text, { checkpointPublicKeys: jwks })).ok).toBe(true);
   });
 });

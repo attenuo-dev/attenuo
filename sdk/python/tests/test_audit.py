@@ -26,6 +26,8 @@ from attenuo.audit import (
     LinkProblem,
     ShippedAnchor,
     ShippedMismatch,
+    _is_weak_ed25519_key,
+    _key_id,
     cross_check,
     entry_hash,
     parse_shipped,
@@ -37,7 +39,8 @@ from attenuo.audit import (
 from .helpers import b64
 
 KEY = Ed25519PrivateKey.generate()
-KID = "k1"
+# The server's kid of the key: a JWKS whose kid names another key is refused.
+KID = _key_id(KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
 JWKS = {
     "keys": [
         {
@@ -1105,3 +1108,47 @@ def test_an_unsigned_integer_written_with_a_fraction_or_exponent_is_refused(
     header = json.dumps(objs[0]).replace('"from": 1', f'"from": {written}')
     with pytest.raises(ExportError, match="`from` must be a non-negative integer"):
         verify_export([header + "\n", *lines(objs[1:])], checkpoint_public_keys=JWKS)
+
+
+# The same vectors as the Rust test of `is_weak_ed25519_key`: the eight points of small
+# order (with either sign bit, those that are canonically encoded) and y = p - 1, p, p + 1.
+WEAK_KEYS = [
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+]
+
+
+@pytest.mark.parametrize("hex_key", WEAK_KEYS)
+def test_a_weak_key_is_refused_in_a_jwks_and_a_kid_map(hex_key: str) -> None:
+    raw = bytes.fromhex(hex_key)
+    assert _is_weak_ed25519_key(raw)
+    jwks = {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": _key_id(raw), "x": b64(raw)}]}
+    for keys in (jwks, {"k": raw}):
+        with pytest.raises(ExportError, match="small order"):
+            verify_export(lines(make_export()), checkpoint_public_keys=keys)
+
+
+def test_a_jwks_kid_that_names_another_key_is_refused() -> None:
+    assert not _is_weak_ed25519_key(KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+    other = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    swapped = {"keys": [dict(JWKS["keys"][0], x=b64(other))]}
+    with pytest.raises(ExportError, match="is not the one of its `x`"):
+        verify_export(lines(make_export()), checkpoint_public_keys=swapped)
+    # The golden JWKS, the server's own, still loads; its kid is the one of its key.
+    golden_keys = json.loads((GOLDEN / "jwks.json").read_text())["keys"][0]
+    assert _key_id(_b64(golden_keys["x"])) == golden_keys["kid"]
+    assert verify_export(lines(make_export()), checkpoint_public_keys=JWKS).ok
+
+
+def _b64(text: str) -> bytes:
+    import base64
+
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
