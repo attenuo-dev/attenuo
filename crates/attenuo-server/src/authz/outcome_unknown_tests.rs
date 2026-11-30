@@ -127,10 +127,11 @@ fn a_record_found_after_a_failed_commit_keeps_its_charge_and_its_approval() {
     assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 0\n"));
 }
 
-/// The record confirmed absent: both the refund and the give-back happen, as before.
+/// The record confirmed absent (the commit was left open by `SQLITE_BUSY` and rolled back):
+/// both the refund and the give-back happen, as before.
 #[test]
 fn a_record_confirmed_absent_is_refunded_and_its_approval_given_back() {
-    let (after, metrics) = run(CommitFault::ErrorWithoutCommit, true);
+    let (after, metrics) = run(CommitFault::BusyLeftOpen, true);
     assert_eq!(
         after,
         After {
@@ -143,13 +144,31 @@ fn a_record_confirmed_absent_is_refunded_and_its_approval_given_back() {
     assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 1\n"));
 }
 
+/// A disk fault at the commit that SQLite rolled back itself: the lookup finds no row, but
+/// the batch may still come back at the next WAL recovery. Nothing is refunded or given back.
+#[test]
+fn a_disk_fault_at_the_commit_keeps_the_charge_and_the_approval_with_no_row() {
+    let (after, metrics) = run(CommitFault::AutoRolledBack, true);
+    assert_eq!(
+        after,
+        After {
+            approval: ApprovalState::Consumed,
+            charged: true,
+            in_log: false,
+        }
+    );
+    assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 1\n"));
+    assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 0\n"));
+}
+
 /// No answer from the lookup: nothing is refunded or given back, whether the record is in
 /// the log or not.
 #[test]
 fn no_answer_from_the_lookup_refunds_nothing() {
     for (fault, in_log) in [
         (CommitFault::ErrorAfterCommit, true),
-        (CommitFault::ErrorWithoutCommit, false),
+        (CommitFault::AutoRolledBack, false),
+        (CommitFault::BusyLeftOpen, false),
     ] {
         let (after, metrics) = run(fault, false);
         assert_eq!(

@@ -738,8 +738,9 @@ impl Metrics {
         out
     }
 
-    /// Count one audit append whose commit failed with its outcome open and that the store
-    /// could not show absent (`audit_append_outcome_unknown_total`, ADR-0037 section 10).
+    /// Count one audit append that failed with `OutcomeUnknown`: its commit failed and the
+    /// store could not confirm its record absent (`audit_append_outcome_unknown_total`,
+    /// ADR-0037 section 10).
     pub fn audit_outcome_unknown(&self) {
         self.audit_outcome_unknown.fetch_add(1, Ordering::Relaxed);
     }
@@ -1142,9 +1143,9 @@ impl Metrics {
         simple_counter(
             &mut out,
             "audit_append_outcome_unknown_total",
-            "Audit appends whose commit failed with its outcome open and that the store could \
-             not show absent: the record may be in the log. Each request was refused and kept \
-             what it charged; the server log names each one, to reconcile.",
+            "Audit appends that failed with OutcomeUnknown: the commit failed and the store \
+             could not confirm the record absent, so it may be in the log, now or after \
+             recovery. The request was refused; see the server's error log to reconcile.",
             &self.audit_outcome_unknown,
         );
         let shed = self.append.get().and_then(|a| (a.0)()).unwrap_or_default();

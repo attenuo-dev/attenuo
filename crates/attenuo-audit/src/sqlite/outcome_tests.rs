@@ -3,9 +3,10 @@
 //! batch's first record id, and the batch is never written again.
 //!
 //! The failures are injected at the `COMMIT` ([`SqliteAudit::fail_next_commit`]), so each
-//! run is the same: the batch committed and the commit then reported an I/O error, the batch
-//! rolled back and the commit reported one, or the commit reported `SQLITE_BUSY` with its
-//! transaction left open, as SQLite does.
+//! run is the same: the batch committed and the commit then reported an I/O error, SQLite
+//! rolled the batch back itself and reported one (as when the WAL sync fails, with the frames
+//! already written), or the commit reported `SQLITE_BUSY` with its transaction left open, as
+//! SQLite does. Only the last can be confirmed absent.
 
 use std::cell::Cell;
 
@@ -64,17 +65,18 @@ fn a_committed_batch_whose_commit_failed_is_found_and_never_written_twice() {
     assert!(log.verify_chain().unwrap().ok);
 }
 
-/// An I/O error at the commit of a batch that rolled back: every record fails as not
-/// committed (an ordinary error, so the caller refunds), nothing is stored, and the batch is
-/// not tried again record by record.
+/// An I/O error at the commit of a batch that SQLite rolled back itself: the lookup finds no
+/// row, but that says nothing about the disk (the WAL frames may be there, to come back at the
+/// next recovery). Every record fails with `OutcomeUnknown { found: false }`, so no caller
+/// refunds, and the batch is not tried again record by record.
 #[test]
-fn an_absent_batch_fails_as_not_committed_and_is_not_retried() {
+fn a_batch_sqlite_rolled_back_itself_stays_unknown_and_is_not_retried() {
     let log = SqliteAudit::open_in_memory().unwrap();
     let batch = records(0, 3);
-    log.fail_next_commit(CommitFault::ErrorWithoutCommit, true);
+    log.fail_next_commit(CommitFault::AutoRolledBack, true);
     let out = log.inner.append_batch(batch.clone(), false);
     assert_eq!(out.len(), 3);
-    assert!(out.iter().all(is_absent), "{out:?}");
+    assert!(out.iter().all(|r| is_found(r, false)), "{out:?}");
     for r in &batch {
         assert_eq!(stored(&log, r), 0, "record {} not stored", r.id);
     }
@@ -83,12 +85,14 @@ fn an_absent_batch_fails_as_not_committed_and_is_not_retried() {
 }
 
 /// A lookup that gives no answer: every record fails with `OutcomeUnknown { found: false }`,
-/// whether the batch committed or not, so no caller refunds.
+/// whether the batch committed or not, and even when the transaction was left open and rolled
+/// back, so no caller refunds.
 #[test]
 fn no_answer_from_the_lookup_fails_every_record_as_unknown() {
     for fault in [
         CommitFault::ErrorAfterCommit,
-        CommitFault::ErrorWithoutCommit,
+        CommitFault::AutoRolledBack,
+        CommitFault::BusyLeftOpen,
     ] {
         let log = SqliteAudit::open_in_memory().unwrap();
         let batch = records(0, 4);
@@ -105,7 +109,7 @@ fn no_answer_from_the_lookup_fails_every_record_as_unknown() {
 
 /// A commit that fails with `SQLITE_BUSY` leaves its transaction open, with its rows: the
 /// lookup rolls it back first, so it does not read its own uncommitted rows, and the batch is
-/// confirmed absent.
+/// confirmed absent, the one case where it is: an ordinary error, which its caller may undo.
 #[test]
 fn a_commit_left_open_is_rolled_back_before_the_lookup() {
     let log = SqliteAudit::open_in_memory().unwrap();
@@ -128,11 +132,15 @@ fn a_single_append_gets_the_same_answers() {
     let r = record(0);
     assert!(is_found(&log.append(r.clone()), true));
     assert_eq!(stored(&log, &r), 1);
-    log.fail_next_commit(CommitFault::ErrorWithoutCommit, true);
+    log.fail_next_commit(CommitFault::AutoRolledBack, true);
     let r = record(1);
+    assert!(is_found(&log.append(r.clone()), false));
+    assert_eq!(stored(&log, &r), 0);
+    log.fail_next_commit(CommitFault::BusyLeftOpen, true);
+    let r = record(2);
     assert!(is_absent(&log.append(r.clone())));
     assert_eq!(stored(&log, &r), 0);
-    assert_eq!(log.append(record(2)).unwrap().seq, 2);
+    assert_eq!(log.append(record(3)).unwrap().seq, 2);
 }
 
 /// A writer thread that stops after it took a record (it panics after the commit) leaves
@@ -152,13 +160,15 @@ fn a_writer_that_stops_after_taking_a_record_answers_outcome_unknown() {
     assert_eq!(entry.map(|e| e.seq), Some(1));
 }
 
-/// After an uncertain commit the remembered head is right in both outcomes: no later append
-/// latches the signer, whether the batch committed or not.
+/// After an uncertain commit the remembered head is right in every outcome: no later append
+/// latches the signer, whether the batch committed, may have, or did not. Only a batch found
+/// committed is handed over; one whose outcome stays unknown, or that is absent, is not.
 #[test]
 fn uncertain_commits_never_latch_the_signer() {
     for fault in [
         CommitFault::ErrorAfterCommit,
-        CommitFault::ErrorWithoutCommit,
+        CommitFault::AutoRolledBack,
+        CommitFault::BusyLeftOpen,
     ] {
         let signer = issuer();
         let log = SqliteAudit::open_in_memory()
@@ -321,31 +331,101 @@ fn the_engine_never_commits_an_uncertain_transaction_again() {
     assert!(is_found(&out[0], true) && is_absent(&out[1]) && is_absent(&out[2]));
 }
 
-/// The rule of section 10 itself: a row means committed, no row means absent, no answer
-/// means unknown.
+/// The rule of section 10 itself: a row means committed; no row means absent only when the
+/// transaction was left open (and rolled back), and unknown when the store ended it itself;
+/// no answer means unknown.
 #[test]
 fn settle_commit_reads_the_lookup() {
     let entries = vec![entry(3, record(0)), entry(4, record(1))];
-    let ours = Ok(Some((3, "h3".to_string())));
+    for left_open in [false, true] {
+        let ours = Ok(Some((3, "h3".to_string())));
+        assert_eq!(
+            chain_engine::settle_commit(&entries, left_open, ours),
+            Outcome::Committed { ours: true }
+        );
+        assert_eq!(
+            chain_engine::settle_commit(&entries, left_open, Ok(Some((7, "h3".to_string())))),
+            Outcome::Committed { ours: false }
+        );
+        assert_eq!(
+            chain_engine::settle_commit(&entries, left_open, Err(AuditError::Poisoned)),
+            Outcome::Unknown
+        );
+        assert_eq!(
+            chain_engine::settle_commit(&[], left_open, Err(AuditError::Poisoned)),
+            Outcome::Absent
+        );
+    }
     assert_eq!(
-        chain_engine::settle_commit(&entries, ours),
-        Outcome::Committed { ours: true }
-    );
-    assert_eq!(
-        chain_engine::settle_commit(&entries, Ok(Some((7, "h3".to_string())))),
-        Outcome::Committed { ours: false }
-    );
-    assert_eq!(
-        chain_engine::settle_commit(&entries, Ok(None)),
+        chain_engine::settle_commit(&entries, true, Ok(None)),
         Outcome::Absent
     );
     assert_eq!(
-        chain_engine::settle_commit(&entries, Err(AuditError::Poisoned)),
+        chain_engine::settle_commit(&entries, false, Ok(None)),
         Outcome::Unknown
     );
-    assert_eq!(
-        chain_engine::settle_commit(&[], Err(AuditError::Poisoned)),
-        Outcome::Absent
+}
+
+/// A failed commit left its transaction open, and the lookup's `ROLLBACK` did not end it: the
+/// lookup does not run inside it (it would read the batch's own uncommitted rows and call them
+/// committed). Every record fails with `OutcomeUnknown { found: false }`, nothing is handed
+/// over, and the next append, which cannot begin, fails as not committed and commits nothing.
+#[test]
+fn a_transaction_the_rollback_left_open_gets_no_lookup() {
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 4)
+        .with_inline_signer();
+    let batch = records(0, 2);
+    log.fail_next_commit(CommitFault::BusyRollbackStaysOpen, true);
+    let out = log.inner.append_batch(batch.clone(), false);
+    assert!(out.iter().all(|r| is_found(r, false)), "{out:?}");
+    let next = log.append(record(9));
+    assert!(matches!(&next, Err(e) if !e.may_be_in_log()), "{next:?}");
+    log.with_connection(|c| {
+        c.execute_batch("ROLLBACK")?;
+        Ok(())
+    })
+    .unwrap();
+    for r in &batch {
+        assert_eq!(stored(&log, r), 0);
+    }
+    assert_eq!(log.append(record(10)).unwrap().seq, 1);
+    assert_eq!(log.signer_stats().latched_at, None);
+}
+
+/// The lookup finds the batch's first record id in a row that is not the batch's own (an
+/// earlier entry with the same record id): the record is in the log, so its caller keeps what
+/// it charged, but the batch's own rows are not handed over to the signer as committed. Were
+/// they, the signer would remember a head that is not in the log and the next appends would
+/// latch it.
+#[test]
+fn a_row_found_that_is_not_the_batch_own_is_not_handed_over() {
+    let signer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(signer.detached_signer(), 4)
+        .with_inline_signer();
+    let first = record(0);
+    log.append(first.clone()).unwrap();
+    log.append(record(1)).unwrap();
+    let mut batch = vec![first.clone()];
+    batch.extend(records(2, 2));
+    log.fail_next_commit(CommitFault::AutoRolledBack, true);
+    let out = log.inner.append_batch(batch, false);
+    assert!(out.iter().all(|r| is_found(r, true)), "{out:?}");
+    assert_eq!(stored(&log, &first), 1);
+    for (i, n) in (10..16).zip(1u64..) {
+        assert_eq!(log.append(record(i)).unwrap().seq, 2 + n);
+    }
+    log.settle_checkpoints().unwrap();
+    let stats = log.signer_stats();
+    assert_eq!(stats.latched_at, None, "{stats:?}");
+    assert_eq!(stats.refused_rows, 0, "{stats:?}");
+    assert!(
+        log.verify_chain_signed(&checkpoint_keys(&[&signer]))
+            .unwrap()
+            .ok
     );
 }
 

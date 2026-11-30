@@ -179,12 +179,13 @@ pub enum AuditError {
         seq: u64,
     },
     /// The commit of the append's batch failed in a way that leaves its outcome open (an I/O
-    /// error or a lost connection at the commit, a busy timeout at the commit, a writer that
-    /// stopped after taking the record), and the store could not show that the batch is
-    /// absent from the log (ADR-0037 section 10). The store looked the batch's first record
-    /// id up before it answered. With `found`, the lookup found it: the batch committed and
-    /// this record is in the log. Without, the lookup gave no answer: the record may be in
-    /// the log or not. Either way the caller denies, and must not undo what the decision
+    /// error, a full disk or a lost connection at the commit, a busy timeout at the commit, a
+    /// writer that stopped after taking the record), and the store could not confirm that
+    /// the batch is absent from the log (ADR-0037 section 10). The store looked the batch's
+    /// first record id up before it answered. With `found`, the lookup found it: the batch
+    /// committed and this record is in the log. Without, the lookup gave no answer, or found
+    /// no row after the database ended the transaction itself (on SQLite, WAL recovery may
+    /// still replay it): the record may be in the log, now or later. Either way the caller denies, and must not undo what the decision
     /// charged or give an approval back ([`AuditError::may_be_in_log`]). The batch is never
     /// written again, so no record id is stored twice.
     #[error(
@@ -193,7 +194,7 @@ pub enum AuditError {
         if *found {
             "the lookup found its batch in the log"
         } else {
-            "the lookup gave no answer"
+            "its absence could not be confirmed"
         }
     )]
     OutcomeUnknown {

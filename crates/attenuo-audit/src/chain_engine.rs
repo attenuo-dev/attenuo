@@ -438,9 +438,10 @@ pub(crate) enum CommitFailure {
     /// statement, a constraint, a latch, the `BEGIN`), so its records may be committed again.
     /// The error, and the records back, in order.
     NotCommitted(AuditError, Vec<DecisionRecord>),
-    /// Its commit was sent and the store cannot say whether it is durable: an I/O error, a
-    /// lost connection or a busy timeout at the commit itself. The store looked the
-    /// transaction's first record id up before answering ([`settle_commit`]). It is never
+    /// Its commit was sent and failed: an I/O error, a full disk, a lost connection or a busy
+    /// timeout at the commit itself. The store looked the transaction's first record id up
+    /// before answering ([`settle_commit`]); it is absent only when the transaction was left
+    /// open and rolled back. It is never
     /// committed again, whole or record by record: that could store a record id twice.
     Uncertain(Uncertain),
 }
@@ -475,20 +476,30 @@ pub(crate) enum Outcome {
         /// The row found is the transaction's own first entry.
         ours: bool,
     },
-    /// The lookup answered and the record is not there: nothing of the transaction committed.
+    /// The transaction was left open and rolled back, and the record is not there: nothing
+    /// of the transaction committed.
     Absent,
-    /// The lookup gave no answer: the transaction may have committed or not.
+    /// The lookup gave no answer, or found nothing after the store ended the transaction
+    /// itself: the transaction may be durable or not.
     Unknown,
 }
 
 /// The rule of ADR-0037 section 10 for a commit whose outcome was open, the same for every
 /// store: `found` is the store's lookup of the first record id of `entries` (the entries the
-/// transaction wrote), as `(seq, entry_hash)` of the row that holds it. A row means the
-/// transaction committed; a lookup that answered with no row means it did not; a lookup that
-/// failed means the outcome stays unknown. A transaction commits whole, so its first record
-/// stands for all of them.
+/// transaction wrote), as `(seq, entry_hash)` of the row that holds it, and `left_open` says
+/// whether the store's transaction was still open right after the failed commit (the store
+/// then rolled it back before the lookup, and the lookup fails if it could not).
+///
+/// - A row means the transaction committed. A transaction commits whole, so its first record
+///   stands for all of them.
+/// - No row means absent only when the transaction was left open and the store rolled it
+///   back: nothing of it can be durable. When the store ended the transaction itself (an I/O
+///   error, a full disk), no row says nothing about the disk: the batch may have reached it
+///   and come back at the next recovery. The outcome stays unknown.
+/// - A lookup that failed leaves the outcome unknown.
 pub(crate) fn settle_commit(
     entries: &[AuditEntry],
+    left_open: bool,
     found: Result<Option<(u64, String)>, AuditError>,
 ) -> Outcome {
     let Some(first) = entries.first() else {
@@ -499,8 +510,8 @@ pub(crate) fn settle_commit(
         Ok(Some((seq, hash))) => Outcome::Committed {
             ours: seq == first.seq && hash == first.entry_hash,
         },
-        Ok(None) => Outcome::Absent,
-        Err(_) => Outcome::Unknown,
+        Ok(None) if left_open => Outcome::Absent,
+        Ok(None) | Err(_) => Outcome::Unknown,
     }
 }
 
