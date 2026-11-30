@@ -104,6 +104,9 @@ pub struct SqliteLeaseStore {
     /// Tests: run once by `register_issued` inside its transaction, after the lease row.
     #[cfg(any(test, feature = "testing"))]
     issue_hook: crate::lease::IssueHook,
+    /// Tests: how many `find_spans` calls ran, and how many probes they looked up in all.
+    #[cfg(any(test, feature = "testing"))]
+    span_lookups: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
 }
 
 /// A test hook run inside `add_spans`'s redo transaction, on its connection.
@@ -252,6 +255,8 @@ impl SqliteLeaseStore {
             before_register: AfterRead::default(),
             #[cfg(any(test, feature = "testing"))]
             issue_hook: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            span_lookups: Default::default(),
         })
     }
 
@@ -1496,6 +1501,12 @@ impl RunState for SqliteLeaseStore {
         chain_id: &LeaseId,
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.span_lookups.0.fetch_add(1, SeqCst);
+            self.span_lookups.1.fetch_add(probes.len() as u64, SeqCst);
+        }
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction()?;
         let mut hits = Vec::new();
@@ -2259,6 +2270,18 @@ impl SqliteLeaseStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// How many [`find_spans`](RunState::find_spans) calls this store has answered, and how
+    /// many probes they looked up in all (each probe is one indexed query). For tests that
+    /// must show a lookup was not made, without timing it.
+    #[doc(hidden)]
+    pub fn span_lookups(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.span_lookups.0.load(SeqCst),
+            self.span_lookups.1.load(SeqCst),
+        )
     }
 
     /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued), inside

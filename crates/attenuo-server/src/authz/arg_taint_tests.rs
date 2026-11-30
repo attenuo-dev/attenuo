@@ -366,7 +366,9 @@ fn an_unreadable_index_makes_unpinned_arguments_untrusted() {
 
 /// SR-91: a call whose arguments carry more than `MAX_ARG_PROBES` fingerprints in all is not
 /// looked up at all. It fails closed, every argument `unreadable`, and stays cheap however
-/// many results of the run hold the value its arguments share.
+/// many results of the run hold the value its arguments share. "Not looked up" is counted on
+/// the store (its `find_spans` calls and the probes they carry), not timed: a wall-clock bound
+/// fails on a loaded machine and passes a lookup that happens to be quick.
 #[test]
 fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
     let now = OffsetDateTime::now_utc();
@@ -376,6 +378,14 @@ fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
     for _ in 0..50 {
         read(&p, &c, "read", "xxxxxxxx", now);
     }
+    // The counter counts: a call under the bound is looked up, once, with its probes.
+    let before = leases.span_lookups();
+    let small = ToolCall::new("mail", "no_such_tool", json!({"k": "xxxxxxxx"}));
+    p.decide(&c, &small, now);
+    let (calls, probes) = leases.span_lookups();
+    assert_eq!(calls, before.0 + 1, "a call under the bound is looked up");
+    assert!(probes > before.1, "with its probes");
+
     let n = 100_000;
     let args: serde_json::Map<String, Value> = (0..n)
         .map(|i| (format!("k{i:06}"), json!("xxxxxxxx")))
@@ -384,17 +394,14 @@ fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
     // A tool the token does not cover and the catalog does not know: matched anyway.
     let call = ToolCall::new("mail", "no_such_tool", Value::Object(args));
 
-    let started = std::time::Instant::now();
+    let before = leases.span_lookups();
     let d = p.decide(&c, &call, now);
-    let took = started.elapsed();
-    assert!(!d.is_allow(), "{:?}", d.reason);
-    // About 1.4 s in a debug build, nearly all of it fingerprinting the 100,000 values (which
-    // the body size bounds); without the bounds the lookup alone added seconds and gigabytes.
-    // Loose enough not to flake under a parallel test run.
-    assert!(
-        took < std::time::Duration::from_secs(5),
-        "one call took {took:?}"
+    assert_eq!(
+        leases.span_lookups(),
+        before,
+        "no span lookup for a call past the bound (calls, probes)"
     );
+    assert!(!d.is_allow(), "{:?}", d.reason);
     assert_eq!(d.untrusted_args.len(), MAX_UNTRUSTED_ARG_ENTRIES);
     assert!(d
         .untrusted_args
