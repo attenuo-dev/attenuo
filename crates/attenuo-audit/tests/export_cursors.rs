@@ -201,6 +201,30 @@ fn the_inflight_marker_survives_a_reopen() {
     assert_eq!((c.delivered_seq, c.inflight_through), (0, Some(8)));
 }
 
+/// On a file with `durability = "normal"` (commits not synced), marking a batch in flight
+/// syncs the WAL before it returns, so the batch is on disk before it is sent; the sync holds
+/// no lock (an append from another thread does not wait for it, which a test cannot time
+/// reliably, so only the sync itself is checked here).
+#[test]
+fn marking_a_batch_in_flight_syncs_the_wal() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let log = SqliteAudit::open(dir.path().join("audit.sqlite")).unwrap();
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    log.export_register(&[spec("s", None, ExportStart::Beginning)], now())
+        .unwrap();
+    let before = attenuo_audit::EXPORT_SYNCS.load(Ordering::SeqCst);
+    log.export_mark_inflight("s", 3).unwrap();
+    assert!(
+        attenuo_audit::EXPORT_SYNCS.load(Ordering::SeqCst) > before,
+        "the WAL is synced before the batch is sent"
+    );
+    // An unknown sink is refused before anything is synced or sent.
+    assert!(log.export_mark_inflight("nope", 3).is_err());
+}
+
 #[test]
 fn a_prune_waits_for_every_active_sink_and_the_plan_says_so() {
     let issuer = issuer();

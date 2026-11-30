@@ -46,6 +46,8 @@ pub use compact::{
     TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
 pub use connection::Durability;
+#[cfg(any(test, feature = "testing"))]
+pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;

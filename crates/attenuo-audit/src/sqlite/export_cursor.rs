@@ -3,10 +3,17 @@
 //!
 //! The exporter reads committed records after a sink's cursor, sends them, and then moves the
 //! cursor ([`SqliteAudit::export_commit`]). Before it sends a batch it records the batch's
-//! last seq as `inflight_through` in a commit synced with `synchronous=FULL`
-//! ([`SqliteAudit::export_mark_inflight`]): in WAL mode that sync also makes every earlier
-//! commit durable, so no record leaves the host before it is on disk, and a restart that
-//! finds `inflight_through` above `delivered_seq` knows those records may have arrived.
+//! last seq as `inflight_through` ([`SqliteAudit::export_mark_inflight`]) in an ordinary
+//! commit, then, with no lock held, syncs the WAL file from a descriptor of its own: that
+//! writes out every frame committed so far, the batch's records and the mark included, so no
+//! record leaves the host before it is on disk, and a restart that finds `inflight_through`
+//! above `delivered_seq` knows those records may have arrived. The sync is not made under the
+//! store's lock or the write gate, so appends do not wait for it.
+//!
+//! Every write of this module is one short transaction under the store's lock and the write
+//! gate, as an append is, with no sync: an append may wait behind one of them, never behind
+//! a disk flush. [`SqliteAudit::export_skip_pruned`] reads first and writes only when the
+//! cursor is below the log's start.
 //!
 //! A prune (ADR-0015) reads the active rows in its own transaction: it is refused with
 //! [`PruneGuard::ExportBehind`](super::PruneGuard::ExportBehind) through a boundary an active
@@ -18,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use super::connection::with_full_sync;
+use super::connection::file_of;
 use super::log::head_link;
 use super::{fmt_time, seq_to_i64, SqliteAudit};
 use crate::error::AuditError;
@@ -276,6 +283,11 @@ fn drop_through(
     Ok(())
 }
 
+/// Tests: how many times [`SqliteAudit::export_mark_inflight`] synced the WAL, in this
+/// process.
+#[cfg(any(test, feature = "testing"))]
+pub static EXPORT_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl SqliteAudit {
     /// Register the configured sinks: create a row for each new one (at the first retained
     /// record, or after the head, as its `start` says), set each one's `max_lag_records` and
@@ -357,18 +369,19 @@ impl SqliteAudit {
     }
 
     /// Before a batch of sink `name` through `through` is sent: record `through` as in
-    /// flight, in a commit synced with `synchronous=FULL` (see the module docs), so every
-    /// record of the batch is on disk before it leaves the host.
+    /// flight, then sync the WAL with no lock held (see the module docs), so every record of
+    /// the batch, and the mark, are on disk before the batch leaves the host.
     ///
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the write, the commit or the sync fails, and
-    /// [`AuditError::Storage`] when the sink has no row.
+    /// [`AuditError::Sqlite`] when the write or the commit fails, and
+    /// [`AuditError::Storage`] when the sink has no row or the sync fails (the batch is then
+    /// not sent).
     pub fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
-        let mut conn = self.inner.conn.lock()?;
-        let _gate = self.inner.gate.hold();
-        with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
+        {
+            let mut conn = self.inner.conn.lock()?;
+            let _gate = self.inner.gate.hold();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let n = tx.execute(
                 "UPDATE audit_export_cursors SET inflight_through = ?2 WHERE name = ?1",
@@ -378,8 +391,56 @@ impl SqliteAudit {
                 return Err(no_row(name));
             }
             tx.commit()?;
-            Ok(())
-        })?
+        }
+        self.export_sync()
+    }
+
+    /// Make every commit so far durable, holding no lock: `fsync` of the WAL file from a
+    /// descriptor of our own, which writes out every dirty page of that file whichever
+    /// connection wrote it. Frames a checkpoint already copied out are in the database file,
+    /// which SQLite synced before it reused the WAL. Nothing to do when every commit is synced
+    /// already (`durability = "full"`) or the store is not a file. Never opens the database
+    /// file itself, whose locks a close would drop.
+    fn export_sync(&self) -> Result<(), AuditError> {
+        if self.inner.relaxed_sync.is_none() {
+            return Ok(());
+        }
+        let Some(db) = file_of(&*self.read_conn()?) else {
+            return Ok(());
+        };
+        let mut wal = db.into_os_string();
+        wal.push("-wal");
+        let synced = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal)
+            .and_then(|f| f.sync_data());
+        match synced {
+            Ok(()) => {}
+            // No WAL file: every frame is in the database file already.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AuditError::Storage(format!(
+                    "cannot sync the WAL before an export batch: {e}"
+                )))
+            }
+        }
+        #[cfg(any(test, feature = "testing"))]
+        EXPORT_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The sink that holds a prune back most with the log as it is now, and the seq it lets a
+    /// prune reach (its cursor, or `head - max_lag_records` when that is further); `None`
+    /// when no sink is active. Reads only.
+    ///
+    /// # Errors
+    ///
+    /// As [`export_cursor`](Self::export_cursor).
+    pub fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
+        let conn = self.read_conn()?;
+        let (head, _) = head_link(&conn)?;
+        prune_bound(&conn, head)
     }
 
     /// Record that sink `name` delivered a batch: the cursor moves to `p.through` (never
@@ -450,6 +511,15 @@ impl SqliteAudit {
         name: &str,
         now: OffsetDateTime,
     ) -> Result<Option<(u64, u64)>, AuditError> {
+        // A read first: the write below is needed only after a prune that passed the cursor
+        // while the sink was not active, which is rare.
+        {
+            let conn = self.read_conn()?;
+            let c = cursor_in(&conn, name)?.ok_or_else(|| no_row(name))?;
+            if c.delivered_seq >= floor_of(&conn)?.0 {
+                return Ok(None);
+            }
+        }
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

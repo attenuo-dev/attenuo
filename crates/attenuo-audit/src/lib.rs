@@ -75,6 +75,8 @@ pub use shipped::{
     ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+#[cfg(any(test, feature = "testing"))]
+pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
     TableDigest, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
