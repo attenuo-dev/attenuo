@@ -1206,7 +1206,9 @@ impl Pipeline {
     /// denied, and what it charged and the approval it took are kept (ADR-0037 section 10).
     /// Counted, and logged with the decision id, so that an operator can reconcile it: look
     /// the record up (`GET /admin/audit/records/{decision_id}`), and refund the charge
-    /// (`POST /admin/budgets/refund`) when it is not in the log.
+    /// (`POST /admin/budgets/refund`) when it is not in the log once that is final: after a
+    /// later synced commit or a WAL checkpoint on that file, or a restart with no other
+    /// process holding it open (until then WAL recovery may bring the record back).
     fn keep_unsettled(&self, decision_id: Uuid, charged: bool, approval: bool) {
         self.metrics.audit_outcome_unknown();
         tracing::error!(

@@ -972,6 +972,11 @@ impl Inner {
         sync: bool,
         slack: bool,
     ) -> chain_engine::Committed {
+        // A transaction a failed commit left open, whose rollback did not end it then: its
+        // batch was answered already and never committed. End it now, or write nothing.
+        if let Err(e) = self.end_open_transaction(conn) {
+            return Err(chain_engine::CommitFailure::NotCommitted(e, records));
+        }
         let Some(level) = self.relaxed_sync.filter(|_| sync) else {
             return self.commit_tx(conn, records, slack);
         };
@@ -1209,21 +1214,7 @@ impl Inner {
         conn: &Connection,
         first: &AuditEntry,
     ) -> Result<Option<(u64, String)>, AuditError> {
-        if !conn.is_autocommit() {
-            #[cfg(any(test, feature = "testing"))]
-            let stays_open = self.rollback_stays_open.swap(false, Ordering::AcqRel);
-            #[cfg(not(any(test, feature = "testing")))]
-            let stays_open = false;
-            if !stays_open {
-                conn.execute_batch("ROLLBACK")?;
-            }
-            if !conn.is_autocommit() {
-                return Err(AuditError::Storage(
-                    "the failed commit left its transaction open and it cannot be rolled back"
-                        .into(),
-                ));
-            }
-        }
+        self.end_open_transaction(conn)?;
         #[cfg(any(test, feature = "testing"))]
         if self.lookup_fails.swap(false, Ordering::AcqRel) {
             return Err(AuditError::Storage(
@@ -1240,6 +1231,30 @@ impl Inner {
             })
             .optional()?;
         Ok(row.map(|(seq, hash)| (u64::try_from(seq).unwrap_or(0), hash)))
+    }
+
+    /// Roll back a transaction left open on the writer's connection (a `COMMIT` that failed
+    /// with `SQLITE_BUSY` leaves it open), and fail when it is still open afterwards: nothing
+    /// may run inside it, a lookup would read its uncommitted rows and a new batch would
+    /// commit them. Nothing to do on a connection in autocommit mode.
+    fn end_open_transaction(&self, conn: &Connection) -> Result<(), AuditError> {
+        if conn.is_autocommit() {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        let stays_open = self.rollback_stays_open.swap(false, Ordering::AcqRel);
+        #[cfg(not(any(test, feature = "testing")))]
+        let stays_open = false;
+        if !stays_open {
+            conn.execute_batch("ROLLBACK")?;
+        }
+        if conn.is_autocommit() {
+            Ok(())
+        } else {
+            Err(AuditError::Storage(
+                "the audit connection holds a transaction that cannot be rolled back".into(),
+            ))
+        }
     }
 
     /// The writer's backstop (see [`WAL_WRITER_BACKSTOP_FRAMES`]): the WAL has outgrown
@@ -2597,6 +2612,15 @@ impl SqliteAudit {
         self.inner
             .lookup_fails
             .store(!lookup_answers, Ordering::Release);
+    }
+
+    /// Tests: the next rollback of a transaction left open on the writer's connection leaves
+    /// it open.
+    #[doc(hidden)]
+    pub fn keep_next_rollback_open(&self) {
+        self.inner
+            .rollback_stays_open
+            .store(true, Ordering::Release);
     }
 
     /// Tests and measurements: the pauses the WAL checkpointers have imposed so far.

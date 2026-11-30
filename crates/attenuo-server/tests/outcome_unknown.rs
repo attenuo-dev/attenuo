@@ -3,11 +3,15 @@
 //! `500 server_error` with code `audit_outcome_unknown`. The failures are injected at the
 //! audit log's `COMMIT` (`SqliteAudit::fail_next_commit`).
 
+// Configs are built field by field from `Config::default()`, as in the other server tests.
+#![allow(clippy::field_reassign_with_default)]
+
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use attenuo_audit::{Approval, ApprovalState, CommitFault, LeaseTree};
+use attenuo_audit::{Approval, ApprovalState, CommitFault, LeaseSelector, LeaseTree};
 use attenuo_core::{AgentId, Capability, CapabilitySet, DelegationChain, LeaseId};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::{AppState, Config};
@@ -27,6 +31,11 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// As [`start`](Self::start), with `more` applied to the config last.
+    async fn start_with(more: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
@@ -36,6 +45,7 @@ impl Harness {
         let policy = dir.path().join("policies.cedar");
         std::fs::write(&policy, POLICY).unwrap();
         cfg.policy.policies_path = Some(policy);
+        more(&mut cfg);
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self { server, state, dir }
@@ -346,4 +356,169 @@ async fn a_policy_reload_whose_record_may_be_in_the_log_is_not_applied() {
     let (status, v) = h.post("/admin/policies/reload", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_ne!(loaded(), before);
+}
+
+/// A fake IdP that publishes one ES256 key through OIDC discovery.
+struct Idp {
+    issuer: String,
+    encoding: jsonwebtoken::EncodingKey,
+    _server: Spawned,
+}
+
+impl Idp {
+    async fn start() -> Self {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let point = pair.public_key().as_ref().to_vec();
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "ec1",
+            "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&point[33..]),
+        });
+        // The issuer URL is known once the listener is bound: discovery reads it from a cell.
+        let cell = Arc::new(std::sync::OnceLock::<String>::new());
+        let read = cell.clone();
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || {
+                    let iss = read.get().cloned().unwrap_or_default();
+                    async move {
+                        axum::Json(json!({ "issuer": iss, "jwks_uri": format!("{iss}/jwks") }))
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(move || {
+                    let jwk = jwk.clone();
+                    async move { axum::Json(json!({ "keys": [jwk] })) }
+                }),
+            );
+        let server = spawn_router(app).await.unwrap();
+        let issuer = server.url("").trim_end_matches('/').to_string();
+        cell.set(issuer.clone()).unwrap();
+        Self {
+            issuer,
+            encoding: jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref()),
+            _server: server,
+        }
+    }
+
+    /// An ID token for alice; `n` makes each one a fresh credential.
+    fn id_token(&self, n: u32) -> String {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("ec1".into());
+        let claims = json!({
+            "iss": self.issuer, "aud": "attenuo-client", "sub": "alice",
+            "iat": now, "exp": now + 300, "jti": format!("t{n}"),
+        });
+        jsonwebtoken::encode(&header, &claims, &self.encoding).unwrap()
+    }
+
+    /// The server config that lets `coder` present this IdP's ID tokens for `github:*`.
+    fn trust(&self, cfg: &mut Config) {
+        use attenuo_server::config::{CapSpec, IdpConfig, RootGrant};
+        cfg.idps = vec![IdpConfig {
+            issuer: self.issuer.clone(),
+            audience: "attenuo-client".into(),
+            jwks_url: None,
+            allowed_algs: vec!["ES256".into()],
+            attribute_claims: vec![],
+            jwks_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+            tenant: None,
+            id_jag_ceiling: None,
+            credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            ca_pem_path: None,
+            client_ids: BTreeMap::from([("coder".to_string(), "attenuo-client".to_string())]),
+        }];
+        cfg.root_grants = vec![RootGrant {
+            subject: None,
+            issuer: self.issuer.clone(),
+            agent: "coder".into(),
+            capabilities: vec![CapSpec::Short("github:*".into())],
+            attributes: BTreeMap::new(),
+            may_act: None,
+        }];
+    }
+}
+
+/// IdP intake (`POST /token` with an ID token) whose issuance record may be in the log: no
+/// token is answered and the new root lease is revoked, whether the lookup found the record
+/// or found nothing after a disk fault that SQLite rolled back itself.
+#[tokio::test]
+async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_its_lease() {
+    let idp = Idp::start().await;
+    let h = Harness::start_with(|cfg| idp.trust(cfg)).await;
+    let intake = |n: u32| {
+        let body = serde_urlencoded::to_string([
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", idp.id_token(n).as_str()),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:id_token",
+            ),
+            ("client_id", "coder"),
+            ("client_secret", "coder-secret"),
+            ("scope", "github:read_file"),
+        ])
+        .unwrap();
+        let req = reqwest::Client::new()
+            .post(h.server.url("/token"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status();
+            (status, r.json::<Value>().await.unwrap())
+        }
+    };
+    let live = || {
+        h.state
+            .leases
+            .preview_selected(&LeaseSelector::Subject("alice".into()))
+            .unwrap()
+            .matched
+    };
+    for (n, fault) in [CommitFault::ErrorAfterCommit, CommitFault::AutoRolledBack]
+        .into_iter()
+        .enumerate()
+    {
+        let before = h.audit_len();
+        h.state.audit.fail_next_commit(fault, true);
+        let (status, v) = intake(u32::try_from(n).unwrap()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
+        assert_eq!(v["code"], "audit_outcome_unknown", "{fault:?}: {v}");
+        assert!(v.get("access_token").is_none(), "{fault:?}: {v}");
+        // No lease of alice's is left live: the one just issued was revoked.
+        assert_eq!(live(), Vec::<LeaseId>::new(), "{fault:?}");
+        if fault == CommitFault::ErrorAfterCommit {
+            let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.record.tool, "token.root", "{fault:?}");
+            let lease = head.record.leases.last().unwrap().clone();
+            assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_some());
+        } else {
+            assert_eq!(h.audit_len(), before, "{fault:?}");
+        }
+    }
+    // The next intake goes through, and its lease is live.
+    let (status, v) = intake(9).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(live().len(), 1);
 }

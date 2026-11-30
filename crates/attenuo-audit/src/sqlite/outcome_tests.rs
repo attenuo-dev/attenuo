@@ -368,8 +368,10 @@ fn settle_commit_reads_the_lookup() {
 
 /// A failed commit left its transaction open, and the lookup's `ROLLBACK` did not end it: the
 /// lookup does not run inside it (it would read the batch's own uncommitted rows and call them
-/// committed). Every record fails with `OutcomeUnknown { found: false }`, nothing is handed
-/// over, and the next append, which cannot begin, fails as not committed and commits nothing.
+/// committed). Every record fails with `OutcomeUnknown { found: false }` and nothing is handed
+/// over. The next append first rolls the stale transaction back: while that fails too, the
+/// append fails as not committed and commits nothing (it would commit the stale rows with
+/// its own); once it works, appends go on from the head before the batch.
 #[test]
 fn a_transaction_the_rollback_left_open_gets_no_lookup() {
     let log = SqliteAudit::open_in_memory()
@@ -380,18 +382,21 @@ fn a_transaction_the_rollback_left_open_gets_no_lookup() {
     log.fail_next_commit(CommitFault::BusyRollbackStaysOpen, true);
     let out = log.inner.append_batch(batch.clone(), false);
     assert!(out.iter().all(|r| is_found(r, false)), "{out:?}");
-    let next = log.append(record(9));
+    assert!(!log.with_connection(|c| Ok(c.is_autocommit())).unwrap());
+
+    log.keep_next_rollback_open();
+    let r = record(9);
+    let next = log.append(r.clone());
     assert!(matches!(&next, Err(e) if !e.may_be_in_log()), "{next:?}");
-    log.with_connection(|c| {
-        c.execute_batch("ROLLBACK")?;
-        Ok(())
-    })
-    .unwrap();
-    for r in &batch {
+    assert!(!log.with_connection(|c| Ok(c.is_autocommit())).unwrap());
+
+    assert_eq!(log.append(record(10)).unwrap().seq, 1);
+    assert!(log.with_connection(|c| Ok(c.is_autocommit())).unwrap());
+    for r in batch.iter().chain([&r]) {
         assert_eq!(stored(&log, r), 0);
     }
-    assert_eq!(log.append(record(10)).unwrap().seq, 1);
     assert_eq!(log.signer_stats().latched_at, None);
+    assert!(log.verify_chain().unwrap().ok);
 }
 
 /// The lookup finds the batch's first record id in a row that is not the batch's own (an
@@ -456,4 +461,45 @@ fn an_error_before_the_commit_is_not_committed() {
     for r in &batch {
         assert_eq!(stored(&log, r), 0);
     }
+}
+
+/// The left-open path against SQLite itself, no injected fault: in rollback-journal mode a
+/// reader holding `SHARED` makes the writer's `COMMIT` answer a real `SQLITE_BUSY`, and SQLite
+/// leaves the transaction open. The store rolls it back and finds no row: confirmed absent,
+/// an ordinary "not in the log" error. Nothing is stored, the next append takes the next seq,
+/// and the chain verifies. (In WAL mode `BEGIN IMMEDIATE` takes the write lock and the
+/// `COMMIT` waits on no lock, so this path is for rollback-journal files.)
+#[test]
+fn a_real_busy_commit_in_rollback_journal_mode_is_confirmed_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    // No wait in the busy handler: the `COMMIT` answers `SQLITE_BUSY` at once.
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let log = SqliteAudit::from_connection(conn).unwrap();
+    assert_eq!(log.append(record(1)).unwrap().seq, 1);
+
+    // A reader mid-statement holds `SHARED` on the file.
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    let mut stmt = reader.prepare("SELECT seq FROM audit").unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    assert!(rows.next().unwrap().is_some());
+
+    let r = record(2);
+    let got = log.append(r.clone());
+    assert!(is_absent(&got), "{got:?}");
+    let msg = got.unwrap_err().to_string();
+    assert!(msg.contains("not in the log"), "{msg}");
+    assert!(log.with_connection(|c| Ok(c.is_autocommit())).unwrap());
+    drop(rows);
+    drop(stmt);
+    drop(reader);
+
+    assert_eq!(stored(&log, &r), 0);
+    assert_eq!(log.append(record(3)).unwrap().seq, 2);
+    assert!(log.verify_chain().unwrap().ok);
 }
