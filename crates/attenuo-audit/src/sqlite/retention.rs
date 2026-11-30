@@ -705,6 +705,14 @@ impl SqliteAudit {
         self.run_prune_signed_hook();
         // 3. Everything checked again, then written, in one synced transaction.
         let gate = self.inner.gate.hold();
+        // The key in force, held from its kid read to the commit, as a signer pass does: a key
+        // swap waits for this transaction, so the anchor and checkpoint it stores are never
+        // signed by a key retired meanwhile. Nothing under it reads the key again.
+        let current = c
+            .signer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kid = current.kid();
         let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let pruned = chain_engine::prune_commit(
@@ -716,7 +724,7 @@ impl SqliteAudit {
                 &signed,
                 expect,
                 limits,
-                &c.signer().kid(),
+                &kid,
             )?;
             // A repeat only read: it rolls back.
             if pruned.wrote() {
@@ -726,9 +734,22 @@ impl SqliteAudit {
             }
             Ok::<_, AuditError>(pruned)
         })?;
+        drop(current);
         drop(gate);
+        if done.as_ref().is_ok_and(|p| p.created.is_some()) {
+            // The prune record is the head, one past the "before" checkpoint.
+            self.inner.note_tail(1);
+        }
         drop(conn);
         let pruned = done?;
+        if pruned.created.is_some() {
+            // The signer signs the prune record only while the row holds what this commit
+            // wrote.
+            self.inner.signer.hand_off(
+                (prepared.entry.seq, prepared.entry.entry_hash.clone()),
+                None,
+            );
+        }
         // After the synced commit, outside the gate: the sink only queues.
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {

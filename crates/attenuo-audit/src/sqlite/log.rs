@@ -299,7 +299,8 @@ type AnchorHook = Arc<dyn Fn(&crate::checkpoint::Anchor) + Send + Sync>;
 /// `on_created` hook sees the checkpoint (SR-50).
 pub(super) struct Checkpointing {
     /// Swapped in whole by [`SqliteAudit::set_checkpoint_signer`]; each signing step reads it
-    /// once.
+    /// once. The transactions that store a signature hold a read lock on it from their `kid`
+    /// check to their commit, so a swap waits for them.
     pub(super) signer: std::sync::RwLock<attenuo_token::DetachedSigner>,
     pub(super) every: u64,
     pub(super) on_created: Option<CheckpointHook>,
@@ -341,6 +342,20 @@ pub struct AppendStats {
     pub queue_full: u64,
     /// Appends that waited the whole append timeout without an answer.
     pub timeouts: u64,
+}
+
+/// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignerStats {
+    /// `head - newest checkpoint`: entries no checkpoint covers yet, as of the last commit or
+    /// checkpoint of this store. With a healthy signer it stays near `checkpoint_every`; it
+    /// reaches the bound ([`ordinary_tail_limit`], [`slack_tail_limit`]) only while the signer
+    /// cannot sign.
+    pub unsigned_tail: u64,
+    /// The signer's last pass failed: no checkpoint is signed until it answers again.
+    pub failing: bool,
+    /// Passes that failed since the store opened, panics included.
+    pub failed_passes: u64,
 }
 
 /// The counters behind [`AppendStats`].
@@ -461,6 +476,12 @@ pub(super) struct Inner {
     pub(super) checkpointing: Option<Checkpointing>,
     /// What the checkpoint signer's passes and their callers share (`signer.rs`).
     pub(super) signer: super::signer::SignerState,
+    /// `head - newest checkpoint` as of the last commit or checkpoint of this store
+    /// ([`SqliteAudit::signer_stats`]).
+    pub(super) unsigned_tail: AtomicU64,
+    /// Tests: the largest unsigned tail any commit or checkpoint of this store left.
+    #[cfg(test)]
+    pub(super) max_tail: AtomicU64,
     /// Tests: the signer's passes run on the caller's thread, right after each commit that
     /// owes a checkpoint and when an append waits at the bound, instead of on the signer's
     /// thread, so that a run is the same every time (the golden and engine tests).
@@ -486,6 +507,10 @@ pub(super) struct Inner {
     /// Tests: the writer stops here once it has taken a batch, before committing it.
     #[cfg(test)]
     pub(super) take_gate: Option<Arc<TakeGate>>,
+    /// Tests: runs once, inside the next transaction that stores a signer pass's checkpoints,
+    /// after the key's kid is read and before the commit.
+    #[cfg(test)]
+    pub(super) store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: the step of the prune transaction that fails on purpose (0: none).
     #[cfg(any(test, feature = "testing"))]
     pub(super) prune_fail_at: AtomicU8,
@@ -706,7 +731,9 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
         // Claim the jobs only once the connection is held, right before the commit: a job
         // whose caller gave up meanwhile (the connection was busy) is dropped unwritten, and
         // a claimed job is committed or fails without further waits on anything but the
-        // commit itself, whose outcome its caller waits for (SR-102).
+        // commit itself, whose outcome its caller waits for (SR-102). The checkpoint signer
+        // goes first when it wants the connection.
+        inner.signer.yield_to_signer();
         let conn = match inner.conn.lock() {
             Ok(c) => c,
             Err(_) => {
@@ -849,11 +876,12 @@ impl Inner {
                         .sign_pass(super::signer::Conn::Held(conn), Some(by))
                         .map_err(|e| e.to_audit());
                 }
-                // Let the connection go while waiting; take it again after.
+                // Let the connection go while waiting; take it again after, behind the signer.
                 drop(held.borrow_mut().take());
                 let waited = self
                     .signer
                     .request_and_wait(by, None, self.signer_backend());
+                self.signer.yield_to_signer();
                 *held.borrow_mut() = self.conn.lock().ok();
                 waited
             },
@@ -963,6 +991,15 @@ impl Inner {
         let seq = appended.head;
         let entries = &appended.entries;
         let n = entries.len() as u64;
+        if self.checkpointing.is_some() {
+            self.note_tail(seq.saturating_sub(appended.last));
+            if let Some(head) = entries.last() {
+                self.signer.hand_off(
+                    (head.seq, head.entry_hash.clone()),
+                    appended.boundary.clone(),
+                );
+            }
+        }
         let activity = &self.activity;
         activity.committed.fetch_add(n, Ordering::AcqRel);
         if let (Some(kick), Some(c), Some(first), true) = (
@@ -992,7 +1029,7 @@ impl Inner {
                 let _ = self.sign_pass(super::signer::Conn::Held(conn), None);
                 return Ok((appended.entries, appended.rest));
             }
-            self.signer.wake();
+            self.signer.wake_first();
         }
         Ok((appended.entries, appended.rest))
     }
@@ -1186,6 +1223,9 @@ impl SqliteAudit {
                 conn: Arc::new(Mutex::new(conn)),
                 checkpointing: None,
                 signer: super::signer::SignerState::default(),
+                unsigned_tail: AtomicU64::new(0),
+                #[cfg(test)]
+                max_tail: AtomicU64::new(0),
                 #[cfg(test)]
                 inline_signer: false,
                 activity: Arc::new(Activity::default()),
@@ -1199,6 +1239,8 @@ impl SqliteAudit {
                 probe: None,
                 #[cfg(test)]
                 take_gate: None,
+                #[cfg(test)]
+                store_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 prune_fail_at: AtomicU8::new(0),
                 #[cfg(any(test, feature = "testing"))]
@@ -1968,6 +2010,17 @@ impl SqliteAudit {
             .collect())
     }
 
+    /// The checkpoint signer's state now: the unsigned tail and whether the signer is failing
+    /// (`audit_unsigned_tail` and `audit_checkpoint_signer_failing` in the server's metrics).
+    pub fn signer_stats(&self) -> SignerStats {
+        let (failing, failed_passes) = self.inner.signer.failing();
+        SignerStats {
+            unsigned_tail: self.inner.unsigned_tail.load(Ordering::Relaxed),
+            failing,
+            failed_passes,
+        }
+    }
+
     /// Start the checkpoint signer's thread now, if it is not running yet: its first pass
     /// signs whatever the store owes from before (a crash between an append's commit and its
     /// checkpoint), with no append needed. The first append or checkpoint request starts it
@@ -2062,6 +2115,8 @@ impl SqliteAudit {
         // skip the hand-off. Anything else (a batch in progress, appends waiting, a reader
         // holding the lock) goes to the writer, so group commit works as before under load.
         if activity.pending.load(Ordering::Acquire) == 0 {
+            // Behind the checkpoint signer, when it wants the connection.
+            self.inner.signer.yield_to_signer();
             match self.inner.conn.try_lock() {
                 Ok(conn) => {
                     let mut out = self

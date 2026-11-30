@@ -28,6 +28,28 @@
 //! [`RETRY_EVERY`]: the log is checkpointed as soon as the signer answers again, with no
 //! append needed. Wakes are a flag, not a queue: any number of them asks for one more pass.
 //!
+//! **Priority.** The thread asks for the connection before it locks it
+//! ([`SignerState::want_conn`]), and appends yield to it before they lock it
+//! ([`SignerState::yield_to_signer`]), so a busy log cannot starve the signer of the lock: with
+//! a healthy signer the unsigned tail stays near `every` instead of growing to the bound. A
+//! commit that owes a checkpoint and wakes the idle thread has appends yield to it too, until
+//! its pass takes the connection, at most [`WOKEN_YIELD`] each ([`SignerState::wake_first`]).
+//! Appends wait on a condition variable while it is asked for, holding nothing; the signer
+//! then takes the connection and the write gate in the usual order.
+//!
+//! **Checks.** Before it signs, a pass checks each entry it signs ([`chain_engine::owed_in`]):
+//! its hash recomputes, it links to the entry before it, and when this process committed that
+//! seq, it is the entry the commit handed over ([`SignerState::hand_off`]). A row edited
+//! between its commit and its signature is not signed. A pass that finds such a row at a
+//! boundary notes the head as seen, so the next pass signs the head instead (as a signer that
+//! missed the boundary would), and says so in the log. When the head row itself is bad, every
+//! pass fails and the log stops at its bound.
+//!
+//! **Failures.** A pass that fails is logged when the signer starts failing, and again when it
+//! recovers; [`SqliteAudit::signer_stats`](super::SqliteAudit::signer_stats) says whether it is
+//! failing now. A panic in a pass (in the signer or a hook) is caught, logged and counted as a
+//! failed pass: the thread goes on.
+//!
 //! **Stop.** Dropping the store stops the thread: it runs one last pass, within
 //! [`SIGNING_BUDGET`], to sign what is owed, and exits. The drop waits for that at most
 //! [`STOP_WAIT`]; a thread still waiting on its signer then is abandoned: it writes nothing
@@ -35,6 +57,7 @@
 //!
 //! [`AuditLog::checkpoint_signed`]: crate::AuditLog::checkpoint_signed
 
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -60,6 +83,15 @@ pub(super) enum PassError {
     Signer(attenuo_token::SignerError),
     /// The store failed or refused (a key swapped meanwhile, a conflict), as text.
     Store(String),
+}
+
+impl std::fmt::Display for PassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signer(s) => write!(f, "{s}"),
+            Self::Store(s) => f.write_str(s),
+        }
+    }
 }
 
 impl PassError {
@@ -97,6 +129,12 @@ struct Flags {
     head_request: Option<OffsetDateTime>,
     /// The head as the signer last saw it ([`chain_engine::owed_in`]).
     observed: Option<u64>,
+    /// What this process's commits wrote at the newest boundary and at the head, as
+    /// `(seq, entry_hash)` ([`SignerState::hand_off`]).
+    boundary: Option<(u64, String)>,
+    head: Option<(u64, String)>,
+    /// Passes that failed (a panic included), since the store opened.
+    failed_passes: u64,
 }
 
 /// The signer's shared state, in the store's `Inner`.
@@ -106,11 +144,117 @@ pub(super) struct SignerState {
     changed: Condvar,
     /// Held for a whole pass, so that passes never overlap.
     pass: Mutex<()>,
+    /// The signer's claims on the connection ([`Self::want_conn`], [`Self::wake_first`]).
+    want: Mutex<Want>,
+    /// Signalled when a claim is dropped.
+    yielded: Condvar,
+    /// The thread is running its loop (`signer_loop`).
+    running: std::sync::atomic::AtomicBool,
+}
+
+/// The signer's claims on the connection, which appends yield to.
+#[derive(Debug, Default)]
+struct Want {
+    /// Passes waiting for the connection's lock now ([`SignerState::want_conn`]).
+    waiting: u32,
+    /// A commit owes a checkpoint and woke the idle thread, which has not taken the
+    /// connection yet ([`SignerState::wake_first`]). Appends yield to it at most
+    /// [`WOKEN_YIELD`] each, so a thread that does not come cannot hold them up.
+    woken: bool,
+}
+
+/// The longest an append yields to a woken signer that has not asked for the connection yet.
+pub(super) const WOKEN_YIELD: Duration = Duration::from_millis(5);
+
+/// The signer's claim on the connection ([`SignerState::want_conn`]); dropping it lets the
+/// appends that yielded go on.
+pub(super) struct WantConn<'a>(&'a SignerState);
+
+impl Drop for WantConn<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.want.lock().unwrap_or_else(PoisonError::into_inner);
+        w.waiting = w.waiting.saturating_sub(1);
+        // The pass has the connection now: the claim of the commit that woke it is met.
+        w.woken = false;
+        drop(w);
+        self.0.yielded.notify_all();
+    }
 }
 
 impl SignerState {
     fn flags(&self) -> MutexGuard<'_, Flags> {
         self.flags.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The signer is about to lock the connection: appends yield to it
+    /// ([`Self::yield_to_signer`]) until the returned claim is dropped, right after the lock is
+    /// taken.
+    pub(super) fn want_conn(&self) -> WantConn<'_> {
+        self.want
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting += 1;
+        WantConn(self)
+    }
+
+    /// An append is about to lock the connection: wait, holding nothing, while the signer
+    /// wants it. A pass holds its claim only while it waits for the lock, so that wait is at
+    /// most for whoever holds the connection now; the claim of a commit that woke the thread
+    /// ([`Self::wake_first`]) is waited for at most [`WOKEN_YIELD`].
+    pub(super) fn yield_to_signer(&self) {
+        let until = Instant::now() + WOKEN_YIELD;
+        let mut w = self.want.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if w.waiting > 0 {
+                w = self.yielded.wait(w).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if !w.woken || left.is_zero() {
+                return;
+            }
+            w = self
+                .yielded
+                .wait_timeout(w, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// A commit owes a checkpoint: wake the thread, and when it is running and idle, let
+    /// appends yield to it until its pass takes the connection (each at most
+    /// [`WOKEN_YIELD`]). So the appends that commit while the thread wakes up do not run the
+    /// tail past the boundary. While a pass is under way (a slow signature) nothing is
+    /// claimed: appends are not held up by a slow signer.
+    pub(super) fn wake_first(&self) {
+        let idle = {
+            let f = self.flags();
+            f.started == f.finished && !f.stop && !f.abandoned
+        };
+        if idle && self.running.load(Ordering::Acquire) {
+            self.want
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .woken = true;
+        }
+        self.wake();
+    }
+
+    /// A commit of this process wrote `head`, and `boundary` (a multiple of `every`) when the
+    /// batch had one, each as `(seq, entry_hash)`: a pass that signs one of these seqs signs
+    /// it only while the row still holds that hash.
+    pub(super) fn hand_off(&self, head: (u64, String), boundary: Option<(u64, String)>) {
+        let mut f = self.flags();
+        if let Some(b) = boundary {
+            f.boundary = Some(b);
+        }
+        f.head = Some(head);
+    }
+
+    /// Whether the last pass failed, and how many have failed since the store opened.
+    pub(super) fn failing(&self) -> (bool, u64) {
+        let f = self.flags();
+        (matches!(f.last, Some(Err(_))), f.failed_passes)
     }
 
     /// Ask for a pass and return at once (an append whose commit owes a checkpoint).
@@ -247,13 +391,17 @@ pub(super) enum Conn<'a> {
 }
 
 impl Conn<'_> {
+    /// Run `f` on the connection, locking it ahead of the appends that yield to the signer.
     fn with<R>(
         &mut self,
+        state: &SignerState,
         f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         match self {
             Self::Lock(m) => {
+                let want = state.want_conn();
                 let mut c = m.lock()?;
+                drop(want);
                 f(&mut c)
             }
             Self::Held(c) => f(c),
@@ -278,13 +426,32 @@ impl Inner {
         };
         let state = &self.signer;
         let _one = state.pass.lock().unwrap_or_else(PoisonError::into_inner);
-        let (observed, head_request) = {
+        let (observed, head_request, committed) = {
             let mut f = state.flags();
             f.started += 1;
-            (f.observed, f.head_request.take())
+            let committed: Vec<(u64, String)> =
+                f.boundary.iter().chain(f.head.iter()).cloned().collect();
+            (f.observed, f.head_request.take(), committed)
         };
-        let outcome = self.pass_steps(c, &mut conn, observed, head_request, deadline);
+        // A panic in the signer or a hook ends this pass, not the thread: it is a failed pass.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.pass_steps(c, &mut conn, observed, head_request, deadline, &committed)
+        }))
+        .unwrap_or_else(|panic| {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".into());
+            tracing::error!(
+                panic = %what,
+                "attenuo-audit: a checkpoint signer pass panicked; it counts as a failed pass \
+                 and the signer goes on"
+            );
+            Err((None, PassError::Store(format!("the pass panicked: {what}"))))
+        });
         let mut f = state.flags();
+        let was_failing = matches!(f.last, Some(Err(_)));
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
             Err((head, e)) => (head, Err(e)),
@@ -293,9 +460,27 @@ impl Inner {
             f.observed = head;
         }
         f.finished += 1;
+        if result.is_err() {
+            f.failed_passes += 1;
+        }
         f.last = Some(result.clone());
+        let failed_passes = f.failed_passes;
         drop(f);
         state.changed.notify_all();
+        match (&result, was_failing) {
+            (Err(e), false) => tracing::error!(
+                error = %e,
+                "attenuo-audit: the checkpoint signer is failing: no checkpoint is signed until \
+                 it answers again, and the log stops taking records at its bound of unsigned \
+                 entries; it tries again every {} s",
+                RETRY_EVERY.as_secs()
+            ),
+            (Ok(()), true) => tracing::warn!(
+                failed_passes,
+                "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed"
+            ),
+            _ => {}
+        }
         result
     }
 
@@ -307,22 +492,50 @@ impl Inner {
         observed: Option<u64>,
         head_request: Option<OffsetDateTime>,
         deadline: Option<Instant>,
+        committed: &[(u64, String)],
     ) -> Result<u64, (Option<u64>, PassError)> {
-        // 1. What is owed, in one read transaction.
-        let (head, targets) = conn
-            .with(|conn| {
-                let tx = conn.transaction()?;
-                chain_engine::owed_in(
-                    &mut SqliteTx {
-                        conn: &tx,
-                        log: None,
-                    },
-                    c.every,
-                    observed,
-                    head_request,
-                )
-            })
-            .map_err(|e| (None, PassError::of(e)))?;
+        let state = &self.signer;
+        // 1. What is owed, in one read transaction; each entry to sign checked.
+        let owed = conn.with(state, |conn| {
+            let tx = conn.transaction()?;
+            let owed = chain_engine::owed_in(
+                &mut SqliteTx {
+                    conn: &tx,
+                    log: None,
+                },
+                c.every,
+                observed,
+                head_request,
+                committed,
+            );
+            if let Ok(tail) = unsigned_tail(&tx) {
+                self.note_tail(tail);
+            }
+            // A row that does not hold together is not signed. Note the head as seen, so that
+            // the next pass signs the head instead of retrying that row until the log stops
+            // at its bound.
+            match owed {
+                Err(AuditError::Corrupt { seq, detail }) => {
+                    let head = super::log::head_link(&tx).ok().map(|(h, _)| h);
+                    tracing::error!(
+                        seq,
+                        detail = %detail,
+                        head = ?head,
+                        "attenuo-audit: a checkpoint is owed at an audit row that does not hold \
+                         together; it is not signed. The next pass signs the head instead; if \
+                         the head row is the bad one, nothing more is signed and the log stops \
+                         at its bound. Run `attenuo audit verify`"
+                    );
+                    Ok(Err((head, AuditError::Corrupt { seq, detail })))
+                }
+                other => Ok(other.map_err(|e| (None, e))),
+            }
+        });
+        let (head, targets) = match owed {
+            Ok(Ok(owed)) => owed,
+            Ok(Err((head, e))) => return Err((head, PassError::of(e))),
+            Err(e) => return Err((None, PassError::of(e))),
+        };
         if targets.is_empty() {
             return Ok(head);
         }
@@ -343,7 +556,7 @@ impl Inner {
         let created = if signed.is_empty() {
             Vec::new()
         } else {
-            conn.with(|conn| self.store_pass(c, conn, &signed))
+            conn.with(state, |conn| self.store_pass(c, conn, &signed))
                 .map_err(|e| (Some(head), PassError::of(e)))?
         };
         // 4. The hook, after the synced commit, with no lock held.
@@ -371,9 +584,17 @@ impl Inner {
                 "the audit log was closed before its checkpoint could be stored".into(),
             ));
         }
-        let kid = c.signer().kid();
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
+        // The key in force, held from its kid read to the commit: a key swap
+        // (`set_checkpoint_signer`) waits for this short transaction, so no checkpoint signed
+        // by a key that was retired meanwhile is stored. Taken after the gate (the order is
+        // connection, gate, key), and nothing under it reads the key again.
+        let current = c
+            .signer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kid = current.kid();
         let created = with_full_sync(conn, self.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut created = Vec::new();
@@ -394,12 +615,27 @@ impl Inner {
             {
                 let seqs: Vec<String> = signed.iter().map(|cp| cp.seq.to_string()).collect();
                 self.probe_commit(&tx, format!("checkpoint {}", seqs.join(",")));
+                let hook = self.store_hook.lock().ok().and_then(|mut h| h.take());
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
+            let tail = unsigned_tail(&tx)?;
             tx.commit()?;
-            Ok::<_, AuditError>(created)
-        })?;
+            Ok::<_, AuditError>((created, tail))
+        });
+        drop(current);
         drop(gate);
-        created
+        let (created, tail) = created??;
+        self.note_tail(tail);
+        Ok(created)
+    }
+
+    /// The unsigned tail is `tail` now (a commit or a checkpoint just changed it).
+    pub(super) fn note_tail(&self, tail: u64) {
+        self.unsigned_tail.store(tail, Ordering::Relaxed);
+        #[cfg(test)]
+        self.max_tail.fetch_max(tail, Ordering::Relaxed);
     }
 
     /// The backend named in a timeout: the external signer's, or `key file`.
@@ -441,7 +677,11 @@ impl SignerThread {
             }),
             // Without the thread nothing is signed: the log stops at its bound, fail closed.
             Err(e) => {
-                eprintln!("attenuo-audit: cannot start the checkpoint signer thread: {e}");
+                tracing::error!(
+                    error = %e,
+                    "attenuo-audit: cannot start the checkpoint signer thread; no checkpoint is \
+                     signed and the log stops at its bound of unsigned entries"
+                );
                 None
             }
         }
@@ -468,9 +708,9 @@ impl Drop for SignerThread {
                 let conn = self.inner.conn.lock();
                 self.inner.signer.abandon();
                 drop(conn);
-                eprintln!(
+                tracing::error!(
                     "attenuo-audit: the checkpoint signer did not answer within {} s at \
-                     shutdown; the checkpoints owed are signed at the next start",
+                     shutdown and is abandoned; the checkpoints owed are signed at the next start",
                     STOP_WAIT.as_secs()
                 );
                 // Detached: it exits when its signer returns.
@@ -481,13 +721,29 @@ impl Drop for SignerThread {
 }
 
 fn signer_loop(inner: &Inner) {
+    let state = &inner.signer;
+    state.running.store(true, Ordering::Release);
     let mut failing = false;
     loop {
-        let stopping = inner.signer.next_pass(failing);
+        let stopping = state.next_pass(failing);
         let deadline = stopping.then(|| Instant::now() + SIGNING_BUDGET);
         failing = inner.sign_pass(Conn::Lock(&inner.conn), deadline).is_err();
         if stopping {
-            return;
+            break;
         }
     }
+    state.running.store(false, Ordering::Release);
+    state
+        .want
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .woken = false;
+    state.yielded.notify_all();
+}
+
+/// `head - newest checkpoint` in `conn`: the unsigned tail.
+pub(super) fn unsigned_tail(conn: &Connection) -> Result<u64, AuditError> {
+    let (head, _) = super::log::head_link(conn)?;
+    let last = super::log::newest_checkpoint_seq(conn)?;
+    Ok(head.saturating_sub(last))
 }

@@ -62,8 +62,11 @@ pub trait AuditLog: AuditSink {
     /// Sign the checkpoints and anchors made from now on with `signer` instead of the one
     /// given to [`SqliteAudit::with_checkpointing`] (a key rotation). What is already signed
     /// is kept as it is: each checkpoint and anchor names its own `kid`, so the old ones verify
-    /// as long as their key stays in the verifying set. A signing step that is under way
-    /// finishes with the key it started with. Returns the `kid` of the signer it replaces.
+    /// as long as their key stays in the verifying set. The swap waits for a transaction that
+    /// is storing a checkpoint or an anchor to commit (it holds the key from its `kid` check to
+    /// its commit), so nothing signed by the old key is stored after the swap returns: a
+    /// signature that is under way with the old key is not stored, and the checkpoint is
+    /// signed again with the new one. Returns the `kid` of the signer it replaces.
     ///
     /// # Errors
     ///

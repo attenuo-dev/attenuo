@@ -203,7 +203,7 @@ impl MemoryChain {
         head_request: Option<time::OffsetDateTime>,
     ) -> Result<(), AuditError> {
         let observed = self.observed;
-        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request)?;
+        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request, &[])?;
         let mut signed = Vec::new();
         let mut failed = None;
         for t in &targets {

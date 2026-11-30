@@ -69,8 +69,8 @@ pub use filesystem::Filesystem;
 pub use leases::SqliteLeaseStore;
 pub use log::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AppendStats,
-    SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT, MAX_BATCH,
-    PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
+    SignerStats, SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
+    MAX_BATCH, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};

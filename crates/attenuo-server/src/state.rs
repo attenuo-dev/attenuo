@@ -1173,11 +1173,14 @@ fn filesystem_verdict(
     }
 }
 
-/// Serve the audit store's shed appends as `audit_append_shed_total`. Weak, as for the WAL
-/// source: the metrics must not keep the store alive.
+/// Serve the audit store's shed appends as `audit_append_shed_total`, and its checkpoint
+/// signer's state. Weak, as for the WAL source: the metrics must not keep the store alive.
 fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     let weak = Arc::downgrade(audit);
     metrics.set_append_source(move || weak.upgrade().map(|a| a.append_stats()));
+    // The checkpoint signer's state (`audit_unsigned_tail`, `audit_checkpoint_signer_failing`).
+    let weak = Arc::downgrade(audit);
+    metrics.set_signer_source(move || weak.upgrade().map(|a| a.signer_stats()));
 }
 
 #[cfg(test)]

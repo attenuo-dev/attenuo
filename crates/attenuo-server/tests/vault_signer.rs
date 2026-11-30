@@ -1220,17 +1220,21 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     }
     assert_ne!(h.renew(&live).await, StatusCode::OK);
     assert_eq!(h.state.audit.len().unwrap() as u64, head + 8);
-    // Back again: the log is checkpointed and verifies.
+    // Back again: the head, head + 8 (also a multiple of 2), is checkpointed with no append.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
+    h.state.audit.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 8)));
+    // A renewal at head + 9 owes no checkpoint (the multiple at head + 8 has one).
     assert_eq!(h.renew(&live).await, StatusCode::OK);
     h.state.audit.settle_checkpoints().unwrap();
-    let cps = checkpoint_seqs(&h).await;
-    assert!(cps.last().is_some_and(|&c| c >= head + 8), "{cps:?}");
-    // The head may be past the last multiple: a checkpoint of it, as the timer would make, so
-    // that the export below has no unsigned tail.
-    let (status, _) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 9);
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 8)));
+    // A checkpoint of the head, as the timer would make, so that the export below has no
+    // unsigned tail.
+    let (status, cp) = h.get("/admin/audit/checkpoint").await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(cp["seq"], head + 9, "{cp}");
     let (_, report) = h.get("/admin/audit/verify").await;
     assert_eq!(report["ok"], true, "{report}");
     // The export, verified offline with the JWKS as `attenuo audit verify` does.

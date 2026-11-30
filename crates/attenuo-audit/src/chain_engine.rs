@@ -317,6 +317,12 @@ pub(crate) struct Appended {
     /// A checkpoint is owed after this commit (a multiple of `every` past the newest
     /// checkpoint is at or below the head): the store wakes its signer.
     pub(crate) owes: bool,
+    /// The newest checkpoint's seq, as the batch read it: `head - last` is the unsigned tail
+    /// right after this commit.
+    pub(crate) last: u64,
+    /// The newest multiple of `every` among the entries taken, with its hash, when there is
+    /// one: what the signer is handed to check the row against before it signs it.
+    pub(crate) boundary: Option<(u64, String)>,
 }
 
 /// Why [`append_in`] left nothing to commit: the error, and the records back, in order. The
@@ -392,11 +398,20 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         return Err((e, back));
     }
     let owes = every.is_some_and(|every| seq - seq % every > last);
+    let boundary = every.and_then(|every| {
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.seq % every == 0)
+            .map(|e| (e.seq, e.entry_hash.clone()))
+    });
     Ok(Appended {
         entries,
         rest,
         head: seq,
         owes,
+        last,
+        boundary,
     })
 }
 
@@ -614,28 +629,33 @@ pub(crate) struct Target {
 /// 3. [`Owed::Head`], when `head_request` is set: the head has no checkpoint (counting the
 ///    targets above), signed with the time asked.
 ///
+/// Every entry it would sign is checked first ([`checked_entry`]): its hash recomputes from
+/// its seq, `prev_hash` and record, and its `prev_hash` is the entry before it (or what stands
+/// for that entry once it is pruned). When this process committed that seq itself,
+/// `committed` holds the `(seq, entry_hash)` the commit wrote, and the row must still hold it.
+/// So a row edited between its commit and its signature is never signed.
+///
 /// A boundary checkpoint signs `(seq, entry_hash, at)` of a committed entry, `at` being that
 /// entry's own time, so it is the same bytes a signature inside the append's transaction made.
 ///
 /// # Errors
 ///
-/// [`AuditError::Corrupt`] when an entry it would sign is missing or names another hash than
-/// the anchor, or a stored checkpoint at the head disagrees with the log; a store fault.
-pub(crate) fn owed_in<T: CheckpointTx + ?Sized>(
+/// [`AuditError::Corrupt`] when an entry it would sign is missing, does not hold together,
+/// is not what this process committed there, or names another hash than the anchor, or a
+/// stored checkpoint at the head disagrees with the log; a store fault.
+pub(crate) fn owed_in<T: PruneTx + ?Sized>(
     tx: &mut T,
     every: u64,
     observed: Option<u64>,
     head_request: Option<OffsetDateTime>,
+    committed: &[(u64, String)],
 ) -> Result<(u64, Vec<Target>), AuditError> {
     let (head, head_hash) = tx.head_link()?;
     let mut last = tx.newest_checkpoint_seq()?;
     let mut targets = Vec::new();
     if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
         let p = a.anchor.prune_seq;
-        let entry = tx.entry(p)?.ok_or_else(|| AuditError::Corrupt {
-            seq: p,
-            detail: "the newest anchor's prune record is missing".into(),
-        })?;
+        let entry = checked_entry(tx, p, committed)?;
         if entry.entry_hash != a.anchor.prune_entry_hash {
             return Err(AuditError::Corrupt {
                 seq: p,
@@ -658,10 +678,7 @@ pub(crate) fn owed_in<T: CheckpointTx + ?Sized>(
             } else {
                 head
             };
-            let entry = tx.entry(seq)?.ok_or_else(|| AuditError::Corrupt {
-                seq,
-                detail: "the entry a checkpoint is owed at is missing".into(),
-            })?;
+            let entry = checked_entry(tx, seq, committed)?;
             targets.push(Target {
                 seq,
                 head_hash: entry.entry_hash,
@@ -682,16 +699,86 @@ pub(crate) fn owed_in<T: CheckpointTx + ?Sized>(
                         detail: "a stored checkpoint disagrees with the log at its seq".into(),
                     })
                 }
-                None => targets.push(Target {
-                    seq: head,
-                    head_hash,
-                    at: now,
-                    why: Owed::Head,
-                }),
+                None => {
+                    // An empty log is checkpointed at seq 0, the genesis hash: no entry.
+                    let head_hash = if head == 0 {
+                        head_hash
+                    } else {
+                        checked_entry(tx, head, committed)?.entry_hash
+                    };
+                    targets.push(Target {
+                        seq: head,
+                        head_hash,
+                        at: now,
+                        why: Owed::Head,
+                    });
+                }
             }
         }
     }
     Ok((head, targets))
+}
+
+/// The entry at `seq`, which a checkpoint is about to sign, checked so that a row edited
+/// after its commit is not signed:
+///
+/// - its `entry_hash` recomputes from its seq, `prev_hash` and record (the row decodes to a
+///   record whose canonical JSON is the stored one, so this is the hash of the stored text);
+/// - its `prev_hash` is the `entry_hash` of the entry at `seq - 1`; when that entry is gone
+///   (pruned), the head hash of the checkpoint at `seq - 1`, which a prune keeps; for seq 1,
+///   [`GENESIS_HASH`](crate::log::GENESIS_HASH);
+/// - when `committed` holds `seq`, the hash this process committed there.
+///
+/// It checks the one link into `seq`, not the run from the newest checkpoint up to it: what a
+/// signature attests is the file as it stands from there (see the threat model).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a missing entry or any check that fails; a store fault.
+pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
+    tx: &mut T,
+    seq: u64,
+    committed: &[(u64, String)],
+) -> Result<AuditEntry, AuditError> {
+    let corrupt = |detail: &str| AuditError::Corrupt {
+        seq,
+        detail: detail.into(),
+    };
+    let entry = tx
+        .entry(seq)?
+        .ok_or_else(|| corrupt("the entry a checkpoint is owed at is missing"))?;
+    if !entry.hash_matches() {
+        return Err(corrupt(
+            "the entry a checkpoint is owed at does not hash to its entry_hash",
+        ));
+    }
+    if committed
+        .iter()
+        .any(|(s, h)| *s == seq && *h != entry.entry_hash)
+    {
+        return Err(corrupt(
+            "the entry a checkpoint is owed at is not the one this process committed there",
+        ));
+    }
+    let before = if seq <= 1 {
+        Some(crate::log::GENESIS_HASH.to_string())
+    } else {
+        // Its stored hash, read without decoding the record: a row before the one signed
+        // that does not decode is the verify's to report, not a reason to sign nothing.
+        match tx.entry_link(seq - 1)? {
+            Some((hash, _)) => Some(hash),
+            None => tx.checkpoint_at(seq - 1)?.map(|cp| cp.head_hash),
+        }
+    };
+    match before {
+        Some(h) if h == entry.prev_hash => Ok(entry),
+        Some(_) => Err(corrupt(
+            "the entry a checkpoint is owed at does not link to the entry before it",
+        )),
+        None => Err(corrupt(
+            "the entry before the one a checkpoint is owed at is missing",
+        )),
+    }
 }
 
 /// Sign `target` with `signer`, within [`SIGNING_BUDGET`] from now or by `deadline` when that

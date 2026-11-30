@@ -14,7 +14,7 @@ use time::macros::datetime;
 
 use super::leases::SqliteLeaseStore;
 use super::log::{SqliteAudit, SqliteTx, SIGNING_BUDGET};
-use super::signer::{RETRY_EVERY, STOP_WAIT};
+use super::signer::STOP_WAIT;
 use super::tests::{issuer, own_record, record, revocation};
 use super::{ExportSinkSpec, ExportStart, PruneGuard};
 use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention};
@@ -41,6 +41,8 @@ enum Gate {
     /// Take almost all of the deadline it is given, then sign (a slow signer that honours its
     /// deadline, as the Vault backend does).
     UntilDeadline,
+    /// Panic instead of signing.
+    Panic,
 }
 
 /// An external signer that says on `entered` each time it is asked, and can be held there.
@@ -138,6 +140,7 @@ impl attenuo_token::ExternalSigner for GateSigner {
             Gate::Hold => {
                 let _ = self.open.lock().unwrap().recv();
             }
+            Gate::Panic => panic!("the gate signer panics on purpose"),
             Gate::UntilDeadline => {
                 let left = deadline
                     .saturating_duration_since(Instant::now())
@@ -389,7 +392,7 @@ fn a_checkpoint_owed_before_a_restart_is_signed_at_start_with_no_append() {
 }
 
 /// Requirement 4: after an outage the head is checkpointed as soon as the signer answers
-/// again, with no append: the thread tries again every `RETRY_EVERY` while its last pass
+/// again, with no append: the thread tries again every [`super::signer::RETRY_EVERY`] while its last pass
 /// failed.
 #[test]
 fn after_an_outage_the_head_is_checkpointed_with_no_append() {
@@ -402,20 +405,30 @@ fn after_an_outage_the_head_is_checkpointed_with_no_append() {
     for i in 0..4 {
         log.append(record(i)).unwrap();
     }
-    // A pass has failed (the boundary 3).
+    // A pass has failed (the boundary 3): the signer says it is failing.
     assert!(matches!(
         log.settle_checkpoints(),
         Err(AuditError::Signer(_))
     ));
     assert!(created.try_recv().is_err());
+    let down = log.signer_stats();
+    assert!(down.failing, "{down:?}");
+    assert!(down.failed_passes >= 1, "{down:?}");
+    assert_eq!(down.unsigned_tail, 4, "{down:?}");
+    // Nothing in this test asks for a pass from here on: the thread's own retry signs.
     h.set(Gate::Good);
-    let back = Instant::now();
     let cp = created
         .recv_timeout(WAIT)
         .expect("the head is checkpointed once the signer answers");
     assert_eq!(cp.seq, 4, "the head, not the missed boundary");
-    assert!(back.elapsed() < RETRY_EVERY + WAIT, "{:?}", back.elapsed());
     assert_eq!(log.len().unwrap(), 4, "no append");
+    // Once that pass has ended: recovered, nothing unsigned, and nothing more was owed.
+    log.settle_checkpoints().unwrap();
+    let up = log.signer_stats();
+    assert!(!up.failing, "{up:?}");
+    assert_eq!(up.unsigned_tail, 0, "{up:?}");
+    assert_eq!(checkpoint_seqs(&log), [4]);
+    assert!(created.try_recv().is_err(), "one checkpoint, once");
 }
 
 /// Requirement 6: the store inserts with `INSERT OR IGNORE` and reads the row back. A second
@@ -806,4 +819,494 @@ fn a_promotion_takes_the_slack_only_without_config_drift() {
     let mut r = promote(PROMOTE_NO_DRIFT);
     r.kind = RecordKind::LeaseRevoke;
     assert!(!slack_eligible(&r));
+}
+
+// --- review round one -------------------------------------------------------------------------
+
+/// Rewrite the record of entry `seq` (its tool), keeping the row consistent: the denormalized
+/// column, the canonical JSON and an `entry_hash` that recomputes from `prev_hash` (the row's
+/// own, or `prev` when given). With `rehash` false the stored `entry_hash` is left as it was.
+fn rewrite(log: &SqliteAudit, seq: u64, prev: Option<&str>, rehash: bool) {
+    let e = log.entry_at(seq).unwrap().unwrap();
+    let mut r = e.record.clone();
+    r.tool = "delete_repo".into();
+    let json = crate::log::canonical_record_json(&r);
+    let prev = prev.map_or(e.prev_hash.clone(), str::to_string);
+    let hash = if rehash {
+        crate::log::entry_hash_from_json(seq, &prev, &json)
+    } else {
+        e.entry_hash.clone()
+    };
+    log.with_connection(|c| {
+        c.execute(
+            "UPDATE audit SET record_json = ?1, tool = ?2, prev_hash = ?3, entry_hash = ?4 \
+             WHERE seq = ?5",
+            rusqlite::params![json, r.tool, prev, hash, i64::try_from(seq).unwrap()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn is_corrupt_at(r: &Result<(), AuditError>, seq: u64) -> bool {
+    matches!(r, Err(AuditError::Storage(m)) if m.contains(&format!("corrupt audit entry at seq {seq}")))
+}
+
+/// How far past `every` the unsigned tail may go with a healthy signer under load: the
+/// appends that commit while the signer waits for the connection once, a few batches.
+const HEALTHY_TAIL_SLACK: u64 = 32;
+
+/// Review M2: with a healthy signer, eight threads appending as fast as they can do not
+/// starve the signer of the connection: appends yield to it, so the unsigned tail stays near
+/// `every`, well under the bound (`every + 64`). Without the priority the tail reached the
+/// bound. No timing is asserted: the tail is read from the commits themselves.
+#[test]
+fn a_healthy_signer_keeps_the_tail_near_every_under_load() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let every = 100;
+    let log = Arc::new(
+        SqliteAudit::open(dir.path().join("load.sqlite"))
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), every),
+    );
+    log.start_checkpoint_signer();
+    let (threads, per) = (8_i64, 2500_i64);
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..threads)
+        .map(|t| {
+            let (log, barrier) = (log.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..per {
+                    log.append(record(t * per + i)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    assert_eq!(log.len().unwrap(), 20_000);
+    let max = log
+        .inner
+        .max_tail
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        max < every + HEALTHY_TAIL_SLACK,
+        "the unsigned tail reached {max} with a healthy signer (bound {})",
+        ordinary_tail_limit(every)
+    );
+    assert!(!log.signer_stats().failing);
+    let report = log
+        .verify_chain_signed(&super::tests::checkpoint_keys(&[&issuer]))
+        .unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(report.unsigned_tail < every, "{report:?}");
+}
+
+/// Review M3 (a): an entry this process committed and then found rewritten (consistently: its
+/// hash recomputes and it links) is not signed, because it is not the `(seq, entry_hash)` the
+/// commit handed to the signer. The head is the boundary here, so the fallback to the head
+/// finds the same row: nothing is ever signed over it.
+#[test]
+fn a_row_rewritten_after_its_commit_is_not_signed() {
+    let h = Handles::new(Gate::Down);
+    let (hook, created) = hook_channel();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 4)
+        .with_checkpoint_hook(hook);
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    assert!(matches!(
+        log.settle_checkpoints(),
+        Err(AuditError::Signer(_))
+    ));
+    rewrite(&log, 4, None, true);
+    // The rewrite holds together: only the hand-off can tell.
+    assert!(log.entry_at(4).unwrap().unwrap().hash_matches());
+    h.set(Gate::Good);
+    for _ in 0..2 {
+        let r = log.settle_checkpoints();
+        assert!(is_corrupt_at(&r, 4), "{r:?}");
+    }
+    assert!(checkpoint_seqs(&log).is_empty());
+    assert!(created.try_recv().is_err());
+    assert!(log.signer_stats().failing);
+}
+
+/// Review M3 (b): a store that committed nothing itself (a restart, another handle) still
+/// signs no entry whose hash does not recompute, nor one that does not link to the entry
+/// before it. A row as it was committed is signed.
+#[test]
+fn an_entry_that_does_not_hash_or_link_is_not_signed() {
+    let issuer = issuer();
+    for case in ["intact", "hash", "link"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        {
+            let plain = SqliteAudit::open(&path).unwrap();
+            for i in 0..4 {
+                plain.append(record(i)).unwrap();
+            }
+            match case {
+                // The record changed, its stored hash did not.
+                "hash" => rewrite(&plain, 4, None, false),
+                // Rehashed, but over a `prev_hash` that is not the entry before.
+                "link" => rewrite(&plain, 4, Some(&"1".repeat(64)), true),
+                _ => {}
+            }
+        }
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_inline_signer();
+        let r = log.settle_checkpoints();
+        if case == "intact" {
+            r.unwrap();
+            assert_eq!(checkpoint_seqs(&log), [4], "{case}");
+        } else {
+            assert!(is_corrupt_at(&r, 4), "{case}: {r:?}");
+            assert!(checkpoint_seqs(&log).is_empty(), "{case}");
+        }
+    }
+}
+
+/// Review M4: a checkpoint signed under a key that is swapped before it is stored is not
+/// stored; the next pass signs it under the new key.
+#[test]
+fn a_checkpoint_signed_under_a_swapped_key_is_not_stored() {
+    let h = Handles::new(Gate::Hold);
+    let (hook, created) = hook_channel();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 4)
+        .with_checkpoint_hook(hook);
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    // The thread signs the boundary under the old key and is held there.
+    h.wait_entered();
+    let new = issuer();
+    let old = log.set_checkpoint_signer(new.detached_signer()).unwrap();
+    assert_ne!(old, new.key_id());
+    h.release();
+    log.settle_checkpoints().unwrap();
+    let cp = created.recv_timeout(WAIT).unwrap();
+    assert_eq!((cp.seq, cp.kid.as_str()), (4, new.key_id().as_str()));
+    assert!(created.try_recv().is_err());
+    let kids: Vec<String> = log
+        .checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.kid)
+        .collect();
+    assert_eq!(kids, [new.key_id()]);
+}
+
+/// Review M4: a key swap that comes while a pass stores its checkpoints waits for that
+/// transaction to commit, so what it stores was signed by the key in force at its commit.
+/// The swap is started from inside the transaction and must not finish there.
+#[test]
+fn a_key_swap_waits_for_the_checkpoint_transaction() {
+    let first = issuer();
+    let second = super::tests::issuer();
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(first.detached_signer(), 4)
+            .with_inline_signer(),
+    );
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swap: Arc<Mutex<Option<std::thread::JoinHandle<String>>>> = Arc::default();
+    {
+        let (swapper, signer) = (log.clone(), second.detached_signer());
+        let (blocked, swap) = (blocked.clone(), swap.clone());
+        *log.inner.store_hook.lock().unwrap() = Some(Box::new(move || {
+            let (done, finished) = mpsc::channel();
+            let t = std::thread::spawn(move || {
+                let old = swapper.set_checkpoint_signer(signer).unwrap();
+                let _ = done.send(());
+                old
+            });
+            // Still inside the transaction: the swap must wait for its commit.
+            blocked.store(
+                finished.recv_timeout(Duration::from_millis(300)).is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            *swap.lock().unwrap() = Some(t);
+        }));
+    }
+    // The boundary: signed and stored inline, the hook inside that transaction.
+    log.append(record(3)).unwrap();
+    let t = swap.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(t.join().unwrap(), first.key_id());
+    assert!(
+        blocked.load(std::sync::atomic::Ordering::SeqCst),
+        "the key swap finished inside the checkpoint transaction"
+    );
+    // Stored under the key in force at its commit; the next under the new one.
+    for i in 4..8 {
+        log.append(record(i)).unwrap();
+    }
+    let kids: Vec<(u64, String)> = log
+        .checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.seq, c.kid))
+        .collect();
+    assert_eq!(kids, [(4, first.key_id()), (8, second.key_id())]);
+}
+
+/// Review L2: a panic in the signer or in a checkpoint hook fails that pass, is counted, and
+/// does not stop the thread: the next pass signs.
+#[test]
+fn a_panic_in_the_signer_or_a_hook_does_not_stop_the_signer() {
+    // The signer panics.
+    let h = Handles::new(Gate::Panic);
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 4);
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    let r = log.settle_checkpoints();
+    assert!(r.is_err(), "{r:?}");
+    let stats = log.signer_stats();
+    assert!(stats.failing && stats.failed_passes >= 1, "{stats:?}");
+    h.set(Gate::Good);
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(&log), [4]);
+    assert!(!log.signer_stats().failing);
+
+    // The hook panics, once.
+    let issuer = issuer();
+    let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (p, s) = (panicked.clone(), seen.clone());
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_checkpoint_hook(move |cp: &Checkpoint| {
+            if !p.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("the hook panics on purpose");
+            }
+            s.lock().unwrap().push(cp.seq);
+        });
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    // The pass the boundary woke, or the one this asks for, panics in the hook; either way
+    // it has ended when this returns (passes run one at a time).
+    let r = log.settle_checkpoints();
+    assert!(
+        r.is_ok() || matches!(&r, Err(AuditError::Storage(m)) if m.contains("panicked")),
+        "{r:?}"
+    );
+    // The panic came after the commit: the checkpoint is stored, the pass failed.
+    assert!(panicked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(log.signer_stats().failed_passes, 1);
+    assert_eq!(checkpoint_seqs(&log), [4]);
+    for i in 4..8 {
+        log.append(record(i)).unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(&log), [4, 8]);
+    assert_eq!(*seen.lock().unwrap(), [8]);
+    assert!(!log.signer_stats().failing);
+}
+
+/// Review L3: a boundary row that does not decode is not signed, and the pass notes the head
+/// as seen: the next pass signs the head, instead of retrying the bad row until the log stops
+/// at its bound.
+#[test]
+fn a_boundary_row_that_does_not_decode_falls_back_to_the_head() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.sqlite");
+    {
+        let plain = SqliteAudit::open(&path).unwrap();
+        for i in 0..3 {
+            plain.append(record(i)).unwrap();
+        }
+    }
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4);
+    // The signer looks at head 3.
+    log.start_checkpoint_signer();
+    log.settle_checkpoints().unwrap();
+    // Another handle writes past the boundary; this one's signer has not seen it.
+    {
+        let other = SqliteAudit::open(&path).unwrap();
+        for i in 3..5 {
+            other.append(record(i)).unwrap();
+        }
+    }
+    log.with_connection(|c| {
+        c.execute("UPDATE audit SET record_json = '{' WHERE seq = 4", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let r = log.settle_checkpoints();
+    assert!(is_corrupt_at(&r, 4), "{r:?}");
+    assert!(checkpoint_seqs(&log).is_empty());
+    // The head, which links to the bad row by its stored hash, is signed.
+    log.settle_checkpoints().unwrap();
+    assert_eq!(checkpoint_seqs(&log), [5]);
+    assert!(!log.signer_stats().failing);
+}
+
+/// Review L4: `checkpoint_signed` refuses a stored checkpoint at the head that disagrees with
+/// the log itself, before it asks the signer (which is down here, so the rule of `owed_in`
+/// cannot answer for it).
+#[test]
+fn checkpoint_signed_refuses_a_conflict_at_the_head_before_the_signer() {
+    let h = Handles::new(Gate::Down);
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 100);
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    insert_conflict(&log, 3);
+    let r = log.checkpoint_signed(datetime!(2026-11-01 00:00 UTC));
+    assert!(
+        matches!(r, Err(AuditError::Corrupt { seq: 3, .. })),
+        "{r:?}"
+    );
+}
+
+fn insert_conflict(log: &SqliteAudit, seq: i64) {
+    log.with_connection(|c| {
+        c.execute(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (?1, ?2, '2026-10-23T12:00:00Z', 'k', 's')",
+            rusqlite::params![seq, "0".repeat(64)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review L4: `owed_in` itself refuses a head checkpoint asked for over a stored checkpoint
+/// at the head that disagrees with the log (called directly, so `checkpoint_signed`'s own
+/// check cannot answer for it).
+#[test]
+fn owed_in_refuses_a_conflict_at_the_head() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 100)
+        .with_inline_signer();
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    insert_conflict(&log, 3);
+    log.with_connection(|c| {
+        let tx = c.transaction()?;
+        let r = crate::chain_engine::owed_in(
+            &mut SqliteTx {
+                conn: &tx,
+                log: None,
+            },
+            100,
+            Some(3),
+            Some(datetime!(2026-11-01 00:00 UTC)),
+            &[],
+        );
+        assert!(
+            matches!(r, Err(AuditError::Corrupt { seq: 3, .. })),
+            "{r:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review L4: `owed_in` does not sign a prune record whose hash is not the one its anchor
+/// names, even though the record itself holds together.
+#[test]
+fn owed_in_refuses_a_prune_record_that_is_not_the_anchors() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2)
+        .with_inline_signer();
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    let out = log.prune_through(4, None, &limits(), prune_record).unwrap();
+    let p = out.anchor.anchor.prune_seq;
+    // The "after" checkpoint gone, and the anchor naming another hash.
+    log.with_connection(|c| {
+        c.execute(
+            "DELETE FROM checkpoints WHERE seq = ?1",
+            [i64::try_from(p).unwrap()],
+        )?;
+        c.execute(
+            "UPDATE audit_anchors SET prune_entry_hash = ?1",
+            ["2".repeat(64)],
+        )?;
+        let tx = c.transaction()?;
+        let r = crate::chain_engine::owed_in(
+            &mut SqliteTx {
+                conn: &tx,
+                log: None,
+            },
+            0,
+            None,
+            None,
+            &[],
+        );
+        assert!(
+            matches!(&r, Err(AuditError::Corrupt { seq, detail }) if *seq == p && detail.contains("anchor")),
+            "{r:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review L4: a pass whose transaction fails to commit (the insert is refused) runs no hook:
+/// the hook runs only after the synced commit (SR-50).
+#[test]
+fn a_checkpoint_whose_commit_fails_reaches_no_hook() {
+    let issuer = issuer();
+    let (hook, created) = hook_channel();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_checkpoint_hook(hook)
+        .with_inline_signer();
+    log.with_connection(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER no_checkpoints BEFORE INSERT ON checkpoints \
+             BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+    }
+    assert!(log.settle_checkpoints().is_err());
+    assert!(checkpoint_seqs(&log).is_empty());
+    assert!(
+        created.try_recv().is_err(),
+        "a hook ran for an uncommitted checkpoint"
+    );
+    log.with_connection(|c| {
+        c.execute_batch("DROP TRIGGER no_checkpoints;")?;
+        Ok(())
+    })
+    .unwrap();
+    log.settle_checkpoints().unwrap();
+    assert_eq!(created.try_recv().unwrap().seq, 4);
 }

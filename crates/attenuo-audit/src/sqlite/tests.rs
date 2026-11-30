@@ -1499,7 +1499,9 @@ fn the_live_run_lookup_is_one_index_search_per_root_lease() {
 }
 
 /// The JWKS-shaped key set of `issuers`, as the server publishes it.
-fn checkpoint_keys(issuers: &[&attenuo_token::Issuer]) -> crate::checkpoint::CheckpointKeys {
+pub(super) fn checkpoint_keys(
+    issuers: &[&attenuo_token::Issuer],
+) -> crate::checkpoint::CheckpointKeys {
     use base64::Engine as _;
     let keys: Vec<serde_json::Value> = issuers
         .iter()
@@ -1809,7 +1811,7 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
                 .unwrap());
         }
         let observed = (observed != u64::MAX).then_some(observed);
-        let (h, targets) = owed_in(&mut chain, every, observed, None).unwrap();
+        let (h, targets) = owed_in(&mut chain, every, observed, None, &[]).unwrap();
         assert_eq!(h, head);
         assert!(targets.len() <= 1);
         assert_eq!(
