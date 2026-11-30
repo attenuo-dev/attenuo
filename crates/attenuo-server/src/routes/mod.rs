@@ -148,16 +148,16 @@ pub(crate) fn register_issued(
         .verify_ignoring_resources(token, now)
         .map_err(|e| ApiError::internal(format!("cannot re-verify an issued token: {e}")))?;
     let chain = verified.chain;
-    let issued = attenuo_audit::IssuedLease {
-        lease: lease.clone(),
-        parent: parent.cloned(),
-        expires_at: state.initial_lease_expiry(now, token_exp),
-        binding: chain.digest(),
-        resources: verified.claims.resources.clone(),
-        cnf: verified.claims.cnf.clone(),
-        issuer: chain.originating_user.issuer.clone(),
-        subject: chain.originating_user.subject.clone(),
-    };
+    let issued = attenuo_audit::IssuedLease::new(
+        lease.clone(),
+        parent.cloned(),
+        state.initial_lease_expiry(now, token_exp),
+        chain.digest(),
+        chain.originating_user.issuer.clone(),
+        chain.originating_user.subject.clone(),
+    )
+    .with_resources(verified.claims.resources.clone())
+    .with_cnf(verified.claims.cnf.clone());
     // The store refuses a parent revoked since the caller's chain check (or any lease above
     // it): the same answer as that check gives, so the race changes nothing a client sees.
     state.leases.register_issued(&issued).map_err(|e| match e {

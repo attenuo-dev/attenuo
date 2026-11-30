@@ -968,8 +968,10 @@ async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_excha
 /// after the lease row and before its subject: before the fix the subject was a later write
 /// of its own, so the revocation matched nothing and the token went out live. The lease and
 /// its records are one store transaction now, so the revocation (started from the store's hook
-/// at that point, on a thread of its own, so the interleaving is forced) waits for it, finds
-/// the new lease and revokes it, and the token that was handed out is refused. Both mint paths
+/// at that point, on a thread of its own: the hook fixes when it starts, the scheduler when
+/// it runs) waits for it, finds the new lease and revokes it, and the token that was handed
+/// out is refused. A store that wrote the subject later would be caught here only in some
+/// runs; the store's tests check the records before the commit on every run. Both mint paths
 /// that take a user's chain here: the dev root and a token exchange.
 #[tokio::test]
 async fn a_revocation_by_user_during_an_issue_revokes_the_token_it_issued() {

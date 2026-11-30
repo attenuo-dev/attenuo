@@ -125,6 +125,10 @@ pub trait LeaseRegistry: Send + Sync {
     /// finds the lease with its subject and revokes it. A failure at any point, the refusals
     /// below included, leaves the store as it was.
     ///
+    /// A lease id is issued once. Issuing a known id again is a no-op when every field equals
+    /// what the store holds (parent, expiry and every record), and is refused otherwise; it
+    /// never overwrites, unlike [`register`](Self::register).
+    ///
     /// Required, with no default: a default made of the single methods would leave a lease
     /// without its subject between two of them, which a revocation by user would miss.
     ///
@@ -133,8 +137,8 @@ pub trait LeaseRegistry: Send + Sync {
     /// [`AuditError::LeaseRevoked`] naming the nearest revoked ancestor (as
     /// [`register`](Self::register)); [`AuditError::UnknownLease`] when the lease belongs to a
     /// tree that [`prune_leases`](StoreRetention::prune_leases) has started deleting;
-    /// [`AuditError::BindingConflict`] when the lease is already known with another binding,
-    /// other resources, another `cnf` or another originating user; [`AuditError::Storage`]
+    /// [`AuditError::BindingConflict`] when the lease is already known with anything different
+    /// (parent, expiry, binding, resources, `cnf` or originating user, or no records at all); [`AuditError::Storage`]
     /// when the `cnf` thumbprint is not a SHA-256; or a store fault (see [`LeaseStore`]).
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError>;
 

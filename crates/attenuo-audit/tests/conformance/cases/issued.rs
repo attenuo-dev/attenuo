@@ -22,16 +22,16 @@ fn thumbprint(seed: u8) -> String {
 
 /// A lease issued for `subject`, bound to `binding`, with one resource and a DPoP key.
 fn issued(lease: &str, parent: Option<&str>, subject: &str, binding: &str) -> IssuedLease {
-    IssuedLease {
-        lease: id(lease),
-        parent: parent.map(id),
-        expires_at: t0() + Duration::hours(1),
-        binding: binding.into(),
-        resources: vec!["https://mcp.example/github".into()],
-        cnf: Some(attenuo_token::Confirmation::Jkt(thumbprint(1))),
-        issuer: "https://idp.example".into(),
-        subject: subject.into(),
-    }
+    IssuedLease::new(
+        id(lease),
+        parent.map(id),
+        t0() + Duration::hours(1),
+        binding,
+        "https://idp.example",
+        subject,
+    )
+    .with_resources(vec!["https://mcp.example/github".into()])
+    .with_cnf(Some(attenuo_token::Confirmation::Jkt(thumbprint(1))))
 }
 
 fn user(s: &str) -> LeaseSelector {
@@ -192,6 +192,64 @@ pub fn issued_is_all_or_nothing(f: &dyn Factory) {
         "{name}: {answer:?}"
     );
     nothing_of(s, &id("bad"), "alice", name);
+}
+
+/// A lease id is issued once. The same issue again, every field equal, is a no-op (a revoked
+/// lease stays revoked); the same id with any one field different (parent, expiry, binding,
+/// resources, `cnf`, issuer, subject) is refused with `BindingConflict` and changes nothing; and
+/// a lease known only from `register`, with no records, cannot be issued over either.
+pub fn issued_reissue_is_refused_unless_identical(f: &dyn Factory) {
+    let name = f.name();
+    type Change = fn(&mut IssuedLease);
+    let changes: [(&str, Change); 7] = [
+        ("parent", |i| i.parent = Some(id("other"))),
+        ("expiry", |i| i.expires_at += Duration::minutes(1)),
+        ("binding", |i| i.binding = "d-other".into()),
+        ("resources", |i| i.resources = Vec::new()),
+        ("cnf", |i| i.cnf = None),
+        ("issuer", |i| i.issuer = "https://other-idp.example".into()),
+        ("subject", |i| i.subject = "mallory".into()),
+    ];
+    for (what, change) in changes {
+        let db = f.open();
+        let s = &*db.leases;
+        s.register_issued(&issued("other", None, "alice", "d-other-root"))
+            .unwrap();
+        let first = issued("l", None, "alice", "d-l");
+        s.register_issued(&first).unwrap();
+        s.register_issued(&first).unwrap();
+        let mut again = first.clone();
+        change(&mut again);
+        let answer = s.register_issued(&again);
+        assert!(
+            matches!(&answer, Err(AuditError::BindingConflict(l)) if l == "l"),
+            "{name} {what}: {answer:?}"
+        );
+        all_of(s, &first, &format!("{name} {what}"));
+        let status = s.check_all(&[&id("l")], t0()).unwrap();
+        assert!(status.active, "{name} {what}: {status:?}");
+        // The parent stayed: revoking the other root does not reach the lease.
+        s.revoke(&id("other"), "r", t0()).unwrap();
+        assert!(s.is_active(&id("l"), t0()).unwrap(), "{name} {what}");
+    }
+    let db = f.open();
+    let s = &*db.leases;
+    // A revoked lease issued again, identical: a no-op that does not bring it back.
+    let first = issued("l", None, "alice", "d-l");
+    s.register_issued(&first).unwrap();
+    s.revoke(&id("l"), "r", t0()).unwrap();
+    s.register_issued(&first).unwrap();
+    assert!(!s.is_active(&id("l"), t0()).unwrap(), "{name}");
+    // A lease from `register` alone has no records: issuing over it is refused.
+    s.register(&id("bare"), None, t0() + Duration::hours(1))
+        .unwrap();
+    let answer = s.register_issued(&issued("bare", None, "alice", "d-bare"));
+    assert!(
+        matches!(&answer, Err(AuditError::BindingConflict(l)) if l == "bare"),
+        "{name}: {answer:?}"
+    );
+    assert_eq!(s.binding(&id("bare")).unwrap(), None, "{name}");
+    assert_eq!(s.subject(&id("bare")).unwrap(), None, "{name}");
 }
 
 /// A second handle sees an issued lease whole, finds it by user, and is held to its

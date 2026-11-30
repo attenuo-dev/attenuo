@@ -104,6 +104,7 @@ macro_rules! with_cases {
             leases_issued_lease_carries_every_record => cases::issued::issued_lease_carries_every_record, [];
             leases_issued_under_a_revoked_ancestor_is_refused => cases::issued::issued_under_a_revoked_ancestor_is_refused_and_writes_nothing, [];
             leases_issued_is_all_or_nothing => cases::issued::issued_is_all_or_nothing, [];
+            leases_issued_reissue_is_refused_unless_identical => cases::issued::issued_reissue_is_refused_unless_identical, [];
             leases_issued_lease_is_seen_whole_from_a_second_handle => cases::issued::issued_lease_is_seen_whole_from_a_second_handle, [SecondHandle];
             // Item 2. A register racing a revoke of its parent or grandparent.
             register_race_either_order_ends_revoked_or_refused => cases::race::either_order_ends_revoked_or_refused, [];

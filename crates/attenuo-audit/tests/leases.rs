@@ -5,9 +5,9 @@
 mod common;
 
 use attenuo_audit::{
-    AuditError, AuditLog, AuditSink, Holder, IssuedLease, LeaseCnf, LeaseNode, LeasePrune,
-    LeaseRegistry, LeaseSelector, LeaseStore, LeaseSubtree, LeaseTree, MemoryLeaseStore, RunState,
-    SqliteAudit, SqliteLeaseStore,
+    AuditError, AuditLog, AuditSink, Holder, IssuedLease, IssuedRecords, LeaseCnf, LeaseNode,
+    LeasePrune, LeaseRegistry, LeaseSelector, LeaseStore, LeaseSubtree, LeaseTree,
+    MemoryLeaseStore, RunState, SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
 use attenuo_core::{Decision, DelegationChain, RecordKind};
@@ -1225,16 +1225,16 @@ fn sqlite_register_waits_for_a_revocation_in_flight_and_sees_it() {
 
 /// A root (or a child of `parent`) issued for `subject`, with a DPoP key and one resource.
 fn issued_for(lease: &str, parent: Option<&str>, subject: &str) -> IssuedLease {
-    IssuedLease {
-        lease: id(lease),
-        parent: parent.map(id),
-        expires_at: t0() + Duration::hours(1),
-        binding: format!("d-{lease}"),
-        resources: vec!["https://mcp.example/github".into()],
-        cnf: Some(attenuo_token::Confirmation::Jkt(thumbprint(1))),
-        issuer: "https://idp.example".into(),
-        subject: subject.into(),
-    }
+    IssuedLease::new(
+        id(lease),
+        parent.map(id),
+        t0() + Duration::hours(1),
+        format!("d-{lease}"),
+        "https://idp.example",
+        subject,
+    )
+    .with_resources(vec!["https://mcp.example/github".into()])
+    .with_cnf(Some(attenuo_token::Confirmation::Jkt(thumbprint(1))))
 }
 
 /// Nothing of `lease` is in `s`: no row and no record.
@@ -1275,13 +1275,14 @@ fn answer_of(rx: &std::sync::Mutex<Option<Answer>>) -> attenuo_audit::SelectorRe
         .unwrap()
 }
 
-/// SQLite on a file, two handles. A revocation by user (and one by chain) arrives on the
+/// SQLite on a file, two handles. A revocation by user (and one by chain) is started on the
 /// second handle while the first is inside `register_issued` of a new root for that user,
-/// after the lease row and before its subject: the hook starts the revocation then, so the
-/// interleaving is forced. The second handle cannot see the lease yet (the row, the subject
-/// and the binding commit together), the revocation waits for the issue's commit, then finds
-/// the root by its subject and revokes it. Before the fix the subject was a later write of
-/// its own, so a revocation in that gap matched nothing and the root's token went out live.
+/// after the lease row and before its subject. The hook fixes when the revocation starts, not
+/// when it runs: the reads the hook makes on the second handle are what is deterministic (the
+/// lease is not visible before the commit). The revocation then waits for the issue, finds
+/// the root by its subject and revokes it; a store that wrote the subject later would let it
+/// in between only sometimes. `every_record_is_written_before_the_issue_commits` checks the
+/// records themselves, every run.
 #[test]
 fn sqlite_a_revocation_during_an_issue_finds_the_new_root() {
     for selector in [user("alice"), chain("root")] {
@@ -1326,8 +1327,10 @@ fn sqlite_a_revocation_during_an_issue_finds_the_new_root() {
 
 /// The memory store: a revocation by user started while `register_issued` of a new root
 /// holds the store's locks (after the lease row, before its subject) queues behind it, then
-/// finds the root by its subject and revokes it. Many rounds, each with a root of its own: a
-/// store that let go of its locks before the records would let some revocation in between.
+/// finds the root by its subject and revokes it. When the revocation runs is up to the
+/// scheduler, so this catches a store that lets go of its locks before the records only in
+/// some rounds (200 of them); `every_record_is_written_before_the_issue_commits` is the
+/// deterministic check.
 #[test]
 fn memory_a_revocation_by_user_during_an_issue_finds_the_new_root() {
     let store = std::sync::Arc::new(MemoryLeaseStore::new());
@@ -1383,9 +1386,8 @@ fn sqlite_a_revocation_by_user_before_an_issue_leaves_the_new_root_to_the_next_o
     assert_eq!(next.matched, vec![id("new")]);
 }
 
-/// An error after the lease row is written (injected by the hook) leaves nothing of the
-/// issue: no row, no record, on every store; and for a lease issued before, the row as it
-/// was (its expiry is not moved to the failed issue's, already past).
+/// An error after the lease row is written, or after every record just before the commit
+/// (injected by the hooks), leaves nothing of the issue: no row, no record, on every store.
 #[test]
 fn an_error_after_the_lease_row_leaves_nothing_of_the_issue() {
     let dir = tempfile::tempdir().unwrap();
@@ -1393,41 +1395,138 @@ fn an_error_after_the_lease_row_leaves_nothing_of_the_issue() {
     let in_memory = SqliteLeaseStore::open_in_memory().unwrap();
     let memory = MemoryLeaseStore::new();
     type Hook = Box<dyn FnOnce() -> Result<(), AuditError> + Send>;
-    type SetHook<'a> = &'a dyn Fn(Hook);
+    /// Set the hook after the lease row (`false`) or before the commit (`true`).
+    type SetHook<'a> = &'a dyn Fn(bool, Hook);
     let backends: [(&str, &dyn LeaseRegistry, SetHook); 3] = [
-        ("sqlite", &file, &|h: Hook| file.in_next_issue(h)),
-        ("sqlite-memory", &in_memory, &|h: Hook| {
-            in_memory.in_next_issue(h)
+        ("sqlite", &file, &|late: bool, h: Hook| {
+            if late {
+                file.before_next_issue_commit(move |_| h())
+            } else {
+                file.in_next_issue(h)
+            }
         }),
-        ("memory", &memory, &|h: Hook| memory.in_next_issue(h)),
+        ("sqlite-memory", &in_memory, &|late: bool, h: Hook| {
+            if late {
+                in_memory.before_next_issue_commit(move |_| h())
+            } else {
+                in_memory.in_next_issue(h)
+            }
+        }),
+        ("memory", &memory, &|late: bool, h: Hook| {
+            if late {
+                memory.before_next_issue_commit(move |_| h())
+            } else {
+                memory.in_next_issue(h)
+            }
+        }),
     ];
     let injected = || -> Hook { Box::new(|| Err(AuditError::Storage("injected".into()))) };
     for (name, s, hook) in backends {
         s.register_issued(&issued_for("p", None, "alice")).unwrap();
-        hook(injected());
-        let answer = s.register_issued(&issued_for("c", Some("p"), "alice"));
-        assert!(
-            matches!(&answer, Err(AuditError::Storage(m)) if m == "injected"),
-            "{name}: {answer:?}"
-        );
-        nothing_of(s, "c", name);
-        assert_eq!(
-            s.preview_selected(&user("alice")).unwrap().matched,
-            vec![id("p")],
-            "{name}"
-        );
-        // A lease issued before: a failed re-issue with an expiry already past.
-        let mut again = issued_for("p", None, "alice");
-        again.expires_at = t0() - Duration::minutes(1);
-        hook(injected());
-        assert!(s.register_issued(&again).is_err(), "{name}");
-        assert!(
-            s.is_active(&id("p"), t0()).unwrap(),
-            "{name}: the row is as it was"
-        );
-        // The hook ran once: the next issue goes through whole.
+        for late in [false, true] {
+            hook(late, injected());
+            let answer = s.register_issued(&issued_for("c", Some("p"), "alice"));
+            assert!(
+                matches!(&answer, Err(AuditError::Storage(m)) if m == "injected"),
+                "{name} {late}: {answer:?}"
+            );
+            nothing_of(s, "c", name);
+            assert_eq!(
+                s.preview_selected(&user("alice")).unwrap().matched,
+                vec![id("p")],
+                "{name} {late}"
+            );
+        }
+        // The hooks ran once: the next issue goes through whole.
         s.register_issued(&issued_for("c", Some("p"), "alice"))
             .unwrap();
         assert_eq!(s.subject(&id("c")).unwrap().as_deref(), Some("alice"));
     }
+}
+
+/// Every record of an issue is written inside the issue's one transaction (SQLite) or lock
+/// hold (memory): read through the issue's own transaction just before its `COMMIT`, or from
+/// the maps just before the locks go, the lease has its row, binding, resources, `cnf` and
+/// user, exactly as given. A store that wrote any of them after the commit, or after letting
+/// go of its locks, fails this on every run, whatever the scheduler does. A root and a child,
+/// one with a bound token and resources, one bearer token with none.
+#[test]
+fn every_record_is_written_before_the_issue_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = SqliteLeaseStore::open(dir.path().join("leases.sqlite")).unwrap();
+    let in_memory = SqliteLeaseStore::open_in_memory().unwrap();
+    let memory = MemoryLeaseStore::new();
+    type Probe = Box<dyn FnOnce(&IssuedRecords) -> Result<(), AuditError> + Send>;
+    type SetProbe<'a> = &'a dyn Fn(Probe);
+    let backends: [(&str, &dyn LeaseRegistry, SetProbe); 3] = [
+        ("sqlite", &file, &|p: Probe| {
+            file.before_next_issue_commit(p)
+        }),
+        ("sqlite-memory", &in_memory, &|p: Probe| {
+            in_memory.before_next_issue_commit(p)
+        }),
+        ("memory", &memory, &|p: Probe| {
+            memory.before_next_issue_commit(p)
+        }),
+    ];
+    let root = issued_for("root", None, "alice");
+    let child = IssuedLease::new(
+        id("child"),
+        Some(id("root")),
+        t0() + Duration::minutes(30),
+        "d-child",
+        "https://idp.example",
+        "alice",
+    );
+    for (name, s, probe) in backends {
+        for issued in [&root, &child] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let slot = seen.clone();
+            probe(Box::new(move |records| {
+                *slot.lock().unwrap() = Some(records.clone());
+                Ok(())
+            }));
+            s.register_issued(issued).unwrap();
+            let seen = seen.lock().unwrap().take().expect("the hook ran");
+            assert_eq!(
+                seen,
+                IssuedRecords::of(issued),
+                "{name} {}: what the issue held before it committed",
+                issued.lease.0
+            );
+        }
+    }
+}
+
+/// The SQLite issue takes the write lock with its `BEGIN` (`BEGIN IMMEDIATE`), before it reads
+/// the ancestors: right after the `BEGIN`, another connection on the file cannot start a
+/// write. With a deferred `BEGIN` it could, and the ancestor read would see a state another
+/// writer then changes before this one writes.
+#[test]
+fn sqlite_an_issue_holds_the_write_lock_from_its_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leases.sqlite");
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let (path, answer) = (path.clone(), answer.clone());
+        store.after_next_issue_begin(move || {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let begun = raw.execute_batch("BEGIN IMMEDIATE");
+            if begun.is_ok() {
+                raw.execute_batch("ROLLBACK").unwrap();
+            }
+            *answer.lock().unwrap() = Some(begun.map_err(|e| e.to_string()));
+            Ok(())
+        });
+    }
+    store
+        .register_issued(&issued_for("root", None, "alice"))
+        .unwrap();
+    let begun = answer.lock().unwrap().take().expect("the hook ran");
+    assert!(
+        matches!(&begun, Err(e) if e.contains("locked") || e.contains("busy")),
+        "another connection began a write while the issue was open: {begun:?}"
+    );
 }
