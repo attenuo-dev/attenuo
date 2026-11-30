@@ -3003,16 +3003,23 @@ async fn checkpoint_timer_signs_the_tail_of_a_quiet_log() {
 
     let timer =
         attenuo_server::spawn_checkpointer(h.state.clone(), std::time::Duration::from_millis(40));
-    let mut signed = Value::Null;
-    for _ in 0..50 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Poll the verify report until the timer has signed the tail. The deadline is only for a
+    // timer that never signs: a loaded machine can take well over the 2 s this loop used to
+    // allow (50 polls 40 ms apart), and then the test failed with the log still unsigned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let signed = loop {
         let report = h.admin_get("/admin/audit/verify").await;
-        if report["last_signed_seq"] == 4 {
-            signed = report;
-            break;
+        if report["last_signed_seq"] != Value::Null && report["last_signed_seq"] != 0 {
+            break report;
         }
-    }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the timer signed nothing within 60 s: {report}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     timer.abort();
+    assert_eq!(signed["last_signed_seq"], 4, "{signed}");
     assert_eq!(signed["ok"], true, "{signed}");
     assert_eq!(signed["checkpoints"], 1);
     assert_eq!(signed["unsigned_tail"], 0);
