@@ -40,6 +40,9 @@ pub enum Mode {
     FailSigns(usize, u16),
     /// Wait this long before answering.
     Slow(Duration),
+    /// Wait this long before answering a sign request, then sign as Vault does; other
+    /// requests are answered at once.
+    SlowSigns(Duration),
     /// Sign with a key that is none of the key's versions.
     OtherKey,
     /// Flip one bit of the signature.
@@ -372,6 +375,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         Mode::Down => return,
         Mode::Slow(d) => {
             tokio::time::sleep(d).await;
+            answer(&state, &method, &path, token.as_deref(), body, Mode::Normal)
+        }
+        Mode::SlowSigns(d) => {
+            if is_sign {
+                tokio::time::sleep(d).await;
+            }
             answer(&state, &method, &path, token.as_deref(), body, Mode::Normal)
         }
         Mode::FailSigns(n, status) if is_sign => {

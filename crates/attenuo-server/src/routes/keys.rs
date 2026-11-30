@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use attenuo_core::Decision;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -13,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
+use super::audit_taken_action;
 use super::extract::Body;
-use super::{audit_admin, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
@@ -360,22 +359,11 @@ pub async fn reload_keys(
         "removed": removed,
         "restart_needed": restart_needed,
     });
+    // The reload stands even if it cannot be recorded: it is how a failing signer is put
+    // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]).
     let audit_id = state
-        .blocking(move |state| {
-            audit_admin(
-                state,
-                &who,
-                TOOL,
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                Vec::new(),
-                args,
-                now,
-            )
-        })
-        .await
-        .inspect_err(|e| tracing::error!(error = ?e.detail, "keys reload was not audited"))
-        .ok();
+        .blocking(move |state| audit_taken_action(state, &who, TOOL, Vec::new(), args, now))
+        .await;
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,

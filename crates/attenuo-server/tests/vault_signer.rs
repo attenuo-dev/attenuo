@@ -57,6 +57,14 @@ struct Opts<'a> {
     vault_extra: &'a str,
     /// More keys of `[issuer]`, before `[issuer.vault]`.
     issuer_extra: &'a str,
+    /// `timeout_ms` and `max_attempts` of `[issuer.vault]`.
+    timeout_ms: u64,
+    max_attempts: u32,
+    /// `[audit] checkpoint_every`.
+    checkpoint_every: u64,
+    /// More of the config file, after `[audit]` and its keys (a `[audit.retention]`, a
+    /// `[policy]`).
+    tail: &'a str,
 }
 
 impl<'a> Opts<'a> {
@@ -68,13 +76,17 @@ impl<'a> Opts<'a> {
             kids: vec![kid(vault.public_key(1))],
             vault_extra: "",
             issuer_extra: "",
+            timeout_ms: 300,
+            max_attempts: 2,
+            checkpoint_every: 2,
+            tail: "",
         }
     }
 }
 
 /// Write `<dir>/attenuo.toml`: an `[issuer.vault]` with the token in `<dir>/vault-token`,
 /// a 300 ms timeout and two attempts, a file audit log with a checkpoint every 2 entries, an
-/// admin token and the dev root mint.
+/// admin token and the dev root mint (each but the last two as `o` says).
 fn write_config(dir: &Path, admin: &str, o: &Opts) -> PathBuf {
     let path = dir.join("attenuo.toml");
     let tmp = dir.join("attenuo.toml.tmp");
@@ -84,8 +96,8 @@ fn write_config(dir: &Path, admin: &str, o: &Opts) -> PathBuf {
             "[issuer]\nissuer = \"https://attenuo.test\"\n{}\n\
              [issuer.vault]\naddress = \"{}\"\nkey = \"{KEY}\"\ntoken_path = \"{}\"\n\
              key_version = {}\nexpected_kids = {}\n\
-             timeout_ms = 300\nmax_attempts = 2\n{}\n\
-             [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = 2\n\n\
+             timeout_ms = {}\nmax_attempts = {}\n{}\n\
+             [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = {}\n\n{}\n\
              [admin]\ntoken = \"{admin}\"\n\n\
              [dev]\nallow_root_mint = true\n",
             o.issuer_extra,
@@ -93,8 +105,12 @@ fn write_config(dir: &Path, admin: &str, o: &Opts) -> PathBuf {
             dir.join("vault-token").display(),
             o.key_version,
             serde_json::to_string(&o.kids).unwrap(),
+            o.timeout_ms,
+            o.max_attempts,
             o.vault_extra,
             dir.join("audit.sqlite").display(),
+            o.checkpoint_every,
+            o.tail,
         ),
     )
     .unwrap();
@@ -154,11 +170,10 @@ impl Harness {
             self.dir.path(),
             &self.admin,
             &Opts {
-                address: self.vault.address(),
                 key_version,
                 kids,
                 vault_extra,
-                issuer_extra: "",
+                ..Opts::of(&self.vault)
             },
         );
     }
@@ -637,6 +652,129 @@ async fn a_version_that_signed_the_log_cannot_leave_without_notice() {
     );
 }
 
+/// M-3: the deploying guide's order for retiring a version (its public key into a file of
+/// `previous_key_paths` and a reload first, Vault's trim and the unpin after) keeps the
+/// reload and a start working, and the log verifying, while the log holds checkpoints the
+/// version signed.
+#[tokio::test]
+async fn a_version_retired_in_the_documented_order_keeps_start_and_reload_working() {
+    use base64::engine::general_purpose::STANDARD;
+    let h = Harness::start().await;
+    h.token().await;
+    let (status, _) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK);
+    h.vault.rotate_key();
+    let (pk1, pk2) = (h.vault.public_key(1), h.vault.public_key(2));
+    h.rewrite("2", vec![kid(pk1), kid(pk2)], "");
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 1. Version 1's public key into a PEM file, listed in previous_key_paths; reload.
+    let der = [&SPKI_ED25519[..], &pk1[..]].concat();
+    let pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        STANDARD.encode(der)
+    );
+    let pem_path = h.dir.path().join("vault-v1.pub");
+    std::fs::write(&pem_path, pem).unwrap();
+    let previous = format!("previous_key_paths = [\"{}\"]", pem_path.display());
+    let write = |kids: Vec<String>| {
+        write_config(
+            h.dir.path(),
+            &h.admin,
+            &Opts {
+                key_version: "2",
+                kids,
+                issuer_extra: &previous,
+                ..Opts::of(&h.vault)
+            },
+        )
+    };
+    write(vec![kid(pk1), kid(pk2)]);
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 3. Vault forgets version 1 and it is unpinned; the reload goes through.
+    h.vault.hide_below(2);
+    write(vec![kid(pk2)]);
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(kids(&h.jwks().await).contains(&kid(pk1)));
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+    // And a start on a copy of the log, with that config.
+    let copy = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(h.dir.path().join("audit.sqlite"))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [copy.path().join("audit.sqlite").to_str().unwrap()],
+        )
+        .unwrap();
+    write_secret(&copy.path().join("vault-token"), &h.vault.token());
+    let path = write_config(
+        copy.path(),
+        &h.admin,
+        &Opts {
+            key_version: "2",
+            kids: vec![kid(pk2)],
+            issuer_extra: &previous,
+            ..Opts::of(&h.vault)
+        },
+    );
+    let _started =
+        attenuo_server::build(&Config::load(&path).unwrap()).expect("the start goes through");
+}
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410), before the 32 key bytes.
+const SPKI_ED25519: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// M-3: the `kid` pipeline of the deploying guide. Its `printf` writes the SPKI prefix in
+/// octal escapes (`dash` has no `\x`), and its known answer is the `kid` the server computes
+/// for that key.
+#[test]
+fn the_guides_kid_pipeline_and_known_answer_match_the_server() {
+    use base64::engine::general_purpose::STANDARD;
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guides/deploying.md"),
+    )
+    .unwrap();
+    assert!(
+        !guide.contains("printf '\\x"),
+        "a \\x escape in a printf of the guide"
+    );
+    // Every printf of the prefix decodes to exactly the SPKI prefix.
+    let printfs: Vec<&str> = guide
+        .match_indices("printf '\\060")
+        .map(|(i, _)| {
+            let rest = &guide[i + "printf '".len()..];
+            &rest[..rest.find('\'').unwrap()]
+        })
+        .collect();
+    assert_eq!(printfs.len(), 2, "the kid and the PEM pipelines");
+    for p in printfs {
+        let bytes: Vec<u8> = p
+            .split('\\')
+            .skip(1)
+            .map(|o| u8::from_str_radix(o, 8).unwrap())
+            .collect();
+        assert_eq!(bytes, SPKI_ED25519, "{p}");
+    }
+    // The known answer.
+    let b64 = "11qYAYKxCrfVS/7TyWQHOg7hcvPaplMlrwIaaPcHURo=";
+    let answer = "M2Zyxue6fHdQCIasOrhMHQ";
+    assert!(
+        guide.contains(&format!("`B64=\"{b64}\"`")),
+        "the guide's example key"
+    );
+    assert!(
+        guide.contains(&format!("`{answer}`")),
+        "the guide's known answer"
+    );
+    let raw: [u8; 32] = STANDARD.decode(b64).unwrap().try_into().unwrap();
+    assert_eq!(kid(raw), answer);
+}
+
 /// Moving from a key file to Vault: the file's key is listed as a retired key, so tokens it
 /// signed keep verifying, and a reload from the file to Vault works without a restart.
 #[tokio::test]
@@ -775,6 +913,345 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
     assert!(h.metric_line("attenuo_audit_checkpoints_total ") > checkpoints);
     let (_, report) = h.get("/admin/audit/verify").await;
     assert_eq!(report["ok"], true, "{report}");
+}
+
+/// The lease id of a token the harness minted.
+fn lease_of(h: &Harness, token: &str) -> String {
+    h.state
+        .keys()
+        .verifier
+        .verify(token, time::OffsetDateTime::now_utc())
+        .unwrap()
+        .chain
+        .hops[0]
+        .lease
+        .0
+        .clone()
+}
+
+/// An admin-like record of no chain, written `days_ago` days ago (old enough to prune).
+fn old_record(i: usize, days_ago: i64) -> attenuo_core::DecisionRecord {
+    use attenuo_core::{Decision, RecordKind, ToolCall};
+    let call = ToolCall::new("attenuo", "admin.test", json!({ "i": i }));
+    attenuo_core::DecisionRecord {
+        id: uuid::Uuid::new_v4(),
+        at: time::OffsetDateTime::now_utc() - time::Duration::days(days_ago),
+        kind: RecordKind::Admin,
+        chain_id: None,
+        decision: Decision::Allow,
+        reason: "admin_action".into(),
+        originating_subject: "urn:attenuo:admin".into(),
+        agents: Vec::new(),
+        chain_depth: 0,
+        chain_digest: attenuo_core::digest::sha256_json(&Value::Null),
+        leases: Vec::new(),
+        server: "attenuo".into(),
+        tool: call.tool.clone(),
+        arguments_digest: call.arguments_digest(),
+        session_id: None,
+        policy_ids: Vec::new(),
+        dpop_bound: false,
+        cert_bound: false,
+        decision_id: None,
+        result: None,
+        labels: None,
+        approval: None,
+        budget: None,
+        usage: None,
+        search: None,
+        id_jag_ceiling: None,
+        upstream_credential: None,
+    }
+}
+
+/// Seqs of the stored checkpoints.
+async fn checkpoint_seqs(h: &Harness) -> Vec<u64> {
+    h.state
+        .audit
+        .checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|c| c.seq)
+        .collect()
+}
+
+/// M-1: a prune signs up to three times in one transaction, and the three share one 2.5 s
+/// budget. With a Vault that signs, but takes 2 s each time, the prune fails at the end of
+/// the budget instead of holding the write lock for 6 s, and a lease revocation sent while it
+/// runs is answered (and audited) within the budget, not after the three signatures.
+#[tokio::test]
+async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let shipped = tempfile::tempdir().unwrap();
+    let tail = format!(
+        "[audit.retention]\nprune = \"manual\"\n\n\
+         [audit.sink]\nkind = \"file\"\npath = \"{}\"\n",
+        shipped.path().join("shipped.jsonl").display()
+    );
+    let opts = Opts {
+        timeout_ms: 2_400,
+        max_attempts: 1,
+        checkpoint_every: 10,
+        tail: &tail,
+        ..Opts::of(&vault)
+    };
+    let h = Arc::new(Harness::start_opts(vault, &opts).await);
+    for i in 0..10 {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 200)).unwrap();
+    }
+    // The prune waits for the sink to have shipped the checkpoint it prunes through.
+    let sink = h.state.checkpoint_sink.as_ref().unwrap();
+    let waited = Instant::now();
+    while sink.handle().delivered() < 1 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "the sink ships nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Seq 11, the token's record: the head has no checkpoint, so a prune signs three times.
+    let token = h.token().await;
+    assert_eq!(checkpoint_seqs(&h).await, [10]);
+    h.vault
+        .set_mode(Mode::SlowSigns(Duration::from_millis(2_000)));
+    let started = Instant::now();
+    let pruning = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let r = h.post("/admin/audit/prune", json!({"through": 10})).await;
+            (r, started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, v) = h
+        .post(
+            &format!("/admin/leases/{}/revoke", lease_of(&h, &token)),
+            json!({}),
+        )
+        .await;
+    let revoked_after = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 1, "{v}");
+    assert!(v["audit_id"].is_string(), "{v}");
+    // The budget (2.5 s) and a margin; the three signatures alone would take 6 s.
+    assert!(
+        revoked_after < Duration::from_millis(4_000),
+        "{revoked_after:?}"
+    );
+    let ((status, v), pruned_after) = pruning.await.unwrap();
+    assert_signer_unavailable(status, &v);
+    assert!(
+        pruned_after < Duration::from_millis(3_500),
+        "{pruned_after:?}"
+    );
+    // Nothing of the prune was written; the log verifies once Vault answers again.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    assert_eq!(checkpoint_seqs(&h).await, [10]);
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+}
+
+/// M-1: an append batch that reaches several checkpoint boundaries signs once, at the last.
+/// With a checkpoint every entry and a Vault that takes 800 ms a signature, eight appends at
+/// once commit in about two signatures' time, not eight, and a lease revocation sent meanwhile
+/// is answered within a few signatures.
+#[tokio::test]
+async fn a_batch_across_many_boundaries_signs_once() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let opts = Opts {
+        timeout_ms: 1_000,
+        max_attempts: 1,
+        checkpoint_every: 1,
+        ..Opts::of(&vault)
+    };
+    let h = Arc::new(Harness::start_opts(vault, &opts).await);
+    let token = h.token().await;
+    let before = checkpoint_seqs(&h).await.len();
+    let head = h.state.audit.len().unwrap();
+    h.vault
+        .set_mode(Mode::SlowSigns(Duration::from_millis(800)));
+    let started = Instant::now();
+    let appends: Vec<_> = (0..8)
+        .map(|i| {
+            let h = Arc::clone(&h);
+            tokio::task::spawn_blocking(move || {
+                attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1))
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, v) = h
+        .post(
+            &format!("/admin/leases/{}/revoke", lease_of(&h, &token)),
+            json!({}),
+        )
+        .await;
+    let revoked_after = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 1, "{v}");
+    for a in appends {
+        a.await.unwrap().unwrap();
+    }
+    let all_after = started.elapsed();
+    // Signed one at a time, the nine records would take 7.2 s.
+    assert!(
+        revoked_after < Duration::from_millis(4_500),
+        "{revoked_after:?}"
+    );
+    assert!(all_after < Duration::from_millis(4_500), "{all_after:?}");
+    let added = checkpoint_seqs(&h).await.len() - before;
+    assert_eq!(h.state.audit.len().unwrap(), head + 9);
+    assert!((1..9).contains(&added), "{added} checkpoints for 9 records");
+    h.vault.set_mode(Mode::Normal);
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+}
+
+/// M-2: while Vault is down and the log is at a checkpoint, an operator's revocations are
+/// still audited, up to `min(64, checkpoint_every)` past the boundary; an agent's renewal is
+/// not. Past the slack a revocation stands unaudited and is counted. Once Vault answers, the
+/// next append checkpoints the head at once, off a multiple of `checkpoint_every`, and both
+/// the server's verify and the offline export verify that `attenuo audit verify` runs pass
+/// across the gap.
+#[tokio::test]
+async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_gap() {
+    let h = Harness::start().await;
+    let live = h.token().await;
+    let mut tokens = Vec::new();
+    for _ in 0..6 {
+        tokens.push(h.token().await);
+    }
+    // At a checkpoint (every 2): an even head.
+    if h.state.audit.len().unwrap() % 2 == 1 {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
+    }
+    let head = h.state.audit.len().unwrap() as u64;
+    let unaudited = |h: &Harness| {
+        h.metric_line("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} ")
+    };
+    let revoke = |token: String| {
+        let h = &h;
+        async move {
+            let (status, v) = h
+                .post(
+                    &format!("/admin/leases/{}/revoke", lease_of(h, &token)),
+                    json!({}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["revoked"], 1, "{v}");
+            v["audit_id"].clone()
+        }
+    };
+    assert_eq!(unaudited(&h), 0);
+    h.vault.set_mode(Mode::Down);
+    // head + 1 needs no checkpoint; head + 2 is a boundary, taken by the slack.
+    assert!(revoke(tokens[0].clone()).await.is_string());
+    assert!(revoke(tokens[1].clone()).await.is_string());
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 2);
+    // An agent's renewal cannot use the slack: it is refused, and nothing is written.
+    assert_ne!(h.renew(&live).await, StatusCode::OK);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 2);
+    // Vault is back: the next record, head + 3, is no multiple of 2 and is checkpointed.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    assert_eq!(h.renew(&live).await, StatusCode::OK);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
+    assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 3)));
+    // Down again. Past the checkpoint at head + 3 the slack ends before head + 7
+    // (2 + min(64, 2) entries): head + 4, + 5 and + 6 are audited, the next is not.
+    h.vault.set_mode(Mode::Down);
+    for t in &tokens[2..5] {
+        assert!(revoke(t.clone()).await.is_string());
+    }
+    assert!(revoke(tokens[5].clone()).await.is_null());
+    assert_eq!(unaudited(&h), 1);
+    assert_eq!(h.state.audit.len().unwrap() as u64, head + 6);
+    for t in &tokens {
+        assert_ne!(h.renew(t).await, StatusCode::OK, "the lease is revoked");
+    }
+    // Back again: head + 7 is checkpointed at once.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    assert_eq!(h.renew(&live).await, StatusCode::OK);
+    let cps = checkpoint_seqs(&h).await;
+    assert_eq!(cps.last(), Some(&(head + 7)), "{cps:?}");
+    let (_, report) = h.get("/admin/audit/verify").await;
+    assert_eq!(report["ok"], true, "{report}");
+    // The export, verified offline with the JWKS as `attenuo audit verify` does.
+    let text = h
+        .client
+        .get(h.url("/admin/audit/export"))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let export = attenuo_audit::parse_export(&text).unwrap();
+    let keys = attenuo_audit::CheckpointKeys::from_jwks(&h.jwks().await).unwrap();
+    let report = attenuo_audit::verify_export_with(
+        &export,
+        &keys,
+        attenuo_audit::VerifyOptions {
+            allow_unsigned_tail: false,
+        },
+    )
+    .unwrap();
+    assert!(report.report.ok, "{report:?}");
+}
+
+/// M-2c: a policy, operators or agents reload whose audit record cannot be written is not
+/// applied: `admin_action_not_audited`, and what was in force stays in force.
+#[tokio::test]
+async fn a_reload_that_cannot_be_audited_is_not_applied() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let dir_policies = tempfile::tempdir().unwrap();
+    let policies = dir_policies.path().join("policies.cedar");
+    std::fs::write(&policies, POLICY_A).unwrap();
+    let tail = format!("[policy]\npolicies_path = \"{}\"\n", policies.display());
+    let opts = Opts {
+        tail: &tail,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    // Bring the log to just before a checkpoint (an odd head, every 2), then take Vault away:
+    // the next record needs a signature.
+    let (_, before) = h.get("/admin/policies").await;
+    h.token().await;
+    if h.state.audit.len().unwrap() % 2 == 0 {
+        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
+    }
+    let head = h.state.audit.len().unwrap();
+    h.vault.set_mode(Mode::Down);
+    std::fs::write(&policies, POLICY_B).unwrap();
+    let (status, v) = h.post("/admin/policies/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    let (_, after) = h.get("/admin/policies").await;
+    assert_eq!(after, before);
+    let (status, v) = h.post("/admin/operators/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    let (status, v) = h.post("/admin/agents/reload", json!({})).await;
+    assert_not_audited(status, &v);
+    assert_eq!(h.state.audit.len().unwrap(), head, "nothing was written");
+    // Vault is back: the same reload goes through, and is audited.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    let (status, v) = h.post("/admin/policies/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["audit_id"].is_string(), "{v}");
+    let (_, after) = h.get("/admin/policies").await;
+    assert_ne!(after, before);
+}
+
+const POLICY_A: &str = "@id(\"reads\")\npermit(principal, action, resource);\n";
+const POLICY_B: &str = "@id(\"nothing\")\nforbid(principal, action, resource);\n";
+
+fn assert_not_audited(status: StatusCode, v: &Value) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], "admin_action_not_audited", "{v}");
 }
 
 /// A granted approval's token is signed by Vault and verifies under the version's key; while

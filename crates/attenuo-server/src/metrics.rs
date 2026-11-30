@@ -334,9 +334,15 @@ pub struct Metrics {
     signer_duration: Histogram,
     /// Signatures refused at once in the external signer's fail-fast window, without asking it.
     signer_fail_fast: AtomicU64,
+    /// Operator actions that took effect without their audit record, by tool
+    /// ([`attenuo_audit::SLACK_TOOLS`]).
+    admin_actions_unaudited: [AtomicU64; attenuo_audit::SLACK_TOOLS.len()],
     /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
     /// 2 it failed (for `/readyz`).
     signer_last: std::sync::atomic::AtomicU8,
+    /// What `/readyz` last showed for the signer (0 nothing, 1 ok, 2 failing), so that it
+    /// logs a change and not every probe.
+    signer_shown: std::sync::atomic::AtomicU8,
 }
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
@@ -410,7 +416,9 @@ impl Default for Metrics {
             signer_requests: Default::default(),
             signer_duration: Histogram::new(&BUCKETS),
             signer_fail_fast: AtomicU64::new(0),
+            admin_actions_unaudited: Default::default(),
             signer_last: std::sync::atomic::AtomicU8::new(0),
+            signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
@@ -606,6 +614,15 @@ impl Metrics {
             .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
     }
 
+    /// Count one operator action (a lease revocation or keys reload,
+    /// [`attenuo_audit::SLACK_TOOLS`]) that took effect without its audit record. Another tool
+    /// is not counted.
+    pub fn admin_action_unaudited(&self, tool: &str) {
+        if let Some(i) = attenuo_audit::SLACK_TOOLS.iter().position(|t| *t == tool) {
+            self.admin_actions_unaudited[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Count one signature refused in the external signer's fail-fast window.
     pub fn signer_fail_fast(&self) {
         self.signer_fail_fast.fetch_add(1, Ordering::Relaxed);
@@ -615,6 +632,19 @@ impl Metrics {
     /// asked (always, with a key file).
     pub fn signer_failing(&self) -> Option<bool> {
         match self.signer_last.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    /// Note what `/readyz` shows for the signer now (`failing` or not) and return what it
+    /// showed last (`None` the first time), so that a change is logged once.
+    pub fn signer_shown(&self, failing: bool) -> Option<bool> {
+        match self
+            .signer_shown
+            .swap(if failing { 2 } else { 1 }, Ordering::Relaxed)
+        {
             0 => None,
             1 => Some(false),
             _ => Some(true),
@@ -1255,6 +1285,25 @@ impl Metrics {
              certificate of [server.tls] cert_pem_path); 0 without [server.tls].",
             &self.tls_certificate_not_after_unix,
         );
+        header_lines(
+            out,
+            "admin_actions_unaudited_total",
+            "Operator actions that took effect without an audit record, by tool \
+             (admin.lease.revoke, admin.keys.reload): the audit log failed, or it was at a \
+             checkpoint the external signer could not sign and the checkpoint slack was used \
+             up. The record each would have had is in the error log.",
+            "counter",
+        );
+        for (tool, c) in attenuo_audit::SLACK_TOOLS
+            .iter()
+            .zip(&self.admin_actions_unaudited)
+        {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
         header_lines(
             out,
             "tls_certificate_reloads_total",
@@ -1914,6 +1963,35 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L-7: `/readyz` logs the signer's state when it changes, not on every probe.
+    #[test]
+    fn the_signer_state_shown_is_reported_once_per_change() {
+        let m = Metrics::new();
+        assert_eq!(m.signer_shown(true), None);
+        assert_eq!(m.signer_shown(true), Some(true));
+        assert_eq!(m.signer_shown(false), Some(true));
+        assert_eq!(m.signer_shown(false), Some(false));
+    }
+
+    /// M-2d: an operator action without its audit record is counted by tool; another tool is
+    /// not counted.
+    #[test]
+    fn unaudited_admin_actions_are_counted_by_tool() {
+        let m = Metrics::new();
+        m.admin_action_unaudited("admin.lease.revoke");
+        m.admin_action_unaudited("admin.lease.revoke");
+        m.admin_action_unaudited("admin.keys.reload");
+        m.admin_action_unaudited("admin.policies.reload");
+        let text = m.render();
+        assert!(
+            text.contains("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} 2\n")
+        );
+        assert!(
+            text.contains("attenuo_admin_actions_unaudited_total{tool=\"admin.keys.reload\"} 1\n")
+        );
+        assert!(!text.contains("admin.policies.reload"));
+    }
 
     #[test]
     fn renders_counters_and_histogram() {

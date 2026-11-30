@@ -185,6 +185,93 @@ pub(crate) fn audit_admin(
     Ok(id)
 }
 
+/// Append the record of an operator's lease revocation or keys reload: an action that has
+/// taken effect, and that must not be undone because its record cannot be written (undoing a
+/// revocation would be the unsafe direction, and a keys reload is how the signer is fixed).
+/// The record is allowed (`admin_action`) and uses the audit log's checkpoint slack
+/// ([`attenuo_audit::SqliteAudit::append_with_slack`]): while the external signer cannot sign
+/// the checkpoint the log is at, up to `min(64, checkpoint_every)` such records are written
+/// anyway. Only these two actions call this; nothing an agent or an unauthenticated caller
+/// can cause uses the slack.
+///
+/// Returns the record's id, or `None` when it could not be written even so: the slack is used
+/// up, or the log fails. The action stands then; the record it would have had, with its
+/// arguments and the operator, is logged at error level, and
+/// `admin_actions_unaudited_total{tool}` counts it.
+pub(crate) fn audit_taken_action(
+    state: &AppState,
+    actor: &AdminIdentity,
+    tool: &'static str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> Option<uuid::Uuid> {
+    let record = admin_record(
+        actor,
+        tool,
+        Decision::Allow,
+        REASON_ADMIN_ACTION,
+        leases,
+        arguments.clone(),
+        now,
+    );
+    let id = record.id;
+    let logged = serde_json::to_string(&record).unwrap_or_default();
+    match state
+        .metrics
+        .time_audit_append(|| state.audit.append_with_slack(record))
+    {
+        Ok(_) => Some(id),
+        Err(e) => {
+            state.metrics.admin_action_unaudited(tool);
+            // The words the log said before the record was added to the line.
+            let what = match tool {
+                "admin.lease.revoke" => "admin revoke",
+                "admin.keys.reload" => "keys reload",
+                other => other,
+            };
+            tracing::error!(
+                error = %e,
+                tool,
+                operator = %actor.name,
+                operator_subject = %actor.subject(),
+                arguments = %arguments,
+                record = %logged,
+                "{what} was not audited: it took effect without its audit record, and the \
+                 record it would have had is in this line"
+            );
+            None
+        }
+    }
+}
+
+/// The answer to an admin change that passed its checks but whose audit record could not be
+/// written (`audit`, the error of [`audit_admin`]): the change is not applied. `code`
+/// `admin_action_not_audited`, with `503 temporarily_unavailable` when the append's own
+/// answer was a 503 (the external signer cannot sign the checkpoint the log is at) and `500
+/// server_error` otherwise; the cause is logged, not answered.
+pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
+    use axum::http::StatusCode;
+    tracing::error!(
+        tool,
+        code = audit.stable_code(),
+        error = ?audit.detail,
+        "admin change not applied: its audit record could not be written"
+    );
+    let (status, error) = if audit.status == StatusCode::SERVICE_UNAVAILABLE {
+        (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    };
+    ApiError::new(
+        status,
+        error,
+        "the change passed its checks but its audit record could not be written, so it was \
+         not applied; what was in force stays in force",
+    )
+    .with_code("admin_action_not_audited")
+}
+
 /// The record [`audit_admin`] appends, built without appending it: the prune of the audit log
 /// writes its record inside its own transaction (`POST /admin/audit/prune`).
 pub(crate) fn admin_record(

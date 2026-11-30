@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde_json::{json, Value};
 
-use super::{audit_admin, REASON_ADMIN_ACTION};
+use super::{audit_admin, not_audited, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
@@ -46,7 +46,7 @@ const TOOL: &str = "admin.tls.reload";
 /// setting and the problem, never the path or the content. The 422s are audited as a `deny`
 /// and counted as `failed` in `tls_certificate_reloads_total`; the 409 is neither. When the
 /// audit record of a reload that passed every check cannot be appended, nothing is swapped:
-/// 500, counted as `failed`.
+/// 503 `admin_action_not_audited`, counted as `failed`.
 pub async fn reload_tls(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,
@@ -141,12 +141,13 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
         args,
         now,
     )
-    .inspect_err(|e| {
+    .map_err(|e| {
         state.metrics.tls_reload(false);
         tracing::error!(
             error = ?e.detail,
             "TLS certificate reload not audited; the certificate in force is unchanged"
         );
+        not_audited(TOOL, &e)
     })?;
     let not_after_unix = new.not_after_unix();
     tls.swap(new);

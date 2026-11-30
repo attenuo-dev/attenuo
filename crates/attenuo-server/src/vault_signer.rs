@@ -91,10 +91,12 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
             "{at} address is the Vault server only (scheme, host, port), with no path or query"
         );
     }
-    if url.scheme() == "http" && !url_host_is_loopback(&c.address) {
+    if url.scheme() == "http" && !host_is_loopback_address(&url) {
         anyhow::bail!(
-            "{at} address is plain http:// on a host that is not loopback, so the Vault token \
-             and every signature would cross the network in cleartext; use https://"
+            "{at} address is plain http:// on a host that is not a loopback address \
+             (127.0.0.0/8 or [::1], written as an address: a name such as localhost is not \
+             taken, as it can resolve elsewhere), so the Vault token and every signature \
+             could cross the network in cleartext; use https://"
         );
     }
     let segment_ok = |s: &str| {
@@ -350,18 +352,61 @@ pub(crate) struct VaultSigner {
 
 /// The fail-fast window: after a failed signature, every signature fails at once until
 /// `open_until`; then one is let through as a probe, and the others still fail while it runs.
+/// Only the probe's own end clears `probing` ([`ProbeGuard`]): a signature that was already
+/// in flight when the window opened, and ends while the probe runs, does not let a second
+/// probe through.
 #[derive(Debug, Default)]
 struct FailFast {
     open_until: Option<Instant>,
     probing: bool,
 }
 
-/// What [`FailFast`] says about a signature that is about to be asked for.
+/// What [`FailFast::admit`] says about a signature that is about to be asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
-    /// Ask Vault (the window is closed, or this is the probe).
+    /// Ask Vault: the window is closed.
     Ask,
+    /// Ask Vault as the one probe of an open window whose time is up.
+    Probe,
     /// Fail at once.
     Refuse,
+}
+
+impl FailFast {
+    /// Whether a signature asked for at `now` may ask Vault. The first one after the window's
+    /// time is up is the probe, and sets `probing` until its [`ProbeGuard`] drops.
+    fn admit(&mut self, now: Instant) -> Gate {
+        match self.open_until {
+            None => Gate::Ask,
+            Some(until) if now < until || self.probing => Gate::Refuse,
+            Some(_) => {
+                self.probing = true;
+                Gate::Probe
+            }
+        }
+    }
+
+    /// Record how a signature asked of Vault at all went: a failure opens the window (again)
+    /// until `now + FAIL_FAST`, a success closes it. Returns whether the window was open
+    /// before. `probing` is left alone: only the probe's guard clears it.
+    fn settle(&mut self, ok: bool, now: Instant) -> bool {
+        let was_open = self.open_until.is_some();
+        self.open_until = if ok { None } else { Some(now + FAIL_FAST) };
+        was_open
+    }
+}
+
+/// Held by the probe while it asks Vault: dropping it, at the probe's end or when it
+/// unwinds, lets the next probe through once the window's time is up again.
+struct ProbeGuard<'a>(&'a Mutex<FailFast>);
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .probing = false;
+    }
 }
 
 impl std::fmt::Debug for VaultSigner {
@@ -454,6 +499,20 @@ pub(crate) fn connect(
         others,
         label,
         fail_fast: Mutex::new(FailFast::default()),
+    })
+}
+
+/// Whether `url`'s host is a loopback IP address written as one (`127.0.0.1`, `[::1]`). A
+/// name, `localhost` included, is not: what it resolves to is up to the host's resolver, so
+/// plain `http://` to it is not known to stay on the host.
+fn host_is_loopback_address(url: &reqwest::Url) -> bool {
+    // The parser writes an IP host in its canonical form, an IPv6 one in brackets; a name
+    // never parses as an address.
+    url.host_str().is_some_and(|h| {
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
     })
 }
 
@@ -580,7 +639,19 @@ impl ExternalSigner for VaultSigner {
     }
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
-        if let Gate::Refuse = self.gate() {
+        self.sign_by(message, Instant::now() + self.inner.max_wait)
+    }
+
+    /// Ends its wait by `deadline` or after `max_wait`, whichever comes first.
+    fn sign_by(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
+        let gate = self
+            .fail_fast
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(Instant::now());
+        // Dropped at the end of this call (also when it unwinds), after `settle`.
+        let _probe = (gate == Gate::Probe).then(|| ProbeGuard(&self.fail_fast));
+        if gate == Gate::Refuse {
             if let Some(m) = &self.inner.metrics {
                 m.signer_fail_fast();
             }
@@ -594,40 +665,23 @@ impl ExternalSigner for VaultSigner {
                 ),
             ));
         }
-        let result = self.sign_now(message);
+        let deadline = deadline.min(Instant::now() + self.inner.max_wait);
+        let result = self.sign_now(message, deadline);
         self.settle(result.is_ok());
         result
     }
 }
 
 impl VaultSigner {
-    /// Whether to ask Vault now ([`FailFast`]).
-    fn gate(&self) -> Gate {
-        let mut ff = self
-            .fail_fast
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match ff.open_until {
-            None => Gate::Ask,
-            Some(until) if Instant::now() < until || ff.probing => Gate::Refuse,
-            Some(_) => {
-                ff.probing = true;
-                Gate::Ask
-            }
-        }
-    }
-
-    /// Record how a signature that was asked of Vault went: open the window on a failure,
-    /// close it on a success.
+    /// Record how a signature that was asked of Vault went ([`FailFast::settle`]), and log
+    /// when the window opens or closes.
     fn settle(&self, ok: bool) {
-        let mut ff = self
+        let was_open = self
             .fail_fast
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let was_open = ff.open_until.is_some();
-        ff.probing = false;
+            .unwrap_or_else(PoisonError::into_inner)
+            .settle(ok, Instant::now());
         if ok {
-            ff.open_until = None;
             if was_open {
                 tracing::info!(
                     key = %self.label,
@@ -635,7 +689,6 @@ impl VaultSigner {
                 );
             }
         } else {
-            ff.open_until = Some(Instant::now() + FAIL_FAST);
             if !was_open {
                 tracing::warn!(
                     key = %self.label,
@@ -646,14 +699,17 @@ impl VaultSigner {
         }
     }
 
-    /// Ask Vault for a signature of `message` and check it.
-    fn sign_now(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+    /// Ask Vault for a signature of `message`, by `deadline`, and check it.
+    fn sign_now(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
         let started = Instant::now();
         let input = STANDARD.encode(message);
         let version = self.signing.version;
         let result = self
             .inner
-            .call(move |inner| Box::pin(sign_once(inner, input.clone(), version)))
+            .call_by(
+                move |inner| Box::pin(sign_once(inner, input.clone(), version)),
+                deadline,
+            )
             .and_then(|sig| {
                 let ok = UnparsedPublicKey::new(&ED25519, &self.signing.public_key)
                     .verify(message, &sig)
@@ -703,8 +759,18 @@ impl Inner {
         self: &Arc<Self>,
         attempt: impl Fn(Arc<Inner>) -> Call<T> + Send + Sync + 'static,
     ) -> Result<T, SignerError> {
+        self.call_by(attempt, Instant::now() + self.max_wait)
+    }
+
+    /// [`Inner::call`], ending by `deadline` (at most `max_wait` from now is the caller's
+    /// business): the budget of an audit transaction can end it sooner.
+    fn call_by<T: Send + 'static>(
+        self: &Arc<Self>,
+        attempt: impl Fn(Arc<Inner>) -> Call<T> + Send + Sync + 'static,
+        deadline: Instant,
+    ) -> Result<T, SignerError> {
         let attempt = Arc::new(attempt);
-        let deadline = Instant::now() + self.max_wait;
+        let started = Instant::now();
         let mut reread = matches!(self.source, TokenSource::File(_));
         let mut tries = 0;
         loop {
@@ -714,8 +780,10 @@ impl Inner {
                 return Err(error(
                     SignerErrorKind::Timeout,
                     format!(
-                        "no answer within {} ms in all (timeout_ms x max_attempts)",
-                        self.max_wait.as_millis()
+                        "no answer within {} ms in all (the bound of timeout_ms and \
+                         max_attempts, or what was left of the audit transaction's signing \
+                         budget)",
+                        deadline.saturating_duration_since(started).as_millis()
                     ),
                 ));
             }
@@ -915,18 +983,11 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
     };
     if let Some(kind) = kind {
         // Vault's `errors` are fixed words of its own ("permission denied"); they hold no token.
+        // Still text from the network: cut and cleaned before it reaches a log line, an answer
+        // or an audit record ([`vault_errors`]).
         let errors = serde_json::from_slice::<Value>(&body)
             .ok()
-            .and_then(|v| v.get("errors").cloned())
-            .and_then(|v| {
-                v.as_array().map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.chars().take(200).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-            })
+            .map(|v| vault_errors(&v))
             .unwrap_or_default();
         return Err(error(
             kind,
@@ -935,6 +996,44 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
     }
     serde_json::from_slice(&body)
         .map_err(|_| error(SignerErrorKind::BadResponse, "the answer is not JSON"))
+}
+
+/// Most characters of one of Vault's `errors` strings that a message keeps.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// Most characters of all of Vault's `errors` strings together that a message keeps.
+const MAX_ERRORS_CHARS: usize = 512;
+
+/// The `errors` strings of a Vault answer, joined with `; `: control characters (a newline,
+/// an escape sequence) each become a space, each string is cut at [`MAX_ERROR_CHARS`] and
+/// the whole at [`MAX_ERRORS_CHARS`], with `...` where something was cut.
+fn vault_errors(doc: &Value) -> String {
+    let Some(list) = doc.get("errors").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let clean = |s: &str| -> String {
+        let mut out: String = s
+            .chars()
+            .take(MAX_ERROR_CHARS)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if s.chars().count() > MAX_ERROR_CHARS {
+            out.push_str("...");
+        }
+        out
+    };
+    let joined = list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(clean)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.chars().count() <= MAX_ERRORS_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(MAX_ERRORS_CHARS).collect();
+    cut.push_str("...");
+    cut
 }
 
 /// The versions of the key Vault lists, and its latest.
@@ -1119,6 +1218,94 @@ mod tests {
         let mut c = section();
         c.namespace = Some("team a".into());
         assert!(check_err(&c).contains("namespace"));
+    }
+
+    /// L-1: one probe at a time. While the probe runs every other signature fails at once,
+    /// even past the window's time and even when a signature that was already in flight ends
+    /// meanwhile (only the probe's guard clears `probing`); the guard clears it also when the
+    /// probe unwinds.
+    #[test]
+    fn only_one_probe_runs_and_only_its_own_end_lets_the_next_through() {
+        let t0 = Instant::now();
+        let ff = Mutex::new(FailFast::default());
+        let admit = |at: Duration| ff.lock().unwrap().admit(t0 + at);
+        let settle = |ok: bool, at: Duration| ff.lock().unwrap().settle(ok, t0 + at);
+        // Closed: everyone asks. A failure opens the window.
+        assert_eq!(admit(Duration::ZERO), Gate::Ask);
+        assert!(!settle(false, Duration::ZERO));
+        assert_eq!(admit(Duration::from_millis(10)), Gate::Refuse);
+        // The time is up: one probe, and nobody else while it runs.
+        let late = FAIL_FAST + Duration::from_millis(1);
+        assert_eq!(admit(late), Gate::Probe);
+        let probe = ProbeGuard(&ff);
+        assert_eq!(admit(late), Gate::Refuse);
+        // A signature asked before the window opened fails now: the window opens again; and
+        // once its time is up too, the probe still runs, so still nobody else.
+        assert!(settle(false, late));
+        let later = late + FAIL_FAST + Duration::from_millis(1);
+        assert_eq!(admit(later), Gate::Refuse);
+        // The probe ends: the next one is let through.
+        assert!(settle(false, later));
+        drop(probe);
+        let last = later + FAIL_FAST + Duration::from_millis(1);
+        assert_eq!(admit(last), Gate::Probe);
+        // A probe that panics still clears `probing`.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ProbeGuard(&ff);
+            panic!("probe");
+        }));
+        assert!(unwound.is_err());
+        assert!(!ff.lock().unwrap().probing);
+        // A success closes the window for everyone.
+        assert!(settle(true, last));
+        assert_eq!(admit(last), Gate::Ask);
+    }
+
+    /// L-4: Vault's `errors` reach a log line, an answer and an audit record only cut and
+    /// without control characters.
+    #[test]
+    fn vault_errors_are_cut_and_cleaned() {
+        let doc = json!({"errors": ["permission denied", "line\nbreak\u{1b}[31m"]});
+        assert_eq!(vault_errors(&doc), "permission denied; line break [31m");
+        let long = "x".repeat(300);
+        let one = vault_errors(&json!({"errors": [long]}));
+        assert_eq!(one, format!("{}...", "x".repeat(MAX_ERROR_CHARS)));
+        let many: Vec<String> = (0..10).map(|_| "y".repeat(150)).collect();
+        let all = vault_errors(&json!({ "errors": many }));
+        assert_eq!(all.chars().count(), MAX_ERRORS_CHARS + 3, "{all}");
+        assert!(all.ends_with("..."));
+        assert!(!all.chars().any(char::is_control));
+        assert_eq!(vault_errors(&json!({"errors": "not a list"})), "");
+        assert_eq!(vault_errors(&json!({})), "");
+    }
+
+    /// L-6: plain `http://` only to a loopback address written as one; a name, `localhost`
+    /// included, is refused.
+    #[test]
+    fn cleartext_is_taken_only_to_a_literal_loopback_address() {
+        for yes in [
+            "http://127.0.0.1:8200",
+            "http://127.9.9.9",
+            "http://[::1]:8200",
+        ] {
+            assert!(host_is_loopback_address(&yes.parse().unwrap()), "{yes}");
+        }
+        for no in [
+            "http://localhost:8200",
+            "http://LOCALHOST",
+            "http://localhost.",
+            "http://127.0.0.1.example",
+            "http://10.0.0.1",
+            "http://[::2]",
+        ] {
+            assert!(!host_is_loopback_address(&no.parse().unwrap()), "{no}");
+        }
+        let mut c = section();
+        c.address = "http://localhost:8200".into();
+        let err = format!("{:#}", check(&c).unwrap_err());
+        assert!(err.contains("not a loopback address"), "{err}");
+        c.address = "http://127.0.0.1:8200".into();
+        check(&c).unwrap();
     }
 
     /// One signature waits at most 2.5 s in all, below the 5 s SQLite busy timeout that a

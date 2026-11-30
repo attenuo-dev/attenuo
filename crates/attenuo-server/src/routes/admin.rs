@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use super::extract::{Body, Path, Query};
 use super::page;
-use super::{audit_admin, bearer_of, REASON_ADMIN_ACTION};
+use super::{audit_admin, audit_taken_action, bearer_of, not_audited, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
@@ -186,18 +186,14 @@ pub async fn revoke_lease(
             tracing::warn!(lease = ?lease.0, reason = ?reason, revoked, "lease revoked");
             // The revocation stands even if it cannot be recorded: undoing it would be the
             // unsafe direction. The response says whether it was audited.
-            let audit_id = audit_admin(
+            let audit_id = audit_taken_action(
                 state,
                 &who,
                 "admin.lease.revoke",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
                 vec![lease.clone()],
                 json!({ "lease": lease, "reason": reason, "revoked": revoked }),
                 now,
-            )
-            .inspect_err(|e| tracing::error!(error = ?e.detail, "admin revoke was not audited"))
-            .ok();
+            );
             let named = std::slice::from_ref(&lease);
             notify_revoked(
                 state,
@@ -470,12 +466,10 @@ pub async fn revoke_by_selector(
                 .cloned()
                 .collect();
             let listed = audited.len();
-            let audit_id = audit_admin(
+            let audit_id = audit_taken_action(
                 state,
                 &who,
                 "admin.lease.revoke",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
                 audited,
                 json!({
                     "selector": shown,
@@ -485,9 +479,7 @@ pub async fn revoke_by_selector(
                     "truncated": out.revoked.len() > listed,
                 }),
                 now,
-            )
-            .inspect_err(|e| tracing::error!(error = ?e.detail, "admin revoke was not audited"))
-            .ok();
+            );
             notify_revoked(
                 state,
                 &who,
@@ -1732,20 +1724,42 @@ pub async fn reload_policies(
         Err(e) => Err(e.to_string()),
         Ok(engine) => {
             let engine = Arc::new(engine);
-            {
-                // The swap happens under the loaded-policy info's write lock, so
-                // `GET /admin/policies` never pairs the new policies with the old digest. A
-                // failed reload leaves both as they were.
-                let mut loaded = state
-                    .loaded_policies
-                    .write()
-                    .map_err(|_| ApiError::internal("loaded policy info lock poisoned"))?;
-                state.pipeline.policy().swap(Arc::clone(&engine));
-                *loaded = crate::state::LoadedPolicies {
-                    sha256: Some(digest.clone()),
-                    loaded_at: now,
-                };
-            }
+            let (p, d, pids, e, by) = (
+                path.clone(),
+                digest.clone(),
+                engine.policy_ids(),
+                Arc::clone(&engine),
+                who.clone(),
+            );
+            // The audit record first, then the swap, both under the loaded-policy info's write
+            // lock: `GET /admin/policies` never pairs the new policies with the old digest, and
+            // a reload whose record cannot be written changes nothing (fail closed). A failed
+            // reload leaves both as they were.
+            let audit_id = state
+                .blocking(move |state| {
+                    let mut loaded = state
+                        .loaded_policies
+                        .write()
+                        .map_err(|_| ApiError::internal("loaded policy info lock poisoned"))?;
+                    let audit_id = audit_admin(
+                        state,
+                        &by,
+                        "admin.policies.reload",
+                        Decision::Allow,
+                        REASON_ADMIN_ACTION,
+                        Vec::new(),
+                        json!({ "path": p, "sha256": d, "policy_ids": pids }),
+                        now,
+                    )
+                    .map_err(|e| not_audited("admin.policies.reload", &e))?;
+                    state.pipeline.policy().swap(e);
+                    *loaded = crate::state::LoadedPolicies {
+                        sha256: Some(d),
+                        loaded_at: now,
+                    };
+                    Ok::<_, ApiError>(audit_id)
+                })
+                .await?;
             tracing::info!(
                 run_usage = ?engine.usage_tracking_reasons(),
                 "policies reloaded; run usage kept for these reasons (none: not kept)"
@@ -1753,10 +1767,14 @@ pub async fn reload_policies(
             if engine.asks_for_approval() && state.approvals_client_id.is_none() {
                 tracing::warn!("{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
             }
-            Ok((engine.policy_ids(), engine.validation_warnings().to_vec()))
+            Ok((
+                engine.policy_ids(),
+                engine.validation_warnings().to_vec(),
+                audit_id,
+            ))
         }
     };
-    let (ids, warnings) = match reloaded {
+    let (ids, warnings, audit_id) = match reloaded {
         Ok(ok) => ok,
         Err(detail) => {
             let (p, d) = (path.clone(), digest.clone());
@@ -1785,23 +1803,6 @@ pub async fn reload_policies(
         }
     };
     tracing::info!(policies = ?ids, "policies reloaded");
-    let (p, d, pids) = (path.clone(), digest.clone(), ids.clone());
-    let audit_id = state
-        .blocking(move |state| {
-            audit_admin(
-                state,
-                &who,
-                "admin.policies.reload",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                Vec::new(),
-                json!({ "path": p, "sha256": d, "policy_ids": pids }),
-                now,
-            )
-        })
-        .await
-        .inspect_err(|e| tracing::error!(error = ?e.detail, "policy reload was not audited"))
-        .ok();
     Ok(Json(json!({
         "policy_ids": ids,
         "warnings": warnings,
@@ -1926,20 +1927,14 @@ pub async fn reload_operators(
         );
     }
     let changes = current.changes_to(&new);
-    new.warn_expired(now, "by the reload");
-    state.admin_credentials.swap(Arc::new(new));
-    tracing::info!(
-        added = ?changes.added,
-        removed = ?changes.removed,
-        changed = ?changes.changed,
-        "admin operators reloaded"
-    );
     let args = json!({
         "path": path,
         "added": changes.added,
         "removed": changes.removed,
         "changed": changes.changed,
     });
+    // The audit record first: a reload whose record cannot be written changes nothing (fail
+    // closed). The reload lock is held, so the operators in force are still `current`.
     let audit_id = state
         .blocking(move |state| {
             audit_admin(
@@ -1954,8 +1949,15 @@ pub async fn reload_operators(
             )
         })
         .await
-        .inspect_err(|e| tracing::error!(error = ?e.detail, "operators reload was not audited"))
-        .ok();
+        .map_err(|e| not_audited("admin.operators.reload", &e))?;
+    new.warn_expired(now, "by the reload");
+    state.admin_credentials.swap(Arc::new(new));
+    tracing::info!(
+        added = ?changes.added,
+        removed = ?changes.removed,
+        changed = ?changes.changed,
+        "admin operators reloaded"
+    );
     Ok(Json(json!({
         "added": changes.added,
         "removed": changes.removed,
@@ -2164,9 +2166,9 @@ pub async fn reload_agents(
     // A SPIFFE bundle in force stays in force across the reload, with its age.
     new.inherit_bundles(&current);
     let new = Arc::new(new);
-    let old = state.clients.swap(Arc::clone(&new));
-    let (agents, peps) = old.changes_to(&new);
-    warnings.extend(state.client_rules.removed_agent_warnings(&agents.removed));
+    // Under the reload lock, the lists in force are still `current`.
+    let (agents_c, peps_c) = current.changes_to(&new);
+    warnings.extend(state.client_rules.removed_agent_warnings(&agents_c.removed));
     // `restart_needed` leaves the key files out, as a keys reload applies them.
     let (in_file, in_force) = (crate::issuer_keys::KeyPaths::of(&file.issuer), state.keys());
     let in_force = in_force.paths();
@@ -2189,28 +2191,16 @@ pub async fn reload_agents(
         tracing::warn!(warning = ?w, "agents reload");
     }
     let (agents_sha256, peps_sha256) = new.sha256();
-    tracing::info!(
-        agents = new.agents.iter().count(),
-        peps = new.peps.iter().count(),
-        agents_added = ?agents.added,
-        agents_removed = ?agents.removed,
-        agents_changed = ?agents.changed,
-        peps_added = ?peps.added,
-        peps_removed = ?peps.removed,
-        peps_changed = ?peps.changed,
-        agents_sha256,
-        peps_sha256,
-        restart_needed = ?restart_needed,
-        "agents and peps reloaded"
-    );
-    let agents = client_changes_json(new.agents.iter().count(), agents_sha256, &agents);
-    let peps = client_changes_json(new.peps.iter().count(), peps_sha256, &peps);
+    let agents = client_changes_json(new.agents.iter().count(), agents_sha256, &agents_c);
+    let peps = client_changes_json(new.peps.iter().count(), peps_sha256, &peps_c);
     let args = json!({
         "path": path,
         "agents": agents,
         "peps": peps,
         "restart_needed": restart_needed,
     });
+    // The audit record first, then the swap: a reload whose record cannot be written changes
+    // nothing (fail closed).
     let audit_id = state
         .blocking(move |state| {
             audit_admin(
@@ -2225,8 +2215,22 @@ pub async fn reload_agents(
             )
         })
         .await
-        .inspect_err(|e| tracing::error!(error = ?e.detail, "agents reload was not audited"))
-        .ok();
+        .map_err(|e| not_audited(TOOL, &e))?;
+    state.clients.swap(Arc::clone(&new));
+    tracing::info!(
+        agents = new.agents.iter().count(),
+        peps = new.peps.iter().count(),
+        agents_added = ?agents_c.added,
+        agents_removed = ?agents_c.removed,
+        agents_changed = ?agents_c.changed,
+        peps_added = ?peps_c.added,
+        peps_removed = ?peps_c.removed,
+        peps_changed = ?peps_c.changed,
+        agents_sha256,
+        peps_sha256,
+        restart_needed = ?restart_needed,
+        "agents and peps reloaded"
+    );
     Ok(Json(json!({
         "agents": agents,
         "peps": peps,
