@@ -186,8 +186,8 @@ where
 /// # Errors
 ///
 /// Every method can fail on a sink fault, which each method's own `# Errors` section calls
-/// that: [`AuditError::Poisoned`] when a writer panicked holding the sink's lock, and, for the
-/// file sink, [`AuditError::Sqlite`] when a query, commit or sync fails, [`AuditError::Serde`],
+/// that: [`AuditError::Poisoned`] when a writer panicked holding the sink's lock, and, for a
+/// sink on a database, [`AuditError::Database`] when a query, commit or sync fails, [`AuditError::Serde`],
 /// [`AuditError::TimeFormat`] or [`AuditError::TimeParse`] when a record cannot be encoded or
 /// read back, [`AuditError::Corrupt`] when a stored row cannot be decoded, and
 /// [`AuditError::Storage`] when the background writer has stopped or a figure is out of range.

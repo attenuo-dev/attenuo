@@ -58,7 +58,7 @@ use crate::{
 ///
 /// Every method can fail on a store fault, which each method's own `# Errors` section calls
 /// that: [`AuditError::Poisoned`] when a writer panicked holding one of the store's locks,
-/// and, for the file store, [`AuditError::Sqlite`] when a query or commit fails,
+/// and, for a store on a database, [`AuditError::Database`] when a query or commit fails,
 /// [`AuditError::Serde`], [`AuditError::TimeFormat`] or [`AuditError::TimeParse`] when a
 /// stored value cannot be written or read back, [`AuditError::Storage`] when a stored figure
 /// is out of range or the store is not as it must be, and [`AuditError::Corrupt`] when a
@@ -593,6 +593,25 @@ pub trait ApprovalStore: Send + Sync {
     ///
     /// Only a store fault (see [`LeaseStore`]): removing an unknown id is `Ok(())`.
     fn remove_approval(&self, id: &str) -> Result<(), AuditError>;
+
+    /// Approvals still in state `pending` (expired or not), oldest first (in the order they
+    /// were created), at most `limit`. The server's notifier reads them at start to watch for
+    /// their expiry again. The default takes the oldest of
+    /// [`approvals`](Self::approvals) in state `pending`; the SQLite store reads them in one
+    /// query.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`LeaseStore`]), including a row that cannot be read back as an
+    /// approval ([`AuditError::Storage`] for an unknown state or method,
+    /// [`AuditError::TimeParse`] for a bad timestamp).
+    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
+        let mut pending = self.approvals(None, Some(ApprovalState::Pending), None, usize::MAX)?;
+        // Newest first: the oldest are at the end.
+        pending.reverse();
+        pending.truncate(limit);
+        Ok(pending.into_iter().map(|(_, a)| a).collect())
+    }
 }
 
 /// Run limits (ADR-0010): the counters a decision charges and refunds, with the charge log,
@@ -883,7 +902,7 @@ pub trait LeaseTree: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the row. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the row. An
     /// unknown lease is `Ok(None)`.
     fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
 
@@ -895,7 +914,7 @@ pub trait LeaseTree: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] from a query.
+    /// [`AuditError::Database`] from a query.
     fn parents(
         &self,
         leases: &[&LeaseId],
@@ -911,7 +930,7 @@ pub trait LeaseTree: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Sqlite`], [`AuditError::TimeParse`]) reading the subtree. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the subtree. An
     /// unknown lease is `Ok(None)`.
     fn subtree(
         &self,
@@ -937,7 +956,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the insert fails. A duplicate `event_id` is `Ok(None)`, not an
+    /// [`AuditError::Database`] when the insert fails. A duplicate `event_id` is `Ok(None)`, not an
     /// error.
     fn outbox_insert(
         &self,
@@ -955,7 +974,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     fn outbox_open_between_of(
         &self,
         prefix: &str,
@@ -973,7 +992,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError>;
 
     /// How many notices whose `kind` starts with `prefix` are open.
@@ -981,7 +1000,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError>;
 
     /// Mark notice `id` delivered. `false` when it was not open (already settled, or pruned).
@@ -989,7 +1008,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
+    /// [`AuditError::Database`] when the update fails. A notice that is not open is `Ok(false)`.
     fn outbox_delivered(&self, id: i64, now: OffsetDateTime) -> Result<bool, AuditError>;
 
     /// Mark notice `id` given up after `attempts` failed attempts. `false` when it was not
@@ -998,7 +1017,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is `Ok(false)`.
+    /// [`AuditError::Database`] when the update fails. A notice that is not open is `Ok(false)`.
     fn outbox_given_up(
         &self,
         id: i64,
@@ -1011,7 +1030,7 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the update fails. A notice that is not open is left alone and is
+    /// [`AuditError::Database`] when the update fails. A notice that is not open is left alone and is
     /// `Ok(())`.
     fn outbox_retry(&self, id: i64, attempts: u32, next: OffsetDateTime) -> Result<(), AuditError>;
 
@@ -1022,19 +1041,8 @@ pub trait NoticeOutbox: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the delete fails.
+    /// [`AuditError::Database`] when the delete fails.
     fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError>;
-
-    /// Approvals still in state `pending` (expired or not), oldest first, at most `limit`.
-    /// The notifier reads them at start to watch for their expiry again.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or a row that cannot be read back as an
-    /// approval ([`AuditError::Storage`] for an unknown state or method, [`AuditError::TimeParse`]
-    /// for a bad timestamp).
-    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError>;
 }
 
 /// The server's liveness marker, `dpop_max_iat`: the largest DPoP proof `iat` the running
@@ -1051,7 +1059,7 @@ pub trait NodeMarker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`AuditError::Sqlite`] when the row cannot be read, and [`AuditError::Storage`] when it
+    /// [`AuditError::Database`] when the row cannot be read, and [`AuditError::Storage`] when it
     /// is not a decimal integer (the file was changed outside attenuo).
     fn dpop_max_iat(&self) -> Result<Option<i64>, AuditError>;
 
@@ -1063,7 +1071,7 @@ pub trait NodeMarker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// As [`dpop_max_iat`](Self::dpop_max_iat), and [`AuditError::Sqlite`] when the
+    /// As [`dpop_max_iat`](Self::dpop_max_iat), and [`AuditError::Database`] when the
     /// write or the commit fails (nothing is changed then).
     fn extend_dpop_max_iat(&self, until: i64) -> Result<i64, AuditError>;
 }

@@ -127,7 +127,7 @@ pub enum BackupError {
 
 impl From<rusqlite::Error> for BackupError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Failed(AuditError::Sqlite(e))
+        Self::Failed(AuditError::from(e))
     }
 }
 

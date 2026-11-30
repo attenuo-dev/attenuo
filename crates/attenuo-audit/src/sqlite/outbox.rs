@@ -24,8 +24,7 @@
 use rusqlite::{params, OptionalExtension};
 use time::OffsetDateTime;
 
-use super::{approval_from_row, SqliteLeaseStore, APPROVAL_COLUMNS};
-use crate::approval::Approval;
+use super::SqliteLeaseStore;
 use crate::error::AuditError;
 use crate::store::NoticeOutbox;
 
@@ -202,21 +201,6 @@ impl NoticeOutbox for SqliteLeaseStore {
         )?;
         Ok(n as u64)
     }
-
-    fn pending_approvals(&self, limit: usize) -> Result<Vec<Approval>, AuditError> {
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' \
-             ORDER BY rowid LIMIT ?1"
-        ))?;
-        let mut rows = stmt.query([limit])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(approval_from_row(r)?);
-        }
-        Ok(out)
-    }
 }
 
 impl SqliteLeaseStore {
@@ -225,7 +209,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     pub fn outbox_open(&self, limit: usize) -> Result<Vec<OutboxNotice>, AuditError> {
         let conn = self.conn.lock()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -244,7 +228,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     pub fn outbox_last_open_id(&self) -> Result<Option<i64>, AuditError> {
         self.outbox_last_open_id_of(ALL_KINDS)
     }
@@ -254,7 +238,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     pub fn outbox_open_count(&self) -> Result<u64, AuditError> {
         self.outbox_open_count_of(ALL_KINDS)
     }
@@ -268,7 +252,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     pub fn outbox_open_between(
         &self,
         after: i64,
@@ -302,7 +286,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the delete fails.
+    /// [`AuditError::Database`] when the delete fails.
     pub fn outbox_prune(&self, before: OffsetDateTime) -> Result<u64, AuditError> {
         self.outbox_prune_of(ALL_KINDS, before)
     }
@@ -312,7 +296,7 @@ impl SqliteLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or
-    /// [`AuditError::Sqlite`] when the query fails. No open notice with that `event_id` is
+    /// [`AuditError::Database`] when the query fails. No open notice with that `event_id` is
     /// `Ok(None)`.
     pub fn outbox_open_id(&self, event_id: &str) -> Result<Option<i64>, AuditError> {
         let conn = self.conn.lock()?;

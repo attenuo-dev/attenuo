@@ -2571,3 +2571,32 @@ fn add_spans_reads_and_writes_by_key_and_index() {
     assert!(plan(INSERT_SPAN, &[run, hash, seq]).is_empty());
     assert!(plan(WRITE_COUNT, &[run, seq]).is_empty());
 }
+
+/// A database fault reads as it did before it was made backend-neutral: `sqlite error: `
+/// and `rusqlite`'s text, with the `rusqlite` error as its source.
+#[test]
+fn a_database_fault_reads_as_an_sqlite_error_with_its_source() {
+    let conn = Connection::open_in_memory().unwrap();
+    let missing: AuditError = conn
+        .execute("INSERT INTO nope VALUES (1)", [])
+        .unwrap_err()
+        .into();
+    let none: AuditError = rusqlite::Error::QueryReturnedNoRows.into();
+    for (e, text) in [
+        (&missing, "no such table: nope"),
+        (&none, "Query returned no rows"),
+    ] {
+        assert!(matches!(e, AuditError::Database(d) if d.backend() == "sqlite"));
+        assert_eq!(e.to_string(), format!("sqlite error: {text}"));
+        let source = std::error::Error::source(e).expect("a source");
+        assert_eq!(source.to_string(), text);
+        assert!(source.downcast_ref::<rusqlite::Error>().is_some());
+    }
+    let AuditError::Database(d) = &none else {
+        unreachable!()
+    };
+    assert!(matches!(
+        d.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::QueryReturnedNoRows)
+    ));
+}

@@ -29,7 +29,7 @@ use crate::query::{EntryFilter, Order};
 use crate::sqlite::{slack_eligible, PruneGuard, SqliteAudit};
 use crate::sqlite::{
     ExportCursor, ExportProgress, ExportSinkSpec, PlanBound, PruneExpect, PruneLimits,
-    PruneOutcome, PrunePlan, PruneStep, StoredAnchor, WalCheckpoint,
+    PruneOutcome, PrunePlan, PruneStep, StoredAnchor,
 };
 
 /// The audit log: [`AuditSink`] plus the queries, the signed checkpoints and the signed
@@ -80,7 +80,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     fn signing_kids(&self) -> Result<std::collections::BTreeSet<String>, AuditError>;
 
     /// The signed checkpoint of the current head, creating it if the head has none yet. Asking
@@ -92,7 +92,7 @@ pub trait AuditLog: AuditSink {
     /// called, [`AuditError::Corrupt`] when a stored checkpoint at the head's seq disagrees
     /// with the log (nothing is signed over a conflict), [`AuditError::TimeFormat`] when `now`
     /// cannot be written as RFC 3339, or [`AuditError::Poisoned`] when a writer panicked holding
-    /// the log's lock, [`AuditError::Sqlite`] when the transaction or its synced commit fails.
+    /// the log's lock, [`AuditError::Database`] when the transaction or its synced commit fails.
     fn checkpoint_signed(&self, now: OffsetDateTime) -> Result<Checkpoint, AuditError>;
 
     /// Checkpoint the head only if it has advanced past the newest checkpoint; `None` when
@@ -101,7 +101,7 @@ pub trait AuditLog: AuditSink {
     ///
     /// # Errors
     ///
-    /// As [`checkpoint_signed`](Self::checkpoint_signed), plus [`AuditError::Sqlite`] when the head
+    /// As [`checkpoint_signed`](Self::checkpoint_signed), plus [`AuditError::Database`] when the head
     /// or newest checkpoint cannot be read. Nothing new to sign is `Ok(None)`.
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError>;
 
@@ -110,7 +110,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError>;
 
     /// Up to `limit` stored checkpoints with `seq < before`, newest first. It only reads:
@@ -119,7 +119,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape.
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape.
     fn checkpoints_before(&self, before: u64, limit: usize) -> Result<Vec<Checkpoint>, AuditError>;
 
     /// The oldest stored checkpoint at or after `seq`: the first one whose signature covers
@@ -129,7 +129,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails or a row has the wrong shape. A seq past
+    /// [`AuditError::Database`] when the query fails or a row has the wrong shape. A seq past
     /// `i64::MAX` or past the newest checkpoint is `Ok(None)`.
     fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError>;
 
@@ -143,7 +143,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, or a fault decoding an entry other than a corrupt
+    /// [`AuditError::Database`] when a query fails, or a fault decoding an entry other than a corrupt
     /// one. A corrupt entry, a broken chain and a bad checkpoint are reported in the
     /// [`SignedVerifyReport`], not as errors.
     fn verify_chain_signed(&self, keys: &CheckpointKeys) -> Result<SignedVerifyReport, AuditError>;
@@ -184,7 +184,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, [`AuditError::Corrupt`] when a row cannot be
+    /// [`AuditError::Database`] when a query fails, [`AuditError::Corrupt`] when a row cannot be
     /// decoded or disagrees with its `record_json`, and [`AuditError::Serde`] or
     /// [`AuditError::TimeFormat`] when a filter value cannot be encoded for the query.
     fn entries_matching(
@@ -201,7 +201,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
     /// be decoded. A seq with no entry, or one past `i64::MAX`, is `Ok(None)`.
     fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError>;
 
@@ -212,7 +212,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
     /// decoded. An unknown id is `Ok(None)`.
     fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError>;
 
@@ -224,7 +224,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
     /// be decoded.
     fn first_entry_after(
         &self,
@@ -246,7 +246,7 @@ pub trait AuditLog: AuditSink {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the query fails, or [`AuditError::Corrupt`] when one of the
+    /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when one of the
     /// chain's issuance rows cannot be decoded.
     fn issuance_records(
         &self,
@@ -254,17 +254,56 @@ pub trait AuditLog: AuditSink {
         leases: &[&LeaseId],
     ) -> Result<Vec<AuditEntry>, AuditError>;
 
-    /// Checkpoint the WAL into the database file now and truncate it (`TRUNCATE`), waiting
-    /// up to the busy timeout for the locks that takes. `None` for a store that is not a
-    /// file in WAL mode. The server calls it once more after draining at shutdown; dropping
-    /// the store does it too.
+    /// Move what is committed into the store's main storage now, as a last step before the
+    /// process exits: the server calls it once more after draining at shutdown. `None` for a
+    /// store that has nothing to move. The SQLite store checkpoints the WAL into the database
+    /// file and truncates it ([`SqliteAudit::checkpoint_wal`]), waiting up to the busy timeout
+    /// for the locks that takes; dropping that store does it too.
     ///
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the checkpoint fails, including when its locks are not free
-    /// within the busy timeout. A store that is not a WAL file is `Ok(None)`.
-    fn checkpoint_wal(&self) -> Result<Option<WalCheckpoint>, AuditError>;
+    /// [`AuditError::Database`] when the step fails, including when its locks are not free in
+    /// time. A store with nothing to move is `Ok(None)`.
+    fn flush_storage(&self) -> Result<Option<StorageFlush>, AuditError>;
+}
+
+/// What [`AuditLog::flush_storage`] did.
+///
+/// `Debug` prints the store's own report as the store wrote it (for the SQLite store, its
+/// [`WalCheckpoint`](crate::WalCheckpoint) figures), so a log line about an incomplete flush
+/// names what was left.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StorageFlush {
+    complete: bool,
+    report: String,
+}
+
+impl StorageFlush {
+    /// A flush that moved everything (`complete`) or left something behind, with the store's
+    /// own report of it.
+    pub fn new(complete: bool, report: impl Into<String>) -> Self {
+        Self {
+            complete,
+            report: report.into(),
+        }
+    }
+
+    /// Everything committed is in the main storage.
+    pub fn complete(&self) -> bool {
+        self.complete
+    }
+
+    /// The store's own report, as [`Debug`](std::fmt::Debug) prints it.
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+}
+
+impl std::fmt::Debug for StorageFlush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.report)
+    }
 }
 
 /// Pruning the oldest entries of the log behind a signed anchor (ADR-0015), and the anchors.
@@ -279,7 +318,7 @@ pub trait AuditRetention: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     fn pruned_through(&self) -> Result<Option<u64>, AuditError>;
 
     /// The first seq every read starts at: one above [`pruned_through`](Self::pruned_through),
@@ -319,7 +358,7 @@ pub trait AuditRetention: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the update fails.
+    /// [`AuditError::Database`] when the update fails.
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError>;
 
     /// The largest boundary the guards allow at or below `bound` (see [`PrunePlan`]). Reads
@@ -328,7 +367,7 @@ pub trait AuditRetention: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a query fails, and [`AuditError::TimeParse`] when a stored
+    /// [`AuditError::Database`] when a query fails, and [`AuditError::TimeParse`] when a stored
     /// time does not parse.
     fn prune_plan(&self, bound: PlanBound, limits: &PruneLimits) -> Result<PrunePlan, AuditError>;
 
@@ -407,7 +446,7 @@ pub trait AuditRetention: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the transaction fails (it rolls back; the next call
+    /// [`AuditError::Database`] when the transaction fails (it rolls back; the next call
     /// retries).
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError>;
 }
@@ -427,7 +466,7 @@ pub trait AuditExportCursors: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when a statement or the commit fails (nothing changes then),
+    /// [`AuditError::Database`] when a statement or the commit fails (nothing changes then),
     /// [`AuditError::TimeFormat`] when `now` cannot be written, and [`AuditError::Storage`]
     /// for a `max_lag_records` above `i64::MAX`.
     fn export_register(
@@ -441,7 +480,7 @@ pub trait AuditExportCursors: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or
-    /// [`AuditError::Sqlite`] when the query fails.
+    /// [`AuditError::Database`] when the query fails.
     fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError>;
 
     /// Every cursor row, active or not, by name.
@@ -459,7 +498,7 @@ pub trait AuditExportCursors: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
-    /// [`AuditError::Sqlite`] when the write or the commit fails, and
+    /// [`AuditError::Database`] when the write or the commit fails, and
     /// [`AuditError::Storage`] when the sink has no row or the sync fails (the batch is then
     /// not sent).
     fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError>;

@@ -34,7 +34,7 @@ Each fact below is what the design relies on. Line numbers are at 7493efb.
 
 **Writes**
 
-- Every append is one `BEGIN IMMEDIATE` transaction taken under the file's write gate, on the writer thread (`Inner::commit_tx`, `log.rs:712-826`). A checkpoint at a multiple of `checkpoint_every` is signed and inserted in the same transaction (`log.rs:760-771`).
+- Every append is one `BEGIN IMMEDIATE` transaction taken under the file's write gate, on the writer thread (`Inner::commit_tx` in `log.rs`, which runs the chain engine's `append_in`, `chain_engine.rs`). A checkpoint at a multiple of `checkpoint_every` is signed and inserted in the same transaction. Since then the prune transaction's guards and steps moved to the engine too (`prune_in`); the SQLite file opens and commits the transaction.
 - `checkpoint_signed` (`log.rs:1235-1273`) locks the writer connection, holds the gate, opens an `IMMEDIATE` transaction with `synchronous=FULL`, signs the head and inserts the checkpoint, then calls the `on_created` hook that queues it for the sink. A prune transaction can follow the same pattern.
 - `checkpoint_if_new` (`log.rs:1284-1300`) signs only when the head moved past the newest checkpoint; the timer is `spawn_checkpointer` (`crates/attenuo-server/src/lib.rs:279-315`).
 - `with_connection` (`log.rs:1372-1382`) hands out the writer connection under the log's lock; anything written through it bypasses the chain. Tests use it to tamper.

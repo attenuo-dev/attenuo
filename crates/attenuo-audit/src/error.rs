@@ -5,9 +5,12 @@ use thiserror::Error;
 /// Errors from the audit log and lease store.
 #[derive(Debug, Error)]
 pub enum AuditError {
-    /// A SQLite call failed.
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    /// A call to the database the store keeps its rows in failed: a query, a statement, a
+    /// commit. Its text, and its [`source`](std::error::Error::source), are the database's
+    /// own error ([`DatabaseError`]). Every store answers its database's faults with this
+    /// variant; the SQLite store's are `rusqlite` errors.
+    #[error(transparent)]
+    Database(DatabaseError),
     /// A stored or exported JSON value could not be encoded or decoded.
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
@@ -156,6 +159,58 @@ pub enum AuditError {
     /// append whose batch reaches a checkpoint fails whole (fail closed).
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
+}
+
+/// The error a store's database gave ([`AuditError::Database`]): which database, and its own
+/// error, kept whole for the logs. The text is `<backend> error: <the database's text>`, and
+/// the database's error is the [`source`](std::error::Error::source).
+pub struct DatabaseError {
+    backend: &'static str,
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl DatabaseError {
+    /// `source`, an error of the database `backend` (a short name: `sqlite`).
+    pub fn new(
+        backend: &'static str,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    ) -> Self {
+        Self {
+            backend,
+            source: source.into(),
+        }
+    }
+
+    /// The database that failed, as given to [`DatabaseError::new`].
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
+
+    /// The database's own error, if it is an `E`.
+    pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        self.source.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for DatabaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} error: {}", self.backend, self.source)
+    }
+}
+
+impl std::fmt::Debug for DatabaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseError")
+            .field("backend", &self.backend)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl std::error::Error for DatabaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
 }
 
 impl<T> From<std::sync::PoisonError<T>> for AuditError {

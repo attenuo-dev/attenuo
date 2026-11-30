@@ -1291,8 +1291,9 @@ pub async fn run(
     for task in stopping {
         let _ = task.await;
     }
-    // Requests have drained: fold the WAL into the database file before exiting.
-    match state.blocking(|s| s.audit.checkpoint_wal()).await {
+    // Requests have drained: fold the WAL into the database file before exiting (the SQLite
+    // store's flush; the log line names it as before).
+    match state.blocking(|s| s.audit.flush_storage()).await {
         Ok(Some(done)) if !done.complete() => {
             tracing::warn!(?done, "final WAL checkpoint was incomplete")
         }

@@ -51,8 +51,8 @@ pub enum ReplayOutcome {
 /// # Errors
 ///
 /// Every method fails on a store fault: [`AuditError::Poisoned`] when a writer panicked
-/// holding the store's lock, and for [`SqliteLeaseStore`] [`AuditError::Sqlite`] when a query
-/// or the commit fails. A fault records nothing, and the caller must treat it as a refusal.
+/// holding the store's lock, and for a store on a database (such as [`SqliteLeaseStore`])
+/// [`AuditError::Database`] when a query or the commit fails. A fault records nothing, and the caller must treat it as a refusal.
 pub trait ReplayStore: Send + Sync {
     /// Record every key in `keys` as used until its expiry (Unix seconds), or none of them.
     ///

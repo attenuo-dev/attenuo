@@ -28,6 +28,7 @@
 pub mod approval;
 pub mod audit_store;
 pub mod budget;
+mod chain_engine;
 pub mod checkpoint;
 pub mod error;
 pub mod export;
@@ -47,13 +48,13 @@ pub use approval::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
     LeaseCnf, MAX_PENDING_APPROVALS_PER_RUN,
 };
-pub use audit_store::{AuditExportCursors, AuditLog, AuditRetention, AuditStore};
+pub use audit_store::{AuditExportCursors, AuditLog, AuditRetention, AuditStore, StorageFlush};
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
     SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
 };
-pub use error::AuditError;
+pub use error::{AuditError, DatabaseError};
 pub use export::{
     checkpoint_line, entry_line, header_line, link_exports, parse_export, to_json_form,
     verify_export, verify_export_file, verify_export_with, Export, ExportFileReport, ExportHeader,

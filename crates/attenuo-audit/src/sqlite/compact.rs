@@ -307,7 +307,7 @@ pub enum CompactError {
 
 impl From<rusqlite::Error> for CompactError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Failed(AuditError::Sqlite(e))
+        Self::Failed(AuditError::from(e))
     }
 }
 
