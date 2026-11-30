@@ -526,7 +526,7 @@ pub(super) struct Inner {
     /// write a signed checkpoint raise it to `FULL` for themselves (SR-50).
     pub(super) relaxed_sync: Option<i64>,
     /// The database file, if there is one (canonical path): what a synced commit covers.
-    file: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
     /// Held across every write transaction (see [`WriteGate`]).
     pub(super) gate: WriteGate,
     /// The writer's queue capacity, at least 1 ([`SqliteAudit::with_append_limits`]).

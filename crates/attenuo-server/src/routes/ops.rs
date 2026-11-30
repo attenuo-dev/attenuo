@@ -155,6 +155,17 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         body["degraded"] = json!(degraded);
         body["checks"][check] = json!(if status.degraded { "degraded" } else { "ok" });
     }
+    // `[[audit.export]]` (ADR-0036): one check, which sets `degraded` but never fails
+    // readiness (a SIEM outage is no reason to take the authorization plane out of service).
+    // The probe is not authenticated, so it says no more than that; each sink's state and
+    // lag are on `GET /admin/audit/export/sinks`, and a change of state is logged by the
+    // sink itself, not on each probe.
+    if let Some(export) = &state.audit_export {
+        let any = export.status().iter().any(|s| s.degraded);
+        let degraded = any || body["degraded"].as_bool().unwrap_or(false);
+        body["degraded"] = json!(degraded);
+        body["checks"]["audit_export"] = json!(if any { "degraded" } else { "ok" });
+    }
     let code = if ready {
         StatusCode::OK
     } else {

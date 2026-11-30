@@ -37,6 +37,7 @@ const REFUSALS: &[&str] = &[
     "prune_too_recent",
     "prune_live_run",
     "sink_behind",
+    "export_behind",
     "prune_in_progress",
     "prune_conflict",
     "prune_archive_mismatch",

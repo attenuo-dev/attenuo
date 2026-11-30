@@ -134,6 +134,9 @@ pub struct AppState {
     pub checkpoint_sink: Option<crate::sink::CheckpointSink>,
     /// `[audit.sink] fail_readiness`.
     pub sink_fails_readiness: bool,
+    /// `[[audit.export]]`: the sinks that stream records to a SIEM (ADR-0036); `None` when
+    /// none is configured.
+    pub audit_export: Option<crate::audit_export::AuditExport>,
     /// `[audit.retention]`: whether the admin may prune the log, the age floor and the rows
     /// of one delete batch (ADR-0015).
     pub retention: crate::config::RetentionSection,
@@ -319,6 +322,12 @@ impl AppState {
             }
             None => None,
         };
+        // Read once, here: a sink whose secret or files cannot be used stops the server before
+        // the log is opened. No message names a secret or the URL.
+        let audit_export =
+            crate::audit_export::Prepared::from_config(&config.audit.export, |var| {
+                std::env::var_os(var)
+            })?;
         let signer = issuer.detached_signer();
         let keys = SharedKeys::new(
             IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
@@ -333,6 +342,7 @@ impl AppState {
         if let Some(sink) = &checkpoint_sink {
             ship_unshipped_anchors(sink, &audit, clock.clone())?;
         }
+        let audit_export = audit_export.start(&audit, metrics.clone(), clock.clone())?;
         // `audit_prune_last_timestamp_seconds` starts from the newest prune in the file.
         if let Some(t) = audit
             .newest_anchor()?
@@ -492,6 +502,7 @@ impl AppState {
             dpop,
             checkpoint_sink,
             sink_fails_readiness: config.audit.sink.as_ref().is_some_and(|s| s.fail_readiness),
+            audit_export,
             retention: config.audit.retention.clone(),
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             approvals_client_id: config.approvals.client_id.clone(),

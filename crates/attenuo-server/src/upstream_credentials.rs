@@ -156,34 +156,13 @@ pub fn resolve(
     for u in &config.upstreams {
         let Some(c) = &u.credential else { continue };
         let at = format!("[[upstreams]] `{}` credential", u.name);
-        let (source, secret): (String, Zeroizing<String>) = match (&c.secret_env, &c.secret_path) {
-            (Some(var), _) => {
-                if !env_name_ok(var) {
-                    anyhow::bail!("{at}: secret_env is not an environment variable name");
-                }
-                // The name is never printed: it may be the secret itself.
-                let source = "the variable named by secret_env".to_owned();
-                let value = env(var).ok_or_else(|| anyhow::anyhow!("{at}: {source} is not set"))?;
-                let value = value
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("{at}: {source} is not UTF-8 text"))?;
-                (source, Zeroizing::new(value))
-            }
-            (None, Some(path)) => {
-                let source = format!("secret_path {}", path.display());
-                // Room for the limit and a trailing CRLF; more is refused unread.
-                let max = u64::try_from(MAX_SECRET_BYTES + 2).unwrap_or(u64::MAX);
-                let bytes = Zeroizing::new(
-                    crate::tls::read_file(path, max, true)
-                        .map_err(|why| anyhow::anyhow!("{at}: {source}: {why}"))?,
-                );
-                // Borrowed, so a refusal holds no copy of the bytes.
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| anyhow::anyhow!("{at}: {source}: the file is not UTF-8 text"))?;
-                (source, Zeroizing::new(text.to_owned()))
-            }
-            (None, None) => anyhow::bail!("{at}: no secret_env or secret_path"),
-        };
+        let (source, secret) = read_secret(
+            &at,
+            "secret",
+            c.secret_env.as_deref(),
+            c.secret_path.as_deref(),
+            &env,
+        )?;
         let trimmed = strip_one_newline(&secret);
         let credential = UpstreamCredential::new(c.kind, c.header.as_deref(), trimmed, &u.url)
             .with_context(|| format!("{at}: {source}"))?;
@@ -192,8 +171,56 @@ pub fn resolve(
     Ok(out)
 }
 
+/// Read one secret from the environment variable named `var` (through `env`) or from the
+/// secret file `path`, as every `*_env` / `*_path` pair of the configuration is read: the
+/// variable's name is checked and never printed, and the file must be a regular file of at
+/// most [`MAX_SECRET_BYTES`] (plus a line end), not open to group or others (the rule of the
+/// TLS private key file), and UTF-8. `what` is the keys' stem (`secret`, `token`, ...).
+/// Returns how the source is named in messages, and the text as read (trailing newline
+/// kept). No message holds the secret.
+///
+/// # Errors
+///
+/// No source, an unset or non-UTF-8 variable, or a file that cannot be used.
+pub(crate) fn read_secret(
+    at: &str,
+    what: &str,
+    var: Option<&str>,
+    path: Option<&std::path::Path>,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> anyhow::Result<(String, Zeroizing<String>)> {
+    match (var, path) {
+        (Some(var), _) => {
+            if !env_name_ok(var) {
+                anyhow::bail!("{at}: {what}_env is not an environment variable name");
+            }
+            // The name is never printed: it may be the secret itself.
+            let source = format!("the variable named by {what}_env");
+            let value = env(var).ok_or_else(|| anyhow::anyhow!("{at}: {source} is not set"))?;
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{at}: {source} is not UTF-8 text"))?;
+            Ok((source, Zeroizing::new(value)))
+        }
+        (None, Some(path)) => {
+            let source = format!("{what}_path {}", path.display());
+            // Room for the limit and a trailing CRLF; more is refused unread.
+            let max = u64::try_from(MAX_SECRET_BYTES + 2).unwrap_or(u64::MAX);
+            let bytes = Zeroizing::new(
+                crate::tls::read_file(path, max, true)
+                    .map_err(|why| anyhow::anyhow!("{at}: {source}: {why}"))?,
+            );
+            // Borrowed, so a refusal holds no copy of the bytes.
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| anyhow::anyhow!("{at}: {source}: the file is not UTF-8 text"))?;
+            Ok((source, Zeroizing::new(text.to_owned())))
+        }
+        (None, None) => anyhow::bail!("{at}: no {what}_env or {what}_path"),
+    }
+}
+
 /// `text` without one trailing `\n` or `\r\n`, as `echo` and most editors leave in a file.
-fn strip_one_newline(text: &str) -> &str {
+pub(crate) fn strip_one_newline(text: &str) -> &str {
     text.strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text)

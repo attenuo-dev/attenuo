@@ -216,6 +216,64 @@ With `[leases] retention_seconds = 0` lease trees are never pruned from the regi
 
 Anchors, and the checkpoint at the newest boundary, are never pruned. A key that signed one must stay in the JWKS after a key rotation (`[issuer] previous_key_paths`), or `audit verify` reports the anchor as signed by an unknown key and the log as broken.
 
+### `[[audit.export]]`
+
+Stream every audit record to a SIEM or log pipeline, as it is written ([ADR-0036](../decisions/0036-audit-export-to-siem.md), [guide](../guides/audit-to-siem.md)). One table per sink, at most 16. None by default. Each sink keeps its own cursor in the database (table `audit_export_cursors`), so it delivers every record at least once and in order, across outages and restarts. A sink never holds up or fails a decision: it reads committed records on its own thread and sends them in batches, and no decision waits on its network calls. It does share the database: each batch takes the write gate for two short commits and syncs the WAL file with no lock held, which can add a little to the time of an append (see [ADR-0036](../decisions/0036-audit-export-to-siem.md) for a measurement).
+
+```toml
+[[audit.export]]
+name = "splunk"
+format = "splunk_hec"
+url = "https://hec.example.com:8088/services/collector/event"
+token_path = "/etc/attenuo/hec-token"      # or token_env = "HEC_TOKEN"
+splunk_index = "security"
+
+[[audit.export]]
+name = "pipeline"
+format = "webhook"
+url = "https://logs.example.com/attenuo"
+token_env = "PIPELINE_TOKEN"
+hmac_secret_path = "/etc/attenuo/pipeline-hmac"
+kinds = ["decision", "approval_grant"]
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | 1 to 64 letters, digits, `-` or `_`, unique. The key of the sink's cursor: a new name starts a new cursor (see `start`), and the row of a name no longer configured is kept, inactive, and holds back no prune. |
+| `format` | required | `"webhook"`: a `POST` of JSON lines (`application/x-ndjson`), one line per record. `"splunk_hec"`: a `POST` of Splunk HTTP Event Collector events, one per record, with `Authorization: Splunk <token>`. The [guide](../guides/audit-to-siem.md) shows both bodies. |
+| `url` | required | Where batches are sent. `https://`, or `http://` only to a literal loopback address (`127.0.0.0/8` or `[::1]`; `localhost` is a name and is refused). A URL with user info (`user:password@`) is refused. Logs and status show only its host, and the serialized config only its scheme, host and port. |
+| `token_env`, `token_path` | none | The token, from an environment variable (its name) or a secret file (not open to group or others, as for every secret file). Sent as `Authorization: Bearer <token>` for a webhook and `Authorization: Splunk <token>` for Splunk HEC, where it is required. At most one of the two. |
+| `hmac_secret_env`, `hmac_secret_path` | none | Webhook only. The HMAC-SHA256 key, at least 32 bytes, from a variable or a secret file. Each request then carries `X-Attenuo-Signature: t=<unix>,v1=<hex>`, the same scheme as `[approvals.notify]`. Give each sink its own key, not the key of `[approvals.notify]` or of another sink, so that a key that leaks from one receiver cannot sign for another. |
+| `ca_pem_path` | none | PEM file of CA certificates trusted for this sink, beside the built-in roots. |
+| `client_cert_pem_path`, `client_key_pem_path` | none | A client certificate (with its chain) and its key (a secret file) for mutual TLS. Both or neither. |
+| `kinds` | every kind | Only records of these kinds (`decision`, `exchange`, `root_token`, `lease_renew`, `lease_revoke`, `admin`, `tool_result`, `approval_request`, `approval_grant`, `search`). The cursor still moves past the others. An empty list refuses to start. |
+| `omit_arguments` | false | Remove, whole, every member of the record that holds or is computed from a call's arguments: `arguments_digest`, `approval.call_hash`, `budget` (argument names and amounts), `usage` (counts and amounts summed from arguments) and `labels.untrusted_args` (argument names). The rest of `approval` and `labels` stays. Each line lists the paths it lost in `stream.omitted`. The line then carries no `entry_hash` or `prev_hash` (from which a guess at the arguments could be checked) but `blinded_entry_hash` and `blinded_prev_hash`, HMAC-SHA256 under a key of the sink's own, kept in its cursor row and never shown, with `stream.hashes: "blinded-hmac-sha256"`. They still link line to line and show a seq sent again with other contents, but a receiver cannot check them against the signed checkpoints; someone with the database file can. A renamed sink has a new key. `result.digest` and `result.size` of `tool_result` records stay, and depend on the arguments when a tool echoes them: leave those records out with `kinds` if that matters. |
+| `start` | `"beginning"` | Where a new cursor starts: `"beginning"` (the first record the log holds) or `"now"` (after the newest record at the first start that has the sink). An existing cursor is never moved. Renaming a sink makes a new cursor: with `"beginning"` the receiver gets the whole log again under the new name; with `"now"` it gets only what is written after the rename, and what the old name had not delivered is not sent. |
+| `max_lag_records` | none | How far the log may run ahead of the sink before a prune may delete records it has not delivered. Unset: never, a prune waits for the sink (409 `export_behind`). Set: the records a prune deletes are counted as dropped (see below). |
+| `max_batch_records` | 500 | Most records in one request. Between 1 and 10000. |
+| `max_batch_bytes` | 524288 | Most bytes in one request body. A single record larger than this is sent alone. Between 4096 and 8388608. |
+| `poll_interval_ms` | 1000 | How often the sink looks for new records, in milliseconds. Between 10 and 60000. |
+| `timeout_seconds` | 10 | Timeout of one request. The connection itself must open within 10 s or less. Between 1 and 300. |
+| `initial_backoff_ms` | 500 | First wait after a failure, in milliseconds. It doubles after each failure, with jitter, up to `max_backoff_seconds`. Between 1 and 600000. |
+| `max_backoff_seconds` | 60 | Longest wait between two attempts. Between 1 and 3600. |
+| `degraded_lag_seconds` | 300 | The sink is reported degraded once its oldest record not delivered is older than this. It is also degraded after 5 failed attempts in a row, and while it is halted or failed, whatever its lag. Between 1 and 2592000. |
+| `splunk_index` | none | Splunk HEC only: the event's `index`. Unset: the token's default index. |
+| `splunk_source` | none | Splunk HEC only: the event's `source`; `attenuo` when unset. |
+| `splunk_sourcetype` | none | Splunk HEC only: the event's `sourcetype`; `attenuo:audit` when unset. |
+| `splunk_host` | none | Splunk HEC only: the event's `host`. Unset: left out, so Splunk uses its own. |
+
+The server refuses to start on a rule above that is broken, on a secret that is missing, empty, longer than 4096 bytes or not printable ASCII, and on a secret file that group or others may read. No message shows a secret or the URL beyond its host. There is no key that holds a secret itself, so `token = "..."` refuses to start as an unknown key.
+
+**Delivery.** A mark or WAL sync that fails before a batch sends nothing and counts as a failure, as does any other error of the audit store. A webhook request succeeds on any 2xx answer, whatever its body: the sink trusts the status code, so a proxy in the way that answers 2xx without passing the batch on is taken as delivery (the receiver sees the gap through `stream.prev_seq`). A Splunk HEC request succeeds only on a 2xx whose body is JSON with an integer `code` of 0; any other body is a failure, so a receiver that is HEC-like but answers without `code` is retried forever (visibly: failures, `last_error`, degraded). Anything else, a redirect included (redirects are never followed), a timeout, or an answer longer than 64 KiB, is a failure, and the same batch is sent again after the backoff, until it succeeds. The sink marks a batch in flight in the database before it sends it. If the server stops before the answer, the next start sends the batch again, so the receiver may see a record twice. For a `seq` it already has, it compares `entry_hash` (`blinded_entry_hash` with `omit_arguments`) with the one it stored: the same is a duplicate to drop, a different one is an alarm (see Halting). Records are never sent out of order and never skipped, except as dropped below.
+
+**Pruning.** A prune (`[audit.retention]`) never deletes records a sink has not delivered, unless its `max_lag_records` allows it. Then the prune moves the cursor past the deleted records and counts them: `audit_export_dropped_records_total`, an error in the log naming the range, and `stream.dropped` on the next record the sink sends.
+
+**Halting.** A sink whose cursor does not match the log (the record after the cursor does not link to it, or the cursor is past the newest record) reads its cursor once more and, if it still does not match, stops sending and says why in its status and in the log. Give it a new `name` to start over. A restore from an older backup does not halt a sink: the cursors are in the same file and are restored with it, so the sink sends again from where the backup was, and records written after the restore take seq numbers the receiver may already hold with other hashes. The receiver must catch this by comparing `entry_hash` for a seq it holds, as the [guide](../guides/audit-to-siem.md#restoring-a-backup) shows.
+
+**Reload.** `[[audit.export]]` is read at start only. Changing it needs a restart. At shutdown each sink keeps delivering for the same grace as `[audit.sink]` (5 s), and what it does not deliver goes out after the next start.
+
+**Watching it.** `GET /admin/audit/export/sinks` ([HTTP API](http-api.md#admin)), the `audit_export_*` [metrics](http-api.md#metrics), and `checks.audit_export` in `/readyz`, which reports `"degraded"` but never makes readiness fail and names no sink. The server logs a warning when a sink becomes degraded and a line when it recovers. A prune a sink holds back increments `audit_export_prune_holds_total{sink}` and sets the sink's `prune_held_at`.
+
 ## `[authzen]`
 
 | Key | Default | Meaning |
@@ -926,7 +984,7 @@ The rules:
 - **Two underscores.** The prefix is `ATTENUO__` and the separator is `__`. The variables with one underscore that the server, the CLI and the SDKs read (`ATTENUO_CONFIG`, `ATTENUO_ADMIN_TOKEN`, `ATTENUO_LOG_FORMAT`, `ATTENUO_SERVER`, `ATTENUO_TOKEN`, `ATTENUO_CLIENT_SECRET`, ...) are never read as overrides, and an override is never read by them. Section and key names are matched without regard to case (`ATTENUO__SERVER__LISTEN` and `attenuo__server__listen` are the same key; two variables for one key refuse to start).
 - **When.** The overrides are applied after the file is read and before any startup check, so every check and range applies to the final value exactly as if it had been written in the file. The file must still exist (an empty file is a valid config of defaults), and it must parse on its own: an override does not repair a broken file.
 - **Types.** The value is read as the type of the key it replaces: `true` or `false` (lower case) for a bool, a decimal integer for an integer, a number for a float, the text as it is for a string. Addresses, paths, URLs and choices such as `[token] dpop` are strings. The text is never parsed as TOML, so quotes are part of the value. An optional key that the file leaves unset (`public_url`, `[admin] listen`, `[admin] token`) takes the type the key takes.
-- **Scalars only.** Lists (`allowed_algs`, `previous_key_paths`), tables of names (`[policy.catalog]`, `[policy] user_attributes`, `[telemetry] resource_attributes`, `[approvals.notify] headers`, `[leases.notify] headers`) and arrays of tables (`[[upstreams]]`, `[[agents]]`, `[[idps]]`, `[[root_grants]]`, `[[peps]]`, `[[actor_trust]]`) cannot be set; a variable that names one refuses to start. There is no encoding of a list in one variable that would not be ambiguous for some value, and entries of an array of tables have no stable name. An optional section that the file does not have (`[audit.sink]`, `[approvals.notify]`, `[leases.notify]`) is not created: put it in the file, and override its keys.
+- **Scalars only.** Lists (`allowed_algs`, `previous_key_paths`), tables of names (`[policy.catalog]`, `[policy] user_attributes`, `[telemetry] resource_attributes`, `[approvals.notify] headers`, `[leases.notify] headers`) and arrays of tables (`[[upstreams]]`, `[[audit.export]]`, `[[agents]]`, `[[idps]]`, `[[root_grants]]`, `[[peps]]`, `[[actor_trust]]`) cannot be set; a variable that names one refuses to start. There is no encoding of a list in one variable that would not be ambiguous for some value, and entries of an array of tables have no stable name. An optional section that the file does not have (`[audit.sink]`, `[approvals.notify]`, `[leases.notify]`) is not created: put it in the file, and override its keys.
 - **Strict.** A variable that starts with `ATTENUO__` and cannot be applied stops the server: it names no key, its value is empty or does not parse as the key's type, another variable sets the same key, or the key is one of the refused kinds above. Every such variable is listed in one error, by name; the value is never printed, since it may be a secret. A typo in the name of a security setting is an error, never a silently ignored variable.
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` is refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.

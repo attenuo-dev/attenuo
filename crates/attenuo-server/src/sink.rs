@@ -286,10 +286,10 @@ impl Backoff {
 
 /// A cheap source of jitter (splitmix64); not for anything secret.
 #[derive(Debug)]
-struct Jitter(u64);
+pub(crate) struct Jitter(u64);
 
 impl Jitter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let seed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             // The low 64 bits of the clock are the seed.
@@ -299,7 +299,7 @@ impl Jitter {
         Self(seed ^ u64::from(std::process::id()).rotate_left(32))
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
