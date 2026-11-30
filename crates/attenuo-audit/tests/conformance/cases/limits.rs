@@ -361,3 +361,100 @@ pub fn a_distinct_refund_keeps_a_value_a_later_call_used_sr62(f: &dyn Factory) {
         assert_eq!(charged(store.charge("e", &y(), t0()).unwrap()), vec![1]);
     }
 }
+
+/// What the console reads: the limits a hop was issued with, and its counters grouped, with
+/// no value hashes.
+pub fn hop_limits_and_counter_summaries_for_the_console(f: &dyn Factory) {
+    use attenuo_audit::{CounterSummary, HopLimit};
+    use attenuo_core::Limits;
+    for (name, store) in stores(f) {
+        let lease = LeaseId::new("root");
+        assert_eq!(store.hop_limits(&lease).unwrap(), None, "{name}");
+        assert!(store.budget_summary(&lease).unwrap().is_empty(), "{name}");
+        let hop = vec![HopLimit {
+            cap: 0,
+            server: "banking".into(),
+            tool: "send_money".into(),
+            limits: Limits::default()
+                .with_calls(3)
+                .with_distinct("recipient", 2),
+        }];
+        store.record_hop_limits(&lease, &hop).unwrap();
+        assert_eq!(store.hop_limits(&lease).unwrap(), Some(hop), "{name}");
+        charged(
+            store
+                .charge(
+                    "d1",
+                    &[
+                        charge(0, "root", LimitKind::Calls, 1, 3),
+                        per("root", "A", 5),
+                        distinct("root", "a.example", 2),
+                    ],
+                    t0(),
+                )
+                .unwrap(),
+        );
+        charged(
+            store
+                .charge("d2", &[per("root", "A", 5), per("root", "B", 5)], t0())
+                .unwrap(),
+        );
+        let row = |cap, kind: &str, arg: &str, used, values| CounterSummary {
+            cap,
+            kind: kind.into(),
+            arg: arg.into(),
+            used,
+            values,
+        };
+        assert_eq!(
+            store.budget_summary(&lease).unwrap(),
+            vec![
+                row(0, "calls", "", 1, 0),
+                row(1, "calls_per", "recipient", 2, 2),
+                row(2, "distinct", "url#host", 1, 0),
+            ],
+            "{name}"
+        );
+        assert!(store
+            .budget_summary(&LeaseId::new("other"))
+            .unwrap()
+            .is_empty());
+    }
+}
+
+/// `charge_sync_deferred` charges as `charge` does; it may leave the sync to the caller only
+/// on a store that names the file whose sync covers it (`sync_file`).
+pub fn a_deferred_sync_charges_as_charge_does(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        let calls = |d: &str| {
+            store.charge_sync_deferred(d, &[charge(0, "root", LimitKind::Sum, 40, 100)], t0())
+        };
+        let (out, deferred) = calls("d1").unwrap();
+        assert_eq!(charged(out), [40], "{name}");
+        assert!(
+            !deferred || store.sync_file().is_some(),
+            "{name}: a deferred sync needs a file whose sync covers it"
+        );
+        let (out, _) = calls("d2").unwrap();
+        assert_eq!(charged(out), [80], "{name}");
+        match calls("d3").unwrap().0 {
+            ChargeOutcome::Exhausted { index, used, .. } => {
+                assert_eq!((index, used), (0, 80), "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(
+            store
+                .budget_used(&[charge(0, "root", LimitKind::Sum, 0, 100)])
+                .unwrap(),
+            [80]
+        );
+        store.refund("d1", t0()).unwrap();
+        assert_eq!(
+            store
+                .budget_used(&[charge(0, "root", LimitKind::Sum, 0, 100)])
+                .unwrap(),
+            [40]
+        );
+    }
+}

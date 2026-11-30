@@ -569,3 +569,55 @@ pub fn holder_fields_are_kept(f: &dyn Factory) {
         }
     }
 }
+
+/// `approvals_for_call`: the approvals of one run for one call in one state, expired ones
+/// included, none of another call, run or state.
+pub fn approvals_for_call_reads_one_call_in_one_state(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        let store = store.as_ref();
+        leases(store);
+        let ids_of = |hash: &str, state| -> Vec<String> {
+            let mut v: Vec<String> = store
+                .approvals_for_call(&id("l1"), hash, state)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert!(ids_of("h1", ApprovalState::Pending).is_empty(), "{name}");
+        let (a, _) = store
+            .create_approval(&pending(1, "h1", Duration::seconds(120)))
+            .unwrap();
+        let (b, _) = store
+            .create_approval(&pending(2, "h2", Duration::seconds(1)))
+            .unwrap();
+        assert_eq!(
+            ids_of("h1", ApprovalState::Pending),
+            std::slice::from_ref(&a.id),
+            "{name}"
+        );
+        // Expired, still listed in its state.
+        assert_eq!(
+            ids_of("h2", ApprovalState::Pending),
+            std::slice::from_ref(&b.id),
+            "{name}"
+        );
+        assert!(ids_of("h1", ApprovalState::Granted).is_empty(), "{name}");
+        store
+            .decide_approval(&a.id, true, &user(), t0() + Duration::seconds(1))
+            .unwrap();
+        assert!(ids_of("h1", ApprovalState::Pending).is_empty(), "{name}");
+        assert_eq!(
+            ids_of("h1", ApprovalState::Granted),
+            std::slice::from_ref(&a.id),
+            "{name}"
+        );
+        assert!(store
+            .approvals_for_call(&id("l2"), "h1", ApprovalState::Granted)
+            .unwrap()
+            .is_empty());
+        assert!(ids_of("h3", ApprovalState::Granted).is_empty(), "{name}");
+    }
+}

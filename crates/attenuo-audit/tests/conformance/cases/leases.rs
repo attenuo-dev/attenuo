@@ -939,3 +939,55 @@ pub fn lease_prune_passes_are_bounded_and_resume(f: &dyn Factory) {
         assert_eq!(prune_leases_all(s, now, 7), 0, "{name}");
     }
 }
+
+/// `subjects` answers in one call what `subject` answers per lease: leases with no recorded
+/// subject (here `b`, standing for a lease from before subjects were kept, `legacy`, and an
+/// unknown id) are absent.
+pub fn subjects_in_one_call_agree_with_subject_per_lease(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        two_users(store.as_ref());
+        let all = [
+            "root", "a", "a1", "a2", "a2x", "b", "broot", "bchild", "legacy", "ghost",
+        ];
+        let leases: Vec<LeaseId> = all.iter().map(|l| id(l)).collect();
+        let refs: Vec<&LeaseId> = leases.iter().collect();
+        let got = store.subjects(&refs).unwrap();
+        for l in &leases {
+            assert_eq!(
+                got.get(l).cloned(),
+                store.subject(l).unwrap(),
+                "{name}: {}",
+                l.0
+            );
+        }
+        assert_eq!(got.len(), 7, "{name}");
+        assert!(store.subjects(&[]).unwrap().is_empty(), "{name}");
+    }
+}
+
+/// The walk's guard alone: a run whose top ended long ago but with a child revoked within the
+/// grace period is kept whole. Only the walk sees it: the delete phase rechecks a row for a
+/// lease that can be used again, and a revoked child cannot.
+pub fn a_child_ended_within_the_grace_keeps_its_run(f: &dyn Factory) {
+    for (name, s) in stores(f) {
+        let s = s.as_ref();
+        let exp = t0() + Duration::hours(1);
+        let now = exp + RETAIN + Duration::seconds(1);
+        s.register(&id("t"), None, exp).unwrap();
+        s.register(&id("t-c"), Some(&id("t")), exp).unwrap();
+        s.register(&id("t-d"), Some(&id("t")), exp).unwrap();
+        // Revoked a day before `now`, long after it expired.
+        s.revoke(&id("t-c"), "late", now - Duration::days(1))
+            .unwrap();
+        assert_eq!(prune_leases_all(s, now, 10), 0, "{name}");
+        assert_eq!(
+            known(s, &["t", "t-c", "t-d"]).len(),
+            3,
+            "{name}: kept whole"
+        );
+        // Once the grace has passed for it too, the run goes.
+        let later = now - Duration::days(1) + RETAIN + Duration::seconds(1);
+        assert_eq!(prune_leases_all(s, later, 10), 3, "{name}");
+        assert!(known(s, &["t", "t-c", "t-d"]).is_empty(), "{name}");
+    }
+}

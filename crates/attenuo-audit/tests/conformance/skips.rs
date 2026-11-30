@@ -7,7 +7,7 @@
 //! [`NARROWED`]: the cases a backend runs in a narrower form than the plan names, and what it
 //! leaves out.
 
-use crate::factory::{Cap, Factory, Memory, Sqlite};
+use crate::factory::{Cap, Factory, Memory, Sqlite, SqliteMemory};
 use crate::CASES;
 
 /// A case a backend skips.
@@ -29,6 +29,13 @@ const NO_SECOND_HANDLE: &str = "the memory stores live in one value: there is no
                                 handle on the same database";
 const NO_PENDING_RECORDS: &str = "pending records exist only on Postgres (ADR-0037 section 5), \
                                   from PR 6; no backend has them yet";
+
+const NO_LEASE_TREE: &str = "MemoryLeaseStore implements no LeaseTree (the console's tree \
+                             reads are the server's, on its SQLite store)";
+const NO_NODE_MARKER: &str = "MemoryLeaseStore implements no NodeMarker (the DPoP restart \
+                              fence reads a marker only a database outlives the process with)";
+const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
+                                          connection: no second handle reaches it";
 
 /// Every case a backend skips, with the reason.
 pub const SKIPS: &[Skip] = &[
@@ -104,7 +111,57 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "audit_filtered_and_indexed_reads",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_issuance_records",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_checkpoints_keys_and_rotation",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_retained_verify_and_anchor_shipping",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_export_cursor_register",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_export_cursor_commit_moves_forward_only",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_export_cursor_prune_hold_and_drops",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_export_cursor_an_inactive_sink_finds_its_gap",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_export_cursor_a_second_handle_sees_it",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "checkpoint_conflict_same_seq_returns_the_stored_row",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "checkpoint_conflict_across_handles_is_one_row",
         reason: NO_SIGNED_LOG,
     },
     Skip {
@@ -114,11 +171,61 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "leases_tree_rows_parents_and_subtrees",
+        reason: NO_LEASE_TREE,
+    },
+    Skip {
+        backend: "memory",
+        case: "node_marker_never_goes_back",
+        reason: NO_NODE_MARKER,
+    },
+    Skip {
+        backend: "memory",
+        case: "node_marker_a_second_handle_sees_it",
+        reason: NO_NODE_MARKER,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
     Skip {
         backend: "sqlite",
+        case: "pending_records_drained_and_refused_at_the_bound",
+        reason: NO_PENDING_RECORDS,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "leases_a_second_handle_sees_registrations_and_revocations",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "write_once_across_handles",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "two_handles_one_after_the_other",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "audit_export_cursor_a_second_handle_sees_it",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "checkpoint_conflict_across_handles_is_one_row",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "node_marker_a_second_handle_sees_it",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -132,14 +239,24 @@ pub struct Narrowed {
 }
 
 /// Every case a backend runs in a narrower form, and what it leaves out.
-pub const NARROWED: &[Narrowed] = &[Narrowed {
-    backend: "memory",
-    cases: "two_handles_* (but two_handles_one_after_the_other), \
-            register_race_concurrent_ends_revoked_or_refused, \
-            audit_gap_free_under_concurrent_appends",
-    how: "with no second handle, both threads share the one store, so these check the \
-          store's own locking, not two handles on one database",
-}];
+pub const NARROWED: &[Narrowed] = &[
+    Narrowed {
+        backend: "memory",
+        cases: "two_handles_* (but two_handles_one_after_the_other), \
+                register_race_concurrent_ends_revoked_or_refused, \
+                audit_gap_free_under_concurrent_appends",
+        how: "with no second handle, both threads share the one store, so these check the \
+              store's own locking, not two handles on one database",
+    },
+    Narrowed {
+        backend: "sqlite-memory",
+        cases: "two_handles_* (but two_handles_one_after_the_other), \
+                register_race_concurrent_ends_revoked_or_refused, \
+                audit_gap_free_under_concurrent_appends",
+        how: "with no second handle, both threads share the one connection, so these check \
+              the store's own locking, not two handles on one database",
+    },
+];
 
 /// Why `backend` skips `case`, if it does.
 pub fn reason(backend: &str, case: &str) -> Option<&'static str> {
@@ -149,11 +266,30 @@ pub fn reason(backend: &str, case: &str) -> Option<&'static str> {
         .map(|s| s.reason)
 }
 
+/// How many cases each backend skips. A change to the skip list changes these numbers, so it
+/// shows in review, not only in the output of a run with `--nocapture`.
+#[test]
+fn skip_counts_per_backend() {
+    let count = |b: &str| SKIPS.iter().filter(|s| s.backend == b).count();
+    let counts = [
+        ("memory", count("memory")),
+        ("sqlite", count("sqlite")),
+        ("sqlite-memory", count("sqlite-memory")),
+    ];
+    assert_eq!(
+        counts,
+        [("memory", 30), ("sqlite", 1), ("sqlite-memory", 7)],
+        "cases run: {} per backend",
+        CASES.len()
+    );
+    assert_eq!(SKIPS.len(), 38);
+}
+
 /// The list is exact for every backend here: a case is listed for a backend exactly when the
 /// backend lacks a capability the case needs, and every entry names a case of the suite.
 #[test]
 fn the_skip_list_is_exact() {
-    let backends: [&dyn Factory; 2] = [&Memory, &Sqlite];
+    let backends: [&dyn Factory; 3] = [&Memory, &Sqlite, &SqliteMemory];
     for f in backends {
         for case in CASES {
             let lacks = case.needs.iter().any(|c| !f.has(*c));
@@ -180,13 +316,7 @@ fn the_skip_list_is_exact() {
         );
     }
     // Every capability is used by some case, so a backend that lacks it is tested for it.
-    for cap in [
-        Cap::SecondHandle,
-        Cap::Outbox,
-        Cap::SignedLog,
-        Cap::RawEdit,
-        Cap::PendingRecords,
-    ] {
+    for cap in Cap::ALL {
         assert!(
             CASES.iter().any(|c| c.needs.contains(&cap)),
             "no case needs {cap:?}"

@@ -5,8 +5,9 @@
 //! with `open()`, and a second handle on the same database with `open_second()` where it
 //! needs one, and asserts what every backend must do, the refusals and their exact error
 //! variants included. The cases are listed once, in [`with_cases!`], and run here on the memory
-//! stores and on SQLite (a file, so that a second handle opens the same file). The Postgres
-//! backend runs the same list at run time (`postgres.rs`) once it exists.
+//! stores, on SQLite on a file (so that a second handle opens the same file) and on SQLite in
+//! memory (the server's `:memory:`). The Postgres backend runs the same list at run time
+//! (`postgres.rs`) once it exists.
 //!
 //! - A case names the capabilities it needs ([`Cap`]). A backend without one of them skips the
 //!   case only when `skips.rs` lists that case for that backend with the reason; a case
@@ -14,6 +15,9 @@
 //!   silently and nothing is `#[ignore]`d.
 //! - Where the memory and SQLite stores answer differently, the case avoids the input and
 //!   `differences.rs` asserts each backend's answer by name, so that neither changes unnoticed.
+//! - Every method of the store traits is called by a case, or listed with the reason it is
+//!   not yet (`coverage.rs`), so a method a second backend must implement cannot go untested
+//!   unnoticed.
 //! - The concurrent cases start their threads on a barrier and assert what must hold whatever
 //!   the interleaving; the cross-handle cases fix the order by running one step after the
 //!   other. Nothing waits on a sleep or a wall-clock threshold.
@@ -27,6 +31,7 @@
 mod common;
 
 mod cases;
+mod coverage;
 mod differences;
 mod factory;
 mod harness;
@@ -94,6 +99,8 @@ macro_rules! with_cases {
             leases_chain_and_session_previews_equal_their_revocations => cases::selectors::chain_and_session_previews_equal_their_revocations, [];
             leases_a_wide_run_being_deleted_cannot_be_revived => cases::leases::a_wide_run_being_deleted_cannot_be_revived, [];
             leases_a_second_handle_sees_registrations_and_revocations => cases::selectors::a_second_handle_sees_registrations_and_revocations, [SecondHandle];
+            leases_subjects_in_one_call => cases::leases::subjects_in_one_call_agree_with_subject_per_lease, [];
+            leases_tree_rows_parents_and_subtrees => cases::tree::rows_parents_and_subtrees, [LeaseTree];
             // Item 2. A register racing a revoke of its parent or grandparent.
             register_race_either_order_ends_revoked_or_refused => cases::race::either_order_ends_revoked_or_refused, [];
             register_race_concurrent_ends_revoked_or_refused => cases::race::concurrent_ends_revoked_or_refused, [];
@@ -112,6 +119,7 @@ macro_rules! with_cases {
             run_state_spans_of_an_unknown_run_are_refused => cases::spans::unknown_run_is_refused, [];
             run_state_spans_evict_the_oldest_past_the_cap => cases::spans::run_is_capped_and_oldest_results_go_first, [];
             run_state_revoking_the_run_ends_its_index => cases::spans::revoking_the_run_ends_its_index_and_a_child_does_not, [];
+            run_state_span_counts_match_their_index => cases::spans::span_counts_match_their_index, [];
             // Item 5. Approvals.
             approvals_granted_then_consumed_once => cases::approvals::approval_is_granted_then_consumed_once, [];
             approvals_declined_cannot_be_used_or_granted => cases::approvals::declined_approval_cannot_be_used_or_granted, [];
@@ -123,6 +131,7 @@ macro_rules! with_cases {
             approvals_per_run_pending_cap => cases::approvals::a_run_has_at_most_max_pending_approvals_sr92, [];
             approvals_pending_oldest_first_and_bounded => cases::approvals::pending_approvals_are_oldest_first_and_bounded, [];
             approvals_holder_fields_are_kept => cases::approvals::holder_fields_are_kept, [];
+            approvals_for_call_reads_one_call_in_one_state => cases::approvals::approvals_for_call_reads_one_call_in_one_state, [];
             // Item 6. Run limits and windows.
             limits_all_or_none_over_hops => cases::limits::call_is_charged_to_every_ancestor_hop_all_or_nothing, [];
             limits_calls_per => cases::limits::calls_per_counts_each_value_separately_and_a_call_cannot_double_count, [];
@@ -131,6 +140,8 @@ macro_rules! with_cases {
             limits_distinct_refund_keeps_shared_values => cases::limits::a_distinct_refund_keeps_a_value_a_later_call_used_sr62, [];
             limits_windows_refund_once => cases::windows::a_refund_returns_window_charges_once_to_their_window, [];
             limits_windows_outlive_a_revocation => cases::windows::revoking_a_run_does_not_reset_the_window, [];
+            limits_console_hop_limits_and_summaries => cases::limits::hop_limits_and_counter_summaries_for_the_console, [];
+            limits_a_deferred_sync_charges_as_charge_does => cases::limits::a_deferred_sync_charges_as_charge_does, [];
             // Item 7. Replay markers.
             replay_first_use_then_refused_until_expiry => cases::replay::first_use_then_refused_until_expiry, [];
             replay_duplicates_and_all_or_none => cases::replay::duplicates_and_all_or_none, [];
@@ -152,8 +163,18 @@ macro_rules! with_cases {
             audit_prune_and_anchors => cases::signed_log::prune_and_anchors, [SignedLog];
             audit_reads_clamp_to_the_anchor => cases::signed_log::reads_clamp_to_the_anchor, [SignedLog];
             audit_export_never_passes_the_head => cases::signed_log::export_never_passes_the_head, [SignedLog];
+            audit_filtered_and_indexed_reads => cases::audit_reads::filtered_and_indexed_reads, [SignedLog];
+            audit_issuance_records => cases::audit_reads::issuance_records_name_each_leases_record, [SignedLog];
+            audit_checkpoints_keys_and_rotation => cases::audit_reads::checkpoints_keys_and_rotation, [SignedLog];
+            audit_retained_verify_and_anchor_shipping => cases::audit_reads::retained_verify_and_anchor_shipping, [SignedLog];
+            audit_export_cursor_register => cases::export::register_places_new_rows_and_deactivates_the_rest, [SignedLog];
+            audit_export_cursor_commit_moves_forward_only => cases::export::commit_moves_the_cursor_forward_only, [SignedLog];
+            audit_export_cursor_prune_hold_and_drops => cases::export::prune_hold_and_drops, [SignedLog];
+            audit_export_cursor_an_inactive_sink_finds_its_gap => cases::export::an_inactive_sink_finds_its_gap, [SignedLog];
+            audit_export_cursor_a_second_handle_sees_it => cases::export::a_second_handle_sees_the_cursors, [SignedLog, SecondHandle];
             // Item 10. Checkpoint insert conflict.
             checkpoint_conflict_same_seq_returns_the_stored_row => cases::signed_log::a_second_checkpoint_at_a_seq_is_the_stored_one, [SignedLog, RawEdit];
+            checkpoint_conflict_across_handles_is_one_row => cases::signed_log::a_checkpoint_at_a_seq_is_one_row_across_handles, [SignedLog, SecondHandle];
             // Item 11. A batch at a boundary the signer cannot sign.
             boundary_batch_only_slack_records_get_through => cases::signed_log::a_batch_at_an_unsignable_boundary, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
@@ -172,6 +193,11 @@ macro_rules! with_cases {
             retention_run_state_of_a_registered_run_is_kept => cases::run_state::state_of_a_run_still_in_the_registry_is_kept_whatever_its_age, [];
             retention_run_state_passes_are_bounded => cases::run_state::run_state_passes_are_bounded_and_resume, [];
             retention_user_windows_by_their_end => cases::windows::windows_are_pruned_by_their_end_never_while_open, [];
+            retention_a_child_ended_within_the_grace_keeps_its_run => cases::leases::a_child_ended_within_the_grace_keeps_its_run, [];
+            // The DPoP restart fence's node marker (beside the plan's items: a trait method of
+            // every server store).
+            node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];
+            node_marker_a_second_handle_sees_it => cases::node_marker::a_second_handle_sees_it, [NodeMarker, SecondHandle];
         }
     };
 }
@@ -206,4 +232,50 @@ macro_rules! case_table {
 
 with_cases!(backend_tests memory, factory::Memory);
 with_cases!(backend_tests sqlite, factory::Sqlite);
+with_cases!(backend_tests sqlite_memory, factory::SqliteMemory);
 with_cases!(case_table);
+
+/// `run` runs the case it is given: a case that fails fails through `run`, on every backend
+/// here, and a listed skip does not run its body. Without this, a `run` that ran nothing would
+/// pass every case.
+#[test]
+fn run_executes_the_case() {
+    fn canary(_: &dyn Factory) {
+        panic!("canary ran");
+    }
+    let factories: [&dyn Factory; 3] = [&factory::Memory, &factory::Sqlite, &factory::SqliteMemory];
+    for f in factories {
+        let case = Case {
+            name: "canary",
+            needs: &[],
+            run: canary,
+        };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(f, &case)));
+        let msg = out.expect_err("the canary must run and fail");
+        assert_eq!(
+            msg.downcast_ref::<&str>(),
+            Some(&"canary ran"),
+            "{}",
+            f.name()
+        );
+    }
+    // A case listed as skipped on memory, given the canary's body: it is not run.
+    let listed = Case {
+        name: "pending_records_drained_and_refused_at_the_bound",
+        needs: &[Cap::PendingRecords],
+        run: canary,
+    };
+    run(&factory::Memory, &listed);
+    // The same needs, unlisted: refused, not skipped quietly.
+    let unlisted = Case {
+        name: "canary",
+        needs: &[Cap::PendingRecords],
+        run: canary,
+    };
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&factory::Memory, &unlisted)
+    }));
+    let msg = out.expect_err("an unlisted skip must fail");
+    let msg = msg.downcast_ref::<String>().expect("a formatted message");
+    assert!(msg.contains("skips.rs does not list it"), "{msg}");
+}

@@ -159,3 +159,22 @@ pub fn revoking_the_run_ends_its_index_and_a_child_does_not(f: &dyn Factory) {
         );
     }
 }
+
+/// What the stores write keeps the run's span count equal to its index: no mismatch after
+/// adds, evictions past the cap and a revocation.
+pub fn span_counts_match_their_index(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+        let r1 = run(store.as_ref(), "run-1");
+        let r2 = run(store.as_ref(), "run-2");
+        let many: Vec<Fingerprint> = (0..MAX_SPANS_PER_RUN + 5)
+            .map(|i| fp(&format!("v{i}")))
+            .collect();
+        store.add_spans(&r1, 1, &many[..10]).unwrap();
+        store.add_spans(&r1, 2, &many[10..]).unwrap();
+        store.add_spans(&r2, 3, &[fp("x")]).unwrap();
+        assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+        store.revoke(&r1, "done", t0()).unwrap();
+        assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+    }
+}

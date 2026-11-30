@@ -478,32 +478,6 @@ fn an_unreadable_lease_resources_row_is_a_store_fault() {
     }
 }
 
-/// `subjects` answers in one call what `subject` answers per lease: leases with no recorded
-/// subject (here `b`, standing for a lease from before subjects were kept, `legacy`, and an
-/// unknown id) are absent.
-#[test]
-fn subjects_in_one_call_agree_with_subject_per_lease() {
-    for (name, store) in stores() {
-        two_users(store.as_ref());
-        let all = [
-            "root", "a", "a1", "a2", "a2x", "b", "broot", "bchild", "legacy", "ghost",
-        ];
-        let leases: Vec<LeaseId> = all.iter().map(|l| id(l)).collect();
-        let refs: Vec<&LeaseId> = leases.iter().collect();
-        let got = store.subjects(&refs).unwrap();
-        for l in &leases {
-            assert_eq!(
-                got.get(l).cloned(),
-                store.subject(l).unwrap(),
-                "{name}: {}",
-                l.0
-            );
-        }
-        assert_eq!(got.len(), 7, "{name}");
-        assert!(store.subjects(&[]).unwrap().is_empty(), "{name}");
-    }
-}
-
 /// More leases than one `IN (...)` query takes are answered in chunks.
 #[test]
 fn subjects_of_a_long_list_are_read_in_chunks() {
@@ -611,6 +585,13 @@ fn revoke_by_chain_after_a_partial_revocation() {
         })
         .unwrap();
     assert!(store.is_active(&id("late"), t0()).unwrap());
+    // A register under it is refused all the same: the walk goes past an unrevoked parent to
+    // the revoked lease above it.
+    let r = store.register(&id("later"), Some(&id("late")), t0() + Duration::hours(1));
+    assert!(
+        matches!(&r, Err(AuditError::LeaseRevoked(l)) if l == "b"),
+        "{r:?}"
+    );
     let out = store.revoke_selected(&chain("root"), "late", t0()).unwrap();
     assert_eq!(ids_of(&out.revoked), ["late"]);
 }

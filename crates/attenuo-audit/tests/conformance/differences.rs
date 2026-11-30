@@ -135,6 +135,9 @@ fn expired_replay_markers_are_deleted_at_different_times() {
 /// (`leases_a_wide_run_being_deleted_cannot_be_revived`). One server process has one handle,
 /// so this is reached only with two processes on one file; Postgres, with many processes on
 /// one database, must keep the sweep state in the database (PR 5).
+///
+/// The first handle's sweep is then stopped by its delete-phase recheck, which this test
+/// pins on its own: the walk ended before the renewal.
 #[test]
 fn known_gap_sqlite_lease_prune_state_is_per_handle() {
     let exp = t0() + Duration::hours(1);
@@ -154,4 +157,31 @@ fn known_gap_sqlite_lease_prune_state_is_per_handle() {
         .renew(&LeaseId::new("w"), now + Duration::hours(1), now)
         .unwrap();
     assert!(second.leases.is_active(&LeaseId::new("w"), now).unwrap());
+    // What the first handle does next: its sweep goes on deleting the run from the bottom,
+    // rereads each row before it deletes it, finds the renewed root live and stops there.
+    // The root stays, live, with whatever of its run was not deleted yet, and no lease is
+    // left without its parent (the delete phase's own guard; the walk had ended before the
+    // renewal, so its guard cannot see it).
+    for _ in 0..1000 {
+        if first.prune_leases(now, RETAIN, 7).unwrap().wrapped {
+            break;
+        }
+    }
+    assert!(first.is_active(&LeaseId::new("w"), now).unwrap());
+    let all: Vec<String> = std::iter::once("w".to_string())
+        .chain((0..10).flat_map(|c| {
+            std::iter::once(format!("w-c{c}")).chain((0..10).map(move |g| format!("w-c{c}-g{g}")))
+        }))
+        .collect();
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let left = known(first, &refs);
+    assert!(left.contains(&"w".to_string()));
+    for lease in &left {
+        if let Some((parent, _)) = lease.rsplit_once('-') {
+            assert!(
+                left.iter().any(|l| l == parent),
+                "{lease} left without {parent}"
+            );
+        }
+    }
 }

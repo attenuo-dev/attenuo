@@ -297,67 +297,6 @@ fn concurrent_new_values_cannot_overspend_distinct() {
     }
 }
 
-/// What the console reads: the limits a hop was issued with, and its counters grouped, with
-/// no value hashes.
-#[test]
-fn hop_limits_and_counter_summaries_for_the_console() {
-    use attenuo_audit::{CounterSummary, HopLimit};
-    use attenuo_core::Limits;
-    for (name, store) in stores() {
-        let lease = LeaseId::new("root");
-        assert_eq!(store.hop_limits(&lease).unwrap(), None, "{name}");
-        assert!(store.budget_summary(&lease).unwrap().is_empty(), "{name}");
-        let hop = vec![HopLimit {
-            cap: 0,
-            server: "banking".into(),
-            tool: "send_money".into(),
-            limits: Limits::default()
-                .with_calls(3)
-                .with_distinct("recipient", 2),
-        }];
-        store.record_hop_limits(&lease, &hop).unwrap();
-        assert_eq!(store.hop_limits(&lease).unwrap(), Some(hop), "{name}");
-        charged(
-            store
-                .charge(
-                    "d1",
-                    &[
-                        charge(0, "root", LimitKind::Calls, 1, 3),
-                        per("root", "A", 5),
-                        distinct("root", "a.example", 2),
-                    ],
-                    t0(),
-                )
-                .unwrap(),
-        );
-        charged(
-            store
-                .charge("d2", &[per("root", "A", 5), per("root", "B", 5)], t0())
-                .unwrap(),
-        );
-        let row = |cap, kind: &str, arg: &str, used, values| CounterSummary {
-            cap,
-            kind: kind.into(),
-            arg: arg.into(),
-            used,
-            values,
-        };
-        assert_eq!(
-            store.budget_summary(&lease).unwrap(),
-            vec![
-                row(0, "calls", "", 1, 0),
-                row(1, "calls_per", "recipient", 2, 2),
-                row(2, "distinct", "url#host", 1, 0),
-            ],
-            "{name}"
-        );
-        assert!(store
-            .budget_summary(&LeaseId::new("other"))
-            .unwrap()
-            .is_empty());
-    }
-}
-
 fn usage_amount(amount: u64) -> Charge {
     Charge {
         hop: 0,

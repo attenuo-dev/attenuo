@@ -71,9 +71,14 @@ pub fn switched_issuer() -> (Arc<Switch>, Issuer) {
 
 /// The keys that verify what `issuer` signed, as the server's JWKS lists them.
 pub fn keys(issuer: &Issuer) -> CheckpointKeys {
-    let keys: Vec<Value> = issuer
-        .trusted_public_keys()
-        .into_iter()
+    keys_of(&[issuer])
+}
+
+/// The keys that verify what any of `issuers` signed, in one JWKS.
+pub fn keys_of(issuers: &[&Issuer]) -> CheckpointKeys {
+    let keys: Vec<Value> = issuers
+        .iter()
+        .flat_map(|i| i.trusted_public_keys())
         .map(|(kid, pem)| {
             let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
             let der = STANDARD.decode(b64).unwrap();

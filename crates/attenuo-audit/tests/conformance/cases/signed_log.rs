@@ -24,7 +24,7 @@ use crate::factory::{Db, Edit, Factory, Options};
 use crate::support::{keys, policies_reload, prune_record, revocation, switched_issuer, Switch};
 
 /// A fresh database whose log signs a checkpoint every `every` entries with a switchable key.
-fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
+pub(crate) fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
     let (switch, issuer) = switched_issuer();
     let db = f.open_with(Options {
         checkpoints: Some((issuer.detached_signer(), every)),
@@ -32,17 +32,17 @@ fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
     (switch, issuer, db)
 }
 
-fn fill(log: &dyn AuditSink, from: usize, to: usize) {
+pub(crate) fn fill(log: &dyn AuditSink, from: usize, to: usize) {
     for i in from..to {
         log.append(record(i)).unwrap();
     }
 }
 
-fn head(log: &dyn AuditStore) -> u64 {
+pub(crate) fn head(log: &dyn AuditStore) -> u64 {
     log.head().unwrap().map_or(0, |e| e.seq)
 }
 
-fn checkpoint_seqs(log: &dyn AuditStore) -> Vec<u64> {
+pub(crate) fn checkpoint_seqs(log: &dyn AuditStore) -> Vec<u64> {
     log.checkpoints_between(0, u64::MAX)
         .unwrap()
         .iter()
@@ -55,11 +55,11 @@ fn is_signer_error<T: std::fmt::Debug>(r: &Result<T, AuditError>) -> bool {
 }
 
 /// Long after every record: nothing is too recent.
-fn now() -> OffsetDateTime {
+pub(crate) fn now() -> OffsetDateTime {
     t0() + Duration::days(200)
 }
 
-fn limits() -> PruneLimits {
+pub(crate) fn limits() -> PruneLimits {
     PruneLimits {
         min_age: Duration::days(90),
         sink: None,
@@ -67,7 +67,7 @@ fn limits() -> PruneLimits {
     }
 }
 
-fn guard(r: Result<PruneOutcome, AuditError>) -> PruneGuard {
+pub(crate) fn guard(r: Result<PruneOutcome, AuditError>) -> PruneGuard {
     match r {
         Err(AuditError::PruneRefused { guard, .. }) => guard,
         other => panic!("expected a refused prune, got {other:?}"),
@@ -75,7 +75,7 @@ fn guard(r: Result<PruneOutcome, AuditError>) -> PruneGuard {
 }
 
 /// A prune of `log` through `through`, describing its archive as `from..=through`.
-fn prune(
+pub(crate) fn prune(
     log: &dyn AuditStore,
     through: u64,
     digest: &str,
@@ -85,14 +85,14 @@ fn prune(
     log.prune_through_expecting(through, Some(digest.into()), expect, limits, &prune_record)
 }
 
-fn expect_of(log: &dyn AuditStore, from: u64, through: u64) -> PruneExpect {
+pub(crate) fn expect_of(log: &dyn AuditStore, from: u64, through: u64) -> PruneExpect {
     PruneExpect {
         from: Some(from),
         through_hash: Some(log.entry_at(through).unwrap().unwrap().entry_hash),
     }
 }
 
-const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+pub(crate) const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 pub fn verify_detects_edited_deleted_and_reordered_rows(f: &dyn Factory) {
     let db = f.open();
@@ -447,4 +447,38 @@ pub fn a_second_checkpoint_at_a_seq_is_the_stored_one(f: &dyn Factory) {
     );
     assert_eq!(checkpoint_seqs(log), [3]);
     assert!(!log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}
+
+/// Plan item 10 across handles: two handles on one database ask for the checkpoint at the
+/// same head, one after the other and then at once. Each gets the one stored row, and one
+/// row is stored.
+pub fn a_checkpoint_at_a_seq_is_one_row_across_handles(f: &dyn Factory) {
+    let name = f.name();
+    let (_, issuer, db) = signed(f, 100);
+    let second = f.open_second(&db);
+    let (a, b) = (db.audit(), second.audit());
+    fill(a, 0, 3);
+    let first = a.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
+    assert_eq!(first.seq, 3, "{name}");
+    let again = b.checkpoint_signed(t0() + Duration::hours(2)).unwrap();
+    assert_eq!(again, first, "{name}: the stored row, not a new signature");
+    // At once, at a new head.
+    fill(b, 3, 5);
+    let barrier = Barrier::new(2);
+    let (x, y) = std::thread::scope(|s| {
+        let x = s.spawn(|| {
+            barrier.wait();
+            a.checkpoint_signed(t0() + Duration::hours(3)).unwrap()
+        });
+        let y = s.spawn(|| {
+            barrier.wait();
+            b.checkpoint_signed(t0() + Duration::hours(4)).unwrap()
+        });
+        (x.join().unwrap(), y.join().unwrap())
+    });
+    assert_eq!(x.seq, 5, "{name}");
+    assert_eq!(x, y, "{name}: both handles answer with the one row");
+    assert_eq!(checkpoint_seqs(a), [3, 5], "{name}");
+    assert_eq!(checkpoint_seqs(b), [3, 5], "{name}");
+    assert!(b.verify_chain_signed(&keys(&issuer)).unwrap().ok, "{name}");
 }

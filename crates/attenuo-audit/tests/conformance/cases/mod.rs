@@ -2,9 +2,12 @@
 
 pub mod approvals;
 pub mod audit_chain;
+pub mod audit_reads;
+pub mod export;
 pub mod labels;
 pub mod leases;
 pub mod limits;
+pub mod node_marker;
 pub mod outbox;
 pub mod pending_records;
 pub mod race;
@@ -13,5 +16,6 @@ pub mod run_state;
 pub mod selectors;
 pub mod signed_log;
 pub mod spans;
+pub mod tree;
 pub mod two_handles;
 pub mod windows;
