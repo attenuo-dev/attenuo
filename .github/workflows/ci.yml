@@ -132,6 +132,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The Postgres store is behind a feature that is off by default: lint it too.
+      - run: cargo clippy -p attenuo-audit --features postgres --all-targets --locked -- -D warnings
 
   # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
@@ -159,11 +161,9 @@ jobs:
       - run: cargo test --workspace --locked
 
   # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
-  # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach into a failure,
-  # not a skip, so this job cannot pass with the Postgres cases quietly not run. Until the
-  # Postgres backend exists (PR 5 of docs/design/postgres-ha-plan.md) the build has none: the
-  # suite runs its memory and SQLite cases and prints that no Postgres case ran. PR 5 builds the
-  # backend's factory in the suite's postgres.rs and adds its feature to the command here.
+  # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
+  # without the `postgres` feature, into a failure, not a skip, so this job cannot pass with the
+  # Postgres cases quietly not run. With the feature the crate's own Postgres tests run too.
   test-postgres:
     name: test-postgres
     needs: changes
@@ -198,8 +198,9 @@ jobs:
         with:
           shared-key: debug
           save-if: false
-      - run: cargo test -p attenuo-audit --test conformance --locked --no-run
-      - run: cargo test -p attenuo-audit --test conformance --locked -- --nocapture
+      - run: cargo test -p attenuo-audit --features postgres --locked --no-run
+      - run: cargo test -p attenuo-audit --features postgres --test conformance --locked -- --nocapture
+      - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or
@@ -581,6 +582,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: needs.changes.outputs.rust == 'true'
         run: cargo doc --workspace --no-deps --locked
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo doc -p attenuo-audit --features postgres --no-deps --locked
 
   # The one check to mark as required once branch protection is on. A job skipped on purpose
   # (docs-only pull request, fuzz on a pull request) counts as passed; a failed or cancelled one

@@ -1,16 +1,15 @@
-//! The Postgres backend of the suite: every case of [`CASES`] on a Postgres database, once the
-//! backend exists (PR 5 of the ADR-0037 plan).
+//! The Postgres backend of the suite: every case of [`CASES`] on a Postgres database (PR 5 of
+//! the ADR-0037 plan).
 //!
-//! Today this build has no Postgres backend, so [`availability`] answers
-//! [`Availability::NotBuilt`] and [`postgres_backend`] runs no case and says so. PR 5 only has
-//! to make [`availability`] build its factory (behind the crate's `postgres` feature) from
-//! [`URL_ENV`]: answer [`Availability::Ready`] with it, or [`Availability::Unreachable`] when
-//! it cannot connect. Every case then runs on it, with its skips taken from `skips.rs` like
-//! any backend's.
+//! With the crate's `postgres` feature, [`availability`] builds the factory
+//! ([`Postgres`](crate::factory::Postgres)) from [`URL_ENV`], with the password from
+//! `PGPASSWORD` when it is set: [`Availability::Ready`], or [`Availability::Unreachable`] when
+//! it cannot connect. Every case then runs on it, with its skips taken from `skips.rs` like any
+//! backend's. Without the feature it answers [`Availability::NotBuilt`].
 //!
 //! `ATTENUO_REQUIRE_POSTGRES=1` (the `test-postgres` CI job, `just test-postgres`) makes an
-//! unreachable database a failure instead of a skip with a hint, so that CI cannot pass
-//! with the Postgres cases quietly not run.
+//! unreachable database, or a build without the backend, a failure instead of a skip with a
+//! hint, so that CI cannot pass with the Postgres cases quietly not run.
 
 use std::ffi::OsStr;
 
@@ -33,9 +32,35 @@ pub enum Availability {
     Ready(Box<dyn Factory>),
 }
 
-/// Whether the Postgres cases can run here. PR 5 builds the factory here.
+/// Whether the Postgres cases can run here.
 pub fn availability() -> Availability {
-    Availability::NotBuilt
+    #[cfg(feature = "postgres")]
+    {
+        match std::env::var(URL_ENV) {
+            Err(_) => Availability::Unreachable(format!("{URL_ENV} is not set")),
+            Ok(url) => match crate::factory::Postgres::connect(&url) {
+                Ok(f) => Availability::Ready(Box::new(f)),
+                Err(e) => Availability::Unreachable(e),
+            },
+        }
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        Availability::NotBuilt
+    }
+}
+
+/// The Postgres factory for a test outside the case list (`differences.rs`), or `None` after
+/// printing why it does not run, as [`postgres_backend`] decides.
+pub fn factory_or_skip(test: &str) -> Option<Box<dyn Factory>> {
+    match decide(availability(), required()) {
+        Plan::Run(f) => Some(f),
+        Plan::Skip(why) => {
+            eprintln!("{test}: {why}");
+            None
+        }
+        Plan::Fail(e) => panic!("{e}"),
+    }
 }
 
 /// What [`postgres_backend`] does.
@@ -52,21 +77,18 @@ pub enum Plan {
 fn decide(availability: Availability, required: bool) -> Plan {
     match availability {
         Availability::Ready(f) => Plan::Run(f),
-        // TRAP for PR 5: today no build has a Postgres backend, so a required run with none
-        // built can only skip. Once the backend exists, `NotBuilt` means a build without its
-        // feature, and a required run must then fail (`Plan::Fail`), or the `test-postgres`
-        // job passes with no Postgres case run if its command loses the feature.
-        // `not_built_plus_required_must_fail_once_a_factory_exists` pins today's answer and
-        // must be flipped with it.
-        Availability::NotBuilt => Plan::Skip(format!(
-            "conformance: 0 Postgres cases run: this build has no Postgres backend (it comes in \
-             PR 5 of the ADR-0037 plan){}",
-            if required {
-                format!("; {REQUIRE_ENV}=1 has no backend to require yet")
-            } else {
-                String::new()
-            }
+        // A build without the crate's `postgres` feature: a required run fails, or the
+        // `test-postgres` job would pass with no Postgres case run if its command lost the
+        // feature.
+        Availability::NotBuilt if required => Plan::Fail(format!(
+            "{REQUIRE_ENV}=1 but this build has no Postgres backend: build the tests with \
+             `--features postgres`"
         )),
+        Availability::NotBuilt => Plan::Skip(
+            "conformance: 0 Postgres cases run: this build has no Postgres backend (build the \
+             tests with `--features postgres`)"
+                .into(),
+        ),
         Availability::Unreachable(why) if required => Plan::Fail(format!(
             "{REQUIRE_ENV}=1 but the Postgres database cannot be reached ({why}); set \
              {URL_ENV} to a database the tests may use"
@@ -124,7 +146,7 @@ fn postgres_backend() {
 }
 
 /// The rule [`postgres_backend`] applies: required and unreachable fails, not required and
-/// unreachable skips, no backend in the build runs nothing either way.
+/// unreachable skips; a build without the backend skips unless required.
 #[test]
 fn an_unreachable_database_fails_only_when_required() {
     let unreachable = || Availability::Unreachable("connection refused".into());
@@ -144,19 +166,16 @@ fn an_unreachable_database_fails_only_when_required() {
     assert!(matches!(ready, Plan::Run(f) if f.name() == "memory"));
 }
 
-/// Today's answer for a required run in a build with no Postgres backend: skip, saying so,
-/// because no build has one yet.
-///
-/// PR 5 MUST FLIP THIS: once the backend exists, a required run in a build without it must
-/// fail (`Plan::Fail`), or the `test-postgres` job passes with no Postgres case run. Change
-/// `decide` and this test together, and rename the test to say what it then asserts.
+/// A required run in a build without the Postgres backend fails, naming the feature, so the
+/// `test-postgres` job cannot pass with no Postgres case run if its command loses
+/// `--features postgres`.
 #[test]
-fn not_built_plus_required_must_fail_once_a_factory_exists() {
-    let plan = decide(Availability::NotBuilt, true);
-    assert!(
-        matches!(&plan, Plan::Skip(why) if why.contains("no backend to require yet")),
-        "a required run with no backend built is a skip until PR 5, and a failure after it"
-    );
+fn not_built_plus_required_fails() {
+    let Plan::Fail(err) = decide(Availability::NotBuilt, true) else {
+        panic!("a required run with no backend built must fail")
+    };
+    assert!(err.contains(REQUIRE_ENV), "{err}");
+    assert!(err.contains("--features postgres"), "{err}");
 }
 
 /// Only `1` requires the Postgres cases; unset or empty does not; any other value, UTF-8 or
