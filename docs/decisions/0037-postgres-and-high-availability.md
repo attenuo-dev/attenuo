@@ -361,6 +361,19 @@ What the reviews found, so the later ADR starts from it:
 
 The conformance suite on three backends, the fault injections and history checker of PR 10 (listed in the plan), a failover drill under load with a synchronous standby, the synthetic old-reader test, and an import of a pruned log.
 
+### Update 2026-12-01: PR 5 as built
+
+The Postgres lease store (PR 5 of the plan) differs from this ADR in these points; the plan's PR 5 **Status** lists them all.
+
+- **Counters (section 4).** A charge, a window charge and a refund take a transaction advisory lock per counter key and per decision id, all in one statement in the order of the locks' ids, then read the counters and run the planning code SQLite runs. Not `INSERT ... ON CONFLICT DO NOTHING` then a conditional `UPDATE`, and not `FOR UPDATE` on the counter rows: the row of a counter never charged does not exist yet, so a row lock cannot order two first charges of it, and the shared plan keeps `distinct` values, run-usage saturation and refunds exactly as SQLite has them. The locks are taken after any lease lock, so the order of section 2 holds.
+- **Approvals (section 4).** `decide_approval`, `take_approval` and `take_approval_by_id` take the root row of the lease's tree too, as `create_approval` does, then the approval rows `FOR UPDATE`, then the conditional update. A revocation and a decision in one run are then ordered the same way as a revocation and a registration.
+- **Replay capacity (section 4).** Counted in the use's transaction after a bounded delete of expired markers (`FOR UPDATE SKIP LOCKED`), as SQLite does, not by the leader's maintenance pass, which does not exist before PR 7. Uses committing at the same moment can each count without the other's markers, so the table can hold a few more than the capacity; it stays bounded, as every use that sees it full is refused.
+- **Pooling (section 9).** Checked at `open`: two transactions on one connection must reach one backend. The start-up privilege check of section 8 is left to the server wiring (PR 11).
+- **TLS (section 8).** No channel binding is offered: SCRAM runs over the verified channel without it, since the client verifies the chain and name itself.
+- **Schema (section 9).** Versions 5 and 9 change only audit tables on SQLite; on Postgres they are recorded as empty steps until the audit log (PR 6), so both backends number their versions alike.
+- **Lease-prune sweep.** Kept in the database as planned. Stricter than SQLite in one case: a new lease under a run being deleted is refused as unknown, so no lease is left whose parent the sweep deletes.
+- **Notice outbox.** Inserts take one advisory lock, held to their commit, so notice ids increase in commit order as the trait requires.
+
 ## Pros and Cons of the Options
 
 - **T1** no idle capacity; the seven problems of section 16. **T2** every in-process structure keeps its single-node meaning; idle standbys and a TTL wait. **T3** familiar to operators; cannot fence in-flight transactions.

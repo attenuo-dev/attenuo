@@ -1,6 +1,6 @@
 # Postgres and high availability: inventory and plan
 
-- Status: proposed, with [ADR-0037](../decisions/0037-postgres-and-high-availability.md). Nothing here is built.
+- Status: proposed, with [ADR-0037](../decisions/0037-postgres-and-high-availability.md). Being built in the order below; a PR's **Status** line says what was built and where it differs.
 - Date: 2026-11-30. Base: `main` at 190762a8.
 - Shape: v1 is Postgres with one active node, fenced by a database epoch, and hot standbys. Active-active is a later ADR ([its starting list](../decisions/0037-postgres-and-high-availability.md#16-later-active-active)).
 - Builds on: [multi-replica readiness](multi-replica.md).
@@ -218,6 +218,18 @@ Needs PR 1 only. Its own security review.
 - **Tests.** The conformance suite on Postgres. Pool exhaustion fails within the timeout. `40P01` retried. TLS with a wrong CA or host refused. Both migration lists have the same versions.
 - **Security focus.** Parameterized SQL only; no password in logs or errors; the lock order of section 2.
 - **Left from PR 3.** Flip the conformance suite's `not_built_plus_required_must_fail_once_a_factory_exists` (`tests/conformance/postgres.rs`): with the backend built, `ATTENUO_REQUIRE_POSTGRES=1` and no backend must fail, not skip. The `test-postgres` job passes no password in `ATTENUO_TEST_POSTGRES_URL` and sets `PGPASSWORD`; read it from there or rename it to the variable this PR chooses. Keep the lease-prune sweep state in the database (`known_gap_sqlite_lease_prune_state_is_per_handle`), and choose Postgres's answer to each difference in `differences.rs`. No store method is owed a case (`coverage.rs`); `export_commit` past the head is not refused by SQLite today, so decide whether Postgres refuses it.
+- **Status.** Done (2026-12-01), experimental, behind the feature and not reachable from the server's config. As built, and where it differs from the lines above and from ADR-0037 (its [dated note](../decisions/0037-postgres-and-high-availability.md#update-2026-12-01-pr-5-as-built) has the reasons):
+  1. Client: `tokio-postgres` on a private current-thread runtime per pooled connection, behind a pool of our own (`pool.rs`): the store traits stay synchronous and every call has a deadline, which the synchronous `postgres` crate has no way to give. One new direct dependency (`tokio-postgres`, default features off); `tokio`, `rustls`, `tokio-rustls` and `rustls-pki-types` were already in the workspace.
+  2. Counters, windows and refunds take a transaction advisory lock per counter key and per decision id, all in one statement in id order, then run the shared `budget::plan` and `window::plan_windows`, instead of conditional updates and `FOR UPDATE` on counter rows: a counter row may not exist yet. A counter is pruned under its lock.
+  3. Approvals: `decide_approval`, `take_approval` and `take_approval_by_id` take the root row of the lease's tree first, then the approval rows `FOR UPDATE`, then the conditional update.
+  4. Replay: the capacity is counted in the use's own transaction, as on SQLite, with a batch of expired markers deleted (`SKIP LOCKED`) on every use; uses committing at the same moment can leave a few markers more than the capacity.
+  5. The lease-prune sweep is in `lease_prune_state` and `lease_prune_runs`, shared by every handle. A new lease under a run being deleted is refused as unknown (SQLite registers it); `differences.rs` asserts both.
+  6. Notice ids follow commit order: inserts take one advisory lock.
+  7. Session cursors of `prune_sessions` and `prune_run_state` stay per handle, as the inventory says.
+  8. `open` refuses a connection whose transactions reach two backends (a pooler in transaction mode) and a server where the `SET LOCAL` timeouts do not take effect. `check_all` is a fenced read. The start-up privilege check of ADR-0037 section 8 (no superuser, no owner) is left to the server wiring (PR 11): the tests run as a superuser.
+  9. Migrations 5 and 9 change only audit tables, so they are empty steps here until PR 6; `NodeMarker` (in `audit_meta`) comes with PR 6 too. Migration 10 adds the trigger that refuses an update of `run_spans`, as SQLite's does.
+  10. TLS offers no channel binding: SCRAM runs over the verified channel without it.
+  11. Tests: the conformance suite on Postgres (83 cases run, 22 skipped for the audit log, pending records and the node marker, all listed in `skips.rs`), the Postgres answers in `differences.rs`, and `tests/postgres.rs` (pool exhaustion, the client deadline, `40P01` and `40001` retried, a failed `COMMIT` not retried, TLS with a wrong CA or host refused against a fake server with a positive control, the migration gate, a wrong password never shown, the role script). `ATTENUO_REQUIRE_POSTGRES=1` in a build without the feature now fails (`not_built_plus_required_fails`). `export_commit` past the head belongs to the audit log, so it is decided in PR 6.
 
 ### PR 6. Postgres audit log, pending records, triggers and roles (feature `postgres`)
 
