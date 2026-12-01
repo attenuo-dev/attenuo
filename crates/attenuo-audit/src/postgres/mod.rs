@@ -1,0 +1,1510 @@
+//! The Postgres lease store (ADR-0037; PR 5 of `docs/design/postgres-ha-plan.md`), behind the
+//! cargo feature `postgres`. Experimental: nothing in the server's config reaches it yet.
+//!
+//! [`PostgresLeaseStore`] implements every lease-store trait ([`LeaseStore`](crate::LeaseStore),
+//! [`ReplayStore`](crate::ReplayStore), [`LeaseTree`](crate::LeaseTree) and
+//! [`NoticeOutbox`](crate::NoticeOutbox)) on one Postgres schema, with the locks of the plan's
+//! section 2. The audit log, pending records and the node marker come with PR 6, the leader
+//! fence with PR 7.
+//!
+//! **Client.** `tokio-postgres` on a private current-thread runtime per connection, in a
+//! bounded pool (`pool.rs`), so the store traits stay synchronous and every call carries a
+//! deadline ([`PostgresConfig::io_timeout`]). The synchronous `postgres` crate would hide that
+//! deadline: it has none per call. Called on a thread that runs a Tokio runtime, a call runs
+//! on a helper thread instead of panicking, but still blocks its caller: the server must call
+//! the store from blocking threads (`spawn_blocking`).
+//!
+//! **Isolation.** `READ COMMITTED` everywhere. Every read-then-write takes an explicit lock
+//! first, in one order: the subject lock (an issue of a run's root and a revocation by user),
+//! then the advisory locks of the lease ids a register writes (its own and its parent's), then
+//! the root lease rows of the runs touched (in id order), then the rows they cover. The order
+//! does not rule out every cycle: a row can be locked as an old root by one statement and as a
+//! covered row by another, and a prune's delete can meet a lock statement. Postgres's
+//! deadlock detection ends such a cycle, and the retry below runs the aborted method again. A
+//! method whose transaction fails with a deadlock (`40P01`) or a serialization failure
+//! (`40001`) raised by one of its statements is run again from the start, at most
+//! [`MAX_RETRIES`] times, after a short random wait; a failure of the `COMMIT` itself is never
+//! retried, since its outcome may be unknown.
+//!
+//! **Credentials and TLS.** A password in the URL is refused; it comes from a file (readable
+//! by its owner only) or an environment variable, read for each new connection
+//! ([`PasswordSource`]). TLS verifies the server's chain and name ([`TlsSetting::VerifyFull`]).
+//! Without TLS the store connects only to a Unix socket or a loopback address, never looks a
+//! name up, and refuses a server that asks for a cleartext or MD5 password (`plain.rs`). No
+//! password reaches an error, a log line or `Debug` output, and a server's error keeps only
+//! its code and message ([`ServerError`]).
+//!
+//! **Schema.** Every table lives in one schema ([`PostgresConfig::schema`]), set as the
+//! connection's `search_path`. [`PostgresLeaseStore::migrate`] creates and upgrades it
+//! (`schema_migrations`); [`PostgresLeaseStore::open`] only checks that it is current, so the
+//! server never migrates a Postgres database. `roles.sql` creates the roles (ADR-0037
+//! section 8).
+
+mod approvals;
+mod budgets;
+mod leases;
+mod migrations;
+mod outbox;
+mod plain;
+pub(crate) mod pool;
+mod replay;
+mod tls;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::Row;
+
+use crate::budget::ValueKey;
+use crate::error::AuditError;
+use crate::spans::SpanKey;
+use crate::window::UserKey;
+pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
+pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
+use pool::{db_error, Deadline, Manage, PgConn, Pool};
+pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
+
+/// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
+/// migration role and the two runtime login roles, the schema they share, and what `PUBLIC`
+/// loses. Run once by a superuser (`psql -f`), on a database dedicated to attenuo, before the
+/// first migration; passwords are set afterwards, outside the script. [`roles_sql`] gives it
+/// for another schema.
+pub const ROLES_SQL: &str = include_str!("roles.sql");
+
+/// The line of [`ROLES_SQL`] that names the schema.
+const ROLES_SCHEMA_LINE: &str = "schema_name text := 'attenuo';";
+
+/// [`ROLES_SQL`] for the schema `schema` (the store's [`PostgresConfig::schema`]).
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] for a schema name the store refuses.
+pub fn roles_sql(schema: &str) -> Result<String, AuditError> {
+    if !valid_schema(schema) {
+        return Err(AuditError::Storage(
+            "the schema must be lower-case letters, digits and `_`, not starting with a digit, \
+             at most 63 bytes"
+                .into(),
+        ));
+    }
+    debug_assert_eq!(ROLES_SQL.matches(ROLES_SCHEMA_LINE).count(), 1);
+    Ok(ROLES_SQL.replace(
+        ROLES_SCHEMA_LINE,
+        &format!("schema_name text := '{schema}';"),
+    ))
+}
+
+/// How many times a method is run again after a deadlock or a serialization failure.
+pub const MAX_RETRIES: u32 = 3;
+
+/// The epoch every write is fenced with until the leader fence exists (PR 7).
+pub(crate) const FIXED_EPOCH: i64 = 1;
+
+/// Where the password of each new connection comes from. Never the URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordSource {
+    /// No password (a Unix socket with peer authentication, or a client certificate).
+    None,
+    /// The file's contents, without one trailing newline, read for each new connection, so a
+    /// rotated password is used by the next connection opened. On Unix the file must not be
+    /// readable by others, nor writable by anyone but its owner; it may be readable by its
+    /// group only when root owns it (as libpq's rule for key files; a Kubernetes secret
+    /// mounted with `defaultMode: 0400`, or `0440` with an `fsGroup`, passes).
+    File(PathBuf),
+    /// The value of this environment variable, read for each new connection.
+    Env(String),
+}
+
+/// How the connection to Postgres is protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsSetting {
+    /// TLS required, the server's chain verified against `ca_file` and its name against the
+    /// host of the URL. With `client`, that certificate chain and key (PEM files) are
+    /// presented; the key file must be private as a password file
+    /// ([`PasswordSource::File`]).
+    VerifyFull {
+        /// PEM file of the CA certificates to trust; nothing else is trusted.
+        ca_file: PathBuf,
+        /// PEM files of a client certificate chain and its key.
+        client: Option<(PathBuf, PathBuf)>,
+    },
+    /// No TLS. Accepted only when every host of the URL is a Unix socket or a loopback
+    /// address (`localhost` is taken as `127.0.0.1` and `::1`, never looked up), and only a
+    /// SCRAM password exchange (or none) is accepted from the server.
+    Disable,
+}
+
+/// How to reach the database, and the limits every connection runs with. Defaults are those
+/// of ADR-0037 sections 2 and 9.
+#[derive(Clone)]
+pub struct PostgresConfig {
+    /// A `postgres://` URL or `key=value` string, with a `user`, without a password, without
+    /// `sslmode` and without `sslnegotiation=direct`.
+    pub url: String,
+    /// Where the password comes from.
+    pub password: PasswordSource,
+    /// TLS.
+    pub tls: TlsSetting,
+    /// The schema every table lives in: lower-case letters, digits and `_`, not starting with
+    /// a digit. Default `attenuo`.
+    pub schema: String,
+    /// Connections at most. Default 16.
+    pub pool_size: usize,
+    /// How long a call waits for a free connection. Default 5 s.
+    pub checkout_timeout: Duration,
+    /// The client-side deadline of one store method's calls, opening a connection included.
+    /// Default 10 s.
+    pub io_timeout: Duration,
+    /// `lock_timeout` of every transaction, and of the session (so a read outside a
+    /// transaction has it too). Default 5 s. At least 1 ms: Postgres reads 0 as no timeout.
+    pub lock_timeout: Duration,
+    /// `statement_timeout` of every transaction, and of the session. Default 5 s. At least
+    /// 1 ms.
+    pub statement_timeout: Duration,
+    /// `idle_in_transaction_session_timeout` of every transaction. Default 5 s. At least
+    /// 1 ms.
+    pub idle_in_transaction_timeout: Duration,
+    /// `transaction_timeout` of every transaction, on Postgres 17 and later. Default 10 s. At
+    /// least 1 ms.
+    pub transaction_timeout: Duration,
+    /// TCP keepalive: idle time before the first probe. Default 2 s.
+    pub keepalive_idle: Duration,
+    /// TCP keepalive: time between probes. Default 1 s.
+    pub keepalive_interval: Duration,
+    /// TCP keepalive: probes before the connection is dropped. Default 3.
+    pub keepalive_retries: u32,
+    /// `TCP_USER_TIMEOUT`: how long sent data may stay unacknowledged. Default 5 s.
+    pub tcp_user_timeout: Duration,
+    /// A connection older than this is closed instead of reused, so a rotated password
+    /// reaches every connection. Default 1800 s.
+    pub max_connection_lifetime: Duration,
+}
+
+impl PostgresConfig {
+    /// `url` with the defaults: no password, TLS required with `ca_file` given later
+    /// ([`TlsSetting::Disable`] here, which only a socket or loopback host passes).
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            password: PasswordSource::None,
+            tls: TlsSetting::Disable,
+            schema: "attenuo".into(),
+            pool_size: 16,
+            checkout_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(10),
+            lock_timeout: Duration::from_secs(5),
+            statement_timeout: Duration::from_secs(5),
+            idle_in_transaction_timeout: Duration::from_secs(5),
+            transaction_timeout: Duration::from_secs(10),
+            keepalive_idle: Duration::from_secs(2),
+            keepalive_interval: Duration::from_secs(1),
+            keepalive_retries: 3,
+            tcp_user_timeout: Duration::from_secs(5),
+            max_connection_lifetime: Duration::from_secs(1800),
+        }
+    }
+}
+
+impl std::fmt::Debug for PostgresConfig {
+    /// The URL is shown only when it parses and holds no password, so a URL given with one
+    /// (which is refused) is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = match self.url.parse::<tokio_postgres::Config>() {
+            Ok(c) if c.get_password().is_none() => self.url.as_str(),
+            Ok(_) => "<a URL with a password, refused>",
+            Err(_) => "<a URL that does not parse>",
+        };
+        f.debug_struct("PostgresConfig")
+            .field("url", &url)
+            .field("password", &self.password)
+            .field("tls", &self.tls)
+            .field("schema", &self.schema)
+            .field("pool_size", &self.pool_size)
+            .field("checkout_timeout", &self.checkout_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The contents of a file holding a secret (a password file, a client key), refused when
+/// others may read it: on Unix, any permission for others, write or execute for the group, or
+/// read for the group unless root owns the file (libpq's rule for key files).
+///
+/// The file is opened once; the permissions checked are those of the open handle, and the
+/// contents are read from that same handle, so a file swapped in between cannot be read.
+pub(crate) fn read_private(path: &std::path::Path, what: &str) -> Result<Vec<u8>, AuditError> {
+    use std::io::Read;
+    let fail = |e: std::io::Error| {
+        AuditError::Storage(format!("Postgres {what} {}: {}", path.display(), e.kind()))
+    };
+    let mut file = std::fs::File::open(path).map_err(fail)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().map_err(fail)?;
+        let mode = meta.permissions().mode();
+        let group_read_ok = meta.uid() == 0;
+        if mode & 0o037 != 0 || (mode & 0o040 != 0 && !group_read_ok) {
+            return Err(AuditError::Storage(format!(
+                "Postgres {what} {} may be read by others (mode {:o}): make it readable by \
+                 its owner only (`chmod 600`; in Kubernetes, `defaultMode: 0400`)",
+                path.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(fail)?;
+    Ok(bytes)
+}
+
+/// How many times the pooler check sets a fresh marker.
+const PROBE_ROUNDS: usize = 3;
+
+/// How many times the pooler check reads its marker back in each round.
+const PROBE_READS: usize = 3;
+
+/// Whether every read of the pooler check (`seen`) found its marker `nonce`: the
+/// connection's statements stayed on one backend.
+fn backend_kept(nonce: &str, seen: &[Option<String>]) -> bool {
+    !seen.is_empty() && seen.iter().all(|s| s.as_deref() == Some(nonce))
+}
+
+/// Whether `schema` is a name this crate accepts: lower-case ASCII letters, digits and `_`,
+/// not starting with a digit, at most 63 bytes. It goes into SQL as an identifier, so nothing
+/// else is let through.
+pub(crate) fn valid_schema(schema: &str) -> bool {
+    !schema.is_empty()
+        && schema.len() <= 63
+        && !schema.starts_with(|c: char| c.is_ascii_digit())
+        && schema
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// How a [`Connector`] reaches the server.
+#[derive(Clone)]
+enum Route {
+    /// TLS, by `tokio-postgres`'s own connect.
+    Tls(tls::MakeRustls),
+    /// No TLS: these targets, by `plain.rs`.
+    Plain(Vec<plain::Target>, plain::SocketLimits),
+}
+
+/// A checked [`PostgresConfig`]: the client configuration without a password, and the route.
+#[derive(Clone)]
+struct Connector {
+    config: PostgresConfig,
+    pg: tokio_postgres::Config,
+    route: Route,
+}
+
+impl Connector {
+    /// Check `config` and build what each new connection needs.
+    fn new(config: &PostgresConfig) -> Result<Self, AuditError> {
+        use tokio_postgres::config::{LoadBalanceHosts, SslNegotiation, TargetSessionAttrs};
+        let refuse = |why: &str| Err(AuditError::Storage(format!("Postgres config: {why}")));
+        if !valid_schema(&config.schema) {
+            return refuse(
+                "the schema must be lower-case letters, digits and `_`, not starting with a \
+                 digit, at most 63 bytes",
+            );
+        }
+        for (name, d) in [
+            ("lock_timeout", config.lock_timeout),
+            ("statement_timeout", config.statement_timeout),
+            (
+                "idle_in_transaction_timeout",
+                config.idle_in_transaction_timeout,
+            ),
+            ("transaction_timeout", config.transaction_timeout),
+        ] {
+            if d < Duration::from_millis(1) {
+                return refuse(&format!(
+                    "`{name}` must be at least 1 ms (Postgres reads 0 as no timeout)"
+                ));
+            }
+        }
+        // Never echo the URL in these errors: it may hold a password.
+        let Ok(mut pg) = config.url.parse::<tokio_postgres::Config>() else {
+            return refuse(
+                "the URL does not parse (it is not shown here, in case it holds a secret)",
+            );
+        };
+        if pg.get_password().is_some() {
+            return refuse(
+                "a password in the URL is refused: give it with a password file or an \
+                 environment variable",
+            );
+        }
+        // `tokio_postgres::Config` cannot tell `sslmode=prefer` from no `sslmode`, so the
+        // text is checked.
+        if config.url.to_ascii_lowercase().contains("sslmode") {
+            return refuse("`sslmode` in the URL is refused: TLS is set by the `tls` setting");
+        }
+        if pg.get_ssl_negotiation() == SslNegotiation::Direct {
+            return refuse("`sslnegotiation=direct` is refused: TLS is set by the `tls` setting");
+        }
+        if pg.get_user().is_none() {
+            return refuse(
+                "the URL must name a `user` (the operating system user is never assumed)",
+            );
+        }
+        if pg.get_hosts().is_empty() && pg.get_hostaddrs().is_empty() {
+            return refuse("the URL names no host");
+        }
+        let route = match &config.tls {
+            TlsSetting::VerifyFull { ca_file, client } => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+                let client = client.as_ref().map(|(c, k)| (c.as_path(), k.as_path()));
+                Route::Tls(tls::MakeRustls::new(tls::client_config(ca_file, client)?))
+            }
+            TlsSetting::Disable => {
+                let targets = match plain::targets(&pg) {
+                    Ok(t) => t,
+                    Err(why) => return refuse(&why),
+                };
+                if pg.get_target_session_attrs() != TargetSessionAttrs::Any
+                    || pg.get_load_balance_hosts() != LoadBalanceHosts::Disable
+                {
+                    return refuse(
+                        "`target_session_attrs` and `load_balance_hosts` are not supported \
+                         without TLS",
+                    );
+                }
+                pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                Route::Plain(
+                    targets,
+                    plain::SocketLimits {
+                        keepalive_idle: config.keepalive_idle,
+                        keepalive_interval: config.keepalive_interval,
+                        keepalive_retries: config.keepalive_retries,
+                        tcp_user_timeout: config.tcp_user_timeout,
+                    },
+                )
+            }
+        };
+        let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
+        pg.application_name("attenuo")
+            .connect_timeout(config.io_timeout)
+            .keepalives(true)
+            .keepalives_idle(config.keepalive_idle)
+            .keepalives_interval(config.keepalive_interval)
+            .keepalives_retries(config.keepalive_retries)
+            .tcp_user_timeout(config.tcp_user_timeout)
+            // The session's own timeouts, for reads outside a transaction; every transaction
+            // sets its own again (`begin`).
+            .options(format!(
+                "-c search_path={} -c statement_timeout={} -c lock_timeout={}",
+                config.schema,
+                ms(config.statement_timeout),
+                ms(config.lock_timeout)
+            ));
+        Ok(Self {
+            config: config.clone(),
+            pg,
+            route,
+        })
+    }
+
+    /// The password of the next connection, read now.
+    fn password(&self) -> Result<Option<String>, AuditError> {
+        match &self.config.password {
+            PasswordSource::None => Ok(None),
+            PasswordSource::File(path) => {
+                let bytes = read_private(path, "password file")?;
+                let mut text = String::from_utf8(bytes).map_err(|_| {
+                    AuditError::Storage(format!(
+                        "Postgres password file {}: not UTF-8",
+                        path.display()
+                    ))
+                })?;
+                if text.ends_with('\n') {
+                    text.pop();
+                    if text.ends_with('\r') {
+                        text.pop();
+                    }
+                }
+                Ok(Some(text))
+            }
+            PasswordSource::Env(var) => std::env::var(var).map(Some).map_err(|_| {
+                AuditError::Storage(format!(
+                    "Postgres password: the environment variable {var} is not set or not UTF-8"
+                ))
+            }),
+        }
+    }
+
+    /// Open one connection and read the server's version on it.
+    fn connect(&self) -> Result<PgConn, AuditError> {
+        let mut pg = self.pg.clone();
+        if let Some(pw) = self.password()? {
+            pg.password(pw);
+        }
+        let budget = self.config.io_timeout;
+        let conn = match &self.route {
+            Route::Tls(tls) => {
+                let tls = tls.clone();
+                PgConn::open(
+                    async { pg.connect(tls).await.map_err(pool::pg_error) },
+                    budget,
+                )
+            }
+            Route::Plain(targets, limits) => {
+                PgConn::open(plain::connect(&pg, targets, *limits), budget)
+            }
+        };
+        drop(pg);
+        let mut conn = conn?;
+        let deadline = Deadline::after(budget);
+        let rows = conn.query(
+            "SELECT current_setting('server_version_num')",
+            &[],
+            deadline,
+        )?;
+        let version: String = rows
+            .first()
+            .ok_or_else(|| AuditError::Storage("Postgres: no server version".into()))?
+            .try_get(0)
+            .map_err(db_error)?;
+        conn.server_version = version.parse().unwrap_or(0);
+        Ok(conn)
+    }
+}
+
+impl Manage for Connector {
+    type Conn = PgConn;
+
+    fn connect(&self) -> Result<PgConn, AuditError> {
+        Connector::connect(self)
+    }
+
+    fn usable(&self, conn: &PgConn) -> bool {
+        conn.usable(self.config.max_connection_lifetime)
+    }
+}
+
+/// One transaction (or, for [`PostgresLeaseStore::read`], a read without one) on a pooled
+/// connection, every call under the method's deadline.
+pub(crate) struct Tx<'c> {
+    conn: &'c mut PgConn,
+    deadline: Deadline,
+    /// The schema, for lock keys.
+    schema: &'c str,
+    /// A transaction is open on `conn`.
+    open: bool,
+}
+
+impl Tx<'_> {
+    /// The rows of `sql`.
+    pub(crate) fn query(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, AuditError> {
+        self.conn.query(sql, params, self.deadline)
+    }
+
+    /// The one row of `sql`, or `None`.
+    pub(crate) fn query_opt(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, AuditError> {
+        let mut rows = self.query(sql, params)?;
+        if rows.len() > 1 {
+            return Err(AuditError::Storage(format!(
+                "Postgres: one row expected, {} returned",
+                rows.len()
+            )));
+        }
+        Ok(rows.pop())
+    }
+
+    /// The one row of `sql`.
+    pub(crate) fn query_one(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, AuditError> {
+        self.query_opt(sql, params)?
+            .ok_or_else(|| AuditError::Storage("Postgres: one row expected, none returned".into()))
+    }
+
+    /// How many rows `sql` changed.
+    pub(crate) fn execute(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, AuditError> {
+        self.conn.execute(sql, params, self.deadline)
+    }
+
+    /// Simple-protocol statements without parameters (DDL).
+    pub(crate) fn batch(&mut self, sql: &str) -> Result<(), AuditError> {
+        self.conn.batch(sql, self.deadline)
+    }
+
+    /// Take transaction-scoped advisory locks on `keys` (each a kind and its parts), in one
+    /// statement, in the order of their 64-bit digests, so two transactions that take
+    /// overlapping sets never wait on each other in a cycle. The digest covers the schema, so
+    /// two stores on one database do not share locks.
+    pub(crate) fn lock_keys<'k>(
+        &mut self,
+        keys: impl IntoIterator<Item = (&'static str, Vec<&'k str>)>,
+    ) -> Result<(), AuditError> {
+        let mut ids: Vec<i64> = keys
+            .into_iter()
+            .map(|(kind, parts)| lock_id(self.schema, kind, &parts))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.query(
+            "SELECT count(pg_advisory_xact_lock(k)) FROM unnest($1::bigint[]) AS k",
+            &[&ids],
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Tx<'_> {
+    fn drop(&mut self) {
+        // A transaction neither committed nor rolled back (a panic): the connection is not
+        // given back with it open.
+        if self.open {
+            self.conn.poison();
+        }
+    }
+}
+
+/// The advisory lock id of a key: the first 8 bytes of SHA-256 over the schema, the kind and
+/// the parts, each length-prefixed.
+pub(crate) fn lock_id(schema: &str, kind: &str, parts: &[&str]) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in std::iter::once(schema)
+        .chain([kind])
+        .chain(parts.iter().copied())
+    {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p.as_bytes());
+    }
+    let d = h.finalize();
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&d[..8]);
+    i64::from_be_bytes(b)
+}
+
+/// Whether `e` is a deadlock or a serialization failure reported by the server.
+pub(crate) fn retryable(e: &AuditError) -> bool {
+    let AuditError::Database(db) = e else {
+        return false;
+    };
+    db.downcast_ref::<ServerError>().is_some_and(|e| {
+        e.code() == SqlState::T_R_DEADLOCK_DETECTED.code()
+            || e.code() == SqlState::T_R_SERIALIZATION_FAILURE.code()
+    })
+}
+
+/// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
+/// attempt.
+fn jitter(attempt: u32) -> Duration {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 1];
+    let _ = ring::rand::SystemRandom::new().fill(&mut b);
+    Duration::from_millis((5 + u64::from(b[0]) * 20 / 255) * u64::from(attempt))
+}
+
+/// How a write method's transaction ends.
+pub(crate) enum End<R> {
+    /// Commit, and answer `R`.
+    Commit(R),
+    /// Roll back, and answer `R` (a refusal the method answers with `Ok`).
+    Rollback(R),
+}
+
+/// The lease store on Postgres (see the module docs).
+pub struct PostgresLeaseStore {
+    pool: Pool<Connector>,
+    schema: String,
+    value_key: ValueKey,
+    span_key: SpanKey,
+    user_key: UserKey,
+    /// Where the next `prune_sessions` pass starts (`lease_sessions.pos`). Per handle, as
+    /// the plan's inventory says: it starts over at a takeover.
+    session_cursor: Mutex<i64>,
+    /// Where the next `prune_run_state` pass starts: the table and the position in it.
+    run_state_cursor: Mutex<(u8, i64)>,
+    /// Tests: how many write transactions passed the fence, and how many attempts ran.
+    #[cfg(any(test, feature = "testing"))]
+    counters: TestCounters,
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default)]
+struct TestCounters {
+    fenced: std::sync::atomic::AtomicU64,
+    attempts: std::sync::atomic::AtomicU64,
+    fenced_reads: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for PostgresLeaseStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresLeaseStore")
+            .field("schema", &self.schema)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PostgresLeaseStore {
+    /// Bring the schema of `config` to [`POSTGRES_SCHEMA_VERSION`], creating it if needed,
+    /// and grant the lease-store tables to `attenuo_runtime` when that role exists. For
+    /// `attenuo store migrate` (PR 9) and tests; the server never migrates Postgres.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a config this crate refuses; [`AuditError::SchemaTooNew`]
+    /// when a newer attenuo migrated the schema; [`AuditError::Database`] when a statement
+    /// fails.
+    pub fn migrate(config: &PostgresConfig) -> Result<SchemaVersion, AuditError> {
+        let connector = Connector::new(config)?;
+        let mut conn = connector.connect()?;
+        migrations::migrate(
+            &mut conn,
+            &config.schema,
+            config.io_timeout.max(Duration::from_secs(60)),
+        )
+    }
+
+    /// Open the store on a schema [`migrate`](Self::migrate) brought to
+    /// [`POSTGRES_SCHEMA_VERSION`] (or to a later version that is still compatible with it).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a config this crate refuses, a schema not migrated yet or
+    /// older than this build, a stored key that is not hex, a connection that does not keep
+    /// its backend across transactions (a pooler in transaction mode), or a server on which
+    /// the transaction timeouts do not take effect; [`AuditError::SchemaTooNew`]
+    /// for a schema this build cannot run on; [`AuditError::Database`] when the database
+    /// cannot be reached.
+    pub fn open(config: &PostgresConfig) -> Result<Self, AuditError> {
+        let connector = Connector::new(config)?;
+        let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
+        let keys = {
+            let mut conn = pool.get()?;
+            let deadline = Deadline::after(config.io_timeout);
+            migrations::check(&mut conn, deadline)?;
+            let rows = conn.query(
+                "SELECT key, value FROM budget_meta WHERE key IN ('value_key', 'span_key', 'user_key')",
+                &[],
+                deadline,
+            )?;
+            let mut keys = std::collections::BTreeMap::new();
+            for r in rows {
+                let k: String = r.try_get(0).map_err(db_error)?;
+                let v: String = r.try_get(1).map_err(db_error)?;
+                keys.insert(k, v);
+            }
+            keys
+        };
+        let key = |name: &str| -> Result<Vec<u8>, AuditError> {
+            let v = keys
+                .get(name)
+                .ok_or_else(|| AuditError::Storage(format!("budget_meta has no {name}")))?;
+            hex::decode(v).map_err(|e| AuditError::Storage(format!("{name} is not hex: {e}")))
+        };
+        let store = Self {
+            value_key: ValueKey::new(&key("value_key")?),
+            span_key: SpanKey::new(&key("span_key")?),
+            user_key: UserKey::new(&key("user_key")?),
+            schema: config.schema.clone(),
+            pool,
+            session_cursor: Mutex::new(0),
+            run_state_cursor: Mutex::new((0, 0)),
+            #[cfg(any(test, feature = "testing"))]
+            counters: TestCounters::default(),
+        };
+        store.check_session()?;
+        Ok(store)
+    }
+
+    fn io_timeout(&self) -> Duration {
+        self.pool.manager().config.io_timeout
+    }
+
+    /// `BEGIN` with the transaction's timeouts, in one round trip.
+    fn begin<'c>(
+        &'c self,
+        conn: &'c mut PgConn,
+        deadline: Deadline,
+        mode: &str,
+    ) -> Result<Tx<'c>, AuditError> {
+        let c = &self.pool.manager().config;
+        let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
+        let mut sql = format!(
+            "BEGIN {mode}; SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
+             SET LOCAL idle_in_transaction_session_timeout = {};",
+            ms(c.lock_timeout),
+            ms(c.statement_timeout),
+            ms(c.idle_in_transaction_timeout)
+        );
+        if conn.server_version >= 170_000 {
+            sql.push_str(&format!(
+                " SET LOCAL transaction_timeout = {};",
+                ms(c.transaction_timeout)
+            ));
+        }
+        let mut tx = Tx {
+            conn,
+            deadline,
+            schema: &self.schema,
+            open: false,
+        };
+        tx.open = true;
+        if let Err(e) = tx.batch(&sql) {
+            tx.conn.poison();
+            return Err(e);
+        }
+        Ok(tx)
+    }
+
+    fn finish(tx: &mut Tx<'_>, sql: &str) -> Result<(), AuditError> {
+        let out = tx.batch(sql);
+        tx.open = false;
+        if out.is_err() {
+            tx.conn.poison();
+        }
+        out
+    }
+
+    /// The fence: the first statement of every write transaction (ADR-0037 section 2, rule
+    /// 3), and of the fenced reads (`write` false) of plan section 2:
+    /// [`check_all`](crate::LeaseRegistry::check_all),
+    /// [`is_active`](crate::LeaseRegistry::is_active) and
+    /// [`approval`](crate::ApprovalStore::approval). Until the leader fence exists (PR 7) every write runs at [`FIXED_EPOCH`] and
+    /// the fence checks nothing in the database; it is called here so that PR 7 changes one
+    /// function.
+    fn fence(&self, _tx: &mut Tx<'_>, write: bool) -> Result<(), AuditError> {
+        let _ = FIXED_EPOCH;
+        #[cfg(any(test, feature = "testing"))]
+        if write {
+            self.counters
+                .fenced
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.counters
+                .fenced_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = write;
+        Ok(())
+    }
+
+    /// Run `f` in one `READ COMMITTED` write transaction: the fence first, then `f`, then
+    /// `COMMIT` (or `ROLLBACK`, as `f` says, or on an error). Run again from the start, at
+    /// most [`MAX_RETRIES`] times, when a statement of `f` fails with `40P01` or `40001`.
+    pub(crate) fn write_with<R>(
+        &self,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            #[cfg(any(test, feature = "testing"))]
+            self.counters
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut conn = self.pool.get()?;
+            let deadline = Deadline::after(self.io_timeout());
+            let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+            let out = self.fence(&mut tx, true).and_then(|()| f(&mut tx));
+            match out {
+                Ok(End::Commit(r)) => {
+                    // A failed COMMIT is not retried: it may have committed.
+                    Self::finish(&mut tx, "COMMIT")?;
+                    return Ok(r);
+                }
+                Ok(End::Rollback(r)) => {
+                    Self::finish(&mut tx, "ROLLBACK")?;
+                    return Ok(r);
+                }
+                Err(e) => {
+                    // The rollback's own failure only drops the connection: the method's
+                    // error is the answer.
+                    let _ = Self::finish(&mut tx, "ROLLBACK");
+                    drop(tx);
+                    drop(conn);
+                    if retryable(&e) && attempt <= MAX_RETRIES {
+                        std::thread::sleep(jitter(attempt));
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// [`write_with`](Self::write_with) for a method that commits whenever `f` succeeds.
+    pub(crate) fn write<R>(
+        &self,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.write_with(|tx| f(tx).map(End::Commit))
+    }
+
+    /// Run `f` in one `REPEATABLE READ` read-only transaction, so every statement of it reads
+    /// the same snapshot.
+    pub(crate) fn snapshot<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut conn = self.pool.get()?;
+        let deadline = Deadline::after(self.io_timeout());
+        let mut tx = self.begin(
+            &mut conn,
+            deadline,
+            "ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        )?;
+        match f(&mut tx) {
+            Ok(r) => {
+                Self::finish(&mut tx, "COMMIT")?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = Self::finish(&mut tx, "ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// [`snapshot`](Self::snapshot) behind the fence: a read whose answer a node that is no
+    /// longer the leader must not give (the lease check of ADR-0037 section 11).
+    pub(crate) fn fenced_snapshot<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.snapshot(|tx| {
+            self.fence(tx, false)?;
+            f(tx)
+        })
+    }
+
+    /// Check what `open` must: the session's own timeouts are in effect outside a
+    /// transaction, a connection keeps its backend from one statement to the next (no pooler
+    /// in transaction mode, ADR-0037 section 9), and the `SET LOCAL` timeouts of a transaction
+    /// take effect.
+    fn check_session(&self) -> Result<(), AuditError> {
+        let c = &self.pool.manager().config;
+        let ms = |d: Duration| d.as_millis().min(i32::MAX as u128).to_string();
+        let settings =
+            |tx: &mut Tx<'_>, names: &[&str]| -> Result<Vec<(String, String)>, AuditError> {
+                let names: Vec<&str> = names.to_vec();
+                tx.query(
+                    "SELECT name, setting FROM pg_settings WHERE name = ANY($1)",
+                    &[&names],
+                )?
+                .iter()
+                .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+                .collect()
+            };
+        let compare = |found: &[(String, String)], want: &[(&str, Duration)], where_: &str| {
+            for (name, d) in want {
+                let got = found
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.as_str());
+                if got != Some(ms(*d).as_str()) {
+                    return Err(AuditError::Storage(format!(
+                        "Postgres: `{name}` is {got:?} {where_}, not {} ms as set",
+                        ms(*d)
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let session = [
+            ("lock_timeout", c.lock_timeout),
+            ("statement_timeout", c.statement_timeout),
+        ];
+        let found = self.read(|tx| settings(tx, &["lock_timeout", "statement_timeout"]))?;
+        compare(&found, &session, "outside a transaction")?;
+        self.check_backend_kept()?;
+        let mut want = vec![
+            ("lock_timeout", c.lock_timeout),
+            ("statement_timeout", c.statement_timeout),
+            (
+                "idle_in_transaction_session_timeout",
+                c.idle_in_transaction_timeout,
+            ),
+        ];
+        let found = self.snapshot(|tx| {
+            settings(
+                tx,
+                &[
+                    "lock_timeout",
+                    "statement_timeout",
+                    "idle_in_transaction_session_timeout",
+                    "transaction_timeout",
+                ],
+            )
+        })?;
+        if found.iter().any(|(n, _)| n == "transaction_timeout") {
+            want.push(("transaction_timeout", c.transaction_timeout));
+        }
+        compare(&found, &want, "in a transaction")
+    }
+
+    /// Refuse a connection whose statements may reach different backends (a pooler in
+    /// transaction mode). A marker is set in the session of a pooled connection, a
+    /// transaction is held open on a second connection, and the marker is read back on the
+    /// first, [`PROBE_READS`] times: through such a pooler, a read may go to a backend that is
+    /// not the one the marker was set on, and the marker is missing there (or, with one
+    /// backend only, the read waits and misses its deadline). A direct connection or a pooler
+    /// in session mode keeps its backend and finds it every time. The probe runs
+    /// [`PROBE_ROUNDS`] times with a fresh marker, so that a pooler that hands out backends in
+    /// turn is more likely caught.
+    ///
+    /// This is best-effort: a pooler that happens to send every read of the probe to the
+    /// backend that holds the marker passes. It is tested against a direct connection only
+    /// (no pooler runs in the tests); the session settings compared by `check_session` are a
+    /// second net, since a transaction-mode pooler drops startup options.
+    fn check_backend_kept(&self) -> Result<(), AuditError> {
+        use ring::rand::SecureRandom;
+        let random = ring::rand::SystemRandom::new();
+        let deadline = Deadline::after(self.io_timeout());
+        let mut first = self.pool.get()?;
+        // Outside the pool, so that a pool of one connection can run the check.
+        let mut second = self.pool.manager().connect()?;
+        for _ in 0..PROBE_ROUNDS {
+            let mut nonce = [0u8; 16];
+            random
+                .fill(&mut nonce)
+                .map_err(|_| AuditError::Storage("could not generate a probe".into()))?;
+            let nonce = hex::encode(nonce);
+            first.query(
+                "SELECT set_config('attenuo.probe', $1, false)",
+                &[&nonce],
+                deadline,
+            )?;
+            second.batch("BEGIN; SELECT 1", deadline)?;
+            let mut seen = Vec::with_capacity(PROBE_READS);
+            let mut failed = None;
+            for _ in 0..PROBE_READS {
+                match first.query(
+                    "SELECT current_setting('attenuo.probe', true)",
+                    &[],
+                    deadline,
+                ) {
+                    Ok(rows) => seen.push(match rows.first() {
+                        Some(r) => get(r, 0)?,
+                        None => None,
+                    }),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let _ = second.batch("ROLLBACK", deadline);
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if !backend_kept(&nonce, &seen) {
+                first.poison();
+                return Err(AuditError::Storage(
+                    "Postgres: two statements on one connection reached two backends; a \
+                     pooler in transaction mode is refused, use direct connections or session \
+                     mode"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f`, whose statements need no common snapshot, outside a transaction. The session's
+    /// `statement_timeout` and `lock_timeout` (set at connect) bound each statement on the
+    /// server, as the method's deadline bounds it on the client.
+    pub(crate) fn read<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut conn = self.pool.get()?;
+        let deadline = Deadline::after(self.io_timeout());
+        let mut tx = Tx {
+            conn: &mut conn,
+            deadline,
+            schema: &self.schema,
+            open: false,
+        };
+        f(&mut tx)
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl PostgresLeaseStore {
+    /// Tests: run `f` as a write method's transaction, with its fence and its retries. `f`
+    /// gets the attempt number (from 1) and a [`TestTx`].
+    #[doc(hidden)]
+    pub fn with_write_tx<R>(
+        &self,
+        mut f: impl FnMut(u32, &mut TestTx<'_, '_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut attempt = 0;
+        self.write(|tx| {
+            attempt += 1;
+            f(attempt, &mut TestTx(tx))
+        })
+    }
+
+    /// Tests: how many write transactions have passed the fence on this handle, and how many
+    /// write attempts ran (retries included).
+    #[doc(hidden)]
+    pub fn write_counters(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.counters.fenced.load(SeqCst),
+            self.counters.attempts.load(SeqCst),
+        )
+    }
+
+    /// Tests: how many reads have passed the fence on this handle.
+    #[doc(hidden)]
+    pub fn fenced_reads(&self) -> u64 {
+        self.counters
+            .fenced_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Tests: run `sql` (simple protocol, no parameters) on a pooled connection, outside any
+    /// transaction.
+    #[doc(hidden)]
+    pub fn execute_batch(&self, sql: &str) -> Result<(), AuditError> {
+        self.read(|tx| tx.batch(sql))
+    }
+
+    /// Tests: how many transactions wait for the subject lock of `subject` (the lock an issue
+    /// of a run's root and a revocation by user take).
+    #[doc(hidden)]
+    pub fn subject_lock_waiters(&self, subject: &str) -> Result<i64, AuditError> {
+        self.lock_waiters(lock_id(&self.schema, "subject", &[subject]))
+    }
+
+    /// Tests: the advisory lock id the store takes for `kind` and `parts` on `schema`.
+    #[doc(hidden)]
+    pub fn lock_key(schema: &str, kind: &str, parts: &[&str]) -> i64 {
+        lock_id(schema, kind, parts)
+    }
+
+    /// Tests: the backend process id of a pooled connection (the one the next call gets).
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, AuditError> {
+        self.read(|tx| get(&tx.query_one("SELECT pg_backend_pid()", &[])?, 0))
+    }
+
+    /// Tests: how many transactions wait for the advisory lock `id`.
+    #[doc(hidden)]
+    pub fn lock_waiters(&self, id: i64) -> Result<i64, AuditError> {
+        // A `bigint` advisory lock shows in `pg_locks` as its high and low halves.
+        let id = id.cast_unsigned();
+        let half = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let (high, low) = (half(id >> 32), half(id & 0xffff_ffff));
+        self.read(|tx| {
+            get(
+                &tx.query_one(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                     AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1 \
+                     AND NOT granted",
+                    &[&high, &low],
+                )?,
+                0,
+            )
+        })
+    }
+
+    /// Tests: how many backends wait, directly or through others, for a lock the backend
+    /// `pid` holds.
+    #[doc(hidden)]
+    pub fn blocked_by(&self, pid: i32) -> Result<i64, AuditError> {
+        self.read(|tx| {
+            get(
+                &tx.query_one(
+                    "WITH RECURSIVE b (pid) AS ( \
+                         SELECT a.pid FROM pg_stat_activity a \
+                         WHERE $1 = ANY (pg_blocking_pids(a.pid)) \
+                       UNION \
+                         SELECT a.pid FROM pg_stat_activity a JOIN b \
+                         ON b.pid = ANY (pg_blocking_pids(a.pid)) \
+                     ) SELECT count(*) FROM b",
+                    &[&pid],
+                )?,
+                0,
+            )
+        })
+    }
+
+    /// Tests: how many locks the backend `pid` is waiting for.
+    #[doc(hidden)]
+    pub fn lock_waits(&self, pid: i32) -> Result<i64, AuditError> {
+        self.read(|tx| {
+            get(
+                &tx.query_one(
+                    "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted",
+                    &[&pid],
+                )?,
+                0,
+            )
+        })
+    }
+}
+
+/// Tests: the transaction [`PostgresLeaseStore::with_write_tx`] runs.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub struct TestTx<'a, 'c>(&'a mut Tx<'c>);
+
+#[cfg(any(test, feature = "testing"))]
+impl TestTx<'_, '_> {
+    /// Run `sql` (simple protocol) in the transaction.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn batch(&mut self, sql: &str) -> Result<(), AuditError> {
+        self.0.batch(sql)
+    }
+
+    /// Take the subject lock of `subject` in the transaction, as an issue of a run's root
+    /// and a revocation by user do.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn lock_subject(&mut self, subject: &str) -> Result<(), AuditError> {
+        self.0.lock_keys([("subject", vec![subject])])
+    }
+
+    /// Lock the roots of the trees of `leases`, as a write to them does.
+    ///
+    /// # Errors
+    ///
+    /// What the statements fail with.
+    pub fn lock_roots(&mut self, leases: &[&str]) -> Result<(), AuditError> {
+        let ids: Vec<attenuo_core::LeaseId> = leases
+            .iter()
+            .map(|l| attenuo_core::LeaseId::new(*l))
+            .collect();
+        let refs: Vec<&attenuo_core::LeaseId> = ids.iter().collect();
+        leases::lock_roots(self.0, &refs).map(|_| ())
+    }
+
+    /// The backend process id of the transaction's connection.
+    ///
+    /// # Errors
+    ///
+    /// What the query fails with.
+    pub fn backend_pid(&mut self) -> Result<i32, AuditError> {
+        self.0
+            .query_one("SELECT pg_backend_pid()", &[])?
+            .try_get(0)
+            .map_err(db_error)
+    }
+}
+
+/// `t` as stored: RFC 3339 text, as the SQLite store writes it, so an import copies it as is.
+pub(crate) fn fmt_time(t: OffsetDateTime) -> Result<String, AuditError> {
+    Ok(t.format(&Rfc3339)?)
+}
+
+/// A stored time.
+pub(crate) fn parse_time(s: &str) -> Result<OffsetDateTime, AuditError> {
+    Ok(OffsetDateTime::parse(s, &Rfc3339)?)
+}
+
+/// Column `i` of `row`.
+pub(crate) fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    i: usize,
+) -> Result<T, AuditError> {
+    row.try_get(i).map_err(db_error)
+}
+
+/// `n` as a Postgres `bigint`.
+pub(crate) fn big(n: u64, what: &str) -> Result<i64, AuditError> {
+    i64::try_from(n).map_err(|_| AuditError::Storage(format!("{what} {n} out of range")))
+}
+
+/// A count or limit as a Postgres `bigint`, capped.
+pub(crate) fn limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_names_are_plain_identifiers() {
+        for ok in ["attenuo", "a", "t_1", "_x"] {
+            assert!(valid_schema(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1a",
+            "A",
+            "a-b",
+            "a;drop",
+            "a b",
+            "\"a\"",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_schema(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lock_ids_differ_by_schema_kind_and_parts() {
+        let a = lock_id("s", "subject", &["alice"]);
+        assert_eq!(a, lock_id("s", "subject", &["alice"]));
+        assert_ne!(a, lock_id("t", "subject", &["alice"]));
+        assert_ne!(a, lock_id("s", "decision", &["alice"]));
+        assert_ne!(a, lock_id("s", "subject", &["alic", "e"]));
+    }
+
+    /// A password in the URL is refused, and neither the refusal nor the config's `Debug`
+    /// output shows it; nor do the refusals of a URL that does not parse.
+    #[test]
+    fn a_password_never_reaches_an_error_or_debug_output() {
+        let secret: String = ["s3", "cr3t", "-", "pw"].concat();
+        for url in [
+            format!("postgres://u:{secret}@127.0.0.1/db"),
+            format!("host=127.0.0.1 user=u password={secret} dbname=db"),
+            format!("postgres://u:{secret}@127.0.0.1:notaport/db"),
+            format!("postgres://u:{secret}@127.0.0.1/db?sslmode=disable"),
+        ] {
+            let config = PostgresConfig::new(url.clone());
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(&secret), "{debug}");
+            let err = match PostgresLeaseStore::open(&config) {
+                Err(e) => e,
+                Ok(_) => panic!("a URL with a password must be refused"),
+            };
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(!text.contains(&secret), "{text}");
+            }
+            let err = PostgresLeaseStore::migrate(&config).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains(&secret));
+        }
+        let refusal = PostgresLeaseStore::open(&PostgresConfig::new(format!(
+            "postgres://u:{secret}@127.0.0.1/db"
+        )))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refusal.contains("password in the URL is refused"),
+            "{refusal}"
+        );
+        // A password from a file or the environment is named by where it comes from only.
+        let mut config = PostgresConfig::new("postgres://u@127.0.0.1/db");
+        config.password = PasswordSource::Env("SOME_VAR".into());
+        assert!(!format!("{config:?}").contains(&secret));
+    }
+
+    #[test]
+    fn plain_tcp_only_to_a_socket_or_loopback() {
+        let refused = |url: &str| {
+            let e = Connector::new(&PostgresConfig::new(url)).err().unwrap();
+            assert!(e.to_string().contains("TLS is required"), "{url}: {e}");
+        };
+        refused("postgres://u@db.example/x");
+        refused("host=10.1.2.3 user=u");
+        refused("host=127.0.0.1,db.example user=u");
+        // The address connected to is the `hostaddr`: a loopback name beside another
+        // address is refused.
+        refused("host=localhost hostaddr=10.0.0.1 user=u");
+        refused("host=localhost.example user=u");
+        for ok in [
+            "postgres://u@localhost/x",
+            "host=127.0.0.1 user=u",
+            "host=/var/run/postgresql user=u",
+            "host=localhost hostaddr=127.0.0.1 user=u",
+        ] {
+            assert!(Connector::new(&PostgresConfig::new(ok)).is_ok(), "{ok}");
+        }
+        let refusal = |url: &str| {
+            Connector::new(&PostgresConfig::new(url))
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        for (url, why) in [
+            ("postgres://u@localhost/x?sslmode=disable", "sslmode"),
+            ("postgres://u@localhost/x?sslmode=prefer", "sslmode"),
+            (
+                "host=localhost user=u sslnegotiation=direct",
+                "sslnegotiation",
+            ),
+            ("postgres://localhost/x", "must name a `user`"),
+            ("host=localhost dbname=x", "must name a `user`"),
+            (
+                "host=localhost user=u target_session_attrs=read-write",
+                "target_session_attrs",
+            ),
+        ] {
+            let e = refusal(url);
+            assert!(e.contains(why), "{url}: {e}");
+        }
+        let mut bad = PostgresConfig::new("postgres://u@localhost/x");
+        bad.schema = "x; drop".into();
+        assert!(Connector::new(&bad).is_err());
+    }
+
+    /// A Postgres timeout of 0 means none there: anything under 1 ms is refused.
+    #[test]
+    fn timeouts_under_a_millisecond_are_refused() {
+        let edits: [fn(&mut PostgresConfig, Duration); 4] = [
+            |c, d| c.lock_timeout = d,
+            |c, d| c.statement_timeout = d,
+            |c, d| c.idle_in_transaction_timeout = d,
+            |c, d| c.transaction_timeout = d,
+        ];
+        for edit in edits {
+            for (d, ok) in [
+                (Duration::ZERO, false),
+                (Duration::from_micros(999), false),
+                (Duration::from_millis(1), true),
+            ] {
+                let mut config = PostgresConfig::new("postgres://u@localhost/x");
+                edit(&mut config, d);
+                let out = Connector::new(&config);
+                assert_eq!(out.is_ok(), ok, "{d:?}");
+                if let Err(e) = out {
+                    assert!(e.to_string().contains("at least 1 ms"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// Every connection carries the keepalive, `TCP_USER_TIMEOUT`, connect timeout,
+    /// `search_path` and session timeouts of the config, on either route.
+    #[test]
+    fn connections_carry_the_socket_limits_and_the_schema() {
+        let mut config = PostgresConfig::new("postgres://u@localhost/x");
+        config.schema = "s1".into();
+        config.statement_timeout = Duration::from_millis(1234);
+        config.lock_timeout = Duration::from_millis(567);
+        let c = Connector::new(&config).unwrap();
+        assert!(c.pg.get_keepalives());
+        assert_eq!(c.pg.get_keepalives_idle(), Duration::from_secs(2));
+        assert_eq!(c.pg.get_keepalives_interval(), Some(Duration::from_secs(1)));
+        assert_eq!(c.pg.get_keepalives_retries(), Some(3));
+        assert_eq!(c.pg.get_tcp_user_timeout(), Some(&Duration::from_secs(5)));
+        assert_eq!(c.pg.get_connect_timeout(), Some(&Duration::from_secs(10)));
+        assert_eq!(
+            c.pg.get_options(),
+            Some("-c search_path=s1 -c statement_timeout=1234 -c lock_timeout=567")
+        );
+        assert_eq!(c.pg.get_application_name(), Some("attenuo"));
+        let Route::Plain(_, limits) = c.route else {
+            panic!("no TLS: the plain route")
+        };
+        assert_eq!(limits.keepalive_idle, Duration::from_secs(2));
+        assert_eq!(limits.keepalive_interval, Duration::from_secs(1));
+        assert_eq!(limits.keepalive_retries, 3);
+        assert_eq!(limits.tcp_user_timeout, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn retryable_codes_are_deadlock_and_serialization_only() {
+        assert!(!retryable(&AuditError::Storage("x".into())));
+        assert!(!retryable(&db_error(DeadlineMissed {
+            budget: Duration::from_secs(1)
+        })));
+        for (code, retry) in [("40001", true), ("40P01", true), ("23505", false)] {
+            let e = db_error(ServerError::for_tests("ERROR", code, "m"));
+            assert_eq!(retryable(&e), retry, "{code}");
+        }
+        assert!(pool::breaks(&tokio_postgres::Error::__private_api_timeout()));
+    }
+
+    /// A password file or client key that others may read is refused; one only its owner
+    /// may read passes.
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_must_be_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pw");
+        std::fs::write(&file, "x").unwrap();
+        let root = std::fs::metadata(&file).unwrap().uid() == 0;
+        for (mode, ok) in [
+            (0o600, true),
+            (0o400, true),
+            (0o640, root),
+            (0o440, root),
+            (0o644, false),
+            (0o604, false),
+            (0o620, false),
+            (0o610, false),
+        ] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let out = read_private(&file, "password file");
+            assert_eq!(out.is_ok(), ok, "{mode:o}");
+        }
+        // Through the config: the password is not read from a file others may read.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = PostgresConfig::new("postgres://u@localhost/x");
+        config.password = PasswordSource::File(file.clone());
+        let e = Connector::new(&config).unwrap().password().unwrap_err();
+        assert!(e.to_string().contains("may be read by others"), "{e}");
+        let key = dir.path().join("key");
+        std::fs::write(&key, "x").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        config.tls = TlsSetting::VerifyFull {
+            ca_file: dir.path().join("ca"),
+            client: Some((dir.path().join("cert"), key)),
+        };
+        let e = Connector::new(&config).err().unwrap();
+        assert!(e.to_string().contains("client key"), "{e}");
+    }
+
+    /// The pooler check passes only when every read found the marker it set.
+    #[test]
+    fn the_pooler_check_needs_every_read_to_find_its_marker() {
+        let n = "abc";
+        let hit = || Some(n.to_owned());
+        assert!(backend_kept(n, &[hit(), hit(), hit()]));
+        assert!(!backend_kept(n, &[]), "no read");
+        assert!(
+            !backend_kept(n, &[hit(), None, hit()]),
+            "a backend without it"
+        );
+        assert!(
+            !backend_kept(n, &[hit(), hit(), Some("abd".into())]),
+            "another marker"
+        );
+        assert!(!backend_kept(n, &[Some(String::new())]), "an empty setting");
+        const { assert!(PROBE_ROUNDS > 1 && PROBE_READS > 1) };
+    }
+
+    /// The role script names its schema once, and [`roles_sql`] puts another name there.
+    #[test]
+    fn the_role_script_takes_the_schema_name() {
+        assert_eq!(ROLES_SQL.matches(ROLES_SCHEMA_LINE).count(), 1);
+        assert_eq!(roles_sql("attenuo").unwrap(), ROLES_SQL);
+        let other = roles_sql("store_b").unwrap();
+        assert!(other.contains("schema_name text := 'store_b';"));
+        assert!(!other.contains(ROLES_SCHEMA_LINE));
+        assert!(roles_sql("x'; DROP").is_err());
+    }
+}

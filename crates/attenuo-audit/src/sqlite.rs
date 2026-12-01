@@ -76,6 +76,9 @@ pub use log::{
     SignerStats, SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
     MAX_BATCH, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
+/// The SQLite list, for the Postgres store's check that both lists have the same versions.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) use migrations::MIGRATIONS;
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
 pub use span_counts::SpanCountMismatch;

@@ -11,6 +11,9 @@ targets = [
   "x86_64-apple-darwin",
 ]
 all-features = false
+# The optional Postgres store's dependencies (tokio-postgres and what it brings) are checked
+# too, though the feature is off by default.
+features = ["attenuo-audit/postgres"]
 no-default-features = false
 
 [output]

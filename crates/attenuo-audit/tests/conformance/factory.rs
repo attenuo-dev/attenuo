@@ -1,6 +1,7 @@
-//! The backend factory every case runs against, and its three implementations here: the
-//! memory stores, SQLite on a file, and SQLite in memory (`:memory:`, as the server opens it
-//! without a file). A Postgres factory comes with the Postgres backend (`postgres.rs`).
+//! The backend factory every case runs against, and its implementations: the memory stores,
+//! SQLite on a file, SQLite in memory (`:memory:`, as the server opens it without a file), and,
+//! with the crate's `postgres` feature, Postgres ([`Postgres`], made by `postgres.rs` from the
+//! test database's URL).
 //!
 //! A factory opens a fresh, empty database with [`Factory::open`] (or [`Factory::open_with`],
 //! for a log that signs checkpoints) and a second handle on the same database with
@@ -97,6 +98,9 @@ pub struct Db {
     /// The database file, kept alive as long as a handle on it is, and the options it was
     /// opened with, for [`Factory::open_second`].
     file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
+    /// The Postgres schema of this database, dropped with its last handle.
+    #[cfg(feature = "postgres")]
+    pg: Option<Arc<pg::Schema>>,
 }
 
 impl Db {
@@ -110,6 +114,8 @@ impl Db {
             marker: self.marker.clone(),
             tree: self.tree.clone(),
             file: self.file.clone(),
+            #[cfg(feature = "postgres")]
+            pg: self.pg.clone(),
         }
     }
 
@@ -210,6 +216,8 @@ impl Factory for Memory {
             marker: None,
             tree: None,
             file: None,
+            #[cfg(feature = "postgres")]
+            pg: None,
         }
     }
 
@@ -246,6 +254,8 @@ fn sqlite_db(
         marker: Some(leases.clone()),
         tree: Some(leases),
         file,
+        #[cfg(feature = "postgres")]
+        pg: None,
     }
 }
 
@@ -369,5 +379,119 @@ impl Factory for SqliteMemory {
 
     fn edit(&self, db: &Db, edit: Edit) {
         sqlite_edit(db, edit);
+    }
+}
+
+/// What the Postgres backend offers today: its lease store, with the outbox and the tree
+/// reads, on one database many handles reach. The audit log, pending records and the node
+/// marker come with PR 6. Here even in a build without the backend, so that the skip list is
+/// checked against it in every build.
+pub const POSTGRES_CAPS: &[Cap] = &[Cap::SecondHandle, Cap::Outbox, Cap::LeaseTree];
+
+#[cfg(feature = "postgres")]
+pub use pg::Postgres;
+
+#[cfg(feature = "postgres")]
+mod pg {
+    use std::sync::Arc;
+
+    use attenuo_audit::{MemoryAudit, PasswordSource, PostgresConfig, PostgresLeaseStore};
+
+    use super::{Cap, Db, Edit, Factory, Options, POSTGRES_CAPS};
+
+    /// [`PostgresLeaseStore`] on a schema of its own per database (a fresh, random name,
+    /// migrated by [`Factory::open`] and dropped with the database's last handle), on the
+    /// test database. The audit log is a [`MemoryAudit`] shared by the database's handles
+    /// until the Postgres log exists (PR 6); the cases that need more of a log are skipped.
+    pub struct Postgres {
+        base: PostgresConfig,
+    }
+
+    /// One database of the suite: its schema, the log its handles share, and a handle that
+    /// drops the schema when the last [`Db`] on it goes.
+    pub(super) struct Schema {
+        config: PostgresConfig,
+        log: Arc<MemoryAudit>,
+        admin: PostgresLeaseStore,
+    }
+
+    impl Drop for Schema {
+        fn drop(&mut self) {
+            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.config.schema);
+            if let Err(e) = self.admin.execute_batch(&sql) {
+                eprintln!("conformance: could not drop {}: {e}", self.config.schema);
+            }
+        }
+    }
+
+    impl Postgres {
+        /// The factory for the database at `url` (no password in it; `PGPASSWORD` gives one
+        /// when set), checked by migrating and dropping one schema.
+        pub fn connect(url: &str) -> Result<Self, String> {
+            let mut base = PostgresConfig::new(url);
+            if std::env::var_os("PGPASSWORD").is_some() {
+                base.password = PasswordSource::Env("PGPASSWORD".into());
+            }
+            base.pool_size = 8;
+            base.checkout_timeout = std::time::Duration::from_secs(30);
+            base.io_timeout = std::time::Duration::from_secs(30);
+            let f = Self { base };
+            f.schema().map_err(|e| e.to_string())?;
+            Ok(f)
+        }
+
+        fn schema(&self) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
+            let mut config = self.base.clone();
+            config.schema = format!("conformance_{}", uuid::Uuid::new_v4().simple());
+            PostgresLeaseStore::migrate(&config)?;
+            let admin = PostgresLeaseStore::open(&config)?;
+            Ok(Arc::new(Schema {
+                config,
+                log: Arc::new(MemoryAudit::new()),
+                admin,
+            }))
+        }
+
+        fn handle(schema: Arc<Schema>) -> Db {
+            let leases = Arc::new(
+                PostgresLeaseStore::open(&schema.config).expect("open the Postgres store"),
+            );
+            Db {
+                leases: leases.clone(),
+                outbox: Some(leases.clone()),
+                log: schema.log.clone(),
+                audit: None,
+                marker: None,
+                tree: Some(leases),
+                file: None,
+                pg: Some(schema),
+            }
+        }
+    }
+
+    impl Factory for Postgres {
+        fn name(&self) -> &'static str {
+            "postgres"
+        }
+
+        fn caps(&self) -> &'static [Cap] {
+            POSTGRES_CAPS
+        }
+
+        fn open_with(&self, opts: Options) -> Db {
+            assert!(
+                opts.checkpoints.is_none(),
+                "the Postgres backend has no signed log yet (no Cap::SignedLog)"
+            );
+            Self::handle(self.schema().expect("a fresh Postgres schema"))
+        }
+
+        fn open_second(&self, db: &Db) -> Db {
+            Self::handle(db.pg.clone().expect("a Postgres handle has its schema"))
+        }
+
+        fn edit(&self, _: &Db, _: Edit) {
+            panic!("the Postgres backend has no audit rows yet (no Cap::RawEdit)")
+        }
     }
 }

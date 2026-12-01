@@ -77,6 +77,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # Path building for RFC 8705 `tls_client_auth` in attenuo-server (`src/client_pki.rs`): the
 # version rustls already brings in, with the same `ring` algorithms.
+# The Postgres client of attenuo-audit's `postgres` feature (ADR-0037): tokio-postgres, driven
+# by one private current-thread runtime per pooled connection, so the store traits stay
+# synchronous and every call can carry a client-side deadline. Off by default.
+tokio-postgres = { version = "0.7.13", default-features = false, features = ["runtime"] }
+# The socket options (keepalive, `TCP_USER_TIMEOUT`) of the connections attenuo-audit opens
+# itself, without TLS, to a loopback address. Already in the lock file through tokio-postgres.
+socket2 = { version = "0.6", features = ["all"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 clap = { version = "4", features = ["derive"] }
 toml = "1"

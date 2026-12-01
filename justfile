@@ -21,11 +21,14 @@ clippy:
 test:
     cargo test --workspace
 
-# the store conformance suite with the Postgres cases required. Until the Postgres backend exists
-# (PR 5 of docs/design/postgres-ha-plan.md) it runs the memory and SQLite cases and says no
-# Postgres case ran; from PR 5 it needs ATTENUO_TEST_POSTGRES_URL, a database the tests may use
+# the store conformance suite with the Postgres cases required, and the Postgres store's own
+# tests and unit tests; needs ATTENUO_TEST_POSTGRES_URL (no password in it; PGPASSWORD gives
+# one), a database the tests may use. ATTENUO_TEST_POSTGRES_THROWAWAY=1 also runs the role
+# script test, which changes the cluster's attenuo_* roles: only on a cluster made for tests
 test-postgres:
-    ATTENUO_REQUIRE_POSTGRES=1 cargo test -p attenuo-audit --test conformance --locked
+    ATTENUO_REQUIRE_POSTGRES=1 cargo test -p attenuo-audit --features postgres --test conformance --locked
+    ATTENUO_REQUIRE_POSTGRES=1 cargo test -p attenuo-audit --features postgres --test postgres --locked
+    cargo test -p attenuo-audit --features postgres --lib --locked
 
 # the GitHub MCP leak demo, the multi-hop delegation demo, the spend limit demo and the IdP exchange demo, end to end
 demo:
