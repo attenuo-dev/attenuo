@@ -293,6 +293,27 @@ CREATE TABLE audit_export_cursors (
     created_at        TEXT    NOT NULL,
     blind_key         BYTEA   NOT NULL CHECK (length(blind_key) = 32)
 );
+-- A cursor moves forward only, never past the head, and keeps its name, its creation time and
+-- its blind key. What the runtime role can still do to a cursor (move it forward, mark it
+-- inactive) is in ADR-0037's update of PR 6.
+CREATE FUNCTION audit_export_cursor_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+BEGIN
+    SELECT * INTO h FROM {schema}.audit_head_row();
+    IF NEW.delivered_seq > h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: an export cursor is not moved past the head';
+    END IF;
+    IF TG_OP = 'UPDATE' AND (NEW.delivered_seq < OLD.delivered_seq
+        OR NEW.name IS DISTINCT FROM OLD.name OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.blind_key IS DISTINCT FROM OLD.blind_key) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor only moves forward';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER audit_export_cursors_guard BEFORE INSERT OR UPDATE ON audit_export_cursors
+    FOR EACH ROW EXECUTE FUNCTION audit_export_cursor_guard();
 "#;
 
 /// Every step, oldest first. Append only.
@@ -373,7 +394,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                   spans    BIGINT NOT NULL CHECK (spans > 0)
               );
               CREATE FUNCTION run_spans_no_update() RETURNS trigger LANGUAGE plpgsql
-                  SET search_path = pg_catalog, {schema} AS $$
+                  SET search_path = pg_catalog, {schema}, pg_temp AS $$
               BEGIN
                   RAISE EXCEPTION 'run_spans rows are never updated (run_span_counts counts them)';
               END $$;
@@ -411,7 +432,7 @@ const RUNTIME_TABLES: &[&str] = &[
     "lease_prune_runs",
 ];
 
-fn key_hex() -> Result<String, AuditError> {
+pub(super) fn key_hex() -> Result<String, AuditError> {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 32];
     ring::rand::SystemRandom::new()
@@ -465,20 +486,7 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
         )),
         Some((found, compatible_from)) => {
             if runs_on(POSTGRES_SCHEMA_VERSION, found, compatible_from) {
-                // A schema a build of PR 5 migrated has every version and no audit tables.
-                let head: bool = get(
-                    &tx.query_one("SELECT to_regclass('audit_head') IS NOT NULL", &[])?,
-                    0,
-                )?;
-                if !head {
-                    return Err(AuditError::Storage(
-                        "the Postgres schema has no audit tables (it was migrated by a build \
-                         from before the Postgres audit log): drop it and run `attenuo store \
-                         migrate` again"
-                            .into(),
-                    ));
-                }
-                Ok(())
+                audit_ready(&mut tx)
             } else if found > POSTGRES_SCHEMA_VERSION {
                 Err(AuditError::SchemaTooNew {
                     found,
@@ -541,6 +549,7 @@ pub(crate) fn migrate(
                 });
             }
             let Some(m) = MIGRATIONS.iter().find(|m| m.version == at + 1) else {
+                audit_ready(&mut tx)?;
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
             };
@@ -585,6 +594,79 @@ pub(crate) fn migrate(
     }
 }
 
+/// The triggers of the audit tables and of the span index, by name, each name used once in
+/// the schema (ADR-0037 section 8): every one must be there and enabled for a store to open.
+const AUDIT_TRIGGERS: &[&str] = &[
+    "audit_no_update",
+    "audit_no_truncate",
+    "audit_delete",
+    "audit_chain",
+    "audit_head_covers",
+    "checkpoints_no_update",
+    "checkpoints_no_truncate",
+    "checkpoints_delete",
+    "checkpoints_insert",
+    "audit_head_no_insert_delete",
+    "audit_head_no_truncate",
+    "audit_head_forward",
+    "audit_head_names_the_top",
+    "audit_pending_insert",
+    "audit_pending_no_update",
+    "audit_pending_no_truncate",
+    "audit_pending_delete",
+    "audit_anchors_insert",
+    "audit_anchors_no_delete",
+    "audit_anchors_no_truncate",
+    "audit_anchors_update",
+    "audit_meta_changes",
+    "audit_meta_no_truncate",
+    "audit_export_cursors_guard",
+    "run_spans_no_update",
+];
+
+/// Refuse a schema at the current version that is not one this build made: one a build of
+/// PR 5 migrated (every version, no audit tables), or one whose audit triggers are missing or
+/// disabled (a schema restored without them, or a trigger an owner turned off).
+fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    let head: bool = get(
+        &tx.query_one("SELECT to_regclass('audit_head') IS NOT NULL", &[])?,
+        0,
+    )?;
+    if !head {
+        return Err(AuditError::Storage(
+            "the Postgres schema has no audit tables (it was migrated by a build from before \
+             the Postgres audit log): drop it and run `attenuo store migrate` again"
+                .into(),
+        ));
+    }
+    let rows = tx.query(
+        "SELECT t.tgname::text FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+           AND t.tgenabled IN ('O', 'A')",
+        &[],
+    )?;
+    let mut enabled = std::collections::BTreeSet::new();
+    for r in &rows {
+        let name: String = get(r, 0)?;
+        enabled.insert(name);
+    }
+    let missing: Vec<&str> = AUDIT_TRIGGERS
+        .iter()
+        .copied()
+        .filter(|n| !enabled.contains(*n))
+        .collect();
+    if !missing.is_empty() {
+        return Err(AuditError::Storage(format!(
+            "the Postgres schema's audit triggers are missing or disabled ({}): the audit \
+             tables are not protected; restore the schema from a migration and run `attenuo \
+             store migrate`",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Whether the cluster has the role `name`.
 fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
     get(
@@ -602,8 +684,8 @@ fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
 ///
 /// The audit tables as ADR-0037 section 8 lists them: the runtime role inserts into `audit`,
 /// `checkpoints` and `audit_anchors` and never updates or deletes them (the triggers refuse
-/// it too), changes only `state` and `shipped_at` of an anchor, moves `audit_head`, and
-/// inserts and deletes pending records. Only `attenuo_prune` deletes audit rows and
+/// it too), changes only `shipped_at` of an anchor, moves `audit_head`, and inserts and
+/// deletes pending records. Only `attenuo_prune` marks an anchor done and deletes audit rows and
 /// checkpoints, and only those a prune anchor covers (the delete triggers).
 fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
     if role_exists(tx, "attenuo_runtime")? {
@@ -616,7 +698,7 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              REVOKE UPDATE ON run_spans FROM attenuo_runtime;
              GRANT SELECT ON budget_meta, schema_migrations TO attenuo_runtime;
              GRANT SELECT, INSERT ON audit, checkpoints, audit_anchors TO attenuo_runtime;
-             GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_runtime;
+             GRANT UPDATE (shipped_at) ON audit_anchors TO attenuo_runtime;
              GRANT SELECT, UPDATE ON audit_head TO attenuo_runtime;
              GRANT SELECT, INSERT, DELETE ON audit_pending TO attenuo_runtime;
              GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
@@ -626,6 +708,8 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
             "GRANT USAGE ON SCHEMA {schema} TO attenuo_prune;
+             GRANT SELECT ON schema_migrations TO attenuo_prune;
+             GRANT SELECT ON audit_head TO attenuo_prune;
              GRANT SELECT, DELETE ON audit, checkpoints TO attenuo_prune;
              GRANT SELECT ON audit_anchors TO attenuo_prune;
              GRANT UPDATE (state) ON audit_anchors TO attenuo_prune;"

@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration as StdDuration;
 
 use attenuo_audit::postgres::{CommitFault, ROLES_SQL};
+use attenuo_audit::AuditExportCursors;
 use attenuo_audit::{
     entry_hash_from_json, AuditError, AuditLog, AuditRetention, AuditSink, LeaseRegistry,
     PendingRecords, PostgresAudit, PruneLimits, PRUNE_TOOL,
@@ -22,19 +23,19 @@ use time::{Duration, OffsetDateTime};
 use crate::common::record;
 use crate::{base, hold, sqlstate, wait_blocked, Schema};
 
-fn setup(test: &str) -> Option<Schema> {
+pub(crate) fn setup(test: &str) -> Option<Schema> {
     base(test).map(Schema::new)
 }
 
 /// A handle on the log of `schema`, its drain timer an hour apart (so that only the appends
 /// of a test drain pending rows, unless the test wakes it).
-fn log(schema: &Schema) -> PostgresAudit {
+pub(crate) fn log(schema: &Schema) -> PostgresAudit {
     PostgresAudit::open(&schema.config)
         .expect("open the audit log")
         .with_drain_interval(StdDuration::from_secs(3600))
 }
 
-fn issuer() -> Issuer {
+pub(crate) fn issuer() -> Issuer {
     Issuer::generate(IssuerConfig {
         issuer: "https://attenuo.test".into(),
         audience: "attenuo".into(),
@@ -43,26 +44,26 @@ fn issuer() -> Issuer {
     })
 }
 
-fn signed(schema: &Schema, issuer: &Issuer, every: u64) -> PostgresAudit {
+pub(crate) fn signed(schema: &Schema, issuer: &Issuer, every: u64) -> PostgresAudit {
     log(schema).with_checkpointing(issuer.detached_signer(), every)
 }
 
 /// Run `sql` in one transaction on the admin handle (a superuser in the tests).
-fn sql(schema: &Schema, sql: &str) -> Result<(), AuditError> {
+pub(crate) fn sql(schema: &Schema, sql: &str) -> Result<(), AuditError> {
     schema.admin.with_write_tx(|_, tx| tx.batch(sql))
 }
 
-fn refused_with(r: Result<(), AuditError>, code: &str, text: &str) {
+pub(crate) fn refused_with(r: Result<(), AuditError>, code: &str, text: &str) {
     let err = r.expect_err("refused");
     assert_eq!(sqlstate(&err).as_deref(), Some(code), "{err}");
     assert!(err.to_string().contains(text), "{err}");
 }
 
-fn now() -> OffsetDateTime {
+pub(crate) fn now() -> OffsetDateTime {
     crate::common::t0() + Duration::days(200)
 }
 
-fn limits() -> PruneLimits {
+pub(crate) fn limits() -> PruneLimits {
     PruneLimits {
         min_age: Duration::days(90),
         sink: None,
@@ -71,7 +72,7 @@ fn limits() -> PruneLimits {
 }
 
 /// The prune record, as the server writes it.
-fn prune_record(arguments: &Value) -> DecisionRecord {
+pub(crate) fn prune_record(arguments: &Value) -> DecisionRecord {
     let mut r = record(0);
     let call = ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
     r.kind = RecordKind::Admin;
@@ -88,7 +89,7 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
 
 /// A copy of the row at `from`, linked and hashed as the row at `to` after it: what a writer
 /// with an INSERT grant and knowledge of the construction could add.
-fn copy_row(from: u64, to: u64) -> String {
+pub(crate) fn copy_row(from: u64, to: u64) -> String {
     format!(
         "INSERT INTO audit (seq, prev_hash, entry_hash, record_id, at, decision, reason, \
          originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
@@ -149,11 +150,30 @@ fn the_triggers_keep_the_chain_and_the_head() {
         "P0001",
         "another record id",
     );
-    // An epoch older than the head's.
+    // An epoch older than the head's, or more than one past it.
+    for epoch in ["0", "a.epoch + 2"] {
+        refused_with(
+            sql(
+                &schema,
+                &copy_row(1, 4).replace("a.epoch FROM", &format!("{epoch} FROM")),
+            ),
+            "P0001",
+            "the head's is 1",
+        );
+    }
+    // A row at or below the head, even where no row is (here one deleted with the triggers
+    // off, as only the owner can): the chain grows at its head only.
     refused_with(
-        sql(&schema, &copy_row(1, 4).replace("a.epoch FROM", "0 FROM")),
+        sql(
+            &schema,
+            &format!(
+                "SET LOCAL session_replication_role = replica; DELETE FROM audit WHERE seq = 3; \
+                 SET LOCAL session_replication_role = origin; {}",
+                copy_row(1, 3)
+            ),
+        ),
         "P0001",
-        "older than the head",
+        "is not past the head at seq 3",
     );
     // A row with the head not moved over it: refused at the commit.
     refused_with(
@@ -176,11 +196,13 @@ fn the_triggers_keep_the_chain_and_the_head() {
         "P0001",
         "names seq 3",
     );
-    refused_with(
-        sql(&schema, "UPDATE audit_head SET seq = seq - 1 WHERE id = 1"),
-        "P0001",
-        "only moves forward",
-    );
+    for stmt in [
+        "UPDATE audit_head SET seq = seq - 1 WHERE id = 1",
+        "UPDATE audit_head SET epoch = epoch - 1 WHERE id = 1",
+        "UPDATE audit_head SET epoch = epoch + 2 WHERE id = 1",
+    ] {
+        refused_with(sql(&schema, stmt), "P0001", "only moves forward");
+    }
     // Rows are never updated, deleted outside a prune, or truncated; neither are checkpoints,
     // the head or pending rows.
     for (stmt, text) in [
@@ -273,6 +295,68 @@ fn a_pending_row_goes_only_with_its_record_in_the_chain() {
     assert!(log.verify_chain().unwrap().ok);
 }
 
+/// Whether the roles of `roles.sql` exist (made here on a throwaway cluster); `false` after
+/// saying why `test` is skipped.
+pub(crate) fn roles_ready(test: &str, config: &attenuo_audit::PostgresConfig) -> bool {
+    let probe = Schema::new(config.clone());
+    let roles = probe.admin.with_write_tx(|_, tx| {
+        tx.batch(
+            "DO $$ BEGIN IF (SELECT count(*) FROM pg_roles WHERE rolname IN \
+             ('attenuo_runtime', 'attenuo_prune')) < 2 THEN RAISE EXCEPTION 'no roles'; \
+             END IF; END $$",
+        )
+    });
+    if roles.is_ok() {
+        return true;
+    }
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() == Ok("1") {
+        probe.admin.execute_batch(ROLES_SQL).unwrap();
+        return true;
+    }
+    eprintln!(
+        "{test}: skipped, the roles of roles.sql do not exist; set \
+         ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster made for the tests"
+    );
+    false
+}
+
+/// Run `stmt` as `role` (`SET LOCAL ROLE`), in one transaction of the admin handle.
+pub(crate) fn as_role(schema: &Schema, role: &str, stmt: &str) -> Result<(), AuditError> {
+    sql(schema, &format!("SET LOCAL ROLE {role}; {stmt}"))
+}
+
+/// A row at `seq` that links to `prev` (an SQL expression) and hashes right, holding
+/// `json` (a record id `id`) at `epoch`: what a writer with the INSERT grant can build.
+pub(crate) fn forged_row(seq: u64, prev: &str, id: &str, json: &str, epoch: &str) -> String {
+    format!(
+        "INSERT INTO audit (seq, prev_hash, entry_hash, record_id, at, decision, reason, \
+         originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+         SELECT {seq}, x.p, audit_entry_hash({seq}, x.p, x.j), '{id}', 't', 'allow', 'r', \
+         's', '[]', 0, 'd', '[]', 'srv', 'tool', 'ad', NULL, '[]', x.j, 'decision', NULL, \
+         {epoch} FROM (SELECT ({prev})::text AS p, '{}'::text AS j) x",
+        json.replace('\'', "''")
+    )
+}
+
+/// The head moved over the row at `seq`.
+pub(crate) fn head_to(seq: u64) -> String {
+    format!(
+        "UPDATE audit_head SET seq = {seq}, entry_hash = (SELECT entry_hash FROM audit \
+         WHERE seq = {seq}) WHERE id = 1"
+    )
+}
+
+/// The pending row of `r`, as a revocation's transaction writes it.
+pub(crate) fn pending_sql(r: &DecisionRecord, slack: bool) -> String {
+    format!(
+        "INSERT INTO audit_pending (record_id, record_json, slack, created_at) \
+         VALUES ('{}', '{}', {slack}, 'now')",
+        r.id,
+        attenuo_audit::canonical_record_json(r).replace('\'', "''")
+    )
+}
+
 /// The runtime role inserts and reads the audit tables and can change or delete none of their
 /// rows; the prune role deletes only what an anchor covers. Needs the roles of `roles.sql`:
 /// made here on a throwaway cluster, used as they are when they exist, skipped otherwise.
@@ -281,27 +365,11 @@ fn the_runtime_role_cannot_change_or_delete_audit_rows() {
     let Some(config) = base("the_runtime_role_cannot_change_or_delete_audit_rows") else {
         return;
     };
-    {
-        let probe = Schema::new(config.clone());
-        let roles = probe.admin.with_write_tx(|_, tx| {
-            tx.batch(
-                "DO $$ BEGIN IF (SELECT count(*) FROM pg_roles WHERE rolname IN \
-                 ('attenuo_runtime', 'attenuo_prune')) < 2 THEN RAISE EXCEPTION 'no roles'; \
-                 END IF; END $$",
-            )
-        });
-        if roles.is_err() {
-            if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() == Ok("1") {
-                probe.admin.execute_batch(ROLES_SQL).unwrap();
-            } else {
-                eprintln!(
-                    "the_runtime_role_cannot_change_or_delete_audit_rows: skipped, the roles of \
-                     roles.sql do not exist; set ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster \
-                     made for the tests"
-                );
-                return;
-            }
-        }
+    if !roles_ready(
+        "the_runtime_role_cannot_change_or_delete_audit_rows",
+        &config,
+    ) {
+        return;
     }
     // Migrated with the roles there, so the grants are made.
     let schema = Schema::new(config);
@@ -311,7 +379,7 @@ fn the_runtime_role_cannot_change_or_delete_audit_rows() {
         log.append(record(i)).unwrap();
         log.settle_checkpoints().unwrap();
     }
-    let as_role = |role: &str, stmt: &str| sql(&schema, &format!("SET LOCAL ROLE {role}; {stmt}"));
+    let as_role = |role: &str, stmt: &str| as_role(&schema, role, stmt);
     // What it may do.
     as_role("attenuo_runtime", "SELECT count(*) FROM audit").unwrap();
     for stmt in [
@@ -526,7 +594,8 @@ fn the_chain_is_gap_free_under_concurrent_appends() {
 }
 
 /// An append of another handle that moves the head while a prune signs makes the prune's
-/// transaction refuse: nothing is written, and the prune made again goes through.
+/// transaction refuse; the prune starts again from its signatures, with its record made once,
+/// and goes through after the append.
 #[test]
 fn an_append_racing_a_prune_makes_it_start_again() {
     let Some(schema) = setup("an_append_racing_a_prune_makes_it_start_again") else {
@@ -540,22 +609,23 @@ fn an_append_racing_a_prune_makes_it_start_again() {
         a.settle_checkpoints().unwrap();
     }
     let appender = b.clone();
+    let r = record(10);
+    let id = r.id.to_string();
     a.on_next_prune_signed(move || {
-        appender.append(record(10)).unwrap();
+        appender.append(r).unwrap();
     });
-    let err = a
-        .prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
-        .unwrap_err();
-    assert!(
-        matches!(&err, AuditError::Storage(m) if m.contains("changed between the prune's signatures")),
-        "{err:?}"
-    );
-    assert_eq!(a.newest_anchor().unwrap(), None);
-    assert_eq!(a.len().unwrap(), 5);
+    let made = std::sync::atomic::AtomicUsize::new(0);
     let done = a
-        .prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .prune_through_expecting(2, None, &Default::default(), &limits(), &|args| {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            prune_record(args)
+        })
         .unwrap();
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The append took seq 5; the prune record came after it.
+    assert_eq!(a.entry_by_record_id(&id).unwrap().unwrap().seq, 5);
     assert_eq!(done.anchor.anchor.prune_seq, 6);
+    assert_eq!(a.newest_anchor().unwrap().unwrap(), done.anchor);
     while !a.prune_step(100).unwrap().done {}
     // An append of the same handle waits for the prune: started while the prune signs, it
     // comes after the prune record. The hook returns once the append is blocked on the
@@ -704,4 +774,402 @@ fn a_rewritten_head_latches_the_signer() {
     );
     assert_eq!(a.len().unwrap(), 2);
     assert_eq!(a.signer_state(), (true, Some(2)));
+}
+
+/// A commit lost before the server saw it, in a transaction that drained a pending row before
+/// its own record; another handle then chains the same pending row at the same seq. The lookup
+/// asks for the transaction's last record, its own: not found, so the outcome is unknown, and
+/// the signer is handed nothing that is not in the log.
+#[test]
+fn a_lost_commit_is_looked_up_by_its_last_record() {
+    let Some(schema) = setup("a_lost_commit_is_looked_up_by_its_last_record") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 100);
+    let b = Arc::new(log(&schema));
+    a.append(record(0)).unwrap();
+    let drained = record(1);
+    sql(&schema, &pending_sql(&drained, false)).unwrap();
+    a.fail_next_commit(CommitFault::LostBeforeCommit, true);
+    let other = b.clone();
+    a.before_next_lookup(move || {
+        // The lost transaction's connection is gone, so its head lock is too.
+        assert_eq!(other.append(record(3)).unwrap().seq, 3);
+    });
+    let own = record(2);
+    let own_id = own.id.to_string();
+    let err = a.append(own).unwrap_err();
+    assert!(
+        matches!(err, AuditError::OutcomeUnknown { found: false }),
+        "{err:?}"
+    );
+    assert!(a.entry_by_record_id(&own_id).unwrap().is_none());
+    assert_eq!(
+        a.entry_by_record_id(&drained.id.to_string())
+            .unwrap()
+            .unwrap()
+            .seq,
+        2
+    );
+    // Nothing false was handed to the signer: the next append and a checkpoint go through.
+    assert_eq!(a.append(record(4)).unwrap().seq, 4);
+    a.settle_checkpoints().unwrap();
+    assert_eq!(a.signer_state(), (false, None));
+}
+
+/// A commit lost before the server saw it, and a row written in the meantime under the same
+/// record id with another content (here appended by another handle): the lookup finds a row,
+/// but not the one the transaction wrote, so it is not taken as this handle's commit and
+/// nothing latches.
+#[test]
+fn a_row_forged_under_a_lost_records_id_is_not_ours() {
+    let Some(schema) = setup("a_row_forged_under_a_lost_records_id_is_not_ours") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 100);
+    let b = Arc::new(log(&schema));
+    a.append(record(0)).unwrap();
+    let own = record(1);
+    let mut forged = own.clone();
+    forged.reason = "forged".into();
+    let id = own.id.to_string();
+    a.fail_next_commit(CommitFault::LostBeforeCommit, true);
+    let other = b.clone();
+    a.before_next_lookup(move || {
+        assert_eq!(other.append(forged).unwrap().seq, 2);
+    });
+    let err = a.append(own).unwrap_err();
+    assert!(
+        matches!(err, AuditError::OutcomeUnknown { found: true }),
+        "{err:?}"
+    );
+    assert_eq!(a.entry_by_record_id(&id).unwrap().unwrap().seq, 2);
+    // Not handed to the signer as this handle's head, so its next append does not latch.
+    assert_eq!(a.append(record(2)).unwrap().seq, 3);
+    assert_eq!(a.signer_state(), (false, None));
+}
+
+/// A failed commit in a transaction that drained pending rows, for each way it can fail: the
+/// pending rows stay when it rolled back and are chained once when it went through; a drain
+/// alone whose answer is lost after its commit leaves its rows chained once.
+#[test]
+fn an_unconfirmable_commit_with_pending_rows() {
+    let Some(schema) = setup("an_unconfirmable_commit_with_pending_rows") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let seq_of = |r: &DecisionRecord| {
+        a.entry_by_record_id(&r.id.to_string())
+            .unwrap()
+            .map(|e| e.seq)
+    };
+    // Refused by the server: rolled back, the pending row stays and goes with the next append.
+    let d1 = record(100);
+    sql(&schema, &pending_sql(&d1, false)).unwrap();
+    a.fail_next_commit(CommitFault::ServerRefused, true);
+    let err = a.append(record(1)).unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Storage(m) if m.contains("not in the log")),
+        "{err:?}"
+    );
+    assert_eq!((a.pending_records().unwrap(), seq_of(&d1)), (1, None));
+    assert_eq!(a.append(record(2)).unwrap().seq, 3);
+    assert_eq!(seq_of(&d1), Some(2));
+    // Committed, its answer lost: found, the pending row chained once.
+    let d2 = record(101);
+    sql(&schema, &pending_sql(&d2, false)).unwrap();
+    a.fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let r = record(3);
+    let err = a.append(r.clone()).unwrap_err();
+    assert!(
+        matches!(err, AuditError::OutcomeUnknown { found: true }),
+        "{err:?}"
+    );
+    assert_eq!((seq_of(&d2), seq_of(&r)), (Some(4), Some(5)));
+    // Lost before the commit: unknown; the pending row stays.
+    let d3 = record(102);
+    sql(&schema, &pending_sql(&d3, false)).unwrap();
+    a.fail_next_commit(CommitFault::LostBeforeCommit, true);
+    let err = a.append(record(4)).unwrap_err();
+    assert!(
+        matches!(err, AuditError::OutcomeUnknown { found: false }),
+        "{err:?}"
+    );
+    assert_eq!(a.pending_records().unwrap(), 1);
+    assert_eq!(a.append(record(5)).unwrap().seq, 7);
+    assert_eq!(seq_of(&d3), Some(6));
+    // A drain alone, its answer lost after its commit: chained once.
+    let d4 = record(103);
+    sql(&schema, &pending_sql(&d4, false)).unwrap();
+    a.fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let got = a
+        .wait_recorded(&d4.id.to_string(), StdDuration::from_secs(10))
+        .unwrap();
+    assert_eq!(got.unwrap().seq, 8);
+    assert_eq!(a.append(record(6)).unwrap().seq, 9);
+    assert_eq!(a.pending_records().unwrap(), 0);
+    assert!(a.verify_chain().unwrap().ok);
+}
+
+/// The signer's own pass checks the rows this handle handed it before it signs over them: a
+/// handed-over row rewritten behind its back (so that it still holds together) latches the
+/// signer, and no checkpoint is stored over it.
+#[test]
+fn the_signer_checks_the_rows_it_was_handed_before_signing() {
+    let Some(schema) = setup("the_signer_checks_the_rows_it_was_handed_before_signing") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    a.append(record(0)).unwrap();
+    a.append(record(1)).unwrap();
+    sql(
+        &schema,
+        "SET LOCAL session_replication_role = replica; \
+         UPDATE audit SET record_json = replace(record_json, '\"reason\":\"', \
+         '\"reason\":\"rewritten-') WHERE seq = 2; \
+         UPDATE audit SET entry_hash = audit_entry_hash(seq, prev_hash, record_json) \
+         WHERE seq = 2; \
+         UPDATE audit_head SET entry_hash = (SELECT entry_hash FROM audit WHERE seq = 2) \
+         WHERE id = 1",
+    )
+    .unwrap();
+    let err = a.settle_checkpoints().unwrap_err();
+    assert!(
+        matches!(err, AuditError::SignerLatched { seq: 2 }),
+        "{err:?}"
+    );
+    assert_eq!(a.last_checkpoint().unwrap(), None);
+    assert_eq!(a.signer_state(), (true, Some(2)));
+}
+
+/// A verify reports what only the head shows: the newest rows gone (the log ends below the
+/// head) and a row past the head. Both states are made with the triggers off, as only the
+/// owner can.
+#[test]
+fn a_verify_checks_the_log_against_its_head() {
+    let Some(schema) = setup("a_verify_checks_the_log_against_its_head") else {
+        return;
+    };
+    let a = log(&schema);
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+    }
+    assert!(a.verify_chain().unwrap().ok);
+    // A row past the head, linked and hashed as the next one.
+    sql(
+        &schema,
+        &format!(
+            "SET LOCAL session_replication_role = replica; {}",
+            copy_row(1, 5)
+        ),
+    )
+    .unwrap();
+    let report = a.verify_chain().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(5));
+    // The newest rows deleted, the head left: the log ends below it.
+    sql(
+        &schema,
+        "SET LOCAL session_replication_role = replica; DELETE FROM audit WHERE seq >= 4",
+    )
+    .unwrap();
+    let report = a.verify_chain().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(4));
+}
+
+/// A prune's transaction takes the head before it writes: an append in flight when it starts
+/// (the head held, a row written) makes it wait, and then start again from its signatures, so
+/// it goes through after the append instead of failing on the seq the append took.
+#[test]
+fn a_prune_waits_for_an_append_in_flight() {
+    let Some(schema) = setup("a_prune_waits_for_an_append_in_flight") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    let (gate, w) = (schema.open(|_| {}), schema.open(|_| {}));
+    let in_flight = format!(
+        "SELECT 1 FROM audit_head WHERE id = 1 FOR UPDATE; {}; {}",
+        copy_row(1, 5),
+        head_to(5)
+    );
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::thread::scope(|scope| {
+        let held = hold(scope, &gate, in_flight, true);
+        let prune = scope.spawn(|| {
+            a.prune_through_expecting(2, None, &Default::default(), &limits(), &|args| {
+                made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                prune_record(args)
+            })
+        });
+        assert!(
+            wait_blocked(&w, held.pid, 1, || prune.is_finished()),
+            "the prune did not wait for the head"
+        );
+        held.finish();
+        prune.join().unwrap()
+    });
+    let done = out.unwrap();
+    assert_eq!(done.anchor.anchor.prune_seq, 6);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+    while !a.prune_step(100).unwrap().done {}
+    assert!(a.verify_chain().unwrap().ok);
+}
+
+/// Registering the export sinks while a cursor writer holds its row: the registration waits
+/// for the writer, and neither is a deadlock's victim (the writer's update would otherwise
+/// queue behind the registration's table lock while the registration waits for its row).
+#[test]
+fn registering_export_sinks_waits_for_a_cursor_writer() {
+    let Some(schema) = setup("registering_export_sinks_waits_for_a_cursor_writer") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let sink = attenuo_audit::ExportSinkSpec {
+        name: "s".into(),
+        max_lag_records: None,
+        start: attenuo_audit::ExportStart::Beginning,
+    };
+    a.export_register(std::slice::from_ref(&sink), now())
+        .unwrap();
+    let (writer, w) = (schema.open(|_| {}), schema.open(|_| {}));
+    let attempts_before = a.store().write_counters().1;
+    std::thread::scope(|scope| {
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let cursor_writer = scope.spawn(move || {
+            writer.with_write_tx(|attempt, tx| {
+                assert_eq!(attempt, 1, "the cursor writer was a deadlock's victim");
+                tx.batch("SELECT name FROM audit_export_cursors WHERE name = 's' FOR UPDATE")?;
+                pid_tx.send(tx.backend_pid()?).unwrap();
+                go_rx.recv().unwrap();
+                tx.batch("UPDATE audit_export_cursors SET max_lag_records = 5 WHERE name = 's'")
+            })
+        });
+        let pid = pid_rx.recv().unwrap();
+        let register = scope.spawn(|| a.export_register(std::slice::from_ref(&sink), now()));
+        assert!(
+            wait_blocked(&w, pid, 1, || register.is_finished()),
+            "the registration did not wait for the cursor writer"
+        );
+        go_tx.send(()).unwrap();
+        cursor_writer.join().unwrap().unwrap();
+        register.join().unwrap().unwrap();
+    });
+    // One attempt: the registration was not a deadlock's victim either.
+    assert_eq!(a.store().write_counters().1, attempts_before + 1);
+}
+
+/// An external signer that can be switched off: the signer of a checkpointing handle that
+/// goes down on demand.
+pub(crate) struct Switch {
+    key: ring::signature::Ed25519KeyPair,
+    down: std::sync::Mutex<bool>,
+}
+
+impl Switch {
+    pub(crate) fn set_down(&self, down: bool) {
+        *self.down.lock().unwrap() = down;
+    }
+}
+
+impl attenuo_token::ExternalSigner for Switch {
+    fn backend(&self) -> &'static str {
+        "switch"
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        self.key.public_key().as_ref().try_into().unwrap()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
+        if *self.down.lock().unwrap() {
+            return Err(attenuo_token::SignerError::new(
+                "switch",
+                attenuo_token::SignerErrorKind::Unavailable,
+                "switched off",
+            ));
+        }
+        Ok(self.key.sign(message).as_ref().to_vec())
+    }
+}
+
+/// An issuer whose signer can be switched off.
+pub(crate) fn switched_issuer() -> (Arc<Switch>, Issuer) {
+    let rng = ring::rand::SystemRandom::new();
+    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let switch = Arc::new(Switch {
+        key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+        down: std::sync::Mutex::new(false),
+    });
+    let issuer = Issuer::with_external_signer(
+        IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: Duration::minutes(5),
+        },
+        switch.clone(),
+    )
+    .unwrap();
+    (switch, issuer)
+}
+
+/// The checkpoint keys of `issuer`, as its JWKS gives them.
+pub(crate) fn keys(issuer: &Issuer) -> attenuo_audit::CheckpointKeys {
+    use base64::Engine as _;
+    let keys: Vec<Value> = issuer
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            serde_json::json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+                "kid": kid,
+                "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    attenuo_audit::CheckpointKeys::from_jwks(&serde_json::json!({ "keys": keys })).unwrap()
+}
+
+/// A record the server writes for an admin action of `tool`.
+pub(crate) fn admin_record(i: usize, kind: RecordKind, tool: &str) -> DecisionRecord {
+    let mut r = record(i);
+    let call = ToolCall::new("attenuo", tool, serde_json::json!({ "i": i }));
+    r.kind = kind;
+    r.server = "attenuo".into();
+    r.tool = call.tool.clone();
+    r.arguments_digest = call.arguments_digest();
+    r.decision = Decision::Allow;
+    r.chain_id = None;
+    r.reason = "admin_action".into();
+    r.originating_subject = "urn:attenuo:admin:ops".into();
+    r
+}
+
+/// A lease revocation's record.
+pub(crate) fn revocation(i: usize) -> DecisionRecord {
+    admin_record(i, RecordKind::LeaseRevoke, "admin.lease.revoke")
+}
+
+/// Append until the head is `head`.
+pub(crate) fn fill_to(log: &PostgresAudit, head: u64) {
+    let mut i = 10_000;
+    while log.checkpoint().unwrap().0 < head {
+        log.append(record(i)).unwrap();
+        i += 1;
+    }
 }

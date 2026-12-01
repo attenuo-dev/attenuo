@@ -18,14 +18,18 @@
 //! that nothing is updated or deleted (but by the prune role, under an anchor). So a bug in
 //! this file, or a runtime credential in other hands, cannot write a row that breaks the chain.
 //!
-//! **Outcome-unknown commits** (section 10). A `COMMIT` that fails is classified: a server
-//! error means the server rolled the transaction back (`left_open` in
-//! [`chain_engine::settle_commit`]: no row then proves it absent); a lost connection or a
-//! missed deadline leaves the outcome open. Either way the first record id of the transaction
-//! is looked up on another connection, and the engine answers as it does for SQLite.
+//! **Outcome-unknown commits** (section 10). A `COMMIT` that fails is classified: an `ERROR`
+//! whose SQLSTATE means the server rolled the transaction back (`left_open` in
+//! [`chain_engine::settle_commit`]: no row then proves it absent); anything else (a lost
+//! connection, a missed deadline, `FATAL`, an unknown code) leaves the outcome open. Either
+//! way the transaction's last record id is looked up on another connection (its hash commits
+//! to every entry before it), and the engine answers as it does for SQLite. A transaction of
+//! drained pending rows only is never taken as ours: another drain of the same rows writes
+//! the same entries.
 //!
-//! **Reads.** Every read is one statement, so one snapshot, bounded by the head and by the
-//! newest anchor in that statement ([`RETAINED`]). A verify reads the head, the newest seq,
+//! **Reads.** Every read is one statement, so one snapshot, bounded by the head in that
+//! statement and by the read floor (`retained!`): the newest anchor that verifies under a
+//! trusted key or that the prune role marked done, read just before (`trust.rs`). A verify reads the head, the newest seq,
 //! the checkpoints and the anchors in one `REPEATABLE READ` snapshot, walks the entries a page
 //! at a time, and reports a log whose newest row is not the head's as broken there. `len` is
 //! counted from the head.
@@ -68,21 +72,25 @@ macro_rules! entry_columns {
     };
 }
 
-/// The condition every read of `audit` adds: above the newest anchor's `through_seq` (a row a
-/// prune has not deleted yet is not read) and at or below the head, both read in the same
-/// statement, so in its snapshot.
+/// The condition every read of `audit` adds: above the floor (the parameter named, the
+/// `through_seq` of the newest anchor this handle trusts, [`Inner::floor`]: a row a prune has
+/// not deleted yet is not read, and an anchor nobody signed hides nothing) and at or below the
+/// head, read in the statement, so in its snapshot.
 macro_rules! retained {
-    () => {
-        "seq > (SELECT COALESCE(max(through_seq), 0) FROM audit_anchors) \
-         AND seq <= (SELECT seq FROM audit_head WHERE id = 1)"
+    ($floor:literal) => {
+        concat!(
+            "seq > ",
+            $floor,
+            "::bigint AND seq <= (SELECT seq FROM audit_head WHERE id = 1)"
+        )
     };
 }
 
-/// The checkpoints a read returns: from the newest anchor's `through_seq` on (the one there
-/// stays, the anchor names it).
+/// The checkpoints a read returns: from the floor on (the one there stays, the anchor names
+/// it).
 macro_rules! retained_checkpoint {
-    () => {
-        "seq >= (SELECT COALESCE(max(through_seq), 0) FROM audit_anchors)"
+    ($floor:literal) => {
+        concat!("seq >= ", $floor, "::bigint")
     };
 }
 
@@ -114,6 +122,19 @@ pub(super) fn entry_of(row: &Row) -> Result<AuditEntry, AuditError> {
         kind: get(row, 16)?,
         chain_id: get(row, 17)?,
     })
+}
+
+/// The entry at `seq`, read on `tx`, whatever the floor.
+pub(super) fn entry_at(tx: &mut Tx<'_>, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(None);
+    };
+    tx.query_opt(
+        concat!("SELECT ", entry_columns!(), " FROM audit WHERE seq = $1"),
+        &[&seq],
+    )?
+    .map(|r| entry_of(&r))
+    .transpose()
 }
 
 pub(super) fn checkpoint_of(row: &Row) -> Result<Checkpoint, AuditError> {
@@ -148,10 +169,6 @@ pub(super) struct Checkpointing {
     /// Swapped whole by [`AuditLog::set_checkpoint_signer`]; a transaction that stores a
     /// signature holds a read lock from its `kid` check to its commit.
     pub(super) signer: RwLock<attenuo_token::DetachedSigner>,
-    /// Every key this handle has signed with (`kid` to raw public key): an anchor that covers
-    /// a row this handle committed, which is gone, excuses that row only when it verifies
-    /// under one of them.
-    pub(super) known: Mutex<BTreeMap<String, Vec<u8>>>,
     pub(super) every: u64,
     pub(super) on_created: Option<CheckpointHook>,
     pub(super) on_anchor: Option<AnchorHook>,
@@ -189,8 +206,22 @@ pub(super) struct TestHooks {
     pub(super) prune_fail_at: std::sync::atomic::AtomicU8,
     pub(super) on_prune_signed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) on_pending_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once after a failed commit, before its lookup.
+    pub(super) before_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once in the next prune step, after the anchor is locked and checked, before the
+    /// deletes.
+    pub(super) on_prune_step: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once in the next refund or grant, after its bound check, before its commit.
+    pub(super) after_bound_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Appends that found the prune gate held and waited for it.
     pub(super) gate_waits: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn set_hook(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>, f: impl FnOnce() + Send + 'static) {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -211,6 +242,9 @@ pub(super) struct Inner {
     /// main store when none was given.
     pub(super) prune: Option<PostgresLeaseStore>,
     pub(super) checkpointing: Option<Checkpointing>,
+    /// The keys this handle trusts: every key it signed with, and those given with
+    /// [`PostgresAudit::with_trusted_keys`] (`trust.rs`).
+    pub(super) trust: super::trust::Trust,
     pub(super) signer: super::signer::SignerState,
     pub(super) drain: super::signer::DrainState,
     pub(super) drain_interval: Duration,
@@ -292,6 +326,7 @@ impl PostgresAudit {
                 store,
                 prune: None,
                 checkpointing: None,
+                trust: super::trust::Trust::default(),
                 signer: super::signer::SignerState::default(),
                 drain: super::signer::DrainState::default(),
                 drain_interval: DEFAULT_DRAIN_INTERVAL,
@@ -313,14 +348,23 @@ impl PostgresAudit {
     /// Sign checkpoints with `signer`: one every `every` entries (0 turns the automatic ones
     /// off), plus the checkpoints of the head asked for. Call before the first append.
     pub fn with_checkpointing(mut self, signer: attenuo_token::DetachedSigner, every: u64) -> Self {
-        let known = std::iter::once((signer.kid(), signer.public_key())).collect();
+        self.inner.trust.add(signer.kid(), signer.public_key());
         self.inner_mut().checkpointing = Some(Checkpointing {
-            known: Mutex::new(known),
             signer: RwLock::new(signer),
             every,
             on_created: None,
             on_anchor: None,
         });
+        self
+    }
+
+    /// Trust the checkpoints and anchors signed by `keys` too (the server's JWKS, with the
+    /// keys a rotation retired), besides those this handle signs with. A checkpoint or an
+    /// anchor whose key the handle does not trust counts as unsigned (`trust.rs`).
+    pub fn with_trusted_keys(self, keys: &CheckpointKeys) -> Self {
+        for (kid, key) in keys.entries() {
+            self.inner.trust.add(kid.to_owned(), key.to_vec());
+        }
         self
     }
 
@@ -356,7 +400,7 @@ impl PostgresAudit {
     ///
     /// As [`PostgresLeaseStore::open`].
     pub fn with_prune_login(mut self, config: &PostgresConfig) -> Result<Self, AuditError> {
-        let prune = PostgresLeaseStore::open(config)?;
+        let prune = PostgresLeaseStore::open_for_prune(config)?;
         self.inner_mut().prune = Some(prune);
         Ok(self)
     }
@@ -418,13 +462,8 @@ impl PostgresAudit {
     /// A store fault.
     pub fn len(&self) -> Result<u64, AuditError> {
         self.inner.store.read(|tx| {
-            let r = tx.query_one(
-                "SELECT h.seq, (SELECT COALESCE(max(through_seq), 0) FROM audit_anchors) \
-                 FROM audit_head h WHERE h.id = 1",
-                &[],
-            )?;
-            let head = seq_of(get(&r, 0)?)?;
-            let floor = seq_of(get(&r, 1)?)?;
+            let floor = super::trust::read_floor(tx, &self.inner.trust)?;
+            let head = super::trust::head_seq(tx)?;
             Ok(head.saturating_sub(floor))
         })
     }
@@ -438,21 +477,16 @@ impl PostgresAudit {
         Ok(self.len()? == 0)
     }
 
-    /// The newest checkpoint, if any.
+    /// The newest checkpoint whose signature verifies under a key this handle trusts, if
+    /// any: a row nobody signed is passed over (`trust.rs`).
     ///
     /// # Errors
     ///
     /// A store fault.
     pub fn last_checkpoint(&self) -> Result<Option<Checkpoint>, AuditError> {
-        self.inner.store.read(|tx| {
-            tx.query_opt(
-                "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
-                 ORDER BY seq DESC LIMIT 1",
-                &[],
-            )?
-            .map(|r| checkpoint_of(&r))
-            .transpose()
-        })
+        self.inner
+            .store
+            .read(|tx| super::trust::newest_signed(tx, &self.inner.trust))
     }
 
     /// Whether the signer's last pass failed, and the seq of a row it found changed after
@@ -610,7 +644,12 @@ impl PostgresAudit {
         sql: &'static str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        let rows = self.inner.store.read(|tx| tx.query(sql, params))?;
+        let rows = self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
+            let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
+            all.push(&floor);
+            tx.query(sql, &all)
+        })?;
         rows.iter().map(entry_of).collect()
     }
 }
@@ -618,7 +657,7 @@ impl PostgresAudit {
 #[cfg(any(test, feature = "testing"))]
 impl PostgresAudit {
     /// Tests: make the next append's `COMMIT` fail as `fault` says; `lookup_answers` false
-    /// makes the lookup of its first record id fail too.
+    /// makes the lookup of its last record id fail too.
     #[doc(hidden)]
     pub fn fail_next_commit(&self, fault: CommitFault, lookup_answers: bool) {
         *self
@@ -645,6 +684,26 @@ impl PostgresAudit {
             .hooks
             .gate_waits
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Tests: run `f` once, after the next commit that fails and before its lookup.
+    #[doc(hidden)]
+    pub fn before_next_lookup(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.before_lookup, f);
+    }
+
+    /// Tests: run `f` once, in the next refund's or grant's transaction, after its bound
+    /// check and before its commit.
+    #[doc(hidden)]
+    pub fn after_next_bound_check(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.after_bound_check, f);
+    }
+
+    /// Tests: run `f` once, in the next prune step's transaction, after the anchor is locked
+    /// and checked and before the deletes.
+    #[doc(hidden)]
+    pub fn on_next_prune_step(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.on_prune_step, f);
     }
 
     /// Tests: run `f` once, after the next prune signed and before its transaction.
@@ -724,13 +783,15 @@ pub(super) struct PgChainTx<'a, 'c> {
     last: Option<u64>,
     rows: Vec<(AuditEntry, String)>,
     epoch: i64,
+    /// What counts as signed (`trust.rs`).
+    trust: &'a super::trust::Trust,
     /// Tests: the step at which a prune fails on purpose.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fail_at: u8,
 }
 
 impl<'a, 'c> PgChainTx<'a, 'c> {
-    pub(super) fn new(tx: &'a mut Tx<'c>, lock: bool) -> Self {
+    pub(super) fn new(tx: &'a mut Tx<'c>, lock: bool, trust: &'a super::trust::Trust) -> Self {
         Self {
             tx,
             lock,
@@ -738,6 +799,7 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
             last: None,
             rows: Vec::new(),
             epoch: FIXED_EPOCH,
+            trust,
             #[cfg(any(test, feature = "testing"))]
             fail_at: 0,
         }
@@ -865,17 +927,15 @@ impl ChainTx for PgChainTx<'_, '_> {
         if let Some(l) = self.last {
             return Ok(l);
         }
-        let l = seq_of(get(
-            &self
-                .tx
-                .query_one("SELECT COALESCE(max(seq), 0) FROM checkpoints", &[])?,
-            0,
-        )?)?;
+        // The newest one that verifies: a checkpoint row nobody signed does not shorten the
+        // unsigned tail.
+        let l = super::trust::newest_signed_seq(self.tx, self.trust)?;
         self.last = Some(l);
         Ok(l)
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
+        storable(record_json)?;
         self.head_link()?;
         self.head = Some((entry.seq, entry.entry_hash.clone()));
         self.rows.push((entry.clone(), record_json.to_owned()));
@@ -907,8 +967,26 @@ impl ChainTx for PgChainTx<'_, '_> {
         if n == 1 {
             let newest = self.last.unwrap_or(0).max(cp.seq);
             self.last = Some(newest);
+            return Ok(true);
         }
-        Ok(n == 1)
+        // Another row holds the seq. One whose signature this handle cannot verify is not
+        // taken as signed, and cannot be replaced (no update, no delete): refused, so the
+        // signer fails and the log stops at its bound until someone looks (fail closed).
+        let stored = self
+            .tx
+            .query_opt(
+                "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
+                &[&seq],
+            )?
+            .map(|r| checkpoint_of(&r))
+            .transpose()?;
+        if stored.is_some_and(|s| !self.trust.checkpoint(&s)) {
+            return Err(AuditError::Corrupt {
+                seq: cp.seq,
+                detail: chain_engine::fault::STORED_CONFLICT.into(),
+            });
+        }
+        Ok(false)
     }
 }
 
@@ -933,6 +1011,20 @@ impl CheckpointTx for PgChainTx<'_, '_> {
     }
 }
 
+/// Whether a server `ERROR` of SQLSTATE `code` at `COMMIT` means the transaction was rolled
+/// back: a constraint or a deferred trigger refused it (`23`, `P0`), a serialization failure or
+/// deadlock (`40`), a data, syntax or privilege error (`22`, `42`), a lock or limit error
+/// (`55`, `54`), a feature or transaction-state error (`0A`, `25`), or a canceled statement
+/// (`57014`). Every other code leaves the outcome open: a connection error (`08`), an
+/// operator intervention (`57P0x`), a system or internal error (`58`, `XX`), anything new.
+fn rolled_back(code: &str) -> bool {
+    code == "57014"
+        || matches!(
+            code.get(..2),
+            Some("23" | "P0" | "40" | "22" | "42" | "55" | "54" | "0A" | "25")
+        )
+}
+
 /// The error of a commit whose answer was lost on purpose (a test).
 #[cfg(any(test, feature = "testing"))]
 fn lost(what: &str) -> AuditError {
@@ -944,6 +1036,12 @@ fn lost(what: &str) -> AuditError {
 }
 
 impl Inner {
+    /// The floor of a read: the `through_seq` of the newest anchor this handle trusts
+    /// (`trust.rs`), read on `tx`, as the last parameter of a [`retained`] read.
+    pub(super) fn floor(&self, tx: &mut Tx<'_>) -> Result<i64, AuditError> {
+        big(super::trust::read_floor(tx, &self.trust)?, "seq")
+    }
+
     /// The automatic checkpoint interval, when checkpoints are kept.
     fn every(&self) -> Option<u64> {
         self.checkpointing.as_ref().map(|c| c.every)
@@ -997,7 +1095,7 @@ impl Inner {
                 .fence(&mut tx, true)
                 .and_then(|()| tx.batch("SET LOCAL synchronous_commit = on"))
                 .map_err(|e| not(e, &mut records))?;
-            let mut ctx = PgChainTx::new(&mut tx, true);
+            let mut ctx = PgChainTx::new(&mut tx, true, &self.trust);
             let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
             self.signer
                 .check_head(&head)
@@ -1048,18 +1146,35 @@ impl Inner {
         };
         drop(tx);
         drop(conn);
-        let mut all = drained.entries.clone();
-        all.extend(appended.entries.iter().cloned());
+        // The transaction's last entry is looked up: its hash commits to every entry before
+        // it. When the batch held drained pending rows only, another transaction that drained
+        // the same rows from the same head wrote the same entries, so a match cannot tell whose
+        // commit it was: found, not ours.
+        let last: Vec<AuditEntry> = appended
+            .entries
+            .last()
+            .or(drained.entries.last())
+            .cloned()
+            .into_iter()
+            .collect();
+        #[cfg(any(test, feature = "testing"))]
+        take_hook(&self.hooks.before_lookup);
         #[cfg(any(test, feature = "testing"))]
         let found = match fault {
             Some((_, false)) => Err(AuditError::Storage("the lookup failed (test hook)".into())),
-            _ => self.lookup_first(&all),
+            _ => self.lookup(&last),
         };
         #[cfg(not(any(test, feature = "testing")))]
-        let found = self.lookup_first(&all);
-        let outcome = chain_engine::settle_commit(&all, left_open, found);
+        let found = self.lookup(&last);
+        let mut outcome = chain_engine::settle_commit(&last, left_open, found);
+        if appended.entries.is_empty() {
+            if let chain_engine::Outcome::Committed { ours } = &mut outcome {
+                *ours = false;
+            }
+        }
         if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
-            // Committed after all: handed over to the signer as any commit.
+            // Committed after all: handed over to the signer as any commit. The head handed
+            // over is the row just read back (`lookup` found it at that seq, of that hash).
             self.after_commit(&drained.entries, &appended);
         }
         Err(CommitFailure::Uncertain(Uncertain {
@@ -1117,14 +1232,15 @@ impl Inner {
         out.map_err(|e| self.commit_failed(tx, e))
     }
 
-    /// Classify a failed commit: an error the server sent (not one that ends the session)
-    /// means the server rolled the transaction back; anything else (the connection lost, the
-    /// deadline) leaves the outcome open. The connection is dropped either way.
+    /// Classify a failed commit: an `ERROR` the server sent, of a class that means it
+    /// rolled the transaction back, proves it absent; anything else (the connection lost, the
+    /// deadline, a `FATAL`, an error of class `08`, `57P0x`, `58` or `XX`, or a code this does
+    /// not know) leaves the outcome open. The connection is dropped either way.
     fn commit_failed(&self, tx: &mut Tx<'_>, e: AuditError) -> (bool, AuditError) {
         let server_rolled_back = match &e {
             AuditError::Database(db) => db
                 .downcast_ref::<ServerError>()
-                .is_some_and(|s| s.severity() == "ERROR"),
+                .is_some_and(|s| s.severity() == "ERROR" && rolled_back(s.code())),
             _ => false,
         };
         if tx.open {
@@ -1136,17 +1252,20 @@ impl Inner {
         (server_rolled_back, e)
     }
 
-    /// `(seq, entry_hash)` of the row that holds the first record id of `entries`, read on
-    /// another connection.
-    fn lookup_first(&self, entries: &[AuditEntry]) -> Result<Option<(u64, String)>, AuditError> {
+    /// `(seq, entry_hash)` of the row that holds the record id of the first of `entries`
+    /// (the caller passes one entry) at its seq, or else the first such row, read on another
+    /// connection.
+    fn lookup(&self, entries: &[AuditEntry]) -> Result<Option<(u64, String)>, AuditError> {
         let Some(first) = entries.first() else {
             return Ok(None);
         };
         let id = first.record.id.to_string();
+        let seq = big(first.seq, "seq")?;
         self.store.read(|tx| {
             tx.query_opt(
-                "SELECT seq, entry_hash FROM audit WHERE record_id = $1 ORDER BY seq LIMIT 1",
-                &[&id],
+                "SELECT seq, entry_hash FROM audit WHERE record_id = $1 \
+                 ORDER BY seq = $2 DESC, seq LIMIT 1",
+                &[&id, &seq],
             )?
             .map(|r| Ok((seq_of(get(&r, 0)?)?, get(&r, 1)?)))
             .transpose()
@@ -1207,7 +1326,7 @@ impl AuditSink for PostgresAudit {
                     "SELECT ",
                     entry_columns!(),
                     " FROM audit WHERE seq = (SELECT seq FROM audit_head WHERE id = 1) AND ",
-                    retained!()
+                    retained!("$1")
                 ),
                 &[],
             )?
@@ -1221,7 +1340,7 @@ impl AuditSink for PostgresAudit {
                 "SELECT ",
                 entry_columns!(),
                 " FROM audit WHERE seq >= $1 AND ",
-                retained!(),
+                retained!("$3"),
                 " ORDER BY seq LIMIT $2"
             ),
             &[&from, &limit(n)],
@@ -1271,10 +1390,7 @@ impl AuditLog for PostgresAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        c.known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(signer.kid(), signer.public_key());
+        self.inner.trust.add(signer.kid(), signer.public_key());
         let mut current = c
             .signer
             .write()
@@ -1288,13 +1404,14 @@ impl AuditLog for PostgresAudit {
 
     fn signing_kids(&self) -> Result<BTreeSet<String>, AuditError> {
         self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(
                     "SELECT kid FROM checkpoints WHERE ",
-                    retained_checkpoint!(),
+                    retained_checkpoint!("$1"),
                     " UNION SELECT kid FROM audit_anchors"
                 ),
-                &[],
+                &[&floor],
             )?
             .iter()
             .map(|r| get(r, 0))
@@ -1374,14 +1491,15 @@ impl AuditLog for PostgresAudit {
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
         let (from, to) = (bound(from), bound(to));
         self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(
                     "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
                      WHERE seq >= $1 AND seq <= $2 AND ",
-                    retained_checkpoint!(),
+                    retained_checkpoint!("$3"),
                     " ORDER BY seq"
                 ),
-                &[&from, &to],
+                &[&from, &to, &floor],
             )?
             .iter()
             .map(checkpoint_of)
@@ -1392,14 +1510,15 @@ impl AuditLog for PostgresAudit {
     fn checkpoints_before(&self, before: u64, n: usize) -> Result<Vec<Checkpoint>, AuditError> {
         let before = bound(before);
         self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(
                     "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq < $1 \
                      AND ",
-                    retained_checkpoint!(),
+                    retained_checkpoint!("$3"),
                     " ORDER BY seq DESC LIMIT $2"
                 ),
-                &[&before, &limit(n)],
+                &[&before, &limit(n), &floor],
             )?
             .iter()
             .map(checkpoint_of)
@@ -1412,14 +1531,15 @@ impl AuditLog for PostgresAudit {
             return Ok(None);
         };
         self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
             tx.query_opt(
                 concat!(
                     "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq >= $1 \
                      AND ",
-                    retained_checkpoint!(),
+                    retained_checkpoint!("$2"),
                     " ORDER BY seq LIMIT 1"
                 ),
-                &[&seq],
+                &[&seq, &floor],
             )?
             .map(|r| checkpoint_of(&r))
             .transpose()
@@ -1537,7 +1657,7 @@ impl AuditLog for PostgresAudit {
                               $12::timestamptz - interval '1 second') \
                          AND ($13::text IS NULL OR at::timestamptz <= \
                               $13::timestamptz + interval '1 second') AND ",
-                        retained!(),
+                        retained!("$15"),
                         " ORDER BY seq ASC LIMIT $14"
                     ),
                     &params,
@@ -1560,7 +1680,7 @@ impl AuditLog for PostgresAudit {
                               $12::timestamptz - interval '1 second') \
                          AND ($13::text IS NULL OR at::timestamptz <= \
                               $13::timestamptz + interval '1 second') AND ",
-                        retained!(),
+                        retained!("$15"),
                         " ORDER BY seq DESC LIMIT $14"
                     ),
                     &params,
@@ -1597,7 +1717,7 @@ impl AuditLog for PostgresAudit {
                     "SELECT ",
                     entry_columns!(),
                     " FROM audit WHERE seq = $1 AND ",
-                    retained!()
+                    retained!("$2")
                 ),
                 &[&seq],
             )?
@@ -1610,7 +1730,7 @@ impl AuditLog for PostgresAudit {
                 "SELECT ",
                 entry_columns!(),
                 " FROM audit WHERE record_id = $1 AND ",
-                retained!(),
+                retained!("$2"),
                 " ORDER BY seq"
             ),
             &[&id],
@@ -1635,7 +1755,7 @@ impl AuditLog for PostgresAudit {
                     entry_columns!(),
                     " FROM audit WHERE kind = $1 AND tool = $2 AND decision = $3 AND seq > $4 \
                      AND ",
-                    retained!(),
+                    retained!("$5"),
                     " ORDER BY seq LIMIT 1"
                 ),
                 &[&kind.as_str(), &tool, &decision.as_str(), &after],
@@ -1651,16 +1771,17 @@ impl AuditLog for PostgresAudit {
         let wanted: BTreeSet<&LeaseId> = leases.iter().copied().collect();
         let mut found: BTreeMap<LeaseId, AuditEntry> = BTreeMap::new();
         let rows = self.inner.store.read(|tx| {
+            let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(
                     "SELECT ",
                     entry_columns!(),
                     " FROM audit WHERE chain_id = $1 AND kind IN ('root_token', 'exchange') \
                      AND ",
-                    retained!(),
+                    retained!("$2"),
                     " ORDER BY seq"
                 ),
-                &[&chain_id],
+                &[&chain_id, &floor],
             )
         })?;
         for row in &rows {
@@ -1679,6 +1800,35 @@ impl AuditLog for PostgresAudit {
     fn flush_storage(&self) -> Result<Option<StorageFlush>, AuditError> {
         Ok(None)
     }
+}
+
+/// Refuse a record Postgres cannot store, before any write: one with the character U+0000 in
+/// a string (canonical JSON writes it as the escape `\u0000`), which the triggers' `json`
+/// functions cannot turn into text. A backslash written as text (`\\u0000` in the JSON)
+/// is not that escape and passes. SQLite stores both (`differences.rs`).
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] naming the character.
+pub(super) fn storable(record_json: &str) -> Result<(), AuditError> {
+    let bytes = record_json.as_bytes();
+    let mut backslashes = 0usize;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\\' {
+            backslashes += 1;
+            continue;
+        }
+        // An escape starts at an odd count of backslashes: `\\` pairs are text.
+        if backslashes % 2 == 1 && bytes[i..].starts_with(b"u0000") {
+            return Err(AuditError::Storage(
+                "the record holds the character U+0000, which Postgres cannot store; nothing \
+                 was written"
+                    .into(),
+            ));
+        }
+        backslashes = 0;
+    }
+    Ok(())
 }
 
 /// The canonical JSON of `record` and its id, as a pending row stores them.

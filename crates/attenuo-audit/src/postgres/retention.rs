@@ -13,11 +13,16 @@
 //! as the ADR's writer takes no batches during a prune: at most two signatures. An append of
 //! another handle that moves the head meanwhile makes the prune's transaction refuse with
 //! "changed between the prune's signatures and its transaction"; nothing is written, and the
-//! caller tries again (fail closed: a prune never signs over a head it did not read).
+//! prune starts again from its signatures, at most `PRUNE_TRIES` times in all, with its
+//! record made once (fail closed: a prune never signs over a head it did not read).
 //!
 //! **The deletes** ([`AuditRetention::prune_step`]) run as the prune login when one is set
 //! ([`PostgresAudit::with_prune_login`](super::PostgresAudit::with_prune_login)): the delete
-//! triggers refuse any other role (ADR-0037 section 8).
+//! triggers refuse any other role (ADR-0037 section 8). Before any delete, the step checks
+//! the anchor it deletes under: its signature under a key the handle trusts, a verified
+//! checkpoint at its boundary of its hash, its prune record at `prune_seq`, and its previous
+//! anchor. The triggers can check where an anchor points but not its signature, and the
+//! runtime role may insert one (`trust.rs`).
 
 use attenuo_core::DecisionRecord;
 use serde_json::Value;
@@ -25,6 +30,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::log::{bound, checkpoint_of, seq_of, PgChainTx, PostgresAudit};
+use super::trust::Trust;
 use super::{get, limit, parse_time, Tx};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::chain_engine::{self, age_cutoff, fmt_utc, ChainTx, PruneTx};
@@ -42,6 +48,10 @@ macro_rules! anchor_columns {
          archive_sha256, at, kid, signature, state, shipped_at"
     };
 }
+
+/// Times a prune is tried when another handle's append moved the head between its signatures
+/// and its transaction: so a busy log does not refuse every prune, and no prune loops.
+const PRUNE_TRIES: usize = 4;
 
 /// Most checkpoints a plan looks at below the tightest bound before it gives up.
 const PLAN_SCAN: i64 = 100_000;
@@ -82,6 +92,71 @@ pub(super) fn all_anchors(tx: &mut Tx<'_>) -> Result<Vec<StoredAnchor>, AuditErr
     .iter()
     .map(anchor_of)
     .collect()
+}
+
+/// The newest `n` stored anchors, newest first.
+pub(super) fn newest_anchors(tx: &mut Tx<'_>, n: i64) -> Result<Vec<StoredAnchor>, AuditError> {
+    tx.query(
+        concat!(
+            "SELECT ",
+            anchor_columns!(),
+            " FROM audit_anchors ORDER BY through_seq DESC LIMIT $1"
+        ),
+        &[&n],
+    )?
+    .iter()
+    .map(anchor_of)
+    .collect()
+}
+
+/// The anchor a prune step deletes under, checked before any delete (ADR-0037 section 8),
+/// since the runtime role may insert anchors and the triggers cannot check a signature: its
+/// signature under a key `trust` holds; a stored checkpoint at its boundary, of its
+/// `through_hash`, signed by a trusted key; its prune record at `prune_seq`, of its
+/// `prune_entry_hash`, the record of this prune; and the anchor before it, as it names it.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] naming what does not hold; a store fault.
+fn check_anchor(tx: &mut Tx<'_>, trust: &Trust, a: &StoredAnchor) -> Result<(), AuditError> {
+    let anchor = &a.anchor;
+    let refuse = |why: &str| {
+        AuditError::Storage(format!(
+            "the prune anchor through seq {} is not trusted ({why}); nothing was deleted",
+            anchor.through_seq
+        ))
+    };
+    if !trust.anchor(anchor) {
+        return Err(refuse("its signature does not verify under a trusted key"));
+    }
+    let through = super::big(anchor.through_seq, "seq")?;
+    let cp = tx
+        .query_opt(
+            "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
+            &[&through],
+        )?
+        .map(|r| checkpoint_of(&r))
+        .transpose()?;
+    if !cp.is_some_and(|cp| cp.head_hash == anchor.through_hash && trust.checkpoint(&cp)) {
+        return Err(refuse("no signed checkpoint of its hash at its boundary"));
+    }
+    let record = super::log::entry_at(tx, anchor.prune_seq)?;
+    if !record.is_some_and(|e| {
+        e.entry_hash == anchor.prune_entry_hash && anchor.check_prune_record(&e).is_ok()
+    }) {
+        return Err(refuse("its prune record is not in the log"));
+    }
+    let previous: Option<i64> = get(
+        &tx.query_one(
+            "SELECT max(through_seq) FROM audit_anchors WHERE through_seq < $1",
+            &[&through],
+        )?,
+        0,
+    )?;
+    if previous.map(seq_of).transpose()? != anchor.previous_through_seq {
+        return Err(refuse("it does not name the anchor before it"));
+    }
+    Ok(())
 }
 
 pub(super) fn newest_anchor(tx: &mut Tx<'_>) -> Result<Option<StoredAnchor>, AuditError> {
@@ -235,8 +310,11 @@ impl AuditRetention for PostgresAudit {
         Ok(self.pruned_through()?.map_or(1, |b| b.saturating_add(1)))
     }
 
+    /// The newest anchor this handle trusts (`trust.rs`): one nobody signed is passed over.
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
-        self.inner.store.read(newest_anchor)
+        self.inner
+            .store
+            .read(|tx| super::trust::trusted_anchor(tx, &self.inner.trust))
     }
 
     fn anchors_before(&self, before: u64, n: usize) -> Result<Vec<StoredAnchor>, AuditError> {
@@ -298,7 +376,28 @@ impl AuditRetention for PostgresAudit {
         limits: &PruneLimits,
         record: &dyn Fn(&Value) -> DecisionRecord,
     ) -> Result<PruneOutcome, AuditError> {
-        self.prune_expecting(through, archive_sha256, expect, limits, record)
+        // `record` is called at most once: a try after the first reuses its record, built from
+        // the same arguments (they name the boundary, not the head). Arguments that changed
+        // get the first record, which the prune's own checks then refuse.
+        let made: std::cell::RefCell<Option<(Value, DecisionRecord)>> =
+            std::cell::RefCell::new(None);
+        let once = |arguments: &Value| -> DecisionRecord {
+            let mut made = made.borrow_mut();
+            if let Some((_, r)) = made.as_ref() {
+                return r.clone();
+            }
+            let r = record(arguments);
+            *made = Some((arguments.clone(), r.clone()));
+            r
+        };
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.prune_expecting(through, archive_sha256.clone(), expect, limits, &once) {
+                Err(e) if tries < PRUNE_TRIES && chain_engine::is_moved(&e) => {}
+                other => return other,
+            }
+        }
     }
 
     fn verify_retained_through(
@@ -398,6 +497,10 @@ impl AuditRetention for PostgresAudit {
             else {
                 return Ok(PruneStep::default());
             };
+            // Nothing is deleted under an anchor that does not check out.
+            check_anchor(tx, &self.inner.trust, &a)?;
+            #[cfg(any(test, feature = "testing"))]
+            super::log::take_hook(&self.inner.hooks.on_prune_step);
             let b = super::big(a.anchor.through_seq, "seq")?;
             let deleted = tx.execute(
                 "DELETE FROM audit WHERE seq IN \
@@ -609,7 +712,7 @@ impl PostgresAudit {
             .load(std::sync::atomic::Ordering::SeqCst);
         // 1. The guards and what is signed, in one snapshot.
         let start = inner.store.snapshot(|tx| {
-            let mut ctx = PgChainTx::new(tx, false);
+            let mut ctx = PgChainTx::new(tx, false, &inner.trust);
             inner.check_handed_off(&mut ctx)?;
             chain_engine::prune_prepare(
                 &mut ctx,
@@ -635,19 +738,11 @@ impl PostgresAudit {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kid = current.kid();
-        let mut tried = false;
+        // Run again after a deadlock or a serialization failure, as every write is: the
+        // server rolled the attempt back, and the next one checks everything again.
         let done = inner.store.write_with(|tx| {
-            // Not run again after a deadlock: a second attempt answers as the first.
-            if tried {
-                return Err(AuditError::Storage(
-                    "the prune's transaction was rolled back by the server; nothing was \
-                     written, try again"
-                        .into(),
-                ));
-            }
-            tried = true;
             tx.batch("SET LOCAL synchronous_commit = on")?;
-            let mut ctx = PgChainTx::new(tx, true);
+            let mut ctx = PgChainTx::new(tx, true, &inner.trust);
             #[cfg(any(test, feature = "testing"))]
             {
                 ctx.fail_at = fail_at;

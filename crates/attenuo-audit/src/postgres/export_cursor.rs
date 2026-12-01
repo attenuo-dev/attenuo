@@ -226,9 +226,12 @@ impl AuditExportCursors for PostgresAudit {
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.inner.store.write(|tx| {
-            // The head and the floor as this transaction reads them; the table is locked so
-            // that two registrations run one after the other.
-            tx.batch("LOCK TABLE audit_export_cursors IN SHARE ROW EXCLUSIVE MODE")?;
+            // The head and the floor as this transaction reads them. The table is locked so
+            // that two registrations run one after the other. EXCLUSIVE, not SHARE ROW
+            // EXCLUSIVE: it also waits for a cursor writer that holds a row FOR UPDATE (ROW
+            // SHARE), so the writer's UPDATE never queues behind this lock while this
+            // transaction's UPDATE waits for the writer's row (a deadlock).
+            tx.batch("LOCK TABLE audit_export_cursors IN EXCLUSIVE MODE")?;
             let (head, head_hash) = head_of(tx)?;
             let (floor, floor_hash) = floor_of(tx)?;
             tx.execute("UPDATE audit_export_cursors SET active = false", &[])?;

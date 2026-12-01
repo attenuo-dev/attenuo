@@ -29,6 +29,11 @@
 //! - An export cursor committed past the head of the log: refused (`AuditError::Storage`)
 //!   and the cursor stays; SQLite moves the cursor there. The exporter only commits what it
 //!   read, so neither answer is reached in use; Postgres takes the stricter one, fail closed.
+//! - A record that holds the character U+0000 (in its JSON text, the escape `\u0000`):
+//!   SQLite stores it; Postgres refuses it before anything is written
+//!   (`AuditError::Storage`), because its JSON functions, which the chain trigger runs, cannot
+//!   hold that character. No record the server writes holds it (a tool's arguments are kept
+//!   as a digest), so neither answer is reached in use.
 
 use attenuo_audit::{
     AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
@@ -38,7 +43,7 @@ use attenuo_core::LeaseId;
 use time::Duration;
 
 use crate::cases::leases::{known, prune_until_deleting, wide_run, RETAIN};
-use crate::common::t0;
+use crate::common::{record, t0};
 use crate::factory::{Factory, Memory, Sqlite};
 use crate::postgres::factory_or_skip;
 
@@ -371,4 +376,34 @@ fn export_commit_past_the_head_sqlite_moves_postgres_refuses() {
     let (out, delivered) = commit(&*f);
     assert!(matches!(out, Err(AuditError::Storage(_))), "{out:?}");
     assert_eq!(delivered, 0);
+}
+
+/// A record holding U+0000: SQLite stores it, Postgres refuses it and writes nothing.
+#[test]
+fn a_record_with_u0000_sqlite_stores_postgres_refuses() {
+    let append = |f: &dyn Factory| {
+        let db = f.open();
+        let log = db.audit();
+        log.append(record(0)).unwrap();
+        let mut r = record(1);
+        r.reason = "before\u{0}after".into();
+        let out = log.append(r);
+        (
+            out,
+            log.checkpoint().unwrap().0,
+            log.append(record(2)).unwrap().seq,
+        )
+    };
+    let (out, len, next) = append(&Sqlite);
+    assert_eq!(out.unwrap().seq, 2);
+    assert_eq!((len, next), (2, 3));
+    let Some(f) = factory_or_skip("a_record_with_u0000_sqlite_stores_postgres_refuses") else {
+        return;
+    };
+    let (out, len, next) = append(&*f);
+    assert!(
+        matches!(&out, Err(AuditError::Storage(m)) if m.contains("U+0000")),
+        "{out:?}"
+    );
+    assert_eq!((len, next), (1, 2));
 }

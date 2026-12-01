@@ -592,7 +592,7 @@ impl Inner {
         let state = &self.signer;
         // 1. What is owed, in one snapshot, after the rows this handle handed over.
         let owed = self.store.snapshot(|tx| {
-            let mut ctx = PgChainTx::new(tx, false);
+            let mut ctx = PgChainTx::new(tx, false, &self.trust);
             match self.check_handed_off(&mut ctx) {
                 Err(AuditError::SignerLatched { seq }) => {
                     return Ok(Err((None, PassError::Latched { seq })))
@@ -671,7 +671,7 @@ impl Inner {
         let kid = current.kid();
         let created = self.store.write(|tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
-            let mut ctx = PgChainTx::new(tx, false);
+            let mut ctx = PgChainTx::new(tx, false, &self.trust);
             let mut created = Vec::new();
             for cp in signed {
                 let (stored, inserted) = chain_engine::store_signed(&mut ctx, cp, &kid)?;
@@ -733,18 +733,11 @@ impl Inner {
         if anchor.through_seq < seq {
             return Ok(false);
         }
-        let Some(c) = &self.checkpointing else {
-            return Ok(false);
-        };
-        let known = c.known.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(known.get(&anchor.kid).is_some_and(|key| {
-            attenuo_token::verify_detached(
-                key,
-                crate::checkpoint::ANCHOR_CONTEXT,
-                &anchor.signing_payload(),
-                &anchor.signature,
-            )
-        }))
+        // Done (only the prune role marks an anchor done, after it checked the anchor under
+        // its keys), or under a key this handle trusts: its own, or one given with
+        // `with_trusted_keys`. A prune still deleting under a key this handle does not know
+        // latches here (fail closed): restart the handle with the JWKS, or let the prune end.
+        Ok(stored.state == crate::prune::AnchorState::Done || self.trust.anchor(anchor))
     }
 }
 

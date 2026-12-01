@@ -1,0 +1,625 @@
+//! What the Postgres audit log trusts (ADR-0037 section 8): the chain grows at its head only,
+//! the trigger functions read only the audit tables, and the store relies on a checkpoint or
+//! a prune anchor only when its signature verifies under a key it knows. Each attack is made
+//! as the role that could make it: the runtime role where it has the grant, the superuser as
+//! a stand-in where only the superuser can (a temp table in these tests, or a row written with
+//! the triggers off).
+
+use std::time::Duration as StdDuration;
+
+use attenuo_audit::{
+    AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink, ExportSinkSpec,
+    ExportStart, PendingRecords, PostgresAudit, PostgresLeaseStore,
+};
+
+use crate::audit::{
+    as_role, forged_row, head_to, issuer, keys, limits, log, now, pending_sql, prune_record,
+    refused_with, revocation, roles_ready, setup, signed, sql, switched_issuer,
+};
+use crate::common::record;
+use crate::{base, Schema};
+
+/// A row of record id `id` with a JSON that names only that id.
+fn bare(id: &str) -> String {
+    format!(r#"{{"id":"{id}"}}"#)
+}
+
+const ANCHOR_COLUMNS: &str = "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, \
+     prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+     shipped_at)";
+
+/// The runtime role can insert rows, checkpoints and anchors, and none of them lets it put a
+/// row anywhere but at the head: not past a gap behind a planted anchor, not below the head
+/// where a row is missing, not back into a pruned range; nor a checkpoint past the head or of
+/// another hash, nor an anchor that is not the one a prune writes; nor jump the epoch.
+#[test]
+fn the_runtime_role_cannot_extend_or_refill_the_chain() {
+    const TEST: &str = "the_runtime_role_cannot_extend_or_refill_the_chain";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
+    let issuer = issuer();
+    let log = signed(&schema, &issuer, 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    log.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !log.prune_step(100).unwrap().done {}
+    // Rows 3 to 7 (7 the prune record), the head at 7, an anchor through 2.
+    let runtime = |stmt: &str| as_role(&schema, "attenuo_runtime", stmt);
+
+    // An anchor far past the head: refused by its insert guard.
+    refused_with(
+        runtime(&format!(
+            "{ANCHOR_COLUMNS} VALUES (1000, repeat('e', 64), 1001, repeat('f', 64), 2, NULL, \
+             't', 'k', 's', 'deleting', NULL)"
+        )),
+        "P0001",
+        "prune record is the head",
+    );
+    // An anchor naming the head as its prune record, which another transaction wrote.
+    refused_with(
+        runtime(&format!(
+            "{ANCHOR_COLUMNS} SELECT 4, (SELECT entry_hash FROM audit WHERE seq = 4), h.seq, \
+             h.entry_hash, 2, NULL, 't', 'k', 's', 'deleting', NULL FROM audit_head h"
+        )),
+        "P0001",
+        "written in its transaction",
+    );
+    // An anchor with its own prune record, through a row with no checkpoint.
+    refused_with(
+        runtime(&format!(
+            "{}; {}; {ANCHOR_COLUMNS} SELECT 5, (SELECT entry_hash FROM audit WHERE seq = 5), \
+             8, (SELECT entry_hash FROM audit WHERE seq = 8), 2, NULL, 't', 'k', 's', \
+             'deleting', NULL",
+            forged_row(
+                8,
+                "SELECT entry_hash FROM audit WHERE seq = 7",
+                "p8",
+                &bare("p8"),
+                "1"
+            ),
+            head_to(8)
+        )),
+        "P0001",
+        "a row with a checkpoint",
+    );
+    // Even with an anchor far past the head in place (planted with the triggers off), a row
+    // that jumps the head over the gap to it is refused: the chain trigger reads no anchor.
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "SET LOCAL session_replication_role = replica; {ANCHOR_COLUMNS} VALUES (1000, \
+                 repeat('e', 64), 1001, repeat('f', 64), 2, NULL, 't', 'k', 's', 'done', NULL); \
+                 SET LOCAL session_replication_role = origin; SET LOCAL ROLE attenuo_runtime; \
+                 {}; {}",
+                forged_row(1001, "repeat('e', 64)", "gap", &bare("gap"), "1"),
+                head_to(1001)
+            ),
+        ),
+        "P0001",
+        "does not link",
+    );
+    // Below the head, where a row is missing (deleted with the triggers off).
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "SET LOCAL session_replication_role = replica; DELETE FROM audit WHERE seq = 5; \
+                 SET LOCAL session_replication_role = origin; SET LOCAL ROLE attenuo_runtime; \
+                 {}",
+                forged_row(
+                    5,
+                    "SELECT entry_hash FROM audit WHERE seq = 4",
+                    "late",
+                    &bare("late"),
+                    "1"
+                )
+            ),
+        ),
+        "P0001",
+        "is not past the head at seq 7",
+    );
+    // The pruned range made again from the genesis hash.
+    refused_with(
+        runtime(&forged_row(
+            1,
+            "repeat('0', 64)",
+            "again",
+            &bare("again"),
+            "1",
+        )),
+        "P0001",
+        "is not past the head at seq 7",
+    );
+    // The epoch jumped, with a row or alone.
+    refused_with(
+        runtime(&format!(
+            "{}; {}; UPDATE audit_head SET epoch = 9223372036854775807 WHERE id = 1",
+            forged_row(
+                8,
+                "SELECT entry_hash FROM audit WHERE seq = 7",
+                "ep",
+                &bare("ep"),
+                "9223372036854775807"
+            ),
+            head_to(8)
+        )),
+        "P0001",
+        "the head's is 1",
+    );
+    refused_with(
+        runtime("UPDATE audit_head SET epoch = epoch + 2 WHERE id = 1"),
+        "P0001",
+        "only moves forward",
+    );
+    // A checkpoint past the head, or of another hash than the row's.
+    refused_with(
+        runtime(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (1000000, repeat('0', 64), 't', 'k', 's')",
+        ),
+        "P0001",
+        "is past the head at seq 7",
+    );
+    refused_with(
+        runtime(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             VALUES (5, repeat('0', 64), 't', 'k', 's')",
+        ),
+        "P0001",
+        "names another hash",
+    );
+    // An anchor's state is the prune role's to change.
+    refused_with(
+        runtime("UPDATE audit_anchors SET state = 'deleting'"),
+        "42501",
+        "",
+    );
+    // The chain still grows at its head, and verifies under the signer's keys.
+    assert_eq!(log.append(record(20)).unwrap().seq, 8);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
+/// The trigger functions name every table with its schema, so a temp table of the same name
+/// (searched first for an unqualified name) changes nothing they check. Made as the
+/// superuser, a stand-in for any role with `TEMP` on the database.
+#[test]
+fn the_audit_functions_read_only_the_audit_tables() {
+    let Some(schema) = setup("the_audit_functions_read_only_the_audit_tables") else {
+        return;
+    };
+    let s = schema.config.schema.clone();
+    let log = signed(&schema, &issuer(), 2);
+    for i in 0..4 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let fake_head = "CREATE TEMP TABLE audit_head (id int, seq bigint, entry_hash text, \
+                     epoch bigint) ON COMMIT DROP; \
+                     INSERT INTO pg_temp.audit_head VALUES (1, 2000, repeat('d', 64), 1);";
+    // The chain check and the checkpoint guard read the real head.
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "{fake_head} {}",
+                forged_row(2001, "repeat('d', 64)", "t", &bare("t"), "1")
+            ),
+        ),
+        "P0001",
+        "does not link",
+    );
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "{fake_head} INSERT INTO {s}.checkpoints (seq, head_hash, at, kid, signature) \
+                 VALUES (1500, repeat('d', 64), 't', 'k', 's')"
+            ),
+        ),
+        "P0001",
+        "is past the head at seq 4",
+    );
+    // The delete guards read the real anchors.
+    let fake_anchor = "CREATE TEMP TABLE audit_anchors (through_seq bigint, state text) \
+                       ON COMMIT DROP; \
+                       INSERT INTO pg_temp.audit_anchors VALUES (9000000, 'done');";
+    refused_with(
+        sql(
+            &schema,
+            &format!("{fake_anchor} DELETE FROM {s}.audit WHERE seq = 1"),
+        ),
+        "P0001",
+        "not covered by a prune anchor",
+    );
+    refused_with(
+        sql(
+            &schema,
+            &format!("{fake_anchor} DELETE FROM {s}.checkpoints"),
+        ),
+        "P0001",
+        "not below a prune anchor",
+    );
+    // The pending guard reads the real log.
+    let r = record(9);
+    sql(&schema, &pending_sql(&r, false)).unwrap();
+    let json = attenuo_audit::canonical_record_json(&r).replace('\'', "''");
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "CREATE TEMP TABLE audit (record_id text, record_json text) ON COMMIT DROP; \
+                 INSERT INTO pg_temp.audit VALUES ('{}', '{json}'); \
+                 DELETE FROM {s}.audit_pending",
+                r.id
+            ),
+        ),
+        "P0001",
+        "not in the audit log yet",
+    );
+    // Every function of the schema runs with the search path pinned, `pg_temp` last.
+    sql(
+        &schema,
+        "DO $$ DECLARE bad text; BEGIN \
+         SELECT string_agg(p.proname, ', ') INTO bad FROM pg_catalog.pg_proc p \
+         WHERE p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+         AND NOT EXISTS (SELECT 1 FROM unnest(p.proconfig) c \
+         WHERE c LIKE 'search\\_path=pg\\_catalog, %, pg\\_temp'); \
+         IF bad IS NOT NULL THEN RAISE EXCEPTION 'search path not pinned: %', bad; END IF; \
+         END $$",
+    )
+    .unwrap();
+    assert!(log.verify_chain().unwrap().ok);
+}
+
+/// An anchor that passes the insert guard (the runtime role's grant allows it: here written
+/// by the superuser, which the guard treats the same) but that nobody signed hides no row from
+/// a read and gets no row deleted: the prune checks its signature, the checkpoint at its
+/// boundary and its prune record first, and refuses.
+#[test]
+fn a_prune_deletes_only_under_an_anchor_it_trusts() {
+    let Some(schema) = setup("a_prune_deletes_only_under_an_anchor_it_trusts") else {
+        return;
+    };
+    let issuer = issuer();
+    let log = signed(&schema, &issuer, 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    // Its "prune record" is a copy of row 1, linked and hashed as row 7.
+    sql(
+        &schema,
+        &format!(
+            "{}; {}; {ANCHOR_COLUMNS} SELECT 4, (SELECT entry_hash FROM audit WHERE seq = 4), 7, \
+             (SELECT entry_hash FROM audit WHERE seq = 7), NULL, NULL, 't', 'k', 's', \
+             'deleting', NULL",
+            crate::audit::copy_row(1, 7),
+            head_to(7)
+        ),
+    )
+    .unwrap();
+    assert_eq!(log.len().unwrap(), 7);
+    assert_eq!(log.newest_anchor().unwrap(), None);
+    assert_eq!(log.range(1, 100).unwrap().len(), 7);
+    let err = log.prune_step(100).unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Storage(m) if m.contains("not trusted")),
+        "{err:?}"
+    );
+    assert_eq!(log.range(1, 100).unwrap().len(), 7);
+}
+
+/// A prune deletes under an anchor signed by a key it knows: a handle that signs with another
+/// key refuses an anchor of the first, until it is given the first's keys
+/// (`with_trusted_keys`, the JWKS); reads then start after the anchor.
+#[test]
+fn a_prune_trusts_only_the_keys_it_knows() {
+    let Some(schema) = setup("a_prune_trusts_only_the_keys_it_knows") else {
+        return;
+    };
+    let (first, second) = (issuer(), issuer());
+    let a = signed(&schema, &first, 2);
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    a.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    let b = signed(&schema, &second, 2);
+    let err = b.prune_step(100).unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Storage(m) if m.contains("not trusted")),
+        "{err:?}"
+    );
+    assert_eq!(b.len().unwrap(), 7);
+    let c = signed(&schema, &second, 2).with_trusted_keys(&keys(&first));
+    while !c.prune_step(100).unwrap().done {}
+    // Done: every handle reads from after the anchor (only the prune role marks one done).
+    assert_eq!(b.len().unwrap(), 5);
+    assert_eq!(b.range(1, 100).unwrap().first().unwrap().seq, 3);
+}
+
+/// A checkpoint row nobody signed (written by the superuser here; the runtime role's grant
+/// allows the same, of the right hash) is not counted: with the signer down, the bound of
+/// unsigned entries counts from the newest checkpoint that verifies. When the signer comes
+/// back, it refuses to sign over it (it cannot replace the row): fail closed.
+#[test]
+fn a_forged_checkpoint_is_neither_counted_nor_kept() {
+    let Some(schema) = setup("a_forged_checkpoint_is_neither_counted_nor_kept") else {
+        return;
+    };
+    let (switch, issuer) = switched_issuer();
+    let a = log(&schema).with_checkpointing(issuer.detached_signer(), 4);
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+    }
+    a.settle_checkpoints().unwrap();
+    assert_eq!(a.last_checkpoint().unwrap().unwrap().seq, 4);
+    switch.set_down(true);
+    crate::audit::fill_to(&a, 8);
+    sql(
+        &schema,
+        "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+         SELECT 8, entry_hash, 't', 'k', 's' FROM audit WHERE seq = 8",
+    )
+    .unwrap();
+    let mut i = 100;
+    let err = loop {
+        match a.append(record(i)) {
+            Ok(_) => i += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(err, AuditError::Signer(_)), "{err:?}");
+    let limit = attenuo_audit::ordinary_tail_limit(4);
+    let head = a.checkpoint().unwrap().0;
+    assert_eq!(head, 4 + limit - 1);
+    // Another such row where the signer signs next (the head): it refuses to sign over it.
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) \
+             SELECT {head}, entry_hash, 't', 'k', 's' FROM audit WHERE seq = {head}"
+        ),
+    )
+    .unwrap();
+    switch.set_down(false);
+    let err = a.settle_checkpoints().unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Storage(m)
+            if m.contains(&format!("corrupt audit entry at seq {head}"))),
+        "{err:?}"
+    );
+    assert_eq!(a.last_checkpoint().unwrap().unwrap().seq, 4);
+}
+
+/// A pending row is deleted only with its own record in the log, not with another record
+/// under its id; and a drain refuses to chain a pending record whose id the log holds already.
+#[test]
+fn a_pending_row_goes_only_with_its_own_record() {
+    let Some(schema) = setup("a_pending_row_goes_only_with_its_own_record") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let real = revocation(1);
+    sql(&schema, &pending_sql(&real, true)).unwrap();
+    let mut other = real.clone();
+    other.reason = "another record".into();
+    let planted = format!(
+        "{}; {}",
+        forged_row(
+            2,
+            "SELECT entry_hash FROM audit WHERE seq = 1",
+            &real.id.to_string(),
+            &attenuo_audit::canonical_record_json(&other),
+            "1"
+        ),
+        head_to(2)
+    );
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "{planted}; DELETE FROM audit_pending WHERE record_id = '{}'",
+                real.id
+            ),
+        ),
+        "P0001",
+        "not in the audit log yet",
+    );
+    sql(&schema, &planted).unwrap();
+    let err = a.append(record(5)).unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Corrupt { detail, .. } if detail.contains("in the audit log already")),
+        "{err:?}"
+    );
+    assert_eq!(a.pending_records().unwrap(), 1);
+    assert_eq!(a.len().unwrap(), 2);
+}
+
+/// The prune login needs the prune role only: a handle whose main login is the runtime role
+/// cannot delete, one given a login of the prune role alone deletes what the anchor covers,
+/// and that login cannot write an anchor.
+#[test]
+fn the_prune_login_needs_only_the_prune_role() {
+    const TEST: &str = "the_prune_login_needs_only_the_prune_role";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
+    let with_role = |role: &str| {
+        let mut c = schema.config.clone();
+        c.session_role = Some(role.into());
+        c
+    };
+    let issuer = issuer();
+    let open = || {
+        PostgresAudit::open(&with_role("attenuo_runtime"))
+            .unwrap()
+            .with_drain_interval(StdDuration::from_secs(3600))
+            .with_checkpointing(issuer.detached_signer(), 2)
+    };
+    let main = open();
+    for i in 0..6 {
+        main.append(record(i)).unwrap();
+        main.settle_checkpoints().unwrap();
+    }
+    main.prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    let err = main.prune_step(100).unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    let pruner = open()
+        .with_prune_login(&with_role("attenuo_prune"))
+        .unwrap();
+    while !pruner.prune_step(100).unwrap().done {}
+    assert_eq!(main.len().unwrap(), 5);
+    refused_with(
+        as_role(
+            &schema,
+            "attenuo_prune",
+            &format!(
+                "{ANCHOR_COLUMNS} VALUES (5, repeat('e', 64), 7, repeat('f', 64), 2, NULL, \
+                 't', 'k', 's', 'deleting', NULL)"
+            ),
+        ),
+        "42501",
+        "",
+    );
+    assert_eq!(main.append(record(9)).unwrap().seq, 8);
+}
+
+/// The runtime role cannot raise `min_reader_version` (a migration's), write a marker that is
+/// not a plain integer, lower the DPoP marker, or move an export cursor back, past the head,
+/// or to another blind key.
+#[test]
+fn the_runtime_role_cannot_bend_the_markers_or_the_cursors() {
+    const TEST: &str = "the_runtime_role_cannot_bend_the_markers_or_the_cursors";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let schema = Schema::new(config);
+    let a = log(&schema);
+    for i in 0..3 {
+        a.append(record(i)).unwrap();
+    }
+    a.export_register(
+        &[ExportSinkSpec {
+            name: "s".into(),
+            max_lag_records: None,
+            start: ExportStart::Beginning,
+        }],
+        now(),
+    )
+    .unwrap();
+    let runtime = |stmt: &str| as_role(&schema, "attenuo_runtime", stmt);
+    refused_with(
+        runtime("UPDATE audit_meta SET value = '2' WHERE key = 'min_reader_version'"),
+        "P0001",
+        "changed by a migration",
+    );
+    refused_with(
+        runtime("INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', ' 1')"),
+        "P0001",
+        "is a decimal integer",
+    );
+    runtime("INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '5')").unwrap();
+    refused_with(
+        runtime("UPDATE audit_meta SET value = '4' WHERE key = 'dpop_max_iat'"),
+        "P0001",
+        "only grows",
+    );
+    refused_with(
+        runtime("UPDATE audit_export_cursors SET delivered_seq = 4 WHERE name = 's'"),
+        "P0001",
+        "not moved past the head",
+    );
+    runtime("UPDATE audit_export_cursors SET delivered_seq = 2 WHERE name = 's'").unwrap();
+    for stmt in [
+        "UPDATE audit_export_cursors SET delivered_seq = 1 WHERE name = 's'",
+        "UPDATE audit_export_cursors SET blind_key = decode(repeat('00', 32), 'hex') \
+         WHERE name = 's'",
+    ] {
+        refused_with(runtime(stmt), "P0001", "only moves forward");
+    }
+}
+
+/// A schema whose audit triggers are missing or disabled is refused at open and by a
+/// migration; so is one a build of PR 5 migrated (no audit tables), with the advice to drop
+/// it and migrate again.
+#[test]
+fn a_schema_without_its_audit_triggers_is_refused() {
+    let Some(schema) = setup("a_schema_without_its_audit_triggers_is_refused") else {
+        return;
+    };
+    let admin = &schema.admin;
+    admin
+        .execute_batch("ALTER TABLE audit DISABLE TRIGGER audit_chain")
+        .unwrap();
+    for err in [
+        PostgresLeaseStore::open(&schema.config).unwrap_err(),
+        PostgresLeaseStore::migrate(&schema.config).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("(audit_chain)"), "{err}");
+    }
+    admin
+        .execute_batch("ALTER TABLE audit ENABLE TRIGGER audit_chain")
+        .unwrap();
+    PostgresLeaseStore::open(&schema.config).unwrap();
+    admin
+        .execute_batch("ALTER TABLE audit_head RENAME TO audit_head_gone")
+        .unwrap();
+    for err in [
+        PostgresLeaseStore::open(&schema.config).unwrap_err(),
+        PostgresLeaseStore::migrate(&schema.config).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("drop it"), "{err}");
+    }
+}
+
+/// A prune by another handle, signed with a key this handle does not know, deletes rows this
+/// handle handed to its signer: once the prune is done (only the prune role marks it done,
+/// after it checked the anchor), the rows count as gone under a prune, and the signer does
+/// not latch. It still cannot sign: the other handle's checkpoint holds the seq it would sign
+/// and does not verify under its keys. Every handle on one database needs every signer's keys
+/// (`with_trusted_keys`).
+#[test]
+fn a_finished_prune_under_another_key_does_not_latch_the_signer() {
+    let Some(schema) = setup("a_finished_prune_under_another_key_does_not_latch_the_signer") else {
+        return;
+    };
+    let (first, second) = (issuer(), issuer());
+    // No checkpoint of its own covers what it handed over, so the signer checks those rows.
+    let a = signed(&schema, &first, 100);
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+    }
+    let c = signed(&schema, &second, 2).with_trusted_keys(&keys(&first));
+    c.settle_checkpoints().unwrap();
+    c.prune_through_expecting(6, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !c.prune_step(100).unwrap().done {}
+    let err = a.settle_checkpoints().unwrap_err();
+    assert!(
+        matches!(&err, AuditError::Storage(m) if m.contains("corrupt audit entry at seq 7")),
+        "{err:?}"
+    );
+    assert_eq!(a.signer_state().1, None, "latched");
+    assert_eq!(a.append(record(9)).unwrap().seq, 8);
+}

@@ -158,7 +158,11 @@ impl std::error::Error for ServerError {}
 pub(crate) fn pg_error(e: tokio_postgres::Error) -> AuditError {
     match e.as_db_error() {
         Some(db) => db_error(ServerError {
-            severity: db.severity().to_owned(),
+            // The severity's English name (`V`), not its translation (`S`), which a server
+            // with another `lc_messages` sends.
+            severity: db
+                .parsed_severity()
+                .map_or_else(|| db.severity().to_owned(), |s| s.to_string()),
             code: db.code().code().to_owned(),
             message: db.message().to_owned(),
         }),

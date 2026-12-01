@@ -4,18 +4,21 @@
 //! ([`drain_in`]), and the drain timer does when nothing is appended (`signer.rs`).
 //!
 //! **The drain**, under the head's lock, in the append's transaction: the pending rows the
-//! statement sees, in id order, at most [`MAX_DRAIN`]; each taken while it fits under the
-//! bound: an ordinary row under [`ordinary_tail_limit`], a row whose revocation revoked a
+//! statement sees, in id order, at most [`MAX_DRAIN`] ordinary rows and [`MAX_DRAIN`] rows that
+//! may take the slack (read apart, so waiting ordinary rows never hide a slack row); each taken
+//! while it fits under the bound: an ordinary row under [`ordinary_tail_limit`], a row whose revocation revoked a
 //! lease and whose record is [`slack_eligible`] under [`slack_tail_limit`], so at the bound
 //! slack rows pass the others. The rows taken are chained first, then the batch; they are
 //! deleted in the same transaction, after their entries are inserted (the delete trigger
-//! refuses a row whose record is not in `audit`). A pending row that does not decode fails
-//! the append, fail closed: it is never skipped or dropped.
+//! refuses a row whose record, the same JSON, is not in `audit`). A pending row that does not
+//! decode, or whose record id is in the log already, fails the append, fail closed: it is
+//! never skipped or dropped. The repair is the owner's (ADR-0037's update of PR 6).
 //!
 //! **The bound** for a refund and a grant ([`check_bound`]), the last step of their
 //! transaction: under a transaction advisory lock that orders them, with `audit_head` locked
-//! `FOR SHARE` (so no append moves it or drains meanwhile), the unsigned tail plus the pending
-//! rows plus this record must stay below [`ordinary_tail_limit`]; otherwise the transaction
+//! `FOR SHARE` (so no append moves it or drains meanwhile), the unsigned tail (from the newest
+//! checkpoint that verifies, `trust.rs`) plus the pending rows, this record's among them, must
+//! stay below [`ordinary_tail_limit`], as the drain then takes them all; otherwise the transaction
 //! fails with [`AuditError::Signer`] (kind `unavailable`) and nothing is applied. A revocation
 //! is never refused. Without automatic checkpoints (`every` unset or 0) there is no bound, as
 //! for an append.
@@ -26,6 +29,7 @@ use attenuo_core::{DecisionRecord, LeaseId};
 use time::OffsetDateTime;
 
 use super::log::{pending_json, seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
+use super::trust::Trust;
 use super::{fmt_time, get, Tx};
 use crate::approval::{Approval, Approver};
 use crate::audit_store::AuditLog;
@@ -58,7 +62,12 @@ pub(super) fn drain_in(
 ) -> Result<Drained, AuditError> {
     let (head, _) = ctx.head_link()?;
     let rows = ctx.tx.query(
-        "SELECT id, record_id, record_json, slack FROM audit_pending ORDER BY id LIMIT $1",
+        "SELECT id, record_id, record_json, slack FROM ( \
+           (SELECT id, record_id, record_json, slack FROM audit_pending WHERE NOT slack \
+            ORDER BY id LIMIT $1) \
+           UNION ALL \
+           (SELECT id, record_id, record_json, slack FROM audit_pending WHERE slack \
+            ORDER BY id LIMIT $1)) p ORDER BY id",
         &[&MAX_DRAIN],
     )?;
     if rows.is_empty() {
@@ -114,6 +123,19 @@ pub(super) fn drain_in(
     if records.is_empty() {
         return Ok(Drained::default());
     }
+    // A pending record whose id is in the log already is not chained a second time: its row
+    // was written beside one that is there (fail closed, as for a row that does not decode).
+    let taken: Vec<String> = records.iter().map(|r| r.id.to_string()).collect();
+    if let Some(r) = ctx.tx.query_opt(
+        "SELECT record_id FROM audit WHERE record_id = ANY($1) LIMIT 1",
+        &[&taken],
+    )? {
+        let id: String = get(&r, 0)?;
+        return Err(AuditError::Corrupt {
+            seq: 0,
+            detail: format!("pending record {id} is in the audit log already"),
+        });
+    }
     let appended = chain_engine::append_in(ctx, records, None, false).map_err(|(e, _)| e)?;
     Ok(Drained {
         ids,
@@ -150,24 +172,25 @@ pub(super) fn check_bound(
     tx: &mut Tx<'_>,
     every: Option<u64>,
     backend: &'static str,
+    trust: &Trust,
 ) -> Result<(), AuditError> {
     let Some(every) = every.filter(|e| *e > 0) else {
         return Ok(());
     };
     tx.lock_keys([("audit_pending_bound", vec![])])?;
     tx.query_one("SELECT seq FROM audit_head WHERE id = 1 FOR SHARE", &[])?;
-    // A new statement, so a new snapshot, taken with the head locked.
+    // New statements, so new snapshots, taken with the head locked.
     let r = tx.query_one(
-        "SELECT (SELECT seq FROM audit_head WHERE id = 1), \
-         (SELECT COALESCE(max(seq), 0) FROM checkpoints), \
-         (SELECT count(*) FROM audit_pending)",
+        "SELECT (SELECT seq FROM audit_head WHERE id = 1), (SELECT count(*) FROM audit_pending)",
         &[],
     )?;
     let head = seq_of(get(&r, 0)?)?;
-    let last = seq_of(get(&r, 1)?)?;
-    let pending = seq_of(get(&r, 2)?)?;
+    let pending = seq_of(get(&r, 1)?)?;
+    let last = super::trust::newest_signed_seq(tx, trust)?;
     let tail = head.saturating_sub(last);
-    if tail.saturating_add(pending).saturating_add(1) >= ordinary_tail_limit(every) {
+    // `pending` counts this record's row: the drain chains every one of them at the seqs
+    // after the head, the last at `head + pending`, which must stay below the limit.
+    if tail.saturating_add(pending) >= ordinary_tail_limit(every) {
         return Err(AuditError::Signer(attenuo_token::SignerError::new(
             backend,
             attenuo_token::SignerErrorKind::Unavailable,
@@ -189,6 +212,7 @@ fn insert_pending(
     now: OffsetDateTime,
 ) -> Result<String, AuditError> {
     let (id, json) = pending_json(record);
+    super::log::storable(&json)?;
     let at = fmt_time(now)?;
     tx.execute(
         "INSERT INTO audit_pending (record_id, record_json, slack, created_at) \
@@ -219,7 +243,9 @@ impl PostgresAudit {
             let (value, record, slack) = f(tx)?;
             let record_id = insert_pending(self, tx, &record, slack, now)?;
             if bounded {
-                check_bound(tx, every, backend)?;
+                check_bound(tx, every, backend, &self.inner.trust)?;
+                #[cfg(any(test, feature = "testing"))]
+                super::log::take_hook(&self.inner.hooks.after_bound_check);
             }
             Ok(Recorded { value, record_id })
         })?;

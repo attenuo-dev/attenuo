@@ -489,7 +489,8 @@ pub(crate) enum Outcome {
 
 /// The rule of ADR-0037 section 10 for a commit whose outcome was open, the same for every
 /// store: `found` is the store's lookup of the first record id of `entries` (the entries the
-/// transaction wrote), as `(seq, entry_hash)` of the row that holds it, and `left_open` says
+/// transaction wrote; Postgres passes its last entry alone), as `(seq, entry_hash)` of the
+/// row that holds it, and `left_open` says
 /// whether the store's transaction was still open right after the failed commit (the store
 /// then rolled it back before the lookup, and the lookup fails if it could not).
 ///
@@ -1408,10 +1409,16 @@ pub(crate) fn prune_sign(
 /// another prune committed, the key was swapped): nothing is written, and a new request signs
 /// again.
 fn moved(what: &str) -> AuditError {
-    AuditError::Storage(format!(
-        "{what} changed between the prune's signatures and its transaction; nothing was \
-         written, try again"
-    ))
+    AuditError::Storage(format!("{what} {MOVED}; nothing was written, try again"))
+}
+
+/// What [`moved`] says happened.
+const MOVED: &str = "changed between the prune's signatures and its transaction";
+
+/// Whether `e` is a prune refused because the log moved between its signatures and its
+/// transaction ([`prune_commit`]): nothing was written, and the prune can be run again.
+pub(crate) fn is_moved(e: &AuditError) -> bool {
+    matches!(e, AuditError::Storage(m) if m.contains(MOVED))
 }
 
 /// The transaction of a prune signed by [`prune_sign`], inside `tx`; the store then commits

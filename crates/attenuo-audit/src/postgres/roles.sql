@@ -20,16 +20,19 @@
 -- * attenuo_runtime (no login): the group that holds the server's grants. The migrations
 --   grant it the lease-store tables and the audit tables (`GRANT ... TO attenuo_runtime`):
 --   on `audit`, `checkpoints` and `audit_anchors` only `SELECT` and `INSERT` (and an anchor's
---   `state` and `shipped_at`), so it can neither change nor delete an audit row.
+--   `shipped_at`), so it can neither change nor delete an audit row. The triggers limit what
+--   it may insert: a row only at the head, a checkpoint only of a row's hash, an anchor only
+--   in the transaction that writes its prune record.
 -- * attenuo_runtime_a, attenuo_runtime_b (login): the server's two logins, members of
 --   attenuo_runtime. Postgres keeps one password per role, so a rotation switches the server
 --   to the idle login, lets connections recycle, then changes the other's password.
 -- * attenuo_prune (no login): the group that may delete pruned audit rows. The migrations
---   grant it `DELETE` on `audit` and `checkpoints`, and the delete triggers let it remove
---   only rows a prune anchor covers. Make the login that runs the prune deletes a member of
---   it and of attenuo_runtime (`GRANT attenuo_prune, attenuo_runtime TO ...`), since a store
---   opened with that login reads the runtime tables too; the server's runtime logins should
---   not be members of attenuo_prune.
+--   grant it what a prune's deletes read (`SELECT` on the audit tables, the head and the
+--   schema version), `DELETE` on `audit` and `checkpoints` and an anchor's `state`; the
+--   delete triggers let it remove only rows a prune anchor covers, and the store deletes
+--   only under an anchor whose signature it checked. Make the login that runs the prune
+--   deletes a member of it alone (`GRANT attenuo_prune TO ...`); the server's runtime logins
+--   should not be members of attenuo_prune.
 --
 -- Running it again is safe. A role that exists already keeps its password and memberships;
 -- the script stops with an error if it is a superuser or may create roles or databases or

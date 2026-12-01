@@ -317,6 +317,11 @@ impl CheckpointKeys {
         Ok(Self { keys })
     }
 
+    /// Every key, `kid` to raw public key.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.keys.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+    }
+
     /// Whether the JWKS held no usable Ed25519 key.
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
