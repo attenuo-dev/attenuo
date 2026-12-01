@@ -976,6 +976,7 @@ fn old_record(i: usize, days_ago: i64) -> attenuo_core::DecisionRecord {
         search: None,
         id_jag_ceiling: None,
         upstream_credential: None,
+        single_writer: None,
     }
 }
 

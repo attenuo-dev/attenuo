@@ -35,6 +35,7 @@ pub mod filesystem;
 mod golden_edge_tests;
 #[cfg(test)]
 mod golden_tests;
+mod latch_marker;
 mod leases;
 mod liveness;
 mod log;
@@ -48,6 +49,9 @@ mod schema;
 mod signer;
 #[cfg(test)]
 mod signer_tests;
+mod single_writer;
+#[cfg(test)]
+mod single_writer_tests;
 mod span_counts;
 #[cfg(test)]
 mod tests;
@@ -68,6 +72,11 @@ pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
+pub use latch_marker::{
+    single_writer_latch, Acknowledged, ForeignRow, SingleWriterAck, SingleWriterMarker,
+    SingleWriterReport, ACKNOWLEDGE_REASON, ACKNOWLEDGE_SUBJECT, ACKNOWLEDGE_TOOL,
+    FOREIGN_ROWS_SHOWN, SINGLE_WRITER_ACK_KEY, SINGLE_WRITER_MARKER_KEY,
+};
 pub use leases::SqliteLeaseStore;
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
@@ -81,6 +90,7 @@ pub use log::{
 pub(crate) use migrations::MIGRATIONS;
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
+pub use single_writer::SingleWriterLatch;
 pub use span_counts::SpanCountMismatch;
 pub use wal::{
     WalCheckpoint, WalStats, CHECKPOINT_PRESYNC_LEAD, DEFAULT_WAL_CHECKPOINT_INTERVAL,

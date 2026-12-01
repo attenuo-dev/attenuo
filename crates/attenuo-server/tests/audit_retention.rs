@@ -77,6 +77,7 @@ fn record(i: usize, at: OffsetDateTime) -> DecisionRecord {
         search: None,
         id_jag_ceiling: None,
         upstream_credential: None,
+        single_writer: None,
     }
 }
 

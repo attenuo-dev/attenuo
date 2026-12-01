@@ -118,6 +118,7 @@
   - [ADR-0035: External signer](decisions/0035-external-signer.md)
   - [ADR-0036: Audit records to a SIEM](decisions/0036-audit-export-to-siem.md)
   - [ADR-0037: Postgres and high availability](decisions/0037-postgres-and-high-availability.md)
+  - [ADR-0038: Single-writer latch](decisions/0038-single-writer-latch.md)
 
 # Research
 

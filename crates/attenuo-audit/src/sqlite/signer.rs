@@ -108,6 +108,9 @@ pub(super) enum PassError {
     Refused { seq: u64, fault: &'static str },
     /// The row at `seq` is not the one this process committed there: the signer is latched.
     Latched { seq: u64 },
+    /// The head is not the one this process wrote last: the single-writer latch is closed
+    /// (`single_writer.rs`).
+    SingleWriter(super::SingleWriterLatch),
 }
 
 impl std::fmt::Display for PassError {
@@ -117,6 +120,7 @@ impl std::fmt::Display for PassError {
             Self::Store(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
+            Self::SingleWriter(l) => write!(f, "{}", l.error()),
         }
     }
 }
@@ -130,6 +134,9 @@ impl PassError {
                 seq,
                 fault: fault::class(&detail),
             },
+            AuditError::SingleWriterLatched { expected, found } => {
+                Self::SingleWriter(super::SingleWriterLatch { expected, found })
+            }
             other => Self::Store(other.to_string()),
         }
     }
@@ -139,6 +146,7 @@ impl PassError {
         match self {
             Self::Signer(s) => AuditError::Signer(s.clone()),
             Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
+            Self::SingleWriter(l) => l.error(),
             other => AuditError::Storage(format!("checkpoint not stored: {other}")),
         }
     }
@@ -787,6 +795,9 @@ impl Inner {
         let kid = current.kid();
         let created = with_full_sync(conn, self.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // The connection was let go while the pass signed: another process may have
+            // written since. Nothing is stored over its rows (ADR-0038).
+            self.check_single_writer_head(&tx)?;
             let mut created = Vec::new();
             for cp in signed {
                 let (stored, inserted) = chain_engine::store_signed(
@@ -957,9 +968,14 @@ impl Inner {
     ///
     /// # Errors
     ///
+    /// [`AuditError::SingleWriterLatched`] when the head is not the one this process wrote
+    /// last ([`SqliteAudit::with_single_writer`](super::SqliteAudit::with_single_writer));
     /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
     /// fault.
     pub(super) fn check_handed_off(&self, conn: &Connection) -> Result<(), AuditError> {
+        // First: once another process has written to the log, nothing is signed or pruned
+        // over its rows (ADR-0038).
+        self.check_single_writer_head(conn)?;
         if let Some(seq) = self.signer.latched() {
             return Err(AuditError::SignerLatched { seq });
         }

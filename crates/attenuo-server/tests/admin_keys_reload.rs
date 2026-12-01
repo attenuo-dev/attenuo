@@ -376,6 +376,7 @@ fn record(i: usize, at: time::OffsetDateTime) -> DecisionRecord {
         search: None,
         id_jag_ceiling: None,
         upstream_credential: None,
+        single_writer: None,
     }
 }
 

@@ -201,6 +201,25 @@ pub enum AuditError {
         /// The lookup of the batch's first record id found it: the batch is in the log.
         found: bool,
     },
+    /// The single-writer latch is closed (ADR-0038): a write transaction of this store found
+    /// the log's head at `found`, not at `expected`, the head this store wrote last (or found
+    /// when the latch was turned on), and not at a batch of its own whose commit had an
+    /// unknown outcome. Another process wrote to the log. The append batch, signer pass or
+    /// prune that found it writes nothing, and until the process restarts every append, pass
+    /// and prune is refused with this error, before anything is written: the store never
+    /// chains onto, overwrites or removes the other writer's rows. The record of a refused
+    /// append is not in the log, so its caller may undo what it charged.
+    #[error(
+        "the audit log's head is at seq {found}, not at seq {expected} where this process \
+         wrote it last: another process wrote to the log, so this process writes nothing more \
+         until it restarts"
+    )]
+    SingleWriterLatched {
+        /// The seq of the head this store wrote last.
+        expected: u64,
+        /// The seq of the head found instead.
+        found: u64,
+    },
 }
 
 impl AuditError {

@@ -1048,7 +1048,9 @@ fn open_storage(
                 .with_append_limits(append_queue, append_timeout)
                 .with_checkpointing(signer, cfg.checkpoint_every)
                 .with_checkpoint_hook(count)
-                .with_anchor_hook(ship_anchor),
+                .with_anchor_hook(ship_anchor)
+                // The one store this server writes the log through (ADR-0038).
+                .with_single_writer()?,
         );
         audit.start_checkpoint_signer();
         watch_append_shedding(&wal_metrics, &audit);
@@ -1085,7 +1087,11 @@ fn open_storage(
             .with_checkpoint_hook(count)
             .with_anchor_hook(ship_anchor)
             .with_wal_checkpoints(wal_interval)
-            .with_context(|| format!("starting the WAL checkpointer for {path}"))?,
+            .with_context(|| format!("starting the WAL checkpointer for {path}"))?
+            // The one store this server writes the log through: another process's append
+            // latches it (ADR-0038). After the fence, so the head it takes is this server's.
+            .with_single_writer()
+            .with_context(|| format!("reading the audit log head of {path}"))?,
     );
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
