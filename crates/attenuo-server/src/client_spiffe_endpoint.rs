@@ -1288,6 +1288,12 @@ mod tests {
             .with_writer(move || w.clone())
             .with_ansi(false)
             .finish();
+        // A second dispatcher that lives as long as the process. Without it, a
+        // test's dispatcher can be the only one when another test drops its own,
+        // and tracing's cached callsite interest and max level, rebuilt from the
+        // dispatchers alive at that moment, can then leave this test's events off.
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
         let out = tracing::subscriber::with_default(sub, f);
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         (out, text)

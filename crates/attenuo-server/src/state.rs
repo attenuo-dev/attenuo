@@ -384,7 +384,10 @@ impl AppState {
             .with_metrics(metrics.clone())
             .with_approval_ttl(config.approvals.ttl())
             .with_decline_block(config.approvals.decline_block())
-            .with_approval_verifier(keys.clone());
+            .with_approval_verifier(keys.clone())
+            // A call that took an approval whose grant is being recorded waits for that
+            // record no longer than an append waits in the writer's queue.
+            .with_decide_wait(config.audit.append_limits()?.1);
         let trace_settings = config.telemetry.resolve()?;
         let trace = trace_settings
             .as_ref()

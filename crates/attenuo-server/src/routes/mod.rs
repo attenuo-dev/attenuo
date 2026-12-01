@@ -193,6 +193,45 @@ pub(crate) fn register_issued(
     Ok(())
 }
 
+/// Revoke the lease of a token whose issuance record could not be written: the token is
+/// dropped unanswered, and its lease must not stay live without a record. The revocation is
+/// tried a few times ([`retry_undo`](crate::authz::quarantine::retry_undo)). If it still
+/// fails, the lease is refused in memory as `lease_revoked` until `token_exp` (the server
+/// holds the only copy of the token, and drops it; the hold covers a chain built from the
+/// record, which may be in the log), and the failure is logged and counted
+/// (`undo_failed_total{kind="lease_issue"}`). An unknown lease needs no revocation.
+pub(crate) fn undo_issuance(
+    state: &AppState,
+    lease: &LeaseId,
+    token_exp: OffsetDateTime,
+    now: OffsetDateTime,
+) {
+    let undone = crate::authz::quarantine::retry_undo(|| {
+        match state.leases.revoke(lease, "audit_error", now) {
+            Ok(_) | Err(attenuo_audit::AuditError::UnknownLease(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    });
+    if let Err((e, tries)) = undone {
+        state
+            .pipeline
+            .quarantine()
+            .hold_unrevoked(lease, token_exp, now);
+        state
+            .metrics
+            .undo_failed(crate::authz::quarantine::UndoKind::LeaseIssue);
+        tracing::error!(
+            lease = %lease.0,
+            error = %e,
+            tries,
+            expires_at = %token_exp,
+            "could not revoke the lease of an issuance that was not recorded; it is refused in \
+             memory until it expires or the server restarts: revoke it with \
+             POST /admin/leases/revoke once the lease store accepts writes"
+        );
+    }
+}
+
 /// Prefix of subjects reserved for the server's own audit records. No user can have one:
 /// IdP intake and the dev root mint refuse a subject that starts with it (SR-34).
 pub const RESERVED_SUBJECT_PREFIX: &str = "urn:attenuo:";

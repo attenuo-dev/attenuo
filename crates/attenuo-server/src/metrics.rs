@@ -236,6 +236,8 @@ pub struct Metrics {
     /// Allowed calls stopped by the lease re-check after the append whose follow-up `deny`
     /// record could not be written (ADR-0037 section 11).
     lease_recheck_unrecorded: AtomicU64,
+    /// Undos of an unrecorded change that failed, by [`UNDO_KINDS`] (`undo_failed_total`).
+    undo_failed: [AtomicU64; UNDO_KINDS.len()],
     /// When the last audit append failed, as milliseconds since `epoch` plus one; 0 when the
     /// last append succeeded or none has failed (`/readyz`, see
     /// [`audit_append_failing`](Metrics::audit_append_failing)).
@@ -362,6 +364,15 @@ pub struct Metrics {
     signer_shown: std::sync::atomic::AtomicU8,
 }
 
+/// The `kind` labels of `undo_failed_total`: what the undo that failed was for
+/// (`authz::quarantine::UndoKind`, in its order).
+pub const UNDO_KINDS: [&str; 4] = [
+    "approval_request",
+    "approval_decision",
+    "lease_issue",
+    "lease_renew",
+];
+
 /// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
 /// refund).
@@ -394,6 +405,7 @@ impl Default for Metrics {
             audit_append_errors: AtomicU64::default(),
             audit_outcome_unknown: AtomicU64::default(),
             lease_recheck_unrecorded: AtomicU64::default(),
+            undo_failed: Default::default(),
             audit_append_failed_at: AtomicU64::default(),
             epoch: std::time::Instant::now(),
             audit_checkpoints: AtomicU64::default(),
@@ -604,6 +616,14 @@ impl Metrics {
     pub fn lease_recheck_unrecorded(&self) {
         self.lease_recheck_unrecorded
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one undo of an unrecorded change that failed (`undo_failed_total{kind}`): the
+    /// change is held in memory instead (`authz::quarantine`).
+    pub(crate) fn undo_failed(&self, kind: crate::authz::quarantine::UndoKind) {
+        if let Some(i) = UNDO_KINDS.iter().position(|k| *k == kind.as_str()) {
+            self.undo_failed[i].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Count one HTTP response by route template (`unmatched` for none) and status code.
@@ -1167,6 +1187,22 @@ impl Metrics {
              record could not be written; each was still refused.",
             &self.lease_recheck_unrecorded,
         );
+        header_lines(
+            &mut out,
+            "undo_failed_total",
+            "Changes whose audit record could not be written and whose undo then failed too, \
+             by kind (approval_request, approval_decision, lease_issue, lease_renew). Each is \
+             refused in memory until it expires or the server restarts; the error log names \
+             the lease or approval.",
+            "counter",
+        );
+        for (kind, c) in UNDO_KINDS.iter().zip(&self.undo_failed) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_undo_failed_total{{kind=\"{kind}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
         let shed = self.append.get().and_then(|a| (a.0)()).unwrap_or_default();
         header_lines(
             &mut out,

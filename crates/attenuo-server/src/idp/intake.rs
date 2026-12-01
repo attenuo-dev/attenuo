@@ -505,7 +505,7 @@ pub(crate) async fn handle(
                 ceiling_record,
                 now,
             ) {
-                let _ = state.leases.revoke(&issued.lease, "audit_error", now);
+                crate::routes::undo_issuance(state, &issued.lease, issued.expires_at, now);
                 return Err(e);
             }
             Ok::<_, ApiError>(issued)

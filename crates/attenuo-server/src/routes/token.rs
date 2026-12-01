@@ -788,7 +788,7 @@ fn exchange_verified(
     }
     if let Err(e) = audit_issuance(state, EXCHANGE_TOOL, &issued.chain, args, binding, now) {
         // An issuance we cannot record must not be usable.
-        let _ = state.leases.revoke(&resp.lease, "audit_error", now);
+        super::undo_issuance(state, &resp.lease, hop.expires_at, now);
         return Err(e.into());
     }
     tracing::info!(

@@ -55,6 +55,7 @@ use time::OffsetDateTime;
 use super::extract::{Body, Path, Query};
 use super::page;
 use super::{bearer_of, parse_json};
+use crate::authz::quarantine::{retry_undo, UndoKind};
 use crate::error::{ApiError, REASON_MISSING_TOKEN};
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
@@ -253,6 +254,11 @@ pub fn approval_token(
 /// [`approval_json`] plus `approval_token` while the approval is granted and unexpired.
 fn approval_body(state: &AppState, a: &Approval, now: OffsetDateTime) -> Value {
     let mut v = approval_json(a, now);
+    // An approval held after a change to it was not recorded gets no token: no call could
+    // use it.
+    if state.pipeline.quarantine().approval_held(&a.id, now) {
+        return v;
+    }
     if let Some(t) = approval_token(&state.keys().issuer, a, now) {
         v["approval_token"] = json!(t);
     }
@@ -280,6 +286,22 @@ fn decide(
     approver: Approver,
     now: OffsetDateTime,
 ) -> Result<Approval, ApiError> {
+    let quarantine = state.pipeline.quarantine();
+    if quarantine.approval_held(id, now) {
+        // Its request, or an earlier grant of it, was not recorded: it is refused to every
+        // call, so a decision would mean nothing.
+        tracing::warn!(approval = %id, "refused to decide an approval held after a change to it was not recorded");
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "approval_unrecorded",
+            "the approval cannot be decided: a change to it could not be recorded; the agent \
+             asks again",
+        ));
+    }
+    // A call that takes the approval between the grant below and its record waits for the
+    // record (`Quarantine::await_decided`). The guard, once armed by the grant, holds the
+    // approval when it is dropped without the record (an error, an early return, a panic).
+    let mut deciding = grant.then(|| quarantine.begin_decide(id, &state.metrics));
     let a = state
         .leases
         .decide_approval(id, grant, &approver, now)
@@ -289,6 +311,11 @@ fn decide(
             }
             ApiError::from(e)
         })?;
+    if let Some(d) = deciding.as_mut() {
+        d.granted(a.expires_at, now);
+    }
+    #[cfg(test)]
+    tests::after_decide(&a.id);
     let call = ToolCall::new(a.server.clone(), a.tool.clone(), a.arguments.clone());
     let (decision, reason) = if grant {
         (Decision::Allow, REASON_APPROVAL_GRANTED)
@@ -315,13 +342,19 @@ fn decide(
         // No grant the log does not show: drop the approval; the agent's retry asks again.
         // Also when the record may be in the log (ADR-0037 section 10): a grant record with
         // no grant behind it lets nothing through.
-        let _ = state.leases.remove_approval(&a.id);
+        drop_unrecorded_grant(state, &a, grant, now);
+        if let Some(d) = deciding.as_mut() {
+            d.undone();
+        }
         if e.may_be_in_log() {
             return Err(e.into());
         }
         return Err(ApiError::internal(format!(
             "approval decision could not be recorded: {e}"
         )));
+    }
+    if let Some(d) = deciding.as_mut() {
+        d.recorded();
     }
     state.metrics.approval_decided(grant, approver.method.by());
     if let Some(n) = &state.approval_notifier {
@@ -338,6 +371,36 @@ fn decide(
         "approval decided"
     );
     Ok(a)
+}
+
+/// Remove an approval whose decision could not be recorded, trying a few times. A grant is
+/// also held in memory until the approval expires (`Quarantine::hold_approval`), whether
+/// the removal worked or not: a call that took it while the record was being written
+/// (it waits for this decision to end) is refused by the hold, since the removal cannot
+/// take back an approval already consumed. If the removal fails, the failure is logged and
+/// counted (`undo_failed_total{kind="approval_decision"}`), and for a grant the hold keeps it
+/// from being used until it expires or the server restarts. A decline grants nothing, so a
+/// decline left in the store needs no hold.
+fn drop_unrecorded_grant(state: &AppState, a: &Approval, grant: bool, now: OffsetDateTime) {
+    let removed = retry_undo(|| state.leases.remove_approval(&a.id));
+    if grant {
+        state
+            .pipeline
+            .quarantine()
+            .hold_approval(&a.id, a.expires_at, removed.is_err(), now);
+    }
+    if let Err((e, tries)) = removed {
+        state.metrics.undo_failed(UndoKind::ApprovalDecision);
+        tracing::error!(
+            approval = %a.id,
+            error = %e,
+            tries,
+            grant,
+            expires_at = %a.expires_at,
+            "could not remove an approval whose decision was not recorded; a grant is refused \
+             in memory until it expires or the server restarts"
+        );
+    }
 }
 
 /// The bearer of a request, required.
@@ -403,9 +466,10 @@ async fn verify_user(
 /// token does not verify; 403 `agent_token_refused` for a delegation token and 403 `wrong_user` for
 /// another user's ID token; 400 `invalid_grant` (`replayed`) for an ID token already used, and 503
 /// when its use cannot be recorded (`replay_cache_full`, `replay_store_unavailable`); 404 `not_found` for an unknown approval; 409
-/// `approval_not_pending`, `approval_expired` or `lease_revoked` when it cannot be decided; 500
-/// `server_error` when the store fails or the decision cannot be audited (the decision is then
-/// dropped).
+/// `approval_not_pending`, `approval_expired` or `lease_revoked` when it cannot be decided, and
+/// 409 `approval_unrecorded` when the server holds it after a change to it was not recorded;
+/// 500 `server_error` when the store fails or the decision cannot be audited (the decision is
+/// then dropped).
 pub async fn user_decide(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -504,7 +568,16 @@ pub async fn user_get(
         // another run.
         let chain = verified.chain.clone();
         let live = state
-            .blocking(move |s| s.leases.check_all(&chain.leases(), now).map(|st| st.active))
+            .blocking(move |s| {
+                // A lease held after an undo that failed is not live either.
+                s.leases.check_all(&chain.leases(), now).map(|st| {
+                    st.active
+                        && s.pipeline
+                            .quarantine()
+                            .lease_refusal(&chain.leases(), now)
+                            .is_none()
+                })
+            })
             .await?;
         if !live {
             return Err(unknown_approval(&id));
@@ -529,8 +602,10 @@ pub async fn user_get(
 ///
 /// 400 `invalid_request` when the body is not JSON or its `decision` is neither `grant` nor
 /// `decline`; 404 `not_found` for an unknown approval; 409 `approval_not_pending`,
-/// `approval_expired` or `lease_revoked` when it cannot be decided; 500 `server_error` when the
-/// store fails or the decision cannot be audited (the decision is then dropped).
+/// `approval_expired` or `lease_revoked` when it cannot be decided, and 409
+/// `approval_unrecorded` when the server holds it after a change to it was not recorded; 500
+/// `server_error` when the store fails or the decision cannot be audited (the decision is then
+/// dropped).
 pub async fn admin_decide(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,
@@ -662,6 +737,226 @@ mod tests {
             jkt: jkt.map(str::to_owned),
             x5t_s256: None,
         }
+    }
+
+    /// Hooks run by [`decide`] between the store's decision and its record, by approval id
+    /// (so that tests running at the same time do not run each other's).
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    static AFTER_DECIDE: std::sync::Mutex<Vec<(String, Hook)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn after_decide(id: &str) {
+        let hook = {
+            let mut hooks = AFTER_DECIDE.lock().unwrap();
+            let i = hooks.iter().position(|(h, _)| h == id);
+            i.map(|i| hooks.remove(i).1)
+        };
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// A server whose policy gates every call behind an approval, a run lease, and the
+    /// chain and call of that run.
+    fn gated() -> (tempfile::TempDir, Arc<AppState>, DelegationChain, ToolCall) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+        let policy = dir.path().join("policies.cedar");
+        std::fs::write(
+            &policy,
+            "permit(principal, action, resource);\n\
+             @id(\"ask\")\n@obligation(\"approval\")\n\
+             forbid (principal, action, resource) when { !context.approval.present };\n",
+        )
+        .unwrap();
+        cfg.policy.policies_path = Some(policy);
+        cfg.policy.catalog = std::collections::BTreeMap::from([(
+            "github".to_string(),
+            std::collections::BTreeMap::from([(
+                "delete_repo".to_string(),
+                attenuo_policy::ToolAttrs::new(),
+            )]),
+        )]);
+        let (_router, state) = crate::build(&cfg).unwrap();
+        let now = state.now();
+        let lease = attenuo_core::LeaseId::new("run0");
+        state
+            .leases
+            .register(&lease, None, now + time::Duration::hours(1))
+            .unwrap();
+        let chain = DelegationChain::root(
+            OriginatingUser {
+                subject: "alice".into(),
+                issuer: "https://idp.example".into(),
+                authenticated_at: now,
+                attributes: Default::default(),
+            },
+            AgentId::new("planner"),
+            CapabilitySet::from_iter(vec![attenuo_core::Capability::new("github", "*")]),
+            now,
+            time::Duration::hours(1),
+            lease,
+        )
+        .unwrap();
+        let call = ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
+        (dir, state, chain, call)
+    }
+
+    /// A call that takes an approval between its grant and the grant's record waits for the
+    /// record: refused when the record fails, allowed (and recorded after the grant) when it
+    /// goes in.
+    #[test]
+    fn a_grant_is_not_used_before_its_record() {
+        type Slot =
+            Arc<std::sync::Mutex<Option<std::thread::JoinHandle<crate::authz::PipelineDecision>>>>;
+        for record_fails in [true, false] {
+            let (_dir, state, chain, call) = gated();
+            let ctx = attenuo_proxy::CallContext {
+                token_presented: true,
+                ..Default::default()
+            };
+            let now = state.now();
+            let asked = state.pipeline.decide_with(&chain, &call, &ctx, now);
+            let id = asked
+                .approval
+                .expect("an approval is opened")
+                .approval_id
+                .to_string();
+            // Between the grant and its record: the agent's identical retry takes the
+            // approval, and waits for the record.
+            let slot: Slot = Arc::default();
+            let (hook_slot, hook_state, hook_id) = (slot.clone(), state.clone(), id.clone());
+            AFTER_DECIDE.lock().unwrap().push((
+                id.clone(),
+                Box::new(move || {
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let caller = hook_state.clone();
+                    let worker = std::thread::spawn(move || {
+                        let d = caller.pipeline.decide_with(&chain, &call, &ctx, now);
+                        // The hook may be gone by then.
+                        let _ = done_tx.send(());
+                        d
+                    });
+                    // Until the call waits for this record, or (were there no wait) is done.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while hook_state.pipeline.quarantine().waiting() == 0
+                        && done_rx.try_recv().is_err()
+                    {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the call never took {hook_id}"
+                        );
+                        std::thread::yield_now();
+                    }
+                    if record_fails {
+                        hook_state
+                            .audit
+                            .fail_next_commit(attenuo_audit::CommitFault::AutoRolledBack, true);
+                    }
+                    *hook_slot.lock().unwrap() = Some(worker);
+                }),
+            ));
+            let operator = Approver {
+                subject: "urn:attenuo:admin".into(),
+                method: ApprovalMethod::AdminToken,
+            };
+            let decided = decide(&state, &id, true, operator, now);
+            assert_eq!(decided.is_err(), record_fails, "{:?}", decided.err());
+            let worker = slot.lock().unwrap().take().expect("the hook ran");
+            let d = worker.join().unwrap();
+            if record_fails {
+                assert!(!d.is_allow(), "{d:#?}");
+                assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
+                assert!(
+                    d.diagnostics.iter().any(|m| m.contains("was not recorded")),
+                    "{d:#?}"
+                );
+            } else {
+                assert!(d.is_allow(), "{d:#?}");
+                // The grant's record comes right before the record of the call that used it.
+                let used = state
+                    .audit
+                    .entry_by_record_id(&d.decision_id.to_string())
+                    .unwrap()
+                    .unwrap();
+                let before = state.audit.entry_at(used.seq - 1).unwrap().unwrap();
+                assert_eq!(before.record.kind, attenuo_core::RecordKind::ApprovalGrant);
+            }
+        }
+    }
+
+    /// The route stops between the grant and its record (a panic here; an early return
+    /// drops the guard the same way) while a call that took the approval waits: the call is
+    /// refused, since the grant has no record, and the hold is counted and shown on
+    /// `/readyz` like a failed undo.
+    #[test]
+    fn a_grant_dropped_before_its_record_lets_no_waiting_call_through() {
+        type Slot =
+            Arc<std::sync::Mutex<Option<std::thread::JoinHandle<crate::authz::PipelineDecision>>>>;
+        let (_dir, state, chain, call) = gated();
+        let ctx = attenuo_proxy::CallContext {
+            token_presented: true,
+            ..Default::default()
+        };
+        let now = state.now();
+        let id = state
+            .pipeline
+            .decide_with(&chain, &call, &ctx, now)
+            .approval
+            .expect("an approval is opened")
+            .approval_id
+            .to_string();
+        let slot: Slot = Arc::default();
+        let (hook_slot, hook_state, hook_id) = (slot.clone(), state.clone(), id.clone());
+        AFTER_DECIDE.lock().unwrap().push((
+            id.clone(),
+            Box::new(move || {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let caller = hook_state.clone();
+                let worker = std::thread::spawn(move || {
+                    let d = caller.pipeline.decide_with(&chain, &call, &ctx, now);
+                    let _ = done_tx.send(());
+                    d
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while hook_state.pipeline.quarantine().waiting() == 0 && done_rx.try_recv().is_err()
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the call never took {hook_id}"
+                    );
+                    std::thread::yield_now();
+                }
+                *hook_slot.lock().unwrap() = Some(worker);
+                panic!("stopped between the grant and its record");
+            }),
+        ));
+        let operator = Approver {
+            subject: "urn:attenuo:admin".into(),
+            method: ApprovalMethod::AdminToken,
+        };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decide(&state, &id, true, operator, now)
+        }));
+        assert!(stopped.is_err());
+        let d = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the hook ran")
+            .join()
+            .unwrap();
+        assert!(!d.is_allow(), "{d:#?}");
+        assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
+        assert!(state.pipeline.quarantine().approval_held(&id, now));
+        // Seen like a failed undo: counted, and on `/readyz`.
+        let metrics = state.metrics.render();
+        assert!(
+            metrics.contains("attenuo_undo_failed_total{kind=\"approval_decision\"} 1\n"),
+            "{metrics}"
+        );
+        assert!(state.pipeline.quarantine().undo_failed(now));
     }
 
     /// A finished approval (consumed, declined, or expired) looks nothing up, so a page of

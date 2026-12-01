@@ -48,6 +48,11 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// fails readiness by itself: appends go on until the log reaches its bound of unsigned
 /// entries, and then `checks.audit_append` fails.
 ///
+/// When the lease store keeps a change whose audit record could not be written and whose
+/// undo failed too (a lease or an approval held in memory, see `undo_failed_total`),
+/// `"degraded"` is true and `checks.undo` is `"failed"` until the last such hold expires;
+/// the member is absent otherwise. It never fails readiness: a restart would drop the holds.
+///
 /// Right after a quick restart, while the DPoP restart fence refuses every proof made now
 /// (`crate::dpop`, "Restart fence"; at most about 21 seconds with the defaults), the answer is
 /// 503 with `checks.dpop_restart_fence` = `"fenced"`, so a rolling deploy sends no DPoP traffic
@@ -181,6 +186,14 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
     {
         body["degraded"] = json!(true);
         body["checks"]["audit_checkpoint_signer"] = json!("latched");
+    }
+    // A change the lease store keeps without its audit record, whose undo failed: refused
+    // in memory (`authz::quarantine`) until it expires or the server restarts. Degraded,
+    // never not ready: a restart would drop the hold. The member is absent otherwise; the
+    // error log names each lease or approval.
+    if state.pipeline.quarantine().undo_failed(state.now()) {
+        body["degraded"] = json!(true);
+        body["checks"]["undo"] = json!("failed");
     }
     let code = if ready {
         StatusCode::OK
