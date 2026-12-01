@@ -145,10 +145,13 @@ fn back_dated_rows_do_not_make_young_rows_old() {
     };
     let issuer = issuer();
     let a = signed(&schema, &issuer, 4);
+    // Settled at each boundary: a signer that first looks later signs only the head then.
     for i in 0..8 {
         a.append(recent(i)).unwrap();
+        if i % 4 == 3 {
+            a.settle_checkpoints().unwrap();
+        }
     }
-    a.settle_checkpoints().unwrap();
     let plan = a.prune_plan(PlanBound::Through(8), &limits()).unwrap();
     assert_eq!(plan.through, None);
     assert_eq!(plan.guards.limited_by, Some(PruneGuard::TooRecent.code()));
@@ -220,6 +223,8 @@ fn a_back_dated_row_inside_the_range_does_not_move_the_plan() {
     let a = signed(&schema, &issuer, 2);
     a.append(record(0)).unwrap();
     a.append(record(1)).unwrap();
+    // Settled at the boundary: a signer that first looks at 3 signs 3, not 2.
+    a.settle_checkpoints().unwrap();
     a.append(recent(2)).unwrap();
     a.settle_checkpoints().unwrap();
     as_role(

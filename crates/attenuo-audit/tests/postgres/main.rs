@@ -601,7 +601,7 @@ fn the_role_script_limits_the_runtime_role() {
     a.execute_batch(
         "DO $$ BEGIN IF (SELECT proconfig FROM pg_proc WHERE proname = 'run_spans_no_update' \
          AND pronamespace = 'attenuo'::regnamespace) \
-         IS DISTINCT FROM ARRAY['search_path=pg_catalog, attenuo'] \
+         IS DISTINCT FROM ARRAY['search_path=pg_catalog, attenuo, pg_temp'] \
          THEN RAISE EXCEPTION 'search_path'; END IF; END $$",
     )
     .unwrap();
