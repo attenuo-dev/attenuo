@@ -857,16 +857,20 @@ fn is_latched_at<T: std::fmt::Debug>(r: &Result<T, AuditError>, seq: u64) -> boo
     matches!(r, Err(AuditError::SignerLatched { seq: s }) if *s == seq)
 }
 
-/// How far past `every` the unsigned tail may go with a healthy signer under load: the
-/// appends that commit while one signature is made, with no lock held. Measured at 10 to 21
-/// alone and up to 33 with the rest of the suite running beside it on four cores; without the
-/// priority the tail reaches the bound, `every + 63`.
-const HEALTHY_TAIL_SLACK: u64 = 48;
-
 /// Review M2: with a healthy signer, eight threads appending as fast as they can do not
-/// starve the signer of the connection: appends yield to it, so the unsigned tail stays near
-/// `every`, well under the bound (`every + 64`). Without the priority the tail reached the
-/// bound. No timing is asserted: the tail is read from the commits themselves.
+/// starve the signer of the connection: every append succeeds, the signer never fails, the
+/// tail ends under `every` and the chain verifies, and the unsigned tail stays under the
+/// bound (`every + 64`), which the appends enforce by refusing the record that would pass it
+/// (`append` is unwrapped below, so a run that hit the bound fails).
+///
+/// How near `every` the tail gets in between is not asserted. It is a scheduling outcome, not
+/// something the code promises: the appends that commit while one signature is made, with no
+/// lock held, depend on the cores free. It was 10 to 33 past `every` on a quiet machine and
+/// 51 to 63 with the CPUs busy, so any number under the bound failed on some loaded run.
+/// What keeps the signer ahead is that appends yield to it, which is asserted without a
+/// clock by `appends_yield_to_a_pass_waiting_for_the_connection` and
+/// `a_woken_signer_gets_the_connection_before_the_next_append`; that the yield is bounded by
+/// `an_append_does_not_yield_to_the_signer_without_a_bound`.
 #[test]
 fn a_healthy_signer_keeps_the_tail_near_every_under_load() {
     let issuer = issuer();
@@ -901,7 +905,7 @@ fn a_healthy_signer_keeps_the_tail_near_every_under_load() {
         .max_tail
         .load(std::sync::atomic::Ordering::Relaxed);
     assert!(
-        max < every + HEALTHY_TAIL_SLACK,
+        max < ordinary_tail_limit(every),
         "the unsigned tail reached {max} with a healthy signer (bound {})",
         ordinary_tail_limit(every)
     );
@@ -1661,6 +1665,37 @@ fn a_woken_signer_gets_the_connection_before_the_next_append() {
     }
     log.settle_checkpoints().unwrap();
     assert_eq!(checkpoint_seqs(&log), [4]);
+}
+
+/// Review 2: an append yields to a pass that waits for the connection, and only that long: it
+/// returns when the pass has the connection, or once `YIELD_MAX` is over. Here the claim
+/// is never dropped, so the yield must last the whole `YIELD_MAX` (an append that returned
+/// early would take the connection ahead of the signer). The thread measures its own wait, so
+/// the load of the machine cannot fail this: it can only make the wait longer.
+#[test]
+fn appends_yield_to_a_pass_waiting_for_the_connection() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4);
+    let state = &log.inner.signer;
+    let claim = state.want_conn();
+    assert!(state.waiting_for_conn());
+    let waited = std::thread::scope(|s| {
+        s.spawn(|| {
+            let start = Instant::now();
+            state.yield_to_signer();
+            start.elapsed()
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(
+        waited >= super::signer::YIELD_MAX,
+        "an append took the connection after {waited:?}, ahead of a waiting signer"
+    );
+    drop(claim);
+    assert!(!state.waiting_for_conn());
 }
 
 /// Review 2 L-5: a hook that panics for one checkpoint does not skip the hooks of the later
