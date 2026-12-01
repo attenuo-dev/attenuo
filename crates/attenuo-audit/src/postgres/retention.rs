@@ -27,10 +27,9 @@
 use attenuo_core::DecisionRecord;
 use serde_json::Value;
 use time::OffsetDateTime;
-use tokio_postgres::Row;
 
-use super::log::{bound, checkpoint_of, seq_of, PgChainTx, PostgresAudit};
-use super::trust::Trust;
+use super::log::{seq_of, PgChainTx, PostgresAudit};
+use super::trust::{self, AnchorList, SignedScan};
 use super::{get, limit, parse_time, Tx};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::chain_engine::{self, age_cutoff, fmt_utc, ChainTx, PruneTx};
@@ -41,149 +40,12 @@ use crate::prune::{
     PrunePlan, PruneStep, StoredAnchor,
 };
 
-/// The columns of an anchor, in the order [`anchor_of`] reads them.
-macro_rules! anchor_columns {
-    () => {
-        "through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq, \
-         archive_sha256, at, kid, signature, state, shipped_at"
-    };
-}
-
 /// Times a prune is tried when another handle's append moved the head between its signatures
 /// and its transaction: so a busy log does not refuse every prune, and no prune loops.
 const PRUNE_TRIES: usize = 4;
 
 /// Most checkpoints a plan looks at below the tightest bound before it gives up.
 const PLAN_SCAN: i64 = 100_000;
-
-fn anchor_of(row: &Row) -> Result<StoredAnchor, AuditError> {
-    let state: String = get(row, 9)?;
-    Ok(StoredAnchor {
-        anchor: Anchor {
-            through_seq: seq_of(get(row, 0)?)?,
-            through_hash: get(row, 1)?,
-            prune_seq: seq_of(get(row, 2)?)?,
-            prune_entry_hash: get(row, 3)?,
-            previous_through_seq: get::<Option<i64>>(row, 4)?.map(seq_of).transpose()?,
-            archive_sha256: get(row, 5)?,
-            at: get(row, 6)?,
-            kid: get(row, 7)?,
-            signature: get(row, 8)?,
-        },
-        state: if state == "done" {
-            AnchorState::Done
-        } else {
-            AnchorState::Deleting
-        },
-        shipped_at: get(row, 10)?,
-    })
-}
-
-/// Every stored anchor, oldest first.
-pub(super) fn all_anchors(tx: &mut Tx<'_>) -> Result<Vec<StoredAnchor>, AuditError> {
-    tx.query(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM audit_anchors ORDER BY through_seq"
-        ),
-        &[],
-    )?
-    .iter()
-    .map(anchor_of)
-    .collect()
-}
-
-/// The newest `n` stored anchors, newest first.
-pub(super) fn newest_anchors(tx: &mut Tx<'_>, n: i64) -> Result<Vec<StoredAnchor>, AuditError> {
-    tx.query(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM audit_anchors ORDER BY through_seq DESC LIMIT $1"
-        ),
-        &[&n],
-    )?
-    .iter()
-    .map(anchor_of)
-    .collect()
-}
-
-/// The anchor a prune step deletes under, checked before any delete (ADR-0037 section 8),
-/// since the runtime role may insert anchors and the triggers cannot check a signature: its
-/// signature under a key `trust` holds; a stored checkpoint at its boundary, of its
-/// `through_hash`, signed by a trusted key; its prune record at `prune_seq`, of its
-/// `prune_entry_hash`, the record of this prune; and the anchor before it, as it names it.
-///
-/// # Errors
-///
-/// [`AuditError::Storage`] naming what does not hold; a store fault.
-fn check_anchor(tx: &mut Tx<'_>, trust: &Trust, a: &StoredAnchor) -> Result<(), AuditError> {
-    let anchor = &a.anchor;
-    let refuse = |why: &str| {
-        AuditError::Storage(format!(
-            "the prune anchor through seq {} is not trusted ({why}); nothing was deleted",
-            anchor.through_seq
-        ))
-    };
-    if !trust.anchor(anchor) {
-        return Err(refuse("its signature does not verify under a trusted key"));
-    }
-    let through = super::big(anchor.through_seq, "seq")?;
-    let cp = tx
-        .query_opt(
-            "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
-            &[&through],
-        )?
-        .map(|r| checkpoint_of(&r))
-        .transpose()?;
-    if !cp.is_some_and(|cp| cp.head_hash == anchor.through_hash && trust.checkpoint(&cp)) {
-        return Err(refuse("no signed checkpoint of its hash at its boundary"));
-    }
-    let record = super::log::entry_at(tx, anchor.prune_seq)?;
-    if !record.is_some_and(|e| {
-        e.entry_hash == anchor.prune_entry_hash && anchor.check_prune_record(&e).is_ok()
-    }) {
-        return Err(refuse("its prune record is not in the log"));
-    }
-    let previous: Option<i64> = get(
-        &tx.query_one(
-            "SELECT max(through_seq) FROM audit_anchors WHERE through_seq < $1",
-            &[&through],
-        )?,
-        0,
-    )?;
-    if previous.map(seq_of).transpose()? != anchor.previous_through_seq {
-        return Err(refuse("it does not name the anchor before it"));
-    }
-    Ok(())
-}
-
-pub(super) fn newest_anchor(tx: &mut Tx<'_>) -> Result<Option<StoredAnchor>, AuditError> {
-    tx.query_opt(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM audit_anchors ORDER BY through_seq DESC LIMIT 1"
-        ),
-        &[],
-    )?
-    .map(|r| anchor_of(&r))
-    .transpose()
-}
-
-fn deleting_anchor(tx: &mut Tx<'_>) -> Result<Option<StoredAnchor>, AuditError> {
-    tx.query_opt(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM audit_anchors WHERE state = 'deleting' ORDER BY through_seq LIMIT 1"
-        ),
-        &[],
-    )?
-    .map(|r| anchor_of(&r))
-    .transpose()
-}
 
 /// `(entry_hash, at)` of the entry at `seq`, read without decoding the record.
 fn entry_link(tx: &mut Tx<'_>, seq: u64) -> Result<Option<(String, String)>, AuditError> {
@@ -212,27 +74,17 @@ fn live_run_seq(tx: &mut Tx<'_>) -> Result<Option<u64>, AuditError> {
 
 /// The chain engine's view of a prune's transaction on Postgres.
 impl PruneTx for PgChainTx<'_, '_> {
+    /// Only an anchor whose signature verifies: a row there that does not is an error.
     fn anchor_at(&mut self, through: u64) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        let Ok(through) = i64::try_from(through) else {
-            return Ok(None);
-        };
-        self.tx
-            .query_opt(
-                concat!(
-                    "SELECT ",
-                    anchor_columns!(),
-                    " FROM audit_anchors WHERE through_seq = $1"
-                ),
-                &[&through],
-            )?
-            .map(|r| anchor_of(&r))
-            .transpose()
+        trust::anchor_at(self.tx, self.trust, through)
     }
 
+    /// The prune in progress, verified; an error when the newest anchor row or the one
+    /// deleting does not verify, so that no prune signs over it (`trust::prune_blocker`).
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        deleting_anchor(self.tx)
+        trust::prune_blocker(self.tx, self.trust)
     }
 
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
@@ -269,11 +121,9 @@ impl PruneTx for PgChainTx<'_, '_> {
             .map(|p| super::big(p, "seq"))
             .transpose()?;
         self.tx.execute(
-            concat!(
-                "INSERT INTO audit_anchors (",
-                anchor_columns!(),
-                ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)"
-            ),
+            "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+             previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
             &[
                 &through,
                 &a.through_hash,
@@ -317,38 +167,21 @@ impl AuditRetention for PostgresAudit {
             .read(|tx| super::trust::trusted_anchor(tx, &self.inner.trust))
     }
 
+    /// The trusted ones only (`trust::listed_anchors`).
     fn anchors_before(&self, before: u64, n: usize) -> Result<Vec<StoredAnchor>, AuditError> {
-        let before = bound(before);
-        self.inner.store.read(|tx| {
-            tx.query(
-                concat!(
-                    "SELECT ",
-                    anchor_columns!(),
-                    " FROM audit_anchors WHERE through_seq < $1 ORDER BY through_seq DESC \
-                     LIMIT $2"
-                ),
-                &[&before, &limit(n)],
-            )?
-            .iter()
-            .map(anchor_of)
-            .collect()
-        })
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        self.inner
+            .store
+            .read(|tx| trust::listed_anchors(tx, &self.inner.trust, AnchorList::Before(before, n)))
     }
 
+    /// The trusted ones only: an anchor nobody signed is never shipped.
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
-        self.inner.store.read(|tx| {
-            tx.query(
-                concat!(
-                    "SELECT ",
-                    anchor_columns!(),
-                    " FROM audit_anchors WHERE shipped_at IS NULL ORDER BY through_seq"
-                ),
-                &[],
-            )?
-            .iter()
-            .map(anchor_of)
-            .collect()
-        })
+        self.inner
+            .store
+            .read(|tx| trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped))
     }
 
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
@@ -476,29 +309,16 @@ impl AuditRetention for PostgresAudit {
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
         let store = self.inner.prune.as_ref().unwrap_or(&self.inner.store);
         // Most ticks find nothing to delete: say so without a write transaction.
-        if store.read(deleting_anchor)?.is_none() {
+        if !store.read(trust::any_deleting)? {
             return Ok(PruneStep::default());
         }
         let n = limit(batch_rows.max(1));
         store.write(|tx| {
-            // The anchor's row lock orders two steps of the same prune.
-            let Some(a) = tx
-                .query_opt(
-                    concat!(
-                        "SELECT ",
-                        anchor_columns!(),
-                        " FROM audit_anchors WHERE state = 'deleting' ORDER BY through_seq \
-                         LIMIT 1 FOR UPDATE"
-                    ),
-                    &[],
-                )?
-                .map(|r| anchor_of(&r))
-                .transpose()?
-            else {
+            // Row-locked, and checked: nothing is deleted under an anchor that does not
+            // check out.
+            let Some(a) = trust::lock_deleting_anchor(tx, &self.inner.trust)? else {
                 return Ok(PruneStep::default());
             };
-            // Nothing is deleted under an anchor that does not check out.
-            check_anchor(tx, &self.inner.trust, &a)?;
             #[cfg(any(test, feature = "testing"))]
             super::log::take_hook(&self.inner.hooks.on_prune_step);
             let b = super::big(a.anchor.through_seq, "seq")?;
@@ -537,15 +357,19 @@ impl PostgresAudit {
         self.plan_with_scan(bound, limits, scan)
     }
 
-    /// As SQLite's plan, in one `REPEATABLE READ` snapshot.
+    /// As SQLite's plan, in one `REPEATABLE READ` snapshot, over checkpoints that verify
+    /// only (`trust.rs`): a checkpoint row nobody signed is never a boundary. A newest anchor
+    /// row that does not verify makes it fail, as it makes the prune fail.
     fn plan_with_scan(
         &self,
         bound: PlanBound,
         limits: &PruneLimits,
         scan: i64,
     ) -> Result<PrunePlan, AuditError> {
+        let keys = &self.inner.trust;
         self.inner.store.snapshot(|tx| {
-            let anchor = newest_anchor(tx)?;
+            let in_progress = trust::prune_blocker(tx, keys)?.is_some();
+            let anchor = trust::signed_anchor(tx, keys)?;
             let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
             let head = seq_of(get(
                 &tx.query_one("SELECT seq FROM audit_head WHERE id = 1", &[])?,
@@ -557,7 +381,6 @@ impl PostgresAudit {
             };
             let cutoff = age_cutoff(limits);
             let live = live_run_seq(tx)?;
-            let in_progress = deleting_anchor(tx)?.is_some();
             let sink = limits.sink;
             let anchor_undelivered =
                 sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
@@ -626,16 +449,12 @@ impl PostgresAudit {
             let mut found: Option<(Checkpoint, String)> = None;
             let mut passed_over: Option<&'static str> = None;
             if upper > floor {
-                let rows = tx.query(
-                    "SELECT c.seq, c.head_hash, c.at, c.kid, c.signature, a.entry_hash, a.at \
-                     FROM checkpoints c JOIN audit a ON a.seq = c.seq \
-                     WHERE c.seq <= $1 AND c.seq > $2 ORDER BY c.seq DESC LIMIT $3",
-                    &[&super::log::bound(upper), &super::log::bound(floor), &scan],
-                )?;
-                for row in &rows {
-                    let cp = checkpoint_of(row)?;
-                    let hash: String = get(row, 5)?;
-                    let at: String = get(row, 6)?;
+                let mut walk = SignedScan::new(floor + 1, upper, true, scan);
+                while let Some(cp) = walk.next(tx, keys)? {
+                    let Some((hash, at)) = entry_link(tx, cp.seq)? else {
+                        passed_over.get_or_insert(PruneGuard::NotAtCheckpoint.code());
+                        continue;
+                    };
                     let t = parse_time(&at)?;
                     let why = if hash != cp.head_hash {
                         Some(PruneGuard::NotAtCheckpoint.code())

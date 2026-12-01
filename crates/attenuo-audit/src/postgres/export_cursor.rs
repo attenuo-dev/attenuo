@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::log::{seq_of, PostgresAudit};
+use super::trust::Trust;
 use super::{big, fmt_time, get, Tx};
 use crate::audit_store::AuditExportCursors;
 use crate::error::AuditError;
@@ -116,19 +117,13 @@ fn active_cursors(tx: &mut Tx<'_>) -> Result<Vec<ExportCursor>, AuditError> {
     .collect()
 }
 
-/// `(through_seq, through_hash)` of the newest prune anchor; `(0, None)` for a log never
-/// pruned.
-fn floor_of(tx: &mut Tx<'_>) -> Result<(u64, Option<String>), AuditError> {
-    Ok(
-        match tx.query_opt(
-            "SELECT through_seq, through_hash FROM audit_anchors \
-             ORDER BY through_seq DESC LIMIT 1",
-            &[],
-        )? {
-            Some(r) => (seq_of(get(&r, 0)?)?, Some(get(&r, 1)?)),
-            None => (0, None),
-        },
-    )
+/// `(through_seq, through_hash)` of the prune anchor the reads trust (`trust.rs`); `(0,
+/// None)` for a log never pruned. An anchor nobody signed moves no cursor.
+fn floor_of(tx: &mut Tx<'_>, trust: &Trust) -> Result<(u64, Option<String>), AuditError> {
+    Ok(match super::trust::trusted_anchor(tx, trust)? {
+        Some(a) => (a.anchor.through_seq, Some(a.anchor.through_hash)),
+        None => (0, None),
+    })
 }
 
 /// `(seq, entry_hash)` of the head.
@@ -233,7 +228,7 @@ impl AuditExportCursors for PostgresAudit {
             // transaction's UPDATE waits for the writer's row (a deadlock).
             tx.batch("LOCK TABLE audit_export_cursors IN EXCLUSIVE MODE")?;
             let (head, head_hash) = head_of(tx)?;
-            let (floor, floor_hash) = floor_of(tx)?;
+            let (floor, floor_hash) = floor_of(tx, &self.inner.trust)?;
             tx.execute("UPDATE audit_export_cursors SET active = false", &[])?;
             for (s, lag) in sinks.iter().zip(&lags) {
                 if cursor_in(tx, &s.name)?.is_none() {
@@ -374,14 +369,14 @@ impl AuditExportCursors for PostgresAudit {
         // the sink was not active, which is rare.
         let behind = self.inner.store.snapshot(|tx| {
             let c = cursor_in(tx, name)?.ok_or_else(|| no_row(name))?;
-            Ok(c.delivered_seq < floor_of(tx)?.0)
+            Ok(c.delivered_seq < floor_of(tx, &self.inner.trust)?.0)
         })?;
         if !behind {
             return Ok(None);
         }
         self.inner.store.write(|tx| {
             let c = cursor_locked(tx, name)?;
-            let (floor, floor_hash) = floor_of(tx)?;
+            let (floor, floor_hash) = floor_of(tx, &self.inner.trust)?;
             if c.delivered_seq >= floor {
                 return Ok(None);
             }

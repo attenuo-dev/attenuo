@@ -32,8 +32,17 @@
 //! - A record that holds the character U+0000 (in its JSON text, the escape `\u0000`):
 //!   SQLite stores it; Postgres refuses it before anything is written
 //!   (`AuditError::Storage`), because its JSON functions, which the chain trigger runs, cannot
-//!   hold that character. No record the server writes holds it (a tool's arguments are kept
-//!   as a digest), so neither answer is reached in use.
+//!   hold that character. A tool's arguments are kept as a digest, a session id as a digest
+//!   and a revocation's reason in the arguments, so none of them brings it in. Two callers
+//!   can: an MCP client, through the name of a call the proxy refuses as `invalid_name`, and
+//!   whoever sets a user subject (the admin API, an IdP's `sub`). The server does not use the
+//!   Postgres store yet; its wiring (PR 9) denies such a request before its record is built
+//!   (ADR-0037, the note of PR 6).
+//! - A stored checkpoint whose signature does not verify under the handle's keys:
+//!   `checkpoints_between`, `checkpoints_before` and `checkpoint_covering` leave it out on
+//!   Postgres, and list it on SQLite. On Postgres the runtime role may insert checkpoint rows,
+//!   so the store hands out only the ones it verified (`postgres/trust.rs`); on SQLite only
+//!   the store writes the file. A signed verify reports the row on both.
 
 use attenuo_audit::{
     AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
@@ -406,4 +415,38 @@ fn a_record_with_u0000_sqlite_stores_postgres_refuses() {
         "{out:?}"
     );
     assert_eq!((len, next), (1, 2));
+}
+
+/// A checkpoint row that does not verify: SQLite lists it, Postgres leaves it out of every
+/// checkpoint read; the signed verify reports it on both.
+#[test]
+fn a_checkpoint_that_does_not_verify_sqlite_lists_postgres_leaves_out() {
+    use crate::cases::signed_log::{checkpoint_seqs, fill_signed, signed};
+    use crate::support::keys;
+    let run = |f: &dyn Factory| {
+        let (_, issuer, db) = signed(f, 100);
+        let log = db.audit();
+        fill_signed(log, 0, 3);
+        log.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
+        f.edit(
+            &db,
+            crate::factory::Edit::CheckpointHeadHash {
+                seq: 3,
+                hash: "0".repeat(64),
+            },
+        );
+        (
+            checkpoint_seqs(log),
+            log.checkpoints_before(10, 5).unwrap().len(),
+            log.checkpoint_covering(1).unwrap().map(|c| c.seq),
+            log.verify_chain_signed(&keys(&issuer)).unwrap().ok,
+        )
+    };
+    assert_eq!(run(&Sqlite), (vec![3], 1, Some(3), false));
+    let Some(f) =
+        factory_or_skip("a_checkpoint_that_does_not_verify_sqlite_lists_postgres_leaves_out")
+    else {
+        return;
+    };
+    assert_eq!(run(&*f), (vec![], 0, None, false));
 }

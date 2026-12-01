@@ -726,18 +726,14 @@ impl Inner {
         if let Some((held, _)) = ctx.entry_link(seq)? {
             return Ok(held == hash);
         }
-        let Some(stored) = super::retention::newest_anchor(ctx.tx)? else {
-            return Ok(false);
-        };
-        let anchor = &stored.anchor;
-        if anchor.through_seq < seq {
-            return Ok(false);
-        }
-        // Done (only the prune role marks an anchor done, after it checked the anchor under
-        // its keys), or under a key this handle trusts: its own, or one given with
-        // `with_trusted_keys`. A prune still deleting under a key this handle does not know
-        // latches here (fail closed): restart the handle with the JWKS, or let the prune end.
-        Ok(stored.state == crate::prune::AnchorState::Done || self.trust.anchor(anchor))
+        // The anchor the reads trust (`trust.rs`): done (only the prune role marks an anchor
+        // done, after it checked the anchor under its keys), or under a key this handle
+        // trusts: its own, or one given with `with_trusted_keys`. An anchor nobody signed is
+        // passed over, so it neither hides a row nor stands in front of the trusted one. A
+        // prune still deleting under a key this handle does not know latches here (fail
+        // closed): restart the handle with the JWKS, or let the prune end.
+        Ok(super::trust::trusted_anchor(ctx.tx, &self.trust)?
+            .is_some_and(|a| a.anchor.through_seq >= seq))
     }
 }
 

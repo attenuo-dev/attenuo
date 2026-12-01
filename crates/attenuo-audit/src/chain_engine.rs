@@ -169,7 +169,9 @@ pub(crate) trait ChainTx {
     /// A store fault, including a seq or an entry hash that is stored already.
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError>;
 
-    /// The checkpoint stored at `seq`, if any.
+    /// The checkpoint stored at `seq`, if any. On Postgres, only one whose signature
+    /// verifies under a key the handle trusts (`postgres/trust.rs`): the runtime role may
+    /// insert checkpoint rows.
     ///
     /// # Errors
     ///
@@ -195,7 +197,8 @@ pub(crate) trait CheckpointTx: ChainTx {
     /// A store fault, or [`AuditError::Corrupt`] for a row that does not decode.
     fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError>;
 
-    /// The newest anchor (the largest `through_seq`), if any.
+    /// The newest anchor (the largest `through_seq`), if any. On Postgres, the newest one
+    /// whose signature verifies under a key the handle trusts (`postgres/trust.rs`).
     ///
     /// # Errors
     ///
@@ -216,7 +219,8 @@ pub(crate) trait PruneTx: CheckpointTx {
     ///
     /// # Errors
     ///
-    /// A store fault.
+    /// A store fault. On Postgres also an error when the newest anchor row, or that one,
+    /// does not verify under a key the handle trusts: no prune runs past it.
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError>;
 
     /// `(entry_hash, at)` of the entry at `seq` as stored (`at` as RFC 3339 text), read

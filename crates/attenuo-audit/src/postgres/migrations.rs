@@ -255,11 +255,14 @@ CREATE TABLE audit_meta (
 INSERT INTO audit_meta (key, value) VALUES
     ('entry_hash', 'attenuo-audit-entry-v2'),
     ('min_reader_version', '1');
+-- `epoch_xid` is the transaction that last raised `epoch`: set by the head trigger (version
+-- 5), so that the epoch moves by one at most in a transaction.
 CREATE TABLE audit_head (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
     seq        BIGINT   NOT NULL CHECK (seq >= 0),
     entry_hash TEXT     NOT NULL,
-    epoch      BIGINT   NOT NULL
+    epoch      BIGINT   NOT NULL,
+    epoch_xid  BIGINT   NULL
 );
 INSERT INTO audit_head (id, seq, entry_hash, epoch)
     VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000', 0);

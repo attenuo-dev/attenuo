@@ -86,14 +86,6 @@ macro_rules! retained {
     };
 }
 
-/// The checkpoints a read returns: from the floor on (the one there stays, the anchor names
-/// it).
-macro_rules! retained_checkpoint {
-    ($floor:literal) => {
-        concat!("seq >= ", $floor, "::bigint")
-    };
-}
-
 /// Most pending records one append drains.
 pub(super) const MAX_DRAIN: i64 = 256;
 
@@ -137,14 +129,14 @@ pub(super) fn entry_at(tx: &mut Tx<'_>, seq: u64) -> Result<Option<AuditEntry>, 
     .transpose()
 }
 
-pub(super) fn checkpoint_of(row: &Row) -> Result<Checkpoint, AuditError> {
-    Ok(Checkpoint {
-        seq: seq_of(get(row, 0)?)?,
-        head_hash: get(row, 1)?,
-        at: get(row, 2)?,
-        kid: get(row, 3)?,
-        signature: get(row, 4)?,
-    })
+/// `(head seq, newest row seq)`, read in one statement.
+fn head_and_top(tx: &mut Tx<'_>) -> Result<(u64, u64), AuditError> {
+    let r = tx.query_one(
+        "SELECT (SELECT seq FROM audit_head WHERE id = 1), \
+         (SELECT COALESCE(max(seq), 0) FROM audit)",
+        &[],
+    )?;
+    Ok((seq_of(get(&r, 0)?)?, seq_of(get(&r, 1)?)?))
 }
 
 /// A stored seq; a negative one is a corrupt row.
@@ -461,7 +453,7 @@ impl PostgresAudit {
     ///
     /// A store fault.
     pub fn len(&self) -> Result<u64, AuditError> {
-        self.inner.store.read(|tx| {
+        self.inner.store.snapshot(|tx| {
             let floor = super::trust::read_floor(tx, &self.inner.trust)?;
             let head = super::trust::head_seq(tx)?;
             Ok(head.saturating_sub(floor))
@@ -495,29 +487,21 @@ impl PostgresAudit {
         self.inner.signer.state()
     }
 
-    /// The snapshot a verify walks: `(head seq, newest row seq, checkpoints, anchors)`, read
-    /// in one `REPEATABLE READ` transaction.
+    /// The snapshot a signed verify walks: `(head seq, newest row seq, checkpoints,
+    /// anchors)`, read in one `REPEATABLE READ` transaction. The rows are not verified here:
+    /// the signed verify checks each signature against the keys it is given.
     pub(super) fn verify_snapshot(
         &self,
     ) -> Result<(u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
         self.inner.store.snapshot(|tx| {
-            let r = tx.query_one(
-                "SELECT (SELECT seq FROM audit_head WHERE id = 1), \
-                 (SELECT COALESCE(max(seq), 0) FROM audit)",
-                &[],
-            )?;
-            let head = seq_of(get(&r, 0)?)?;
-            let top = seq_of(get(&r, 1)?)?;
-            let checkpoints = tx
-                .query(
-                    "SELECT seq, head_hash, at, kid, signature FROM checkpoints ORDER BY seq",
-                    &[],
-                )?
-                .iter()
-                .map(checkpoint_of)
-                .collect::<Result<Vec<_>, _>>()?;
-            let anchors = super::retention::all_anchors(tx)?;
-            Ok((head, top, checkpoints, anchors))
+            let (head, top) = head_and_top(tx)?;
+            let (checkpoints, anchors) = super::trust::rows_for_verify(tx)?;
+            Ok((
+                head,
+                top,
+                checkpoints.into_iter().map(|c| c.for_verify()).collect(),
+                anchors.into_iter().map(|a| a.for_verify()).collect(),
+            ))
         })
     }
 
@@ -644,7 +628,9 @@ impl PostgresAudit {
         sql: &'static str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        let rows = self.inner.store.read(|tx| {
+        // The floor and the rows in one snapshot: a prune that commits between them is not
+        // seen half done.
+        let rows = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
             all.push(&floor);
@@ -784,7 +770,7 @@ pub(super) struct PgChainTx<'a, 'c> {
     rows: Vec<(AuditEntry, String)>,
     epoch: i64,
     /// What counts as signed (`trust.rs`).
-    trust: &'a super::trust::Trust,
+    pub(super) trust: &'a super::trust::Trust,
     /// Tests: the step at which a prune fails on purpose.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fail_at: u8,
@@ -942,18 +928,11 @@ impl ChainTx for PgChainTx<'_, '_> {
         Ok(())
     }
 
+    /// Only a checkpoint whose signature verifies (`trust.rs`): a row nobody signed is no
+    /// prune boundary, no stand-in for a pruned entry, and no checkpoint of the head.
     fn checkpoint_at(&mut self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         self.flush()?;
-        let Ok(seq) = i64::try_from(seq) else {
-            return Ok(None);
-        };
-        self.tx
-            .query_opt(
-                "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
-                &[&seq],
-            )?
-            .map(|r| checkpoint_of(&r))
-            .transpose()
+        super::trust::signed_checkpoint_at(self.tx, self.trust, seq)
     }
 
     fn insert_checkpoint_if_absent(&mut self, cp: &Checkpoint) -> Result<bool, AuditError> {
@@ -972,15 +951,10 @@ impl ChainTx for PgChainTx<'_, '_> {
         // Another row holds the seq. One whose signature this handle cannot verify is not
         // taken as signed, and cannot be replaced (no update, no delete): refused, so the
         // signer fails and the log stops at its bound until someone looks (fail closed).
-        let stored = self
-            .tx
-            .query_opt(
-                "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
-                &[&seq],
-            )?
-            .map(|r| checkpoint_of(&r))
-            .transpose()?;
-        if stored.is_some_and(|s| !self.trust.checkpoint(&s)) {
+        if matches!(
+            super::trust::checkpoint_at(self.tx, self.trust, cp.seq)?,
+            super::trust::Stored::Unsigned
+        ) {
             return Err(AuditError::Corrupt {
                 seq: cp.seq,
                 detail: chain_engine::fault::STORED_CONFLICT.into(),
@@ -1005,24 +979,29 @@ impl CheckpointTx for PgChainTx<'_, '_> {
             .transpose()
     }
 
+    /// The newest anchor whose signature verifies (`trust::signed_anchor`): the signer
+    /// signs the time of its prune record, and a prune names it as the previous one.
     fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        super::retention::newest_anchor(self.tx)
+        super::trust::signed_anchor(self.tx, self.trust)
     }
 }
 
 /// Whether a server `ERROR` of SQLSTATE `code` at `COMMIT` means the transaction was rolled
 /// back: a constraint or a deferred trigger refused it (`23`, `P0`), a serialization failure or
-/// deadlock (`40`), a data, syntax or privilege error (`22`, `42`), a lock or limit error
-/// (`55`, `54`), a feature or transaction-state error (`0A`, `25`), or a canceled statement
-/// (`57014`). Every other code leaves the outcome open: a connection error (`08`), an
-/// operator intervention (`57P0x`), a system or internal error (`58`, `XX`), anything new.
+/// deadlock (`40`, but not `40003`), a data, syntax or privilege error (`22`, `42`), a lock or
+/// limit error (`55`, `54`), a feature or transaction-state error (`0A`, `25`), or a canceled
+/// statement (`57014`). Every other code leaves the outcome open: a connection error (`08`),
+/// an operator intervention (`57P0x`), a system or internal error (`58`, `XX`),
+/// `statement_completion_unknown` (`40003`, which says just that: Postgres does not raise it,
+/// some servers and proxies that speak its protocol do at `COMMIT`), anything new.
 fn rolled_back(code: &str) -> bool {
     code == "57014"
-        || matches!(
-            code.get(..2),
-            Some("23" | "P0" | "40" | "22" | "42" | "55" | "54" | "0A" | "25")
-        )
+        || (code != "40003"
+            && matches!(
+                code.get(..2),
+                Some("23" | "P0" | "40" | "22" | "42" | "55" | "54" | "0A" | "25")
+            ))
 }
 
 /// The error of a commit whose answer was lost on purpose (a test).
@@ -1347,11 +1326,20 @@ impl AuditSink for PostgresAudit {
         )
     }
 
+    /// From the anchor this handle trusts (`trust.rs`), as the reads: an anchor nobody signed
+    /// does not move where the walk starts.
     fn verify_chain(&self) -> Result<VerifyReport, AuditError> {
-        let (head, top, _, anchors) = self.verify_snapshot()?;
+        let (head, top, anchor) = self.inner.store.snapshot(|tx| {
+            let (head, top) = head_and_top(tx)?;
+            Ok((
+                head,
+                top,
+                super::trust::trusted_anchor(tx, &self.inner.trust)?,
+            ))
+        })?;
         let upper = head.max(top);
         let check = Some((head, top));
-        match anchors.last() {
+        match anchor {
             None => crate::log::verify_entries(self.entries_through(None, upper, check)),
             Some(a) => crate::log::walk_entries(
                 self.entries_through(Some(a.anchor.through_seq), upper, check),
@@ -1402,20 +1390,12 @@ impl AuditLog for PostgresAudit {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
     }
 
+    /// Every `kid` a row names, verified or not (`trust::named_kids`): the server uses them
+    /// only to refuse.
     fn signing_kids(&self) -> Result<BTreeSet<String>, AuditError> {
-        self.inner.store.read(|tx| {
+        self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
-            tx.query(
-                concat!(
-                    "SELECT kid FROM checkpoints WHERE ",
-                    retained_checkpoint!("$1"),
-                    " UNION SELECT kid FROM audit_anchors"
-                ),
-                &[&floor],
-            )?
-            .iter()
-            .map(|r| get(r, 0))
-            .collect()
+            super::trust::named_kids(tx, floor)
         })
     }
 
@@ -1423,40 +1403,36 @@ impl AuditLog for PostgresAudit {
         if self.inner.checkpointing.is_none() {
             return Err(AuditError::NoCheckpointSigner);
         }
+        let trust = &self.inner.trust;
         let (head, existing) = self.inner.store.snapshot(|tx| {
             let r = tx.query_one("SELECT seq, entry_hash FROM audit_head WHERE id = 1", &[])?;
             let seq = seq_of(get(&r, 0)?)?;
             let hash: String = get(&r, 1)?;
-            let cp = tx
-                .query_opt(
-                    "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq = $1",
-                    &[&bound(seq)],
-                )?
-                .map(|r| checkpoint_of(&r))
-                .transpose()?;
-            Ok(((seq, hash), cp))
+            Ok(((seq, hash), super::trust::checkpoint_at(tx, trust, seq)?))
         })?;
         match existing {
-            Some(cp) if cp.head_hash == head.1 => return Ok(cp),
+            super::trust::Stored::Signed(cp) if cp.head_hash == head.1 => return Ok(cp),
             // Never sign over a conflict: the log and an earlier checkpoint disagree.
-            Some(_) => {
+            super::trust::Stored::Signed(_) => {
                 return Err(AuditError::Corrupt {
                     seq: head.0,
                     detail: chain_engine::fault::CONFLICT.into(),
                 })
             }
-            None => {}
+            // A row nobody signed holds the seq, and cannot be replaced: as the signer.
+            super::trust::Stored::Unsigned => {
+                return Err(AuditError::Corrupt {
+                    seq: head.0,
+                    detail: chain_engine::fault::STORED_CONFLICT.into(),
+                })
+            }
+            super::trust::Stored::Empty => {}
         }
         let deadline = Instant::now() + SIGNING_BUDGET;
         self.request_pass(deadline, Some(now))?;
         let signed = self.inner.store.read(|tx| {
-            tx.query_opt(
-                "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq >= $1 \
-                 ORDER BY seq LIMIT 1",
-                &[&bound(head.0)],
-            )?
-            .map(|r| checkpoint_of(&r))
-            .transpose()
+            super::trust::SignedScan::new(head.0, u64::MAX, false, super::trust::SCAN_MAX)
+                .next(tx, trust)
         })?;
         signed.ok_or_else(|| {
             super::signer::timeout(
@@ -1467,13 +1443,14 @@ impl AuditLog for PostgresAudit {
     }
 
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
-        let (head, last) = self.inner.store.read(|tx| {
-            let r = tx.query_one(
-                "SELECT (SELECT seq FROM audit_head WHERE id = 1), \
-                 (SELECT COALESCE(max(seq), 0) FROM checkpoints)",
-                &[],
-            )?;
-            Ok((seq_of(get(&r, 0)?)?, seq_of(get(&r, 1)?)?))
+        // The newest checkpoint that verifies: a row nobody signed does not make the head
+        // look checkpointed.
+        let (head, last) = self.inner.store.snapshot(|tx| {
+            let head = super::trust::head_seq(tx)?;
+            Ok((
+                head,
+                super::trust::newest_signed_seq(tx, &self.inner.trust)?,
+            ))
         })?;
         if head == 0 || head <= last {
             return Ok(None);
@@ -1488,61 +1465,47 @@ impl AuditLog for PostgresAudit {
         self.request_pass(Instant::now() + SIGNING_BUDGET, None)
     }
 
+    /// The ones that verify only (`trust.rs`), from the floor on (the one there stays, the
+    /// anchor names it): an export never ships a row nobody signed.
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
-        let (from, to) = (bound(from), bound(to));
-        self.inner.store.read(|tx| {
-            let floor = self.inner.floor(tx)?;
-            tx.query(
-                concat!(
-                    "SELECT seq, head_hash, at, kid, signature FROM checkpoints \
-                     WHERE seq >= $1 AND seq <= $2 AND ",
-                    retained_checkpoint!("$3"),
-                    " ORDER BY seq"
-                ),
-                &[&from, &to, &floor],
-            )?
-            .iter()
-            .map(checkpoint_of)
-            .collect()
+        let trust = &self.inner.trust;
+        self.inner.store.snapshot(|tx| {
+            let floor = super::trust::read_floor(tx, trust)?;
+            let mut walk = super::trust::SignedScan::new(from.max(floor), to, false, i64::MAX);
+            let mut out = Vec::new();
+            while let Some(cp) = walk.next(tx, trust)? {
+                out.push(cp);
+            }
+            Ok(out)
         })
     }
 
+    /// As [`checkpoints_between`](Self::checkpoints_between), newest first.
     fn checkpoints_before(&self, before: u64, n: usize) -> Result<Vec<Checkpoint>, AuditError> {
-        let before = bound(before);
-        self.inner.store.read(|tx| {
-            let floor = self.inner.floor(tx)?;
-            tx.query(
-                concat!(
-                    "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq < $1 \
-                     AND ",
-                    retained_checkpoint!("$3"),
-                    " ORDER BY seq DESC LIMIT $2"
-                ),
-                &[&before, &limit(n), &floor],
-            )?
-            .iter()
-            .map(checkpoint_of)
-            .collect()
+        let trust = &self.inner.trust;
+        let Some(top) = before.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        self.inner.store.snapshot(|tx| {
+            let floor = super::trust::read_floor(tx, trust)?;
+            let mut walk = super::trust::SignedScan::new(floor, top, true, i64::MAX);
+            let mut out = Vec::new();
+            while out.len() < n {
+                match walk.next(tx, trust)? {
+                    Some(cp) => out.push(cp),
+                    None => break,
+                }
+            }
+            Ok(out)
         })
     }
 
+    /// The first one at or after `seq` that verifies.
     fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
-        let Ok(seq) = i64::try_from(seq) else {
-            return Ok(None);
-        };
-        self.inner.store.read(|tx| {
-            let floor = self.inner.floor(tx)?;
-            tx.query_opt(
-                concat!(
-                    "SELECT seq, head_hash, at, kid, signature FROM checkpoints WHERE seq >= $1 \
-                     AND ",
-                    retained_checkpoint!("$2"),
-                    " ORDER BY seq LIMIT 1"
-                ),
-                &[&seq, &floor],
-            )?
-            .map(|r| checkpoint_of(&r))
-            .transpose()
+        let trust = &self.inner.trust;
+        self.inner.store.snapshot(|tx| {
+            let floor = super::trust::read_floor(tx, trust)?;
+            super::trust::SignedScan::new(seq.max(floor), u64::MAX, false, i64::MAX).next(tx, trust)
         })
     }
 
@@ -1770,7 +1733,7 @@ impl AuditLog for PostgresAudit {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let wanted: BTreeSet<&LeaseId> = leases.iter().copied().collect();
         let mut found: BTreeMap<LeaseId, AuditEntry> = BTreeMap::new();
-        let rows = self.inner.store.read(|tx| {
+        let rows = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(
@@ -1834,4 +1797,27 @@ pub(super) fn storable(record_json: &str) -> Result<(), AuditError> {
 /// The canonical JSON of `record` and its id, as a pending row stores them.
 pub(super) fn pending_json(record: &DecisionRecord) -> (String, String) {
     (record.id.to_string(), canonical_record_json(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rolled_back;
+
+    /// What a `COMMIT` error says of the transaction: rolled back, or open (then the append
+    /// looks its records up).
+    #[test]
+    fn a_commit_error_is_a_rollback_only_when_its_code_says_so() {
+        for code in [
+            "23505", "23514", "P0001", "40001", "40P01", "22P02", "42501", "55P03", "54000",
+            "0A000", "25P02", "57014",
+        ] {
+            assert!(rolled_back(code), "{code} is a rollback");
+        }
+        for code in [
+            "40003", "08006", "08003", "57P01", "57P02", "57P03", "58000", "XX000", "53300", "",
+            "4", "99999",
+        ] {
+            assert!(!rolled_back(code), "{code} leaves the outcome open");
+        }
+    }
 }

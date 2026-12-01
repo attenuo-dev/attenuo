@@ -534,11 +534,15 @@ fn the_runtime_role_cannot_bend_the_markers_or_the_cursors() {
         "P0001",
         "changed by a migration",
     );
-    refused_with(
-        runtime("INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', ' 1')"),
-        "P0001",
-        "is a decimal integer",
-    );
+    for bad in [" 1", "-5"] {
+        refused_with(
+            runtime(&format!(
+                "INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '{bad}')"
+            )),
+            "P0001",
+            "is a decimal integer",
+        );
+    }
     runtime("INSERT INTO audit_meta (key, value) VALUES ('dpop_max_iat', '5')").unwrap();
     refused_with(
         runtime("UPDATE audit_meta SET value = '4' WHERE key = 'dpop_max_iat'"),
@@ -596,9 +600,9 @@ fn a_schema_without_its_audit_triggers_is_refused() {
 /// A prune by another handle, signed with a key this handle does not know, deletes rows this
 /// handle handed to its signer: once the prune is done (only the prune role marks it done,
 /// after it checked the anchor), the rows count as gone under a prune, and the signer does
-/// not latch. It still cannot sign: the other handle's checkpoint holds the seq it would sign
-/// and does not verify under its keys. Every handle on one database needs every signer's keys
-/// (`with_trusted_keys`).
+/// not latch. It owes no checkpoint of the prune record either: it takes a prune record's
+/// time only from an anchor that verifies under its keys, and this one does not. Every handle
+/// on one database needs every signer's keys (`with_trusted_keys`).
 #[test]
 fn a_finished_prune_under_another_key_does_not_latch_the_signer() {
     let Some(schema) = setup("a_finished_prune_under_another_key_does_not_latch_the_signer") else {
@@ -615,11 +619,7 @@ fn a_finished_prune_under_another_key_does_not_latch_the_signer() {
     c.prune_through_expecting(6, None, &Default::default(), &limits(), &prune_record)
         .unwrap();
     while !c.prune_step(100).unwrap().done {}
-    let err = a.settle_checkpoints().unwrap_err();
-    assert!(
-        matches!(&err, AuditError::Storage(m) if m.contains("corrupt audit entry at seq 7")),
-        "{err:?}"
-    );
-    assert_eq!(a.signer_state().1, None, "latched");
+    a.settle_checkpoints().unwrap();
+    assert_eq!(a.signer_state(), (false, None));
     assert_eq!(a.append(record(9)).unwrap().seq, 8);
 }

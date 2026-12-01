@@ -473,7 +473,9 @@ pub fn a_second_checkpoint_at_a_seq_is_the_stored_one(f: &dyn Factory) {
         matches!(r, Err(AuditError::Corrupt { seq: 3, .. })),
         "{r:?}"
     );
-    assert_eq!(checkpoint_seqs(log), [3]);
+    // Nothing new is stored. (Postgres lists only the checkpoints that verify, so it leaves
+    // the edited row out: see `differences.rs`.)
+    assert!(checkpoint_seqs(log).iter().all(|&s| s == 3));
     assert!(!log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 

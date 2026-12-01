@@ -177,21 +177,35 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- `audit_head` only grows, in seq and in epoch (by one at a time: the leader fence of PR 7
--- moves it), and keeps its one row.
+-- `audit_head` only grows, in seq and in epoch, and keeps its one row. The epoch grows by one
+-- at most in a transaction (the leader fence of PR 7 moves it): `epoch_xid` names the
+-- transaction that last raised it, and is set here only. A savepoint does not help: the
+-- transaction id is the top-level one.
 CREATE FUNCTION audit_head_grows() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    me BIGINT := pg_catalog.pg_current_xact_id()::text::bigint;
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.seq < OLD.seq OR NEW.epoch < OLD.epoch
        OR NEW.epoch > OLD.epoch + 1 THEN
         RAISE EXCEPTION 'attenuo: the audit head only moves forward';
+    END IF;
+    IF NEW.epoch > OLD.epoch THEN
+        IF OLD.epoch_xid IS NOT DISTINCT FROM me THEN
+            RAISE EXCEPTION 'attenuo: the audit head''s epoch grows by one at most in a '
+                'transaction';
+        END IF;
+        NEW.epoch_xid := me;
+    ELSIF NEW.epoch_xid IS DISTINCT FROM OLD.epoch_xid THEN
+        RAISE EXCEPTION 'attenuo: the audit head''s epoch_xid is set by its trigger only';
     END IF;
     RETURN NEW;
 END $$;
 
 -- At commit (ADR-0037 section 8, trigger 4): `audit_head` names the largest seq of `audit`
 -- and its hash. So no row is committed without the head moved over it, and no head is
--- committed that names a row that is not there.
+-- committed that names a row that is not there. And every row a transaction inserted is of
+-- the head's epoch as the transaction commits it: the epochs of the rows never go down.
 CREATE FUNCTION audit_head_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -200,6 +214,10 @@ DECLARE
     top_hash TEXT;
 BEGIN
     SELECT * INTO h FROM {schema}.audit_head_row();
+    IF TG_TABLE_NAME = 'audit' AND NEW.epoch IS DISTINCT FROM h.head_epoch THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the head''s is % at '
+            'commit', NEW.seq, NEW.epoch, h.head_epoch;
+    END IF;
     SELECT a.seq, a.entry_hash INTO top_seq, top_hash
         FROM {schema}.audit a ORDER BY a.seq DESC LIMIT 1;
     IF top_seq IS NULL THEN
@@ -301,7 +319,7 @@ END $$;
 
 -- `audit_meta`: no row is deleted or renamed; the entry hash construction never changes;
 -- `min_reader_version` is changed only by the schema's owner (a migration); it and the DPoP
--- liveness marker only grow, and both are plain decimal integers.
+-- liveness marker only grow, and both are plain decimal integers, not negative.
 CREATE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 BEGIN
@@ -309,8 +327,8 @@ BEGIN
         RAISE EXCEPTION 'attenuo: audit_meta rows are never deleted or renamed';
     END IF;
     IF NEW.key IN ('min_reader_version', 'dpop_max_iat')
-       AND NEW.value !~ '^(0|-?[1-9][0-9]{0,17})$' THEN
-        RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer', NEW.key;
+       AND NEW.value !~ '^(0|[1-9][0-9]{0,17})$' THEN
+        RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
     END IF;
     IF TG_OP = 'INSERT' THEN
         IF NEW.key IN ('entry_hash', 'min_reader_version')
