@@ -425,3 +425,31 @@ fn the_age_check_reads_every_page_near_the_bound() {
     let plan = a.prune_plan(PlanBound::Before(near), &limits()).unwrap();
     assert_eq!(plan.through, None, "{plan:?}");
 }
+
+/// `Before(b)` keeps a row dated exactly `b`: the plan ends before it, though a later
+/// checkpoint is dated before `b`.
+#[test]
+fn a_row_dated_at_the_bound_is_not_before_it() {
+    let Some(schema) = with_roles("a_row_dated_at_the_bound_is_not_before_it") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 1);
+    let b = (now() - Duration::days(150)).replace_nanosecond(0).unwrap();
+    for (i, t) in [b - Duration::days(10), b, b - Duration::days(10)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut r = record(i);
+        r.at = t;
+        a.append(r).unwrap();
+    }
+    a.settle_checkpoints().unwrap();
+    let plan = a.prune_plan(PlanBound::Before(b), &limits()).unwrap();
+    assert_eq!(plan.through, Some(1), "{plan:?}");
+    assert_eq!(plan.guards.limited_by, Some("before"));
+    let plan = a
+        .prune_plan(PlanBound::Before(b + Duration::seconds(1)), &limits())
+        .unwrap();
+    assert_eq!(plan.through, Some(3), "{plan:?}");
+}

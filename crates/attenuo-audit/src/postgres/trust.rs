@@ -1061,6 +1061,12 @@ mod tests {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// The [`ALLOWED`] entry for `text` in the file `name`: an entry for another file
+    /// does not count.
+    fn allowed_at(allowed: &[(&str, String)], name: &str, text: &str) -> Option<usize> {
+        allowed.iter().position(|(f, a)| *f == name && *a == text)
+    }
+
     /// No code but this module reads the checkpoint or anchor tables: every checkpoint or
     /// anchor the store acts on comes through the verified readers above. Any string in the
     /// crate's source that names either table, in any form, fails the test unless its file
@@ -1105,7 +1111,7 @@ mod tests {
                     continue;
                 }
                 let text = flat(&text);
-                let Some(k) = allowed.iter().position(|(f, a)| *f == name && *a == text) else {
+                let Some(k) = allowed_at(&allowed, &name, &text) else {
                     panic!("{name} names a checkpoint or anchor table outside trust.rs: {text}");
                 };
                 used[k] = true;
@@ -1125,6 +1131,17 @@ mod tests {
         }
         for ((f, a), used) in ALLOWED.iter().zip(used) {
             assert!(used, "no longer in {f}, take it out of ALLOWED: {a}");
+        }
+    }
+
+    /// A string allowed in one file is refused in every other: the bare table name is
+    /// allowed in export.rs only.
+    #[test]
+    fn an_allowed_string_counts_only_in_its_own_file() {
+        let allowed: Vec<(&str, String)> = ALLOWED.iter().map(|(f, a)| (*f, flat(a))).collect();
+        assert!(allowed_at(&allowed, "export.rs", "checkpoints").is_some());
+        for other in ["log.rs", "retention.rs", "postgres/log.rs", "lib.rs"] {
+            assert_eq!(allowed_at(&allowed, other, "checkpoints"), None, "{other}");
         }
     }
 
