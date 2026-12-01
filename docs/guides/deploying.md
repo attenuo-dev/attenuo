@@ -657,6 +657,25 @@ Backup:
 - Copy `GET /admin/audit/checkpoint` (`{seq, head_hash, at, kid, signature}`) somewhere the server's host cannot write, such as a ticket system or a separate log store. A hash chain proves the log was not edited in the middle. It does not prove nobody truncated the end or rebuilt the chain. The server signs a checkpoint every `[audit] checkpoint_every` entries and every `checkpoint_interval_seconds`, and `audit verify` rejects a log that is shorter than a stored checkpoint or whose hash at that `seq` differs. The signing key is the server's own, so a checkpoint stored only on the host will not help if the server process is compromised. Set `[audit.sink]` (webhook, a file on another mount, or S3) so each checkpoint leaves the host when it is signed, with credentials that can add but not overwrite; then `attenuo audit verify --file export.jsonl --jwks jwks.json --checkpoints shipped.jsonl` shows any checkpoint signed again after it was shipped. Alert on `audit_sink_dropped_total` and on `readyz` reporting `"degraded": true`.
 - Keep retired signing keys in `[issuer] previous_key_paths` for as long as you want old checkpoints to verify. Without the old key in the JWKS, a checkpoint it signed is reported invalid.
 
+### When another process writes to the audit log
+
+The lock keeps a second server from starting on the same file, but it is advisory: a process that does not take it can still write (a tool such as `sqlite3`, or a second server on a filesystem whose locks do not work). So the server also checks the log itself ([ADR-0038](../decisions/0038-single-writer-latch.md)). It remembers the head of the audit log it wrote last, and every write it makes (an append, an attempt of the checkpoint signer, a prune) first checks, in the same transaction, that the head is still that one. If another process appended a record, the head has moved, and the server latches, for good, in this process:
+
+- The write that found it writes nothing, and so does every later one. Every decision that needs an audit record is denied with `audit_error`, and a route that writes one answers 500 `server_error` with code `audit_single_writer_latched`. No checkpoint is signed and no prune runs.
+- The other process's records are left as they are. The server never writes over them, deletes them, or chains a record of its own onto them.
+- `/readyz` answers 503 with `checks.audit_single_writer` `"latched"`, so a load balancer stops sending traffic. `audit_single_writer_latched` is 1. The error log says `the audit log's head is not the one this server wrote last`, with both seqs, once.
+- Nothing in the running server clears it. A restart does, and a restart trusts the file as it is.
+
+A record that this server wrote but could not confirm (a commit whose outcome is unknown, see `audit_outcome_unknown`) is its own and does not latch: the server knows the hash of its last entry and accepts the head when it finds it there.
+
+What to do:
+
+1. Stop every server and tool that uses the database file. Find the other writer: a second instance started by a deploy, a failover script, a cron job, someone with `sqlite3`.
+2. Keep a copy of the file as it is.
+3. Start one server, kept out of rotation (on loopback only, say), and run `attenuo audit verify` and `attenuo audit export` against it. The log is one chain, so verify should pass. The records after the seq the error log calls `expected` are the other writer's: look at what they are.
+4. Decide whether to keep them. They were not checked against this server's run limits or single-use markers. If you do not trust them, stop the server and restore the database from the last good backup (see [Backup and restore](backup-restore.md)).
+5. Put one server back in rotation.
+
 ### Not on a network filesystem
 
 Before it takes the lock, the server asks the operating system which filesystem holds the database's directory (`statfs`, after symbolic links are resolved) and refuses to start on a network filesystem:
@@ -938,6 +957,7 @@ listen = "127.0.0.1:9100"
 | `audit_sink_dropped_total`, `audit_sink_oldest_undelivered_timestamp_seconds` | Checkpoints not leaving the host. |
 | `audit_checkpoint_signer_failing`, `audit_unsigned_tail` | The checkpoint signer cannot sign (Vault down, say), and how many audit entries no checkpoint covers yet. The tail stays near `checkpoint_every` with a healthy signer; while the signer fails it grows, and at its bound the server refuses calls. Alert when `audit_checkpoint_signer_failing` is 1 for more than a minute. |
 | `audit_checkpoint_signer_latched`, `audit_checkpoint_refused_rows_total` | The signer found an audit row changed or damaged (see [When the checkpoint signer finds a bad audit row](#when-the-checkpoint-signer-finds-a-bad-audit-row)). Page on any rise of the counter and on the latch at 1: both mean something wrote to the database file. |
+| `audit_single_writer_latched` | Another process appended to the audit log, and the server stopped writing to it (see [When another process writes to the audit log](#when-another-process-writes-to-the-audit-log)). Page on 1: the server denies every decision until it restarts. |
 | `audit_db_size_bytes`, `audit_db_free_bytes`, `audit_pruned_entries_total` | The database file's size and the part of it on SQLite's free list, as a trend, and the entries prunes of the log (`[audit.retention]`) have deleted. |
 | `audit_auto_prune_runs_total`, `audit_auto_prune_last_run_timestamp_seconds`, `audit_prune_last_timestamp_seconds` | With `prune = "auto"`: alert on any `outcome="failed"`, and on a last run or a last prune older than you expect (see [Pruning on a timer](#pruning-on-a-timer)). |
 | `approval_notify_dropped_total`, `approval_notify_outbox_rows` | `[approvals.notify]` notices given up, and notices stored but not yet delivered. The outbox count staying up means the receiver is down; the notices survive a restart. |
