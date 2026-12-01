@@ -36,6 +36,14 @@ impl Harness {
 
     /// As [`start`](Self::start), with `more` applied to the config last.
     async fn start_with(more: impl FnOnce(&mut Config)) -> Self {
+        Self::start_clocked(attenuo_core::clock::system_clock(), more).await
+    }
+
+    /// As [`start_with`](Self::start_with), reading the time from `clock`.
+    async fn start_clocked(
+        clock: Arc<dyn attenuo_core::Clock>,
+        more: impl FnOnce(&mut Config),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
@@ -46,7 +54,7 @@ impl Harness {
         std::fs::write(&policy, POLICY).unwrap();
         cfg.policy.policies_path = Some(policy);
         more(&mut cfg);
-        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        let (router, state) = attenuo_server::build_with_clock(&cfg, clock).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self { server, state, dir }
     }
@@ -521,4 +529,577 @@ async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_i
     let (status, v) = intake(9).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(live().len(), 1);
+}
+
+// When the undo fails too. The undo's write is refused by a trigger in the lease store, so
+// every try fails (the route tries three times), and the change stays in the store with no
+// record behind it. The server then refuses it in memory: these tests check that refusal,
+// the `undo_failed_total` count, `/readyz`, and that the answer is the one a failed append
+// gives anyway (nothing about the undo, the store or the ids).
+
+/// The message of the injected store error: it must never reach an answer.
+const UNDO_FAULT: &str = "injected undo fault";
+
+impl Harness {
+    /// Run `sql` (triggers that refuse an undo) on the lease store's connection.
+    fn lease_sql(&self, sql: &str) {
+        self.state
+            .leases
+            .with_connection(|c| {
+                c.execute_batch(sql)
+                    .map_err(|e| attenuo_audit::AuditError::Storage(e.to_string()))
+            })
+            .unwrap();
+    }
+
+    /// Every revocation fails.
+    fn fail_revocations(&self) {
+        self.lease_sql(&format!(
+            "CREATE TRIGGER undo_fault BEFORE UPDATE OF revoked_at ON leases \
+             BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
+        ));
+    }
+
+    /// Every removal of an approval fails.
+    fn fail_approval_removals(&self) {
+        self.lease_sql(&format!(
+            "CREATE TRIGGER undo_fault BEFORE DELETE ON approvals \
+             BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
+        ));
+    }
+
+    async fn readyz(&self) -> Value {
+        reqwest::get(self.server.url("/readyz"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    fn undo_failed(&self, kind: &str) -> String {
+        let metrics = self.state.metrics.render();
+        let line = metrics
+            .lines()
+            .find(|l| l.starts_with(&format!("attenuo_undo_failed_total{{kind=\"{kind}\"}} ")))
+            .unwrap_or_else(|| panic!("no undo_failed_total for {kind}: {metrics}"));
+        line.rsplit(' ').next().unwrap().to_string()
+    }
+}
+
+/// A one-hop chain over `lease`: what any token or chain naming the lease is checked with.
+fn chain_over(lease: &LeaseId, now: time::OffsetDateTime) -> DelegationChain {
+    DelegationChain::root(
+        attenuo_core::OriginatingUser {
+            subject: "alice".into(),
+            issuer: "https://idp.example".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter(vec![Capability::new("github", "*")]),
+        now,
+        time::Duration::hours(1),
+        lease.clone(),
+    )
+    .unwrap()
+}
+
+/// The answer of a failed append whose undo failed too: the same fixed body as when the
+/// undo works, with nothing of the undo, the store or `ids` in it.
+fn assert_plain_answer(status: StatusCode, v: &Value, ids: &[&str]) {
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "audit_outcome_unknown", "{v}");
+    assert_eq!(
+        v["detail"],
+        attenuo_server::error::AUDIT_OUTCOME_UNKNOWN_DETAIL,
+        "{v}"
+    );
+    let text = v.to_string();
+    for needle in [UNDO_FAULT, "undo", "trigger", "sqlite"]
+        .iter()
+        .chain(ids.iter())
+    {
+        assert!(!text.contains(needle), "{needle} in {v}");
+    }
+}
+
+/// The issued lease named by the head record of the log: live in the store (its revocation
+/// failed), refused by the lease check.
+fn assert_issued_lease_refused(h: &Harness, tool: &str) -> LeaseId {
+    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.record.tool, tool);
+    let lease = head.record.leases.last().unwrap().clone();
+    let now = h.state.now();
+    let row = LeaseTree::get(h.state.leases.as_ref(), &lease)
+        .unwrap()
+        .unwrap();
+    assert!(row.revoked_at.is_none(), "the revocation was meant to fail");
+    assert!(row.is_active(now));
+    let (reason, _) = h
+        .state
+        .pipeline
+        .check_leases(&chain_over(&lease, now), now)
+        .unwrap_err();
+    assert_eq!(reason, "lease_revoked");
+    lease
+}
+
+async fn assert_undo_degraded(h: &Harness) {
+    let r = h.readyz().await;
+    assert_eq!(r["degraded"], true, "{r}");
+    assert_eq!(r["checks"]["undo"], "failed", "{r}");
+}
+
+/// `POST /admin/root-token`: the record may be in the log and the lease cannot be revoked.
+#[tokio::test]
+async fn a_root_mint_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check() {
+    let h = Harness::start().await;
+    let r = h.readyz().await;
+    assert!(r["checks"].get("undo").is_none(), "{r}");
+    h.fail_revocations();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let (status, v) = h
+        .post(
+            "/admin/root-token",
+            json!({"subject": "alice", "issuer": "https://idp.example",
+                   "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert!(v.get("access_token").is_none(), "{v}");
+    let lease = assert_issued_lease_refused(&h, "token.root");
+    assert_plain_answer(status, &v, &[&lease.0]);
+    assert_eq!(h.undo_failed("lease_issue"), "1");
+    assert_undo_degraded(&h).await;
+    // Other leases are not touched: the next mint goes through and its lease is live.
+    let (_, other) = h.mint().await;
+    let now = h.state.now();
+    assert!(h
+        .state
+        .pipeline
+        .check_leases(&chain_over(&LeaseId::new(other), now), now)
+        .is_ok());
+}
+
+/// `POST /token` (an exchange): the child lease cannot be revoked.
+#[tokio::test]
+async fn an_exchange_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check() {
+    let h = Harness::start().await;
+    let (root, root_lease) = h.mint().await;
+    h.fail_revocations();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let (status, v) = h.exchange(&root).await;
+    assert!(v.get("access_token").is_none(), "{v}");
+    let lease = assert_issued_lease_refused(&h, "token.exchange");
+    assert_ne!(lease.0, root_lease);
+    assert_plain_answer(status, &v, &[&lease.0]);
+    assert_eq!(h.undo_failed("lease_issue"), "1");
+    assert_undo_degraded(&h).await;
+    // The parent is not held.
+    let now = h.state.now();
+    assert!(h
+        .state
+        .pipeline
+        .check_leases(&chain_over(&LeaseId::new(root_lease), now), now)
+        .is_ok());
+}
+
+/// IdP intake (`POST /token` with an ID token): the new root lease cannot be revoked.
+#[tokio::test]
+async fn an_intake_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check() {
+    let idp = Idp::start().await;
+    let h = Harness::start_with(|cfg| idp.trust(cfg)).await;
+    h.fail_revocations();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let body = serde_urlencoded::to_string([
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("subject_token", idp.id_token(0).as_str()),
+        (
+            "subject_token_type",
+            "urn:ietf:params:oauth:token-type:id_token",
+        ),
+        ("client_id", "coder"),
+        ("client_secret", "coder-secret"),
+        ("scope", "github:read_file"),
+    ])
+    .unwrap();
+    let r = reqwest::Client::new()
+        .post(h.server.url("/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert!(v.get("access_token").is_none(), "{v}");
+    let lease = assert_issued_lease_refused(&h, "token.root");
+    assert_plain_answer(status, &v, &[&lease.0]);
+    assert_eq!(h.undo_failed("lease_issue"), "1");
+    assert_undo_degraded(&h).await;
+}
+
+/// `POST /token/renew`: the old expiry cannot be put back. The time the renewal added is
+/// refused (from the old expiry on, the lease check answers `lease_expired`) until a later
+/// renewal of the lease is recorded.
+#[tokio::test]
+async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
+    let h = Harness::start().await;
+    let (token, lease) = h.mint().await;
+    let lease = LeaseId::new(lease);
+    let stored = |h: &Harness| {
+        let id = lease.0.clone();
+        h.state
+            .leases
+            .with_connection(move |c| {
+                c.query_row("SELECT expires_at FROM leases WHERE id = ?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| attenuo_audit::AuditError::Storage(e.to_string()))
+            })
+            .unwrap()
+    };
+    let previous = LeaseTree::get(h.state.leases.as_ref(), &lease)
+        .unwrap()
+        .unwrap()
+        .expires_at;
+    // Only the undo (setting the stored expiry back) is refused.
+    let before = stored(&h);
+    h.lease_sql(&format!(
+        "CREATE TRIGGER undo_fault BEFORE UPDATE OF expires_at ON leases \
+         WHEN NEW.expires_at = '{before}' AND OLD.expires_at <> '{before}' \
+         BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
+    ));
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::AutoRolledBack, true);
+    let (status, v) = h.send("/token/renew", Some(&token), None).await;
+    assert_plain_answer(status, &v, &[&lease.0]);
+    let renewed = LeaseTree::get(h.state.leases.as_ref(), &lease)
+        .unwrap()
+        .unwrap()
+        .expires_at;
+    assert!(renewed > previous, "the undo was meant to fail");
+    assert_eq!(h.undo_failed("lease_renew"), "1");
+    assert_undo_degraded(&h).await;
+    let chain = chain_over(&lease, h.state.now());
+    // Before the old expiry the lease is live; from it on the added time is refused, though
+    // the store holds the new expiry.
+    let inside = previous - time::Duration::seconds(1);
+    assert!(h.state.pipeline.check_leases(&chain, inside).is_ok());
+    let (reason, _) = h.state.pipeline.check_leases(&chain, previous).unwrap_err();
+    assert_eq!(reason, "lease_expired");
+    let between = previous + (renewed - previous) / 2;
+    assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+        .unwrap()
+        .unwrap()
+        .is_active(between));
+    assert_eq!(
+        h.state
+            .pipeline
+            .check_leases(&chain, between)
+            .unwrap_err()
+            .0,
+        "lease_expired"
+    );
+    // A renewal that is recorded covers the store's expiry again: the hold goes.
+    let (status, v) = h.send("/token/renew", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(h.state.pipeline.check_leases(&chain, between).is_ok());
+    let r = h.readyz().await;
+    assert!(r["checks"].get("undo").is_none(), "{r}");
+}
+
+/// An approval for a gated `github/delete_repo` by run `run0`, asked through the pipeline:
+/// `(chain, call, approval id)`.
+fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
+    let now = h.state.now();
+    let lease = LeaseId::new("run0");
+    h.state
+        .leases
+        .register(&lease, None, now + time::Duration::hours(1))
+        .unwrap();
+    let chain = chain_over(&lease, now);
+    let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
+    let d = h.state.pipeline.decide_with(&chain, &call, &ctx(), now);
+    let id = d
+        .approval
+        .as_ref()
+        .unwrap_or_else(|| panic!("an approval is opened: {d:#?}"))
+        .approval_id
+        .to_string();
+    (chain, call, id)
+}
+
+fn ctx() -> attenuo_proxy::CallContext {
+    attenuo_proxy::CallContext {
+        token_presented: true,
+        ..Default::default()
+    }
+}
+
+/// A policy that gates every call behind an approval.
+const GATED: &str = "permit(principal, action, resource);\n\
+     @id(\"ask\")\n@obligation(\"approval\")\n\
+     forbid (principal, action, resource) when { !context.approval.present };\n";
+
+async fn gated_harness() -> Harness {
+    let h = Harness::start_with(|cfg| {
+        cfg.policy.catalog = BTreeMap::from([(
+            "github".to_string(),
+            BTreeMap::from([("delete_repo".to_string(), attenuo_policy::ToolAttrs::new())]),
+        )]);
+    })
+    .await;
+    std::fs::write(h.dir.path().join("policies.cedar"), GATED).unwrap();
+    let (status, v) = h.post("/admin/policies/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    h
+}
+
+/// `POST /admin/approvals/{id}`: a grant whose record may be in the log and whose approval
+/// cannot be removed stays granted in the store, and no call can use it.
+#[tokio::test]
+async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
+    let h = gated_harness().await;
+    let (chain, call, id) = ask(&h);
+    h.fail_approval_removals();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_plain_answer(status, &v, &[&id]);
+    assert_eq!(
+        h.state.leases.approval(&id).unwrap().unwrap().state,
+        ApprovalState::Granted,
+        "the removal was meant to fail"
+    );
+    assert_eq!(h.undo_failed("approval_decision"), "1");
+    assert_undo_degraded(&h).await;
+    // The agent's identical retry finds the grant and is refused, and the approval is
+    // consumed by that refusal, so it is gone for good.
+    let now = h.state.now();
+    let d = h.state.pipeline.decide_with(&chain, &call, &ctx(), now);
+    assert!(!d.is_allow(), "{d:#?}");
+    assert_eq!(d.reason, "approval_invalid", "{d:#?}");
+    assert_eq!(
+        h.state.leases.approval(&id).unwrap().unwrap().state,
+        ApprovalState::Consumed
+    );
+    // It cannot be decided again either.
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "approval_unrecorded", "{v}");
+    assert!(!v.to_string().contains(&id), "{v}");
+}
+
+impl Harness {
+    async fn get(&self, path: &str, bearer: &str) -> (StatusCode, Value) {
+        let r = reqwest::Client::new()
+            .get(self.server.url(path))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        (status, r.json().await.unwrap())
+    }
+
+    /// Make the next renewal of `lease` fail to be recorded and fail to be undone: the store
+    /// keeps the renewed expiry and the server holds the lease from its old expiry on.
+    async fn renew_unrecorded(&self, token: &str, lease: &LeaseId) {
+        let id = lease.0.clone();
+        let before: String = self
+            .state
+            .leases
+            .with_connection(move |c| {
+                c.query_row("SELECT expires_at FROM leases WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| attenuo_audit::AuditError::Storage(e.to_string()))
+            })
+            .unwrap();
+        self.lease_sql(&format!(
+            "CREATE TRIGGER renew_undo_fault BEFORE UPDATE OF expires_at ON leases \
+             WHEN NEW.expires_at = '{before}' AND OLD.expires_at <> '{before}' \
+             BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
+        ));
+        self.state
+            .audit
+            .fail_next_commit(CommitFault::AutoRolledBack, true);
+        let (status, v) = self.send("/token/renew", Some(token), None).await;
+        assert_plain_answer(status, &v, &[&lease.0]);
+        assert_eq!(self.undo_failed("lease_renew"), "1");
+    }
+}
+
+/// An exchange under a parent lease the server holds (its renewal could not be recorded or
+/// undone, and the clock passed the old expiry) is refused as the store would refuse an
+/// expired parent: the answer says nothing of the hold. The admin views show the lease
+/// as held and not active.
+#[tokio::test]
+async fn a_held_parent_refuses_an_exchange_as_the_store_would() {
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_clocked(clock.clone(), |_| {}).await;
+    let (root, lease) = h.mint().await;
+    let lease = LeaseId::new(lease);
+    clock.advance(std::time::Duration::from_secs(100));
+    h.renew_unrecorded(&root, &lease).await;
+    // Past the old expiry (300 s after the mint), before the unrecorded one (400 s).
+    clock.advance(std::time::Duration::from_secs(210));
+    let (status, v) = h.exchange(&root).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "lease_expired", "{v}");
+    let text = v.to_string();
+    for needle in ["held", "audit record", "store keeps", "undo"] {
+        assert!(!text.contains(needle), "{needle} in {v}");
+    }
+    // The admin views: held, so not active, though the registry row is live.
+    let (status, v) = h.get(&format!("/admin/leases/{}", lease.0), "admin").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["active"].clone(), v["held"].clone()),
+        (json!(false), json!(true)),
+        "{v}"
+    );
+    let (status, v) = h
+        .get(&format!("/admin/leases/{}/tree", lease.0), "admin")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"][0]["active"], false, "{v}");
+    assert_eq!(v["nodes"][0]["held"], true, "{v}");
+    let renewal_record = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+        .unwrap()
+        .unwrap();
+    let (status, v) = h
+        .get(
+            &format!("/admin/audit/records/{}", renewal_record.record.id),
+            "admin",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let states = v["lease_states"].as_array().unwrap();
+    let mine = states
+        .iter()
+        .find(|s| s["lease_id"] == json!(lease.0))
+        .unwrap();
+    assert_eq!(
+        (mine["active"].clone(), mine["held"].clone()),
+        (json!(false), json!(true)),
+        "{v}"
+    );
+}
+
+/// `GET /approvals/{id}` with the run's token: an approval held after its grant could not be
+/// recorded or removed gets no approval token; and once the token's lease is held, the
+/// approval is answered as one of another run (404).
+#[tokio::test]
+async fn a_held_approval_or_lease_shows_no_approval_token() {
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_clocked(clock.clone(), |cfg| {
+        cfg.approvals.ttl_seconds = 3600;
+        cfg.policy.catalog = BTreeMap::from([(
+            "github".to_string(),
+            BTreeMap::from([("delete_repo".to_string(), attenuo_policy::ToolAttrs::new())]),
+        )]);
+    })
+    .await;
+    std::fs::write(h.dir.path().join("policies.cedar"), GATED).unwrap();
+    let (status, v) = h.post("/admin/policies/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (token, lease) = h.mint().await;
+    let lease = LeaseId::new(lease);
+    let now = h.state.now();
+    let chain = h
+        .state
+        .keys()
+        .verifier
+        .verify_ignoring_resources(&token, now)
+        .unwrap()
+        .chain;
+    let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
+    let ask = |chain: &DelegationChain| {
+        let d = h
+            .state
+            .pipeline
+            .decide_with(chain, &call, &ctx(), h.state.now());
+        d.approval
+            .as_ref()
+            .unwrap_or_else(|| panic!("an approval is opened: {d:#?}"))
+            .approval_id
+            .to_string()
+    };
+    // A grant that is recorded: the run's token gets the approval token.
+    let first = ask(&chain);
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{first}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = h.get(&format!("/approvals/{first}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("approval_token").is_some(), "{v}");
+    // Use it, so that the next ask opens a new approval.
+    let d = h
+        .state
+        .pipeline
+        .decide_with(&chain, &call, &ctx(), h.state.now());
+    assert!(d.is_allow(), "{d:#?}");
+
+    // A grant that is neither recorded nor removed: no approval token.
+    let id = ask(&chain);
+    h.fail_approval_removals();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_plain_answer(status, &v, &[&id]);
+    let (status, v) = h.get(&format!("/approvals/{id}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "granted", "{v}");
+    assert!(v.get("approval_token").is_none(), "{v}");
+    // Deciding it again is refused with its own code.
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "approval_unrecorded", "{v}");
+
+    // The token's lease held past its old expiry: the approval is not this run's any more.
+    clock.advance(std::time::Duration::from_secs(100));
+    h.renew_unrecorded(&token, &lease).await;
+    clock.advance(std::time::Duration::from_secs(210));
+    let (status, v) = h.get(&format!("/approvals/{first}"), &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
 }

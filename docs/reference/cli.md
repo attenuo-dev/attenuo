@@ -797,7 +797,7 @@ Approvals of gated calls, as the operator (admin token, `ATTENUO_ADMIN_TOKEN`).
 
 The grant's answer (and `approval show` while the approval is granted) carries `approval_token`, which an agent may send with its retry instead of relying on the identical-call lookup ([HTTP API](http-api.md#approval-tokens)).
 
-A grant or decline of an approval that is no longer pending fails with `approval_not_pending`, `approval_expired` or `lease_revoked`. `--json` prints the server's answer. A user approves with their own ID token at `POST /approvals/{id}`; the CLI does not do that for them.
+A grant or decline of an approval that is no longer pending fails with `approval_not_pending`, `approval_expired` or `lease_revoked`, and one of an approval the server holds after a change to it was not recorded fails with `approval_unrecorded`. `--json` prints the server's answer. A user approves with their own ID token at `POST /approvals/{id}`; the CLI does not do that for them.
 
 ### `authzen eval`
 

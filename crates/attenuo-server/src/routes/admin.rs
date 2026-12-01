@@ -710,11 +710,15 @@ pub async fn lease_status(
                 .get(&lease)?
                 .ok_or_else(|| AuditError::UnknownLease(lease.0.clone()))?;
             let fmt = |t: time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
-            // Ask the store rather than the row so this agrees with what the pipeline sees.
-            let active = state.leases.is_active(&lease, state.now())?;
+            // The store's answer, and the hold this server keeps after an undo that failed
+            // (`authz::quarantine`): together they are what the lease check sees.
+            let now = state.now();
+            let held = state.pipeline.quarantine().lease_held(&lease, now);
+            let active = state.leases.is_active(&lease, now)? && !held;
             Ok(Json(json!({
                 "lease_id": lease,
                 "active": active,
+                "held": held,
                 "parent": row.parent,
                 "expires_at": fmt(row.expires_at),
                 "revoked_at": row.revoked_at.map(fmt),
@@ -808,6 +812,7 @@ pub async fn lease_tree(
                 .collect::<Result<_, ApiError>>()?;
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
+                let held = state.pipeline.quarantine().lease_held(&n.id, now);
                 json!({
                     "budget": budgets.get(&n.id).cloned().unwrap_or(Value::Null),
                     "lease_id": n.id,
@@ -817,7 +822,8 @@ pub async fn lease_tree(
                     "expires_at": fmt(n.row.expires_at),
                     "revoked_at": n.row.revoked_at.map(fmt),
                     "revoke_reason": n.row.revoke_reason,
-                    "active": n.row.is_active(now),
+                    "active": n.row.is_active(now) && !held,
+                    "held": held,
                     "agent": issuance.and_then(|e| e.record.agents.last()),
                     "issued_at": issuance.map(|e| fmt(e.record.at)),
                     "issued_seq": issuance.map(|e| e.seq),
@@ -1362,6 +1368,7 @@ fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
                 "lease_id": lease,
                 "known": false,
                 "active": false,
+                "held": false,
                 "parent": null,
                 "expires_at": null,
                 "revoked_at": null,
@@ -1370,7 +1377,9 @@ fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
             Some(row) => json!({
                 "lease_id": lease,
                 "known": true,
-                "active": state.leases.is_active(lease, now)?,
+                "active": state.leases.is_active(lease, now)?
+                    && !state.pipeline.quarantine().lease_held(lease, now),
+                "held": state.pipeline.quarantine().lease_held(lease, now),
                 "parent": row.parent,
                 "expires_at": fmt(row.expires_at),
                 "revoked_at": row.revoked_at.map(fmt),

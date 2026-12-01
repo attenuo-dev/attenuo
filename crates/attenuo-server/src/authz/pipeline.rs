@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::metrics::{ExhaustedAt, Metrics, RefundSource};
 
 use super::budgets::{distinct_step, read_counters};
+use super::quarantine::{retry_undo, Quarantine, UndoKind};
 use super::usage::{micros, record_usage, run_usage_charges, UsageInputs};
 use super::windows::{read_windows, user_stripe, USER_LOCK_STRIPES};
 mod recheck;
@@ -147,6 +148,9 @@ pub struct Pipeline {
     /// append. See [`Pipeline::set_after_append_hook`].
     #[cfg(test)]
     after_append_hook: Mutex<Option<AfterAppendHook>>,
+    /// Changes the store keeps that their audit record does not show, refused here (see
+    /// [`Quarantine`]).
+    quarantine: Quarantine,
 }
 
 /// A hook of [`Pipeline::set_after_append_hook`].
@@ -250,7 +254,20 @@ impl Pipeline {
             mid_decision_hook: Mutex::new(None),
             #[cfg(test)]
             after_append_hook: Mutex::new(None),
+            quarantine: Quarantine::default(),
         }
+    }
+
+    /// How long a call that took an approval whose grant is still being recorded waits for
+    /// that record (`[audit] append_timeout_seconds`).
+    pub(crate) fn with_decide_wait(mut self, wait: std::time::Duration) -> Self {
+        self.quarantine = Quarantine::new(wait);
+        self
+    }
+
+    /// What this server refuses in memory after an undo failed ([`Quarantine`]).
+    pub(crate) fn quarantine(&self) -> &Quarantine {
+        &self.quarantine
     }
 
     /// Tests: run `hook` in every decision once its records are written and before the lease
@@ -978,7 +995,7 @@ impl Pipeline {
             &decision_id.to_string(),
             now,
         ) {
-            Ok(ApprovalTake::Consumed(a)) => Ok(Some(*a)),
+            Ok(ApprovalTake::Consumed(a)) => self.settle_taken(*a, now).map(Some),
             Ok(ApprovalTake::Nothing) => Ok(None),
             Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
             Err(e) => {
@@ -987,6 +1004,41 @@ impl Pipeline {
                 Ok(None)
             }
         }
+    }
+
+    /// An approval just taken may be used only once its grant is in the audit log: wait for a
+    /// grant still being recorded ([`Quarantine::await_decided`]), then refuse one whose
+    /// grant or request was not recorded ([`Quarantine::approval_held`]). A refused approval
+    /// stays consumed by this (denied) decision, so it cannot be taken again either.
+    ///
+    /// The wait runs inside the decision, with the run's lock stripe (and the user's, for a
+    /// call that keeps a per-user window) held: other budgeted calls of that run, and of runs
+    /// that share the stripe, wait too, for at most `[audit] append_timeout_seconds`. It only
+    /// happens when a call takes an approval in the moment between its grant and the grant's
+    /// record. If the grant's record is appended after the wait ran out, the approval stays
+    /// spent by this refused call (fail closed): the agent asks again.
+    fn settle_taken(&self, a: Approval, now: OffsetDateTime) -> Result<Approval, ApprovalRefusal> {
+        if !self.quarantine.await_decided(&a.id) {
+            tracing::error!(
+                approval = %a.id,
+                "an approval was taken while its grant was being recorded, and the record did \
+                 not come in time; refusing it"
+            );
+            return Err(format!(
+                "approval `{}` cannot be used: its grant was not recorded in time",
+                a.id
+            )
+            .into());
+        }
+        if self.quarantine.approval_held(&a.id, now) {
+            tracing::error!(approval = %a.id, "refusing an approval whose grant or request was not recorded");
+            return Err(format!(
+                "approval `{}` cannot be used: its grant or its request was not recorded",
+                a.id
+            )
+            .into());
+        }
+        Ok(a)
     }
 
     /// Take the approval a presented approval token names, after checking the token (see the
@@ -1036,7 +1088,7 @@ impl Pipeline {
             &decision_id.to_string(),
             now,
         ) {
-            Ok(ApprovalTake::Consumed(a)) => Ok(*a),
+            Ok(ApprovalTake::Consumed(a)) => self.settle_taken(*a, now),
             Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
             Ok(ApprovalTake::Nothing) => {
                 let state = match self.leases.approval(&claims.jti) {
@@ -1254,6 +1306,33 @@ impl Pipeline {
         );
     }
 
+    /// Remove a pending approval whose `approval_request` record could not be written. It is
+    /// held ([`Quarantine::hold_approval`]) before the removal is tried, so that no call
+    /// takes or joins it and no one decides it while the removal runs, and the hold stays
+    /// whether the removal works or not (a removed approval has nothing left to refuse). If
+    /// the removal fails, the hold is shown on `/readyz` until the approval expires, and the
+    /// failure is logged and counted (`undo_failed_total{kind="approval_request"}`).
+    fn drop_unrecorded_request(&self, stored: &Approval, now: OffsetDateTime) {
+        self.quarantine
+            .hold_approval(&stored.id, stored.expires_at, false, now);
+        #[cfg(test)]
+        self.quarantine
+            .run_hook(super::quarantine::HookPoint::BeforeRequestUndo);
+        if let Err((e, tries)) = retry_undo(|| self.leases.remove_approval(&stored.id)) {
+            self.quarantine
+                .hold_approval(&stored.id, stored.expires_at, true, now);
+            self.metrics.undo_failed(UndoKind::ApprovalRequest);
+            tracing::error!(
+                approval = %stored.id,
+                error = %e,
+                tries,
+                expires_at = %stored.expires_at,
+                "could not remove a pending approval whose request was not recorded; it is \
+                 refused in memory until it expires or the server restarts"
+            );
+        }
+    }
+
     /// Undo a take for a decision that did not go through.
     fn give_back(&self, approval: &Approval, decision_id: Uuid) {
         if let Err(e) = self
@@ -1424,6 +1503,14 @@ impl Pipeline {
                 return None;
             }
         };
+        if !created && self.quarantine.approval_held(&stored.id, now) {
+            // The pending approval this call would join has no request record behind it.
+            diagnostics.push(format!(
+                "pending approval `{}` cannot be used: its request was not recorded",
+                stored.id
+            ));
+            return None;
+        }
         let approval_id = Uuid::parse_str(&stored.id).ok()?;
         if created {
             let mut record = DecisionRecord::new(
@@ -1445,7 +1532,7 @@ impl Pipeline {
                 // A request that cannot be recorded is not offered for approval.
                 tracing::error!(error = %e, "approval_request append failed; dropping the approval");
                 self.metrics.audit_append_error();
-                let _ = self.leases.remove_approval(&stored.id);
+                self.drop_unrecorded_request(&stored, now);
                 diagnostics.push(format!("approval request could not be recorded: {e}"));
                 return None;
             }
@@ -1819,7 +1906,11 @@ impl Pipeline {
             .check_all(&chain.leases(), now)
             .map_err(|e| (REASON_LEASE_ERROR, vec![e.to_string()]))?;
         if status.active {
-            return Ok(());
+            // Live in the store, but held here after an undo that failed.
+            return match self.quarantine.lease_refusal(&chain.leases(), now) {
+                Some(refusal) => Err(refusal),
+                None => Ok(()),
+            };
         }
         let ids = |v: &[attenuo_core::LeaseId]| {
             v.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join(",")

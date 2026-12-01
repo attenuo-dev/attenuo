@@ -90,6 +90,7 @@ mod authorizer;
 mod budgets;
 mod labels;
 mod pipeline;
+pub(crate) mod quarantine;
 mod shared_policy;
 mod usage;
 mod windows;
@@ -127,5 +128,7 @@ mod recheck_tests;
 mod run_lock_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_tests;
 #[cfg(test)]
 mod usage_tracking_tests;
