@@ -659,22 +659,27 @@ Backup:
 
 ### When another process writes to the audit log
 
-The lock keeps a second server from starting on the same file, but it is advisory: a process that does not take it can still write (a tool such as `sqlite3`, or a second server on a filesystem whose locks do not work). So the server also checks the log itself ([ADR-0038](../decisions/0038-single-writer-latch.md)). It remembers the head of the audit log it wrote last, and every write it makes (an append, an attempt of the checkpoint signer, a prune) first checks, in the same transaction, that the head is still that one. If another process appended a record, the head has moved, and the server latches, for good, in this process:
+The lock keeps a second server from starting on the same file, but it is advisory: a process that does not take it can still write (a tool such as `sqlite3`, or a second server on a filesystem whose locks do not work). So the server also checks the log itself ([ADR-0038](../decisions/0038-single-writer-latch.md)). It remembers the head of the audit log it wrote last. Every write it makes to the log (an append, a checkpoint signer pass, a prune, each step of a prune's deletion) checks, in the transaction that writes, that the head is still that one. Two writes on the same connection touch no log row and are not checked: the export cursors and marking an anchor shipped. If another process appended a record or made a prune, the head has moved forward. If rows were deleted, or an older copy of the file was put back under the running server, the head has moved back. If the head row was replaced, its hash differs. In each case the server latches:
 
-- The write that found it writes nothing, and so does every later one. Every decision that needs an audit record is denied with `audit_error`, and a route that writes one answers 500 `server_error` with code `audit_single_writer_latched`. No checkpoint is signed and no prune runs.
+- The write that found it writes nothing, and so does every later one. Every decision that needs an audit record is denied with `audit_error`, and a route that writes one answers 500 `server_error` with code `audit_single_writer_latched`. No checkpoint is signed and no prune runs. What the denied decision charged is refunded and an approval it took is given back: its record is certainly not in the log.
 - The other process's records are left as they are. The server never writes over them, deletes them, or chains a record of its own onto them.
 - `/readyz` answers 503 with `checks.audit_single_writer` `"latched"`, so a load balancer stops sending traffic. `audit_single_writer_latched` is 1. The error log says `the audit log's head is not the one this server wrote last`, with both seqs, once.
-- Nothing in the running server clears it. A restart does, and a restart trusts the file as it is.
+- The server writes a marker into the database file (an `audit_meta` row named `single_writer_latch`, with both seqs and hashes). It touches no audit row. A restart does not clear the latch: a server that starts on a file with the marker starts latched, with `/readyz` 503 and the gauge at 1 from the start, signs and prunes nothing, and logs once how to clear it.
+- If the server stops before the marker is written (a crash or a kill in the moment after the latch), there is no marker, and the next start trusts the file as it is. This cannot be detected from the file. If the error log shows the latch, follow the steps below whether or not the next server starts latched.
+
+The server notices only when it writes. An idle server with no checkpoint owed notices at its next write, not before.
 
 A record that this server wrote but could not confirm (a commit whose outcome is unknown, see `audit_outcome_unknown`) is its own and does not latch: the server knows the hash of its last entry and accepts the head when it finds it there.
 
-What to do:
+What to do. Do not start the latched server to look at the log: it stays latched, and nothing is gained.
 
 1. Stop every server and tool that uses the database file. Find the other writer: a second instance started by a deploy, a failover script, a cron job, someone with `sqlite3`.
-2. Keep a copy of the file as it is.
-3. Start one server, kept out of rotation (on loopback only, say), and run `attenuo audit verify` and `attenuo audit export` against it. The log is one chain, so verify should pass. The records after the seq the error log calls `expected` are the other writer's: look at what they are.
-4. Decide whether to keep them. They were not checked against this server's run limits or single-use markers. If you do not trust them, stop the server and restore the database from the last good backup (see [Backup and restore](backup-restore.md)).
-5. Put one server back in rotation.
+2. Copy the file (with its `-wal` file, or with `attenuo audit backup` while nothing writes) and keep the copy as evidence.
+3. Run `attenuo audit single-writer --db <file>` on the stopped server's file. It prints where the server had left the head (`server's head`), where it found it (`found instead`), the head now, and how many rows lie after the server's head. Those rows are the other writer's.
+4. Verify the copy, not the live file: start a separate server on the copy (another directory, loopback only, not in rotation) and run `attenuo audit verify` and `attenuo audit export --from <server's head + 1>` against it. Then stop it and throw the copy's directory away. The log is one chain, so verify should pass; the export shows what the other writer's records are.
+5. Decide whether to keep them. They were not checked against this server's run limits or single-use markers. If you do not trust them, restore the database from the last good backup (see [Backup and restore](backup-restore.md)); a restored file has no marker. If the latch closed because the head moved back (`the row at seq N no longer has the server's hash`), find out who restored or changed the file before you go on.
+6. Acknowledge, with every server still stopped: `attenuo audit single-writer --db <file> --acknowledge-found-seq <seq>`, with the `found instead` seq the command printed. Any other seq is refused. The command refuses while a server holds the file. It removes only the marker.
+7. Start one server and put it back in rotation. It goes on from the head of the log as it is.
 
 ### Not on a network filesystem
 
@@ -957,7 +962,7 @@ listen = "127.0.0.1:9100"
 | `audit_sink_dropped_total`, `audit_sink_oldest_undelivered_timestamp_seconds` | Checkpoints not leaving the host. |
 | `audit_checkpoint_signer_failing`, `audit_unsigned_tail` | The checkpoint signer cannot sign (Vault down, say), and how many audit entries no checkpoint covers yet. The tail stays near `checkpoint_every` with a healthy signer; while the signer fails it grows, and at its bound the server refuses calls. Alert when `audit_checkpoint_signer_failing` is 1 for more than a minute. |
 | `audit_checkpoint_signer_latched`, `audit_checkpoint_refused_rows_total` | The signer found an audit row changed or damaged (see [When the checkpoint signer finds a bad audit row](#when-the-checkpoint-signer-finds-a-bad-audit-row)). Page on any rise of the counter and on the latch at 1: both mean something wrote to the database file. |
-| `audit_single_writer_latched` | Another process appended to the audit log, and the server stopped writing to it (see [When another process writes to the audit log](#when-another-process-writes-to-the-audit-log)). Page on 1: the server denies every decision until it restarts. |
+| `audit_single_writer_latched` | Another process wrote to the audit log, and the server stopped writing to it (see [When another process writes to the audit log](#when-another-process-writes-to-the-audit-log)). Page on 1: the server denies every decision that needs a record, also after a restart, until the operator clears the latch. |
 | `audit_db_size_bytes`, `audit_db_free_bytes`, `audit_pruned_entries_total` | The database file's size and the part of it on SQLite's free list, as a trend, and the entries prunes of the log (`[audit.retention]`) have deleted. |
 | `audit_auto_prune_runs_total`, `audit_auto_prune_last_run_timestamp_seconds`, `audit_prune_last_timestamp_seconds` | With `prune = "auto"`: alert on any `outcome="failed"`, and on a last run or a last prune older than you expect (see [Pruning on a timer](#pruning-on-a-timer)). |
 | `approval_notify_dropped_total`, `approval_notify_outbox_rows` | `[approvals.notify]` notices given up, and notices stored but not yet delivered. The outbox count staying up means the receiver is down; the notices survive a restart. |

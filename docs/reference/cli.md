@@ -715,6 +715,32 @@ Exit status:
 
 It writes no audit entry: it changes no row, and the server is not running to write one. The archive, the checkpoints and the anchors are not affected.
 
+### `audit single-writer --db <PATH>`
+
+```sh
+attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite
+attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite --acknowledge-found-seq 1042
+```
+
+Unreleased. Show the single-writer latch marker of the server's SQLite file, and clear it ([ADR-0038](../decisions/0038-single-writer-latch.md)). Offline: stop every server on the file first. It talks to no server and needs no token.
+
+A server that finds another process's write in its audit log latches: it appends nothing more and writes a marker into the file (an `audit_meta` row), so that it starts latched again after a restart. This command prints the marker: when the latch closed, the head the server had written last (seq and entry hash), the head it found instead, the head now, and how many rows lie after the server's head. When the row at the server's head no longer has its hash, it says that the head moved back or its row was replaced.
+
+With `--acknowledge-found-seq` set to the marker's found seq, it removes the marker, and the next server starts on the log as it is and goes on from its head. Do that only after the other writer is found and stopped and a copy of the file was verified ([When another process writes to the audit log](../guides/deploying.md#when-another-process-writes-to-the-audit-log)). Any other seq is refused and changes nothing. The command takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It changes nothing but the marker row, and writes no audit entry.
+
+| Flag | Meaning |
+|---|---|
+| `--db <PATH>` | Required. The database file (`[audit] sqlite_path`). It is never created. |
+| `--acknowledge-found-seq <SEQ>` | Remove the marker. Must be the found seq that the command prints. |
+
+With `--json`: `{ok, path, latched, marker: {expected_seq, expected_hash, found_seq, found_hash, at} | null, head_seq, head_hash, rows_after_expected, expected_row_intact, acknowledgement}`, where `acknowledgement` is `not_asked`, `no_marker`, `wrong_seq` or `cleared`.
+
+Exit status:
+
+- 0 when there is no marker, or it was cleared.
+- 2 when a marker is left: no `--acknowledge-found-seq`, or the wrong seq. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
+- 1 on any other error, such as a missing file.
+
 ### `policy reload`
 
 Ask the server to re-read its policy file. Needs the admin token.
