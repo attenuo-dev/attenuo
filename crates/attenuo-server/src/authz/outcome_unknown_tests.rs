@@ -33,12 +33,26 @@ struct After {
 /// A gated `bank/send` with a run limit: ask, grant, then the call that takes the approval
 /// and is charged, with its audit commit failing as `fault` says.
 fn run(fault: CommitFault, lookup_answers: bool) -> (After, String) {
+    let (after, metrics, _) = run_on(
+        Arc::new(SqliteAudit::open_in_memory().unwrap()),
+        |audit, _, _| {
+            audit.fail_next_commit(fault, lookup_answers);
+        },
+    );
+    (after, metrics)
+}
+
+/// As [`run`], on `audit`, with `before_call` run just before the call whose append fails;
+/// also the decision's diagnostics.
+fn run_on(
+    audit: Arc<SqliteAudit>,
+    before_call: impl FnOnce(&SqliteAudit, &DelegationChain, &ToolCall),
+) -> (After, String, Vec<String>) {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(MemoryLeaseStore::new());
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
         .unwrap();
-    let audit = Arc::new(SqliteAudit::open_in_memory().unwrap());
     let engine = PolicyEngineBuilder::new()
         .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
         .with_policies_str(
@@ -86,7 +100,7 @@ when { !context.approval.present };"#,
         .decide_approval(&approval.to_string(), true, &operator, now)
         .unwrap();
 
-    audit.fail_next_commit(fault, lookup_answers);
+    before_call(&audit, &chain, &call);
     let d = p.decide_with(&chain, &call, &ctx, now);
     // Denied whatever the outcome (ADR-0037 section 10, rule 4).
     assert!(!d.is_allow(), "{d:#?}");
@@ -108,7 +122,7 @@ when { !context.approval.present };"#,
         charged,
         in_log: audit.entry_by_record_id(&id).unwrap().is_some(),
     };
-    (after, p.metrics().render())
+    (after, p.metrics().render(), d.diagnostics)
 }
 
 /// An I/O error at the commit with the record in the log: no refund, no give-back, denied.
@@ -142,6 +156,51 @@ fn a_record_confirmed_absent_is_refunded_and_its_approval_given_back() {
     );
     assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 0\n"));
     assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 1\n"));
+}
+
+/// ADR-0038: another process appended to the log, so the store's single-writer latch refuses
+/// the append before it writes anything. The record is certainly absent: the charge is
+/// refunded and the approval given back, and the caller sees the fixed text, with no seq.
+#[test]
+fn a_record_refused_by_the_single_writer_latch_is_refunded_and_its_approval_given_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let audit = Arc::new(
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_single_writer()
+            .unwrap(),
+    );
+    let (after, metrics, diagnostics) = run_on(audit, |_, chain, call| {
+        let other = SqliteAudit::open(&path).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let r = attenuo_core::DecisionRecord::new(
+            now,
+            attenuo_core::Decision::Deny,
+            "another_writer",
+            chain,
+            call,
+            vec![],
+        );
+        attenuo_audit::AuditSink::append(&other, r).unwrap();
+    });
+    assert_eq!(
+        after,
+        After {
+            approval: ApprovalState::Granted,
+            charged: false,
+            in_log: false,
+        }
+    );
+    assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 0\n"));
+    assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 1\n"));
+    assert_eq!(
+        diagnostics,
+        [format!(
+            "audit append failed: {}",
+            crate::error::AUDIT_SINGLE_WRITER_LATCHED_DETAIL
+        )]
+    );
 }
 
 /// A disk fault at the commit that SQLite rolled back itself: the lookup finds no row, but

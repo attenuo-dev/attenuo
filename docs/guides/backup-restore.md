@@ -97,6 +97,7 @@ This works with every version, 0.2.1 included.
 5. **Check the clock** of the restore host (NTP synchronised, the same time as your other hosts). A clock behind the time the backup was taken puts the file's DPoP restart marker far ahead of it: the server then logs `the DPoP liveness marker in this database is far ahead of the clock` and refuses every DPoP proof (`invalid_dpop_proof`) until the clock passes the marker. Fix the clock and restart; delete the marker as that log line says only when the clock is right.
 6. **Start the same attenuo version**, or a newer one. A newer one migrates the file. An older one refuses a file a newer one wrote ([Upgrading](upgrading.md#downgrade)).
 7. **Expect `/readyz` to answer 503 for up to about 20 seconds** when the backup is recent. The file holds the DPoP restart marker of the server that wrote it, and the server holds back until that has passed (the log says `a server used this database moments ago`). In the smoke script this took 18 seconds.
+8. **A backup of a latched file restores latched.** The single-writer latch marker ([ADR-0038](../decisions/0038-single-writer-latch.md)) is a row in the file, so `attenuo audit backup` and stop and copy carry it, and a server started on the restored file starts latched (`/readyz` 503, `checks.audit_single_writer` `"latched"`). Follow [When another process writes to the audit log](deploying.md#when-another-process-writes-to-the-audit-log), or restore a backup taken before the latch. A test checks that a backup of a latched file opens latched.
 
 ## Checking a restore
 

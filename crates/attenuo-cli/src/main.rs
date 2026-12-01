@@ -34,6 +34,7 @@ mod prune_cmd;
 mod render;
 mod resource;
 mod secrets;
+mod single_writer_cmd;
 mod sse;
 mod stdio_bridge;
 mod tls;
@@ -689,6 +690,17 @@ async fn run(cli: Cli) -> Result<Outcome> {
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)
         }
+        // Offline: works on the file, talks to no server.
+        Command::Audit(AuditCmd::SingleWriter {
+            db,
+            acknowledge_head_seq,
+            acknowledge_unreadable,
+        }) => single_writer_cmd::audit_single_writer(
+            &db,
+            acknowledge_head_seq,
+            acknowledge_unreadable,
+            json,
+        ),
         Command::Audit(AuditCmd::Export {
             from,
             to,

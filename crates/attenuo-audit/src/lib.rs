@@ -104,9 +104,14 @@ pub use sqlite::{
     PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
+    single_writer_latch, Acknowledged, ForeignRow, SingleWriterAck, SingleWriterMarker,
+    SingleWriterReport, ACKNOWLEDGE_REASON, ACKNOWLEDGE_SUBJECT, ACKNOWLEDGE_TOOL,
+    FOREIGN_ROWS_SHOWN, SINGLE_WRITER_ACK_KEY, SINGLE_WRITER_MARKER_KEY,
+};
+pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,
-    SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats, WriterFence,
-    CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
+    SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats,
+    WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
     DEFAULT_WAL_CHECKPOINT_INTERVAL, SCHEMA_VERSION, WAL_CHECKPOINT_COMMITS,
     WAL_WRITER_BACKSTOP_FRAMES,
 };

@@ -234,6 +234,44 @@ pub struct DecisionRecord {
     /// credential, which keeps the hashes of older records unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_credential: Option<String>,
+    /// For the record a server appends when an operator acknowledged a single-writer latch
+    /// (ADR-0038, tool `admin.audit.single_writer.acknowledge`): the foreign range the
+    /// operator accepted. Absent on every other record, which keeps the hashes of older
+    /// records unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_writer: Option<SingleWriterInfo>,
+}
+
+/// What a single-writer acknowledgement record says (see [`DecisionRecord::single_writer`]):
+/// where the latched server had left the head, where it found it, and the head the operator
+/// acknowledged, which the next server went on from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleWriterInfo {
+    /// The seq of the head the latched server had written last; absent when the marker could
+    /// not be read and was removed as unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_seq: Option<u64>,
+    /// The entry hash of that head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<String>,
+    /// The seq of the head the server found instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_seq: Option<u64>,
+    /// The entry hash of that head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_hash: Option<String>,
+    /// When the latch closed, as the marker said (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latched_at: Option<String>,
+    /// SHA-256 (hex) of a marker row that could not be read, which the operator removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_marker_sha256: Option<String>,
+    /// The seq of the head when the operator acknowledged; 0 for an empty log.
+    pub head_seq: u64,
+    /// The entry hash of that head.
+    pub head_hash: String,
+    /// When the operator acknowledged (RFC 3339).
+    pub acknowledged_at: String,
 }
 
 /// What a [`RecordKind::Search`] record says about one action search (see
@@ -624,6 +662,7 @@ impl DecisionRecord {
             search: None,
             id_jag_ceiling: None,
             upstream_credential,
+            single_writer: None,
         }
     }
 

@@ -19,7 +19,11 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap()).await
+    }
+
+    /// A server on `dir`'s `audit.sqlite`, which may hold an earlier server's file.
+    async fn start_in(dir: tempfile::TempDir) -> Self {
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir
             .path()
@@ -41,6 +45,17 @@ impl Harness {
             state,
             _dir: dir,
         }
+    }
+
+    /// Stop the server, wait until it has let go of its file, and hand the directory back.
+    async fn stop(self) -> tempfile::TempDir {
+        drop(self.server);
+        let released = self.state.released();
+        drop(self.state);
+        tokio::time::timeout(std::time::Duration::from_secs(30), released)
+            .await
+            .expect("the server let go of its state");
+        self._dir
     }
 
     async fn get(&self, path: &str) -> reqwest::Response {
@@ -670,4 +685,234 @@ async fn a_route_refused_at_the_bound_while_latched_answers_the_code() {
     // The last ones are refused at the bound (no more rows written).
     let r = mint().await;
     assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// ADR-0038: another process appends to the server's audit log (here a second store on the
+/// same file, with its own connection, as a second server would have). The server's next
+/// write finds the head moved and latches. Here that write is the checkpoint signer's pass
+/// that `GET /admin/audit/checkpoint` asks for, so no append has failed yet and `/readyz` is
+/// 503 for the latch alone. Then no record of its own is written after the other one, every
+/// decision that needs a record is denied with `audit_error`, a route answers 500
+/// `audit_single_writer_latched` with a fixed detail, and the metric is 1. It stays so.
+#[tokio::test]
+async fn a_foreign_append_latches_the_server_and_fails_readyz() {
+    use attenuo_audit::AuditSink;
+    let h = Harness::start().await;
+    let root = h
+        .admin_post(
+            "/admin/root-token",
+            json!({"subject": "alice", "issuer": "https://idp.example", "agent": "planner",
+                   "capabilities": ["github:*"]}),
+        )
+        .await;
+    let token = root["access_token"].as_str().unwrap().to_string();
+    let now = time::OffsetDateTime::now_utc();
+    let chain = h.state.keys().verifier.verify(&token, now).unwrap().chain;
+    let call = ToolCall::new("github", "read_file", json!({}));
+    let d = h.state.pipeline.decide(&chain, &call, now);
+    assert_ne!(d.reason, "audit_error", "recorded before the other writer");
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert!(
+        body["checks"].get("audit_single_writer").is_none(),
+        "{body}"
+    );
+    assert!(h
+        .state
+        .metrics
+        .render()
+        .contains("attenuo_audit_single_writer_latched 0\n"));
+
+    // The other writer: a copy of the head's record under a new id, chained by its own store.
+    let head = h.state.audit.head().unwrap().unwrap();
+    let mut record = head.record.clone();
+    record.id = uuid::Uuid::new_v4();
+    let other = attenuo_audit::SqliteAudit::open(h._dir.path().join("audit.sqlite")).unwrap();
+    let foreign = other.append(record).unwrap();
+    assert_eq!(foreign.seq, head.seq + 1);
+
+    // The signer's pass finds it: no checkpoint is signed over the other writer's record.
+    let r = reqwest::Client::new()
+        .get(h.server.url("/admin/audit/checkpoint"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "audit_single_writer_latched", "{v}");
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"ready": false, "checks": {"audit": "ok", "audit_append": "ok", "leases": "ok",
+                                         "audit_single_writer": "latched"}}),
+        "the latch alone makes the server not ready"
+    );
+
+    for _ in 0..3 {
+        let d = h.state.pipeline.decide(&chain, &call, now);
+        assert_eq!(d.reason, "audit_error");
+    }
+    let r = reqwest::Client::new()
+        .post(h.server.url("/admin/root-token"))
+        .bearer_auth("admin")
+        .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                      "agent": "planner", "capabilities": ["github:*"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "server_error", "{v}");
+    assert_eq!(v["code"], "audit_single_writer_latched", "{v}");
+    assert_eq!(
+        v["detail"],
+        attenuo_server::error::AUDIT_SINGLE_WRITER_LATCHED_DETAIL,
+        "{v}"
+    );
+    // Nothing of this server after the other writer's record, and that record as it was.
+    let now_head = h.state.audit.head().unwrap().unwrap();
+    assert_eq!(now_head.seq, foreign.seq);
+    assert_eq!(now_head.entry_hash, foreign.entry_hash);
+
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["ready"], false, "{body}");
+    assert_eq!(body["checks"]["audit_single_writer"], "latched", "{body}");
+    let text = h.state.metrics.render();
+    assert!(
+        text.contains("attenuo_audit_single_writer_latched 1\n"),
+        "{text}"
+    );
+    let stats = h.state.metrics.audit_append_stats().unwrap();
+    assert_eq!(
+        stats.single_writer_latched,
+        Some(attenuo_audit::SingleWriterLatch {
+            expected: head.seq,
+            found: foreign.seq
+        })
+    );
+}
+
+/// ADR-0038: the latch survives a restart. A server that latched left a marker in its file,
+/// and the next server on the file starts latched: `/readyz` is 503 for the latch and the
+/// metric is 1 before any request, the start-up signer pass signs nothing over the other
+/// writer's record, and a route that needs a record answers 500 `audit_single_writer_latched`.
+/// Only the operator's acknowledgement, with every server stopped, clears it.
+#[tokio::test]
+async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
+    use attenuo_audit::AuditSink;
+    let h = Harness::start().await;
+    let root = json!({"subject": "alice", "issuer": "https://idp.example", "agent": "planner",
+                      "capabilities": ["github:*"]});
+    h.admin_post("/admin/root-token", root.clone()).await;
+    let db = h._dir.path().join("audit.sqlite");
+    let head = h.state.audit.head().unwrap().unwrap();
+    let mut record = head.record.clone();
+    record.id = uuid::Uuid::new_v4();
+    let foreign = attenuo_audit::SqliteAudit::open(&db)
+        .unwrap()
+        .append(record)
+        .unwrap();
+    let r = reqwest::Client::new()
+        .post(h.server.url("/admin/root-token"))
+        .bearer_auth("admin")
+        .json(&root)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let dir = h.stop().await;
+
+    let h = Harness::start_in(dir).await;
+    let text = h.state.metrics.render();
+    assert!(
+        text.contains("attenuo_audit_single_writer_latched 1\n"),
+        "{text}"
+    );
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = r.json().await.unwrap();
+    // (A restarted server also waits out the DPoP restart fence, `dpop_restart_fence`.)
+    assert_eq!(body["ready"], false, "{body}");
+    assert_eq!(body["checks"]["audit_single_writer"], "latched", "{body}");
+    assert_eq!(body["checks"]["audit_append"], "ok", "{body}");
+    let r = reqwest::Client::new()
+        .post(h.server.url("/admin/root-token"))
+        .bearer_auth("admin")
+        .json(&root)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "audit_single_writer_latched", "{v}");
+    assert!(
+        h.state
+            .audit
+            .checkpoints_between(0, u64::MAX)
+            .unwrap()
+            .iter()
+            .all(|c| c.seq < foreign.seq),
+        "nothing signed over the other writer's record"
+    );
+    let now_head = h.state.audit.head().unwrap().unwrap();
+    assert_eq!(
+        (now_head.seq, now_head.entry_hash),
+        (foreign.seq, foreign.entry_hash.clone())
+    );
+    // Refused while this server runs.
+    assert!(matches!(
+        attenuo_audit::single_writer_latch(&db, attenuo_audit::SingleWriterAck::Head(foreign.seq)),
+        Err(attenuo_audit::AuditError::Fenced { .. })
+    ));
+    let dir = h.stop().await;
+    let acked =
+        attenuo_audit::single_writer_latch(&db, attenuo_audit::SingleWriterAck::Head(foreign.seq))
+            .unwrap();
+    assert_eq!(acked.outcome, attenuo_audit::Acknowledged::Acknowledged);
+
+    let h = Harness::start_in(dir).await;
+    let body: Value = h.get("/readyz").await.json().await.unwrap();
+    assert!(
+        body["checks"].get("audit_single_writer").is_none(),
+        "{body}"
+    );
+    assert!(h
+        .state
+        .metrics
+        .render()
+        .contains("attenuo_audit_single_writer_latched 0\n"));
+    // Its first record says what the operator accepted, right after the other writer's.
+    let ack = h.state.audit.range(foreign.seq + 1, 1).unwrap().remove(0);
+    assert_eq!(ack.seq, foreign.seq + 1);
+    assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
+    let info = ack.record.single_writer.unwrap();
+    assert_eq!(
+        (info.found_seq, info.head_seq),
+        (Some(foreign.seq), foreign.seq)
+    );
+    // No checkpoint was signed at the other writer's record, before the acknowledgement.
+    assert!(h
+        .state
+        .audit
+        .checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .iter()
+        .all(|c| c.seq != foreign.seq));
+    h.admin_post("/admin/root-token", root).await;
+    // It goes on from the acknowledgement, on one chain.
+    let next = h.state.audit.head().unwrap().unwrap();
+    assert!(next.seq > ack.seq, "{} {}", next.seq, ack.seq);
+    assert!(
+        attenuo_audit::SqliteAudit::open(&db)
+            .unwrap()
+            .verify_chain()
+            .unwrap()
+            .ok
+    );
 }

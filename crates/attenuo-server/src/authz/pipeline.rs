@@ -947,7 +947,16 @@ impl Pipeline {
                         self.refund_unrecorded(decision_id, now);
                     }
                 }
-                diagnostics.push(format!("audit append failed: {e}"));
+                // The latch's seqs are for the operator's log, not for callers: they get the
+                // fixed text the routes answer with.
+                if matches!(e, attenuo_audit::AuditError::SingleWriterLatched { .. }) {
+                    diagnostics.push(format!(
+                        "audit append failed: {}",
+                        crate::error::AUDIT_SINGLE_WRITER_LATCHED_DETAIL
+                    ));
+                } else {
+                    diagnostics.push(format!("audit append failed: {e}"));
+                }
                 PipelineDecision {
                     decision: Decision::Deny,
                     reason: REASON_AUDIT_ERROR.to_string(),

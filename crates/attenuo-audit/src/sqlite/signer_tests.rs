@@ -176,7 +176,7 @@ fn hook_channel() -> (
     )
 }
 
-fn limits() -> PruneLimits {
+pub(super) fn limits() -> PruneLimits {
     PruneLimits {
         min_age: time::Duration::ZERO,
         sink: None,
@@ -184,7 +184,7 @@ fn limits() -> PruneLimits {
     }
 }
 
-fn prune_record(args: &serde_json::Value) -> attenuo_core::DecisionRecord {
+pub(super) fn prune_record(args: &serde_json::Value) -> attenuo_core::DecisionRecord {
     let mut r = own_record(
         99,
         RecordKind::Admin,
@@ -2589,4 +2589,45 @@ fn a_remembered_head_is_read_after_another_handle_appended() {
     rewrite(&a, 6, None, true);
     let r = a.append(record(7)).map(|_| ());
     assert!(is_latched_at(&r, 6), "{r:?}");
+}
+
+/// ADR-0038: the signer pass lets the connection go while it signs, so another process can
+/// append meanwhile. The transaction that stores the checkpoint checks the head again: it
+/// stores nothing over the other writer's row, and the store latches.
+#[test]
+fn a_pass_stores_nothing_after_a_foreign_append_while_it_signed() {
+    let h = Handles::new(Gate::Hold);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let a = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 3)
+        .with_single_writer()
+        .unwrap();
+    for i in 0..3 {
+        a.append(record(i)).unwrap();
+    }
+    // The pass has checked the head and is signing, with no lock held.
+    h.wait_entered();
+    let b = SqliteAudit::open(&path).unwrap();
+    assert_eq!(b.append(record(9)).unwrap().seq, 4);
+    h.set(Gate::Good);
+    h.release();
+    let latched = || a.append_stats().single_writer_latched.is_some();
+    let deadline = Instant::now() + WAIT;
+    while !latched() && checkpoint_seqs(&b).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the pass neither stored nor latched"
+        );
+        std::thread::yield_now();
+    }
+    assert!(checkpoint_seqs(&b).is_empty(), "nothing stored");
+    assert_eq!(
+        a.append_stats().single_writer_latched,
+        Some(super::SingleWriterLatch {
+            expected: 3,
+            found: 4
+        })
+    );
 }
