@@ -288,16 +288,20 @@ fn decide(
 ) -> Result<Approval, ApiError> {
     let quarantine = state.pipeline.quarantine();
     if quarantine.approval_held(id, now) {
-        // Its request, or an earlier grant of it, was not recorded and it could not be
-        // removed: it is refused to every call, so a decision would mean nothing.
-        return Err(ApiError::internal(format!(
-            "approval `{id}` cannot be decided: a change to it was not recorded and could not \
-             be undone"
-        )));
+        // Its request, or an earlier grant of it, was not recorded: it is refused to every
+        // call, so a decision would mean nothing.
+        tracing::warn!(approval = %id, "refused to decide an approval held after a change to it was not recorded");
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "approval_unrecorded",
+            "the approval cannot be decided: a change to it could not be recorded; the agent \
+             asks again",
+        ));
     }
     // A call that takes the approval between the grant below and its record waits for the
-    // record (`Quarantine::await_decided`), so nothing uses a grant the log may not show.
-    let _deciding = grant.then(|| quarantine.begin_decide(id));
+    // record (`Quarantine::await_decided`). The guard, once armed by the grant, holds the
+    // approval when it is dropped without the record (an error, an early return, a panic).
+    let mut deciding = grant.then(|| quarantine.begin_decide(id));
     let a = state
         .leases
         .decide_approval(id, grant, &approver, now)
@@ -307,6 +311,9 @@ fn decide(
             }
             ApiError::from(e)
         })?;
+    if let Some(d) = deciding.as_mut() {
+        d.granted(a.expires_at, now);
+    }
     #[cfg(test)]
     tests::after_decide(&a.id);
     let call = ToolCall::new(a.server.clone(), a.tool.clone(), a.arguments.clone());
@@ -342,6 +349,9 @@ fn decide(
         return Err(ApiError::internal(format!(
             "approval decision could not be recorded: {e}"
         )));
+    }
+    if let Some(d) = deciding.as_mut() {
+        d.recorded();
     }
     state.metrics.approval_decided(grant, approver.method.by());
     if let Some(n) = &state.approval_notifier {
@@ -870,6 +880,73 @@ mod tests {
         }
     }
 
+    /// The route stops between the grant and its record (a panic here; an early return
+    /// drops the guard the same way) while a call that took the approval waits: the call is
+    /// refused, since the grant has no record.
+    #[test]
+    fn a_grant_dropped_before_its_record_lets_no_waiting_call_through() {
+        type Slot =
+            Arc<std::sync::Mutex<Option<std::thread::JoinHandle<crate::authz::PipelineDecision>>>>;
+        let (_dir, state, chain, call) = gated();
+        let ctx = attenuo_proxy::CallContext {
+            token_presented: true,
+            ..Default::default()
+        };
+        let now = state.now();
+        let id = state
+            .pipeline
+            .decide_with(&chain, &call, &ctx, now)
+            .approval
+            .expect("an approval is opened")
+            .approval_id
+            .to_string();
+        let slot: Slot = Arc::default();
+        let (hook_slot, hook_state, hook_id) = (slot.clone(), state.clone(), id.clone());
+        AFTER_DECIDE.lock().unwrap().push((
+            id.clone(),
+            Box::new(move || {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let caller = hook_state.clone();
+                let worker = std::thread::spawn(move || {
+                    let d = caller.pipeline.decide_with(&chain, &call, &ctx, now);
+                    let _ = done_tx.send(());
+                    d
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while hook_state.pipeline.quarantine().waiting() == 0 && done_rx.try_recv().is_err()
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the call never took {hook_id}"
+                    );
+                    std::thread::yield_now();
+                }
+                *hook_slot.lock().unwrap() = Some(worker);
+                panic!("stopped between the grant and its record");
+            }),
+        ));
+        let operator = Approver {
+            subject: "urn:attenuo:admin".into(),
+            method: ApprovalMethod::AdminToken,
+        };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decide(&state, &id, true, operator, now)
+        }));
+        assert!(stopped.is_err());
+        let d = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the hook ran")
+            .join()
+            .unwrap();
+        assert!(!d.is_allow(), "{d:#?}");
+        assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
+        assert!(state.pipeline.quarantine().approval_held(&id, now));
+    }
+
+    /// A finished approval (consumed, declined, or expired) looks nothing up, so a page of
+    /// them costs no store reads; a live one reads the two live states of its call once each.
     #[test]
     fn only_a_live_approval_looks_for_twins() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);

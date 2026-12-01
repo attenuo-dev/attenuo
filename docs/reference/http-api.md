@@ -84,6 +84,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `approval_not_pending` | 409 |  |  | The approval is already decided. |
 | `approval_required` |  | `-32008` (200) | yes | The policy asks a person to approve this exact call first. |
 | `approval_token_not_accepted` | 400 `invalid_request` |  |  | An AuthZEN action search carries `context.approval_token`; an approval token is spent only by the one decision it names. |
+| `approval_unrecorded` | 409 |  |  | The approval cannot be decided: the server holds it after a change to it (its request, or an earlier grant) could not be recorded in the audit log and could not be undone. No call can use it; the agent asks again once it expires. See `undo_failed_total`. |
 | `argument_case_mismatch` |  | `-32003` (200) | yes | A top-level call argument name differs only in case from a name the decision reads for the tool (its catalog entry, a constraint or run limit of a capability that covers it, a loaded policy), which an upstream that ignores case would read as that name. |
 | `attribute_fixed_by_grant` | 403 |  |  | The root grant fixes this attribute; the request may not set it. |
 | `attribute_type_mismatch` |  | `-32003` (200) | yes | An originating-user attribute does not have its declared type. |
@@ -649,7 +650,7 @@ Every answer for one grant carries the same token. To use it, retry the call wit
 | 403 | `agent_token_refused` | a delegation token on `POST /approvals/{id}` |
 | 403 | `wrong_user` | the ID token belongs to someone other than the run's originating user |
 | 404 | `not_found` | unknown approval, or a delegation token of another run |
-| 409 | `approval_not_pending`, `approval_expired`, `lease_revoked` | already decided or used, past `expires_at`, or the lease it is bound to is no longer live |
+| 409 | `approval_not_pending`, `approval_expired`, `lease_revoked`, `approval_unrecorded` | already decided or used, past `expires_at`, the lease it is bound to is no longer live, or the server holds the approval because a change to it could not be recorded |
 | 503 | `temporarily_unavailable` (`error_description` `replay_cache_full` or `replay_store_unavailable`) | the ID token's single use could not be recorded (too many in flight, or a database error); nothing was decided, retry |
 
 ## Admin
@@ -671,7 +672,7 @@ Where they are served: on the main listener by default; with `[admin] listen` se
 | Method and path | Purpose |
 | --- | --- |
 | `GET /admin/whoami` | The credential that sent the request, `{"name": "<operator>", "role": "viewer" \| "operator" \| "admin", "expires_at": "<RFC 3339>" \| null}` (`expires_at` is the operator entry's, null when it has none); `[admin] token` is `{"name": "admin", "role": "admin", "expires_at": null}`. Reads nothing else and records nothing. Also on the console listener, where the answer has one more member, `console`: `{"allow_write": <bool>, "audit_prune": "off" \| "manual" \| "auto"}`, that listener's `[admin_ui] allow_write` and `[audit.retention] prune`. The console reads it at login to know whether to offer its write actions and whether to show the automatic prune. |
-| `GET /admin/leases/{lease_id}` | Lease state. |
+| `GET /admin/leases/{lease_id}` | Lease state: `lease_id`, `active`, `held`, `parent`, `expires_at`, `revoked_at`, `revoke_reason`. `held` is `true` while this server refuses the lease in memory because the store keeps a change its audit record does not show (see `undo_failed_total`); `active` is then `false` although the registry row is live. |
 | `POST /admin/leases/{lease_id}/revoke` | Revoke the lease and all descendants. Body `{"reason": "..."}` (optional). Answers `{lease_id, revoked, reason, audit_id}`: `revoked` counts the leases that changed, `audit_id` is the `admin.lease.revoke` record (null when it could not be written; the revocation stands). The record may use the audit log's checkpoint slack when the revocation revoked a lease: while the audit log is at its bound of unsigned entries (`checkpoint_every + min(64, checkpoint_every) - 1` past its newest checkpoint) and the external signer cannot sign, up to `min(64, checkpoint_every)` more records of an operator's defensive actions (a revocation, a keys reload that changed something, an operators or agents reload that only takes away) are written without it, counted from the missed boundary. A revocation that changed nothing does not use the slack. A revocation that has no record even so is logged at error level with the whole record it would have had, and counted in `admin_actions_unaudited_total`. The SDKs return it: Python `revoke_lease(...).audit_id`, TypeScript `(await revokeLease(...)).auditId`. |
 | `POST /admin/leases/revoke?preview` | Revoke every lease of one originating user, one delegation chain or the chain that opened one MCP session, each with its descendants, in one transaction; `preview=true` is a dry run. See [Revoke by user or chain](#revoke-by-user-or-chain) and [Revoke by session](#revoke-by-session). |
 | `GET /admin/leases/{lease_id}/tree?max_nodes` | The lease, its descendants and its ancestors, and how many leases a revoke would change now. Read-only; see [Lease tree](#lease-tree). 404 for an unknown lease. |
@@ -952,7 +953,7 @@ When the proxy binds a new MCP session (the upstream assigns an `Mcp-Session-Id`
 - `nodes`: the lease first, then every lease delegated from it, breadth-first (each level in id order). At most `max_nodes` (default 1000, clamped to 1..10000); `truncated` is `true` when the cap cut the list short.
 - `ancestors`: the leases it was delegated from, nearest first, ending at `root`, the chain's first hop. `root` is also the `chain_id` of the chain's audit records. Empty for a root lease.
 - `would_revoke`: the leases in the whole subtree that are not revoked yet, counted with the same query the revocation runs, so it is the `revoked` count a revoke sent now would return. It ignores `max_nodes`.
-- Per lease: the registry row (`parent`, `expires_at`, `revoked_at`, `revoke_reason`), `active` now, and from the audit record that issued it (`root_token` or `exchange`) the `agent` it was issued to, `issued_at` and `issued_seq`. These three are `null` when no issuance record is found.
+- Per lease: the registry row (`parent`, `expires_at`, `revoked_at`, `revoke_reason`), `active` now, `held` (`held` is `true` while this server refuses the lease in memory because the store keeps a change its audit record does not show (see `undo_failed_total`); `active` is then `false` although the registry row is live), and from the audit record that issued it (`root_token` or `exchange`) the `agent` it was issued to, `issued_at` and `issued_seq`. These three are `null` when no issuance record is found.
 - Per lease, `chain_id` and `subject`: the chain id, which is the same as `root` for every lease of the tree and is what `POST /admin/leases/revoke` takes as `chain_id`; and the originating user's subject the server recorded when it issued the lease, which that route takes as `user`. `subject` is `null` for a lease registered before the server recorded subjects. The subjects of the whole tree are read with one store call. `subject` is the IdP's `sub`, so treat it as untrusted text.
 - Per lease, `budget`: the hop's run limits and what is left of them, `null` when the hop has no limits and nothing was charged under its lease. `{recorded, limits, usage}`: `recorded` says the server kept the hop's limits when it issued the token (a lease issued by an older server has counters but no `max`); `limits` has one entry per limit, `{cap, server, tool, kind, arg, max, used, remaining}` (`arg` is `null` for `calls` and `url#host` for a derived value; `used` is calls, the sum, for `distinct` the values seen, and for `calls_per` the most calls any one value has had, with `values` the number of values seen; `remaining` is `max - used`); `usage`, on a run's root lease, is the run's usage per destructive or outbound tool, `{tool, calls, amount, destinations}`. Value hashes are never shown. Calls are charged to every hop, so the smallest `remaining` along the chain is what a lease can still spend.
 - `user_windows`: the per-user windows ([run limits phase 3](../design/run-limits-phase3.md)) of the run's originating user, read at `root`, for the tools the run used. `{windows, truncated}`: `windows` has one entry per tool in the root lease's `budget.usage` and per window kind a loaded policy reads (`context.usage.user_window.<kind>`), ordered by tool and then `hour` before `day`, each `{tool, kind, start, calls, amount}`. `start` is the start of the window that holds the current time, RFC 3339 in UTC; `calls` and `amount` are what every run of that user (the same issuer and subject) was allowed in that window, this run and the others. The list is empty when the run has no run usage (none yet, or the run was revoked, which deletes run usage but never a window) or no policy reads a window. It holds at most 10000 entries, the tree's node cap; `truncated` is `true` when it was cut there. `user_windows` is `null` for a run whose root lease was issued before the server recorded the originating user's issuer (schema version 4): a window is keyed by issuer and subject, and the server never guesses an issuer. The answer shows neither the issuer nor the keyed digest the store files windows under; the user is the `subject` already on the nodes. Reading the tree charges nothing.
@@ -961,13 +962,13 @@ When the proxy binds a new MCP session (the upstream assigns an `Mcp-Session-Id`
 {
   "root": "0b7c...",
   "ancestors": [
-    {"lease_id": "0b7c...", "parent": null, "agent": "planner", "active": true,
+    {"lease_id": "0b7c...", "parent": null, "agent": "planner", "active": true, "held": false,
      "chain_id": "0b7c...", "subject": "alice@example.com",
      "expires_at": "2026-10-23T19:20:00Z", "revoked_at": null, "revoke_reason": null,
      "issued_at": "2026-10-23T19:05:00Z", "issued_seq": 41, "budget": null}
   ],
   "nodes": [
-    {"lease_id": "5e21...", "parent": "0b7c...", "agent": "coder", "active": true,
+    {"lease_id": "5e21...", "parent": "0b7c...", "agent": "coder", "active": true, "held": false,
      "chain_id": "0b7c...", "subject": "alice@example.com",
      "expires_at": "2026-10-23T19:20:02Z", "revoked_at": null, "revoke_reason": null,
      "issued_at": "2026-10-23T19:05:02Z", "issued_seq": 42,
@@ -1016,7 +1017,7 @@ An unknown `kind` or `decision`, a time that is not RFC 3339, an empty value, an
 The single-entry routes (`/admin/audit/entries/{seq}`, `/admin/audit/records/{id}`) answer:
 
 - `entry`: the entry, as in `GET /admin/audit`.
-- `lease_states`: one object per lease in the record, root first, as the lease registry sees it now: `{lease_id, known, active, parent, expires_at, revoked_at, revoke_reason}`. A lease the registry does not hold has `known: false`.
+- `lease_states`: one object per lease in the record, root first, as the lease registry sees it now: `{lease_id, known, active, held, parent, expires_at, revoked_at, revoke_reason}`. A lease the registry does not hold has `known: false`. `held` is `true` while this server refuses the lease in memory because the store keeps a change its audit record does not show (see `undo_failed_total`); `active` is then `false` although the registry row is live.
 - `covered_by_checkpoint`: the oldest stored checkpoint at or after the entry, whose signature covers it through the hash chain, or null when the entry is newer than every checkpoint. It is returned as stored; `GET /admin/audit/verify` checks signatures.
 - `policy_reloaded_after`: the seq of the first successful `POST /admin/policies/reload` recorded after the entry, or null. When set, the policy in force now may not be the one that decided.
 

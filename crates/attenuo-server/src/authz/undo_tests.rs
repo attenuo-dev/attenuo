@@ -126,3 +126,77 @@ when { !context.approval.present };"#,
     // Once the approval has expired the hold is gone, and so is the approval.
     assert!(!p.quarantine().undo_failed(pending[0].expires_at));
 }
+
+/// A call that takes an approval whose grant is still being recorded, and whose wait for
+/// that record runs out, is refused, and the approval stays spent.
+#[test]
+fn a_wait_for_a_grant_that_runs_out_refuses_the_call() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
+        .with_policies_str(
+            r#"permit(principal, action, resource);
+@id("ask")
+@obligation("approval")
+forbid (principal, action == Action::"bank/send", resource)
+when { !context.approval.present };"#,
+        )
+        .build()
+        .unwrap();
+    let p = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        Arc::new(MemoryAudit::default()),
+    )
+    .with_decide_wait(std::time::Duration::ZERO);
+    let chain = DelegationChain::root(
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "idp".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([Capability::new("bank", "send")]),
+        now,
+        Duration::hours(1),
+        LeaseId::new("l1"),
+    )
+    .unwrap();
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let ctx = CallContext {
+        token_presented: true,
+        ..CallContext::default()
+    };
+    let id = p
+        .decide_with(&chain, &call, &ctx, now)
+        .approval
+        .expect("an approval is opened")
+        .approval_id
+        .to_string();
+    let operator = Approver {
+        subject: "urn:attenuo:admin".into(),
+        method: ApprovalMethod::AdminToken,
+    };
+    // The grant is in the store, its record is still being written.
+    let deciding = p.quarantine().begin_decide(&id);
+    leases.decide_approval(&id, true, &operator, now).unwrap();
+    let d = p.decide_with(&chain, &call, &ctx, now);
+    assert!(!d.is_allow(), "{d:#?}");
+    assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|m| m.contains("not recorded in time")),
+        "{d:#?}"
+    );
+    drop(deciding);
+    assert_eq!(
+        leases.approval(&id).unwrap().unwrap().state,
+        attenuo_audit::ApprovalState::Consumed
+    );
+}

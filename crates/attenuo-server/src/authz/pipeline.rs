@@ -1010,6 +1010,13 @@ impl Pipeline {
     /// grant still being recorded ([`Quarantine::await_decided`]), then refuse one whose
     /// grant or request was not recorded ([`Quarantine::approval_held`]). A refused approval
     /// stays consumed by this (denied) decision, so it cannot be taken again either.
+    ///
+    /// The wait runs inside the decision, with the run's lock stripe (and the user's, for a
+    /// call that keeps a per-user window) held: other budgeted calls of that run, and of runs
+    /// that share the stripe, wait too, for at most `[audit] append_timeout_seconds`. It only
+    /// happens when a call takes an approval in the moment between its grant and the grant's
+    /// record. If the grant's record is appended after the wait ran out, the approval stays
+    /// spent by this refused call (fail closed): the agent asks again.
     fn settle_taken(&self, a: Approval, now: OffsetDateTime) -> Result<Approval, ApprovalRefusal> {
         if !self.quarantine.await_decided(&a.id) {
             tracing::error!(

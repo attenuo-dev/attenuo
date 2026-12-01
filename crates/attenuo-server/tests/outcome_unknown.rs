@@ -36,6 +36,14 @@ impl Harness {
 
     /// As [`start`](Self::start), with `more` applied to the config last.
     async fn start_with(more: impl FnOnce(&mut Config)) -> Self {
+        Self::start_clocked(attenuo_core::clock::system_clock(), more).await
+    }
+
+    /// As [`start_with`](Self::start_with), reading the time from `clock`.
+    async fn start_clocked(
+        clock: Arc<dyn attenuo_core::Clock>,
+        more: impl FnOnce(&mut Config),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
@@ -46,7 +54,7 @@ impl Harness {
         std::fs::write(&policy, POLICY).unwrap();
         cfg.policy.policies_path = Some(policy);
         more(&mut cfg);
-        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        let (router, state) = attenuo_server::build_with_clock(&cfg, clock).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self { server, state, dir }
     }
@@ -901,6 +909,197 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
             json!({"decision": "grant"}),
         )
         .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "approval_unrecorded", "{v}");
     assert!(!v.to_string().contains(&id), "{v}");
+}
+
+impl Harness {
+    async fn get(&self, path: &str, bearer: &str) -> (StatusCode, Value) {
+        let r = reqwest::Client::new()
+            .get(self.server.url(path))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        (status, r.json().await.unwrap())
+    }
+
+    /// Make the next renewal of `lease` fail to be recorded and fail to be undone: the store
+    /// keeps the renewed expiry and the server holds the lease from its old expiry on.
+    async fn renew_unrecorded(&self, token: &str, lease: &LeaseId) {
+        let id = lease.0.clone();
+        let before: String = self
+            .state
+            .leases
+            .with_connection(move |c| {
+                c.query_row("SELECT expires_at FROM leases WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| attenuo_audit::AuditError::Storage(e.to_string()))
+            })
+            .unwrap();
+        self.lease_sql(&format!(
+            "CREATE TRIGGER renew_undo_fault BEFORE UPDATE OF expires_at ON leases \
+             WHEN NEW.expires_at = '{before}' AND OLD.expires_at <> '{before}' \
+             BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
+        ));
+        self.state
+            .audit
+            .fail_next_commit(CommitFault::AutoRolledBack, true);
+        let (status, v) = self.send("/token/renew", Some(token), None).await;
+        assert_plain_answer(status, &v, &[&lease.0]);
+        assert_eq!(self.undo_failed("lease_renew"), "1");
+    }
+}
+
+/// An exchange under a parent lease the server holds (its renewal could not be recorded or
+/// undone, and the clock passed the old expiry) is refused as the store would refuse an
+/// expired parent: the answer says nothing of the hold. The admin views show the lease
+/// as held and not active.
+#[tokio::test]
+async fn a_held_parent_refuses_an_exchange_as_the_store_would() {
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_clocked(clock.clone(), |_| {}).await;
+    let (root, lease) = h.mint().await;
+    let lease = LeaseId::new(lease);
+    clock.advance(std::time::Duration::from_secs(100));
+    h.renew_unrecorded(&root, &lease).await;
+    // Past the old expiry (300 s after the mint), before the unrecorded one (400 s).
+    clock.advance(std::time::Duration::from_secs(210));
+    let (status, v) = h.exchange(&root).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "lease_expired", "{v}");
+    let text = v.to_string();
+    for needle in ["held", "audit record", "store keeps", "undo"] {
+        assert!(!text.contains(needle), "{needle} in {v}");
+    }
+    // The admin views: held, so not active, though the registry row is live.
+    let (status, v) = h.get(&format!("/admin/leases/{}", lease.0), "admin").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["active"].clone(), v["held"].clone()),
+        (json!(false), json!(true)),
+        "{v}"
+    );
+    let (status, v) = h
+        .get(&format!("/admin/leases/{}/tree", lease.0), "admin")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"][0]["active"], false, "{v}");
+    assert_eq!(v["nodes"][0]["held"], true, "{v}");
+    let renewal_record = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+        .unwrap()
+        .unwrap();
+    let (status, v) = h
+        .get(
+            &format!("/admin/audit/records/{}", renewal_record.record.id),
+            "admin",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let states = v["lease_states"].as_array().unwrap();
+    let mine = states
+        .iter()
+        .find(|s| s["lease_id"] == json!(lease.0))
+        .unwrap();
+    assert_eq!(
+        (mine["active"].clone(), mine["held"].clone()),
+        (json!(false), json!(true)),
+        "{v}"
+    );
+}
+
+/// `GET /approvals/{id}` with the run's token: an approval held after its grant could not be
+/// recorded or removed gets no approval token; and once the token's lease is held, the
+/// approval is answered as one of another run (404).
+#[tokio::test]
+async fn a_held_approval_or_lease_shows_no_approval_token() {
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_clocked(clock.clone(), |cfg| {
+        cfg.approvals.ttl_seconds = 3600;
+        cfg.policy.catalog = BTreeMap::from([(
+            "github".to_string(),
+            BTreeMap::from([("delete_repo".to_string(), attenuo_policy::ToolAttrs::new())]),
+        )]);
+    })
+    .await;
+    std::fs::write(h.dir.path().join("policies.cedar"), GATED).unwrap();
+    let (status, v) = h.post("/admin/policies/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (token, lease) = h.mint().await;
+    let lease = LeaseId::new(lease);
+    let now = h.state.now();
+    let chain = h
+        .state
+        .keys()
+        .verifier
+        .verify_ignoring_resources(&token, now)
+        .unwrap()
+        .chain;
+    let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
+    let ask = |chain: &DelegationChain| {
+        let d = h
+            .state
+            .pipeline
+            .decide_with(chain, &call, &ctx(), h.state.now());
+        d.approval
+            .as_ref()
+            .unwrap_or_else(|| panic!("an approval is opened: {d:#?}"))
+            .approval_id
+            .to_string()
+    };
+    // A grant that is recorded: the run's token gets the approval token.
+    let first = ask(&chain);
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{first}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = h.get(&format!("/approvals/{first}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("approval_token").is_some(), "{v}");
+    // Use it, so that the next ask opens a new approval.
+    let d = h
+        .state
+        .pipeline
+        .decide_with(&chain, &call, &ctx(), h.state.now());
+    assert!(d.is_allow(), "{d:#?}");
+
+    // A grant that is neither recorded nor removed: no approval token.
+    let id = ask(&chain);
+    h.fail_approval_removals();
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, true);
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_plain_answer(status, &v, &[&id]);
+    let (status, v) = h.get(&format!("/approvals/{id}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "granted", "{v}");
+    assert!(v.get("approval_token").is_none(), "{v}");
+    // Deciding it again is refused with its own code.
+    let (status, v) = h
+        .post(
+            &format!("/admin/approvals/{id}"),
+            json!({"decision": "grant"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "approval_unrecorded", "{v}");
+
+    // The token's lease held past its old expiry: the approval is not this run's any more.
+    clock.advance(std::time::Duration::from_secs(100));
+    h.renew_unrecorded(&token, &lease).await;
+    clock.advance(std::time::Duration::from_secs(210));
+    let (status, v) = h.get(&format!("/approvals/{first}"), &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
 }
