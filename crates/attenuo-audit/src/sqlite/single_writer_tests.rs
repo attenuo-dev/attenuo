@@ -13,7 +13,7 @@ use super::log::{CommitFault, SqliteAudit};
 use super::signer_tests::{limits, prune_record};
 use super::tests::{issuer, record};
 use super::SingleWriterLatch;
-use crate::audit_store::AuditLog;
+use crate::audit_store::{AuditLog, AuditRetention};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, AuditSink};
 
@@ -290,4 +290,114 @@ fn off_by_default_two_stores_share_a_file() {
     assert_eq!(a.append(record(2)).unwrap().seq, 3);
     assert_eq!(a.append_stats().single_writer_latched, None);
     assert!(a.verify_chain().unwrap().ok);
+}
+
+/// A latched store deletes no rows: a prune step after the latch is refused and leaves the
+/// log as it is, though a prune of its own left rows to delete.
+#[test]
+fn a_latched_store_runs_no_prune_step() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sqlite");
+    let a = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer()
+        .with_single_writer()
+        .unwrap();
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+    }
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert_eq!(a.checkpoint_signed(at).unwrap().seq, 6);
+    a.prune_through(6, None, &limits(), prune_record).unwrap();
+    let b = theirs(&path);
+    let head = b.append(record(7)).unwrap().seq;
+    assert!(is_latched(&a.append(record(8)), head - 1, head));
+    let before = links(&b);
+    let r = a.prune_step(200);
+    assert!(is_latched(&r, head - 1, head), "{r:?}");
+    assert_eq!(links(&b), before, "nothing deleted");
+}
+
+/// A prune another process made on the file is its write: this store does not carry out its
+/// deletions, it latches.
+#[test]
+fn a_prune_of_another_process_is_not_carried_out() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sqlite");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_inline_signer()
+    };
+    let a = open().with_single_writer().unwrap();
+    for i in 0..6 {
+        a.append(record(i)).unwrap();
+    }
+    let b = open();
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert_eq!(b.append(record(60)).unwrap().seq, 7);
+    assert_eq!(b.checkpoint_signed(at).unwrap().seq, 7);
+    let pruned = b.prune_through(7, None, &limits(), prune_record).unwrap();
+    let found = pruned.anchor.anchor.prune_seq;
+    let before = links(&b);
+    let r = a.prune_step(200);
+    assert!(is_latched(&r, 6, found), "{r:?}");
+    assert_eq!(links(&b), before, "nothing deleted");
+}
+
+/// A latched store refuses an append before it opens a transaction: with another connection
+/// holding the file's write lock, the answer is still the latch, not a wait for the lock.
+#[test]
+fn a_latched_append_opens_no_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.sqlite");
+    let a = ours(&path);
+    a.append(record(0)).unwrap();
+    let b = theirs(&path);
+    b.append(record(1)).unwrap();
+    assert!(is_latched(&a.append(record(2)), 1, 2));
+    let r = b
+        .with_connection(|c| {
+            c.execute_batch("BEGIN IMMEDIATE")?;
+            let r = a.append(record(3));
+            c.execute_batch("ROLLBACK")?;
+            Ok(r)
+        })
+        .unwrap();
+    assert!(is_latched(&r, 1, 2), "{r:?}");
+}
+
+/// A prune of this store whose `COMMIT` failed after it committed is its own write: the next
+/// append finds the prune record at the head and goes on, with no latch. One that SQLite
+/// rolled back leaves the head where it was, which is fine too.
+#[test]
+fn a_prune_whose_commit_outcome_is_open_is_its_own() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.sqlite");
+    let a = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_inline_signer()
+        .with_single_writer()
+        .unwrap();
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+    }
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert_eq!(a.checkpoint_signed(at).unwrap().seq, 4);
+    a.fail_next_prune_commit(CommitFault::AutoRolledBack);
+    assert!(a.prune_through(4, None, &limits(), prune_record).is_err());
+    assert_eq!(links(&theirs(&path)).len(), 4, "rolled back");
+    a.fail_next_prune_commit(CommitFault::ErrorAfterCommit);
+    assert!(a.prune_through(4, None, &limits(), prune_record).is_err());
+    let after = links(&theirs(&path));
+    let head = u64::try_from(after.last().unwrap().0).unwrap();
+    assert_eq!(head, 5, "the prune record committed");
+    assert_eq!(a.append(record(5)).unwrap().seq, head + 1);
+    assert_eq!(a.append_stats().single_writer_latched, None);
 }

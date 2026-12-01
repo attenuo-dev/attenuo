@@ -795,6 +795,9 @@ impl Inner {
         let kid = current.kid();
         let created = with_full_sync(conn, self.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // The connection was let go while the pass signed: another process may have
+            // written since. Nothing is stored over its rows (ADR-0038).
+            self.check_single_writer_head(&tx)?;
             let mut created = Vec::new();
             for cp in signed {
                 let (stored, inserted) = chain_engine::store_signed(

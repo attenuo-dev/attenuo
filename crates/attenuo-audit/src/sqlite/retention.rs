@@ -370,6 +370,9 @@ impl AuditRetention for SqliteAudit {
         let mut conn = self.inner.conn.lock()?;
         let _gate = self.inner.gate.hold();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A store latched on another writer (ADR-0038) or on a changed row deletes nothing, and
+        // a prune another process made is not carried out here: its record moved the head.
+        self.inner.check_handed_off(&tx)?;
         let Some(a) = deleting_anchor(&tx)? else {
             return Ok(PruneStep::default());
         };
@@ -717,6 +720,8 @@ impl SqliteAudit {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kid = current.kid();
+        // Set when the `COMMIT` itself failed: its outcome may be open.
+        let commit_failed = std::cell::Cell::new(false);
         let done = with_full_sync(&mut conn, self.inner.relaxed_sync, |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Again, in the transaction that deletes and signs: the connection was let go
@@ -743,14 +748,28 @@ impl SqliteAudit {
                         hook();
                     }
                 }
-                tx.commit()?;
+                #[cfg(any(test, feature = "testing"))]
+                let committed = match self.inner.take_prune_commit_fault() {
+                    Some(fault) => {
+                        let r = fault.apply(&self.inner, &tx);
+                        drop(tx);
+                        r
+                    }
+                    None => tx.commit().map_err(AuditError::from),
+                };
+                #[cfg(not(any(test, feature = "testing")))]
+                let committed = tx.commit().map_err(AuditError::from);
+                if let Err(e) = committed {
+                    commit_failed.set(true);
+                    return Err(e);
+                }
             }
             Ok::<_, AuditError>(pruned)
         })?;
         drop(current);
         drop(gate);
-        if done.is_err() {
-            // Its commit may have failed with the outcome open: when a later write finds its
+        if commit_failed.get() {
+            // Its `COMMIT` failed, so its outcome may be open: when a later write finds its
             // record at the head, it is this store's own, not another writer's (ADR-0038).
             // Nothing else can put a row with this entry hash there.
             self.inner.single.unsettled(

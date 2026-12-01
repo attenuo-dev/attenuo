@@ -558,6 +558,9 @@ pub(super) struct Inner {
     /// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
     #[cfg(any(test, feature = "testing"))]
     commit_fault: Mutex<Option<CommitFault>>,
+    /// Tests: how the next prune's `COMMIT` fails ([`SqliteAudit::fail_next_prune_commit`]).
+    #[cfg(any(test, feature = "testing"))]
+    prune_commit_fault: Mutex<Option<CommitFault>>,
     /// Tests: the next lookup after a failed `COMMIT` gives no answer.
     #[cfg(any(test, feature = "testing"))]
     lookup_fails: std::sync::atomic::AtomicBool,
@@ -1217,6 +1220,15 @@ impl Inner {
         result.map_err(|e| (e, left_open))
     }
 
+    /// Tests: the fault the next prune's `COMMIT` is to have, once.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn take_prune_commit_fault(&self) -> Option<CommitFault> {
+        self.prune_commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     /// Tests: the fault the next `COMMIT` is to have, once.
     #[cfg(any(test, feature = "testing"))]
     fn take_commit_fault(&self) -> Option<CommitFault> {
@@ -1373,7 +1385,7 @@ pub enum CommitFault {
 
 #[cfg(any(test, feature = "testing"))]
 impl CommitFault {
-    fn apply(self, inner: &Inner, tx: &Connection) -> Result<(), AuditError> {
+    pub(super) fn apply(self, inner: &Inner, tx: &Connection) -> Result<(), AuditError> {
         let failed = |code: std::os::raw::c_int, what: &str| -> AuditError {
             rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(what.into()))
                 .into()
@@ -1583,6 +1595,8 @@ impl SqliteAudit {
                 prune_signed_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 commit_fault: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                prune_commit_fault: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 lookup_fails: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(any(test, feature = "testing"))]
@@ -2696,6 +2710,12 @@ impl SqliteAudit {
         self.inner
             .lookup_fails
             .store(!lookup_answers, Ordering::Release);
+    }
+
+    /// Tests: make the next prune transaction's `COMMIT` fail as `fault` says, once.
+    #[doc(hidden)]
+    pub fn fail_next_prune_commit(&self, fault: CommitFault) {
+        *self.inner.prune_commit_fault.lock().unwrap() = Some(fault);
     }
 
     /// Tests: the next rollback of a transaction left open on the writer's connection leaves
