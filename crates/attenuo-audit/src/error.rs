@@ -178,6 +178,39 @@ pub enum AuditError {
         /// The row found changed.
         seq: u64,
     },
+    /// The commit of the append's batch failed in a way that leaves its outcome open (an I/O
+    /// error, a full disk or a lost connection at the commit, a busy timeout at the commit, a
+    /// writer that stopped after taking the record), and the store could not confirm that
+    /// the batch is absent from the log (ADR-0037 section 10). The store looked the batch's
+    /// first record id up before it answered. With `found`, the lookup found it: the batch
+    /// committed and this record is in the log. Without, the lookup gave no answer, or found
+    /// no row after the database ended the transaction itself (on SQLite, WAL recovery may
+    /// still replay it): the record may be in the log, now or later. Either way the caller denies, and must not undo what the decision
+    /// charged or give an approval back ([`AuditError::may_be_in_log`]). The batch is never
+    /// written again, so no record id is stored twice.
+    #[error(
+        "the audit commit failed and its outcome is not known ({}); the record may be in the \
+         log, so nothing it charged is given back",
+        if *found {
+            "the lookup found its batch in the log"
+        } else {
+            "its absence could not be confirmed"
+        }
+    )]
+    OutcomeUnknown {
+        /// The lookup of the batch's first record id found it: the batch is in the log.
+        found: bool,
+    },
+}
+
+impl AuditError {
+    /// Whether the record of an append that failed with this error may be in the log anyway
+    /// ([`AuditError::OutcomeUnknown`]). A caller must then keep what it charged for the
+    /// record (a run-limit charge, a consumed approval): a refund is right only for a record
+    /// that is confirmed absent, which every other append error means (ADR-0037 section 10).
+    pub fn may_be_in_log(&self) -> bool {
+        matches!(self, AuditError::OutcomeUnknown { .. })
+    }
 }
 
 /// The error a store's database gave ([`AuditError::Database`]): which database, and its own

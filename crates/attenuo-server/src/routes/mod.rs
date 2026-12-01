@@ -306,6 +306,8 @@ pub(crate) fn audit_taken_action(
             };
             tracing::error!(
                 error = %e,
+                // The record may be in the log after all (ADR-0037 section 10).
+                may_be_in_log = e.may_be_in_log(),
                 tool,
                 operator = %actor.name,
                 operator_subject = %actor.subject(),
@@ -338,13 +340,17 @@ pub(crate) fn not_audited(tool: &str, audit: &ApiError) -> ApiError {
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
     };
-    ApiError::new(
-        status,
-        error,
+    // The record may be in the log (ADR-0037 section 10): it then names a change that was not
+    // applied, which the operator reconciles from the server log.
+    let detail = if audit.stable_code() == "audit_outcome_unknown" {
+        "the change passed its checks but the audit store could not say whether its record \
+         was written, so it was not applied; what was in force stays in force, and the log \
+         may hold a record of the change (see the server log)"
+    } else {
         "the change passed its checks but its audit record could not be written, so it was \
-         not applied; what was in force stays in force",
-    )
-    .with_code("admin_action_not_audited")
+         not applied; what was in force stays in force"
+    };
+    ApiError::new(status, error, detail).with_code("admin_action_not_audited")
 }
 
 /// The record [`audit_admin`] appends, built without appending it: the prune of the audit log

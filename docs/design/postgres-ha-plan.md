@@ -188,7 +188,7 @@ Needs PR 2. Its own security review.
 
 ### PR 4b. Outcome-unknown commits (SQLite behaviour change)
 
-Needs PR 1 only. Its own security review.
+Needs PR 1 only. Its own security review. **Done.** Differences from the lines below: the rule sits in the chain engine (`CommitFailure::Uncertain`, `settle_commit`) and `SqliteAudit`'s commit, so the Postgres backend inherits it, rather than only in `sqlite/log.rs`; no store trait method was added (the lookup is part of a store's commit), so there is no new conformance case, and the memory store cannot fail a commit at all; a batch is confirmed absent only when its transaction was left open after the failed commit and rolled back (an I/O error after which SQLite ended the transaction itself stays unknown, since WAL recovery can replay it), and such a batch is not retried by the store (its callers are refunded and may retry); a writer thread that stops after taking a record answers "unknown" too; `routes/approvals.rs` only changes its answer (the approval was already removed on any failure); new error code `audit_outcome_unknown` and metric `audit_append_outcome_unknown_total`. See the ADR-0037 section 10 note of 2026-11-30 and [Commits with an unknown outcome](server.md#commits-with-an-unknown-outcome).
 
 - **Scope.** ADR-0037 section 10: a commit with an unknown result covers the whole batch; look up the first record id; no refund and no `give_back` unless the record is confirmed absent; the caller is denied.
 - **Files.** `crates/attenuo-audit/src/sqlite/log.rs`, `crates/attenuo-server/src/authz/pipeline.rs`, `crates/attenuo-server/src/routes/approvals.rs`, `docs/design/server.md`, `CHANGELOG.md` (**BREAKING**: a failed commit no longer refunds at once).
@@ -315,7 +315,7 @@ Needs PR 4a and PR 5.
 |---|---|---|
 | PR 1 to 3 | Same behaviour | Does not exist |
 | PR 4a | Checkpoints signed after commit, larger tamper bound (BREAKING) | Does not exist |
-| PR 4b | Outcome-unknown rule (BREAKING) | Does not exist |
+| PR 4b | Outcome-unknown rule (BREAKING, done) | Does not exist |
 | PR 4c | Re-check after the append (done) | Does not exist |
 | PR 5 to 9 | Same as after PR 4a to 4c | Built behind a cargo feature, tested in CI, not reachable from the server config |
 | PR 10 | Same | Measured and drilled |
