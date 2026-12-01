@@ -93,7 +93,12 @@ class LeaseStatus:
 
 @dataclass(frozen=True)
 class AuditEntry:
-    """One row of the hash-chained audit log; ``record`` is the decision record."""
+    """One row of the hash-chained audit log; ``record`` is the decision record.
+
+    An allow record means the call was decided, not that it was forwarded: a call whose
+    leases were revoked after its allow was recorded is stopped, and a later ``decision``
+    record (``deny``, the lease reason) names the allow in ``record["decision_id"]``
+    (ADR-0037 section 11). Only such a record has ``decision_id`` among decision records."""
 
     seq: int
     record: dict[str, Any]
@@ -378,7 +383,12 @@ class AuditFilter:
     ``approval_grant``, ``exchange``, ``root_token``, ``lease_renew``, ``lease_revoke``,
     ``admin``, ``search``). ``agent`` and ``lease`` match one of the
     record's ``agents`` / ``leases``. ``since`` and ``until`` bound ``at`` to
-    ``[since, until)``: RFC 3339 strings or timezone-aware datetimes."""
+    ``[since, until)``: RFC 3339 strings or timezone-aware datetimes.
+
+    ``decision="allow"`` also matches an allow that was stopped before the forward
+    (ADR-0037 section 11): the call's leases were revoked after its allow was recorded, and a
+    later ``decision`` record, ``deny`` with the lease reason, names the allow in its
+    ``decision_id``. Leave such allows out when you count forwarded calls."""
 
     kind: str | Sequence[str] | None = None
     decision: str | None = None
@@ -1481,7 +1491,9 @@ class AdminClient:
         ``kind`` (``decision``, ``tool_result``, ``approval_request``, ``approval_grant``,
         ``exchange``, ``root_token``, ``lease_renew``, ``lease_revoke``, ``admin``, ``search``),
         ``chain_id``, ``tool`` (for example ``token.exchange``) and ``decision`` (``allow`` or
-        ``deny``) keep only matching entries, combined with AND.
+        ``deny``) keep only matching entries, combined with AND. ``decision="allow"`` also
+        keeps an allow that was stopped before the forward; the ``deny`` that stopped it names
+        it in ``decision_id`` (see :class:`AuditEntry`).
         The header then carries a ``filter`` naming them and the file cannot be verified (its
         chain has gaps): verify an unfiltered export, then filter. An unknown kind or decision,
         or an empty value, is an ``ApiError`` (400)."""

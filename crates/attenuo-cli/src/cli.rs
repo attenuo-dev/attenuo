@@ -1085,7 +1085,9 @@ pub(crate) enum BudgetCmd {
     /// charge was pruned (`[leases] run_state_retention_seconds`).
     Refund {
         /// The allowed call's decision id (the record id `audit tail` prints as `id=`, or the
-        /// AuthZEN `context.decision_id`).
+        /// AuthZEN `context.decision_id`). The id of a `deny` that stopped an allowed call
+        /// after its allow was recorded (`stops allow <id>` in `audit tail`) refunds that
+        /// allow.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         decision_id: String,
         /// Why the charge is given back. Recorded in the audit log; required and not blank.

@@ -105,6 +105,7 @@ For operators, in the order of an upgrade:
 - **Audit log readers, `upstream_credential`**: with `[upstreams.credential]` set, allowed records carry it, and an older `audit verify` reports the chain broken there. Upgrade every reader of the log (the CLI, the SDKs, your own) with the server.
 - **Audit log readers, `budget.refused`**: a `budget_exhausted` record has a `budget` member with `refused` only, which 0.1.0 to 0.2.1 report as corrupt. Upgrade the readers with the server, and do not run an older server or `audit verify` on the newer log. Test `budget.charged`, not the presence of `budget`, to see whether a call charged run limits.
 - **Audit log readers, `approval.blocked_until`**: with `[approvals] decline_blocks_retry_seconds` on, refused re-asks carry it, and an older `audit verify` reports the chain broken there. Upgrade the readers with the server.
+- **Audit log readers, calls stopped after their allow**: an allowed call whose lease was revoked between its check and its record is now refused, and a second `decision` record (`deny`, the lease reason, `decision_id` naming the allow) follows its allow. If you count or list forwarded calls from the log, leave out every allow that a later `decision` record names in `decision_id`; `decisions_total` counts both records. Alert on `lease_recheck_unrecorded_total` above 0: those allows have no such record.
 
 For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entry of the CHANGELOG, which names every field and type:
 

@@ -17,7 +17,7 @@ use attenuo_proxy::CallContext;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
-use super::{Pipeline, SharedPolicy, REASON_AUDIT_ERROR};
+use super::{Pipeline, SharedPolicy, REASON_AUDIT_ERROR, REASON_LEASE_REVOKED};
 
 /// What the run looks like after the decision whose append failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -182,5 +182,76 @@ fn no_answer_from_the_lookup_refunds_nothing() {
         );
         assert!(metrics.contains("attenuo_audit_append_outcome_unknown_total 1\n"));
         assert!(metrics.contains("attenuo_budget_refunds_total{source=\"audit_error\"} 0\n"));
+    }
+}
+
+/// The lease re-check after the append (ADR-0037 section 11) stops an allowed call, and the
+/// follow-up `deny` record's own append answers `OutcomeUnknown` (found, or no row after a
+/// disk fault): the call is still refused, `lease_recheck_unrecorded_total` counts it, and
+/// the caller gets no audit seq for the follow-up.
+#[test]
+fn a_follow_up_deny_whose_outcome_is_unknown_still_refuses_the_call() {
+    for (fault, follow_up_in_log) in [
+        (CommitFault::ErrorAfterCommit, true),
+        (CommitFault::AutoRolledBack, false),
+    ] {
+        let now = OffsetDateTime::now_utc();
+        let leases = Arc::new(MemoryLeaseStore::new());
+        leases
+            .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+            .unwrap();
+        let audit = Arc::new(SqliteAudit::open_in_memory().unwrap());
+        let engine = PolicyEngineBuilder::new()
+            .with_catalog(ToolCatalog::new().with("bank", "balance", ToolAttrs::new()))
+            .with_policies_str("permit(principal, action, resource);")
+            .build()
+            .unwrap();
+        let p = Pipeline::new(
+            Arc::new(SharedPolicy::new(engine)),
+            leases.clone(),
+            audit.clone(),
+        );
+        // After the allow is written: revoke its lease, and make the next commit (the
+        // follow-up's) fail.
+        let (l, a) = (leases.clone(), audit.clone());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        p.set_after_append_hook(move |d| {
+            if d.is_allow() && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                l.revoke(&LeaseId::new("l1"), "test", now).unwrap();
+                a.fail_next_commit(fault, true);
+            }
+        });
+        let chain = DelegationChain::root(
+            OriginatingUser {
+                subject: "alice".into(),
+                issuer: "idp".into(),
+                authenticated_at: now,
+                attributes: Default::default(),
+            },
+            AgentId::new("planner"),
+            CapabilitySet::from_iter([Capability::new("bank", "balance")]),
+            now,
+            Duration::hours(1),
+            LeaseId::new("l1"),
+        )
+        .unwrap();
+        let d = p.decide(&chain, &ToolCall::new("bank", "balance", json!({})), now);
+        assert!(!d.is_allow(), "{fault:?}: {d:#?}");
+        assert_eq!(d.reason, REASON_LEASE_REVOKED, "{fault:?}");
+        assert_eq!(d.audit_seq, None, "{fault:?}");
+        assert_eq!(
+            audit.len().unwrap(),
+            if follow_up_in_log { 2 } else { 1 },
+            "{fault:?}"
+        );
+        let metrics = p.metrics().render();
+        assert!(
+            metrics.contains("attenuo_lease_recheck_unrecorded_total 1\n"),
+            "{fault:?}"
+        );
+        assert!(
+            metrics.contains("attenuo_audit_append_outcome_unknown_total 1\n"),
+            "{fault:?}"
+        );
     }
 }

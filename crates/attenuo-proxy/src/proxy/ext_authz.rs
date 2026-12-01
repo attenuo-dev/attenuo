@@ -197,6 +197,8 @@ pub(super) async fn handle(
             &format!("the request body can be read in more than one way: {detail}"),
         );
     }
+    // Decide at the time the body arrived, not when the headers did (the sender paces it).
+    let now = state.clock.now_utc();
     decide_post(&state, &who, &server, &body, now).await
 }
 
@@ -272,6 +274,10 @@ async fn decide_post(
     let mut screened = Screened::default();
     // No session: the adapter cannot tell whose a session id is (module docs).
     screen_message(state, who, server, None, msg, now, &mut screened).await;
+    // An authorizer that does not re-check after its own append: check before the `200`.
+    if needs_recheck(state, &screened) {
+        recheck_before_forward(state, who, server, None, &mut screened).await;
+    }
     if screened.forward.is_empty() && screened.decision_ids.is_empty() {
         if let Some(Err(e)) = screened.lease_check.take() {
             return unauthorized_recorded(e, screened.lease_refusal);

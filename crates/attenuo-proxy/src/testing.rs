@@ -718,6 +718,10 @@ pub struct StaticAuthorizer {
     hidden: std::collections::HashSet<String>,
     screens: Arc<Mutex<Vec<Vec<String>>>>,
     credential_echoes: Arc<std::sync::atomic::AtomicUsize>,
+    /// A bearer whose lease is revoked right after the next call of its chain is allowed.
+    revoke_after_allow: Arc<Mutex<Option<String>>>,
+    /// `recheck_allowed` answers no denial at all for a dead chain.
+    no_recheck_denials: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A session reported through [`Authorizer::record_session`] to a [`StaticAuthorizer`]:
@@ -780,6 +784,25 @@ impl StaticAuthorizer {
     /// `lease_expired`.
     pub fn expire_lease(&self, bearer: &str) {
         self.lapse(bearer, "lease_expired");
+    }
+
+    /// With `on`, [`Authorizer::recheck_allowed`] answers a dead chain with no denial at all,
+    /// fewer than the calls it was given, like a faulty authorizer; the proxy must still stop
+    /// every call and name a real record.
+    pub fn answer_no_recheck_denials(&self, on: bool) {
+        self.no_recheck_denials
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Revoke `bearer`'s lease right after the next call of its chain is allowed: that call
+    /// is answered as allowed, and the lease is revoked from then on. Like a revocation that
+    /// commits after an authorizer checked the leases and wrote its allow, before the proxy
+    /// forwards the call (ADR-0037 section 11).
+    pub fn revoke_after_next_allow(&self, bearer: &str) {
+        *self
+            .revoke_after_allow
+            .lock()
+            .expect("revoke_after_allow mutex") = Some(bearer.to_owned());
     }
 
     fn lapse(&self, bearer: &str, reason: &'static str) {
@@ -917,6 +940,47 @@ impl Authorizer for StaticAuthorizer {
         }
     }
 
+    async fn recheck_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, uuid::Uuid)],
+        _now: OffsetDateTime,
+    ) -> Result<(), Vec<AuthDecision>> {
+        let Some(reason) = self.lapsed(chain) else {
+            return Ok(());
+        };
+        if self
+            .no_recheck_denials
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Vec::new());
+        }
+        // A denial per call with its own record, as the server's authorizer answers.
+        let mut stops = Vec::with_capacity(allowed.len());
+        for (call, _) in allowed {
+            let record = DecisionRecord::new(
+                OffsetDateTime::now_utc(),
+                attenuo_core::Decision::Deny,
+                reason,
+                chain,
+                call,
+                vec![],
+            );
+            stops.push(AuthDecision {
+                decision: attenuo_core::Decision::Deny,
+                reason: reason.into(),
+                decision_id: record.id,
+                approval: None,
+                limit: None,
+                untrusted_args: None,
+                usage: None,
+                declined: None,
+            });
+            self.decisions.lock().expect("decisions mutex").push(record);
+        }
+        Err(stops)
+    }
+
     async fn authorize(
         &self,
         chain: &DelegationChain,
@@ -945,6 +1009,15 @@ impl Authorizer for StaticAuthorizer {
         let record = DecisionRecord::new(now, decision.clone(), reason, chain, call, vec![]);
         let id = record.id;
         self.decisions.lock().expect("decisions mutex").push(record);
+        if decision == attenuo_core::Decision::Allow {
+            let mut pending = self
+                .revoke_after_allow
+                .lock()
+                .expect("revoke_after_allow mutex");
+            if let Some(bearer) = pending.take_if(|b| self.chains.get(b.as_str()) == Some(chain)) {
+                self.revoke(&bearer);
+            }
+        }
         // An approval ticket for `approval_required`, as the server would store one: the
         // approval id is the decision id here, so tests can predict it.
         let approval = (reason == crate::auth::REASON_APPROVAL_REQUIRED).then(|| {

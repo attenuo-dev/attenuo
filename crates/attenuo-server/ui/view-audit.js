@@ -150,7 +150,10 @@ function row(entry, onChain, fresh) {
     h('td', { class: 'wrap' }, mono(`${r.server} / ${r.tool}`)),
     h('td', { class: 'wrap' }, agents),
     h('td', { class: 'wrap' }, r.originating_subject),
-    h('td', null, mono(r.reason, { title: reason || 'no description for this code' })),
+    h('td', null, mono(r.reason, { title: reason || 'no description for this code' }),
+      r.kind === 'decision' && r.decision_id
+        ? [' ', link(['record', r.decision_id], 'stops allow', { title: `Stops the allow ${r.decision_id}` })]
+        : null),
     h('td', null, r.chain_id
       ? h('button', { type: 'button', class: 'linkish', title: `Show only chain ${r.chain_id}`, on: { click: () => onChain(r.chain_id) } }, short(r.chain_id, 8))
       : h('span', { class: 'muted' }, '—')),
@@ -165,7 +168,7 @@ function filterForm(filters) {
     h('input', { type: 'checkbox', name: 'kind', value: k, checked: kinds.has(k) }), k));
   const decision = h('select', { id: 'f-decision', name: 'decision' },
     h('option', { value: '' }, 'any'),
-    h('option', { value: 'allow', selected: filters.decision === 'allow' }, 'allow'),
+    h('option', { value: 'allow', selected: filters.decision === 'allow', title: 'Includes allows a later deny stopped before the forward' }, 'allow'),
     h('option', { value: 'deny', selected: filters.decision === 'deny' }, 'deny'));
   const texts = TEXT_FILTERS.map(([k, label, ph]) => h('div', { class: 'field' },
     h('label', { for: `f-${k}` }, label),

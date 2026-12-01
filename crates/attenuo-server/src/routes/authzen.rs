@@ -49,7 +49,7 @@
 
 use std::sync::Arc;
 
-use attenuo_core::DelegationChain;
+use attenuo_core::{DelegationChain, ToolCall};
 use attenuo_policy::authzen::{self, EvaluationRequest, EvaluationResponse};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -342,6 +342,8 @@ fn evaluate_batch(
     };
 
     let mut results = Vec::with_capacity(items.len());
+    // The allowed entries, by index in `results`, for the re-check before the answer.
+    let mut kept: Vec<(usize, KeptAllow)> = Vec::new();
     for item in items {
         let Value::Object(item) = item else {
             results.push(item_error(&ApiError::bad_request(
@@ -358,7 +360,7 @@ fn evaluate_batch(
         for (k, v) in item {
             merged.insert(k, v);
         }
-        let decision = match evaluate_value(
+        let decision = match evaluate_kept(
             state,
             &clients.peps,
             headers,
@@ -367,8 +369,11 @@ fn evaluate_batch(
             pep.as_deref(),
             Value::Object(merged),
         ) {
-            Ok(r) => {
+            Ok((r, allow)) => {
                 let decision = r.decision;
+                if let Some(a) = allow {
+                    kept.push((results.len(), a));
+                }
                 results.push(serde_json::to_value(r).map_err(ApiError::internal)?);
                 decision
             }
@@ -382,6 +387,23 @@ fn evaluate_batch(
         };
         if semantic.stops_at(decision) {
             break;
+        }
+    }
+    // ADR-0037 section 11: an allowed entry was re-checked when it was decided, but the
+    // entries after it took time; check its chain again just before the answer is sent. The
+    // last entry's own re-check is already the last check.
+    let last = results.len().saturating_sub(1);
+    for (i, a) in kept.into_iter().filter(|(i, _)| *i < last) {
+        let now = state.clock.now_utc();
+        if let Err(mut stops) =
+            state
+                .pipeline
+                .recheck_allowed(&a.chain, &[(a.call.clone(), a.decision_id)], now)
+        {
+            if let Some(stop) = stops.pop() {
+                let r = answer(state, &a.call, stop, a.pep_authenticated);
+                results[i] = serde_json::to_value(r).map_err(ApiError::internal)?;
+            }
         }
     }
     Ok(json!({ "evaluations": results }))
@@ -1348,6 +1370,28 @@ fn evaluate_value(
     pep_by_assertion: Option<&str>,
     raw: Value,
 ) -> Result<EvaluationResponse, ApiError> {
+    evaluate_kept(state, peps, headers, cert, bearer, pep_by_assertion, raw).map(|(r, _)| r)
+}
+
+/// An allowed evaluation of a batch, kept for the re-check before the batch is answered
+/// (ADR-0037 section 11).
+struct KeptAllow {
+    chain: DelegationChain,
+    call: ToolCall,
+    decision_id: uuid::Uuid,
+    pep_authenticated: bool,
+}
+
+/// [`evaluate_value`], also returning what the re-check of an allowed evaluation needs.
+fn evaluate_kept(
+    state: &AppState,
+    peps: &clientauth::Clients,
+    headers: &HeaderMap,
+    cert: &ConnCert,
+    bearer: Option<&Bearer>,
+    pep_by_assertion: Option<&str>,
+    raw: Value,
+) -> Result<(EvaluationResponse, Option<KeptAllow>), ApiError> {
     let Admitted {
         req,
         chain: chain_value,
@@ -1378,15 +1422,18 @@ fn evaluate_value(
         let decision_id = state
             .pipeline
             .record_rejection(&chain_value, &call, reason, now);
-        return Ok(EvaluationResponse {
-            decision: false,
-            context: Some(json!({
-                "reason": reason,
-                "policy_ids": [],
-                "diagnostics": [],
-                "decision_id": decision_id,
-            })),
-        });
+        return Ok((
+            EvaluationResponse {
+                decision: false,
+                context: Some(json!({
+                    "reason": reason,
+                    "policy_ids": [],
+                    "diagnostics": [],
+                    "decision_id": decision_id,
+                })),
+            },
+            None,
+        ));
     }
     let ctx = attenuo_proxy::CallContext {
         approval_token,
@@ -1396,7 +1443,23 @@ fn evaluate_value(
         // PEP's body chain (ADR-0033).
         token_presented: bearer.is_some(),
     };
-    let mut d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
+    let d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
+    let kept = d.is_allow().then(|| KeptAllow {
+        chain: chain_value,
+        call: call.clone(),
+        decision_id: d.decision_id,
+        pep_authenticated,
+    });
+    Ok((answer(state, &call, d, pep_authenticated), kept))
+}
+
+/// The AuthZEN answer to the pipeline's decision `d` about `call`.
+fn answer(
+    state: &AppState,
+    call: &ToolCall,
+    mut d: crate::authz::PipelineDecision,
+    pep_authenticated: bool,
+) -> EvaluationResponse {
     let allow = d.is_allow();
     // Diagnostics name effective capabilities, lease ids and Cedar errors: reconnaissance for
     // anyone holding a token. Only PEPs get them unless configured otherwise (SR-17).
@@ -1458,10 +1521,10 @@ fn evaluate_value(
     if !d.untrusted_args.is_empty() {
         context["untrusted_args"] = crate::authz::untrusted_args_json(&d.untrusted_args);
     }
-    Ok(EvaluationResponse {
+    EvaluationResponse {
         decision: allow,
         context: Some(context),
-    })
+    }
 }
 
 /// Every hop's lease must be bound to the digest of the chain up to that hop.
