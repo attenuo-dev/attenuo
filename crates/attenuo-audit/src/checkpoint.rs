@@ -318,6 +318,7 @@ impl CheckpointKeys {
     }
 
     /// Every key, `kid` to raw public key.
+    #[cfg(feature = "postgres")]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.keys.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
     }

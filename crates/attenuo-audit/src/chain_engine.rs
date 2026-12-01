@@ -1426,6 +1426,7 @@ const MOVED: &str = "changed between the prune's signatures and its transaction"
 
 /// Whether `e` is a prune refused because the log moved between its signatures and its
 /// transaction ([`prune_commit`]): nothing was written, and the prune can be run again.
+#[cfg(feature = "postgres")]
 pub(crate) fn is_moved(e: &AuditError) -> bool {
     matches!(e, AuditError::Storage(m) if m.contains(MOVED))
 }
