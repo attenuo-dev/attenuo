@@ -179,7 +179,7 @@ fn mint_root_sync(
             )
         });
     if let Err(e) = recorded {
-        let _ = state.leases.revoke(&issued.lease, "audit_error", now);
+        super::undo_issuance(state, &issued.lease, issued.expires_at, now);
         return Err(e);
     }
     tracing::warn!(

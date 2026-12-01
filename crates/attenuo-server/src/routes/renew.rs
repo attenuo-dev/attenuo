@@ -43,6 +43,7 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::authz::quarantine::{retry_undo, UndoKind};
 use crate::authz::{REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN};
 
 use super::{audit_event, bearer_of, no_store};
@@ -218,6 +219,25 @@ fn renew_verified(
         });
     }
 
+    // Held in memory after an undo that failed (`authz::quarantine`): an ancestor held for
+    // any reason refuses as the store would; the token's own lease only when it is held as
+    // revoked, since renewing a lease whose expiry has passed is what renewal is for.
+    let quarantine = state.pipeline.quarantine();
+    if let Some((reason, _)) = quarantine.lease_refusal(ancestors, now) {
+        return Err(Failure::Refused {
+            reason,
+            ancestor: true,
+            error: ApiError::bad_request(
+                "invalid_grant",
+                format!("an ancestor lease is not live: {reason}"),
+            )
+            .with_code(reason),
+        });
+    }
+    if let Some((REASON_LEASE_REVOKED, _)) = quarantine.lease_refusal(&[&hop.lease], now) {
+        return Err(own_lease_refused(REASON_LEASE_REVOKED));
+    }
+
     let Some(previous) = state.leases.get(&hop.lease)? else {
         return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
     };
@@ -231,14 +251,17 @@ fn renew_verified(
     // Renewal extends; it never shortens a lease.
     let new_expiry = new_expiry.max(previous.expires_at);
 
-    state
-        .leases
-        .renew(&hop.lease, new_expiry, now)
-        .map_err(|e| match e {
+    // The time this renewal adds is not usable until its record is in: held from the old
+    // expiry until the record is appended (or the renewal undone).
+    let prior = quarantine.hold_renewal(&hop.lease, previous.expires_at, new_expiry, now);
+    if let Err(e) = state.leases.renew(&hop.lease, new_expiry, now) {
+        quarantine.restore(&hop.lease, prior);
+        return Err(match e {
             AuditError::LeaseRevoked(_) => own_lease_refused(REASON_LEASE_REVOKED),
             AuditError::UnknownLease(_) => own_lease_refused(REASON_LEASE_UNKNOWN),
             other => other.into(),
-        })?;
+        });
+    }
 
     let mut args = json!({
         "lease": hop.lease,
@@ -255,10 +278,38 @@ fn renew_verified(
         binding,
         now,
     ) {
-        // A renewal we cannot record does not happen.
-        let _ = state.leases.renew(&hop.lease, previous.expires_at, now);
+        // A renewal we cannot record does not happen. A lease revoked or gone meanwhile has
+        // no time left to take back.
+        let undone =
+            retry_undo(
+                || match state.leases.renew(&hop.lease, previous.expires_at, now) {
+                    Ok(()) | Err(AuditError::LeaseRevoked(_) | AuditError::UnknownLease(_)) => {
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+            );
+        match undone {
+            Ok(()) => quarantine.restore(&hop.lease, prior),
+            Err((undo_error, tries)) => {
+                // The store keeps the new expiry: the hold stays, from the old one.
+                quarantine.renewal_undo_failed(&hop.lease, previous.expires_at, new_expiry, now);
+                state.metrics.undo_failed(UndoKind::LeaseRenew);
+                tracing::error!(
+                    lease = %hop.lease.0,
+                    error = %undo_error,
+                    tries,
+                    previous_expires_at = %previous.expires_at,
+                    expires_at = %new_expiry,
+                    "could not undo a renewal that was not recorded; the lease is refused in \
+                     memory from its previous expiry until it is renewed again, reaches the \
+                     new expiry, or the server restarts"
+                );
+            }
+        }
         return Err(e.into());
     }
+    quarantine.release_renewal(&hop.lease);
     tracing::info!(lease = %hop.lease.0, expires_at = %new_expiry, "lease renewed");
 
     let expires_in = (new_expiry - now).whole_seconds().max(0);
