@@ -282,6 +282,7 @@ impl IntoResponse for ApiError {
 /// | `TooManyPendingApprovals` | 429 | `too_many_pending_approvals` |
 /// | `PruneRefused` | 409, or 410 for `audit_pruned` | the guard's code (`prune_too_recent`, ...) |
 /// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
+/// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
@@ -362,6 +363,19 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 )
                 .with_code("audit_signer_latched")
             }
+            E::OutcomeUnknown { found } => {
+                tracing::error!(
+                    found,
+                    "refused: the audit commit failed with its outcome open; the record may be \
+                     in the log"
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    AUDIT_OUTCOME_UNKNOWN_DETAIL,
+                )
+                .with_code("audit_outcome_unknown")
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -386,6 +400,11 @@ impl From<attenuo_audit::AuditError> for ApiError {
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
      that this server wrote changed on disk; no checkpoint or prune is made until the server \
      restarts. Verify and restore the audit database before restarting (see the server log)";
+
+/// The `detail` of `500 audit_outcome_unknown`: fixed (SR-43).
+pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say whether this \
+     request's audit record was committed, so it may be in the log; the request was not \
+     applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
 /// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
@@ -844,6 +863,7 @@ mod tests {
                 "no answer within 2000 ms",
             )),
             E::SignerLatched { seq: 7 },
+            E::OutcomeUnknown { found: false },
         ]
     }
 
@@ -889,6 +909,8 @@ mod tests {
                 E::Signer(_) => (24, false),
                 // A 500 with its own code and a fixed detail (below).
                 E::SignerLatched { .. } => (25, true),
+                // A 500 with its own code and a fixed detail (below).
+                E::OutcomeUnknown { .. } => (26, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -903,7 +925,14 @@ mod tests {
             let name = format!("{e:?}");
             let signer = matches!(e, E::Signer(_));
             let latched = matches!(e, E::SignerLatched { .. });
+            let unknown = matches!(e, E::OutcomeUnknown { .. });
             let got = ApiError::from(e);
+            if unknown {
+                assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(got.stable_code(), "audit_outcome_unknown", "{name}");
+                assert_eq!(got.detail, AUDIT_OUTCOME_UNKNOWN_DETAIL, "{name}");
+                continue;
+            }
             if latched {
                 assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
                 assert_eq!(got.stable_code(), "audit_signer_latched", "{name}");

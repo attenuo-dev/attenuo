@@ -423,9 +423,12 @@ const READER_STATEMENT_CACHE: usize = 32;
 /// [`MAX_BATCH`]) and commits them in one transaction, so under load one commit (and, at
 /// `durability = "full"`, one `fsync`) covers many appends, while a lone caller pays no extra
 /// wait: records that arrive while a batch is being committed form the next batch. Records get
-/// sequence numbers in the order they reached the channel. If a batch fails, its records are
-/// retried one transaction each, so one bad record fails only its own append; every append
-/// either gets its committed entry back or an error, never a guess.
+/// sequence numbers in the order they reached the channel. If a batch fails before its commit,
+/// its records are retried one transaction each, so one bad record fails only its own append;
+/// every append either gets its committed entry back or an error, never a guess. A batch whose
+/// `COMMIT` itself fails is never retried: its first record id is looked up, and its appends
+/// fail with [`AuditError::OutcomeUnknown`] unless the batch is confirmed absent: its
+/// transaction was left open, rolled back, and the lookup found no row (ADR-0037 section 10).
 ///
 /// **Bounded waits.** The writer's queue holds at most [`DEFAULT_APPEND_QUEUE`] appends and
 /// each waits at most [`DEFAULT_APPEND_TIMEOUT`] for the writer to take it
@@ -433,7 +436,8 @@ const READER_STATEMENT_CACHE: usize = 32;
 /// [`AuditError::Overloaded`] and is never written, so a hung disk denies decisions instead
 /// of blocking threads without end. The writer takes a batch only once it holds the
 /// connection, and the callers of a taken batch (at most [`MAX_BATCH`]) wait for its commit
-/// however long it takes, so an append that fails was not committed (SR-102).
+/// however long it takes, so an append that fails was not committed (SR-102), unless it fails
+/// with [`AuditError::OutcomeUnknown`].
 ///
 /// **Inline commit.** When no append is waiting for the writer and the connection is free, an
 /// append commits on the caller's thread instead, the same one-record transaction the writer
@@ -545,6 +549,16 @@ pub(super) struct Inner {
     /// Tests: runs once, in the next prune, after its signatures and before its transaction.
     #[cfg(any(test, feature = "testing"))]
     prune_signed_hook: Mutex<Option<VerifyWalkHook>>,
+    /// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
+    #[cfg(any(test, feature = "testing"))]
+    commit_fault: Mutex<Option<CommitFault>>,
+    /// Tests: the next lookup after a failed `COMMIT` gives no answer.
+    #[cfg(any(test, feature = "testing"))]
+    lookup_fails: std::sync::atomic::AtomicBool,
+    /// Tests: the next lookup's `ROLLBACK` of a transaction left open does not end it
+    /// ([`CommitFault::BusyRollbackStaysOpen`]).
+    #[cfg(any(test, feature = "testing"))]
+    rollback_stays_open: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -670,8 +684,9 @@ impl Writer {
     /// [`AuditError::Overloaded`], so its decision fails closed. The writer takes a job only
     /// once it holds the connection, right before the commit; a caller whose job was taken
     /// waits for the commit's outcome however long it takes, as an inline commit does. So an
-    /// error always means the record is not in the log and never will be, and the caller may
-    /// undo what it charged (SR-102). Which records are committed, and in what order, is
+    /// error means the record is not in the log and never will be, and the caller may undo
+    /// what it charged (SR-102), except [`AuditError::OutcomeUnknown`]: the commit's outcome
+    /// is open, or the writer stopped after it took the job. Which records are committed, and in what order, is
     /// decided by the writer alone, so the chain stays linear whatever the callers do.
     fn append(
         &self,
@@ -703,11 +718,21 @@ impl Writer {
         if let Some(gate) = &inner.take_gate {
             gate.wait_taken();
         }
+        // A writer that stopped after it took the job (it panicked) dropped the reply: the job
+        // may have been committed, so the outcome is open (ADR-0037 section 10). One that
+        // stopped before taking it wrote nothing.
+        let gone = |claim: &AtomicU8| {
+            if claim.load(Ordering::Acquire) == TAKEN {
+                AuditError::OutcomeUnknown { found: false }
+            } else {
+                stopped()
+            }
+        };
         match answer.recv_timeout(inner.append_timeout) {
             Ok(result) => result,
             // A writer that panicked drops the reply sender: the append fails, it is not
             // assumed.
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(gone(&claim)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if claim
                     .compare_exchange(WAITING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
@@ -723,7 +748,7 @@ impl Writer {
                 // the record was not written and the caller may roll back what it charged
                 // (SR-102). Only the one batch in hand can wait here: the writer takes no
                 // other while it commits.
-                answer.recv().unwrap_or_else(|_| Err(stopped()))
+                answer.recv().unwrap_or_else(|_| Err(gone(&claim)))
             }
         }
     }
@@ -881,7 +906,10 @@ impl Inner {
             slack,
             |records, slack| match held.borrow_mut().as_mut() {
                 Some(conn) => self.commit(conn, records, sync, slack),
-                None => Err((AuditError::Poisoned, records)),
+                None => Err(chain_engine::CommitFailure::NotCommitted(
+                    AuditError::Poisoned,
+                    records,
+                )),
             },
             || {
                 // One deadline for the whole batch. A record tried again after each wait
@@ -944,11 +972,16 @@ impl Inner {
         sync: bool,
         slack: bool,
     ) -> chain_engine::Committed {
+        // A transaction a failed commit left open, whose rollback did not end it then: its
+        // batch was answered already and never committed. End it now, or write nothing.
+        if let Err(e) = self.end_open_transaction(conn) {
+            return Err(chain_engine::CommitFailure::NotCommitted(e, records));
+        }
         let Some(level) = self.relaxed_sync.filter(|_| sync) else {
             return self.commit_tx(conn, records, slack);
         };
         if let Err(e) = conn.pragma_update(None, "synchronous", SYNC_FULL) {
-            return Err((e.into(), records));
+            return Err(chain_engine::CommitFailure::NotCommitted(e.into(), records));
         }
         let out = self.commit_tx(conn, records, slack);
         restore_sync(conn, level);
@@ -961,20 +994,40 @@ impl Inner {
     ///
     /// After the commit, with the gate released: the WAL checkpointer is told about the
     /// commit, and when the commit owes a checkpoint the signer is woken (it does not wait).
+    ///
+    /// Which failures leave nothing written and which leave the outcome open (ADR-0037
+    /// section 10, the table in `docs/design/server.md`): every error before the `COMMIT`
+    /// (the `BEGIN`, a read, an insert or a constraint, the latch check) rolls the
+    /// transaction back and is [`CommitFailure::NotCommitted`](chain_engine::CommitFailure).
+    /// Any error of the `COMMIT` itself (an I/O error, a full disk, `SQLITE_BUSY`) leaves the
+    /// outcome open: whether SQLite left the transaction open is read at once
+    /// ([`send_commit`](Self::send_commit)), the first record id is looked up on this
+    /// connection ([`lookup_first`](Self::lookup_first)), and the answer is settled by
+    /// [`chain_engine::settle_commit`]: absent only when the transaction was left open and
+    /// rolled back. A batch found committed is handed over to the signer like any other
+    /// commit, when the row found is its own.
     fn commit_tx(
         &self,
         conn: &mut Connection,
         records: Vec<DecisionRecord>,
         slack: bool,
     ) -> chain_engine::Committed {
+        use chain_engine::{CommitFailure, Outcome};
+        // How the transaction ended, before the gate is let go.
+        enum Ended {
+            Committed(chain_engine::Appended),
+            Failed(CommitFailure),
+            // The commit's error, and whether SQLite left the transaction open.
+            Sent(AuditError, bool, chain_engine::Appended),
+        }
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             Ok(tx) => tx,
-            Err(e) => return Err((e.into(), records)),
+            Err(e) => return Err(CommitFailure::NotCommitted(e.into(), records)),
         };
         let every = self.checkpointing.as_ref().map(|c| c.every);
-        let written = match chain_engine::append_in(
+        let ended = match chain_engine::append_in(
             &mut SqliteTx {
                 conn: &tx,
                 log: None,
@@ -986,43 +1039,91 @@ impl Inner {
             Ok(appended) if appended.entries.is_empty() => {
                 // Nothing written: nothing to commit.
                 drop(tx);
-                Ok(appended)
+                Ended::Committed(appended)
             }
             Ok(appended) => match self.check_commit(&tx, &appended) {
                 // A row this process committed was changed: latched, and this batch is not
                 // written (it rolls back).
                 Err(e) => {
                     drop(tx);
-                    let mut back: Vec<DecisionRecord> =
-                        appended.entries.into_iter().map(|e| e.record).collect();
-                    back.extend(appended.rest);
-                    Err((e, back))
+                    Ended::Failed(CommitFailure::NotCommitted(e, records_of(appended)))
                 }
                 Ok(()) => {
                     #[cfg(test)]
                     self.probe_commit(&tx, format!("commit {}", appended.head));
-                    match tx.commit() {
-                        Ok(()) => Ok(appended),
-                        Err(e) => {
-                            let mut back: Vec<DecisionRecord> =
-                                appended.entries.into_iter().map(|e| e.record).collect();
-                            back.extend(appended.rest);
-                            Err((e.into(), back))
-                        }
+                    match self.send_commit(tx) {
+                        Ok(()) => Ended::Committed(appended),
+                        Err((e, left_open)) => Ended::Sent(e, left_open, appended),
                     }
                 }
             },
             Err(failure) => {
                 drop(tx);
-                Err(failure)
+                Ended::Failed(failure.into())
+            }
+        };
+        // A commit that failed with its outcome open: look its first record up, on this
+        // connection, before anything else writes.
+        let uncertain = match ended {
+            Ended::Committed(appended) => Ok(appended),
+            Ended::Failed(f) => {
+                drop(gate);
+                return Err(f);
+            }
+            Ended::Sent(error, left_open, appended) => {
+                let found = appended
+                    .entries
+                    .first()
+                    .map_or(Ok(None), |first| self.lookup_first(conn, first));
+                let outcome = chain_engine::settle_commit(&appended.entries, left_open, found);
+                Err((error, left_open, outcome, appended))
             }
         };
         // Before the backstop and the signer: neither may run under the gate.
         drop(gate);
-        let appended = written?;
-        if appended.entries.is_empty() {
-            return Ok((appended.entries, appended.rest));
+        let appended = match uncertain {
+            Ok(appended) => appended,
+            Err((error, left_open, outcome, appended)) => {
+                let (first, head) = (appended.entries.first().map_or(0, |e| e.seq), appended.head);
+                let record_id = appended
+                    .entries
+                    .first()
+                    .map(|e| e.record.id.to_string())
+                    .unwrap_or_default();
+                tracing::error!(
+                    first,
+                    head,
+                    record_id,
+                    left_open,
+                    error = %error,
+                    outcome = ?outcome,
+                    "attenuo-audit: an audit commit failed with its outcome open; its batch's \
+                     callers are denied and keep what they charged unless the batch is \
+                     confirmed absent"
+                );
+                if outcome == (Outcome::Committed { ours: true }) {
+                    // Committed after all: hand its rows over as any commit does, so that a
+                    // change to them is still caught and the next commit chains as usual.
+                    self.after_commit(conn, &appended);
+                }
+                return Err(CommitFailure::Uncertain(chain_engine::Uncertain {
+                    outcome,
+                    error,
+                    written: appended.entries.len(),
+                    rest: appended.rest.len(),
+                }));
+            }
+        };
+        if !appended.entries.is_empty() {
+            self.after_commit(conn, &appended);
         }
+        Ok((appended.entries, appended.rest))
+    }
+
+    /// What follows every commit that wrote entries, with the gate released: the unsigned
+    /// tail, the hand-off to the signer, the WAL checkpointer's counters and kicks, and the
+    /// signer's wake when a checkpoint is owed.
+    fn after_commit(&self, conn: &mut Connection, appended: &chain_engine::Appended) {
         let seq = appended.head;
         let entries = &appended.entries;
         let n = entries.len() as u64;
@@ -1062,11 +1163,98 @@ impl Inner {
             #[cfg(test)]
             if self.inline_signer {
                 let _ = self.sign_pass(super::signer::Conn::Held(conn), None);
-                return Ok((appended.entries, appended.rest));
+                return;
             }
             self.signer.wake_first();
         }
-        Ok((appended.entries, appended.rest))
+    }
+
+    /// The `COMMIT` of an append's transaction. On an error, also whether SQLite left the
+    /// transaction open, read before anything else runs on the connection. SQLite leaves it
+    /// open on `SQLITE_BUSY` (and a deferred constraint): nothing was written, and the
+    /// lookup's `ROLLBACK` can make sure of it. On other errors (I/O errors, a full disk, out
+    /// of memory, corruption) it rolls the transaction back itself, which says nothing about
+    /// the disk: in WAL mode the frames, the commit frame among them, are written before the
+    /// sync that failed, and the next WAL recovery may replay them.
+    ///
+    /// `Transaction::commit` would hide this: its drop rolls back whatever is still open. So
+    /// the drop is told to do nothing and the `COMMIT` is sent as a statement.
+    ///
+    /// Tests can make it fail ([`SqliteAudit::fail_next_commit`]).
+    fn send_commit(&self, mut tx: Transaction<'_>) -> Result<(), (AuditError, bool)> {
+        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+        #[cfg(any(test, feature = "testing"))]
+        let result = match self.take_commit_fault() {
+            Some(fault) => fault.apply(self, &tx),
+            None => tx.execute_batch("COMMIT").map_err(AuditError::from),
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let result = tx.execute_batch("COMMIT").map_err(AuditError::from);
+        let left_open = !tx.is_autocommit();
+        drop(tx);
+        result.map_err(|e| (e, left_open))
+    }
+
+    /// Tests: the fault the next `COMMIT` is to have, once.
+    #[cfg(any(test, feature = "testing"))]
+    fn take_commit_fault(&self) -> Option<CommitFault> {
+        self.commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// After a `COMMIT` that failed: `(seq, entry_hash)` of the row that holds the record id
+    /// of `first`, `None` when no row does, or an error when the store cannot answer. On this
+    /// connection, which the store holds: a transaction the failed `COMMIT` left open (SQLite
+    /// keeps it open on `SQLITE_BUSY`) is rolled back first, or the lookup would read its own
+    /// uncommitted rows; when it cannot be, there is no answer.
+    fn lookup_first(
+        &self,
+        conn: &Connection,
+        first: &AuditEntry,
+    ) -> Result<Option<(u64, String)>, AuditError> {
+        self.end_open_transaction(conn)?;
+        #[cfg(any(test, feature = "testing"))]
+        if self.lookup_fails.swap(false, Ordering::AcqRel) {
+            return Err(AuditError::Storage(
+                "the lookup after the failed commit failed (a test asked)".into(),
+            ));
+        }
+        let sql = format!(
+            "SELECT seq, entry_hash FROM audit WHERE {RECORD_ID_EXPR} = ?1 ORDER BY seq LIMIT 1"
+        );
+        let row = conn
+            .prepare_cached(&sql)?
+            .query_row([first.record.id.to_string()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        Ok(row.map(|(seq, hash)| (u64::try_from(seq).unwrap_or(0), hash)))
+    }
+
+    /// Roll back a transaction left open on the writer's connection (a `COMMIT` that failed
+    /// with `SQLITE_BUSY` leaves it open), and fail when it is still open afterwards: nothing
+    /// may run inside it, a lookup would read its uncommitted rows and a new batch would
+    /// commit them. Nothing to do on a connection in autocommit mode.
+    fn end_open_transaction(&self, conn: &Connection) -> Result<(), AuditError> {
+        if conn.is_autocommit() {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        let stays_open = self.rollback_stays_open.swap(false, Ordering::AcqRel);
+        #[cfg(not(any(test, feature = "testing")))]
+        let stays_open = false;
+        if !stays_open {
+            conn.execute_batch("ROLLBACK")?;
+        }
+        if conn.is_autocommit() {
+            Ok(())
+        } else {
+            Err(AuditError::Storage(
+                "the audit connection holds a transaction that cannot be rolled back".into(),
+            ))
+        }
     }
 
     /// The writer's backstop (see [`WAL_WRITER_BACKSTOP_FRAMES`]): the WAL has outgrown
@@ -1116,6 +1304,77 @@ impl Inner {
             log.lock()
                 .unwrap()
                 .push(format!("{what} synchronous={level}"));
+        }
+    }
+}
+
+/// Every record of `appended` back, in order: its entries' records, then the rest.
+fn records_of(appended: chain_engine::Appended) -> Vec<DecisionRecord> {
+    let mut back: Vec<DecisionRecord> = appended.entries.into_iter().map(|e| e.record).collect();
+    back.extend(appended.rest);
+    back
+}
+
+/// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitFault {
+    /// The transaction commits, then the `COMMIT` answers an I/O error: the batch is in the
+    /// log.
+    ErrorAfterCommit,
+    /// SQLite rolls the transaction back itself and the `COMMIT` answers an I/O error, as when
+    /// the WAL sync fails after the frames were written. The lookup finds nothing, yet the
+    /// batch may come back at the next WAL recovery: its outcome stays unknown.
+    AutoRolledBack,
+    /// The `COMMIT` answers `SQLITE_BUSY` and leaves the transaction open with its rows, as
+    /// SQLite does: nothing is committed.
+    BusyLeftOpen,
+    /// As [`BusyLeftOpen`](Self::BusyLeftOpen), and the lookup's `ROLLBACK` then leaves the
+    /// transaction open too.
+    BusyRollbackStaysOpen,
+    /// The transaction commits, then the thread that committed it panics (a writer thread
+    /// that stops after it took the batch).
+    PanicAfterCommit,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl CommitFault {
+    fn apply(self, inner: &Inner, tx: &Connection) -> Result<(), AuditError> {
+        let failed = |code: std::os::raw::c_int, what: &str| -> AuditError {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(what.into()))
+                .into()
+        };
+        let busy = || {
+            Err(failed(
+                rusqlite::ffi::SQLITE_BUSY,
+                "database is locked at COMMIT (a test asked)",
+            ))
+        };
+        match self {
+            CommitFault::ErrorAfterCommit => {
+                tx.execute_batch("COMMIT")?;
+                Err(failed(
+                    rusqlite::ffi::SQLITE_IOERR_FSYNC,
+                    "disk I/O error at COMMIT (a test asked)",
+                ))
+            }
+            CommitFault::AutoRolledBack => {
+                tx.execute_batch("ROLLBACK")?;
+                Err(failed(
+                    rusqlite::ffi::SQLITE_IOERR_FSYNC,
+                    "disk I/O error at COMMIT (a test asked)",
+                ))
+            }
+            CommitFault::BusyLeftOpen => busy(),
+            CommitFault::BusyRollbackStaysOpen => {
+                inner.rollback_stays_open.store(true, Ordering::Release);
+                busy()
+            }
+            CommitFault::PanicAfterCommit => {
+                tx.execute_batch("COMMIT")?;
+                panic!("the thread that committed the batch stops (a test asked)");
+            }
         }
     }
 }
@@ -1288,6 +1547,12 @@ impl SqliteAudit {
                 prune_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 prune_signed_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                commit_fault: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                lookup_fails: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(any(test, feature = "testing"))]
+                rollback_stays_open: std::sync::atomic::AtomicBool::new(false),
             }),
             writer: OnceLock::new(),
             signer: OnceLock::new(),
@@ -2336,6 +2601,26 @@ impl SqliteAudit {
         if let Some(f) = hook {
             f();
         }
+    }
+
+    /// Tests: make the next append's `COMMIT` fail as `fault` says, and, when
+    /// `lookup_answers` is false, make the lookup of its first record id that follows give no
+    /// answer (ADR-0037 section 10). Once each.
+    #[doc(hidden)]
+    pub fn fail_next_commit(&self, fault: CommitFault, lookup_answers: bool) {
+        *self.inner.commit_fault.lock().unwrap() = Some(fault);
+        self.inner
+            .lookup_fails
+            .store(!lookup_answers, Ordering::Release);
+    }
+
+    /// Tests: the next rollback of a transaction left open on the writer's connection leaves
+    /// it open.
+    #[doc(hidden)]
+    pub fn keep_next_rollback_open(&self) {
+        self.inner
+            .rollback_stays_open
+            .store(true, Ordering::Release);
     }
 
     /// Tests and measurements: the pauses the WAL checkpointers have imposed so far.
