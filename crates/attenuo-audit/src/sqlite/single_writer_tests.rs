@@ -30,6 +30,9 @@ fn theirs(path: &Path) -> SqliteAudit {
     SqliteAudit::open(path).unwrap()
 }
 
+/// Read through `log`'s own connection. On the latched store's own handle this checks the
+/// head too, so the tests read through the other writer's handle until the step under test
+/// has run.
 fn rows(log: &SqliteAudit) -> i64 {
     log.with_connection(|c| Ok(c.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))?))
         .unwrap()
@@ -69,11 +72,11 @@ fn a_foreign_append_latches_the_next_append_with_nothing_written() {
     assert_eq!(a.append_stats().single_writer_latched, None);
     let b = theirs(&path);
     assert_eq!(b.append(record(2)).unwrap().seq, 3);
-    let before = links(&a);
+    let before = links(&b);
 
     let r = a.append(record(3));
     assert!(is_latched(&r, 2, 3), "{r:?}");
-    assert_eq!(links(&a), before, "nothing written, nothing changed");
+    assert_eq!(links(&b), before, "nothing written, nothing changed");
     // Held for every later append: one alone, and a batch (not retried record by record).
     assert!(is_latched(&a.append(record(4)), 2, 3));
     assert!(is_latched(&a.append_synced(record(5)), 2, 3));
@@ -152,7 +155,7 @@ fn its_own_unknown_outcome_batch_does_not_latch() {
             .all(|r| matches!(r, Err(AuditError::OutcomeUnknown { found: false }))),
         "{out:?}"
     );
-    assert_eq!(rows(&a), 3);
+    assert_eq!(rows(&theirs(&path)), 3);
     assert_eq!(a.append(record(3)).unwrap().seq, 4);
     assert_eq!(a.append_stats().single_writer_latched, None);
     // Rolled back by SQLite, so absent, though unknown: the head stays, and that is fine too.
@@ -225,11 +228,12 @@ fn a_prune_finds_a_foreign_append() {
     let out = a.prune_through(4, None, &limits(), prune_record).unwrap();
     let head = out.anchor.anchor.prune_seq;
     assert_eq!(a.append(record(5)).unwrap().seq, head + 1);
-    theirs(&path).append(record(6)).unwrap();
-    let before = links(&a);
+    let b = theirs(&path);
+    b.append(record(6)).unwrap();
+    let before = links(&b);
     let r = a.prune_through(4, None, &limits(), prune_record);
     assert!(is_latched(&r, head + 1, head + 2), "{r:?}");
-    assert_eq!(links(&a), before);
+    assert_eq!(links(&b), before);
 }
 
 /// The store's own connection is the store's own: a row written through it is not another
