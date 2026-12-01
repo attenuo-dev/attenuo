@@ -1083,6 +1083,17 @@ mod tests {
             }
         }
         assert!(rust >= 30, "found {rust} Rust files in {}", root.display());
+        // Every directory of the source is looked at, not only this one's.
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            if dir.is_dir() {
+                assert!(
+                    all.iter().any(|f| f.starts_with(&dir)),
+                    "{} was not scanned",
+                    dir.display()
+                );
+            }
+        }
         for (a, used) in ALLOWED.iter().zip(used) {
             assert!(used, "no longer in the source, take it out of ALLOWED: {a}");
         }
