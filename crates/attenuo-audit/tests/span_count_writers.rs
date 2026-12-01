@@ -113,6 +113,79 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         Kind::Other,
         "migration 10's description",
     ),
+    // The Postgres store (the `postgres` feature).
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1",
+        Kind::Writer,
+        "Postgres add_spans: the evicted results and the result written again",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "INSERT INTO run_spans (chain_id, hash, seq)",
+        Kind::Writer,
+        "Postgres add_spans: the new rows",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "DELETE FROM run_spans WHERE chain_id = ANY($1)",
+        Kind::Writer,
+        "Postgres revoke_subtree",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "DELETE FROM run_spans WHERE chain_id = $1",
+        Kind::Writer,
+        "Postgres registry prune's delete",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "SELECT seq, count(*) FROM run_spans WHERE chain_id = $1",
+        Kind::Other,
+        "Postgres add_spans: the oldest results",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "SELECT count(*) FROM run_spans WHERE chain_id = $1",
+        Kind::Other,
+        "Postgres add_spans: the recount",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "SELECT seq FROM run_spans WHERE chain_id = $1 AND hash = p.h",
+        Kind::Other,
+        "Postgres find_spans",
+    ),
+    (
+        "attenuo-audit/src/postgres/leases.rs",
+        "(SELECT chain_id, count(*) AS n FROM run_spans GROUP BY chain_id)",
+        Kind::Other,
+        "Postgres span_count_mismatches",
+    ),
+    (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "CREATE TABLE run_spans (",
+        Kind::Other,
+        "Postgres migration 1",
+    ),
+    (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "CREATE TRIGGER run_spans_no_update BEFORE UPDATE ON run_spans",
+        Kind::Other,
+        "Postgres migration 10's trigger",
+    ),
+    (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "`run_span_counts`: how many span-index rows each run holds",
+        Kind::Other,
+        "Postgres migration 10's description",
+    ),
+    (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "run_spans",
+        Kind::Other,
+        "the tables granted to the runtime role (RUNTIME_TABLES)",
+    ),
 ];
 
 // ---------------------------------------------------------------------------------------
@@ -462,8 +535,8 @@ fn every_sql_that_names_run_spans_is_known() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     let writers = KNOWN.iter().filter(|e| e.2 == Kind::Writer).count();
     assert_eq!(
-        writers, 4,
-        "add_spans (two statements), revoke_subtree and the prune"
+        writers, 8,
+        "add_spans (two statements), revoke_subtree and the prune, on SQLite and on Postgres"
     );
 }
 
