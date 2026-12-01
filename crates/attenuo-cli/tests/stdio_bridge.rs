@@ -519,6 +519,27 @@ async fn stopping_the_bridge_stops_what_the_child_started_sr135() {
     }
 }
 
+/// A stop signal that reaches the bridge right after it started the child is a stop, not a
+/// death by signal: the handlers are installed before the child is started. The child
+/// signals its parent as its first act, so the signal arrives while the bridge is still
+/// between starting the child and waiting for it. The bridge must exit with 0, whenever the
+/// signal lands (the group is stopped: see the SR-135 test).
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_right_after_the_child_started_is_a_clean_stop() {
+    for round in 0..20 {
+        let status = attenuo()
+            .args(["stdio-bridge", "--listen", "127.0.0.1:0", "--"])
+            .args(["sh", "-c", "kill -TERM $PPID; cat >/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "round {round}: {status:?}");
+    }
+}
+
 /// SR-134: the child gets no `ATTENUO_*` variable of the bridge's environment, the server's
 /// secrets and `ATTENUO__*` overrides included; other variables pass.
 #[cfg(unix)]
