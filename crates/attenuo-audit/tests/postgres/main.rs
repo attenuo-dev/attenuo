@@ -5,7 +5,9 @@
 //! deterministic interleaving (`locks.rs`); and the connection rules: no TLS only to a socket
 //! or loopback address and only with SCRAM, the session timeouts, the pool's handling of
 //! broken connections (`connection.rs`); and the audit log: its triggers, the runtime role,
-//! outcome-unknown commits, pending records and the races of the chain (`audit.rs`).
+//! outcome-unknown commits, pending records and the races of the chain (`audit.rs`); and the
+//! leader fence: the lease, takeovers, and every write and fenced read refused on a node that
+//! does not lead (`cluster.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless

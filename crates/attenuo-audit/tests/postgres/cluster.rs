@@ -556,6 +556,17 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
         "P0001",
         by_one,
     );
+    // The lease taken twice in one transaction (the first taker lets it go at once): the
+    // epoch still moves by one only.
+    refused(
+        runtime(
+            "UPDATE cluster_lease SET node_id = 'evil', epoch = 2, lease_until = '-infinity'; \
+             UPDATE cluster_lease SET node_id = 'evil2', epoch = 3, lease_until = now(); \
+             UPDATE cluster_epoch SET epoch = 3, node_id = 'evil2'",
+        ),
+        "P0001",
+        takeover_only,
+    );
     // The lease taken without the epoch, or the epoch raised to another node: not at commit.
     let agree = "name another node or epoch at commit";
     refused(
