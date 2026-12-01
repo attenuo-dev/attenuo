@@ -17,7 +17,10 @@
 //! **Isolation.** `READ COMMITTED` everywhere. Every read-then-write takes an explicit lock
 //! first, in one order: the subject lock (an issue of a run's root and a revocation by user),
 //! then the advisory locks of the lease ids a register writes (its own and its parent's), then
-//! the root lease rows of the runs touched (in id order), then the rows they cover. A
+//! the root lease rows of the runs touched (in id order), then the rows they cover. The order
+//! does not rule out every cycle: a row can be locked as an old root by one statement and as a
+//! covered row by another, and a prune's delete can meet a lock statement. Postgres's
+//! deadlock detection ends such a cycle, and the retry below runs the aborted method again. A
 //! method whose transaction fails with a deadlock (`40P01`) or a serialization failure
 //! (`40001`) raised by one of its statements is run again from the start, at most
 //! [`MAX_RETRIES`] times, after a short random wait; a failure of the `COMMIT` itself is never
@@ -62,7 +65,7 @@ use crate::error::AuditError;
 use crate::spans::SpanKey;
 use crate::window::UserKey;
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
-pub use plain::NOT_SCRAM;
+pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
 
@@ -228,16 +231,22 @@ impl std::fmt::Debug for PostgresConfig {
     }
 }
 
-/// Refuse a file holding a secret (a password file, a client key) that others may read: on
-/// Unix, any permission for others, write or execute for the group, or read for the group
-/// unless root owns the file (libpq's rule for key files).
-pub(crate) fn private_file(path: &std::path::Path, what: &str) -> Result<(), AuditError> {
+/// The contents of a file holding a secret (a password file, a client key), refused when
+/// others may read it: on Unix, any permission for others, write or execute for the group, or
+/// read for the group unless root owns the file (libpq's rule for key files).
+///
+/// The file is opened once; the permissions checked are those of the open handle, and the
+/// contents are read from that same handle, so a file swapped in between cannot be read.
+pub(crate) fn read_private(path: &std::path::Path, what: &str) -> Result<Vec<u8>, AuditError> {
+    use std::io::Read;
+    let fail = |e: std::io::Error| {
+        AuditError::Storage(format!("Postgres {what} {}: {}", path.display(), e.kind()))
+    };
+    let mut file = std::fs::File::open(path).map_err(fail)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = std::fs::metadata(path).map_err(|e| {
-            AuditError::Storage(format!("Postgres {what} {}: {}", path.display(), e.kind()))
-        })?;
+        let meta = file.metadata().map_err(fail)?;
         let mode = meta.permissions().mode();
         let group_read_ok = meta.uid() == 0;
         if mode & 0o037 != 0 || (mode & 0o040 != 0 && !group_read_ok) {
@@ -249,9 +258,21 @@ pub(crate) fn private_file(path: &std::path::Path, what: &str) -> Result<(), Aud
             )));
         }
     }
-    #[cfg(not(unix))]
-    let _ = (path, what);
-    Ok(())
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(fail)?;
+    Ok(bytes)
+}
+
+/// How many times the pooler check sets a fresh marker.
+const PROBE_ROUNDS: usize = 3;
+
+/// How many times the pooler check reads its marker back in each round.
+const PROBE_READS: usize = 3;
+
+/// Whether every read of the pooler check (`seen`) found its marker `nonce`: the
+/// connection's statements stayed on one backend.
+fn backend_kept(nonce: &str, seen: &[Option<String>]) -> bool {
+    !seen.is_empty() && seen.iter().all(|s| s.as_deref() == Some(nonce))
 }
 
 /// Whether `schema` is a name this crate accepts: lower-case ASCII letters, digits and `_`,
@@ -340,9 +361,6 @@ impl Connector {
         let route = match &config.tls {
             TlsSetting::VerifyFull { ca_file, client } => {
                 pg.ssl_mode(tokio_postgres::config::SslMode::Require);
-                if let Some((_, key)) = client {
-                    private_file(key, "client key")?;
-                }
                 let client = client.as_ref().map(|(c, k)| (c.as_path(), k.as_path()));
                 Route::Tls(tls::MakeRustls::new(tls::client_config(ca_file, client)?))
             }
@@ -399,12 +417,11 @@ impl Connector {
         match &self.config.password {
             PasswordSource::None => Ok(None),
             PasswordSource::File(path) => {
-                private_file(path, "password file")?;
-                let mut text = std::fs::read_to_string(path).map_err(|e| {
+                let bytes = read_private(path, "password file")?;
+                let mut text = String::from_utf8(bytes).map_err(|_| {
                     AuditError::Storage(format!(
-                        "Postgres password file {}: {}",
-                        path.display(),
-                        e.kind()
+                        "Postgres password file {}: not UTF-8",
+                        path.display()
                     ))
                 })?;
                 if text.ends_with('\n') {
@@ -950,45 +967,67 @@ impl PostgresLeaseStore {
     /// Refuse a connection whose statements may reach different backends (a pooler in
     /// transaction mode). A marker is set in the session of a pooled connection, a
     /// transaction is held open on a second connection, and the marker is read back on the
-    /// first: through such a pooler, that read goes to a backend that is not the one the
-    /// second connection holds, and the marker is missing there (or, with one backend only,
-    /// the read waits and misses its deadline). A direct connection or a pooler in session
-    /// mode keeps its backend and finds it. This is checked against a direct connection only:
-    /// no pooler runs in the tests.
+    /// first, [`PROBE_READS`] times: through such a pooler, a read may go to a backend that is
+    /// not the one the marker was set on, and the marker is missing there (or, with one
+    /// backend only, the read waits and misses its deadline). A direct connection or a pooler
+    /// in session mode keeps its backend and finds it every time. The probe runs
+    /// [`PROBE_ROUNDS`] times with a fresh marker, so that a pooler that hands out backends in
+    /// turn is more likely caught.
+    ///
+    /// This is best-effort: a pooler that happens to send every read of the probe to the
+    /// backend that holds the marker passes. It is tested against a direct connection only
+    /// (no pooler runs in the tests); the session settings compared by `check_session` are a
+    /// second net, since a transaction-mode pooler drops startup options.
     fn check_backend_kept(&self) -> Result<(), AuditError> {
         use ring::rand::SecureRandom;
-        let mut nonce = [0u8; 16];
-        ring::rand::SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| AuditError::Storage("could not generate a probe".into()))?;
-        let nonce = hex::encode(nonce);
+        let random = ring::rand::SystemRandom::new();
         let deadline = Deadline::after(self.io_timeout());
         let mut first = self.pool.get()?;
-        first.query(
-            "SELECT set_config('attenuo.probe', $1, false)",
-            &[&nonce],
-            deadline,
-        )?;
         // Outside the pool, so that a pool of one connection can run the check.
         let mut second = self.pool.manager().connect()?;
-        second.batch("BEGIN; SELECT 1", deadline)?;
-        let seen = first.query(
-            "SELECT current_setting('attenuo.probe', true)",
-            &[],
-            deadline,
-        );
-        let _ = second.batch("ROLLBACK", deadline);
-        let seen: Option<String> = match seen?.first() {
-            Some(r) => get(r, 0)?,
-            None => None,
-        };
-        if seen.as_deref() != Some(nonce.as_str()) {
-            first.poison();
-            return Err(AuditError::Storage(
-                "Postgres: two statements on one connection reached two backends; a pooler \
-                 in transaction mode is refused, use direct connections or session mode"
-                    .into(),
-            ));
+        for _ in 0..PROBE_ROUNDS {
+            let mut nonce = [0u8; 16];
+            random
+                .fill(&mut nonce)
+                .map_err(|_| AuditError::Storage("could not generate a probe".into()))?;
+            let nonce = hex::encode(nonce);
+            first.query(
+                "SELECT set_config('attenuo.probe', $1, false)",
+                &[&nonce],
+                deadline,
+            )?;
+            second.batch("BEGIN; SELECT 1", deadline)?;
+            let mut seen = Vec::with_capacity(PROBE_READS);
+            let mut failed = None;
+            for _ in 0..PROBE_READS {
+                match first.query(
+                    "SELECT current_setting('attenuo.probe', true)",
+                    &[],
+                    deadline,
+                ) {
+                    Ok(rows) => seen.push(match rows.first() {
+                        Some(r) => get(r, 0)?,
+                        None => None,
+                    }),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let _ = second.batch("ROLLBACK", deadline);
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if !backend_kept(&nonce, &seen) {
+                first.poison();
+                return Err(AuditError::Storage(
+                    "Postgres: two statements on one connection reached two backends; a \
+                     pooler in transaction mode is refused, use direct connections or session \
+                     mode"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1419,7 +1458,7 @@ mod tests {
             (0o610, false),
         ] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-            let out = private_file(&file, "password file");
+            let out = read_private(&file, "password file");
             assert_eq!(out.is_ok(), ok, "{mode:o}");
         }
         // Through the config: the password is not read from a file others may read.
@@ -1437,6 +1476,25 @@ mod tests {
         };
         let e = Connector::new(&config).err().unwrap();
         assert!(e.to_string().contains("client key"), "{e}");
+    }
+
+    /// The pooler check passes only when every read found the marker it set.
+    #[test]
+    fn the_pooler_check_needs_every_read_to_find_its_marker() {
+        let n = "abc";
+        let hit = || Some(n.to_owned());
+        assert!(backend_kept(n, &[hit(), hit(), hit()]));
+        assert!(!backend_kept(n, &[]), "no read");
+        assert!(
+            !backend_kept(n, &[hit(), None, hit()]),
+            "a backend without it"
+        );
+        assert!(
+            !backend_kept(n, &[hit(), hit(), Some("abd".into())]),
+            "another marker"
+        );
+        assert!(!backend_kept(n, &[Some(String::new())]), "an empty setting");
+        const { assert!(PROBE_ROUNDS > 1 && PROBE_READS > 1) };
     }
 
     /// The role script names its schema once, and [`roles_sql`] puts another name there.

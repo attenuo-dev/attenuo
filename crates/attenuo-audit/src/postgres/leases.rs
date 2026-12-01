@@ -22,6 +22,10 @@
 //!   on its parent's (after the subject lock, before any row lock), so a register of that
 //!   parent waits for it, and then finds its row among the rows it locks above.
 //!
+//! Lease ids are assumed to form no cycle (a lease is never registered under one of its own
+//! descendants): the server mints a fresh id for every lease, so the walk up a tree is not
+//! guarded against one.
+//!
 //! **The subject lock.** A revocation by user reads the leases of a subject. A lease whose
 //! issue is committing meanwhile is not in that read's snapshot, and nothing it would wait for
 //! covers it when it has no known ancestor (a run's root). So both take a transaction advisory

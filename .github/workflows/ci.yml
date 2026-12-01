@@ -193,6 +193,9 @@ jobs:
       PGPASSWORD: attenuo-ci
       # The service is made for this job only, so the role script test may change its roles.
       ATTENUO_TEST_POSTGRES_THROWAWAY: "1"
+      # ATTENUO_TEST_POSTGRES_SOCKET_URL is not set: the service runs in its own container and
+      # only its TCP port is mapped, so its Unix socket cannot be reached from this job, and
+      # `a_store_opens_over_a_unix_socket` skips (run it locally against a server's socket).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

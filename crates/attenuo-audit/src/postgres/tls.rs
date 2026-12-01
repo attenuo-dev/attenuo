@@ -50,6 +50,10 @@ pub(crate) fn client_config(
     ca_file: &Path,
     client: Option<(&Path, &Path)>,
 ) -> Result<Arc<rustls::ClientConfig>, AuditError> {
+    // The key first: read once, from a handle whose permissions were checked.
+    let key_pem = client
+        .map(|(_, key)| super::read_private(key, "client key"))
+        .transpose()?;
     let mut roots = rustls::RootCertStore::empty();
     for cert in certificates(ca_file, "CA file")? {
         roots.add(cert).map_err(|e| {
@@ -64,11 +68,10 @@ pub(crate) fn client_config(
         .with_safe_default_protocol_versions()
         .map_err(|e| AuditError::Storage(format!("Postgres TLS: {e}")))?
         .with_root_certificates(roots);
-    let config = match client {
-        None => builder.with_no_client_auth(),
-        Some((cert, key)) => {
+    let config = match (client, key_pem) {
+        (Some((cert, key)), Some(pem)) => {
             let chain = certificates(cert, "client certificate")?;
-            let key = PrivateKeyDer::from_pem_file(key).map_err(|_| {
+            let key = PrivateKeyDer::from_pem_slice(&pem).map_err(|_| {
                 AuditError::Storage(format!(
                     "Postgres TLS: cannot read a private key from {}",
                     key.display()
@@ -78,6 +81,7 @@ pub(crate) fn client_config(
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| AuditError::Storage(format!("Postgres TLS: client key: {e}")))?
         }
+        _ => builder.with_no_client_auth(),
     };
     Ok(Arc::new(config))
 }
@@ -180,5 +184,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    /// A host name a certificate cannot be checked against fails the TLS connection before
+    /// anything is sent: no handshake with some other name.
+    #[test]
+    fn a_name_that_does_not_parse_fails_the_connection() {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for name in ["", "not a host name", "bad_name!"] {
+            let mut make = MakeRustls::new(Arc::new(config.clone()));
+            let connect =
+                MakeTlsConnect::<tokio::io::DuplexStream>::make_tls_connect(&mut make, name)
+                    .expect("making the connector never fails");
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            rt.block_on(async {
+                let out = tokio::time::timeout(Duration::from_secs(5), connect.connect(ours))
+                    .await
+                    .unwrap_or_else(|_| panic!("{name:?}: a handshake was started"));
+                let Err(e) = out else {
+                    panic!("{name:?}: connected")
+                };
+                assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{name:?}: {e}");
+                assert!(e.to_string().contains("is not a host name"), "{e}");
+                let mut sent = Vec::new();
+                theirs.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{name:?}: sent {} bytes", sent.len());
+            });
+        }
     }
 }

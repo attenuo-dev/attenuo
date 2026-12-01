@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::postgres::{DeadlineMissed, NOT_SCRAM};
+use attenuo_audit::postgres::{DeadlineMissed, MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use attenuo_audit::{
     AuditError, LeaseRegistry, PasswordSource, PostgresConfig, PostgresLeaseStore,
 };
@@ -209,6 +209,76 @@ fn a_scram_request_is_answered() {
     let sent = server.join().unwrap();
     assert_eq!(sent.first(), Some(&b'p'), "{sent:?}");
     assert!(sent.windows(13).any(|w| w == b"SCRAM-SHA-256"), "{sent:?}");
+}
+
+/// A fake SCRAM server on `127.0.0.1`: it asks for SCRAM, answers the client's first message
+/// with a challenge of `iterations`, and returns what the client sent after that challenge.
+fn scram_fake(iterations: u32) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let Some(mut sock) = accept(|| listener.accept().map(|(s, _)| s)) else {
+            return b"no client came".to_vec();
+        };
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        read_startup(&mut sock);
+        sock.write_all(&auth_request(10, b"SCRAM-SHA-256\0\0"))
+            .unwrap();
+        // The client's first message: `p`, a length, the mechanism, then `n,,n=,r=<nonce>`.
+        let mut head = [0u8; 5];
+        sock.read_exact(&mut head).unwrap();
+        assert_eq!(head[0], b'p');
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        sock.read_exact(&mut body).unwrap();
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let nonce = text.rsplit("r=").next().unwrap().to_owned();
+        let challenge = format!("r={nonce}srv,s=c2FsdHNhbHRzYWx0,i={iterations}");
+        sock.write_all(&auth_request(11, challenge.as_bytes()))
+            .unwrap();
+        sock.flush().unwrap();
+        // The client's next message, if any (the client closes instead when it refuses).
+        let mut head = [0u8; 5];
+        if sock.read_exact(&mut head).is_err() {
+            return Vec::new();
+        }
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut rest = head.to_vec();
+        rest.resize(len + 1, 0);
+        sock.read_exact(&mut rest[5..]).unwrap();
+        let _ = sock.write_all(&error_message(REACHED));
+        rest
+    });
+    (port, handle)
+}
+
+/// A server that asks for SCRAM with a cheap iteration count (1) gets no client proof; one
+/// that asks for 4096, the Postgres default, gets it.
+#[test]
+fn a_cheap_scram_challenge_gets_no_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, server) = scram_fake(1);
+    let config = with_password(
+        format!("host=127.0.0.1 port={port} user=u dbname=d"),
+        dir.path(),
+    );
+    let err = open_err(&config);
+    let sent = server.join().unwrap();
+    assert!(sent.is_empty(), "the client sent {sent:?}");
+    assert!(format!("{err:?}").contains(WEAK_SCRAM), "{err:?}");
+
+    let (port, server) = scram_fake(MIN_SCRAM_ITERATIONS);
+    let config = with_password(
+        format!("host=127.0.0.1 port={port} user=u dbname=d"),
+        dir.path(),
+    );
+    let err = open_err(&config);
+    let sent = server.join().unwrap();
+    assert_eq!(sent.first(), Some(&b'p'), "{sent:?} ({err:?})");
+    assert!(sent.windows(2).any(|w| w == b"p="), "a proof: {sent:?}");
 }
 
 /// A read outside a transaction that waits for a lock is cancelled by the server

@@ -231,16 +231,29 @@ impl<M: Manage> Pool<M> {
     pub(crate) fn get(&self) -> Result<Pooled<'_, M>, AuditError> {
         let start = Instant::now();
         let deadline = start + self.checkout_timeout;
+        // Idle connections that may not be used again. They are dropped once the lock is
+        // released: dropping one waits for its connection task, which must not hold up the
+        // other callers.
+        let mut stale = Vec::new();
         let mut state = self.state.lock()?;
         loop {
             while let Some(conn) = state.idle.pop() {
                 if self.manager.usable(&conn) {
+                    drop(state);
+                    drop(stale);
                     return Ok(Pooled {
                         pool: self,
                         conn: Some(conn),
                     });
                 }
                 state.open -= 1;
+                stale.push(conn);
+            }
+            if !stale.is_empty() {
+                drop(state);
+                stale.clear();
+                state = self.state.lock()?;
+                continue;
             }
             if state.open < self.size {
                 state.open += 1;
@@ -638,5 +651,84 @@ mod tests {
         assert!(out.is_err(), "connect panicked");
         m.panic.store(false, Ordering::SeqCst);
         assert_eq!(pool.get().unwrap().0, 0, "the slot was freed");
+    }
+
+    /// Shared between a test and its connections: whether the next drop waits, and what it saw.
+    #[derive(Default)]
+    struct Gate {
+        armed: std::sync::atomic::AtomicBool,
+        in_drop: std::sync::atomic::AtomicBool,
+        given_back: std::sync::atomic::AtomicBool,
+        seen: std::sync::atomic::AtomicBool,
+    }
+
+    /// A connection whose usability the test sets, and whose drop, when the gate is armed,
+    /// waits (at most 10 s) for another thread to give a connection back to the pool.
+    struct Gated {
+        usable: Arc<std::sync::atomic::AtomicBool>,
+        gate: Arc<Gate>,
+    }
+
+    impl Drop for Gated {
+        fn drop(&mut self) {
+            if self.gate.armed.swap(false, Ordering::SeqCst) {
+                self.gate.in_drop.store(true, Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(10);
+                while !self.gate.given_back.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                let seen = self.gate.given_back.load(Ordering::SeqCst);
+                self.gate.seen.store(seen, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Manage for Arc<Gate> {
+        type Conn = Gated;
+
+        fn connect(&self) -> Result<Gated, AuditError> {
+            Ok(Gated {
+                usable: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                gate: self.clone(),
+            })
+        }
+
+        fn usable(&self, conn: &Gated) -> bool {
+            conn.usable.load(Ordering::SeqCst)
+        }
+    }
+
+    /// An idle connection found unusable is dropped after the pool's lock is released: while
+    /// its drop runs, another thread can still give a connection back.
+    #[test]
+    fn an_unusable_idle_connection_is_dropped_outside_the_lock() {
+        let gate = Arc::new(Gate::default());
+        let pool = Pool::new(gate.clone(), 2, Duration::from_secs(30));
+        let held = pool.get().unwrap();
+        let idle = pool.get().unwrap();
+        let usable = idle.usable.clone();
+        drop(idle);
+        usable.store(false, Ordering::SeqCst);
+        gate.armed.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let gate = &gate;
+            s.spawn(move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !gate.in_drop.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                drop(held);
+                gate.given_back.store(true, Ordering::SeqCst);
+            });
+            let _conn = pool.get().unwrap();
+        });
+        assert!(
+            gate.in_drop.load(Ordering::SeqCst),
+            "the unusable connection was dropped"
+        );
+        assert!(
+            gate.seen.load(Ordering::SeqCst),
+            "a connection could not be given back while the drop ran"
+        );
     }
 }

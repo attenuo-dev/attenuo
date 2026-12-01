@@ -27,7 +27,9 @@
 --
 -- Running it again is safe. A role that exists already keeps its password and memberships;
 -- the script stops with an error if it is a superuser or may create roles or databases or
--- bypass row security, since attenuo's roles must not. A schema that exists already must be
+-- bypass row security, since attenuo's roles must not. Only these attributes of an existing
+-- role are checked, not its memberships: a role made a member of a powerful role beforehand
+-- keeps that membership, so check `\du` when the roles existed before. A schema that exists already must be
 -- owned by attenuo_migrate, or the script stops with an error (hand it over with
 -- `ALTER SCHEMA ... OWNER TO attenuo_migrate`, or pick another name). The script also takes
 -- `CREATE` on the `public` schema and `TEMPORARY` on the database from `PUBLIC`, which is why

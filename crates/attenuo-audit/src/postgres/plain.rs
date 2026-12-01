@@ -11,6 +11,12 @@
 //!   the server's messages up to the end of authentication and fails the connection, before
 //!   the client sees the request, when the server asks for either. SCRAM never sends the
 //!   password; a server that needs none (trust, peer) is accepted.
+//! * **A real SCRAM cost.** The client's SCRAM proof lets whoever reads it test password
+//!   guesses offline, at the cost of the iteration count the server picked. `tokio-postgres`
+//!   accepts any count, even 1, so a listener on the port could ask for a cheap one.
+//!   [`ScramOnly`] fails the connection when the server's first SCRAM message asks for fewer
+//!   than [`MIN_SCRAM_ITERATIONS`] (Postgres uses 4096 unless `scram_iterations` is
+//!   lowered), before the client sees it, so no proof is sent.
 //!
 //! The socket gets the keepalive and `TCP_USER_TIMEOUT` of the config, as `tokio-postgres`
 //! would set them.
@@ -171,11 +177,39 @@ pub const NOT_SCRAM: &str = "the server asked for a cleartext or MD5 password ov
      connection without TLS; only SCRAM (or no password) is accepted there, so the password \
      was not sent";
 
+/// Why a connection without TLS was failed: the server's SCRAM challenge asked for fewer
+/// iterations than [`MIN_SCRAM_ITERATIONS`], or could not be read.
+pub const WEAK_SCRAM: &str = "the server asked for a SCRAM iteration count under 4096 over \
+     a connection without TLS, which would make the client's proof cheap to guess against; \
+     no proof was sent";
+
+/// The fewest SCRAM iterations a server may ask for over a connection without TLS: the
+/// Postgres default.
+pub const MIN_SCRAM_ITERATIONS: u32 = 4096;
+
 /// The authentication request codes `ScramOnly` refuses: cleartext and MD5.
 const REFUSED: [u32; 2] = [3, 5];
 
+/// The authentication request code of the server's first SCRAM message (`SASLContinue`).
+const SASL_CONTINUE: u32 = 11;
+
+/// The longest server-first SCRAM message read; a real one is about a hundred bytes.
+const MAX_SASL_FIRST: usize = 4096;
+
+/// Whether a server-first SCRAM message (`r=...,s=...,i=...`) asks for at least
+/// [`MIN_SCRAM_ITERATIONS`]. A message without a readable `i=` fails.
+fn iterations_ok(message: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(message) else {
+        return false;
+    };
+    text.split(',')
+        .find_map(|attr| attr.strip_prefix("i="))
+        .and_then(|i| i.parse::<u32>().ok())
+        .is_some_and(|i| i >= MIN_SCRAM_ITERATIONS)
+}
+
 /// A stream that fails, instead of passing it on, a server's request for a cleartext or MD5
-/// password (see the module docs). It reads message frames (a type byte and a 4-byte length)
+/// password, or a SCRAM challenge with too few iterations (see the module docs). It reads message frames (a type byte and a 4-byte length)
 /// until authentication ends (`AuthenticationOk` or an error), then only passes bytes through.
 pub(crate) struct ScramOnly<S> {
     inner: S,
@@ -188,6 +222,8 @@ pub(crate) struct ScramOnly<S> {
     /// The first four body bytes of an `R` frame (its request code), read so far.
     code: [u8; 4],
     code_len: usize,
+    /// The rest of a `SASLContinue` frame's body, read so far.
+    sasl: Vec<u8>,
 }
 
 impl<S> ScramOnly<S> {
@@ -200,6 +236,7 @@ impl<S> ScramOnly<S> {
             body_left: 0,
             code: [0; 4],
             code_len: 0,
+            sasl: Vec::new(),
         }
     }
 
@@ -229,36 +266,58 @@ impl<S> ScramOnly<S> {
                     };
                     self.body_left = usize::try_from(body).unwrap_or(usize::MAX);
                     self.code_len = 0;
+                    self.sasl.clear();
                     if self.body_left == 0 {
-                        self.end_frame();
+                        self.end_frame()?;
                     }
                 }
                 continue;
             }
             let n = self.body_left.min(bytes.len() - at);
+            let mut c = 0;
             if self.header[0] == b'R' && self.code_len < 4 {
-                let c = (4 - self.code_len).min(n);
+                c = (4 - self.code_len).min(n);
                 self.code[self.code_len..self.code_len + c].copy_from_slice(&bytes[at..at + c]);
                 self.code_len += c;
                 if self.code_len == 4 && REFUSED.contains(&u32::from_be_bytes(self.code)) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, NOT_SCRAM));
                 }
             }
+            if self.header[0] == b'R'
+                && self.code_len == 4
+                && u32::from_be_bytes(self.code) == SASL_CONTINUE
+            {
+                if self.sasl.len() + (n - c) > MAX_SASL_FIRST {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, WEAK_SCRAM));
+                }
+                self.sasl.extend_from_slice(&bytes[at + c..at + n]);
+            }
             self.body_left -= n;
             at += n;
             if self.body_left == 0 {
-                self.end_frame();
+                self.end_frame()?;
             }
         }
         Ok(())
     }
 
-    fn end_frame(&mut self) {
-        let ok = self.header[0] == b'R' && self.code_len == 4 && self.code == [0; 4];
-        if ok || self.header[0] == b'E' {
-            self.done = true;
-        }
+    /// The end of a frame: an error for a SCRAM challenge with too few iterations.
+    fn end_frame(&mut self) -> io::Result<()> {
         self.header_len = 0;
+        if self.header[0] != b'R' || self.code_len != 4 {
+            if self.header[0] == b'E' {
+                self.done = true;
+            }
+            return Ok(());
+        }
+        match u32::from_be_bytes(self.code) {
+            0 => self.done = true,
+            SASL_CONTINUE if !iterations_ok(&self.sasl) => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, WEAK_SCRAM));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -397,7 +456,7 @@ mod tests {
     #[test]
     fn scram_and_no_password_pass_and_end_the_watch() {
         let mut scram = auth(10, b"SCRAM-SHA-256\0\0");
-        scram.extend(auth(11, b"r=abc"));
+        scram.extend(auth(11, b"r=abc,s=c2FsdA==,i=4096"));
         scram.extend(auth(12, b"v=xyz"));
         scram.extend(auth(0, &[]));
         // A query result later may hold anything, even bytes that look like a request.
@@ -408,6 +467,37 @@ mod tests {
         assert_eq!(verdict(&trust), (true, true));
         assert_eq!(verdict(&frame(b'E', b"SFATAL\0\0")), (true, true));
         assert!(!verdict(&[b'R', 0, 0, 0, 2]).0, "a length under 4");
+    }
+
+    #[test]
+    fn a_cheap_scram_challenge_is_refused() {
+        let sasl = auth(10, b"SCRAM-SHA-256\0\0");
+        for weak in [
+            &b"r=abc,s=c2FsdA==,i=1"[..],
+            b"r=abc,s=c2FsdA==,i=4095",
+            b"r=abc,s=c2FsdA==",
+            b"r=abc,s=c2FsdA==,i=many",
+            b"r=abc,s=c2FsdA==,i=-1",
+            b"r=abc,s=c2FsdA==,i=\xff",
+        ] {
+            let mut bytes = sasl.clone();
+            bytes.extend(auth(11, weak));
+            assert_eq!(verdict(&bytes), (false, false), "{weak:?}");
+        }
+        for strong in [
+            &b"r=abc,s=c2FsdA==,i=4096"[..],
+            b"i=600000,r=abc,s=c2FsdA==",
+        ] {
+            let mut bytes = sasl.clone();
+            bytes.extend(auth(11, strong));
+            assert_eq!(verdict(&bytes), (true, false), "{strong:?}");
+        }
+        let mut long = b"r=".to_vec();
+        long.extend(std::iter::repeat_n(b'a', MAX_SASL_FIRST));
+        long.extend_from_slice(b",i=4096");
+        let mut bytes = sasl;
+        bytes.extend(auth(11, &long));
+        assert!(!verdict(&bytes).0, "an over-long challenge");
     }
 
     fn config(url: &str) -> tokio_postgres::Config {
