@@ -151,14 +151,24 @@ pub enum TlsSetting {
     Disable,
 }
 
-/// The `-c role=...` of a test's [`PostgresConfig::session_role`], or nothing.
+/// The `-c role=...` of a test's [`PostgresConfig::session_role`], and the `-c name=value` of
+/// its [`PostgresConfig::session_settings`], or nothing.
 #[cfg(any(test, feature = "testing"))]
 fn session_role(config: &PostgresConfig) -> Result<String, AuditError> {
-    match &config.session_role {
-        None => Ok(String::new()),
-        Some(r) if valid_schema(r) => Ok(format!(" -c role={r}")),
-        Some(_) => Err(AuditError::Storage("a session role is a plain name".into())),
+    let mut out = match &config.session_role {
+        None => String::new(),
+        Some(r) if valid_schema(r) => format!(" -c role={r}"),
+        Some(_) => return Err(AuditError::Storage("a session role is a plain name".into())),
+    };
+    for (name, value) in &config.session_settings {
+        if !valid_schema(name) || !valid_schema(value) {
+            return Err(AuditError::Storage(
+                "a session setting is a plain name".into(),
+            ));
+        }
+        out.push_str(&format!(" -c {name}={value}"));
     }
+    Ok(out)
 }
 
 #[cfg(not(any(test, feature = "testing")))]
@@ -217,6 +227,11 @@ pub struct PostgresConfig {
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub session_role: Option<String>,
+    /// Tests: settings every connection starts with (`-c name=value` at connect), as a role
+    /// or database setting would give them. Letters, digits and `_` only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub session_settings: Vec<(String, String)>,
 }
 
 impl PostgresConfig {
@@ -242,6 +257,8 @@ impl PostgresConfig {
             max_connection_lifetime: Duration::from_secs(1800),
             #[cfg(any(test, feature = "testing"))]
             session_role: None,
+            #[cfg(any(test, feature = "testing"))]
+            session_settings: Vec::new(),
         }
     }
 }
@@ -690,12 +707,18 @@ pub struct PostgresLeaseStore {
     counters: TestCounters,
 }
 
+/// Tests: a hook run once.
 #[cfg(any(test, feature = "testing"))]
-#[derive(Debug, Default)]
+type Hook = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
 struct TestCounters {
     fenced: std::sync::atomic::AtomicU64,
     attempts: std::sync::atomic::AtomicU64,
     fenced_reads: std::sync::atomic::AtomicU64,
+    /// Run once, right after the next fenced read's fence statement passed.
+    after_fenced_read: Hook,
 }
 
 impl std::fmt::Debug for PostgresLeaseStore {
@@ -894,22 +917,35 @@ impl PostgresLeaseStore {
             }
         };
         let epoch = self.fence.acting().map_err(refused)?;
-        let found = if write {
-            tx.query_opt(
-                "SELECT 1 FROM cluster_epoch WHERE id = 1 AND epoch = $1 FOR SHARE",
-                &[&epoch],
-            )?
+        // A write locks the epoch row `FOR SHARE` (through `cluster_fence`, which runs as the
+        // schema's owner, so the prune login needs no `UPDATE` grant): a takeover waits for
+        // it. A read compares the epoch in its snapshot.
+        let found: bool = if write {
+            get(&tx.query_one("SELECT cluster_fence($1)", &[&epoch])?, 0)?
         } else {
             tx.query_opt(
                 "SELECT 1 FROM cluster_epoch WHERE id = 1 AND epoch = $1",
                 &[&epoch],
             )?
+            .is_some()
         };
-        if found.is_none() {
+        if !found {
             self.fence.deposed(epoch);
             return Err(refused(Some(epoch)));
         }
         tx.epoch = Some(epoch);
+        #[cfg(any(test, feature = "testing"))]
+        if !write {
+            let hook = self
+                .counters
+                .after_fenced_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         #[cfg(any(test, feature = "testing"))]
         if write {
             self.counters
@@ -1194,6 +1230,40 @@ impl PostgresLeaseStore {
         )
     }
 
+    /// Tests: run `f` once, right after the fence statement of the next fenced read on this
+    /// handle passed (its snapshot has begun), on the thread that reads.
+    #[doc(hidden)]
+    pub fn after_next_fenced_read(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .counters
+            .after_fenced_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: run `f` in one `READ COMMITTED` transaction of its own, with no fence: what a
+    /// login that skips the store's code can do. Commits when `f` answers `Ok`, and answers
+    /// what the `COMMIT` answered.
+    #[doc(hidden)]
+    pub fn with_raw_tx<R>(
+        &self,
+        f: impl FnOnce(&mut TestTx<'_, '_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut conn = self.pool.get()?;
+        let deadline = Deadline::after(self.io_timeout());
+        let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+        match f(&mut TestTx(&mut tx)) {
+            Ok(r) => {
+                Self::finish(&mut tx, "COMMIT")?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = Self::finish(&mut tx, "ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     /// Tests: how many reads have passed the fence on this handle.
     #[doc(hidden)]
     pub fn fenced_reads(&self) -> u64 {
@@ -1298,6 +1368,25 @@ impl TestTx<'_, '_> {
     /// What the statement fails with.
     pub fn batch(&mut self, sql: &str) -> Result<(), AuditError> {
         self.0.batch(sql)
+    }
+
+    /// The one `bigint` value `sql` answers.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn value_i64(&mut self, sql: &str) -> Result<i64, AuditError> {
+        // Statements on the prepared path must be `'static` (they are cached), so the value
+        // goes through a transaction-local setting.
+        self.0.batch(&format!(
+            "SELECT set_config('attenuo.test_value', ({sql})::bigint::text, true)"
+        ))?;
+        get(
+            &self
+                .0
+                .query_one("SELECT current_setting('attenuo.test_value')::bigint", &[])?,
+            0,
+        )
     }
 
     /// Take the subject lock of `subject` in the transaction, as an issue of a run's root

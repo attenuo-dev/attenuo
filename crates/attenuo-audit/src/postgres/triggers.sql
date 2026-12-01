@@ -74,6 +74,19 @@ BEGIN
     RETURN cur;
 END $$;
 
+-- The store's fence (ADR-0037 section 2, rule 3): whether the leader epoch is `mine`, with
+-- its row locked `FOR SHARE` until the transaction ends. It runs as the schema's owner, so a
+-- role that writes needs no `UPDATE` grant on `cluster_epoch` to take the share lock: the
+-- prune role gets only `EXECUTE` on this, and so cannot lock the row `FOR UPDATE` (which
+-- would stop every writer). It reads one row and locks nothing else.
+CREATE FUNCTION cluster_fence(mine BIGINT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    PERFORM 1 FROM {schema}.cluster_epoch e WHERE e.id = 1 AND e.epoch = mine FOR SHARE;
+    RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION cluster_fence(BIGINT) FROM PUBLIC;
+
 -- A delete of an `audit` row: only by the prune role, and only at or below the newest
 -- anchor's `through_seq`, which a signed anchor stands for (the prune checks the signature
 -- before it deletes: `retention.rs`).
@@ -218,8 +231,11 @@ END $$;
 
 -- `audit_head` only grows, in seq and in epoch, and keeps its one row. A change of it is made
 -- at the leader epoch now (`cluster_epoch`, locked `FOR SHARE` until the commit): its epoch
--- is set to that epoch, never to another, and the epoch row cannot change before the commit
--- but by this transaction's own takeover (`audit_head_check` refuses that case at commit).
+-- is set to that epoch, never to another, and no other transaction can change the epoch row
+-- before the commit. `seq_xid` is set here only: the id of the transaction that last moved
+-- the head, which `cluster_epoch_guard` reads to refuse a takeover in that same transaction
+-- (so a transaction that moved the head over rows of one epoch cannot raise the epoch before
+-- they commit, even after running its commit checks early).
 CREATE FUNCTION audit_head_grows() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -228,8 +244,10 @@ BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.seq < OLD.seq OR NEW.epoch < OLD.epoch THEN
         RAISE EXCEPTION 'attenuo: the audit head only moves forward';
     END IF;
+    NEW.seq_xid := OLD.seq_xid;
     IF (NEW.seq, NEW.entry_hash, NEW.epoch) IS DISTINCT FROM (OLD.seq, OLD.entry_hash, OLD.epoch)
     THEN
+        NEW.seq_xid := pg_catalog.pg_current_xact_id();
         leader := {schema}.cluster_epoch_locked();
         IF NEW.epoch IS DISTINCT FROM leader THEN
             RAISE EXCEPTION 'attenuo: the audit head moves at the leader epoch %, not at %',
@@ -241,13 +259,14 @@ END $$;
 
 -- At commit (ADR-0037 section 8, trigger 4): `audit_head` names the largest seq of `audit`
 -- and its hash. So no row is committed without the head moved over it, and no head is
--- committed that names a row that is not there. And a row is of the head's epoch and of the
--- leader epoch when its check runs, at commit or earlier (`SET CONSTRAINTS ... IMMEDIATE`).
--- Its insert locked the leader epoch row `FOR SHARE` and found the row's epoch there, so no
--- other transaction can raise the epoch before this one ends: a deposed leader's row never
--- commits after the takeover. Only the transaction itself can still raise it, by a takeover of
--- its own (an expired lease), after a check run early; its rows then commit with the takeover,
--- written by the taker, and the epochs of the rows still never go down along the chain.
+-- committed that names a row that is not there. And a row is of the leader epoch when its
+-- check runs, at commit or earlier (`SET CONSTRAINTS ... IMMEDIATE`). Its insert locked the
+-- leader epoch row `FOR SHARE` and found the row's epoch there, so no other transaction can
+-- raise the epoch before this one ends: a deposed leader's row never commits after the
+-- takeover. The transaction itself cannot raise it either once it moved the head over the
+-- row, which the check needs (`cluster_epoch_guard` reads `audit_head.seq_xid`). A row is
+-- also of the head's epoch: no rule here, as it follows from the two above (the head moved
+-- over the row at the leader epoch, which cannot change before the commit).
 CREATE FUNCTION audit_head_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -256,10 +275,6 @@ DECLARE
     top_hash TEXT;
 BEGIN
     SELECT * INTO h FROM {schema}.audit_head_row();
-    IF TG_TABLE_NAME = 'audit' AND NEW.epoch IS DISTINCT FROM h.head_epoch THEN
-        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the head''s is % at '
-            'commit', NEW.seq, NEW.epoch, h.head_epoch;
-    END IF;
     IF TG_TABLE_NAME = 'audit' AND NEW.epoch IS DISTINCT FROM
        (SELECT e.epoch FROM {schema}.cluster_epoch e WHERE e.id = 1) THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, not the leader epoch '
@@ -471,12 +486,15 @@ BEGIN
         TG_OP, TG_TABLE_NAME;
 END $$;
 
--- The leader's lease changes in two ways only. A renewal (or a release) by its holder keeps
--- its node and epoch and moves `lease_until`. A takeover names a node, raises the epoch by
--- one, and only once the lease ran out by the database's clock at the start of the
--- transaction (`now()`; a transaction held open only makes that earlier). Either way the
--- lease runs at most 60 seconds past the database's clock, so nobody can hold it for good
--- with one statement. So a live lease is never taken, and the epoch never goes down.
+-- The leader's lease changes in two ways only. A renewal (or a release) keeps its node and
+-- epoch and moves `lease_until`, to any time up to 60 seconds past the database's clock. A
+-- takeover names a node, raises the epoch by one, and only once the lease ran out by the
+-- database's clock at the start of the transaction (`now()`; a transaction held open only
+-- makes that earlier). The database cannot tell the holder from another login of the same
+-- role: whoever holds the runtime credential can release a live lease and take it in one
+-- transaction, any number of times (each step one epoch more). What holds all the same: the
+-- epoch never goes down nor skips, and a takeover still waits for every write that holds the
+-- epoch's share lock, so no write of the old epoch commits after it.
 CREATE FUNCTION cluster_lease_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 BEGIN
@@ -513,6 +531,10 @@ BEGIN
        OR NEW.epoch IS DISTINCT FROM l.epoch THEN
         RAISE EXCEPTION 'attenuo: the leader epoch moves only by a takeover: one more, to the '
             'node that took the lease';
+    END IF;
+    IF (SELECT h.seq_xid FROM {schema}.audit_head h WHERE h.id = 1)
+       = pg_catalog.pg_current_xact_id() THEN
+        RAISE EXCEPTION 'attenuo: no takeover in a transaction that moved the audit head';
     END IF;
     RETURN NEW;
 END $$;

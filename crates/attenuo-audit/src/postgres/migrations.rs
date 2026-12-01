@@ -256,12 +256,14 @@ INSERT INTO audit_meta (key, value) VALUES
     ('entry_hash', 'attenuo-audit-entry-v2'),
     ('min_reader_version', '1');
 -- The head row's `epoch` is the leader epoch of the transaction that last moved it: always
--- the epoch `cluster_epoch` had then (the head trigger of version 5 checks it).
+-- the epoch `cluster_epoch` had then (the head trigger of version 5 checks it). `seq_xid` is
+-- the id of that transaction, set by the same trigger only; no takeover runs in it.
 CREATE TABLE audit_head (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
     seq        BIGINT   NOT NULL CHECK (seq >= 0),
     entry_hash TEXT     NOT NULL,
-    epoch      BIGINT   NOT NULL CHECK (epoch >= 0)
+    epoch      BIGINT   NOT NULL CHECK (epoch >= 0),
+    seq_xid    XID8     NULL
 );
 INSERT INTO audit_head (id, seq, entry_hash, epoch)
     VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000', 0);
@@ -664,7 +666,11 @@ fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
     let (head, fence): (bool, bool) = {
         let row = tx.query_one(
             "SELECT to_regclass('audit_head') IS NOT NULL, \
-             to_regclass('cluster_epoch') IS NOT NULL AND to_regclass('cluster_lease') IS NOT NULL",
+             to_regclass('cluster_epoch') IS NOT NULL AND to_regclass('cluster_lease') IS NOT NULL \
+             AND to_regprocedure('cluster_fence(bigint)') IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+                 WHERE a.attrelid = to_regclass('audit_head') AND a.attname = 'seq_xid' \
+                 AND NOT a.attisdropped)",
             &[],
         )?;
         (get(&row, 0)?, get(&row, 1)?)
@@ -746,7 +752,8 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT, INSERT, DELETE ON audit_pending TO attenuo_runtime;
              GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
                  TO attenuo_runtime;
-             GRANT SELECT, UPDATE ON cluster_epoch, cluster_lease TO attenuo_runtime;"
+             GRANT SELECT, UPDATE ON cluster_epoch, cluster_lease TO attenuo_runtime;
+             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_runtime;"
         ))?;
     }
     if role_exists(tx, "attenuo_prune")? {
@@ -757,7 +764,9 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT, DELETE ON audit, checkpoints TO attenuo_prune;
              GRANT SELECT ON audit_anchors TO attenuo_prune;
              GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_prune;
-             GRANT SELECT, UPDATE (node_id) ON cluster_epoch TO attenuo_prune;"
+             GRANT SELECT ON cluster_epoch TO attenuo_prune;
+             REVOKE UPDATE ON cluster_epoch FROM attenuo_prune;
+             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_prune;"
         ))?;
     }
     Ok(())

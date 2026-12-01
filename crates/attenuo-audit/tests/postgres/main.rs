@@ -25,6 +25,8 @@ mod audit_bound;
 mod audit_forged;
 mod audit_trust;
 mod cluster;
+mod cluster_lease;
+mod cluster_rules;
 mod connection;
 mod locks;
 
@@ -521,10 +523,13 @@ fn the_migration_gate() {
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
-/// config's; a password file is read for each connection.
+/// config's; a password file is read for each connection. A cluster that checks no password
+/// (peer or trust login) accepts the wrong one: the test then drops the schema it made and
+/// says it was skipped.
 #[test]
 fn a_wrong_password_is_never_shown() {
-    let Some(base) = base("a_wrong_password_is_never_shown") else {
+    const TEST: &str = "a_wrong_password_is_never_shown";
+    let Some(base) = base(TEST) else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -534,7 +539,20 @@ fn a_wrong_password_is_never_shown() {
     let mut config = base;
     config.schema = fresh("pgpw");
     config.password = PasswordSource::File(file);
-    let err = PostgresLeaseStore::migrate(&config).unwrap_err();
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(&secret), "{debug}");
+    let err = match PostgresLeaseStore::migrate(&config) {
+        Err(err) => err,
+        Ok(_) => {
+            // Logged in with the wrong password: this cluster checks none.
+            let store = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
+            store
+                .execute_batch(&format!("DROP SCHEMA {} CASCADE", config.schema))
+                .expect("drop the schema this test made");
+            eprintln!("{TEST}: skipped, the cluster accepts any password (peer or trust login)");
+            return;
+        }
+    };
     let text = format!("{err} {err:?} {config:?}");
     assert!(!text.contains(&secret), "{text}");
     assert_eq!(sqlstate(&err).as_deref(), Some("28P01"), "{text}");

@@ -32,13 +32,13 @@ use crate::{base, eventually, fresh, hold, sqlstate, wait_blocked, Schema};
 /// A migrated schema that nobody leads yet (epoch 0, the lease run out), with a handle that
 /// runs SQL outside the fence (`execute_batch`: one implicit transaction per call, as the
 /// superuser of the tests). Dropped at the end of the test.
-struct Bare {
-    config: PostgresConfig,
-    admin: PostgresLeaseStore,
+pub(crate) struct Bare {
+    pub(crate) config: PostgresConfig,
+    pub(crate) admin: PostgresLeaseStore,
 }
 
 impl Bare {
-    fn new(test: &str) -> Option<Self> {
+    pub(crate) fn new(test: &str) -> Option<Self> {
         let mut config = base(test)?;
         config.schema = fresh("pgcluster");
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
@@ -46,7 +46,13 @@ impl Bare {
         Some(Self { config, admin })
     }
 
-    fn lease(&self, name: &str, ttl_ms: u64, every_ms: u64, margin_ms: u64) -> LeaderLease {
+    pub(crate) fn lease(
+        &self,
+        name: &str,
+        ttl_ms: u64,
+        every_ms: u64,
+        margin_ms: u64,
+    ) -> LeaderLease {
         let mut c = LeaderConfig::new(name);
         c.ttl = Duration::from_millis(ttl_ms);
         c.renew_every = Duration::from_millis(every_ms);
@@ -55,19 +61,19 @@ impl Bare {
     }
 
     /// A store of this schema that acts on `fence`.
-    fn store(&self, fence: &Fence) -> PostgresLeaseStore {
+    pub(crate) fn store(&self, fence: &Fence) -> PostgresLeaseStore {
         PostgresLeaseStore::open(&self.config, fence).expect("open the store")
     }
 
     /// A fence that acts on `epoch` with no time limit (a node whose clock stopped).
-    fn pinned(epoch: u64) -> Fence {
+    pub(crate) fn pinned(epoch: u64) -> Fence {
         let f = Fence::new();
         f.pin_for_tests(epoch);
         f
     }
 
     /// Whether both rows name `node` at `epoch` (read outside the fence).
-    fn rows_are(&self, node: &str, epoch: i64) -> bool {
+    pub(crate) fn rows_are(&self, node: &str, epoch: i64) -> bool {
         self.sql(&format!(
             "DO $$ BEGIN IF (SELECT count(*) FROM cluster_epoch e, cluster_lease l \
              WHERE e.node_id = '{node}' AND l.node_id = '{node}' AND e.epoch = {epoch} \
@@ -77,7 +83,7 @@ impl Bare {
     }
 
     /// Whether the epoch row names `epoch`.
-    fn epoch_is(&self, epoch: i64) -> bool {
+    pub(crate) fn epoch_is(&self, epoch: i64) -> bool {
         self.sql(&format!(
             "DO $$ BEGIN IF (SELECT epoch FROM cluster_epoch) <> {epoch} \
              THEN RAISE EXCEPTION 'another epoch'; END IF; END $$"
@@ -87,14 +93,19 @@ impl Bare {
 
     /// Run the lease out now, as a release by its holder would: the shape the triggers let
     /// the runtime role write too (a renewal that keeps node and epoch).
-    fn run_out(&self) {
+    pub(crate) fn run_out(&self) {
         self.admin
             .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
             .unwrap();
     }
 
-    fn sql(&self, sql: &str) -> Result<(), AuditError> {
+    pub(crate) fn sql(&self, sql: &str) -> Result<(), AuditError> {
         self.admin.execute_batch(sql)
+    }
+
+    /// The one `bigint` value `sql` answers, read outside the fence.
+    pub(crate) fn value(&self, sql: &str) -> i64 {
+        self.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap()
     }
 }
 
@@ -107,13 +118,13 @@ impl Drop for Bare {
     }
 }
 
-fn leader(epoch: u64) -> LeaderRole {
+pub(crate) fn leader(epoch: u64) -> LeaderRole {
     LeaderRole::Leader { epoch }
 }
 
 /// The fence's refusal: `(true, epoch)` for [`AuditError::LeaderFenced`] (a write), `(false,
 /// epoch)` for [`AuditError::NotLeader`] (a read), `None` for any other answer.
-fn fenced<T>(r: &Result<T, AuditError>) -> Option<(bool, Option<u64>)> {
+pub(crate) fn fenced<T>(r: &Result<T, AuditError>) -> Option<(bool, Option<u64>)> {
     match r {
         Err(AuditError::LeaderFenced { epoch }) => Some((true, *epoch)),
         Err(AuditError::NotLeader { epoch }) => Some((false, *epoch)),
@@ -121,7 +132,7 @@ fn fenced<T>(r: &Result<T, AuditError>) -> Option<(bool, Option<u64>)> {
     }
 }
 
-fn resources_row(id: &str) -> String {
+pub(crate) fn resources_row(id: &str) -> String {
     format!("INSERT INTO lease_resources (id, resources) VALUES ('{id}', '[\"{id}\"]')")
 }
 
@@ -185,29 +196,46 @@ fn a_dead_leader_is_taken_over_within_the_ttl() {
     let Some(db) = Bare::new("a_dead_leader_is_taken_over_within_the_ttl") else {
         return;
     };
-    let (ttl, every) = (Duration::from_millis(2_000), Duration::from_millis(200));
+    let ttl = Duration::from_millis(2_000);
     let mut a = db.lease("a", 2_000, 200, 500);
     let mut b = db.lease("b", 2_000, 200, 500);
     assert_eq!(a.tick().unwrap(), leader(1));
     assert_eq!(a.tick().unwrap(), leader(1));
     let pid = a.backend_pid().unwrap();
+    // The time the lease has left by the database's clock, read between two instants of
+    // this process: the takeover is checked against it, not against a margin of our own.
+    let t0 = Instant::now();
+    let left_ms = db.value(
+        "SELECT floor(extract(epoch FROM lease_until - clock_timestamp()) * 1000)::bigint \
+         FROM cluster_lease",
+    );
+    let t1 = Instant::now();
+    let left = |extra: u64| Duration::from_millis(u64::try_from(left_ms).unwrap() + extra);
+    assert!(left(0) <= ttl, "{left_ms} ms left");
     db.sql(&format!("SELECT pg_terminate_backend({pid})"))
         .unwrap();
-    let killed = Instant::now();
-    let renewed = a.last_renewed().unwrap();
     let a_fence = a.fence();
     let mut standby_ticks = 0;
     let mut took = None;
     // The standby's timer, as fast as the test polls: tick until it leads, 30 s at most.
     let ticked = eventually(|| {
-        let at = Instant::now();
-        match b.tick().unwrap() {
+        let start = Instant::now();
+        let role = b.tick().unwrap();
+        let end = Instant::now();
+        match role {
             LeaderRole::Leader { epoch } => {
-                took = Some((epoch, at));
+                took = Some((epoch, end));
                 true
             }
             LeaderRole::Standby { leader, epoch } => {
                 assert_eq!((leader.as_deref(), epoch), (Some(a.node_id()), 1));
+                // A tick that began after the lease ran out takes it over: one that is still
+                // a standby began before (`t1` is after the read; the ceiling of the time).
+                assert!(
+                    start < t1 + left(1),
+                    "a standby tick began {:?} after the lease ran out",
+                    start.duration_since(t1 + left(1))
+                );
                 standby_ticks += 1;
                 false
             }
@@ -217,15 +245,12 @@ fn a_dead_leader_is_taken_over_within_the_ttl() {
     let took = took.unwrap();
     assert_eq!(took.0, 2);
     assert!(standby_ticks > 0);
-    let since_renewal = took.1.duration_since(renewed);
+    // Not before the lease ran out: the takeover ended after the time left (`t0` is before
+    // the read; the floor of the time).
     assert!(
-        since_renewal + Duration::from_millis(50) >= ttl,
-        "taken over {since_renewal:?} after the last renewal, before the TTL ran out"
-    );
-    let since_kill = took.1.duration_since(killed);
-    assert!(
-        since_kill <= ttl + every + Duration::from_millis(500),
-        "taken over {since_kill:?} after the leader died"
+        took.1.duration_since(t0) > left(0),
+        "taken over {:?} after the read, with {left_ms} ms left",
+        took.1.duration_since(t0)
     );
     assert!(!a_fence.is_leading(), "the old leader did not fence itself");
     assert_eq!(b.fence().epoch(), Some(2));
@@ -344,7 +369,7 @@ fn a_long_write_does_not_delay_a_renewal() {
 
 /// A renewal that is not confirmed does not count: the server's `WARNING` with the commit
 /// (as a commit not replicated to a synchronous standby gets), and a lock wait past its
-/// timeout. The fence keeps its old end; a later renewal resumes.
+/// timeout or deadline. The fence keeps its old end; a later renewal resumes.
 #[test]
 fn an_unconfirmed_renewal_does_not_count() {
     let Some(db) = Bare::new("an_unconfirmed_renewal_does_not_count") else {
@@ -357,13 +382,6 @@ fn an_unconfirmed_renewal_does_not_count() {
     let err = a.renew().unwrap_err();
     assert!(err.to_string().contains("warning"), "{err}");
     assert_eq!(a.last_renewed(), Some(first));
-    let since = a.last_renewed().unwrap().elapsed();
-    let left = a.fence().time_left().unwrap();
-    // The self-fence: the TTL less the margin, from the moment the renewal was sent.
-    assert!(
-        since + left <= Duration::from_millis(1_500),
-        "{since:?} + {left:?}"
-    );
     assert_eq!(a.renew().unwrap(), Some(1));
     let second = a.last_renewed().unwrap();
     assert!(second > first);
@@ -376,10 +394,9 @@ fn an_unconfirmed_renewal_does_not_count() {
             "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE".into(),
             false,
         );
-        // The lock timeout and the statement timeout are the same: either ends the wait.
-        let err = a.renew().unwrap_err();
-        let code = sqlstate(&err);
-        assert!(matches!(code.as_deref(), Some("55P03" | "57014")), "{err}");
+        // The server's lock or statement timeout, or the tick's own deadline: whichever ends
+        // the wait first, the renewal is not confirmed.
+        assert!(a.renew().is_err());
         assert_eq!(a.last_renewed(), Some(second));
         held.finish();
     });
@@ -443,9 +460,12 @@ fn a_leader_that_steps_down_is_taken_over_at_once() {
 
 /// The runtime role (which renews and takes the lease over itself) cannot bend the two rows:
 /// no row added, removed or emptied, the epoch never lowered nor raised without a takeover,
-/// a live lease never taken, no lease past 60 seconds, no epoch skipped, and the two rows
-/// agree at every commit. A real takeover by the same role goes through. The prune role can
-/// change neither row. The triggers that a missing grant already covers are shown as the
+/// no takeover of a lease that has not run out in a single update, no lease past 60 seconds,
+/// no epoch skipped, and the two rows agree at every commit. It can release a live lease and
+/// take it in one transaction, as its holder may: `cluster_rules` shows that this still waits
+/// for every write of the old epoch. A real takeover by the same role goes through. The prune
+/// role can change neither row and can lock the epoch row only `FOR SHARE`, through
+/// `cluster_fence`. The triggers that a missing grant already covers are shown as the
 /// superuser.
 #[test]
 fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
@@ -508,7 +528,7 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
         "P0001",
         takeover_only,
     );
-    // A live lease is not taken, with or without the epoch.
+    // A live lease is not taken by one update, with or without the epoch.
     let live = "has not run out";
     refused(
         runtime(
@@ -543,9 +563,21 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
         "P0001",
         sixty,
     );
+    let by_one = "raises the leader lease's epoch by one";
+    // Another node at the same epoch is a takeover, refused at once (not only by the check
+    // at commit that the two rows agree).
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = 'evil'"),
+        "P0001",
+        by_one,
+    );
     // Run out (a release keeps node and epoch: the runtime role may write it).
     runtime("UPDATE cluster_lease SET lease_until = '-infinity'").unwrap();
-    let by_one = "raises the leader lease's epoch by one";
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = 'evil', lease_until = now()"),
+        "P0001",
+        by_one,
+    );
     refused(
         runtime("UPDATE cluster_lease SET node_id = 'evil', epoch = 3, lease_until = now()"),
         "P0001",
@@ -583,29 +615,34 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
         "P0001",
         agree,
     );
-    // The prune role: no grant on the lease, and on the epoch only its node (to take the
-    // fence's share lock), whose change the epoch's trigger refuses: it cannot even read
-    // the lease that trigger compares with.
+    // The prune role: no grant on the lease, and no `UPDATE` grant on the epoch, so no row
+    // lock of its own on it either (`FOR UPDATE` would stop every writer). The fence's share
+    // lock it takes through `cluster_fence`, which runs as the schema's owner.
     refused(
         prune("UPDATE cluster_lease SET lease_until = '-infinity'"),
         "42501",
         "",
     );
-    refused(
-        prune("UPDATE cluster_epoch SET epoch = epoch + 1"),
-        "42501",
-        "table cluster_epoch",
-    );
-    refused(
-        prune("UPDATE cluster_epoch SET node_id = 'evil'"),
-        "42501",
-        "cluster_lease",
-    );
-    // What the grant is for: the fence's share lock.
-    prune("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR SHARE").unwrap();
+    for stmt in [
+        "UPDATE cluster_epoch SET epoch = epoch + 1",
+        "UPDATE cluster_epoch SET node_id = 'evil'",
+        "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE",
+        "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR NO KEY UPDATE",
+        "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR SHARE",
+        "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR KEY SHARE",
+        "LOCK TABLE cluster_epoch IN ACCESS EXCLUSIVE MODE",
+    ] {
+        refused(prune(stmt), "42501", "table cluster_epoch");
+    }
+    prune("SELECT cluster_fence(1)").unwrap();
+    prune(
+        "DO $$ BEGIN IF NOT cluster_fence(1) OR cluster_fence(2) THEN \
+         RAISE EXCEPTION 'the fence answers wrong'; END IF; END $$",
+    )
+    .unwrap();
     assert!(db.rows_are(&me, 1));
-    // An audit row of the epoch, then a takeover in the same transaction: the row is refused
-    // at commit, as it is not of the leader's epoch any more.
+    // An audit row of the epoch, then a takeover in the same transaction: the takeover is
+    // refused, as the transaction moved the audit head (`cluster_rules` has the variants).
     refused(
         runtime(&format!(
             "{}; UPDATE audit_head SET seq = 1, epoch = 1, entry_hash = (SELECT entry_hash \
@@ -615,7 +652,7 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
             forged_row(1, &format!("'{GENESIS_HASH}'"), "r1", r#"{"id":"r1"}"#, "1")
         )),
         "P0001",
-        "at commit",
+        "no takeover in a transaction that moved the audit head",
     );
     // A real takeover, by the same role, goes through.
     runtime(
@@ -635,7 +672,7 @@ fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
 }
 
 #[track_caller]
-fn refused(r: Result<(), AuditError>, code: &str, text: &str) {
+pub(crate) fn refused(r: Result<(), AuditError>, code: &str, text: &str) {
     let err = r.expect_err("refused");
     assert_eq!(sqlstate(&err).as_deref(), Some(code), "{err}");
     assert!(err.to_string().contains(text), "{err}");

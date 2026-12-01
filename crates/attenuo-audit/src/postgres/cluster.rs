@@ -231,6 +231,13 @@ impl Fence {
         }
     }
 
+    /// Tests: until when the node may act, as set by its last confirmed renewal or takeover.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn until_for_tests(&self) -> Option<Instant> {
+        self.state().until
+    }
+
     /// Tests: act on `epoch` with no time limit, as a node whose clock stopped would (a VM
     /// paused). The database's fence still decides.
     #[cfg(any(test, feature = "testing"))]
@@ -296,6 +303,22 @@ impl std::fmt::Debug for LeaderLease {
             .field("fence", &self.fence)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a session at `client_min_messages = level` is sent `WARNING`s.
+fn warnings_reach_the_client(level: &str) -> bool {
+    matches!(
+        level.to_ascii_lowercase().as_str(),
+        "debug5"
+            | "debug4"
+            | "debug3"
+            | "debug2"
+            | "debug1"
+            | "debug"
+            | "log"
+            | "notice"
+            | "warning"
+    )
 }
 
 /// `d` in whole milliseconds, at least 1, as Postgres takes a timeout.
@@ -408,8 +431,12 @@ impl LeaderLease {
             epoch: None,
         };
         let out: Result<R, AuditError> = (|| {
+            // `client_min_messages` first: a role or database set to `error` would keep the
+            // server's warnings (the not-replicated one among them) from this connection, and
+            // a renewal would count that should not.
             tx.batch(&format!(
-                "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = {server}; \
+                "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL client_min_messages = warning; \
+                 SET LOCAL lock_timeout = {server}; \
                  SET LOCAL statement_timeout = {server}; \
                  SET LOCAL idle_in_transaction_session_timeout = {server}; \
                  SET LOCAL synchronous_commit = on"
@@ -420,6 +447,14 @@ impl LeaderLease {
                 tx.batch(
                     "DO $w$ BEGIN RAISE WARNING 'attenuo test: a warning in a renewal'; END $w$",
                 )?;
+            }
+            // Still in force at the commit: nothing in the transaction raised it.
+            let level: String = get(&tx.query_one("SHOW client_min_messages", &[])?, 0)?;
+            if !warnings_reach_the_client(&level) {
+                return Err(AuditError::Storage(format!(
+                    "the leader lease was not confirmed: the session's client_min_messages is \
+                     {level}, which hides the server's warnings"
+                )));
             }
             tx.batch(if commit { "COMMIT" } else { "ROLLBACK" })?;
             tx.open = false;
@@ -636,6 +671,18 @@ pub fn lead_for_tests(config: &PostgresConfig) -> Result<Fence, AuditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_levels_at_or_below_warning_let_warnings_through() {
+        for level in [
+            "debug5", "DEBUG1", "debug", "log", "notice", "warning", "Warning",
+        ] {
+            assert!(warnings_reach_the_client(level), "{level}");
+        }
+        for level in ["error", "fatal", "panic", "", "info"] {
+            assert!(!warnings_reach_the_client(level), "{level}");
+        }
+    }
 
     #[test]
     fn the_leader_config_is_checked() {

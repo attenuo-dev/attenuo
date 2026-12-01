@@ -712,9 +712,13 @@ impl PostgresAudit {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
             let deadline = std::time::Instant::now() + chain_engine::SIGNING_BUDGET;
             let _ = self.request_pass(deadline, None);
-            outcome.checkpoint_after = self
-                .checkpoint_covering(prepared.entry.seq)?
-                .filter(|cp| cp.seq == prepared.entry.seq);
+            // The prune committed: a node deposed since then answers what is true, the prune
+            // with no "after" checkpoint (the new leader's signer owes it), not `NotLeader`.
+            outcome.checkpoint_after = match self.checkpoint_covering(prepared.entry.seq) {
+                Ok(cp) => cp.filter(|cp| cp.seq == prepared.entry.seq),
+                Err(AuditError::NotLeader { .. } | AuditError::LeaderFenced { .. }) => None,
+                Err(e) => return Err(e),
+            };
         }
         Ok(outcome)
     }
