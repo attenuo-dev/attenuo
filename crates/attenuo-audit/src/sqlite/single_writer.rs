@@ -169,6 +169,7 @@ impl SingleWriter {
     }
 
     /// Tests: wait at most `wait` for the marker's thread to write the marker (or stop).
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn wait_for_marker(&self, wait: Duration) {
         let guard = self.marker.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(t) = guard.as_ref() {
@@ -195,6 +196,7 @@ impl SingleWriter {
     }
 
     /// Tests: how many tries to write the marker failed.
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn marker_failed_tries(&self) -> u64 {
         self.marker_state.failed_tries.load(Ordering::Acquire)
     }
