@@ -346,7 +346,13 @@ mod tests {
 
     #[test]
     fn every_refusal_is_a_fixed_text() {
-        let (der, jwk) = made(&rcgen::PKCS_ECDSA_P256_SHA256);
+        // The base64url form below must differ from the standard one, or it is the same text and
+        // is accepted: that happens when the DER (random serial and key) is a multiple of 3
+        // bytes long and none of its 6-bit groups is 62 or 63 (about 1 certificate in 2,000).
+        // So a certificate is made again until its two forms differ.
+        let (der, jwk) = std::iter::repeat_with(|| made(&rcgen::PKCS_ECDSA_P256_SHA256))
+            .find(|(der, _)| STANDARD.encode(der) != URL_SAFE_NO_PAD.encode(der))
+            .unwrap();
         let good = STANDARD.encode(&der);
         let refused = |x5c: Value| {
             let e = run(&with_x5c(&jwk, x5c)).unwrap_err();

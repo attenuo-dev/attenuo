@@ -489,11 +489,14 @@ async fn stopping_the_bridge_stops_what_the_child_started_sr135() {
         let end = Instant::now() + Duration::from_secs(10);
         let pid = loop {
             let err = b.stderr();
-            if let Some(pid) = err
-                .lines()
-                .find_map(|l| l.strip_prefix("grandchild "))
-                .map(str::to_string)
-            {
+            // The script and the bridge share stderr and write at the same time, so the
+            // line may start in the middle of one of the bridge's: look for the marker
+            // anywhere, and take its digits once the number is complete (a newline follows).
+            if let Some(pid) = err.split_once("grandchild ").and_then(|(_, rest)| {
+                let (num, _) = rest.split_once('\n')?;
+                Some(num.to_string())
+                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }) {
                 break pid;
             }
             assert!(Instant::now() < end, "no pid from the script: {err}");
@@ -516,6 +519,27 @@ async fn stopping_the_bridge_stops_what_the_child_started_sr135() {
             !alive(&pid),
             "the grandchild {pid} outlived the bridge: {script}"
         );
+    }
+}
+
+/// A stop signal that reaches the bridge right after it started the child is a stop, not a
+/// death by signal: the handlers are installed before the child is started. The child
+/// signals its parent as its first act, so the signal arrives while the bridge is still
+/// between starting the child and waiting for it. The bridge must exit with 0, whenever the
+/// signal lands (the group is stopped: see the SR-135 test).
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_right_after_the_child_started_is_a_clean_stop() {
+    for round in 0..20 {
+        let status = attenuo()
+            .args(["stdio-bridge", "--listen", "127.0.0.1:0", "--"])
+            .args(["sh", "-c", "kill -TERM $PPID; cat >/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "round {round}: {status:?}");
     }
 }
 
