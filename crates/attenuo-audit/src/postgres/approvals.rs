@@ -162,7 +162,7 @@ fn consume(
 
 impl ApprovalStore for PostgresLeaseStore {
     fn pending_approvals(&self, n: usize) -> Result<Vec<Approval>, AuditError> {
-        let rows = self.read(|tx| {
+        let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 concat!(
                     "SELECT ",
@@ -248,7 +248,7 @@ impl ApprovalStore for PostgresLeaseStore {
         call_hash: &str,
         state: ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
-        self.read(|tx| approvals_for_call(tx, chain_id, call_hash, state, false))
+        self.fenced_snapshot(|tx| approvals_for_call(tx, chain_id, call_hash, state, false))
     }
 
     fn approvals(
@@ -263,7 +263,7 @@ impl ApprovalStore for PostgresLeaseStore {
         let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
         let chain = chain_id.map(|c| c.0.as_str());
         let state = state.as_ref().map(ApprovalState::as_str);
-        let rows = self.read(|tx| {
+        let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 concat!(
                     "SELECT ",
@@ -302,10 +302,10 @@ impl ApprovalStore for PostgresLeaseStore {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        // Read first, outside a write transaction: almost every call has no granted approval.
-        // A row found here is taken, or not, by the write transaction below, which reads the
-        // lease and the rows again under their locks.
-        let any = self.read(|tx| {
+        // Read first, in a fenced snapshot rather than a write transaction: almost every call
+        // has no granted approval. A row found here is taken, or not, by the write transaction
+        // below, which reads the lease and the rows again under their locks.
+        let any = self.fenced_snapshot(|tx| {
             Ok(
                 approvals_for_call(tx, chain_id, call_hash, ApprovalState::Granted, false)?
                     .iter()

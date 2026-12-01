@@ -5,7 +5,9 @@
 //! deterministic interleaving (`locks.rs`); and the connection rules: no TLS only to a socket
 //! or loopback address and only with SCRAM, the session timeouts, the pool's handling of
 //! broken connections (`connection.rs`); and the audit log: its triggers, the runtime role,
-//! outcome-unknown commits, pending records and the races of the chain (`audit.rs`).
+//! outcome-unknown commits, pending records and the races of the chain (`audit.rs`); and the
+//! leader fence: the lease, takeovers, and every write and fenced read refused on a node that
+//! does not lead (`cluster.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -22,6 +24,9 @@ mod audit_age;
 mod audit_bound;
 mod audit_forged;
 mod audit_trust;
+mod cluster;
+mod cluster_lease;
+mod cluster_rules;
 mod connection;
 mod locks;
 
@@ -31,9 +36,11 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::postgres::{DeadlineMissed, PoolExhausted, ServerError, ROLES_SQL};
+use attenuo_audit::postgres::{
+    lead_for_tests, DeadlineMissed, PoolExhausted, ServerError, ROLES_SQL,
+};
 use attenuo_audit::{
-    AuditError, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
+    AuditError, Fence, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
     PostgresLeaseStore, TlsSetting,
 };
 use attenuo_core::LeaseId;
@@ -67,20 +74,28 @@ pub(crate) fn fresh(prefix: &str) -> String {
 pub(crate) struct Schema {
     pub(crate) config: PostgresConfig,
     pub(crate) admin: PostgresLeaseStore,
+    /// The leader fence of the test's node: the schema's lease is taken at once and the
+    /// fence pinned (`lead_for_tests`), so every handle of the test leads.
+    pub(crate) fence: Fence,
 }
 
 impl Schema {
     pub(crate) fn new(mut config: PostgresConfig) -> Self {
         config.schema = fresh("pgtest");
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
-        let admin = PostgresLeaseStore::open(&config).expect("open it");
-        Self { config, admin }
+        let fence = lead_for_tests(&config).expect("lead the fresh schema");
+        let admin = PostgresLeaseStore::open(&config, &fence).expect("open it");
+        Self {
+            config,
+            admin,
+            fence,
+        }
     }
 
     pub(crate) fn open(&self, edit: impl FnOnce(&mut PostgresConfig)) -> PostgresLeaseStore {
         let mut config = self.config.clone();
         edit(&mut config);
-        PostgresLeaseStore::open(&config).expect("open the store")
+        PostgresLeaseStore::open(&config, &self.fence).expect("open the store")
     }
 }
 
@@ -479,7 +494,7 @@ fn the_migration_gate() {
 
     let mut bare = schema.config.clone();
     bare.schema = fresh("pgbare");
-    let err = PostgresLeaseStore::open(&bare).unwrap_err();
+    let err = PostgresLeaseStore::open(&bare, &schema.fence).unwrap_err();
     assert!(err.to_string().contains("not migrated"), "{err}");
 
     let a = &schema.admin;
@@ -488,13 +503,13 @@ fn the_migration_gate() {
          VALUES (11, 10, 'a later step this build can run on')",
     )
     .unwrap();
-    PostgresLeaseStore::open(&schema.config).expect("compatible");
+    PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
          VALUES (12, 12, 'a later step this build cannot run on')",
     )
     .unwrap();
-    let err = PostgresLeaseStore::open(&schema.config).unwrap_err();
+    let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
         matches!(err, AuditError::SchemaTooNew { found: 12, .. }),
         "{err:?}"
@@ -503,15 +518,19 @@ fn the_migration_gate() {
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
     a.execute_batch("DELETE FROM schema_migrations WHERE version >= 10")
         .unwrap();
-    let err = PostgresLeaseStore::open(&schema.config).unwrap_err();
+    let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(err.to_string().contains("version 9"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
-/// config's; a password file is read for each connection.
+/// config's; a password file is read for each connection. A cluster that checks no password
+/// (peer or trust login) accepts the wrong one: the test then drops the schema it made and
+/// says it was skipped, unless the run requires Postgres and gives a password
+/// (`ATTENUO_REQUIRE_POSTGRES=1` and `PGPASSWORD`), where it fails.
 #[test]
 fn a_wrong_password_is_never_shown() {
-    let Some(base) = base("a_wrong_password_is_never_shown") else {
+    const TEST: &str = "a_wrong_password_is_never_shown";
+    let Some(base) = base(TEST) else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -521,7 +540,27 @@ fn a_wrong_password_is_never_shown() {
     let mut config = base;
     config.schema = fresh("pgpw");
     config.password = PasswordSource::File(file);
-    let err = PostgresLeaseStore::migrate(&config).unwrap_err();
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(&secret), "{debug}");
+    let err = match PostgresLeaseStore::migrate(&config) {
+        Err(err) => err,
+        Ok(_) => {
+            // Logged in with the wrong password: this cluster checks none. A run that
+            // requires Postgres and gives a password expects a cluster that checks it.
+            let required = std::env::var("ATTENUO_REQUIRE_POSTGRES").is_ok_and(|v| v == "1")
+                && std::env::var_os("PGPASSWORD").is_some();
+            let store = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
+            store
+                .execute_batch(&format!("DROP SCHEMA {} CASCADE", config.schema))
+                .expect("drop the schema this test made");
+            assert!(
+                !required,
+                "a wrong password was accepted, with ATTENUO_REQUIRE_POSTGRES=1 and PGPASSWORD set"
+            );
+            eprintln!("{TEST}: skipped, the cluster accepts any password (peer or trust login)");
+            return;
+        }
+    };
     let text = format!("{err} {err:?} {config:?}");
     assert!(!text.contains(&secret), "{text}");
     assert_eq!(sqlstate(&err).as_deref(), Some("28P01"), "{text}");
@@ -574,7 +613,9 @@ fn the_role_script_limits_the_runtime_role() {
     let migrate = login("attenuo_migrate");
     PostgresLeaseStore::migrate(&migrate).unwrap();
     let runtime = login("attenuo_runtime_a");
-    let store = PostgresLeaseStore::open(&runtime).unwrap();
+    // The runtime login takes the lease itself: it needs nothing more than its grants.
+    let fence = lead_for_tests(&runtime).unwrap();
+    let store = PostgresLeaseStore::open(&runtime, &fence).unwrap();
     let lease = LeaseId::new(fresh("lease"));
     store.register(&lease, None, t0()).unwrap();
     store.revoke(&lease, "test", t0()).unwrap();
@@ -739,7 +780,7 @@ fn tls_open_as(port: u16, ca_pem: &str, host: &str) -> AuditError {
         client: None,
     };
     config.io_timeout = Duration::from_secs(10);
-    match PostgresLeaseStore::open(&config) {
+    match PostgresLeaseStore::open(&config, &Fence::new()) {
         Err(e) => e,
         Ok(_) => panic!("the fake server cannot open a store"),
     }

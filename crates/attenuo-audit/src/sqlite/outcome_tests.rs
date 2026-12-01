@@ -503,3 +503,27 @@ fn a_real_busy_commit_in_rollback_journal_mode_is_confirmed_absent() {
     assert_eq!(log.append(record(3)).unwrap().seq, 2);
     assert!(log.verify_chain().unwrap().ok);
 }
+
+/// A batch refused by the leader fence is not tried again record by record: every record
+/// gets the refusal, after one try.
+#[test]
+fn a_fenced_batch_is_not_retried() {
+    let calls = Cell::new(0);
+    let out = chain_engine::append_batch(
+        records(0, 3),
+        &[false; 3],
+        |rs, _| {
+            calls.set(calls.get() + 1);
+            Err(CommitFailure::NotCommitted(
+                AuditError::LeaderFenced { epoch: Some(1) },
+                rs,
+            ))
+        },
+        || Ok(()),
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(out.len(), 3);
+    assert!(out
+        .iter()
+        .all(|r| matches!(r, Err(AuditError::LeaderFenced { epoch: Some(1) }))));
+}

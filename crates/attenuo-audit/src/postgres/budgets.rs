@@ -497,7 +497,7 @@ impl RunLimits for PostgresLeaseStore {
             .map(|c| self.value_key.counter(c))
             .collect::<Result<Vec<_>, _>>()?;
         // One snapshot, so every counter is read at the same moment.
-        self.snapshot(|tx| keys.iter().map(|k| counter_in(tx, k)).collect())
+        self.fenced_snapshot(|tx| keys.iter().map(|k| counter_in(tx, k)).collect())
     }
 
     fn charge(
@@ -538,7 +538,7 @@ impl RunLimits for PostgresLeaseStore {
             .iter()
             .map(|w| self.user_key.key(w))
             .collect::<Result<Vec<_>, _>>()?;
-        self.snapshot(|tx| keys.iter().map(|k| window_in(tx, k)).collect())
+        self.fenced_snapshot(|tx| keys.iter().map(|k| window_in(tx, k)).collect())
     }
 
     fn charge_windowed(
@@ -567,7 +567,7 @@ impl RunLimits for PostgresLeaseStore {
     }
 
     fn hop_limits(&self, lease: &LeaseId) -> Result<Option<Vec<HopLimit>>, AuditError> {
-        let json: Option<String> = self.read(|tx| {
+        let json: Option<String> = self.fenced_snapshot(|tx| {
             tx.query_opt(
                 "SELECT limits FROM hop_limits WHERE lease = $1",
                 &[&lease.0],
@@ -583,7 +583,7 @@ impl RunLimits for PostgresLeaseStore {
     }
 
     fn budget_summary(&self, lease: &LeaseId) -> Result<Vec<CounterSummary>, AuditError> {
-        let rows = self.read(|tx| {
+        let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT cap, kind, arg, value, used FROM budget_counters WHERE lease = $1",
                 &[&lease.0],

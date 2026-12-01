@@ -590,8 +590,8 @@ fn refuse_uncertain(u: Uncertain, out: &mut Vec<Result<AuditEntry, AuditError>>)
 ///   record, a store fault), its records are committed again one transaction each, in the
 ///   same order, so one record that cannot be written fails only its own append. A batch of
 ///   one is not retried, and neither is a transaction refused with
-///   [`AuditError::SignerLatched`] or [`AuditError::SingleWriterLatched`]: every record of
-///   it fails with that error.
+///   [`AuditError::SignerLatched`], [`AuditError::SingleWriterLatched`] or
+///   [`AuditError::LeaderFenced`]: every record of it fails with that error.
 /// - A transaction whose commit was uncertain ([`CommitFailure::Uncertain`], ADR-0037
 ///   section 10) is never tried again, whole or record by record, and nothing after it in
 ///   the batch is tried: its records fail with [`AuditError::OutcomeUnknown`], unless the
@@ -676,14 +676,17 @@ pub(crate) fn append_batch(
     out
 }
 
-/// A transaction refused because a row this process committed was changed, or because the
-/// head is not the one this process wrote last: the whole batch is refused, not tried again
-/// one record at a time (a retry would find the store latched and write the records over the
-/// changed row, or would be refused all the same).
+/// A transaction refused because a row this process committed was changed, because the
+/// head is not the one this process wrote last, or because this node is not the leader (the
+/// leader fence of Postgres): the whole batch is refused, not tried again one record at a
+/// time (a retry would find the store latched and write the records over the changed row, or
+/// would be refused all the same).
 fn is_latched(e: &AuditError) -> bool {
     matches!(
         e,
-        AuditError::SignerLatched { .. } | AuditError::SingleWriterLatched { .. }
+        AuditError::SignerLatched { .. }
+            | AuditError::SingleWriterLatched { .. }
+            | AuditError::LeaderFenced { .. }
     )
 }
 
@@ -734,6 +737,8 @@ fn copy_error(e: &AuditError) -> AuditError {
             found: *found,
         },
         AuditError::OutcomeUnknown { found } => AuditError::OutcomeUnknown { found: *found },
+        AuditError::LeaderFenced { epoch } => AuditError::LeaderFenced { epoch: *epoch },
+        AuditError::NotLeader { epoch } => AuditError::NotLeader { epoch: *epoch },
         other => AuditError::Storage(other.to_string()),
     }
 }

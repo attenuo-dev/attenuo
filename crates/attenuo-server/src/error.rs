@@ -285,6 +285,7 @@ impl IntoResponse for ApiError {
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
+/// | `LeaderFenced`, `NotLeader` (Postgres only, not reachable yet) | 500 | `server_error`, no detail |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -407,6 +408,10 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::NetworkFilesystem { .. }
             | E::Overloaded(_)
             | E::SchemaTooNew { .. }) => ApiError::internal(e),
+            // Only the Postgres store returns these, and the server does not run on Postgres
+            // yet (plan PR 11): the server's leader fence (plan PR 7b) answers them with
+            // `503 not_leader`. Until then a 500, as any store fault.
+            e @ (E::LeaderFenced { .. } | E::NotLeader { .. }) => ApiError::internal(e),
         }
     }
 }
@@ -889,6 +894,8 @@ mod tests {
                 expected: 7,
                 found: 8,
             },
+            E::LeaderFenced { epoch: Some(3) },
+            E::NotLeader { epoch: None },
         ]
     }
 
@@ -938,6 +945,9 @@ mod tests {
                 E::OutcomeUnknown { .. } => (26, true),
                 // A 500 with its own code and a fixed detail (below).
                 E::SingleWriterLatched { .. } => (27, true),
+                // Postgres only, not reachable from the server yet (plan PR 7b maps them).
+                E::LeaderFenced { .. } => (28, true),
+                E::NotLeader { .. } => (29, true),
             }
         }
         let all = one_of_each_audit_error();

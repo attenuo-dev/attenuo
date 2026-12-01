@@ -13,7 +13,7 @@ const KEY: &str = "dpop_max_iat";
 
 impl NodeMarker for PostgresLeaseStore {
     fn dpop_max_iat(&self) -> Result<Option<i64>, AuditError> {
-        self.read(|tx| {
+        self.fenced_snapshot(|tx| {
             let v: Option<String> = tx
                 .query_opt("SELECT value FROM audit_meta WHERE key = $1", &[&KEY])?
                 .map(|r| get(&r, 0))

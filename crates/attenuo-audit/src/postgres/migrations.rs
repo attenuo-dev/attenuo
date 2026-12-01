@@ -211,8 +211,8 @@ CREATE TABLE lease_prune_runs (
 CREATE INDEX lease_prune_runs_parent_idx ON lease_prune_runs (top_parent);
 -- The audit log (ADR-0037 section 5), as SQLite's version 1 has it, plus what only Postgres
 -- keeps: `record_id` (the record's `id`, which SQLite reads with an expression index),
--- `epoch` (the leader epoch that wrote the row; the fixed epoch until PR 7), and
--- `audit_head`, the one row every append locks, which names the newest seq and its hash.
+-- `epoch` (the leader epoch that wrote the row), and `audit_head`, the one row every append
+-- locks, which names the newest seq and its hash.
 CREATE TABLE audit (
     seq                 BIGINT PRIMARY KEY CHECK (seq > 0),
     prev_hash           TEXT   NOT NULL,
@@ -255,19 +255,37 @@ CREATE TABLE audit_meta (
 INSERT INTO audit_meta (key, value) VALUES
     ('entry_hash', 'attenuo-audit-entry-v2'),
     ('min_reader_version', '1');
--- `epoch_xid` is the transaction that last raised `epoch`, `seq_xid` the one that last moved
--- `seq`: set by the head trigger (version 5), so that the epoch moves by one at most in a
--- transaction, and never after the head moved in it.
+-- The head row's `epoch` is the leader epoch of the transaction that last moved it: always
+-- the epoch `cluster_epoch` had then (the head trigger of version 5 checks it). `seq_xid` is
+-- the id of that transaction, set by the same trigger only; no takeover runs in it.
 CREATE TABLE audit_head (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
     seq        BIGINT   NOT NULL CHECK (seq >= 0),
     entry_hash TEXT     NOT NULL,
-    epoch      BIGINT   NOT NULL,
-    epoch_xid  BIGINT   NULL,
-    seq_xid    BIGINT   NULL
+    epoch      BIGINT   NOT NULL CHECK (epoch >= 0),
+    seq_xid    XID8     NULL
 );
 INSERT INTO audit_head (id, seq, entry_hash, epoch)
     VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000', 0);
+-- The leader fence (ADR-0037 section 2): two rows, so that a renewal never waits for a
+-- writer. `cluster_epoch` names the epoch of the node that leads: only a takeover changes it,
+-- every write takes it `FOR SHARE` and checks it, every fenced read checks it.
+-- `cluster_lease` is the leader's lease, renewed on its own connection; `lease_until` is the
+-- database's time. Both rows always name the same node and epoch when a transaction commits
+-- (the triggers of version 5). Epoch 0 is nobody's: the first takeover makes epoch 1.
+CREATE TABLE cluster_epoch (
+    id      SMALLINT PRIMARY KEY CHECK (id = 1),
+    epoch   BIGINT   NOT NULL CHECK (epoch >= 0),
+    node_id TEXT     NULL
+);
+INSERT INTO cluster_epoch (id, epoch, node_id) VALUES (1, 0, NULL);
+CREATE TABLE cluster_lease (
+    id          SMALLINT    PRIMARY KEY CHECK (id = 1),
+    node_id     TEXT        NULL,
+    epoch       BIGINT      NOT NULL CHECK (epoch >= 0),
+    lease_until TIMESTAMPTZ NOT NULL
+);
+INSERT INTO cluster_lease (id, node_id, epoch, lease_until) VALUES (1, NULL, 0, '-infinity');
 -- Pending records (ADR-0037 section 5): a revocation, refund or grant writes its record here in
 -- its own transaction; the next append moves it into the chain, in id order.
 CREATE TABLE audit_pending (
@@ -329,7 +347,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       sessions, run labels, approvals, run-limit counters and charges, the keys \
                       (generated here), hop limits, span index, per-user windows, notice outbox, \
                       the audit log, checkpoints and audit_meta; and what only Postgres keeps: \
-                      the lease-prune sweep state, the audit head and the pending records",
+                      the lease-prune sweep state, the audit head, the pending records and the \
+                      leader's epoch and lease",
         compatible_from: 1,
         sql: V1,
     },
@@ -484,6 +503,7 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
         deadline,
         schema: "",
         open: false,
+        epoch: None,
     };
     match current(&mut tx)? {
         None => Err(AuditError::Storage(
@@ -523,6 +543,7 @@ pub(crate) fn migrate(
             deadline,
             schema,
             open: true,
+            epoch: None,
         };
         let step = (|| {
             tx.batch("BEGIN")?;
@@ -627,20 +648,64 @@ const AUDIT_TRIGGERS: &[&str] = &[
     "audit_meta_no_truncate",
     "audit_export_cursors_guard",
     "run_spans_no_update",
+    "cluster_epoch_no_insert_delete",
+    "cluster_epoch_no_truncate",
+    "cluster_epoch_takeover",
+    "cluster_epoch_agrees",
+    "cluster_lease_no_insert_delete",
+    "cluster_lease_no_truncate",
+    "cluster_lease_renew_or_take",
+    "cluster_lease_agrees",
 ];
 
 /// Refuse a schema at the current version that is not one this build made: one a build of
-/// PR 5 migrated (every version, no audit tables), or one whose audit triggers are missing or
-/// disabled (a schema restored without them, or a trigger an owner turned off).
+/// PR 5 migrated (every version, no audit tables), one a build of PR 6 migrated (no leader
+/// fence tables), or one whose audit or fence triggers are missing or disabled (a schema
+/// restored without them, or a trigger an owner turned off).
 fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
-    let head: bool = get(
-        &tx.query_one("SELECT to_regclass('audit_head') IS NOT NULL", &[])?,
-        0,
-    )?;
+    let (head, fence): (bool, bool) = {
+        let row = tx.query_one(
+            "SELECT to_regclass('audit_head') IS NOT NULL, \
+             to_regclass('cluster_epoch') IS NOT NULL AND to_regclass('cluster_lease') IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+                 WHERE a.attrelid = to_regclass('audit_head') AND a.attname = 'seq_xid' \
+                 AND NOT a.attisdropped)",
+            &[],
+        )?;
+        (get(&row, 0)?, get(&row, 1)?)
+    };
+    if head && !fence {
+        return Err(AuditError::Storage(
+            "the Postgres schema has no leader fence tables (it was migrated by a build from \
+             before the leader fence): drop it and run `attenuo store migrate` again"
+                .into(),
+        ));
+    }
     if !head {
         return Err(AuditError::Storage(
             "the Postgres schema has no audit tables (it was migrated by a build from before \
              the Postgres audit log): drop it and run `attenuo store migrate` again"
+                .into(),
+        ));
+    }
+    // The fence's function: there, `SECURITY DEFINER` with its `search_path` fixed, and not
+    // callable by every role (a write's share lock goes through it).
+    let fence_fn: Option<bool> = tx
+        .query_opt(
+            "SELECT p.prosecdef \
+             AND p.proconfig IS NOT DISTINCT FROM ARRAY['search_path=pg_catalog, ' \
+                 || pg_catalog.current_schema() || ', pg_temp'] \
+             AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') \
+             FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('cluster_fence(bigint)')",
+            &[],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    if fence_fn != Some(true) {
+        return Err(AuditError::Storage(
+            "the Postgres schema's function cluster_fence is missing or changed (it must be \
+             SECURITY DEFINER, with its search_path fixed, and not executable by PUBLIC): \
+             restore the schema from a migration and run `attenuo store migrate`"
                 .into(),
         ));
     }
@@ -706,7 +771,9 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT, UPDATE ON audit_head TO attenuo_runtime;
              GRANT SELECT, INSERT, DELETE ON audit_pending TO attenuo_runtime;
              GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
-                 TO attenuo_runtime;"
+                 TO attenuo_runtime;
+             GRANT SELECT, UPDATE ON cluster_epoch, cluster_lease TO attenuo_runtime;
+             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_runtime;"
         ))?;
     }
     if role_exists(tx, "attenuo_prune")? {
@@ -716,7 +783,10 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT ON audit_head TO attenuo_prune;
              GRANT SELECT, DELETE ON audit, checkpoints TO attenuo_prune;
              GRANT SELECT ON audit_anchors TO attenuo_prune;
-             GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_prune;"
+             GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_prune;
+             GRANT SELECT ON cluster_epoch TO attenuo_prune;
+             REVOKE UPDATE ON cluster_epoch FROM attenuo_prune;
+             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_prune;"
         ))?;
     }
     Ok(())

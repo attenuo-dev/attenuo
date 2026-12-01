@@ -261,7 +261,7 @@ impl AuditRetention for PostgresAudit {
     fn newest_anchor(&self) -> Result<Option<StoredAnchor>, AuditError> {
         self.inner
             .store
-            .read(|tx| super::trust::trusted_anchor(tx, &self.inner.trust))
+            .fenced_snapshot(|tx| super::trust::trusted_anchor(tx, &self.inner.trust))
     }
 
     /// The trusted ones only (`trust::listed_anchors`).
@@ -269,16 +269,16 @@ impl AuditRetention for PostgresAudit {
         if n == 0 {
             return Ok(Vec::new());
         }
-        self.inner
-            .store
-            .read(|tx| trust::listed_anchors(tx, &self.inner.trust, AnchorList::Before(before, n)))
+        self.inner.store.fenced_snapshot(|tx| {
+            trust::listed_anchors(tx, &self.inner.trust, AnchorList::Before(before, n))
+        })
     }
 
     /// The trusted ones only: an anchor nobody signed is never shipped.
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
-        self.inner
-            .store
-            .read(|tx| trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped))
+        self.inner.store.fenced_snapshot(|tx| {
+            trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped)
+        })
     }
 
     /// As the prune login when one is set (`with_prune_login`): only the prune role may
@@ -410,8 +410,9 @@ impl AuditRetention for PostgresAudit {
 
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
         let store = self.inner.prune.as_ref().unwrap_or(&self.inner.store);
-        // Most ticks find nothing to delete: say so without a write transaction.
-        if !store.read(trust::any_deleting)? {
+        // Most ticks find nothing to delete: say so without a write transaction (but fenced:
+        // a node that does not lead answers `NotLeader`, not "nothing to do").
+        if !store.fenced_snapshot(trust::any_deleting)? {
             return Ok(PruneStep::default());
         }
         let n = limit(batch_rows.max(1));
@@ -480,7 +481,7 @@ impl PostgresAudit {
     ) -> Result<PrunePlan, AuditError> {
         let keys = &self.inner.trust;
         let walk = self.inner.walk;
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let in_progress = trust::prune_blocker(tx, keys)?.is_some();
             let anchor = trust::signed_anchor(tx, keys)?;
             let floor = anchor.as_ref().map_or(0, |a| a.anchor.through_seq);
@@ -634,7 +635,7 @@ impl PostgresAudit {
             .prune_fail_at
             .load(std::sync::atomic::Ordering::SeqCst);
         // 1. The guards and what is signed, in one snapshot.
-        let start = inner.store.snapshot(|tx| {
+        let start = inner.store.fenced_snapshot(|tx| {
             let mut ctx = PgChainTx::new(tx, false, &inner.trust);
             ctx.walk = inner.walk;
             inner.check_handed_off(&mut ctx)?;
@@ -711,9 +712,13 @@ impl PostgresAudit {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
             let deadline = std::time::Instant::now() + chain_engine::SIGNING_BUDGET;
             let _ = self.request_pass(deadline, None);
-            outcome.checkpoint_after = self
-                .checkpoint_covering(prepared.entry.seq)?
-                .filter(|cp| cp.seq == prepared.entry.seq);
+            // The prune committed: a node deposed since then answers what is true, the prune
+            // with no "after" checkpoint (the new leader's signer owes it), not `NotLeader`.
+            outcome.checkpoint_after = match self.checkpoint_covering(prepared.entry.seq) {
+                Ok(cp) => cp.filter(|cp| cp.seq == prepared.entry.seq),
+                Err(AuditError::NotLeader { .. } | AuditError::LeaderFenced { .. }) => None,
+                Err(e) => return Err(e),
+            };
         }
         Ok(outcome)
     }

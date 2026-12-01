@@ -1,6 +1,7 @@
--- Version 5 of the Postgres schema (ADR-0037 section 8, plan PR 6): the prune anchors of
--- audit retention (ADR-0015), as SQLite's version 5 has them, and the triggers that keep the
--- audit tables append-only. Every function has its `search_path` fixed to `pg_catalog`, the
+-- Version 5 of the Postgres schema (ADR-0037 section 8, plans PR 6 and PR 7): the prune
+-- anchors of audit retention (ADR-0015), as SQLite's version 5 has them, the triggers that
+-- keep the audit tables append-only, and those that keep the leader's epoch and lease to
+-- their rules (ADR-0037 section 2). Every function has its `search_path` fixed to `pg_catalog`, the
 -- store's schema and `pg_temp`, in that order (`pg_temp` named last, or Postgres searches it
 -- first for tables), names every table with its schema (`{schema}` is put in by the
 -- migration), and is owned by the role that runs the migration (`attenuo_migrate`), never by
@@ -56,6 +57,35 @@ BEGIN
         RAISE EXCEPTION 'attenuo: the audit head row is missing';
     END IF;
 END $$;
+
+-- The leader epoch now, with its row locked `FOR SHARE` until the transaction ends, as the
+-- fence of every write locks it (ADR-0037 section 2, rule 3): a takeover, which updates the
+-- row, waits for this transaction, so the epoch cannot change under it. A missing row is an
+-- error.
+CREATE FUNCTION cluster_epoch_locked() RETURNS BIGINT LANGUAGE plpgsql VOLATILE
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    cur BIGINT;
+BEGIN
+    SELECT e.epoch INTO cur FROM {schema}.cluster_epoch e WHERE e.id = 1 FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attenuo: the leader epoch row is missing';
+    END IF;
+    RETURN cur;
+END $$;
+
+-- The store's fence (ADR-0037 section 2, rule 3): whether the leader epoch is `mine`, with
+-- its row locked `FOR SHARE` until the transaction ends. It runs as the schema's owner, so a
+-- role that writes needs no `UPDATE` grant on `cluster_epoch` to take the share lock: the
+-- prune role gets only `EXECUTE` on this, and so cannot lock the row `FOR UPDATE` (which
+-- would stop every writer). It reads one row and locks nothing else.
+CREATE FUNCTION cluster_fence(mine BIGINT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    PERFORM 1 FROM {schema}.cluster_epoch e WHERE e.id = 1 AND e.epoch = mine FOR SHARE;
+    RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION cluster_fence(BIGINT) FROM PUBLIC;
 
 -- A delete of an `audit` row: only by the prune role, and only at or below the newest
 -- anchor's `through_seq`, which a signed anchor stands for (the prune checks the signature
@@ -141,21 +171,24 @@ $$;
 -- hex digits. Its `record_id` is the record's `id`, and its `at` is the record's `at`: RFC 3339
 -- text, as the store writes it, of a time both Postgres and the store read (the age checks
 -- compare the rows' times as `timestamptz`), at most a day ahead of the clock unless the
--- schema's owner writes it. Its epoch is the head's, or one more.
+-- schema's owner writes it. Its epoch is the leader epoch now (`cluster_epoch`, locked
+-- `FOR SHARE` until the commit, so no takeover commits in between).
 CREATE FUNCTION audit_chain_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
     h RECORD;
     before TEXT;
+    leader BIGINT;
 BEGIN
     IF NEW.prev_hash !~ '^[0-9a-f]{64}$' OR NEW.entry_hash !~ '^[0-9a-f]{64}$' THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % has a malformed hash', NEW.seq;
     END IF;
-    SELECT * INTO h FROM {schema}.audit_head_row();
-    IF NEW.epoch IS NULL OR NEW.epoch < h.head_epoch OR NEW.epoch > h.head_epoch + 1 THEN
-        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the head''s is %',
-            NEW.seq, NEW.epoch, h.head_epoch;
+    leader := {schema}.cluster_epoch_locked();
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the leader epoch is %',
+            NEW.seq, NEW.epoch, leader;
     END IF;
+    SELECT * INTO h FROM {schema}.audit_head_row();
     IF NEW.seq <= h.head_seq THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % is not past the head at seq %',
             NEW.seq, h.head_seq;
@@ -196,53 +229,44 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- `audit_head` only grows, in seq and in epoch, and keeps its one row. The epoch grows by one
--- at most in a transaction (the leader fence of PR 7 moves it), and not once the head moved in
--- that transaction: `epoch_xid` names the transaction that last raised it, `seq_xid` the one
--- that last moved the seq, both set here only. So the rows a transaction adds before it raises
--- the epoch, which are of the epoch before, are never committed under the raised one: the head
--- must move over them before their check at commit passes, and once it moved the epoch stays.
--- (Moving the seq and raising the epoch in one statement, as an append of a new epoch does,
--- is one move: the rows are then checked against the raised epoch.) A savepoint does not help:
--- the transaction id is the top-level one.
+-- `audit_head` only grows, in seq and in epoch, and keeps its one row. A change of it is made
+-- at the leader epoch now (`cluster_epoch`, locked `FOR SHARE` until the commit): its epoch
+-- is set to that epoch, never to another, and no other transaction can change the epoch row
+-- before the commit. `seq_xid` is set here only: the id of the transaction that last moved
+-- the head, which `cluster_epoch_guard` reads to refuse a takeover in that same transaction
+-- (so a transaction that moved the head over rows of one epoch cannot raise the epoch before
+-- they commit, even after running its commit checks early).
 CREATE FUNCTION audit_head_grows() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
-    me BIGINT := pg_catalog.pg_current_xact_id()::text::bigint;
+    leader BIGINT;
 BEGIN
-    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.seq < OLD.seq OR NEW.epoch < OLD.epoch
-       OR NEW.epoch > OLD.epoch + 1 THEN
+    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.seq < OLD.seq OR NEW.epoch < OLD.epoch THEN
         RAISE EXCEPTION 'attenuo: the audit head only moves forward';
     END IF;
-    IF NEW.epoch_xid IS DISTINCT FROM OLD.epoch_xid
-       OR NEW.seq_xid IS DISTINCT FROM OLD.seq_xid THEN
-        RAISE EXCEPTION 'attenuo: the audit head''s epoch_xid and seq_xid are set by its '
-            'trigger only';
-    END IF;
-    IF NEW.epoch > OLD.epoch THEN
-        IF OLD.epoch_xid IS NOT DISTINCT FROM me THEN
-            RAISE EXCEPTION 'attenuo: the audit head''s epoch grows by one at most in a '
-                'transaction';
+    NEW.seq_xid := OLD.seq_xid;
+    IF (NEW.seq, NEW.entry_hash, NEW.epoch) IS DISTINCT FROM (OLD.seq, OLD.entry_hash, OLD.epoch)
+    THEN
+        NEW.seq_xid := pg_catalog.pg_current_xact_id();
+        leader := {schema}.cluster_epoch_locked();
+        IF NEW.epoch IS DISTINCT FROM leader THEN
+            RAISE EXCEPTION 'attenuo: the audit head moves at the leader epoch %, not at %',
+                leader, NEW.epoch;
         END IF;
-        IF OLD.seq_xid IS NOT DISTINCT FROM me THEN
-            RAISE EXCEPTION 'attenuo: the audit head''s epoch is raised before the head moves '
-                'in a transaction, or with it, never after';
-        END IF;
-        NEW.epoch_xid := me;
-    END IF;
-    IF NEW.seq > OLD.seq THEN
-        NEW.seq_xid := me;
     END IF;
     RETURN NEW;
 END $$;
 
 -- At commit (ADR-0037 section 8, trigger 4): `audit_head` names the largest seq of `audit`
 -- and its hash. So no row is committed without the head moved over it, and no head is
--- committed that names a row that is not there. And a row is of the head's epoch when its
--- check runs, at commit or earlier (`SET CONSTRAINTS ... IMMEDIATE`), which is once the head
--- moved over it; the head's epoch is not raised after that in the same transaction
--- (`audit_head_grows`). So every row a transaction commits is of the head's epoch at commit,
--- and the epochs of the rows never go down along the chain.
+-- committed that names a row that is not there. And a row is of the leader epoch when its
+-- check runs, at commit or earlier (`SET CONSTRAINTS ... IMMEDIATE`). Its insert locked the
+-- leader epoch row `FOR SHARE` and found the row's epoch there, so no other transaction can
+-- raise the epoch before this one ends: a deposed leader's row never commits after the
+-- takeover. The transaction itself cannot raise it either once it moved the head over the
+-- row, which the check needs (`cluster_epoch_guard` reads `audit_head.seq_xid`). A row is
+-- also of the head's epoch: no rule here, as it follows from the two above (the head moved
+-- over the row at the leader epoch, which cannot change before the commit).
 CREATE FUNCTION audit_head_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -251,9 +275,10 @@ DECLARE
     top_hash TEXT;
 BEGIN
     SELECT * INTO h FROM {schema}.audit_head_row();
-    IF TG_TABLE_NAME = 'audit' AND NEW.epoch IS DISTINCT FROM h.head_epoch THEN
-        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, the head''s is % at '
-            'commit', NEW.seq, NEW.epoch, h.head_epoch;
+    IF TG_TABLE_NAME = 'audit' AND NEW.epoch IS DISTINCT FROM
+       (SELECT e.epoch FROM {schema}.cluster_epoch e WHERE e.id = 1) THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is of epoch %, not the leader epoch '
+            'at commit', NEW.seq, NEW.epoch;
     END IF;
     SELECT a.seq, a.entry_hash INTO top_seq, top_hash
         FROM {schema}.audit a ORDER BY a.seq DESC LIMIT 1;
@@ -451,3 +476,103 @@ CREATE TRIGGER audit_meta_changes BEFORE INSERT OR UPDATE OR DELETE ON audit_met
     FOR EACH ROW EXECUTE FUNCTION audit_meta_guard();
 CREATE TRIGGER audit_meta_no_truncate BEFORE TRUNCATE ON audit_meta
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+
+-- The leader fence (ADR-0037 section 2). The two rows are made by the migration and only
+-- updated: no insert, delete or truncate.
+CREATE FUNCTION cluster_refuse() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    RAISE EXCEPTION 'attenuo: % on % is refused: the leader rows are only updated',
+        TG_OP, TG_TABLE_NAME;
+END $$;
+
+-- The leader's lease changes in two ways only. A renewal (or a release) keeps its node and
+-- epoch and moves `lease_until`, to any time up to 60 seconds past the database's clock. A
+-- takeover names a node, raises the epoch by one, and only once the lease ran out by the
+-- database's clock at the start of the transaction (`now()`; a transaction held open only
+-- makes that earlier). The database cannot tell the holder from another login of the same
+-- role: whoever holds the runtime credential can release a live lease and take it in one
+-- transaction, any number of times (each step one epoch more). What holds all the same: the
+-- epoch never goes down nor skips, and a takeover still waits for every write that holds the
+-- epoch's share lock, so no write of the old epoch commits after it.
+CREATE FUNCTION cluster_lease_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.node_id IS NULL OR NEW.lease_until IS NULL
+       OR NEW.lease_until > pg_catalog.clock_timestamp() + interval '60 seconds' THEN
+        RAISE EXCEPTION 'attenuo: a leader lease names a node and runs at most 60 seconds '
+            'past the database clock';
+    END IF;
+    IF NEW.node_id = OLD.node_id AND NEW.epoch = OLD.epoch THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.epoch IS DISTINCT FROM OLD.epoch + 1 THEN
+        RAISE EXCEPTION 'attenuo: a takeover raises the leader lease''s epoch by one, from %',
+            OLD.epoch;
+    END IF;
+    IF NOT (OLD.lease_until < pg_catalog.now()) THEN
+        RAISE EXCEPTION 'attenuo: the leader lease of epoch % has not run out: it is not '
+            'taken over', OLD.epoch;
+    END IF;
+    RETURN NEW;
+END $$;
+
+-- The leader epoch moves only by a takeover: one more, to the node and epoch the lease names
+-- (the lease is taken first, in the same transaction: `cluster_agrees` checks at commit that
+-- both rows name the same node and epoch).
+CREATE FUNCTION cluster_epoch_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    l RECORD;
+BEGIN
+    SELECT c.node_id, c.epoch INTO l FROM {schema}.cluster_lease c WHERE c.id = 1;
+    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.epoch IS DISTINCT FROM OLD.epoch + 1
+       OR NEW.node_id IS NULL OR NEW.node_id IS DISTINCT FROM l.node_id
+       OR NEW.epoch IS DISTINCT FROM l.epoch THEN
+        RAISE EXCEPTION 'attenuo: the leader epoch moves only by a takeover: one more, to the '
+            'node that took the lease';
+    END IF;
+    IF (SELECT h.seq_xid FROM {schema}.audit_head h WHERE h.id = 1)
+       = pg_catalog.pg_current_xact_id() THEN
+        RAISE EXCEPTION 'attenuo: no takeover in a transaction that moved the audit head';
+    END IF;
+    RETURN NEW;
+END $$;
+
+-- At commit: the lease and the epoch name the same node and epoch. So a takeover raises both
+-- in one transaction, and a lease taken without the epoch (or the other way) never commits.
+CREATE FUNCTION cluster_agrees() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    e RECORD;
+    l RECORD;
+BEGIN
+    SELECT x.node_id, x.epoch INTO e FROM {schema}.cluster_epoch x WHERE x.id = 1;
+    SELECT x.node_id, x.epoch INTO l FROM {schema}.cluster_lease x WHERE x.id = 1;
+    IF e.epoch IS NULL OR l.epoch IS NULL OR e.epoch IS DISTINCT FROM l.epoch
+       OR e.node_id IS DISTINCT FROM l.node_id THEN
+        RAISE EXCEPTION 'attenuo: the leader lease and the leader epoch name another node or '
+            'epoch at commit';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER cluster_epoch_no_insert_delete BEFORE INSERT OR DELETE ON cluster_epoch
+    FOR EACH ROW EXECUTE FUNCTION cluster_refuse();
+CREATE TRIGGER cluster_epoch_no_truncate BEFORE TRUNCATE ON cluster_epoch
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_refuse();
+CREATE TRIGGER cluster_epoch_takeover BEFORE UPDATE ON cluster_epoch
+    FOR EACH ROW EXECUTE FUNCTION cluster_epoch_guard();
+CREATE CONSTRAINT TRIGGER cluster_epoch_agrees AFTER UPDATE ON cluster_epoch
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION cluster_agrees();
+
+CREATE TRIGGER cluster_lease_no_insert_delete BEFORE INSERT OR DELETE ON cluster_lease
+    FOR EACH ROW EXECUTE FUNCTION cluster_refuse();
+CREATE TRIGGER cluster_lease_no_truncate BEFORE TRUNCATE ON cluster_lease
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_refuse();
+CREATE TRIGGER cluster_lease_renew_or_take BEFORE UPDATE ON cluster_lease
+    FOR EACH ROW EXECUTE FUNCTION cluster_lease_guard();
+CREATE CONSTRAINT TRIGGER cluster_lease_agrees AFTER UPDATE ON cluster_lease
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION cluster_agrees();

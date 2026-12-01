@@ -153,13 +153,17 @@ fn the_runtime_role_cannot_extend_or_refill_the_chain() {
             head_to(8)
         )),
         "P0001",
-        "the head's is 1",
+        "the leader epoch is 1",
     );
-    refused_with(
-        runtime("UPDATE audit_head SET epoch = epoch + 2 WHERE id = 1"),
-        "P0001",
-        "only moves forward",
-    );
+    for raise in ["epoch + 1", "epoch + 2"] {
+        refused_with(
+            runtime(&format!(
+                "UPDATE audit_head SET epoch = {raise} WHERE id = 1"
+            )),
+            "P0001",
+            "moves at the leader epoch 1",
+        );
+    }
     // A checkpoint past the head, or of another hash than the row's.
     refused_with(
         runtime(
@@ -468,7 +472,7 @@ fn the_prune_login_needs_only_the_prune_role() {
     };
     let issuer = issuer();
     let open = || {
-        PostgresAudit::open(&with_role("attenuo_runtime"))
+        PostgresAudit::open(&with_role("attenuo_runtime"), &schema.fence)
             .unwrap()
             .with_drain_interval(StdDuration::from_secs(3600))
             .with_checkpointing(issuer.detached_signer(), 2)
@@ -584,7 +588,7 @@ fn a_schema_without_its_audit_triggers_is_refused() {
         .execute_batch("ALTER TABLE audit DISABLE TRIGGER audit_chain")
         .unwrap();
     for err in [
-        PostgresLeaseStore::open(&schema.config).unwrap_err(),
+        PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err(),
         PostgresLeaseStore::migrate(&schema.config).unwrap_err(),
     ] {
         assert!(err.to_string().contains("(audit_chain)"), "{err}");
@@ -592,12 +596,42 @@ fn a_schema_without_its_audit_triggers_is_refused() {
     admin
         .execute_batch("ALTER TABLE audit ENABLE TRIGGER audit_chain")
         .unwrap();
-    PostgresLeaseStore::open(&schema.config).unwrap();
+    PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
+    // The leader fence's triggers too, and its tables.
+    for (table, trigger) in [
+        ("cluster_epoch", "cluster_epoch_no_insert_delete"),
+        ("cluster_epoch", "cluster_epoch_no_truncate"),
+        ("cluster_epoch", "cluster_epoch_takeover"),
+        ("cluster_epoch", "cluster_epoch_agrees"),
+        ("cluster_lease", "cluster_lease_no_insert_delete"),
+        ("cluster_lease", "cluster_lease_no_truncate"),
+        ("cluster_lease", "cluster_lease_renew_or_take"),
+        ("cluster_lease", "cluster_lease_agrees"),
+    ] {
+        admin
+            .execute_batch(&format!("ALTER TABLE {table} DISABLE TRIGGER {trigger}"))
+            .unwrap();
+        let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
+        assert!(err.to_string().contains(&format!("({trigger})")), "{err}");
+        admin
+            .execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER {trigger}"))
+            .unwrap();
+    }
+    PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
+    admin
+        .execute_batch("ALTER TABLE cluster_lease RENAME TO cluster_lease_gone")
+        .unwrap();
+    let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
+    assert!(err.to_string().contains("no leader fence tables"), "{err}");
+    admin
+        .execute_batch("ALTER TABLE cluster_lease_gone RENAME TO cluster_lease")
+        .unwrap();
+    PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
     admin
         .execute_batch("ALTER TABLE audit_head RENAME TO audit_head_gone")
         .unwrap();
     for err in [
-        PostgresLeaseStore::open(&schema.config).unwrap_err(),
+        PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err(),
         PostgresLeaseStore::migrate(&schema.config).unwrap_err(),
     ] {
         assert!(err.to_string().contains("drop it"), "{err}");
