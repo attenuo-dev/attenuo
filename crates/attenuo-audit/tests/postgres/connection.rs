@@ -68,13 +68,28 @@ fn serve(mut sock: impl Read + Write, reply: &[u8]) -> Vec<u8> {
     rest
 }
 
+/// The first client of a non-blocking listener, or `None` when none came within 30 s, so a
+/// test whose client never connects fails instead of hanging.
+fn accept<S>(mut try_accept: impl FnMut() -> std::io::Result<S>) -> Option<S> {
+    let mut sock = None;
+    eventually(|| {
+        sock = try_accept().ok();
+        sock.is_some()
+    });
+    sock
+}
+
 /// A fake server on `127.0.0.1` that sends `reply` to the first client; the thread answers
 /// what the client sent after it.
 fn tcp_fake(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
     let handle = std::thread::spawn(move || {
-        let (sock, _) = listener.accept().unwrap();
+        let Some(sock) = accept(|| listener.accept().map(|(s, _)| s)) else {
+            return b"no client came".to_vec();
+        };
+        sock.set_nonblocking(false).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         serve(sock, &reply)
@@ -85,8 +100,12 @@ fn tcp_fake(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
 /// The same on a Unix socket in `dir`, for port 5999.
 fn unix_fake(dir: &std::path::Path, reply: Vec<u8>) -> std::thread::JoinHandle<Vec<u8>> {
     let listener = std::os::unix::net::UnixListener::bind(dir.join(".s.PGSQL.5999")).unwrap();
+    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let (sock, _) = listener.accept().unwrap();
+        let Some(sock) = accept(|| listener.accept().map(|(s, _)| s)) else {
+            return b"no client came".to_vec();
+        };
+        sock.set_nonblocking(false).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         serve(sock, &reply)

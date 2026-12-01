@@ -589,10 +589,10 @@ fn the_role_script_limits_the_runtime_role() {
         .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
     a.execute_batch(
-        "DO $$ BEGIN IF NOT (SELECT proconfig = ARRAY['search_path=pg_catalog, attenuo'] \
-         FROM pg_proc WHERE proname = 'run_spans_no_update' \
-         AND pronamespace = 'attenuo'::regnamespace) THEN RAISE EXCEPTION 'search_path'; \
-         END IF; END $$",
+        "DO $$ BEGIN IF (SELECT proconfig FROM pg_proc WHERE proname = 'run_spans_no_update' \
+         AND pronamespace = 'attenuo'::regnamespace) \
+         IS DISTINCT FROM ARRAY['search_path=pg_catalog, attenuo'] \
+         THEN RAISE EXCEPTION 'search_path'; END IF; END $$",
     )
     .unwrap();
     // A schema of that name owned by another role is refused, not taken over.
@@ -603,6 +603,14 @@ fn the_role_script_limits_the_runtime_role() {
         .unwrap_err();
     a.execute_batch(&format!("DROP SCHEMA {taken}")).unwrap();
     assert!(err.to_string().contains("not attenuo_migrate"), "{err}");
+    // An existing attenuo role with more power than the script gives is refused, not kept.
+    a.execute_batch("ALTER ROLE attenuo_prune CREATEDB")
+        .unwrap();
+    let err = a.execute_batch(ROLES_SQL).unwrap_err();
+    a.execute_batch("ALTER ROLE attenuo_prune NOCREATEDB")
+        .unwrap();
+    assert!(err.to_string().contains("attenuo_prune"), "{err}");
+    a.execute_batch(ROLES_SQL).unwrap();
 }
 
 /// `url` with its user replaced by `user` (a `postgres://` URL or a `key=value` string).
