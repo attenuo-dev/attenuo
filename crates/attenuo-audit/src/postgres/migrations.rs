@@ -255,14 +255,16 @@ CREATE TABLE audit_meta (
 INSERT INTO audit_meta (key, value) VALUES
     ('entry_hash', 'attenuo-audit-entry-v2'),
     ('min_reader_version', '1');
--- `epoch_xid` is the transaction that last raised `epoch`: set by the head trigger (version
--- 5), so that the epoch moves by one at most in a transaction.
+-- `epoch_xid` is the transaction that last raised `epoch`, `seq_xid` the one that last moved
+-- `seq`: set by the head trigger (version 5), so that the epoch moves by one at most in a
+-- transaction, and never after the head moved in it.
 CREATE TABLE audit_head (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
     seq        BIGINT   NOT NULL CHECK (seq >= 0),
     entry_hash TEXT     NOT NULL,
     epoch      BIGINT   NOT NULL,
-    epoch_xid  BIGINT   NULL
+    epoch_xid  BIGINT   NULL,
+    seq_xid    BIGINT   NULL
 );
 INSERT INTO audit_head (id, seq, entry_hash, epoch)
     VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000', 0);
@@ -687,9 +689,9 @@ fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
 ///
 /// The audit tables as ADR-0037 section 8 lists them: the runtime role inserts into `audit`,
 /// `checkpoints` and `audit_anchors` and never updates or deletes them (the triggers refuse
-/// it too), changes only `shipped_at` of an anchor, moves `audit_head`, and inserts and
-/// deletes pending records. Only `attenuo_prune` marks an anchor done and deletes audit rows and
-/// checkpoints, and only those a prune anchor covers (the delete triggers).
+/// it too), moves `audit_head`, and inserts and deletes pending records. Only `attenuo_prune`
+/// marks an anchor done or shipped and deletes audit rows and checkpoints, and only those a
+/// prune anchor covers (the delete triggers).
 fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
     if role_exists(tx, "attenuo_runtime")? {
         let tables = RUNTIME_TABLES.join(", ");
@@ -701,7 +703,6 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              REVOKE UPDATE ON run_spans FROM attenuo_runtime;
              GRANT SELECT ON budget_meta, schema_migrations TO attenuo_runtime;
              GRANT SELECT, INSERT ON audit, checkpoints, audit_anchors TO attenuo_runtime;
-             GRANT UPDATE (shipped_at) ON audit_anchors TO attenuo_runtime;
              GRANT SELECT, UPDATE ON audit_head TO attenuo_runtime;
              GRANT SELECT, INSERT, DELETE ON audit_pending TO attenuo_runtime;
              GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
@@ -715,7 +716,7 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT ON audit_head TO attenuo_prune;
              GRANT SELECT, DELETE ON audit, checkpoints TO attenuo_prune;
              GRANT SELECT ON audit_anchors TO attenuo_prune;
-             GRANT UPDATE (state) ON audit_anchors TO attenuo_prune;"
+             GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_prune;"
         ))?;
     }
     Ok(())

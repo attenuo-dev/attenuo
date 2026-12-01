@@ -57,6 +57,47 @@ fn entry_link(tx: &mut Tx<'_>, seq: u64) -> Result<Option<(String, String)>, Aud
         .transpose()
 }
 
+/// Rows the age check reads in one query.
+const AGE_PAGE: i64 = 256;
+
+/// The first entry in `(floor, through]` written after `cutoff`, or at or after `before`, with
+/// its time. Every entry in the range is looked at, not the one at `through`: the runtime role
+/// can append rows of any time (the chain trigger ties a row's `at` to its record's, not to
+/// the clock), so the times of the rows do not grow with their seqs. Postgres compares the
+/// times at microseconds, so the query takes the rows from a millisecond before either bound
+/// and the times are compared here, as the guard compares them.
+pub(super) fn first_too_new(
+    tx: &mut Tx<'_>,
+    floor: u64,
+    through: u64,
+    cutoff: OffsetDateTime,
+    before: Option<OffsetDateTime>,
+) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
+    let from = before.map_or(cutoff, |b| b.min(cutoff));
+    let from = super::fmt_time(from)?;
+    let mut lo = super::big(floor, "seq")?;
+    let hi = super::big(through, "seq")?;
+    loop {
+        let rows = tx.query(
+            "SELECT seq, at FROM audit WHERE seq > $1 AND seq <= $2 \
+             AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
+             ORDER BY seq LIMIT $4",
+            &[&lo, &hi, &from, &AGE_PAGE],
+        )?;
+        for r in &rows {
+            let seq: i64 = get(r, 0)?;
+            let at = parse_time(&get::<String>(r, 1)?)?;
+            if at > cutoff || before.is_some_and(|b| at >= b) {
+                return Ok(Some((seq_of(seq)?, at)));
+            }
+            lo = seq;
+        }
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < AGE_PAGE {
+            return Ok(None);
+        }
+    }
+}
+
 /// The first record of any delegation chain whose root lease is still in the registry (the
 /// `leases` table of the same schema), as on SQLite: one lookup per root lease on
 /// `audit_chain_id_idx`.
@@ -90,6 +131,17 @@ impl PruneTx for PgChainTx<'_, '_> {
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError> {
         self.flush()?;
         entry_link(self.tx, seq)
+    }
+
+    /// Every entry in the range, not the boundary's only (`first_too_new`).
+    fn first_too_recent(
+        &mut self,
+        floor: u64,
+        through: u64,
+        cutoff: OffsetDateTime,
+    ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
+        self.flush()?;
+        first_too_new(self.tx, floor, through, cutoff, None)
     }
 
     fn live_run_seq(&mut self) -> Result<Option<u64>, AuditError> {
@@ -184,10 +236,13 @@ impl AuditRetention for PostgresAudit {
             .read(|tx| trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped))
     }
 
+    /// As the prune login when one is set (`with_prune_login`): only the prune role may
+    /// mark an anchor shipped (ADR-0037's update of PR 6).
     fn mark_anchor_shipped(&self, through_seq: u64, at: OffsetDateTime) -> Result<(), AuditError> {
         let through = super::big(through_seq, "seq")?;
         let at = fmt_utc(at);
-        self.inner.store.write(|tx| {
+        let store = self.inner.prune.as_ref().unwrap_or(&self.inner.store);
+        store.write(|tx| {
             tx.execute(
                 "UPDATE audit_anchors SET shipped_at = $2 \
                  WHERE through_seq = $1 AND shipped_at IS NULL",
@@ -287,8 +342,10 @@ impl AuditRetention for PostgresAudit {
                     "the log was pruned while the export was written".to_string(),
                 ));
             }
+            // A page starts at `next` and skips no seq: an export never covers a hole.
+            super::log::contiguous(&page, next, floor.unwrap_or(0))?;
             let Some(last) = page.last().map(|e| e.seq) else {
-                break;
+                return Err(super::trust::missing(next, floor.unwrap_or(0)));
             };
             let mut text = String::new();
             for e in page.iter().filter(|e| e.seq <= through) {
@@ -419,31 +476,16 @@ impl PostgresAudit {
             if let Some(l) = live {
                 limit(l.saturating_sub(1), PruneGuard::LiveRun.code(), &mut upper);
             }
+            // The newest time among the rows a prune through `upper` deletes, not the
+            // boundary's (`first_too_new`): a prune ends before the first row too recent.
             if upper > floor {
-                let mut old_enough = |seq: u64| -> Result<Option<&'static str>, AuditError> {
-                    let Some((_, at)) = entry_link(tx, seq)? else {
-                        return Ok(Some(PruneGuard::NotAtCheckpoint.code()));
-                    };
-                    let t = parse_time(&at)?;
-                    Ok(if t > cutoff {
-                        Some(PruneGuard::TooRecent.code())
-                    } else if before.is_some_and(|b| t >= b) {
-                        Some("before")
+                if let Some((seq, at)) = first_too_new(tx, floor, upper, cutoff, before)? {
+                    let code = if at > cutoff {
+                        PruneGuard::TooRecent.code()
                     } else {
-                        None
-                    })
-                };
-                if let Some(code) = old_enough(upper)? {
-                    let (mut lo, mut hi) = (floor, upper - 1);
-                    while lo < hi {
-                        let mid = lo + (hi - lo).div_ceil(2);
-                        if old_enough(mid)?.is_none() {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
-                        }
-                    }
-                    limit(lo, code, &mut upper);
+                        "before"
+                    };
+                    limit(seq - 1, code, &mut upper);
                 }
             }
             let mut found: Option<(Checkpoint, String)> = None;

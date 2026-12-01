@@ -200,12 +200,10 @@ fn the_newest_signed_checkpoint_is_looked_for_in_256_rows() {
     )
     .unwrap();
     assert_eq!(a.last_checkpoint().unwrap().map(|c| c.seq), Some(4));
-    as_role(
-        &schema,
-        "attenuo_runtime",
-        &forged_checkpoints("BETWEEN 260 AND 261", 4),
-    )
-    .unwrap();
+    // 256 forged rows above it: the real one is the 257th, past the scan.
+    as_role(&schema, "attenuo_runtime", &forged_checkpoints("= 260", 4)).unwrap();
+    assert_eq!(a.last_checkpoint().unwrap(), None);
+    as_role(&schema, "attenuo_runtime", &forged_checkpoints("= 261", 4)).unwrap();
     assert_eq!(a.last_checkpoint().unwrap(), None);
 }
 
@@ -602,8 +600,8 @@ fn each_anchor_guard_refuses_on_its_own() {
 }
 
 /// The head of an empty log stays at 0; the head's epoch grows by one at most in a
-/// transaction, savepoints or not; and every row a transaction commits is of the head's
-/// epoch at commit.
+/// transaction, savepoints or not, and never after the head moved in it; and every row a
+/// transaction commits is of the head's epoch at commit, even with its check run early.
 #[test]
 fn the_head_and_the_epochs_hold_per_transaction() {
     let Some(schema) = setup("the_head_and_the_epochs_hold_per_transaction") else {
@@ -652,15 +650,57 @@ fn the_head_and_the_epochs_hold_per_transaction() {
         "P0001",
         "the head's is 1 at commit",
     );
-    // With the head raised to that epoch in the same transaction: taken (rolled back here,
-    // so that the handle's appends, of the fixed epoch, go on).
+    // With the head raised to that epoch in the same transaction, before the head moves or
+    // in the same statement: taken (rolled back here, so that the handle's appends, of the
+    // fixed epoch, go on).
+    let move_and_raise = "UPDATE audit_head SET seq = 3, entry_hash = (SELECT entry_hash FROM \
+                          audit WHERE seq = 3), epoch = epoch + 1 WHERE id = 1";
+    for stmt in [
+        format!("{row}; {raise}; {}; SELECT 1 / 0", head_to(3)),
+        format!("{row}; {move_and_raise}; SELECT 1 / 0"),
+    ] {
+        refused_with(sql(&schema, &stmt), "22012", "division by zero");
+    }
+    // Raised after the head moved in the transaction: refused, savepoint or not.
+    for stmt in [
+        format!("{row}; {}; {raise}", head_to(3)),
+        format!(
+            "{row}; {}; SAVEPOINT s; {raise}; RELEASE SAVEPOINT s",
+            head_to(3)
+        ),
+    ] {
+        refused_with(sql(&schema, &stmt), "P0001", "never after");
+    }
+    // A row of the head's epoch, its check run early, then the epoch raised: the row would
+    // be committed under the raised epoch. Refused.
+    let same = forged_row(
+        3,
+        "SELECT entry_hash FROM audit WHERE seq = 2",
+        "e3",
+        r#"{"id":"e3"}"#,
+        "(SELECT epoch FROM audit_head WHERE id = 1)",
+    );
     refused_with(
         sql(
             &schema,
-            &format!("{row}; {}; {raise}; SELECT 1 / 0", head_to(3)),
+            &format!(
+                "{same}; {}; SET CONSTRAINTS ALL IMMEDIATE; {raise}",
+                head_to(3)
+            ),
         ),
-        "22012",
-        "division by zero",
+        "P0001",
+        "never after",
+    );
+    // Without the early check: refused at commit.
+    refused_with(
+        sql(&schema, &format!("{same}; {raise}; {}", head_to(3))),
+        "P0001",
+        "the head's is 2 at commit",
+    );
+    refused_with(
+        sql(&schema, "UPDATE audit_head SET seq_xid = 7 WHERE id = 1"),
+        "P0001",
+        "set by its trigger only",
     );
     // One raise in a transaction is taken.
     refused_with(
@@ -729,6 +769,63 @@ fn the_owner_repairs_with_the_trigger_disabled_in_one_transaction() {
     );
 }
 
+/// The repair of an epoch the runtime role raised (this build appends at its fixed epoch, so
+/// its appends stop): the owner disables the head's trigger, sets the epoch back and the two
+/// transaction ids to NULL, runs the deferred checks, and enables the trigger again, in one
+/// transaction. Enabling it with the checks still pending fails (55006).
+#[test]
+fn the_owner_repairs_a_raised_epoch() {
+    let Some(schema) = with_roles("the_owner_repairs_a_raised_epoch") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let name = &schema.config.schema;
+    sql(
+        &schema,
+        &format!(
+            "GRANT USAGE ON SCHEMA {name} TO attenuo_migrate; \
+             ALTER TABLE audit_head OWNER TO attenuo_migrate; \
+             ALTER TABLE audit OWNER TO attenuo_migrate"
+        ),
+    )
+    .unwrap();
+    as_role(
+        &schema,
+        "attenuo_runtime",
+        "UPDATE audit_head SET epoch = epoch + 1 WHERE id = 1",
+    )
+    .unwrap();
+    assert!(a.append(record(1)).is_err());
+    let owner = |stmt: &str| as_role(&schema, "attenuo_migrate", stmt);
+    let set_back = "ALTER TABLE audit_head DISABLE TRIGGER audit_head_forward; \
+                    UPDATE audit_head SET epoch = 1, epoch_xid = NULL, seq_xid = NULL \
+                    WHERE id = 1;";
+    refused_with(
+        owner(&format!(
+            "{set_back} ALTER TABLE audit_head ENABLE TRIGGER audit_head_forward"
+        )),
+        "55006",
+        "pending trigger events",
+    );
+    owner(&format!(
+        "{set_back} SET CONSTRAINTS ALL IMMEDIATE; \
+         ALTER TABLE audit_head ENABLE TRIGGER audit_head_forward"
+    ))
+    .unwrap();
+    assert_eq!(a.append(record(2)).unwrap().seq, 2);
+    assert!(a.verify_chain().unwrap().ok);
+    // The trigger is on again.
+    refused_with(
+        sql(
+            &schema,
+            "UPDATE audit_head SET epoch = epoch - 1 WHERE id = 1",
+        ),
+        "P0001",
+        "only moves forward",
+    );
+}
+
 /// A record whose text holds a backslash and then `u0000` (no U+0000 in it) is stored and
 /// reads back the same: only the escape of U+0000 is refused.
 #[test]
@@ -754,4 +851,289 @@ fn a_backslash_before_u0000_is_stored() {
     r.reason = "nul\u{0}".into();
     assert!(a.append(r).is_err());
     assert!(a.verify_chain().unwrap().ok);
+}
+
+/// Rows that do not verify are checked once (M1 of the third review): 256 planted anchors,
+/// each with a forged checkpoint, cost the first read 256 or so signature checks and every
+/// later read none, until a key is added; then they are checked once more.
+#[test]
+fn rows_that_do_not_verify_are_checked_once() {
+    let Some(schema) = with_roles("rows_that_do_not_verify_are_checked_once") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = pruned_through_2(&schema, &issuer);
+    let mut prev = 2;
+    let mut plants = Vec::new();
+    for k in 0..256u64 {
+        let t = 8 + 2 * k;
+        plants.push(plant(t, 7, prev, 2, "2026-01-01T00:00:00Z"));
+        prev = t;
+    }
+    as_role(&schema, "attenuo_runtime", &plants.join("; ")).unwrap();
+    let reads = |a: &PostgresAudit| {
+        assert_eq!(a.len().unwrap(), 517);
+        assert_eq!(a.range(3, 2).unwrap().len(), 2);
+        assert_eq!(a.entry_at(3).unwrap().map(|e| e.seq), Some(3));
+        assert_eq!(
+            a.newest_anchor().unwrap().map(|x| x.anchor.through_seq),
+            Some(2)
+        );
+        a.last_checkpoint().unwrap();
+    };
+    let start = a.signature_checks();
+    reads(&a);
+    let first = a.signature_checks() - start;
+    assert!((256..=600).contains(&first), "{first}");
+    for _ in 0..3 {
+        reads(&a);
+    }
+    assert_eq!(a.signature_checks() - start, first);
+    // A key added: a row that did not verify may now, so each is checked once more.
+    let a = a.with_trusted_keys(&keys(&crate::audit::issuer()));
+    let start = a.signature_checks();
+    reads(&a);
+    let again = a.signature_checks() - start;
+    assert!(again >= 256, "{again}");
+    reads(&a);
+    assert_eq!(a.signature_checks() - start, again);
+}
+
+/// Handle `a` does not hold the key of handle `c`, whose prune deletes rows: while rows are
+/// missing past `a`'s floor, every read of `a` fails rather than answer over the hole; before
+/// the first delete and once `c` marked its prune done, `a` reads as `c` does.
+#[test]
+fn a_read_never_answers_over_a_hole_another_handle_left() {
+    let Some(schema) = setup("a_read_never_answers_over_a_hole_another_handle_left") else {
+        return;
+    };
+    let (first, second) = (issuer(), issuer());
+    let c = signed(&schema, &second, 2).with_trusted_keys(&keys(&first));
+    for i in 0..10 {
+        c.append(record(i)).unwrap();
+        c.settle_checkpoints().unwrap();
+    }
+    let a = signed(&schema, &first, 100);
+    c.prune_through_expecting(6, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    assert_eq!(a.len().unwrap(), 11);
+    assert_eq!(seqs(&a), (1..=11).collect::<Vec<_>>());
+    assert_eq!(c.prune_step(3).unwrap().deleted, 3);
+    let hole = |e: &AuditError| matches!(e, AuditError::Corrupt { seq: 1, detail } if detail.contains("is missing"));
+    let e = a.len().unwrap_err();
+    assert!(hole(&e), "{e:?}");
+    let e = a.range(1, 100).unwrap_err();
+    assert!(hole(&e), "{e:?}");
+    let e = a.range(5, 100).unwrap_err();
+    assert!(hole(&e), "{e:?}");
+    let e = a.entry_at(5).unwrap_err();
+    assert!(hole(&e), "{e:?}");
+    let mut out = Vec::new();
+    let e = a
+        .write_export(1, 9, "2026-01-01T00:00:00Z".into(), &mut out)
+        .unwrap_err();
+    assert!(hole(&e), "{e:?}");
+    // `c` trusts its anchor: it reads from 7.
+    assert_eq!(c.len().unwrap(), 5);
+    while !c.prune_step(100).unwrap().done {}
+    assert_eq!(a.len().unwrap(), 5);
+    assert_eq!(seqs(&a), (7..=11).collect::<Vec<_>>());
+    let mut out = Vec::new();
+    assert_eq!(
+        a.write_export(7, 9, "2026-01-01T00:00:00Z".into(), &mut out)
+            .unwrap(),
+        3
+    );
+}
+
+/// With both credentials (the runtime role plants an anchor, the prune role deletes under it
+/// by hand and does not mark it done): a row missing in the middle fails every read that
+/// covers it, and the rows missing from the floor up fail every read. `len` counts from the
+/// head and cannot see a hole in the middle.
+#[test]
+fn a_read_never_answers_over_a_hole_deleted_by_hand() {
+    let Some(schema) = with_roles("a_read_never_answers_over_a_hole_deleted_by_hand") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    for i in 0..10 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    a.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    while !a.prune_step(100).unwrap().done {}
+    as_role(
+        &schema,
+        "attenuo_runtime",
+        &plant(12, 11, 4, 4, "2026-01-01T00:00:00Z"),
+    )
+    .unwrap();
+    as_role(&schema, "attenuo_prune", "DELETE FROM audit WHERE seq = 7").unwrap();
+    let at = |seq: u64| move |e: &AuditError| matches!(e, AuditError::Corrupt { seq: s, .. } if *s == seq);
+    assert_eq!(a.len().unwrap(), 9);
+    let e = a.range(5, 100).unwrap_err();
+    assert!(at(7)(&e), "{e:?}");
+    assert_eq!(a.range(5, 2).unwrap().len(), 2);
+    let e = a.entry_at(7).unwrap_err();
+    assert!(at(7)(&e), "{e:?}");
+    assert_eq!(a.entry_at(6).unwrap().map(|e| e.seq), Some(6));
+    let mut out = Vec::new();
+    let e = a
+        .write_export(5, 13, "2026-01-01T00:00:00Z".into(), &mut out)
+        .unwrap_err();
+    assert!(at(7)(&e), "{e:?}");
+    as_role(
+        &schema,
+        "attenuo_prune",
+        "DELETE FROM audit WHERE seq BETWEEN 5 AND 9",
+    )
+    .unwrap();
+    for e in [
+        a.len().map(|_| ()).unwrap_err(),
+        a.range(1, 100).map(|_| ()).unwrap_err(),
+        a.entry_at(10).map(|_| ()).unwrap_err(),
+        a.write_export(5, 13, "2026-01-01T00:00:00Z".into(), &mut Vec::new())
+            .map(|_| ())
+            .unwrap_err(),
+    ] {
+        assert!(at(5)(&e), "{e:?}");
+    }
+}
+
+/// `signing_kids` names only the keys of rows that verify: a forged checkpoint naming a key
+/// nobody has does not make a server refuse to start. The name is in `unverified_kids`, for
+/// a warning.
+#[test]
+fn only_rows_that_verify_name_a_signing_key() {
+    let Some(schema) = with_roles("only_rows_that_verify_name_a_signing_key") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    let real = a.signing_kids().unwrap();
+    assert_eq!(real.len(), 1);
+    assert!(a.unverified_kids().unwrap().is_empty());
+    let made_up = format!("kid-{}", "made-up");
+    as_role(
+        &schema,
+        "attenuo_runtime",
+        &format!(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT 3, \
+             entry_hash, 't', '{made_up}', 's' FROM audit WHERE seq = 3; {}",
+            forged_checkpoints("= 1", 2)
+        ),
+    )
+    .unwrap();
+    assert_eq!(a.signing_kids().unwrap(), real);
+    assert_eq!(
+        a.unverified_kids().unwrap().into_iter().collect::<Vec<_>>(),
+        [made_up]
+    );
+}
+
+/// The anchors listed below a seq: a done anchor the handle has no key for is listed (the
+/// prune role marked it done after it checked it), and the listing pages past planted rows.
+#[test]
+fn a_done_anchor_is_listed_without_its_key() {
+    let Some(schema) = with_roles("a_done_anchor_is_listed_without_its_key") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = pruned_through_2(&schema, &issuer);
+    let mut prev = 2;
+    let mut plants = Vec::new();
+    for k in 0..70u64 {
+        let t = 8 + 2 * k;
+        plants.push(plant(t, 7, prev, 2, "2026-01-01T00:00:00Z"));
+        prev = t;
+    }
+    as_role(&schema, "attenuo_runtime", &plants.join("; ")).unwrap();
+    let listed = |log: &PostgresAudit, n| -> Vec<u64> {
+        log.anchors_before(u64::MAX, n)
+            .unwrap()
+            .iter()
+            .map(|x| x.anchor.through_seq)
+            .collect()
+    };
+    assert_eq!(listed(&a, 1), [2]);
+    assert_eq!(listed(&a, 5), [2]);
+    let b = signed(&schema, &crate::audit::issuer(), 100);
+    assert_eq!(listed(&b, 5), [2]);
+    assert!(b.unshipped_anchors().unwrap().len() == 1);
+}
+
+/// A `deleting` anchor older than the newest one that does not verify stops a prune with an
+/// error that names it, not as a prune in progress. Only the owner can build this state (an
+/// anchor below the newest is refused by the insert trigger): defence in depth.
+#[test]
+fn an_older_deleting_anchor_that_does_not_verify_stops_a_prune() {
+    let Some(schema) = with_roles("an_older_deleting_anchor_that_does_not_verify_stops_a_prune")
+    else {
+        return;
+    };
+    let issuer = issuer();
+    let a = pruned_through_2(&schema, &issuer);
+    for i in 10..14 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    untriggered(
+        &schema,
+        &format!(
+            "{ANCHOR_COLUMNS} VALUES (1, repeat('e', 64), 2, repeat('f', 64), NULL, NULL, 't', \
+             'k', 's', 'deleting', NULL)"
+        ),
+    );
+    let named = |e: &AuditError| matches!(e, AuditError::Storage(m) if m.contains("through seq 1 does not verify"));
+    let e = a.prune_plan(PlanBound::Through(10), &limits()).unwrap_err();
+    assert!(named(&e), "{e:?}");
+    let e = a
+        .prune_through_expecting(8, None, &Default::default(), &limits(), &prune_record)
+        .unwrap_err();
+    assert!(named(&e), "{e:?}");
+    // The reads start after the done anchor as before.
+    assert_eq!(a.first_retained_seq().unwrap(), 3);
+}
+
+/// Only the prune role marks an anchor shipped: the trigger refuses another role, even one
+/// given the column (the migrations give it to the prune role only).
+#[test]
+fn only_the_prune_role_marks_an_anchor_shipped() {
+    let Some(schema) = with_roles("only_the_prune_role_marks_an_anchor_shipped") else {
+        return;
+    };
+    let issuer = issuer();
+    let _a = pruned_through_2(&schema, &issuer);
+    let ship = "UPDATE audit_anchors SET shipped_at = 'x' WHERE through_seq = 2";
+    refused_with(
+        as_role(&schema, "attenuo_runtime", ship),
+        "42501",
+        "permission denied",
+    );
+    sql(
+        &schema,
+        "GRANT UPDATE (shipped_at) ON audit_anchors TO attenuo_runtime",
+    )
+    .unwrap();
+    refused_with(
+        as_role(&schema, "attenuo_runtime", ship),
+        "P0001",
+        "only the prune role marks an anchor shipped",
+    );
+    as_role(&schema, "attenuo_prune", ship).unwrap();
+    refused_with(
+        as_role(
+            &schema,
+            "attenuo_prune",
+            "UPDATE audit_anchors SET shipped_at = 'y'",
+        ),
+        "P0001",
+        "changes only its state and shipped_at, once",
+    );
 }

@@ -500,6 +500,13 @@ fn the_prune_login_needs_only_the_prune_role() {
         "",
     );
     assert_eq!(main.append(record(9)).unwrap().seq, 8);
+    // Only the prune login marks an anchor shipped: the runtime role has no grant for it.
+    assert_eq!(main.unshipped_anchors().unwrap().len(), 1);
+    let err = main.mark_anchor_shipped(2, now()).unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    assert_eq!(main.unshipped_anchors().unwrap().len(), 1);
+    pruner.mark_anchor_shipped(2, now()).unwrap();
+    assert!(main.unshipped_anchors().unwrap().is_empty());
 }
 
 /// The runtime role cannot raise `min_reader_version` (a migration's), write a marker that is

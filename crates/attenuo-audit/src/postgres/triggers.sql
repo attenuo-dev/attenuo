@@ -138,7 +138,9 @@ $$;
 -- `entry_hash` of the row at `seq - 1` when that row is there (an earlier row of the same
 -- statement counts), else the head's hash, the head being at `seq - 1` (the genesis hash at
 -- seq 0). Its `entry_hash` is `audit_entry_hash` of the row, with both hashes 64 lower-case
--- hex digits. Its `record_id` is the record's `id`, and its epoch is the head's, or one more.
+-- hex digits. Its `record_id` is the record's `id`, and its `at` is the record's `at`: RFC 3339
+-- text, as the store writes it, of a time Postgres reads (the age checks compare the rows'
+-- times as `timestamptz`). Its epoch is the head's, or one more.
 CREATE FUNCTION audit_chain_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -174,13 +176,26 @@ BEGIN
     IF NEW.record_id IS DISTINCT FROM (NEW.record_json::json ->> 'id') THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % names another record id', NEW.seq;
     END IF;
+    IF NEW.at IS NULL OR NEW.at IS DISTINCT FROM (NEW.record_json::json ->> 'at')
+       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?'
+                     '(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % names another time than its record',
+            NEW.seq;
+    END IF;
+    -- A date that does not exist (February 30) fails here.
+    PERFORM NEW.at::timestamptz;
     RETURN NEW;
 END $$;
 
 -- `audit_head` only grows, in seq and in epoch, and keeps its one row. The epoch grows by one
--- at most in a transaction (the leader fence of PR 7 moves it): `epoch_xid` names the
--- transaction that last raised it, and is set here only. A savepoint does not help: the
--- transaction id is the top-level one.
+-- at most in a transaction (the leader fence of PR 7 moves it), and not once the head moved in
+-- that transaction: `epoch_xid` names the transaction that last raised it, `seq_xid` the one
+-- that last moved the seq, both set here only. So the rows a transaction adds before it raises
+-- the epoch, which are of the epoch before, are never committed under the raised one: the head
+-- must move over them before their check at commit passes, and once it moved the epoch stays.
+-- (Moving the seq and raising the epoch in one statement, as an append of a new epoch does,
+-- is one move: the rows are then checked against the raised epoch.) A savepoint does not help:
+-- the transaction id is the top-level one.
 CREATE FUNCTION audit_head_grows() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -190,22 +205,35 @@ BEGIN
        OR NEW.epoch > OLD.epoch + 1 THEN
         RAISE EXCEPTION 'attenuo: the audit head only moves forward';
     END IF;
+    IF NEW.epoch_xid IS DISTINCT FROM OLD.epoch_xid
+       OR NEW.seq_xid IS DISTINCT FROM OLD.seq_xid THEN
+        RAISE EXCEPTION 'attenuo: the audit head''s epoch_xid and seq_xid are set by its '
+            'trigger only';
+    END IF;
     IF NEW.epoch > OLD.epoch THEN
         IF OLD.epoch_xid IS NOT DISTINCT FROM me THEN
             RAISE EXCEPTION 'attenuo: the audit head''s epoch grows by one at most in a '
                 'transaction';
         END IF;
+        IF OLD.seq_xid IS NOT DISTINCT FROM me THEN
+            RAISE EXCEPTION 'attenuo: the audit head''s epoch is raised before the head moves '
+                'in a transaction, or with it, never after';
+        END IF;
         NEW.epoch_xid := me;
-    ELSIF NEW.epoch_xid IS DISTINCT FROM OLD.epoch_xid THEN
-        RAISE EXCEPTION 'attenuo: the audit head''s epoch_xid is set by its trigger only';
+    END IF;
+    IF NEW.seq > OLD.seq THEN
+        NEW.seq_xid := me;
     END IF;
     RETURN NEW;
 END $$;
 
 -- At commit (ADR-0037 section 8, trigger 4): `audit_head` names the largest seq of `audit`
 -- and its hash. So no row is committed without the head moved over it, and no head is
--- committed that names a row that is not there. And every row a transaction inserted is of
--- the head's epoch as the transaction commits it: the epochs of the rows never go down.
+-- committed that names a row that is not there. And a row is of the head's epoch when its
+-- check runs, at commit or earlier (`SET CONSTRAINTS ... IMMEDIATE`), which is once the head
+-- moved over it; the head's epoch is not raised after that in the same transaction
+-- (`audit_head_grows`). So every row a transaction commits is of the head's epoch at commit,
+-- and the epochs of the rows never go down along the chain.
 CREATE FUNCTION audit_head_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -297,8 +325,9 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- An anchor changes only its `state` (deleting to done, by the prune role) and `shipped_at`
--- (set once).
+-- An anchor changes only its `state` (deleting to done) and `shipped_at` (set once), both by
+-- the prune role only: the runtime role could otherwise mark an anchor shipped that the sink
+-- never got, and turn off the guard that waits for it.
 CREATE FUNCTION audit_anchor_update_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 BEGIN
@@ -313,6 +342,9 @@ BEGIN
     END IF;
     IF NEW.state IS DISTINCT FROM OLD.state AND NOT {schema}.audit_may_prune() THEN
         RAISE EXCEPTION 'attenuo: only the prune role marks an anchor done';
+    END IF;
+    IF NEW.shipped_at IS DISTINCT FROM OLD.shipped_at AND NOT {schema}.audit_may_prune() THEN
+        RAISE EXCEPTION 'attenuo: only the prune role marks an anchor shipped';
     END IF;
     RETURN NEW;
 END $$;

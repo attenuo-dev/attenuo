@@ -231,6 +231,29 @@ pub(crate) trait PruneTx: CheckpointTx {
     /// A store fault.
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError>;
 
+    /// The first entry in `(floor, through]` written after `cutoff`, with its time: what the
+    /// age guard refuses. By default only the entry at `through` is looked at, as on SQLite,
+    /// whose one writer stamps the times in the order of the seqs. Postgres looks at every
+    /// entry in the range: the runtime role can append rows of any time (ADR-0037's update of
+    /// PR 6), so the boundary's time says nothing of the rows below it.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or a stored time that does not parse.
+    fn first_too_recent(
+        &mut self,
+        floor: u64,
+        through: u64,
+        cutoff: OffsetDateTime,
+    ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
+        let _ = floor;
+        let Some((_, at)) = self.entry_link(through)? else {
+            return Ok(None);
+        };
+        let at = parse_time(&at)?;
+        Ok((at > cutoff).then_some((through, at)))
+    }
+
     /// The first seq of any delegation chain whose root lease is still in the registry.
     ///
     /// # Errors
@@ -1121,8 +1144,8 @@ fn check_guards<T: PruneTx + ?Sized>(
     }
     let cp = tx.checkpoint_at(through)?;
     let link = tx.entry_link(through)?;
-    let (cp, at) = match (cp, link) {
-        (Some(cp), Some((hash, at))) if cp.head_hash == hash => (cp, at),
+    let cp = match (cp, link) {
+        (Some(cp), Some((hash, _))) if cp.head_hash == hash => cp,
         _ => {
             return Err(refused(
                 PruneGuard::NotAtCheckpoint,
@@ -1133,12 +1156,11 @@ fn check_guards<T: PruneTx + ?Sized>(
             ))
         }
     };
-    let at = parse_time(&at)?;
-    if at > age_cutoff(limits) {
+    if let Some((seq, at)) = tx.first_too_recent(floor, through, age_cutoff(limits))? {
         return Err(refused(
             PruneGuard::TooRecent,
             format!(
-                "the entry at seq {through} was written at {}, less than [audit.retention] \
+                "the entry at seq {seq} was written at {}, less than [audit.retention] \
                  min_age_seconds ({}) ago",
                 fmt_utc(at),
                 limits.min_age.whole_seconds()

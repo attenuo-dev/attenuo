@@ -31,6 +31,7 @@
 //! know counts as unsigned: fail closed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use tokio_postgres::Row;
@@ -56,7 +57,8 @@ macro_rules! anchor_columns {
     };
 }
 
-/// Signatures remembered as verified, at most (the set is emptied when full).
+/// Signatures remembered as verified, and as not verified, at most each (a set is emptied
+/// when full).
 const SEEN_MAX: usize = 4096;
 
 /// Checkpoint rows a search for the newest signed one looks at, at most: past that the bound
@@ -70,20 +72,35 @@ pub(super) const ANCHOR_SCAN_MAX: usize = 256;
 /// Rows one statement of a scan reads.
 const PAGE: i64 = 64;
 
-/// The keys a handle trusts, and the signatures it verified already.
+/// The keys a handle trusts, and the signatures it checked already: the rows are never
+/// changed (only an anchor's state and `shipped_at`, which no signature covers), so a row
+/// checked once needs no second check under the same keys. Rows that do not verify are
+/// remembered too, so that rows the runtime role inserts cost each read a lookup, not a
+/// signature check (ADR-0037's update of PR 6).
 #[derive(Debug, Default)]
 pub(super) struct Trust {
     keys: Mutex<BTreeMap<String, Vec<u8>>>,
     seen: Mutex<BTreeSet<[u8; 32]>>,
+    failed: Mutex<BTreeSet<[u8; 32]>>,
+    /// Whether a row that does not verify was logged: once per handle.
+    warned: AtomicBool,
+    /// Signature checks made (tests).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) checks: std::sync::atomic::AtomicU64,
 }
 
 impl Trust {
-    /// Trust `key` under `kid` from now on.
+    /// Trust `key` under `kid` from now on. A row that did not verify may now: the ones
+    /// remembered as not verified are forgotten.
     pub(super) fn add(&self, kid: String, key: Vec<u8>) {
         self.keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(kid, key);
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether `cp` carries a valid signature by a trusted key.
@@ -128,6 +145,15 @@ impl Trust {
         {
             return true;
         }
+        // Held across the check, so that a key added meanwhile empties the set after this
+        // row is put in it, never before.
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed.contains(&id) {
+            return false;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ok = self
             .keys
             .lock()
@@ -135,11 +161,27 @@ impl Trust {
             .get(kid)
             .is_some_and(|key| attenuo_token::verify_detached(key, context, payload, signature));
         if ok {
+            drop(failed);
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
             if seen.len() >= SEEN_MAX {
                 seen.clear();
             }
             seen.insert(id);
+        } else {
+            if failed.len() >= SEEN_MAX {
+                failed.clear();
+            }
+            failed.insert(id);
+            drop(failed);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    kid,
+                    "a checkpoint or prune anchor row in the Postgres audit log does not verify \
+                     under a key this handle trusts; it is passed over. If a retired key \
+                     signed it, give that key to the handle (the JWKS); otherwise the schema \
+                     owner removes the row (ADR-0037, repairs). Logged once."
+                );
+            }
         }
         ok
     }
@@ -414,6 +456,14 @@ pub(super) fn trusted_anchor(
     tx: &mut Tx<'_>,
     trust: &Trust,
 ) -> Result<Option<StoredAnchor>, AuditError> {
+    Ok(trusted_and_passed(tx, trust)?.0)
+}
+
+/// [`trusted_anchor`], and whether a `deleting` anchor that does not verify was passed over.
+fn trusted_and_passed(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<(Option<StoredAnchor>, bool), AuditError> {
     let done = anchors_below(tx, i64::MAX, Some("done"))?
         .into_iter()
         .next();
@@ -426,11 +476,11 @@ pub(super) fn trusted_anchor(
         for a in rows {
             let t = bound(a.anchor.through_seq);
             if t <= floor {
-                return Ok(done);
+                return Ok((done, passed > 0));
             }
             below = t;
             if trust.anchor(&a.anchor) {
-                return Ok(Some(a));
+                return Ok((Some(a), passed > 0));
             }
             passed += 1;
             if passed > ANCHOR_SCAN_MAX {
@@ -438,7 +488,7 @@ pub(super) fn trusted_anchor(
             }
         }
         if !full {
-            return Ok(done);
+            return Ok((done, passed > 0));
         }
     }
 }
@@ -632,31 +682,42 @@ pub(super) fn listed_anchors(
     trust: &Trust,
     list: AnchorList,
 ) -> Result<Vec<StoredAnchor>, AuditError> {
-    let rows = match list {
-        AnchorList::Before(before, _) => tx.query(
-            concat!(
-                "SELECT ",
-                anchor_columns!(),
-                " FROM audit_anchors WHERE through_seq < $1 ORDER BY through_seq DESC"
-            ),
-            &[&bound(before)],
-        )?,
-        AnchorList::Unshipped => tx.query(
-            concat!(
-                "SELECT ",
-                anchor_columns!(),
-                " FROM audit_anchors WHERE shipped_at IS NULL ORDER BY through_seq"
-            ),
-            &[],
-        )?,
-    };
     let mut out = Vec::new();
-    for row in &rows {
-        let a = anchor_of(row)?;
-        if trust.anchor_trusted(&a) {
-            out.push(a);
-            if matches!(list, AnchorList::Before(_, n) if out.len() >= n) {
-                break;
+    match list {
+        // A page at a time, so that a read of a few reads a few pages, not every row.
+        AnchorList::Before(before, n) => {
+            let mut below = bound(before);
+            while out.len() < n {
+                let rows = anchors_below(tx, below, None)?;
+                let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+                for a in rows {
+                    below = bound(a.anchor.through_seq);
+                    if trust.anchor_trusted(&a) {
+                        out.push(a);
+                        if out.len() >= n {
+                            break;
+                        }
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        AnchorList::Unshipped => {
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    anchor_columns!(),
+                    " FROM audit_anchors WHERE shipped_at IS NULL ORDER BY through_seq"
+                ),
+                &[],
+            )?;
+            for row in &rows {
+                let a = anchor_of(row)?;
+                if trust.anchor_trusted(&a) {
+                    out.push(a);
+                }
             }
         }
     }
@@ -708,30 +769,101 @@ pub(super) fn rows_for_verify(
     Ok((checkpoints, anchors))
 }
 
-/// The `kid`s named by the checkpoints at or past `floor` and by the anchors, whether they
-/// verify or not (a key the handle does not hold cannot be told from a forged name). The
-/// server uses them only to refuse: to start, or to drop a key, while a row names it.
+/// The `kid`s of the checkpoints at or past `floor` and of the anchors: first those of rows
+/// that verify under a key the handle trusts, then the names the other rows carry (a key the
+/// handle does not hold cannot be told from a forged name, so these are for a warning only).
+/// The server refuses to start, or to drop a key, while a row that verifies names it.
 ///
 /// # Errors
 ///
 /// A store fault.
-pub(super) fn named_kids(tx: &mut Tx<'_>, floor: i64) -> Result<BTreeSet<String>, AuditError> {
-    tx.query(
-        "SELECT kid FROM checkpoints WHERE seq >= $1 UNION SELECT kid FROM audit_anchors",
+pub(super) fn named_kids(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    floor: i64,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), AuditError> {
+    let mut verified = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    let checkpoints = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM checkpoints WHERE seq >= $1 ORDER BY seq"
+        ),
         &[&floor],
-    )?
-    .iter()
-    .map(|r| get(r, 0))
-    .collect()
+    )?;
+    for row in &checkpoints {
+        let cp = checkpoint_of(row)?;
+        if trust.checkpoint(&cp) {
+            verified.insert(cp.kid);
+        } else {
+            other.insert(cp.kid);
+        }
+    }
+    let anchors = tx.query(
+        concat!(
+            "SELECT ",
+            anchor_columns!(),
+            " FROM audit_anchors ORDER BY through_seq"
+        ),
+        &[],
+    )?;
+    for row in &anchors {
+        let a = anchor_of(row)?;
+        if trust.anchor(&a.anchor) {
+            verified.insert(a.anchor.kid);
+        } else {
+            other.insert(a.anchor.kid);
+        }
+    }
+    other.retain(|k| !verified.contains(k));
+    Ok((verified, other))
 }
 
 /// The first seq a read returns is past this: the trusted anchor's `through_seq`, or 0.
 ///
+/// When a `deleting` anchor above it does not verify, a prune this handle cannot check may
+/// have deleted rows past the floor (another handle's, signed by a key this one lacks, or rows
+/// deleted by hand): then the row past the floor must be there, or the read fails rather than
+/// answer over a hole. The deletes go from the oldest row up, so a step's hole starts there.
+///
 /// # Errors
 ///
-/// As [`trusted_anchor`].
+/// As [`trusted_anchor`]; [`AuditError::Corrupt`] when the row past the floor is missing
+/// in that case.
 pub(super) fn read_floor(tx: &mut Tx<'_>, trust: &Trust) -> Result<u64, AuditError> {
-    Ok(trusted_anchor(tx, trust)?.map_or(0, |a| a.anchor.through_seq))
+    let (anchor, passed) = trusted_and_passed(tx, trust)?;
+    let floor = anchor.map_or(0, |a| a.anchor.through_seq);
+    if passed {
+        let next = floor.saturating_add(1);
+        if next <= head_seq(tx)? && !row_there(tx, next)? {
+            return Err(missing(next, floor));
+        }
+    }
+    Ok(floor)
+}
+
+/// Whether `audit` holds a row at `seq`.
+fn row_there(tx: &mut Tx<'_>, seq: u64) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM audit WHERE seq = $1)",
+            &[&bound(seq)],
+        )?,
+        0,
+    )
+}
+
+/// The error of a read that finds the row at `seq` missing past the floor at `floor`.
+pub(super) fn missing(seq: u64, floor: u64) -> AuditError {
+    AuditError::Corrupt {
+        seq,
+        detail: format!(
+            "the row is missing, past the newest prune anchor this handle trusts (through seq \
+             {floor}): a prune under an anchor this handle cannot verify deleted rows. Give \
+             the handle every key of the JWKS; otherwise see ADR-0037, repairs"
+        ),
+    }
 }
 
 /// The head's seq, read in `tx`.
@@ -744,39 +876,232 @@ pub(super) fn head_seq(tx: &mut Tx<'_>) -> Result<u64, AuditError> {
 
 #[cfg(test)]
 mod tests {
-    /// No module but this one reads the checkpoint or anchor tables: every checkpoint or
-    /// anchor the store acts on comes through the verified readers above.
+    use std::path::{Path, PathBuf};
+
+    /// Files that may name the two tables anywhere: this module, the schema (`migrations.rs`,
+    /// the SQL it runs) and the SQLite store, which has tables of its own of the same names.
+    const FREE: &[&str] = &[
+        "postgres/trust.rs",
+        "postgres/migrations.rs",
+        "postgres/triggers.sql",
+        "postgres/roles.sql",
+        "sqlite/",
+    ];
+
+    /// Every other string in the crate's source that names either table, word for word (white
+    /// space aside): the writes the signer and a prune make, and messages. A new one fails the
+    /// test until it is added here, after a look at whether it reads a row.
+    const ALLOWED: &[&str] = &[
+        // log.rs: the signer stores a checkpoint it signed.
+        "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ($1, $2, $3, $4, \
+         $5) ON CONFLICT (seq) DO NOTHING",
+        // retention.rs: a prune inserts its anchor, a step deletes and marks done, the sink's
+        // delivery marks shipped.
+        "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+         previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) VALUES \
+         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
+        "UPDATE audit_anchors SET shipped_at = $2 WHERE through_seq = $1 AND shipped_at IS NULL",
+        "DELETE FROM checkpoints WHERE seq < $1",
+        "UPDATE audit_anchors SET state = 'done' WHERE through_seq = $1",
+        // Messages.
+        "the checkpoint at seq {} was signed by kid `{}`, but kid `{current_kid}` signs \
+         checkpoints now; it is not stored and is signed again",
+        "the key that signs checkpoints",
+        "checkpoints have a canonical form",
+        "shipped checkpoints have a canonical form",
+        "shipped checkpoints, line {}: {e}",
+        "the sink holds two different checkpoints for this seq (lines {} and {}): the seq was \
+         signed again after the first was shipped",
+        "checkpoints",
+        "attenuo-audit: a thread of the Postgres audit log did not stop within {} s and is \
+         abandoned; the checkpoints owed are signed at the next start",
+        "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+    ];
+
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The string literals of Rust source `src`, a line continuation (`\` and a line end)
+    /// taken out, comments left out.
+    fn literals(src: &str) -> Vec<String> {
+        let b: Vec<char> = src.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                '/' if b.get(i + 1) == Some(&'/') => {
+                    while i < b.len() && b[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if b.get(i + 1) == Some(&'*') => {
+                    i += 2;
+                    while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                '\'' => {
+                    // A char literal ('x', '\n', '\u{..}'), or a lifetime.
+                    if b.get(i + 1) == Some(&'\\') {
+                        i += 2;
+                        while i < b.len() && b[i] != '\'' {
+                            i += 1;
+                        }
+                        i += 1;
+                    } else if b.get(i + 2) == Some(&'\'') {
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                'r' if (b.get(i + 1) == Some(&'"') || b.get(i + 1) == Some(&'#'))
+                    && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_')) =>
+                {
+                    let mut j = i + 1;
+                    let mut hashes = 0;
+                    while b.get(j) == Some(&'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if b.get(j) != Some(&'"') {
+                        i += 1;
+                        continue;
+                    }
+                    j += 1;
+                    let start = j;
+                    let end = loop {
+                        if b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#')) {
+                            break j;
+                        }
+                        j += 1;
+                    };
+                    out.push(b[start..end].iter().collect());
+                    i = end + 1 + hashes;
+                }
+                '"' => {
+                    let mut j = i + 1;
+                    let mut text = String::new();
+                    while b[j] != '"' {
+                        if b[j] == '\\' {
+                            if b[j + 1] == '\n' {
+                                j += 2;
+                                while b[j].is_whitespace() {
+                                    j += 1;
+                                }
+                                text.push(' ');
+                                continue;
+                            }
+                            text.push(b[j]);
+                            j += 1;
+                        }
+                        text.push(b[j]);
+                        j += 1;
+                    }
+                    out.push(text);
+                    i = j + 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    /// Whether `text` names either table: any case, quoted or schema-qualified.
+    fn names_a_table(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        ["checkpoints", "audit_anchors"].iter().any(|t| {
+            lower.match_indices(t).any(|(i, _)| {
+                let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let before = i.checked_sub(1).map(|k| lower.as_bytes()[k]);
+                let after = lower.as_bytes().get(i + t.len()).copied();
+                !before.is_some_and(word) && !after.is_some_and(word)
+            })
+        })
+    }
+
+    fn flat(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// No code but this module reads the checkpoint or anchor tables: every checkpoint or
+    /// anchor the store acts on comes through the verified readers above. Any string in the
+    /// crate's source that names either table, in any form, fails the test unless its file
+    /// is in [`FREE`] or the string is one of [`ALLOWED`].
     #[test]
     fn only_trust_reads_checkpoints_and_anchors() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/postgres");
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name == "trust.rs" {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&root, &mut all);
+        let allowed: Vec<String> = ALLOWED.iter().map(|a| flat(a)).collect();
+        let mut used = vec![false; allowed.len()];
+        let mut rust = 0;
+        for path in &all {
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(path).unwrap();
+            if FREE
+                .iter()
+                .any(|f| name == *f || (f.ends_with('/') && name.starts_with(f)))
+            {
                 continue;
             }
-            seen += 1;
-            let src = std::fs::read_to_string(&path).unwrap();
-            let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
-            for table in ["checkpoints", "audit_anchors"] {
-                let from = format!("FROM {table}");
-                for (i, _) in flat.match_indices(&from) {
-                    let before = &flat[..i];
-                    assert!(
-                        before.ends_with("DELETE "),
-                        "{name} reads `{table}` outside trust.rs: ...{}",
-                        &flat[i.saturating_sub(60)..(i + 40).min(flat.len())]
-                    );
-                }
+            if !name.ends_with(".rs") {
+                assert!(
+                    !names_a_table(&src),
+                    "{name} names a checkpoint or anchor table"
+                );
+                continue;
             }
+            rust += 1;
             for decoder in ["checkpoint_of", "anchor_of"] {
                 assert!(
                     !src.contains(decoder),
                     "{name} names {decoder}, which only trust.rs may use"
                 );
             }
+            for text in literals(&src) {
+                if !names_a_table(&text) {
+                    continue;
+                }
+                let text = flat(&text);
+                let Some(k) = allowed.iter().position(|a| *a == text) else {
+                    panic!("{name} names a checkpoint or anchor table outside trust.rs: {text}");
+                };
+                used[k] = true;
+            }
         }
-        assert!(seen >= 10, "found {seen} modules in {}", dir.display());
+        assert!(rust >= 30, "found {rust} Rust files in {}", root.display());
+        for (a, used) in ALLOWED.iter().zip(used) {
+            assert!(used, "no longer in the source, take it out of ALLOWED: {a}");
+        }
+    }
+
+    /// The scan finds the forms a plain search for `FROM <table>` misses.
+    #[test]
+    fn the_scan_finds_every_form_of_a_name() {
+        let src = r##"
+            // checkpoints in a comment is no read
+            let lifetime: &'a str = "x"; let c = '"';
+            let a = "SELECT 1 FROM audit a JOIN Checkpoints c ON true";
+            let b = "SELECT 1 FROM audit a, \
+                     checkpoints c";
+            let c = "SELECT 1 FROM attenuo.\"audit_anchors\"";
+            let d = r#"UPDATE x SET y = 1 RETURNING (SELECT 1 FROM CHECKPOINTS)"#;
+            let e = "audit_anchorsx and xcheckpoints";
+        "##;
+        let found: Vec<bool> = literals(src).iter().map(|t| names_a_table(t)).collect();
+        assert_eq!(found, [false, true, true, true, true, false]);
     }
 }

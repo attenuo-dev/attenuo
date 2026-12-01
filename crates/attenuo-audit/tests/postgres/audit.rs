@@ -326,13 +326,21 @@ pub(crate) fn as_role(schema: &Schema, role: &str, stmt: &str) -> Result<(), Aud
 }
 
 /// A row at `seq` that links to `prev` (an SQL expression) and hashes right, holding
-/// `json` (a record id `id`) at `epoch`: what a writer with the INSERT grant can build.
+/// `json` (a record id `id`) at `epoch`: what a writer with the INSERT grant can build. Its
+/// `at` is the record's, as the chain trigger wants; a record with none gets one.
 pub(crate) fn forged_row(seq: u64, prev: &str, id: &str, json: &str, epoch: &str) -> String {
+    let json = match json.strip_prefix('{') {
+        Some(rest) if !json.contains(r#""at":"#) => {
+            format!(r#"{{"at":"2026-10-22T21:00:00Z",{rest}"#)
+        }
+        _ => json.to_string(),
+    };
     format!(
         "INSERT INTO audit (seq, prev_hash, entry_hash, record_id, at, decision, reason, \
          originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
          arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
-         SELECT {seq}, x.p, audit_entry_hash({seq}, x.p, x.j), '{id}', 't', 'allow', 'r', \
+         SELECT {seq}, x.p, audit_entry_hash({seq}, x.p, x.j), '{id}', x.j::json ->> 'at', \
+         'allow', 'r', \
          's', '[]', 0, 'd', '[]', 'srv', 'tool', 'ad', NULL, '[]', x.j, 'decision', NULL, \
          {epoch} FROM (SELECT ({prev})::text AS p, '{}'::text AS j) x",
         json.replace('\'', "''")

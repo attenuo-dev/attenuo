@@ -43,6 +43,13 @@
 //!   Postgres, and list it on SQLite. On Postgres the runtime role may insert checkpoint rows,
 //!   so the store hands out only the ones it verified (`postgres/trust.rs`); on SQLite only
 //!   the store writes the file. A signed verify reports the row on both.
+//! - The age of the rows a prune deletes: Postgres looks at the time of every row from the
+//!   floor to the boundary, SQLite at the boundary's alone (its plan searches the times as if
+//!   they grew with the seqs). On Postgres the runtime role can append a row of any time, so
+//!   a row dated long ago at the boundary would otherwise let a prune delete young rows below
+//!   it; on SQLite only the store writes the file, and its one writer stamps the records as
+//!   they come. A caller that appends a record dated before the ones it follows sees the
+//!   difference.
 
 use attenuo_audit::{
     AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
@@ -449,4 +456,32 @@ fn a_checkpoint_that_does_not_verify_sqlite_lists_postgres_leaves_out() {
         return;
     };
     assert_eq!(run(&*f), (vec![], 0, None, false));
+}
+
+/// A young row, then an old-dated one at a checkpoint: SQLite's plan prunes through the old
+/// row (it looks at the boundary's time), Postgres's prunes nothing (the young row is in the
+/// range).
+#[test]
+fn a_back_dated_boundary_sqlite_plans_through_it_postgres_does_not() {
+    use crate::cases::signed_log::{limits, signed};
+    use attenuo_audit::{PlanBound, PruneGuard};
+    let run = |f: &dyn Factory| {
+        let (_, _, db) = signed(f, 100);
+        let log = db.audit();
+        let limits = limits();
+        let mut young = record(0);
+        young.at = limits.now - Duration::hours(1);
+        log.append(young).unwrap();
+        log.append(record(1)).unwrap();
+        log.checkpoint_signed(limits.now).unwrap();
+        let plan = log.prune_plan(PlanBound::Through(2), &limits).unwrap();
+        (plan.through, plan.guards.limited_by)
+    };
+    assert_eq!(run(&Sqlite), (Some(2), None));
+    let Some(f) =
+        factory_or_skip("a_back_dated_boundary_sqlite_plans_through_it_postgres_does_not")
+    else {
+        return;
+    };
+    assert_eq!(run(&*f), (None, Some(PruneGuard::TooRecent.code())));
 }

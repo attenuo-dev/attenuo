@@ -361,6 +361,35 @@ impl PostgresAudit {
         self
     }
 
+    /// The `kid`s named by checkpoint rows at or past the floor, and by anchor rows, that do
+    /// not verify under a key this handle trusts, leaving out those [`signing_kids`] lists:
+    /// a key left out of the JWKS, or a name the runtime role made up. For a warning only;
+    /// such rows count as unsigned (`trust.rs`).
+    ///
+    /// [`signing_kids`]: crate::AuditLog::signing_kids
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn unverified_kids(&self) -> Result<BTreeSet<String>, AuditError> {
+        let trust = &self.inner.trust;
+        self.inner.store.snapshot(|tx| {
+            let floor = self.inner.floor(tx)?;
+            Ok(super::trust::named_kids(tx, trust, floor)?.1)
+        })
+    }
+
+    /// Tests: the signatures of checkpoint and anchor rows this handle checked so far (a row
+    /// it checked once, verified or not, is not checked again under the same keys).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn signature_checks(&self) -> u64 {
+        self.inner
+            .trust
+            .checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Call `hook` once for every checkpoint this handle stores, after its commit. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
     pub fn with_checkpoint_hook(
@@ -1313,18 +1342,27 @@ impl AuditSink for PostgresAudit {
             .pop())
     }
 
+    /// Fails rather than answer over a hole: the rows past the floor are never missing.
     fn range(&self, from_seq: u64, n: usize) -> Result<Vec<AuditEntry>, AuditError> {
         let from = bound(from_seq);
-        self.query_entries(
-            concat!(
-                "SELECT ",
-                entry_columns!(),
-                " FROM audit WHERE seq >= $1 AND ",
-                retained!("$3"),
-                " ORDER BY seq LIMIT $2"
-            ),
-            &[&from, &limit(n)],
-        )
+        let (floor, rows) = self.inner.store.snapshot(|tx| {
+            let floor = self.inner.floor(tx)?;
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    entry_columns!(),
+                    " FROM audit WHERE seq >= $1 AND ",
+                    retained!("$3"),
+                    " ORDER BY seq LIMIT $2"
+                ),
+                &[&from, &limit(n), &floor],
+            )?;
+            Ok((floor, rows))
+        })?;
+        let entries = rows.iter().map(entry_of).collect::<Result<Vec<_>, _>>()?;
+        let floor = seq_of(floor)?;
+        contiguous(&entries, from_seq.max(floor.saturating_add(1)), floor)?;
+        Ok(entries)
     }
 
     /// From the anchor this handle trusts (`trust.rs`), as the reads: an anchor nobody signed
@@ -1391,12 +1429,14 @@ impl AuditLog for PostgresAudit {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
     }
 
-    /// Every `kid` a row names, verified or not (`trust::named_kids`): the server uses them
-    /// only to refuse.
+    /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`):
+    /// a row the runtime role inserted names any `kid` it likes, and must not stop a start.
+    /// The names on the other rows are [`unverified_kids`](PostgresAudit::unverified_kids).
     fn signing_kids(&self) -> Result<BTreeSet<String>, AuditError> {
+        let trust = &self.inner.trust;
         self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
-            super::trust::named_kids(tx, floor)
+            Ok(super::trust::named_kids(tx, trust, floor)?.0)
         })
     }
 
@@ -1671,21 +1711,32 @@ impl AuditLog for PostgresAudit {
         Ok(out)
     }
 
+    /// `None` past the head or at or below the floor; an error for a seq between them whose
+    /// row is missing.
     fn entry_at(&self, seq: u64) -> Result<Option<AuditEntry>, AuditError> {
-        let Ok(seq) = i64::try_from(seq) else {
+        let Ok(at) = i64::try_from(seq) else {
             return Ok(None);
         };
-        Ok(self
-            .query_entries(
+        let (floor, head, row) = self.inner.store.snapshot(|tx| {
+            let floor = self.inner.floor(tx)?;
+            let head = super::trust::head_seq(tx)?;
+            let row = tx.query_opt(
                 concat!(
                     "SELECT ",
                     entry_columns!(),
                     " FROM audit WHERE seq = $1 AND ",
                     retained!("$2")
                 ),
-                &[&seq],
-            )?
-            .pop())
+                &[&at, &floor],
+            )?;
+            Ok((floor, head, row))
+        })?;
+        let floor = seq_of(floor)?;
+        match row {
+            Some(row) => entry_of(&row).map(Some),
+            None if seq > floor && seq <= head => Err(super::trust::missing(seq, floor)),
+            None => Ok(None),
+        }
     }
 
     fn entry_by_record_id(&self, id: &str) -> Result<Option<AuditEntry>, AuditError> {
@@ -1791,6 +1842,18 @@ pub(super) fn storable(record_json: &str) -> Result<(), AuditError> {
             ));
         }
         backslashes = 0;
+    }
+    Ok(())
+}
+
+/// Fail unless `entries` are the seqs from `first` on, one after the other: a read never
+/// answers over a hole past the floor at `floor` (`trust::read_floor`).
+pub(super) fn contiguous(entries: &[AuditEntry], first: u64, floor: u64) -> Result<(), AuditError> {
+    for (i, e) in entries.iter().enumerate() {
+        let want = first.saturating_add(i as u64);
+        if e.seq != want {
+            return Err(super::trust::missing(want, floor));
+        }
     }
     Ok(())
 }
