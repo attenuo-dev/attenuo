@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::postgres::{DeadlineMissed, PoolExhausted, ROLES_SQL};
 use attenuo_audit::{
-    AuditError, LeaseRegistry, PasswordSource, PostgresConfig, PostgresLeaseStore, TlsSetting,
+    AuditError, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
+    PostgresLeaseStore, TlsSetting,
 };
 use attenuo_core::LeaseId;
 use time::OffsetDateTime;
@@ -200,6 +201,100 @@ fn a_deadlock_is_retried() {
     });
     let attempts = a.write_counters().1 + b.write_counters().1;
     assert_eq!(attempts, 3, "one of the two ran again");
+}
+
+/// An issue of a run's root and a revocation by user both wait for the subject lock, so a
+/// revocation by user cannot miss a root lease committing beside it; an issue under a known
+/// parent does not take it (its root row orders it).
+#[test]
+fn root_issue_and_revocation_by_user_take_the_subject_lock() {
+    let Some(base) = base("root_issue_and_revocation_by_user_take_the_subject_lock") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let holder = schema.open(|_| {});
+    let other = schema.open(|_| {});
+    let watcher = schema.open(|_| {});
+    let issue = |lease: &str, parent: Option<&str>| {
+        IssuedLease::new(
+            LeaseId::new(lease),
+            parent.map(LeaseId::new),
+            t0() + Duration::from_secs(3600),
+            "binding",
+            "https://idp.example",
+            "alice",
+        )
+    };
+    other.register_issued(&issue("parent", None)).unwrap();
+    type Write<'a> = Box<dyn Fn() -> Result<(), AuditError> + Send + Sync + 'a>;
+    let writes: [(&str, bool, Write); 3] = [
+        (
+            "root issue",
+            true,
+            Box::new(|| other.register_issued(&issue("root", None))),
+        ),
+        (
+            "child issue",
+            false,
+            Box::new(|| other.register_issued(&issue("child", Some("root")))),
+        ),
+        (
+            "revocation by user",
+            true,
+            Box::new(|| {
+                other
+                    .revoke_selected(&LeaseSelector::Subject("alice".into()), "test", t0())
+                    .map(|_| ())
+            }),
+        ),
+    ];
+    for (what, waits, write) in writes {
+        let (locked, locked_rx) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let holder = &holder;
+            let h = s.spawn(move || {
+                holder.with_write_tx(|_, tx| {
+                    tx.lock_subject("alice")?;
+                    locked.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            locked_rx.recv().unwrap();
+            let w = s.spawn(&write);
+            // Wait (bounded) for the write to queue on the lock, or to finish without it; the
+            // lock is released whatever happened, so a failure never leaves a thread waiting.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let queued = loop {
+                if watcher.subject_lock_waiters("alice").unwrap() > 0 {
+                    break true;
+                }
+                if (!waits && w.is_finished()) || Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            let done_before_release = w.is_finished();
+            release.send(()).unwrap();
+            let result = w.join().unwrap();
+            h.join().unwrap().unwrap();
+            result.unwrap();
+            if waits {
+                assert!(queued, "{what} never waited for the subject lock");
+                assert!(
+                    !done_before_release,
+                    "{what} finished while the lock was held"
+                );
+            } else {
+                assert!(!queued, "{what} waited for the subject lock");
+                assert!(
+                    done_before_release,
+                    "{what} did not finish while the lock was held"
+                );
+            }
+        });
+    }
 }
 
 /// A serialization failure (`40001`) raised by a statement is retried; one that keeps coming

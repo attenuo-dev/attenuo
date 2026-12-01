@@ -866,6 +866,27 @@ impl PostgresLeaseStore {
         self.read(|tx| tx.batch(sql))
     }
 
+    /// Tests: how many transactions wait for the subject lock of `subject` (the lock an issue
+    /// of a run's root and a revocation by user take).
+    #[doc(hidden)]
+    pub fn subject_lock_waiters(&self, subject: &str) -> Result<i64, AuditError> {
+        // A `bigint` advisory lock shows in `pg_locks` as its high and low halves.
+        let id = lock_id(&self.schema, "subject", &[subject]).cast_unsigned();
+        let half = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let (high, low) = (half(id >> 32), half(id & 0xffff_ffff));
+        self.read(|tx| {
+            get(
+                &tx.query_one(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                     AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1 \
+                     AND NOT granted",
+                    &[&high, &low],
+                )?,
+                0,
+            )
+        })
+    }
+
     /// Tests: how many locks the backend `pid` is waiting for.
     #[doc(hidden)]
     pub fn lock_waits(&self, pid: i32) -> Result<i64, AuditError> {
@@ -895,6 +916,16 @@ impl TestTx<'_, '_> {
     /// What the statement fails with.
     pub fn batch(&mut self, sql: &str) -> Result<(), AuditError> {
         self.0.batch(sql)
+    }
+
+    /// Take the subject lock of `subject` in the transaction, as an issue of a run's root
+    /// and a revocation by user do.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn lock_subject(&mut self, subject: &str) -> Result<(), AuditError> {
+        self.0.lock_keys([("subject", vec![subject])])
     }
 
     /// The backend process id of the transaction's connection.
