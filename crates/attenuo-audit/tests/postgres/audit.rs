@@ -922,8 +922,11 @@ fn the_signer_checks_the_rows_it_was_handed_before_signing() {
     let Some(schema) = setup("the_signer_checks_the_rows_it_was_handed_before_signing") else {
         return;
     };
-    let issuer = issuer();
-    let a = signed(&schema, &issuer, 2);
+    // The signer is off while the rows are written, so its own thread cannot sign over them
+    // before they are rewritten.
+    let (switch, issuer) = switched_issuer();
+    let a = log(&schema).with_checkpointing(issuer.detached_signer(), 2);
+    switch.set_down(true);
     a.append(record(0)).unwrap();
     a.append(record(1)).unwrap();
     sql(
@@ -937,6 +940,7 @@ fn the_signer_checks_the_rows_it_was_handed_before_signing() {
          WHERE id = 1",
     )
     .unwrap();
+    switch.set_down(false);
     let err = a.settle_checkpoints().unwrap_err();
     assert!(
         matches!(err, AuditError::SignerLatched { seq: 2 }),
