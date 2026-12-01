@@ -260,22 +260,181 @@ fn writes_through_its_own_connection_are_its_own() {
     assert!(is_latched(&a.append(record(3)), 2, 3));
 }
 
-/// A restart trusts the file as it is: a new store on the log another writer appended to
-/// starts clean and goes on from its head, on one chain.
+/// A restart with no marker trusts the file as it is: another writer appended, the store
+/// never wrote again so it never latched, and a new store starts clean and goes on from the
+/// head, on one chain. (A server that crashed after its latch closed and before the marker was
+/// written is in the same place: that case cannot be told apart.)
 #[test]
-fn a_restart_with_a_consistent_log_starts_clean() {
+fn a_restart_with_no_marker_starts_clean() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.sqlite");
     {
         let a = ours(&path);
         a.append(record(0)).unwrap();
         theirs(&path).append(record(1)).unwrap();
-        assert!(is_latched(&a.append(record(2)), 1, 2));
     }
+    let a = ours(&path);
+    assert_eq!(a.append_stats().single_writer_latched, None);
+    assert_eq!(a.append(record(2)).unwrap().seq, 3);
+    assert!(a.verify_chain().unwrap().ok);
+}
+
+/// The latch survives a restart: the store that latched left a marker in the file, and the
+/// next store with the latch on starts latched. Its start-up signer pass signs nothing over
+/// the other writer's rows, and it appends and prunes nothing.
+#[test]
+fn a_latch_survives_a_restart_and_signs_nothing() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.sqlite");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2)
+            .with_inline_signer()
+            .with_single_writer()
+            .unwrap()
+    };
+    {
+        let a = open();
+        a.append(record(0)).unwrap();
+        let b = theirs(&path);
+        b.append(record(1)).unwrap();
+        b.append(record(2)).unwrap();
+        assert!(is_latched(&a.append(record(3)), 1, 3));
+        assert!(a.last_checkpoint().unwrap().is_none());
+    }
+    let before = links(&theirs(&path));
+    let a = open();
+    assert_eq!(
+        a.append_stats().single_writer_latched,
+        Some(SingleWriterLatch {
+            expected: 1,
+            found: 3
+        })
+    );
+    // What the start-up pass of `start_checkpoint_signer` does.
+    assert!(is_latched(&a.settle_checkpoints(), 1, 3));
+    assert!(a.last_checkpoint().unwrap().is_none(), "nothing signed");
+    assert!(is_latched(&a.append(record(4)), 1, 3));
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert!(is_latched(&a.checkpoint_signed(at), 1, 3));
+    assert!(is_latched(&a.prune_step(200), 1, 3));
+    assert_eq!(links(&theirs(&path)), before, "nothing written");
+}
+
+/// The marker records both heads, and only an acknowledgement that names the found seq,
+/// with no server on the file, clears it. The next store then starts clean on the file as it
+/// is.
+#[test]
+fn only_the_found_seq_clears_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k.sqlite");
+    let (ours_head, foreign) = {
+        let a = ours(&path);
+        let mine = a.append(record(0)).unwrap();
+        let foreign = theirs(&path).append(record(1)).unwrap();
+        assert!(is_latched(&a.append(record(2)), 1, 2));
+        (mine, foreign)
+    };
+    // Shown, not changed.
+    let report = super::single_writer_latch(&path, None).unwrap();
+    let marker = report.marker.clone().expect("a marker");
+    assert_eq!(
+        (marker.expected_seq, marker.expected_hash.as_str()),
+        (1, ours_head.entry_hash.as_str())
+    );
+    assert_eq!(
+        (marker.found_seq, marker.found_hash.as_str()),
+        (2, foreign.entry_hash.as_str())
+    );
+    assert_eq!(report.outcome, super::Acknowledged::NotAsked);
+    assert_eq!(report.rows_after_expected, 1);
+    assert!(report.expected_row_intact);
+    assert_eq!(report.head, Some((2, foreign.entry_hash.clone())));
+    // Refused while a server holds the fence.
+    {
+        let _server = super::WriterFence::acquire(&path).unwrap();
+        assert!(matches!(
+            super::single_writer_latch(&path, Some(2)),
+            Err(AuditError::Fenced { .. })
+        ));
+    }
+    // The wrong seq changes nothing.
+    for wrong in [1, 3] {
+        let r = super::single_writer_latch(&path, Some(wrong)).unwrap();
+        assert_eq!(r.outcome, super::Acknowledged::WrongSeq);
+        assert!(ours(&path).append_stats().single_writer_latched.is_some());
+    }
+    let r = super::single_writer_latch(&path, Some(2)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::Cleared);
+    assert_eq!(r.marker, Some(marker));
+    let again = super::single_writer_latch(&path, Some(2)).unwrap();
+    assert_eq!(
+        (again.marker, again.outcome),
+        (None, super::Acknowledged::NoMarker)
+    );
     let a = ours(&path);
     assert_eq!(a.append_stats().single_writer_latched, None);
     assert_eq!(a.append(record(3)).unwrap().seq, 3);
     assert!(a.verify_chain().unwrap().ok);
+}
+
+/// A store without the latch ignores the marker: tools and tests that share the file work as
+/// before, and they leave the marker where it is.
+#[test]
+fn a_store_without_the_latch_ignores_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("i.sqlite");
+    {
+        let a = ours(&path);
+        a.append(record(0)).unwrap();
+        theirs(&path).append(record(1)).unwrap();
+        assert!(is_latched(&a.append(record(2)), 1, 2));
+    }
+    let t = theirs(&path);
+    assert_eq!(t.append(record(3)).unwrap().seq, 3);
+    assert_eq!(t.append_stats().single_writer_latched, None);
+    drop(t);
+    assert!(is_latched(&ours(&path).append(record(4)), 1, 2));
+}
+
+/// A marker row that is not one (the file was changed by hand) keeps a store with the latch
+/// on from opening, rather than starting it clean.
+#[test]
+fn a_marker_that_does_not_parse_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.sqlite");
+    theirs(&path)
+        .with_connection(|c| {
+            Ok(c.execute(
+                "INSERT INTO audit_meta (key, value) VALUES (?1, 'latched')",
+                [super::SINGLE_WRITER_MARKER_KEY],
+            )?)
+        })
+        .unwrap();
+    let r = SqliteAudit::open(&path).unwrap().with_single_writer();
+    assert!(matches!(r, Err(AuditError::Storage(_))), "{r:?}");
+}
+
+/// A row another process appends while the store's own connection is in use (a test's
+/// closure) is not taken as the store's own: the next append still latches.
+#[test]
+fn a_foreign_row_during_its_own_connection_is_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("l.sqlite");
+    let a = ours(&path);
+    a.append(record(0)).unwrap();
+    let b = theirs(&path);
+    a.with_connection(|c| {
+        let _: i64 = c.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))?;
+        b.append(record(1)).unwrap();
+        // And a write of its own in the same call.
+        c.execute("UPDATE audit SET decision = decision WHERE seq = 1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(is_latched(&a.append(record(2)), 1, 2));
 }
 
 /// Off by default: two stores on one file both append, on one chain, as before.

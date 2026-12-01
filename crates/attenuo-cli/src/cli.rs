@@ -1348,6 +1348,27 @@ pub(crate) enum AuditCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show the single-writer latch marker of the server's SQLite file, and clear it, offline,
+    /// with every server stopped. Talks to no server and needs no token.
+    ///
+    /// A server that finds another process's write in its audit log latches: it appends
+    /// nothing more and leaves a marker in the file, so that it starts latched again after a
+    /// restart. This prints the marker (the head the server had written last, and the head it
+    /// found instead), the head now and how many rows lie after the server's head. With
+    /// `--acknowledge-found-seq` set to the marker's found seq, it removes the marker, and the
+    /// next server starts on the log as it is: do that only after the other writer is stopped
+    /// and a copy of the file was verified. It refuses while a server holds the file (its
+    /// `<db>.lock`). It changes nothing else. Exits 0 when there is no marker or it was
+    /// cleared, 2 when a marker is left (no acknowledgement, or the wrong seq) or the file is
+    /// in use, 1 on an error.
+    SingleWriter {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// Remove the marker. Must be the marker's found seq, which the command prints.
+        #[arg(long, value_name = "SEQ")]
+        acknowledge_found_seq: Option<u64>,
+    },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.
     Export {

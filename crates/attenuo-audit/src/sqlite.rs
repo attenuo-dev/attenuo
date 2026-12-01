@@ -35,6 +35,7 @@ pub mod filesystem;
 mod golden_edge_tests;
 #[cfg(test)]
 mod golden_tests;
+mod latch_marker;
 mod leases;
 mod liveness;
 mod log;
@@ -71,6 +72,10 @@ pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
+pub use latch_marker::{
+    single_writer_latch, Acknowledged, SingleWriterMarker, SingleWriterReport,
+    SINGLE_WRITER_MARKER_KEY,
+};
 pub use leases::SqliteLeaseStore;
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;

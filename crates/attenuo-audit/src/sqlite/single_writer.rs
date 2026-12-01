@@ -12,9 +12,10 @@
 //!
 //! **What it remembers.** [`SingleWriter::enable`] takes the head as it is when the server
 //! opens the log: a restart trusts the file. After that the remembered head moves only with
-//! this store's own writes: every append it commits, the prune record of a prune it commits,
-//! and whatever [`SqliteAudit::with_connection`](super::SqliteAudit::with_connection) leaves
-//! (the store's own connection).
+//! this store's own writes: every append it commits, and the prune record of a prune it
+//! commits. (Tests may also write through the store's own connection with the
+//! `with_connection` hook, which the `testing` feature gates; what it leaves is the store's
+//! own only when no other connection committed while it ran.)
 //!
 //! **Where it checks.** Inside the write transaction, under the connection's lock and the
 //! write gate, before the `COMMIT`: an append compares the head its batch chains onto (which
@@ -40,8 +41,11 @@
 //! forgotten. An entry hash covers the seq, the previous hash and the record, so a row of
 //! another writer cannot match an unsettled batch's last link by chance.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::PathBuf;
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use super::latch_marker::{self, SingleWriterMarker};
 use crate::error::AuditError;
 
 /// Where the log's head was found, against where this store remembered it, when the
@@ -79,6 +83,8 @@ struct Unsettled {
 struct State {
     /// The head this store wrote last; `None` while the latch is off.
     head: Option<Link>,
+    /// The database file, where the marker goes when the latch closes; `None` in memory.
+    file: Option<PathBuf>,
     /// Batches whose commit had an unknown outcome since the last commit that succeeded.
     unsettled: Vec<Unsettled>,
     /// Set once, never cleared.
@@ -89,6 +95,18 @@ struct State {
 #[derive(Debug, Default)]
 pub(super) struct SingleWriter {
     state: Mutex<State>,
+    /// Hears when the thread that writes the marker is done ([`latch_marker::persist`]).
+    marker: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+/// How long dropping the store waits for the marker's thread: its connection's busy timeout
+/// and some.
+const MARKER_WAIT: Duration = Duration::from_secs(15);
+
+impl Drop for SingleWriter {
+    fn drop(&mut self) {
+        self.wait_for_marker(MARKER_WAIT);
+    }
 }
 
 impl SingleWriter {
@@ -96,12 +114,52 @@ impl SingleWriter {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Turn the latch on, remembering `head` as this store's own.
-    pub(super) fn enable(&self, head: Link) {
+    /// Turn the latch on, remembering `head` as this store's own; a latch closes writes its
+    /// marker into `file`.
+    pub(super) fn enable(&self, head: Link, file: Option<PathBuf>) {
         let mut s = self.state();
         if s.latched.is_none() {
             s.head = Some(head);
+            s.file = file;
             s.unsettled.clear();
+        }
+    }
+
+    /// Start latched, as the marker found in the file says (a latch before a restart).
+    pub(super) fn restore(&self, marker: &SingleWriterMarker) {
+        let latch = SingleWriterLatch {
+            expected: marker.expected_seq,
+            found: marker.found_seq,
+        };
+        let mut s = self.state();
+        if s.latched.is_some() {
+            return;
+        }
+        s.latched = Some(latch);
+        drop(s);
+        tracing::error!(
+            expected = latch.expected,
+            found = latch.found,
+            latched_at = %marker.at,
+            "attenuo-audit: the audit log is latched: a server found that another process \
+             wrote to it, and the latch stays closed across restarts. This server appends \
+             nothing, so every decision that needs an audit record is denied. Stop every \
+             server and tool that uses this database file, copy it, verify the copy, and when \
+             you have decided the log is fit to go on, clear the latch with `attenuo audit \
+             single-writer --db <file> --acknowledge-found-seq <found>` while the server is \
+             stopped"
+        );
+    }
+
+    /// Wait at most `wait` for the marker's thread, if one runs.
+    pub(super) fn wait_for_marker(&self, wait: Duration) {
+        let rx = self
+            .marker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(rx) = rx {
+            let _ = rx.recv_timeout(wait);
         }
     }
 
@@ -156,15 +214,28 @@ impl SingleWriter {
             found: found.0,
         };
         s.latched = Some(latch);
+        let file = s.file.clone();
         drop(s);
+        if let Some(file) = file {
+            let marker = SingleWriterMarker {
+                expected_seq: head.0,
+                expected_hash: head.1,
+                found_seq: found.0,
+                found_hash: found.1.to_string(),
+                at: super::fmt_time(time::OffsetDateTime::now_utc()).unwrap_or_default(),
+            };
+            *self.marker.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(latch_marker::persist(file, marker));
+        }
         tracing::error!(
             expected = latch.expected,
             found = latch.found,
             "attenuo-audit: the audit log's head is not the one this server wrote last: \
              another process wrote to the audit database. This server appends nothing more, \
-             so every decision that needs an audit record is denied, until it restarts. Stop \
-             every server and tool that uses this database file, find the other writer, and \
-             run `attenuo audit verify` before you start one server again"
+             so every decision that needs an audit record is denied, also after a restart. \
+             Stop every server and tool that uses this database file, find the other writer, \
+             copy the file and verify the copy; then clear the latch with `attenuo audit \
+             single-writer` while every server is stopped"
         );
         Err(latch.error())
     }
@@ -188,8 +259,19 @@ impl SingleWriter {
         }
     }
 
-    /// Whether the latch is on and still open: a write through the store's own connection
-    /// should be taken as the store's own ([`Self::committed`]).
+    /// Tests: a write through the store's own connection left `head`, and no other
+    /// connection committed meanwhile: it is the store's own. Nothing changes when the head
+    /// did not move.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn adopt(&self, head: Link) {
+        let mut s = self.state();
+        if s.latched.is_none() && s.head.as_ref().is_some_and(|h| *h != head) {
+            s.head = Some(head);
+            s.unsettled.clear();
+        }
+    }
+
+    /// Whether the latch is on and still open.
     pub(super) fn watching(&self) -> bool {
         let s = self.state();
         s.head.is_some() && s.latched.is_none()
@@ -247,7 +329,7 @@ mod tests {
     fn off_until_enabled_and_sticky_once_latched() {
         let w = SingleWriter::default();
         assert!(w.check((9, "x")).is_ok(), "off: nothing is checked");
-        w.enable(link(3, "c"));
+        w.enable(link(3, "c"), None);
         assert!(w.check((3, "c")).is_ok());
         let e = w.check((4, "d")).unwrap_err();
         assert!(matches!(
@@ -259,7 +341,7 @@ mod tests {
         ));
         // Sticky: the remembered head again, a commit, an enable: still latched.
         w.committed(link(4, "d"));
-        w.enable(link(4, "d"));
+        w.enable(link(4, "d"), None);
         assert!(w.check((3, "c")).is_err());
         assert!(w.refuse_if_latched().is_err());
         assert_eq!(
@@ -274,12 +356,12 @@ mod tests {
     #[test]
     fn an_unsettled_batch_of_its_own_is_adopted_and_a_foreign_one_is_not() {
         let w = SingleWriter::default();
-        w.enable(link(3, "c"));
+        w.enable(link(3, "c"), None);
         w.unsettled(link(3, "c"), link(5, "e"));
         // Same seq, another hash: not the batch.
         assert!(w.check((5, "x")).is_err());
         let w = SingleWriter::default();
-        w.enable(link(3, "c"));
+        w.enable(link(3, "c"), None);
         w.unsettled(link(3, "c"), link(5, "e"));
         assert!(w.check((5, "e")).is_ok());
         assert!(w.check((5, "e")).is_ok(), "the batch is the head now");
@@ -289,7 +371,7 @@ mod tests {
     #[test]
     fn a_commit_forgets_the_unsettled_batches() {
         let w = SingleWriter::default();
-        w.enable(link(3, "c"));
+        w.enable(link(3, "c"), None);
         w.unsettled(link(3, "c"), link(4, "d"));
         w.committed(link(4, "z"));
         assert!(w.check((4, "z")).is_ok());

@@ -362,6 +362,9 @@ impl AuditRetention for SqliteAudit {
     }
 
     fn prune_step(&self, batch_rows: usize) -> Result<PruneStep, AuditError> {
+        // A store latched on another writer (ADR-0038) answers so, with nothing to delete or
+        // not.
+        self.inner.single.refuse_if_latched()?;
         // Most ticks find nothing to delete: say so from the reader, without a write
         // transaction. A prune that commits meanwhile is found by the next tick.
         if self.reader.is_some() && deleting_anchor(&*self.read_conn()?)?.is_none() {

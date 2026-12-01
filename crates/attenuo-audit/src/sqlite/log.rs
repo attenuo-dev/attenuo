@@ -165,6 +165,12 @@ fn head_in(tx: &Transaction<'_>) -> Result<Option<AuditEntry>, AuditError> {
         .transpose()
 }
 
+/// Tests: `PRAGMA data_version`, which changes when another connection commits to the file.
+#[cfg(any(test, feature = "testing"))]
+fn data_version(conn: &Connection) -> Result<i64, AuditError> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
 /// `(seq, entry_hash)` of the newest row, for chaining the next append. Unlike [`head_in`] it
 /// does not decode and cross-check the row: checking stored entries is `verify_chain`'s job
 /// (and the signed checkpoints'), and decoding the head on every append cost more than the
@@ -472,8 +478,8 @@ const READER_STATEMENT_CACHE: usize = 32;
 /// read transaction, so it neither sees an append that started after it nor pins one WAL
 /// snapshot for the whole walk (which would keep the WAL from being checkpointed). An
 /// in-memory store, or one whose file is not in WAL mode, reads on the writer's connection
-/// as before. Signed checkpoints and [`with_connection`](Self::with_connection) use the
-/// writer's connection and lock.
+/// as before. Signed checkpoints, and the tests' `with_connection` hook, use the writer's
+/// connection and lock.
 pub struct SqliteAudit {
     pub(super) inner: Arc<Inner>,
     /// Started by the first append that finds the store busy, after the builders have run.
@@ -2214,28 +2220,44 @@ impl SqliteAudit {
     }
 
     /// Turn on the single-writer latch (ADR-0038, `single_writer.rs`): the head of the log as
-    /// it is now is taken as this store's own, and from then on every write transaction of
-    /// this store (an append batch, a checkpoint signer pass, both transactions of a prune)
-    /// checks, before it writes, that the head is still the one this store wrote last. When it
-    /// is not, and it is not a batch of this store whose commit had an unknown outcome, another
-    /// process wrote to the log: the store latches, writes nothing more and refuses every
-    /// append, pass and prune with [`AuditError::SingleWriterLatched`] until the process
-    /// restarts ([`append_stats`](Self::append_stats) says where it latched). It never chains
-    /// onto, overwrites or removes the other writer's rows.
+    /// it is now is taken as this store's own, and from then on every write of this store to
+    /// the log (an append batch, both transactions of a checkpoint signer pass, both
+    /// transactions of a prune and every prune step) checks, in its transaction before it
+    /// writes, that the head is still the one this store wrote last. When it is not, and it is
+    /// not a batch of this store whose commit had an unknown outcome, another process wrote to
+    /// the log (an append, a prune, or a head moved back or replaced, as when the file is
+    /// restored under a running server): the store latches, writes nothing more to the log and
+    /// refuses every append, pass and prune with [`AuditError::SingleWriterLatched`]
+    /// ([`append_stats`](Self::append_stats) says where it latched). It never chains onto,
+    /// overwrites or removes the other writer's rows. Writes that touch no log row (the export
+    /// cursors, marking an anchor shipped) are not checked.
     ///
-    /// Writes through [`with_connection`](Self::with_connection) are the store's own: the head
-    /// they leave is taken as such. A second store on the same file, in this process or
-    /// another, is another writer. Off by default, so that several stores may share one file
-    /// (tools and tests); the server turns it on for the one store it writes through.
+    /// When it latches, the store writes a marker into the file (`latch_marker.rs`), and a
+    /// store that turns the latch on finds it and starts latched: the latch holds across
+    /// restarts until an operator clears it with [`single_writer_latch`](super::single_writer_latch)
+    /// (`attenuo audit single-writer`), with the server stopped. A process that stopped before
+    /// the marker was written leaves none, and the next store trusts the file as it is.
+    ///
+    /// A second store on the same file, in this process or another, is another writer. Off by
+    /// default, so that several stores may share one file (tools and tests); a store with the
+    /// latch off ignores the marker. The server turns it on for the one store it writes
+    /// through.
     ///
     /// # Errors
     ///
-    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or a store
-    /// fault reading the head.
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, a store fault
+    /// reading the head, or [`AuditError::Storage`] when the marker row is there but is not a
+    /// marker (the file was changed by hand).
     pub fn with_single_writer(self) -> Result<Self, AuditError> {
         {
             let conn = self.inner.conn.lock()?;
-            self.inner.single.enable(head_link(&conn)?);
+            match super::latch_marker::read(&conn)? {
+                Some(marker) => self.inner.single.restore(&marker),
+                None => self
+                    .inner
+                    .single
+                    .enable(head_link(&conn)?, self.inner.file.clone()),
+            }
         }
         Ok(self)
     }
@@ -2320,34 +2342,52 @@ impl SqliteAudit {
         super::retention::verify_pruned(self, upper, checkpoints, anchors, keys)
     }
 
-    /// Run `f` against the underlying connection while holding the write lock.
+    /// Tests: run `f` against the underlying connection while holding its lock.
     ///
-    /// Meant for operational tooling and tests (export, vacuum, deliberate tampering in a test).
-    /// Anything written through here bypasses the chain, which `verify_chain` will report.
+    /// For tests (deliberate tampering, faults) and measurements only: the `testing` feature
+    /// gates it, so the server and the CLI cannot write through it. Anything written through
+    /// here bypasses the chain, which `verify_chain` will report.
+    ///
     /// With the single-writer latch on ([`with_single_writer`](Self::with_single_writer)), the
-    /// head is checked before `f` runs (a write of another process latches the store then), and
-    /// the head `f` leaves is taken as the store's own.
+    /// head is checked before `f` runs (a write of another process latches the store then).
+    /// The head `f` leaves is taken as the store's own only when `f` changed rows and no other
+    /// connection committed to the file while it ran (`PRAGMA data_version`): a row another
+    /// process wrote meanwhile is never adopted, and the next write finds it.
     ///
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or whatever `f`
     /// returns.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         let mut conn = self.inner.conn.lock()?;
+        let watching = self.inner.single.watching();
+        // Read before the check, so that a commit of another connection after it shows.
+        let before = if watching {
+            data_version(&conn).ok().map(|v| (v, conn.total_changes()))
+        } else {
+            None
+        };
         // A write of another process before this call is not taken as the store's own: it
         // latches here (the next append is refused), as it would in the next write.
-        if self.inner.single.watching() {
+        if watching {
             let _ = self.inner.check_single_writer_head(&conn);
         }
         let out = f(&mut conn);
-        // The store's own connection: what it leaves at the head is the store's own. Not read
-        // when it cannot be (the closure broke the table, say): the next write checks.
-        if self.inner.single.watching() {
-            if let Ok(head) = head_link(&conn) {
-                self.inner.single.committed(head);
+        if let Some((version, changes)) = before {
+            let wrote = conn.total_changes() != changes;
+            let alone = data_version(&conn).is_ok_and(|v| v == version);
+            if wrote && alone && self.inner.single.watching() {
+                // Only this connection committed since the check: the head it leaves is
+                // its own. Not read when it cannot be (the closure broke the table, say):
+                // the next write checks.
+                if let Ok(head) = head_link(&conn) {
+                    self.inner.single.adopt(head);
+                }
             }
         }
         out
@@ -2710,6 +2750,15 @@ impl SqliteAudit {
         self.inner
             .lookup_fails
             .store(!lookup_answers, Ordering::Release);
+    }
+
+    /// Tests: wait until the single-writer latch's marker is written (or could not be), if
+    /// the latch closed. Dropping the store waits too.
+    #[doc(hidden)]
+    pub fn wait_for_single_writer_marker(&self) {
+        self.inner
+            .single
+            .wait_for_marker(std::time::Duration::from_secs(30));
     }
 
     /// Tests: make the next prune transaction's `COMMIT` fail as `fault` says, once.

@@ -102,6 +102,10 @@ pub use sqlite::{
     PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
+    single_writer_latch, Acknowledged, SingleWriterMarker, SingleWriterReport,
+    SINGLE_WRITER_MARKER_KEY,
+};
+pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,
     SingleWriterLatch, SpanCountMismatch, SqliteAudit, SqliteLeaseStore, WalCheckpoint, WalStats,
     WriterFence, CHECKPOINT_PRESYNC_LEAD, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
