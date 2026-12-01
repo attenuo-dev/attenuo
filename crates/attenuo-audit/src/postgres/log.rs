@@ -247,6 +247,8 @@ pub(super) struct Inner {
     /// Commits of this handle, counted, for the waits of `wait_recorded`.
     pub(super) commits: Mutex<u64>,
     pub(super) committed: Condvar,
+    /// How a prune's age check walks its rows, and how many one prune covers.
+    pub(super) walk: super::retention::AgeWalk,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -326,6 +328,7 @@ impl PostgresAudit {
                 gate: RwLock::new(()),
                 commits: Mutex::new(0),
                 committed: Condvar::new(),
+                walk: super::retention::AgeWalk::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),
@@ -334,7 +337,7 @@ impl PostgresAudit {
         })
     }
 
-    fn inner_mut(&mut self) -> &mut Inner {
+    pub(super) fn inner_mut(&mut self) -> &mut Inner {
         Arc::get_mut(&mut self.inner).expect("PostgresAudit builders must run before any call")
     }
 
@@ -475,6 +478,65 @@ impl PostgresAudit {
         );
         out.pop()
             .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()))
+    }
+
+    /// Every entry in `lo..=hi`, at most `n`, from `lo` up or from `hi` down, in one snapshot;
+    /// an error rather than an answer over a hole: the rows past the floor are never missing.
+    fn entries_between(
+        &self,
+        lo: u64,
+        hi: u64,
+        order: Order,
+        n: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let (from, to) = (bound(lo), bound(hi));
+        let (floor, head, rows) = self.inner.store.snapshot(|tx| {
+            let floor = self.inner.floor(tx)?;
+            let head = super::trust::head_seq(tx)?;
+            let rows = match order {
+                Order::Ascending => tx.query(
+                    concat!(
+                        "SELECT ",
+                        entry_columns!(),
+                        " FROM audit WHERE seq >= $1 AND seq <= $2 AND ",
+                        retained!("$4"),
+                        " ORDER BY seq ASC LIMIT $3"
+                    ),
+                    &[&from, &to, &limit(n), &floor],
+                )?,
+                Order::Descending => tx.query(
+                    concat!(
+                        "SELECT ",
+                        entry_columns!(),
+                        " FROM audit WHERE seq >= $1 AND seq <= $2 AND ",
+                        retained!("$4"),
+                        " ORDER BY seq DESC LIMIT $3"
+                    ),
+                    &[&from, &to, &limit(n), &floor],
+                )?,
+            };
+            Ok((floor, head, rows))
+        })?;
+        let entries = rows.iter().map(entry_of).collect::<Result<Vec<_>, _>>()?;
+        let floor = seq_of(floor)?;
+        let (first, last) = (lo.max(floor.saturating_add(1)), hi.min(head));
+        let want = if first > last {
+            0
+        } else {
+            usize::try_from(last - first)
+                .map_or(n, |d| d.saturating_add(1))
+                .min(n)
+        };
+        let seq_at = |i: usize| match order {
+            Order::Ascending => first.saturating_add(i as u64),
+            Order::Descending => last.saturating_sub(i as u64),
+        };
+        for i in 0..want {
+            if entries.get(i).map(|e| e.seq) != Some(seq_at(i)) {
+                return Err(super::trust::missing(seq_at(i), floor));
+            }
+        }
+        Ok(entries)
     }
 
     /// Number of retained entries: the head's seq less the first retained seq, plus one.
@@ -801,6 +863,8 @@ pub(super) struct PgChainTx<'a, 'c> {
     epoch: i64,
     /// What counts as signed (`trust.rs`).
     pub(super) trust: &'a super::trust::Trust,
+    /// How a prune's age check walks its rows (`retention.rs`).
+    pub(super) walk: super::retention::AgeWalk,
     /// Tests: the step at which a prune fails on purpose.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fail_at: u8,
@@ -816,6 +880,7 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
             rows: Vec::new(),
             epoch: FIXED_EPOCH,
             trust,
+            walk: super::retention::AgeWalk::default(),
             #[cfg(any(test, feature = "testing"))]
             fail_at: 0,
         }
@@ -1605,6 +1670,9 @@ impl AuditLog for PostgresAudit {
         let mut out = Vec::new();
         if n == 0 {
             return Ok(out);
+        }
+        if filter.is_empty() {
+            return self.entries_between(lo, hi, order, n);
         }
         let kinds: Option<Vec<&str>> =
             (!filter.kinds.is_empty()).then(|| filter.kinds.iter().map(|k| k.as_str()).collect());

@@ -50,6 +50,10 @@
 //!   it; on SQLite only the store writes the file, and its one writer stamps the records as
 //!   they come. A caller that appends a record dated before the ones it follows sees the
 //!   difference.
+//! - One prune deletes at most 250,000 entries on Postgres, as its age check reads every one
+//!   of them under the head's lock: the plan stops there (`prune_too_large`) and a prune past
+//!   it is refused with that guard. SQLite has no cap. Not asserted here (it needs that many
+//!   rows); `tests/postgres/audit_age.rs` runs it with a small cap.
 
 use attenuo_audit::{
     AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,

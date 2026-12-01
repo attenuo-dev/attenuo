@@ -341,6 +341,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
                     G::LiveRun => ApiError::new(StatusCode::CONFLICT, "prune_live_run", detail),
                     G::SinkBehind => ApiError::new(StatusCode::CONFLICT, "sink_behind", detail),
                     G::ExportBehind => ApiError::new(StatusCode::CONFLICT, "export_behind", detail),
+                    G::TooLarge => ApiError::new(StatusCode::CONFLICT, "prune_too_large", detail),
                     G::InProgress => {
                         ApiError::new(StatusCode::CONFLICT, "prune_in_progress", detail)
                     }

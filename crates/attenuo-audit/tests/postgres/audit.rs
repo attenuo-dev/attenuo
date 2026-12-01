@@ -71,7 +71,9 @@ pub(crate) fn limits() -> PruneLimits {
     }
 }
 
-/// The prune record, as the server writes it.
+/// The prune record, as the server writes it, dated a day after the tests' first record: a
+/// time in the past, so that rows the runtime role copies from it are not refused as dated
+/// ahead of the clock (the tests' `now` is later than the real clock).
 pub(crate) fn prune_record(arguments: &Value) -> DecisionRecord {
     let mut r = record(0);
     let call = ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
@@ -83,7 +85,7 @@ pub(crate) fn prune_record(arguments: &Value) -> DecisionRecord {
     r.chain_id = None;
     r.reason = "admin_action".into();
     r.originating_subject = "urn:attenuo:admin".into();
-    r.at = now();
+    r.at = crate::common::t0() + Duration::days(1);
     r
 }
 

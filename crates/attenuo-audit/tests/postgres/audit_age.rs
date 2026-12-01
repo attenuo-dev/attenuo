@@ -6,13 +6,14 @@
 
 use attenuo_audit::{
     AuditError, AuditLog, AuditRetention, AuditSink, PlanBound, PostgresAudit, PruneGuard,
+    PruneLimits,
 };
 use attenuo_core::DecisionRecord;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 use crate::audit::{
-    as_role, copy_row, forged_row, head_to, issuer, limits, now, prune_record, refused_with,
-    roles_ready, signed,
+    as_role, copy_row, forged_row, head_to, issuer, limits, log, now, prune_record, refused_with,
+    roles_ready, signed, sql,
 };
 use crate::common::record;
 use crate::{base, Schema};
@@ -84,6 +85,9 @@ fn a_row_carries_its_records_time() {
     let prev = "SELECT entry_hash FROM audit WHERE seq = 2";
     for at in [
         "yesterday",
+        "2000-01-01T24:00:00Z",
+        "2000-01-01T12:30:60Z",
+        "2000-01-01T12:60:00Z",
         "2000-01-01 00:00:00Z",
         "2000-01-01T00:00:00",
         "2000-01-01T00:00:00Z ",
@@ -248,4 +252,176 @@ fn a_back_dated_row_inside_the_range_does_not_move_the_plan() {
     prune(&a, 2).unwrap();
     while !a.prune_step(100).unwrap().done {}
     assert_eq!(a.first_retained_seq().unwrap(), 3);
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// A row dated more than a day ahead of the clock is refused for the runtime role: every row
+/// a prune deletes must be old enough, so one such row would stop the prunes for good. A day
+/// ahead is taken, and the schema's owner (an import) is not held to it.
+#[test]
+fn a_row_is_dated_at_most_a_day_ahead() {
+    let Some(schema) = with_roles("a_row_is_dated_at_most_a_day_ahead") else {
+        return;
+    };
+    let a = log(&schema);
+    a.append(record(0)).unwrap();
+    let clock = OffsetDateTime::now_utc();
+    let epoch = "(SELECT epoch FROM audit_head WHERE id = 1)";
+    let row = |seq: u64, at: OffsetDateTime| {
+        let json = format!(r#"{{"at":"{}","id":"f{seq}"}}"#, rfc3339(at));
+        let prev = format!("SELECT entry_hash FROM audit WHERE seq = {}", seq - 1);
+        format!(
+            "{}; {}",
+            forged_row(seq, &prev, &format!("f{seq}"), &json, epoch),
+            head_to(seq)
+        )
+    };
+    let runtime = |stmt: &str| as_role(&schema, "attenuo_runtime", stmt);
+    for ahead in [Duration::days(2), Duration::days(365 * 7000)] {
+        refused_with(
+            runtime(&row(2, clock + ahead)),
+            "P0001",
+            "more than a day ahead of the clock",
+        );
+    }
+    runtime(&row(2, clock + Duration::hours(23))).unwrap();
+    // The owner (the superuser here) imports a row dated ahead.
+    sql(&schema, &row(3, clock + Duration::days(30))).unwrap();
+}
+
+/// A `min_age` so large that the cutoff is before the year 1: refused as too recent, as on
+/// SQLite, not a format error.
+#[test]
+fn a_cutoff_before_the_year_one_is_too_recent() {
+    let Some(schema) = with_roles("a_cutoff_before_the_year_one_is_too_recent") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    for i in 0..4 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    let l = PruneLimits {
+        min_age: Duration::MAX,
+        sink: None,
+        now: now(),
+    };
+    let plan = a.prune_plan(PlanBound::Through(4), &l).unwrap();
+    assert_eq!(plan.through, None);
+    assert_eq!(plan.guards.limited_by, Some(PruneGuard::TooRecent.code()));
+    let err = a
+        .prune_through_expecting(4, None, &Default::default(), &l, &prune_record)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AuditError::PruneRefused {
+                guard: PruneGuard::TooRecent,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// One prune deletes at most its cap (set to 4 here): the plan names the largest boundary
+/// within it (`prune_too_large`), a prune past it is refused, and prunes in turn get through
+/// the backlog.
+#[test]
+fn a_backlog_is_pruned_a_cap_at_a_time() {
+    let Some(schema) = with_roles("a_backlog_is_pruned_a_cap_at_a_time") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2).with_prune_walk(3, 4);
+    for i in 0..12 {
+        a.append(record(i)).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    let plan = a.prune_plan(PlanBound::Through(12), &limits()).unwrap();
+    assert_eq!(plan.through, Some(4), "{plan:?}");
+    assert_eq!(plan.guards.limited_by, Some(PruneGuard::TooLarge.code()));
+    let err = prune(&a, 6).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AuditError::PruneRefused {
+                guard: PruneGuard::TooLarge,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let mut floors = Vec::new();
+    for _ in 0..3 {
+        let plan = a
+            .prune_plan(PlanBound::Through(u64::MAX), &limits())
+            .unwrap();
+        let through = plan.through.expect("a boundary within the cap");
+        assert!(plan.entries <= 4, "{plan:?}");
+        prune(&a, through).unwrap();
+        while !a.prune_step(100).unwrap().done {}
+        floors.push(a.first_retained_seq().unwrap() - 1);
+    }
+    assert_eq!(floors, [4, 8, 12]);
+}
+
+/// The age check reads its rows a window of seqs at a time (3 here): a young row in a later
+/// window still stops the plan and the prune.
+#[test]
+fn the_age_check_reads_every_window() {
+    let Some(schema) = with_roles("the_age_check_reads_every_window") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2).with_prune_walk(3, 1000);
+    for i in 0..10 {
+        let r = if i == 6 { recent(i) } else { record(i) };
+        a.append(r).unwrap();
+        a.settle_checkpoints().unwrap();
+    }
+    let plan = a.prune_plan(PlanBound::Through(10), &limits()).unwrap();
+    assert_eq!(plan.through, Some(6), "{plan:?}");
+    let err = prune(&a, 8).unwrap_err();
+    assert!(too_recent(&err, 7), "{err:?}");
+}
+
+/// More rows than one page of the age check (256) close to the bound, then a row at the
+/// bound: the plan before the bound ends below that row; a bound at the rows' own time takes
+/// none of them (a row at the bound is not before it).
+#[test]
+fn the_age_check_reads_every_page_near_the_bound() {
+    let Some(schema) = with_roles("the_age_check_reads_every_page_near_the_bound") else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    let b = now() - Duration::days(150);
+    let near = b - Duration::microseconds(500);
+    let at = |i: usize, t: OffsetDateTime| {
+        let mut r = record(i);
+        r.at = t;
+        r
+    };
+    for i in 0..300 {
+        a.append(at(i, near)).unwrap();
+        if i % 50 == 49 {
+            a.settle_checkpoints().unwrap();
+        }
+    }
+    a.append(at(300, b + Duration::hours(1))).unwrap();
+    for i in 301..304 {
+        a.append(at(i, b - Duration::days(10))).unwrap();
+    }
+    a.settle_checkpoints().unwrap();
+    let plan = a.prune_plan(PlanBound::Before(b), &limits()).unwrap();
+    assert_eq!(plan.through, Some(300), "{plan:?}");
+    assert_eq!(plan.guards.limited_by, Some("before"));
+    let plan = a.prune_plan(PlanBound::Before(near), &limits()).unwrap();
+    assert_eq!(plan.through, None, "{plan:?}");
 }

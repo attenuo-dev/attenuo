@@ -139,8 +139,9 @@ $$;
 -- statement counts), else the head's hash, the head being at `seq - 1` (the genesis hash at
 -- seq 0). Its `entry_hash` is `audit_entry_hash` of the row, with both hashes 64 lower-case
 -- hex digits. Its `record_id` is the record's `id`, and its `at` is the record's `at`: RFC 3339
--- text, as the store writes it, of a time Postgres reads (the age checks compare the rows'
--- times as `timestamptz`). Its epoch is the head's, or one more.
+-- text, as the store writes it, of a time both Postgres and the store read (the age checks
+-- compare the rows' times as `timestamptz`), at most a day ahead of the clock unless the
+-- schema's owner writes it. Its epoch is the head's, or one more.
 CREATE FUNCTION audit_chain_check() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 DECLARE
@@ -177,13 +178,21 @@ BEGIN
         RAISE EXCEPTION 'attenuo: the audit row at seq % names another record id', NEW.seq;
     END IF;
     IF NEW.at IS NULL OR NEW.at IS DISTINCT FROM (NEW.record_json::json ->> 'at')
-       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?'
-                     '(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
+       OR NEW.at !~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+                     '([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$') THEN
         RAISE EXCEPTION 'attenuo: the audit row at seq % names another time than its record',
             NEW.seq;
     END IF;
-    -- A date that does not exist (February 30) fails here.
-    PERFORM NEW.at::timestamptz;
+    -- A date that does not exist (February 30) fails in the cast. A time more than a day
+    -- ahead of the clock is refused: every row a prune deletes must be old enough, so a row
+    -- dated far ahead would stop the prunes for good. The schema's owner (an import) is not
+    -- held to it.
+    IF NEW.at::timestamptz > pg_catalog.clock_timestamp() + interval '1 day'
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: the audit row at seq % is dated more than a day ahead of the '
+            'clock', NEW.seq;
+    END IF;
     RETURN NEW;
 END $$;
 

@@ -978,6 +978,22 @@ fn a_read_never_answers_over_a_hole_deleted_by_hand() {
     assert_eq!(a.range(5, 2).unwrap().len(), 2);
     let e = a.entry_at(7).unwrap_err();
     assert!(at(7)(&e), "{e:?}");
+    // The reads with no filter check the same; a real filter cannot tell a row it leaves out
+    // from a missing one (ADR-0037).
+    let all = attenuo_audit::RecordFilter::default();
+    let e = a.range_filtered(5, 13, &all, 100).unwrap_err();
+    assert!(at(7)(&e), "{e:?}");
+    let e = a
+        .entries_matching(
+            5,
+            13,
+            &Default::default(),
+            attenuo_audit::Order::Descending,
+            100,
+        )
+        .unwrap_err();
+    assert!(at(7)(&e), "{e:?}");
+    assert_eq!(a.range_filtered(5, 6, &all, 100).unwrap().len(), 2);
     assert_eq!(a.entry_at(6).unwrap().map(|e| e.seq), Some(6));
     let mut out = Vec::new();
     let e = a

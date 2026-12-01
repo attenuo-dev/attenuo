@@ -889,33 +889,62 @@ mod tests {
     ];
 
     /// Every other string in the crate's source that names either table, word for word (white
-    /// space aside): the writes the signer and a prune make, and messages. A new one fails the
-    /// test until it is added here, after a look at whether it reads a row.
-    const ALLOWED: &[&str] = &[
-        // log.rs: the signer stores a checkpoint it signed.
-        "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ($1, $2, $3, $4, \
-         $5) ON CONFLICT (seq) DO NOTHING",
-        // retention.rs: a prune inserts its anchor, a step deletes and marks done, the sink's
-        // delivery marks shipped.
-        "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
-         previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) VALUES \
-         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
-        "UPDATE audit_anchors SET shipped_at = $2 WHERE through_seq = $1 AND shipped_at IS NULL",
-        "DELETE FROM checkpoints WHERE seq < $1",
-        "UPDATE audit_anchors SET state = 'done' WHERE through_seq = $1",
-        // Messages.
-        "the checkpoint at seq {} was signed by kid `{}`, but kid `{current_kid}` signs \
-         checkpoints now; it is not stored and is signed again",
-        "the key that signs checkpoints",
-        "checkpoints have a canonical form",
-        "shipped checkpoints have a canonical form",
-        "shipped checkpoints, line {}: {e}",
-        "the sink holds two different checkpoints for this seq (lines {} and {}): the seq was \
-         signed again after the first was shipped",
-        "checkpoints",
-        "attenuo-audit: a thread of the Postgres audit log did not stop within {} s and is \
-         abandoned; the checkpoints owed are signed at the next start",
-        "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+    /// space aside), with the one file it may be in: the writes the signer and a prune make,
+    /// and messages. A new one fails the test until it is added here, after a look at whether
+    /// it reads a row.
+    const ALLOWED: &[(&str, &str)] = &[
+        // The signer stores a checkpoint it signed.
+        (
+            "postgres/log.rs",
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ($1, $2, $3, \
+             $4, $5) ON CONFLICT (seq) DO NOTHING",
+        ),
+        // A prune inserts its anchor, a step deletes and marks done, the sink's delivery
+        // marks shipped.
+        (
+            "postgres/retention.rs",
+            "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+             previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) VALUES \
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
+        ),
+        (
+            "postgres/retention.rs",
+            "UPDATE audit_anchors SET shipped_at = $2 WHERE through_seq = $1 AND shipped_at IS \
+             NULL",
+        ),
+        (
+            "postgres/retention.rs",
+            "DELETE FROM checkpoints WHERE seq < $1",
+        ),
+        (
+            "postgres/retention.rs",
+            "UPDATE audit_anchors SET state = 'done' WHERE through_seq = $1",
+        ),
+        // Messages, and the JSON key of an export.
+        (
+            "chain_engine.rs",
+            "the checkpoint at seq {} was signed by kid `{}`, but kid `{current_kid}` signs \
+             checkpoints now; it is not stored and is signed again",
+        ),
+        ("chain_engine.rs", "the key that signs checkpoints"),
+        ("shipped.rs", "checkpoints have a canonical form"),
+        ("shipped.rs", "shipped checkpoints have a canonical form"),
+        ("shipped.rs", "shipped checkpoints, line {}: {e}"),
+        (
+            "shipped.rs",
+            "the sink holds two different checkpoints for this seq (lines {} and {}): the seq \
+             was signed again after the first was shipped",
+        ),
+        ("export.rs", "checkpoints"),
+        (
+            "postgres/signer.rs",
+            "attenuo-audit: a thread of the Postgres audit log did not stop within {} s and is \
+             abandoned; the checkpoints owed are signed at the next start",
+        ),
+        (
+            "postgres/signer.rs",
+            "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+        ),
     ];
 
     fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1035,13 +1064,13 @@ mod tests {
     /// No code but this module reads the checkpoint or anchor tables: every checkpoint or
     /// anchor the store acts on comes through the verified readers above. Any string in the
     /// crate's source that names either table, in any form, fails the test unless its file
-    /// is in [`FREE`] or the string is one of [`ALLOWED`].
+    /// is in [`FREE`] or the string is one of [`ALLOWED`] for its file.
     #[test]
     fn only_trust_reads_checkpoints_and_anchors() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut all = Vec::new();
         files(&root, &mut all);
-        let allowed: Vec<String> = ALLOWED.iter().map(|a| flat(a)).collect();
+        let allowed: Vec<(&str, String)> = ALLOWED.iter().map(|(f, a)| (*f, flat(a))).collect();
         let mut used = vec![false; allowed.len()];
         let mut rust = 0;
         for path in &all {
@@ -1076,7 +1105,7 @@ mod tests {
                     continue;
                 }
                 let text = flat(&text);
-                let Some(k) = allowed.iter().position(|a| *a == text) else {
+                let Some(k) = allowed.iter().position(|(f, a)| *f == name && *a == text) else {
                     panic!("{name} names a checkpoint or anchor table outside trust.rs: {text}");
                 };
                 used[k] = true;
@@ -1094,8 +1123,8 @@ mod tests {
                 );
             }
         }
-        for (a, used) in ALLOWED.iter().zip(used) {
-            assert!(used, "no longer in the source, take it out of ALLOWED: {a}");
+        for ((f, a), used) in ALLOWED.iter().zip(used) {
+            assert!(used, "no longer in {f}, take it out of ALLOWED: {a}");
         }
     }
 

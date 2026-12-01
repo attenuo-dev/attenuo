@@ -60,42 +60,75 @@ fn entry_link(tx: &mut Tx<'_>, seq: u64) -> Result<Option<(String, String)>, Aud
 /// Rows the age check reads in one query.
 const AGE_PAGE: i64 = 256;
 
+/// How the age check walks the rows of a prune, and how many one prune may cover.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AgeWalk {
+    /// Seqs one statement of the walk covers: the statement filters on the time, which no
+    /// index serves, so each is bounded by seq (the primary key) instead.
+    pub(super) window: i64,
+    /// Rows one prune deletes at most: the walk runs again in the prune's transaction, which
+    /// holds the head's lock, so a backlog is taken in several prunes.
+    pub(super) max_rows: u64,
+}
+
+impl Default for AgeWalk {
+    /// Windows of 50,000 seqs (a few tens of milliseconds a statement) and at most 250,000
+    /// rows a prune (well under a second of the head's lock, at about 1.2 microseconds a row).
+    fn default() -> Self {
+        Self {
+            window: 50_000,
+            max_rows: 250_000,
+        }
+    }
+}
+
+/// The earliest time the age check writes: the year 1, as RFC 3339 has no earlier one.
+const EARLIEST: OffsetDateTime = time::macros::datetime!(0001-01-01 0:00 UTC);
+
 /// The first entry in `(floor, through]` written after `cutoff`, or at or after `before`, with
 /// its time. Every entry in the range is looked at, not the one at `through`: the runtime role
 /// can append rows of any time (the chain trigger ties a row's `at` to its record's, not to
 /// the clock), so the times of the rows do not grow with their seqs. Postgres compares the
 /// times at microseconds, so the query takes the rows from a millisecond before either bound
-/// and the times are compared here, as the guard compares them.
+/// and the times are compared here, as the guard compares them. Each statement covers at most
+/// `walk.window` seqs.
 pub(super) fn first_too_new(
     tx: &mut Tx<'_>,
+    walk: AgeWalk,
     floor: u64,
     through: u64,
     cutoff: OffsetDateTime,
     before: Option<OffsetDateTime>,
 ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
-    let from = before.map_or(cutoff, |b| b.min(cutoff));
+    let from = before.map_or(cutoff, |b| b.min(cutoff)).max(EARLIEST);
     let from = super::fmt_time(from)?;
     let mut lo = super::big(floor, "seq")?;
-    let hi = super::big(through, "seq")?;
-    loop {
-        let rows = tx.query(
-            "SELECT seq, at FROM audit WHERE seq > $1 AND seq <= $2 \
-             AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
-             ORDER BY seq LIMIT $4",
-            &[&lo, &hi, &from, &AGE_PAGE],
-        )?;
-        for r in &rows {
-            let seq: i64 = get(r, 0)?;
-            let at = parse_time(&get::<String>(r, 1)?)?;
-            if at > cutoff || before.is_some_and(|b| at >= b) {
-                return Ok(Some((seq_of(seq)?, at)));
+    let end = super::big(through, "seq")?;
+    let window = walk.window.max(1);
+    while lo < end {
+        let hi = lo.saturating_add(window).min(end);
+        loop {
+            let rows = tx.query(
+                "SELECT seq, at FROM audit WHERE seq > $1 AND seq <= $2 \
+                 AND at::timestamptz >= $3::text::timestamptz - interval '1 millisecond' \
+                 ORDER BY seq LIMIT $4",
+                &[&lo, &hi, &from, &AGE_PAGE],
+            )?;
+            for r in &rows {
+                let seq: i64 = get(r, 0)?;
+                let at = parse_time(&get::<String>(r, 1)?)?;
+                if at > cutoff || before.is_some_and(|b| at >= b) {
+                    return Ok(Some((seq_of(seq)?, at)));
+                }
+                lo = seq;
             }
-            lo = seq;
+            if i64::try_from(rows.len()).unwrap_or(i64::MAX) < AGE_PAGE {
+                break;
+            }
         }
-        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < AGE_PAGE {
-            return Ok(None);
-        }
+        lo = hi;
     }
+    Ok(None)
 }
 
 /// The first record of any delegation chain whose root lease is still in the registry (the
@@ -141,7 +174,19 @@ impl PruneTx for PgChainTx<'_, '_> {
         cutoff: OffsetDateTime,
     ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
         self.flush()?;
-        first_too_new(self.tx, floor, through, cutoff, None)
+        let max = self.walk.max_rows;
+        if through.saturating_sub(floor) > max {
+            return Err(chain_engine::refused(
+                PruneGuard::TooLarge,
+                format!(
+                    "a prune through seq {through} would delete {} entries, more than the {max} \
+                     one prune may delete; prune through a boundary at or below seq {} first",
+                    through - floor,
+                    floor.saturating_add(max)
+                ),
+            ));
+        }
+        first_too_new(self.tx, self.walk, floor, through, cutoff, None)
     }
 
     fn live_run_seq(&mut self) -> Result<Option<u64>, AuditError> {
@@ -402,6 +447,16 @@ impl AuditRetention for PostgresAudit {
 }
 
 impl PostgresAudit {
+    /// Tests: the age check's statements cover `window` seqs, and one prune deletes at most
+    /// `max_rows` (both set small, so that a test runs them over a few rows).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_prune_walk(mut self, window: i64, max_rows: u64) -> Self {
+        self.inner_mut().walk = AgeWalk { window, max_rows };
+        self
+    }
+
     /// Tests: [`prune_plan`](AuditRetention::prune_plan) looking at most `scan` checkpoints.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
@@ -424,6 +479,7 @@ impl PostgresAudit {
         scan: i64,
     ) -> Result<PrunePlan, AuditError> {
         let keys = &self.inner.trust;
+        let walk = self.inner.walk;
         self.inner.store.snapshot(|tx| {
             let in_progress = trust::prune_blocker(tx, keys)?.is_some();
             let anchor = trust::signed_anchor(tx, keys)?;
@@ -478,8 +534,14 @@ impl PostgresAudit {
             }
             // The newest time among the rows a prune through `upper` deletes, not the
             // boundary's (`first_too_new`): a prune ends before the first row too recent.
+            // One prune deletes `max_rows` at most: a backlog goes in several.
+            limit(
+                floor.saturating_add(walk.max_rows),
+                PruneGuard::TooLarge.code(),
+                &mut upper,
+            );
             if upper > floor {
-                if let Some((seq, at)) = first_too_new(tx, floor, upper, cutoff, before)? {
+                if let Some((seq, at)) = first_too_new(tx, walk, floor, upper, cutoff, before)? {
                     let code = if at > cutoff {
                         PruneGuard::TooRecent.code()
                     } else {
@@ -574,6 +636,7 @@ impl PostgresAudit {
         // 1. The guards and what is signed, in one snapshot.
         let start = inner.store.snapshot(|tx| {
             let mut ctx = PgChainTx::new(tx, false, &inner.trust);
+            ctx.walk = inner.walk;
             inner.check_handed_off(&mut ctx)?;
             chain_engine::prune_prepare(
                 &mut ctx,
@@ -604,6 +667,7 @@ impl PostgresAudit {
         let done = inner.store.write_with(|tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let mut ctx = PgChainTx::new(tx, true, &inner.trust);
+            ctx.walk = inner.walk;
             #[cfg(any(test, feature = "testing"))]
             {
                 ctx.fail_at = fail_at;
