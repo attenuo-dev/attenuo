@@ -674,10 +674,11 @@ async fn a_route_refused_at_the_bound_while_latched_answers_the_code() {
 
 /// ADR-0038: another process appends to the server's audit log (here a second store on the
 /// same file, with its own connection, as a second server would have). The server's next
-/// write finds the head moved and latches: no record of its own is written after the other
-/// one, every decision that needs a record is denied with `audit_error`, a route answers 500
-/// `audit_single_writer_latched` with a fixed detail, `/readyz` answers 503 with
-/// `checks.audit_single_writer` `"latched"`, and the metric is 1. It stays so.
+/// write finds the head moved and latches. Here that write is the checkpoint signer's pass
+/// that `GET /admin/audit/checkpoint` asks for, so no append has failed yet and `/readyz` is
+/// 503 for the latch alone. Then no record of its own is written after the other one, every
+/// decision that needs a record is denied with `audit_error`, a route answers 500
+/// `audit_single_writer_latched` with a fixed detail, and the metric is 1. It stays so.
 #[tokio::test]
 async fn a_foreign_append_latches_the_server_and_fails_readyz() {
     use attenuo_audit::AuditSink;
@@ -715,6 +716,26 @@ async fn a_foreign_append_latches_the_server_and_fails_readyz() {
     let other = attenuo_audit::SqliteAudit::open(h._dir.path().join("audit.sqlite")).unwrap();
     let foreign = other.append(record).unwrap();
     assert_eq!(foreign.seq, head.seq + 1);
+
+    // The signer's pass finds it: no checkpoint is signed over the other writer's record.
+    let r = reqwest::Client::new()
+        .get(h.server.url("/admin/audit/checkpoint"))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "audit_single_writer_latched", "{v}");
+    let r = h.get("/readyz").await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"ready": false, "checks": {"audit": "ok", "audit_append": "ok", "leases": "ok",
+                                         "audit_single_writer": "latched"}}),
+        "the latch alone makes the server not ready"
+    );
 
     for _ in 0..3 {
         let d = h.state.pipeline.decide(&chain, &call, now);
