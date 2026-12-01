@@ -638,14 +638,7 @@ impl LeaseRegistry for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        self.write(|tx| {
-            let path = lock_roots(tx, &[lease])?.swap_remove(0);
-            if path.is_empty() {
-                return Err(AuditError::UnknownLease(lease.0.clone()));
-            }
-            prune_guard(tx, &ids(&path), None)?;
-            revoke_subtree(tx, lease, reason, now)
-        })
+        self.write(|tx| revoke_in(tx, lease, reason, now))
     }
 
     fn renew(
@@ -778,26 +771,7 @@ impl LeaseRegistry for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        self.write(|tx| {
-            if let LeaseSelector::Subject(subject) = selector {
-                tx.lock_keys([("subject", vec![subject.as_str()])])?;
-            }
-            // Lock the roots of what the selector names now, then read it again under the
-            // locks: a register in one of these trees has committed or waits.
-            let first = matches(tx, selector)?;
-            let starts: Vec<&LeaseId> = first.iter().collect();
-            let paths = lock_roots(tx, &starts)?;
-            let out = selected(tx, selector)?;
-            let mut guard: Vec<String> = paths.iter().flat_map(|p| ids(p)).collect();
-            guard.extend(out.revoked.iter().map(|l| l.0.clone()));
-            guard.sort();
-            guard.dedup();
-            prune_guard(tx, &guard, None)?;
-            for m in &out.matched {
-                revoke_subtree(tx, m, reason, now)?;
-            }
-            Ok(out)
-        })
+        self.write(|tx| revoke_selected_in(tx, selector, reason, now))
     }
 
     fn check_all(
@@ -825,6 +799,49 @@ impl LeaseRegistry for PostgresLeaseStore {
                 .map(|(_, row)| row.clone()))
         })
     }
+}
+
+/// [`LeaseRegistry::revoke`] in the caller's write transaction (the lease store's, or a
+/// pending record's, `postgres/pending.rs`).
+pub(super) fn revoke_in(
+    tx: &mut Tx<'_>,
+    lease: &LeaseId,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64, AuditError> {
+    let path = lock_roots(tx, &[lease])?.swap_remove(0);
+    if path.is_empty() {
+        return Err(AuditError::UnknownLease(lease.0.clone()));
+    }
+    prune_guard(tx, &ids(&path), None)?;
+    revoke_subtree(tx, lease, reason, now)
+}
+
+/// [`LeaseRegistry::revoke_selected`] in the caller's write transaction.
+pub(super) fn revoke_selected_in(
+    tx: &mut Tx<'_>,
+    selector: &LeaseSelector,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<SelectorRevocation, AuditError> {
+    if let LeaseSelector::Subject(subject) = selector {
+        tx.lock_keys([("subject", vec![subject.as_str()])])?;
+    }
+    // Lock the roots of what the selector names now, then read it again under the locks: a
+    // register in one of these trees has committed or waits.
+    let first = matches(tx, selector)?;
+    let starts: Vec<&LeaseId> = first.iter().collect();
+    let paths = lock_roots(tx, &starts)?;
+    let out = selected(tx, selector)?;
+    let mut guard: Vec<String> = paths.iter().flat_map(|p| ids(p)).collect();
+    guard.extend(out.revoked.iter().map(|l| l.0.clone()));
+    guard.sort();
+    guard.dedup();
+    prune_guard(tx, &guard, None)?;
+    for m in &out.matched {
+        revoke_subtree(tx, m, reason, now)?;
+    }
+    Ok(out)
 }
 
 impl LeaseTree for PostgresLeaseStore {

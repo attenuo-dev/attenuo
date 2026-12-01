@@ -42,12 +42,18 @@
 
 mod approvals;
 mod budgets;
+mod export_cursor;
 mod leases;
+mod liveness;
+mod log;
 mod migrations;
 mod outbox;
+mod pending;
 mod plain;
 pub(crate) mod pool;
 mod replay;
+mod retention;
+mod signer;
 mod tls;
 
 use std::path::PathBuf;
@@ -64,6 +70,9 @@ use crate::budget::ValueKey;
 use crate::error::AuditError;
 use crate::spans::SpanKey;
 use crate::window::UserKey;
+#[cfg(any(test, feature = "testing"))]
+pub use log::CommitFault;
+pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};

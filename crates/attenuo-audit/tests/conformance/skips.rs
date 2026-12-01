@@ -27,14 +27,8 @@ const NO_RAW_EDIT: &str = "MemoryAudit keeps its entries in the process, with no
                            (memory_sink_detects_tamper_too)";
 const NO_SECOND_HANDLE: &str = "the memory stores live in one value: there is no second \
                                 handle on the same database";
-const NO_PENDING_RECORDS: &str = "pending records exist only on Postgres (ADR-0037 section 5), \
-                                  from PR 6; no backend has them yet";
-
-const PG_NO_AUDIT_LOG: &str = "the Postgres audit log comes with PR 6 of the ADR-0037 plan; \
-                               until then the suite pairs the Postgres lease store with a \
-                               MemoryAudit, an AuditSink only, with no rows to edit";
-const PG_NO_NODE_MARKER: &str = "the Postgres node marker is kept in `audit_meta`, which comes \
-                                 with the audit tables in PR 6";
+const NO_PENDING_RECORDS: &str = "pending records exist only on Postgres (ADR-0037 section \
+                                  5): SQLite writes the effect, then appends its record";
 
 const NO_LEASE_TREE: &str = "MemoryLeaseStore implements no LeaseTree (the console's tree \
                              reads are the server's, on its SQLite store)";
@@ -245,116 +239,6 @@ pub const SKIPS: &[Skip] = &[
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
-    Skip {
-        backend: "postgres",
-        case: "audit_verify_detects_edited_deleted_and_reordered_rows",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_checkpoints_at_boundaries",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_signer_down_at_a_boundary",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_slack_only_for_eligible_records",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_prune_and_anchors",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_reads_clamp_to_the_anchor",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_never_passes_the_head",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_filtered_and_indexed_reads",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_issuance_records",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_checkpoints_keys_and_rotation",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_retained_verify_and_anchor_shipping",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_cursor_register",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_cursor_commit_moves_forward_only",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_cursor_prune_hold_and_drops",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_cursor_an_inactive_sink_finds_its_gap",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "audit_export_cursor_a_second_handle_sees_it",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "checkpoint_conflict_same_seq_returns_the_stored_row",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "checkpoint_conflict_across_handles_is_one_row",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "boundary_batch_only_slack_records_get_through",
-        reason: PG_NO_AUDIT_LOG,
-    },
-    Skip {
-        backend: "postgres",
-        case: "pending_records_drained_and_refused_at_the_bound",
-        reason: NO_PENDING_RECORDS,
-    },
-    Skip {
-        backend: "postgres",
-        case: "node_marker_never_goes_back",
-        reason: PG_NO_NODE_MARKER,
-    },
-    Skip {
-        backend: "postgres",
-        case: "node_marker_a_second_handle_sees_it",
-        reason: PG_NO_NODE_MARKER,
-    },
 ];
 
 /// A case a backend runs in a narrower form.
@@ -373,14 +257,6 @@ pub const NARROWED: &[Narrowed] = &[
                 audit_gap_free_under_concurrent_appends",
         how: "with no second handle, both threads share the one store, so these check the \
               store's own locking, not two handles on one database",
-    },
-    Narrowed {
-        backend: "postgres",
-        cases: "the audit_* and boundary_* cases that need no Cap::SignedLog \
-                (audit_gap_free_under_concurrent_appends among them)",
-        how: "they run on the MemoryAudit the Postgres factory pairs with its lease store \
-              until the Postgres audit log exists (PR 6), so they check that stand-in, not \
-              Postgres",
     },
     Narrowed {
         backend: "sqlite-memory",
@@ -417,12 +293,12 @@ fn skip_counts_per_backend() {
             ("memory", 31),
             ("sqlite", 1),
             ("sqlite-memory", 8),
-            ("postgres", 22)
+            ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 62);
+    assert_eq!(SKIPS.len(), 40);
 }
 
 /// The list is exact for every backend, Postgres included in every build (by its

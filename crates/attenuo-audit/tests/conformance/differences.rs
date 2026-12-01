@@ -23,8 +23,16 @@
 //!   inactive, not revoked), and the lease is then left whose parent the sweep deletes; it
 //!   becomes the top of a run of its own. An exchange never asks this (it needs its parent
 //!   live), so the stricter answer costs nothing and leaves no lease without its parent.
+//!
+//! **Postgres** (PR 6):
+//!
+//! - An export cursor committed past the head of the log: refused (`AuditError::Storage`)
+//!   and the cursor stays; SQLite moves the cursor there. The exporter only commits what it
+//!   read, so neither answer is reached in use; Postgres takes the stricter one, fail closed.
 
-use attenuo_audit::{AuditError, LeaseStore, ReplayOutcome, RunLabel};
+use attenuo_audit::{
+    AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
+};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use time::Duration;
@@ -328,4 +336,39 @@ fn new_lease_under_a_run_being_deleted_sqlite_registers_postgres_refuses() {
         }
     }
     assert!(known(s, &["w", "w-c0", "w-c0-late"]).is_empty());
+}
+
+/// An export cursor committed past the head: SQLite moves it there, Postgres refuses.
+#[test]
+fn export_commit_past_the_head_sqlite_moves_postgres_refuses() {
+    let commit = |f: &dyn Factory| {
+        let (_, _, db) = crate::cases::signed_log::signed(f, 5);
+        let log = db.audit();
+        crate::cases::signed_log::fill_signed(log, 0, 3);
+        let sink = ExportSinkSpec {
+            name: "s".into(),
+            max_lag_records: None,
+            start: ExportStart::Beginning,
+        };
+        log.export_register(&[sink], crate::cases::signed_log::now())
+            .unwrap();
+        let p = ExportProgress {
+            after: 0,
+            through: 9,
+            through_hash: "0".repeat(64),
+            last_sent: Some(9),
+        };
+        let out = log.export_commit("s", &p, crate::cases::signed_log::now());
+        (out, log.export_cursor("s").unwrap().unwrap().delivered_seq)
+    };
+    let (out, delivered) = commit(&Sqlite);
+    assert_eq!(out.unwrap().delivered_seq, 9);
+    assert_eq!(delivered, 9);
+    let Some(f) = factory_or_skip("export_commit_past_the_head_sqlite_moves_postgres_refuses")
+    else {
+        return;
+    };
+    let (out, delivered) = commit(&*f);
+    assert!(matches!(out, Err(AuditError::Storage(_))), "{out:?}");
+    assert_eq!(delivered, 0);
 }

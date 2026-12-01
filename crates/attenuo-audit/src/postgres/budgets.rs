@@ -309,7 +309,11 @@ fn refund_locks(decision_id: &str, rows: &[Logged], windows: &[LoggedWindow]) ->
 /// (found by a first read, then read again under the locks), then as SQLite's refund. `None`
 /// (and a rollback) when the read under the locks names counters the first read did not (the
 /// charge was committing): the caller runs it again, and the first read then sees them all.
-fn refund_in(tx: &mut Tx<'_>, decision_id: &str, at: &str) -> Result<End<Option<u64>>, AuditError> {
+pub(super) fn refund_in(
+    tx: &mut Tx<'_>,
+    decision_id: &str,
+    at: &str,
+) -> Result<End<Option<u64>>, AuditError> {
     let distinct = LimitKind::Distinct.as_str();
     let (rows, _) = logged(tx, decision_id)?;
     let (windows, _) = logged_windows(tx, decision_id)?;

@@ -1,0 +1,762 @@
+//! The checkpoint signer and the drain timer of a Postgres audit log (ADR-0037 sections 5
+//! and 6; plan PR 6): one thread each per [`PostgresAudit`](super::PostgresAudit).
+//!
+//! **The signer** works as SQLite's (`sqlite/signer.rs`), with a transaction where SQLite
+//! takes its connection lock. A pass, in order:
+//!
+//! 1. In one `REPEATABLE READ` snapshot: the rows this handle handed over checked
+//!    ([`Inner::check_handed_off`]), then what is owed ([`chain_engine::owed_in`]), each entry
+//!    to sign checked.
+//! 2. With no transaction open: each target signed, each within
+//!    [`SIGNING_BUDGET`](chain_engine::SIGNING_BUDGET).
+//! 3. In one write transaction behind the fence, committed with `synchronous_commit = on`,
+//!    the key read lock held from its `kid` read to the commit: each signature checked against
+//!    the log as it is now and stored ([`chain_engine::store_signed`]), with `INSERT ... ON
+//!    CONFLICT (seq) DO NOTHING` and the stored row read back, so a checkpoint another handle
+//!    (another process) stored at the same seq is the one used.
+//! 4. With no transaction open: the checkpoint hook, once for each checkpoint this pass
+//!    inserted.
+//!
+//! A pass needs no lock on the head: what it signs is committed, and the triggers keep a
+//! committed row from changing. It is level-triggered: what is owed is read from the database,
+//! so a pass of any handle signs what another handle's commit left owed.
+//!
+//! **The latch** is the SQLite signer's, kept minimal (plan PR 6): the head and the newest
+//! boundary this handle committed are compared with the database in every pass, until a
+//! checkpoint this handle stored covers them; and every append compares the head it locked with
+//! the head this handle committed last ([`SignerState::check_head`]). A row that changed latches
+//! the signer: nothing is signed again until a restart, and the append that found it writes
+//! nothing. On Postgres the triggers make such a change take the owner or a superuser.
+//!
+//! **The drain timer** ([`Job::Drain`]): every
+//! [`drain_interval`](super::PostgresAudit::with_drain_interval), or when
+//! [`wait_recorded`](crate::PendingRecords::wait_recorded) asks, it looks for pending records
+//! and, when there are any, runs an append of no records of its own, which drains them
+//! (ADR-0037 section 5, rule 4).
+//!
+//! **Stop.** Dropping the handle stops both threads: the signer runs one last pass, within
+//! [`SIGNING_BUDGET`](chain_engine::SIGNING_BUDGET), and the drop waits for it at most
+//! [`STOP_WAIT`]; a thread still waiting on its signer then is abandoned and stores nothing
+//! more.
+
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use time::OffsetDateTime;
+
+use super::log::{Checkpointing, Inner, PgChainTx};
+use crate::chain_engine::{self, fault, PruneTx, SIGNING_BUDGET};
+use crate::checkpoint::Checkpoint;
+use crate::error::AuditError;
+
+/// How often a failing signer tries again with no wake.
+pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
+
+/// The longest a drop of the handle waits for a thread's last pass.
+pub(super) const STOP_WAIT: Duration = SIGNING_BUDGET.saturating_add(Duration::from_secs(1));
+
+/// Why a pass signed or stored nothing, kept to answer every caller that waited on it.
+#[derive(Debug, Clone)]
+enum PassError {
+    /// The signer gave no usable signature in time.
+    Signer(attenuo_token::SignerError),
+    /// The store failed or refused (a key swapped meanwhile), as text.
+    Store(String),
+    /// The row at `seq` does not hold together ([`fault`]: the fixed text of what is wrong).
+    Refused { seq: u64, fault: &'static str },
+    /// The row at `seq` is not the one this handle committed there: the signer is latched.
+    Latched { seq: u64 },
+}
+
+impl std::fmt::Display for PassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signer(s) => write!(f, "{s}"),
+            Self::Store(s) => f.write_str(s),
+            Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
+            Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
+        }
+    }
+}
+
+impl PassError {
+    /// Never a row's content: a [`AuditError::Corrupt`] keeps only its fault's fixed text.
+    fn of(e: AuditError) -> Self {
+        match e {
+            AuditError::Signer(s) => Self::Signer(s),
+            AuditError::SignerLatched { seq } => Self::Latched { seq },
+            AuditError::Corrupt { seq, detail } => Self::Refused {
+                seq,
+                fault: fault::class(&detail),
+            },
+            other => Self::Store(other.to_string()),
+        }
+    }
+
+    fn to_audit(&self) -> AuditError {
+        match self {
+            Self::Signer(s) => AuditError::Signer(s.clone()),
+            Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
+            other => AuditError::Storage(format!("checkpoint not stored: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Flags {
+    wake: bool,
+    stop: bool,
+    abandoned: bool,
+    started: u64,
+    finished: u64,
+    last: Option<Result<(), PassError>>,
+    head_request: Option<OffsetDateTime>,
+    observed: Option<u64>,
+    /// What this handle's commits wrote at the newest boundary and at the head.
+    boundary: Option<(u64, String)>,
+    head: Option<(u64, String)>,
+    latched: Option<u64>,
+    /// The newest checkpoint this handle stored: handed-over rows at or below it (and at or
+    /// below the newest checkpoint in the database) are not checked again.
+    trusted: u64,
+    start_failed: bool,
+    last_refused: Option<u64>,
+}
+
+/// The signer's shared state, in the handle's `Inner`.
+#[derive(Debug, Default)]
+pub(super) struct SignerState {
+    flags: Mutex<Flags>,
+    changed: Condvar,
+    /// Held for a whole pass, so that passes of this handle never overlap.
+    pass: Mutex<()>,
+}
+
+impl SignerState {
+    fn flags(&self) -> MutexGuard<'_, Flags> {
+        self.flags.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A commit of this handle wrote `head`, and `boundary` when the batch had one. Commits
+    /// hand over after they commit, so two may come in either order: the newer seq is kept.
+    pub(super) fn hand_off(&self, head: (u64, String), boundary: Option<(u64, String)>) {
+        let mut f = self.flags();
+        if let Some(b) = boundary {
+            if f.boundary.as_ref().is_none_or(|(s, _)| b.0 >= *s) {
+                f.boundary = Some(b);
+            }
+        }
+        if f.head.as_ref().is_none_or(|(s, _)| head.0 >= *s) {
+            f.head = Some(head);
+        }
+    }
+
+    /// The trusted floor moves to `seq` (a checkpoint this handle stored, or a prune's
+    /// "before" checkpoint over rows it checked).
+    pub(super) fn trust(&self, seq: u64) {
+        let mut f = self.flags();
+        f.trusted = f.trusted.max(seq);
+    }
+
+    /// `(failing, latched at)`: the last pass failed, the signer is latched, or its thread
+    /// did not start.
+    pub(super) fn state(&self) -> (bool, Option<u64>) {
+        let f = self.flags();
+        (
+            matches!(f.last, Some(Err(_))) || f.latched.is_some() || f.start_failed,
+            f.latched,
+        )
+    }
+
+    /// An append's check, under the head's lock: the head it locked is the head this handle
+    /// committed last, or a later one (another handle appended since: the signer checks that
+    /// row). The same seq with another hash, or a head below it, latches.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] when the signer latches now. Once latched, appends go on
+    /// to the bound, which no checkpoint shortens any more.
+    pub(super) fn check_head(&self, head: &(u64, String)) -> Result<(), AuditError> {
+        let f = self.flags();
+        if f.latched.is_some() {
+            return Ok(());
+        }
+        let changed = f.head.as_ref().and_then(|(seq, hash)| {
+            let holds = match seq.cmp(&head.0) {
+                std::cmp::Ordering::Equal => *hash == head.1,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Less => true,
+            };
+            (!holds).then_some(*seq)
+        });
+        drop(f);
+        match changed {
+            Some(seq) => Err(AuditError::SignerLatched {
+                seq: self.latch(seq),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn latched(&self) -> Option<u64> {
+        self.flags().latched
+    }
+
+    fn latch(&self, seq: u64) -> u64 {
+        let mut f = self.flags();
+        let first = f.latched.is_none();
+        let seq = *f.latched.get_or_insert(seq);
+        drop(f);
+        if first {
+            tracing::error!(
+                seq,
+                fault = "the row is not the one this handle committed there",
+                "attenuo-audit: an audit row this server committed to Postgres was changed \
+                 before its checkpoint was signed. The checkpoint signer stops: nothing at or \
+                 past that seq is signed, and the log stops taking records at its bound of \
+                 unsigned entries. Run `attenuo audit verify` and restore the log before you \
+                 restart: a restart trusts the database as it is"
+            );
+        }
+        seq
+    }
+
+    fn refuse(&self, seq: u64, fault: &'static str) -> PassError {
+        let mut f = self.flags();
+        let new = f.last_refused != Some(seq);
+        f.last_refused = Some(seq);
+        drop(f);
+        if new {
+            tracing::error!(
+                seq,
+                fault,
+                "attenuo-audit: a checkpoint is owed at an audit row that does not hold \
+                 together; it is not signed. Run `attenuo audit verify`"
+            );
+        }
+        PassError::Refused { seq, fault }
+    }
+
+    fn failed_to_start(&self) {
+        let mut f = self.flags();
+        f.start_failed = true;
+        f.last = Some(Err(PassError::Store(
+            "the checkpoint signer thread could not start".into(),
+        )));
+        drop(f);
+        self.changed.notify_all();
+    }
+
+    /// Ask for a pass and return at once.
+    pub(super) fn wake(&self) {
+        self.flags().wake = true;
+        self.changed.notify_all();
+    }
+
+    /// Ask for a pass (with a checkpoint of the head when `head_request` is set) and wait
+    /// for it to end, until `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// The error of the pass, or [`attenuo_token::SignerErrorKind::Timeout`] when none ended
+    /// by `deadline`.
+    pub(super) fn request_and_wait(
+        &self,
+        deadline: Instant,
+        head_request: Option<OffsetDateTime>,
+        backend: &'static str,
+    ) -> Result<(), AuditError> {
+        let mut f = self.flags();
+        if f.start_failed {
+            return Err(AuditError::Storage(
+                "the checkpoint signer thread could not start, and is not started again until \
+                 the server restarts"
+                    .into(),
+            ));
+        }
+        if let Some(now) = head_request {
+            f.head_request.get_or_insert(now);
+        }
+        f.wake = true;
+        let want = f.started + 1;
+        self.changed.notify_all();
+        while f.finished < want {
+            if f.stop {
+                return Err(timeout(backend, "the audit log is stopping"));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timeout(
+                    backend,
+                    "no checkpoint was signed within the signing budget",
+                ));
+            }
+            f = self
+                .changed
+                .wait_timeout(f, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        match &f.last {
+            Some(Err(e)) => Err(e.to_audit()),
+            _ => Ok(()),
+        }
+    }
+
+    fn stop(&self) {
+        let mut f = self.flags();
+        f.stop = true;
+        f.wake = true;
+        drop(f);
+        self.changed.notify_all();
+    }
+
+    fn next_pass(&self, failing: bool) -> bool {
+        let mut f = self.flags();
+        let until = Instant::now() + RETRY_EVERY;
+        while !f.wake && !f.stop {
+            if failing {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                f = self
+                    .changed
+                    .wait_timeout(f, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            } else {
+                f = self.changed.wait(f).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        f.wake = false;
+        f.stop
+    }
+}
+
+pub(super) fn timeout(backend: &'static str, detail: &str) -> AuditError {
+    AuditError::Signer(attenuo_token::SignerError::new(
+        backend,
+        attenuo_token::SignerErrorKind::Timeout,
+        detail,
+    ))
+}
+
+/// The drain timer's shared state.
+#[derive(Debug, Default)]
+pub(super) struct DrainState {
+    flags: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl DrainState {
+    /// Ask for a drain now.
+    pub(super) fn wake(&self) {
+        self.flags.lock().unwrap_or_else(PoisonError::into_inner).0 = true;
+        self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        self.flags.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Wait for the next drain: `interval`, or a wake. Whether the handle is stopping.
+    fn next(&self, interval: Duration) -> bool {
+        let until = Instant::now() + interval;
+        let mut f = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
+        while !f.0 && !f.1 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            f = self
+                .changed
+                .wait_timeout(f, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        f.0 = false;
+        f.1
+    }
+}
+
+/// What a [`Worker`] thread does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Job {
+    /// The checkpoint signer.
+    Sign,
+    /// The drain timer.
+    Drain,
+}
+
+/// A thread of the handle; [`Worker::stop`] (or a drop) stops it.
+pub(super) struct Worker {
+    inner: Arc<Inner>,
+    job: Job,
+    done: Mutex<mpsc::Receiver<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Start `job` on `inner`; the signer makes a first pass at once (what the log owes from
+    /// before is signed with no append needed).
+    pub(super) fn start(inner: Arc<Inner>, job: Job) -> Option<Self> {
+        let (done_tx, done) = mpsc::sync_channel(1);
+        let shared = Arc::clone(&inner);
+        if job == Job::Sign {
+            inner.signer.wake();
+        }
+        let name = match job {
+            Job::Sign => "attenuo-audit-pg-signer",
+            Job::Drain => "attenuo-audit-pg-drain",
+        };
+        let spawned = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                match job {
+                    Job::Sign => signer_loop(&shared),
+                    Job::Drain => drain_loop(&shared),
+                }
+                drop(shared);
+                let _ = done_tx.send(());
+            });
+        match spawned {
+            Ok(thread) => Some(Self {
+                inner,
+                job,
+                done: Mutex::new(done),
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                // Fail closed: without the signer nothing is signed and the log stops at its
+                // bound; without the drain timer, pending records wait for the next append.
+                if job == Job::Sign {
+                    inner.signer.failed_to_start();
+                }
+                tracing::error!(
+                    error = %e,
+                    thread = name,
+                    "attenuo-audit: cannot start a thread of the Postgres audit log; it is not \
+                     started again: restart the server"
+                );
+                None
+            }
+        }
+    }
+
+    /// Stop the thread and wait for it, at most [`STOP_WAIT`].
+    pub(super) fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        match self.job {
+            Job::Sign => self.inner.signer.stop(),
+            Job::Drain => self.inner.drain.stop(),
+        }
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_timeout(STOP_WAIT);
+        match done {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.signer.flags().abandoned = true;
+                tracing::error!(
+                    "attenuo-audit: a thread of the Postgres audit log did not stop within {} s \
+                     and is abandoned; the checkpoints owed are signed at the next start",
+                    STOP_WAIT.as_secs()
+                );
+                drop(self.thread.take());
+            }
+        }
+    }
+}
+
+fn signer_loop(inner: &Inner) {
+    let mut failing = false;
+    loop {
+        let stopping = inner.signer.next_pass(failing);
+        let deadline = stopping.then(|| Instant::now() + SIGNING_BUDGET);
+        failing = inner.sign_pass(deadline).is_err();
+        if stopping {
+            break;
+        }
+    }
+}
+
+fn drain_loop(inner: &Inner) {
+    let mut failing = false;
+    loop {
+        if inner.drain.next(inner.drain_interval) {
+            break;
+        }
+        let pending = inner.store.read(|tx| {
+            super::get::<bool>(
+                &tx.query_one("SELECT EXISTS (SELECT 1 FROM audit_pending)", &[])?,
+                0,
+            )
+        });
+        let result = match pending {
+            Ok(false) => Ok(()),
+            Ok(true) => inner.drain_now(),
+            Err(e) => Err(e),
+        };
+        match (&result, failing) {
+            (Err(e), false) => tracing::warn!(
+                error = %e,
+                "attenuo-audit: the drain of pending audit records failed; it is tried again \
+                 at the next tick"
+            ),
+            (Ok(()), true) => tracing::info!("attenuo-audit: pending audit records drain again"),
+            _ => {}
+        }
+        failing = result.is_err();
+    }
+}
+
+impl Inner {
+    /// One append of no records of its own: it drains the pending records that fit.
+    ///
+    /// # Errors
+    ///
+    /// The append's error.
+    pub(super) fn drain_now(&self) -> Result<(), AuditError> {
+        match self.commit(Vec::new(), false) {
+            Ok(_) => Ok(()),
+            Err(chain_engine::CommitFailure::NotCommitted(e, _)) => Err(e),
+            Err(chain_engine::CommitFailure::Uncertain(u)) => Err(u.error),
+        }
+    }
+
+    /// One pass of the signer (see the module docs).
+    fn sign_pass(&self, deadline: Option<Instant>) -> Result<(), PassError> {
+        let Some(c) = &self.checkpointing else {
+            return Ok(());
+        };
+        let state = &self.signer;
+        let _one = state.pass.lock().unwrap_or_else(PoisonError::into_inner);
+        let (observed, head_request) = {
+            let mut f = state.flags();
+            f.started += 1;
+            (f.observed, f.head_request.take())
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.pass_steps(c, observed, head_request, deadline)
+        }))
+        .unwrap_or_else(|_| Err((None, PassError::Store("the pass panicked".into()))));
+        let mut f = state.flags();
+        let was_failing = matches!(f.last, Some(Err(_)));
+        let (head, result) = match outcome {
+            Ok(head) => (Some(head), Ok(())),
+            Err((head, e)) => (head, Err(e)),
+        };
+        if head.is_some() {
+            f.observed = head;
+        }
+        f.finished += 1;
+        f.last = Some(result.clone());
+        drop(f);
+        state.changed.notify_all();
+        match (&result, was_failing) {
+            (Err(e), false) => tracing::error!(
+                error = %e,
+                "attenuo-audit: the checkpoint signer is failing: no checkpoint is signed until \
+                 it answers again, and the log stops taking records at its bound of unsigned \
+                 entries; it tries again every {} s",
+                RETRY_EVERY.as_secs()
+            ),
+            (Ok(()), true) => tracing::warn!(
+                "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed"
+            ),
+            _ => {}
+        }
+        result
+    }
+
+    fn pass_steps(
+        &self,
+        c: &Checkpointing,
+        observed: Option<u64>,
+        head_request: Option<OffsetDateTime>,
+        deadline: Option<Instant>,
+    ) -> Result<u64, (Option<u64>, PassError)> {
+        let state = &self.signer;
+        // 1. What is owed, in one snapshot, after the rows this handle handed over.
+        let owed = self.store.snapshot(|tx| {
+            let mut ctx = PgChainTx::new(tx, false);
+            match self.check_handed_off(&mut ctx) {
+                Err(AuditError::SignerLatched { seq }) => {
+                    return Ok(Err((None, PassError::Latched { seq })))
+                }
+                other => other?,
+            }
+            match chain_engine::owed_in(&mut ctx, c.every, observed, head_request) {
+                Ok(owed) => Ok(Ok(owed)),
+                // Not signed; the head is noted as seen, so the next pass signs the head.
+                Err(AuditError::Corrupt { seq, detail }) => {
+                    let head = chain_engine::ChainTx::head_link(&mut ctx)
+                        .ok()
+                        .map(|(h, _)| h);
+                    Ok(Err((head, state.refuse(seq, fault::class(&detail)))))
+                }
+                Err(e) => Err(e),
+            }
+        });
+        let (head, targets) = match owed {
+            Ok(Ok(owed)) => owed,
+            Ok(Err(refused)) => return Err(refused),
+            Err(e) => return Err((None, PassError::of(e))),
+        };
+        if targets.is_empty() {
+            return Ok(head);
+        }
+        // 2. Signed with no transaction open.
+        let signer = c.signer();
+        let mut signed: Vec<Checkpoint> = Vec::with_capacity(targets.len());
+        let mut failed = None;
+        for t in &targets {
+            match chain_engine::sign_target(&signer, t, deadline) {
+                Ok(cp) => signed.push(cp),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // 3. Stored, checked against the log as it is now.
+        let created = if signed.is_empty() {
+            Vec::new()
+        } else {
+            self.store_pass(c, &signed)
+                .map_err(|e| (Some(head), PassError::of(e)))?
+        };
+        // 4. The hook, after the commit.
+        if let Some(hook) = &c.on_created {
+            for cp in &created {
+                run_hook("checkpoint", cp.seq, || hook(cp));
+            }
+        }
+        match failed {
+            Some(e) => Err((Some(head), PassError::of(e))),
+            None => Ok(head),
+        }
+    }
+
+    /// Step 3 of a pass: the checkpoints this inserted.
+    fn store_pass(
+        &self,
+        c: &Checkpointing,
+        signed: &[Checkpoint],
+    ) -> Result<Vec<Checkpoint>, AuditError> {
+        if self.signer.flags().abandoned {
+            return Err(AuditError::Storage(
+                "the audit log was closed before its checkpoint could be stored".into(),
+            ));
+        }
+        // The key in force, held from its kid read to the commit: a key swap waits for this
+        // short transaction.
+        let current = c
+            .signer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kid = current.kid();
+        let created = self.store.write(|tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let mut ctx = PgChainTx::new(tx, false);
+            let mut created = Vec::new();
+            for cp in signed {
+                let (stored, inserted) = chain_engine::store_signed(&mut ctx, cp, &kid)?;
+                if inserted {
+                    created.push(stored);
+                }
+            }
+            Ok(created)
+        });
+        drop(current);
+        let created = created?;
+        if let Some(newest) = signed.iter().map(|cp| cp.seq).max() {
+            self.signer.trust(newest);
+        }
+        Ok(created)
+    }
+
+    /// The rows this handle handed over (the head and the newest boundary its commits
+    /// wrote, above the trusted floor) still hold what it wrote, in `ctx`'s transaction. A row
+    /// that is gone passes only under the newest prune anchor, verified under a key this handle
+    /// signed with.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
+    /// fault.
+    pub(super) fn check_handed_off(&self, ctx: &mut PgChainTx<'_, '_>) -> Result<(), AuditError> {
+        if let Some(seq) = self.signer.latched() {
+            return Err(AuditError::SignerLatched { seq });
+        }
+        let (head, boundary, trusted) = {
+            let f = self.signer.flags();
+            (f.head.clone(), f.boundary.clone(), f.trusted)
+        };
+        let floor = trusted.min(chain_engine::ChainTx::newest_checkpoint_seq(ctx)?);
+        for (seq, hash) in [boundary, head].into_iter().flatten() {
+            if seq > floor && !self.row_holds(ctx, seq, &hash)? {
+                return Err(AuditError::SignerLatched {
+                    seq: self.signer.latch(seq),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn row_holds(
+        &self,
+        ctx: &mut PgChainTx<'_, '_>,
+        seq: u64,
+        hash: &str,
+    ) -> Result<bool, AuditError> {
+        if let Some((held, _)) = ctx.entry_link(seq)? {
+            return Ok(held == hash);
+        }
+        let Some(stored) = super::retention::newest_anchor(ctx.tx)? else {
+            return Ok(false);
+        };
+        let anchor = &stored.anchor;
+        if anchor.through_seq < seq {
+            return Ok(false);
+        }
+        let Some(c) = &self.checkpointing else {
+            return Ok(false);
+        };
+        let known = c.known.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(known.get(&anchor.kid).is_some_and(|key| {
+            attenuo_token::verify_detached(
+                key,
+                crate::checkpoint::ANCHOR_CONTEXT,
+                &anchor.signing_payload(),
+                &anchor.signature,
+            )
+        }))
+    }
+}
+
+/// Run one hook call, catching a panic: logged (its seq and the hook's kind, never the
+/// payload), so that the hooks after it still run.
+pub(super) fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        tracing::error!(
+            seq,
+            hook = what,
+            "attenuo-audit: a hook panicked; what it was called for is stored, and the other \
+             hooks still run"
+        );
+    }
+}

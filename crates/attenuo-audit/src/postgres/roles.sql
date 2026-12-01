@@ -18,12 +18,16 @@
 -- * attenuo_migrate (login): owns the schema and every table in it. Used only by
 --   `attenuo store migrate`, `store import` and `store activate-format`, never by the server.
 -- * attenuo_runtime (no login): the group that holds the server's grants. The migrations
---   grant it the lease-store tables (`GRANT ... TO attenuo_runtime`).
+--   grant it the lease-store tables and the audit tables (`GRANT ... TO attenuo_runtime`):
+--   on `audit`, `checkpoints` and `audit_anchors` only `SELECT` and `INSERT` (and an anchor's
+--   `state` and `shipped_at`), so it can neither change nor delete an audit row.
 -- * attenuo_runtime_a, attenuo_runtime_b (login): the server's two logins, members of
 --   attenuo_runtime. Postgres keeps one password per role, so a rotation switches the server
 --   to the idle login, lets connections recycle, then changes the other's password.
--- * attenuo_prune (no login): the group that may delete pruned audit rows (granted from
---   PR 6, with the audit tables).
+-- * attenuo_prune (no login): the group that may delete pruned audit rows. The migrations
+--   grant it `DELETE` on `audit` and `checkpoints`, and the delete triggers let it remove
+--   only rows a prune anchor covers. Make the login that runs the prune deletes a member of
+--   it (`GRANT attenuo_prune TO ...`); the server's runtime logins should not be.
 --
 -- Running it again is safe. A role that exists already keeps its password and memberships;
 -- the script stops with an error if it is a superuser or may create roles or databases or
@@ -81,7 +85,7 @@ BEGIN
             schema_name, owner;
     END IF;
     EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', schema_name);
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO attenuo_runtime', schema_name);
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO attenuo_runtime, attenuo_prune', schema_name);
 END
 $$;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -90,7 +94,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 DO $$
 BEGIN
     EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO attenuo_migrate, attenuo_runtime',
-                   current_database());
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO attenuo_migrate, attenuo_runtime, '
+                   'attenuo_prune', current_database());
 END
 $$;

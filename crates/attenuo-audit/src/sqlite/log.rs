@@ -32,9 +32,7 @@ use crate::checkpoint::{
 };
 use crate::error::AuditError;
 use crate::export::RecordFilter;
-use crate::log::{
-    canonical_record_json, verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH,
-};
+use crate::log::{verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH};
 use crate::query::{like_contains, EntryFilter, Order};
 
 /// Columns read back for an entry, in the order `entry_from_row` expects.
@@ -66,94 +64,25 @@ pub(super) const RETAINED_CHECKPOINT: &str =
 /// column (say, flips `decision` from `deny` to `allow`) without touching the JSON, the hash would
 /// still verify, so the mismatch is surfaced as a corrupt entry instead.
 pub(super) fn entry_from_row(row: &Row<'_>) -> Result<AuditEntry, AuditError> {
-    let seq: i64 = row.get(0)?;
-    let seq = u64::try_from(seq).map_err(|_| AuditError::Corrupt {
-        seq: 0,
-        detail: format!("negative seq {seq}"),
-    })?;
-    let prev_hash: String = row.get(1)?;
-    let entry_hash: String = row.get(2)?;
-    let decision: String = row.get(3)?;
-    let reason: String = row.get(4)?;
-    let subject: String = row.get(5)?;
-    let agents: String = row.get(6)?;
-    let chain_depth: i64 = row.get(7)?;
-    let chain_digest: String = row.get(8)?;
-    let leases: String = row.get(9)?;
-    let server: String = row.get(10)?;
-    let tool: String = row.get(11)?;
-    let arguments_digest: String = row.get(12)?;
-    let session_id: Option<String> = row.get(13)?;
-    let policy_ids: String = row.get(14)?;
-    let record_json: String = row.get(15)?;
-    let kind: String = row.get(16)?;
-    let chain_id: Option<String> = row.get(17)?;
-
-    let corrupt = |detail: String| AuditError::Corrupt { seq, detail };
-    let record: DecisionRecord =
-        serde_json::from_str(&record_json).map_err(|e| corrupt(format!("record_json: {e}")))?;
-    // The hash covers the *decoded* record, and some decoders are lenient (RFC 3339 accepts any
-    // date/time separator, for instance), so a byte-level edit could decode to the same value.
-    // Rows are written in canonical (RFC 8785) form; anything that no longer round-trips was
-    // edited.
-    if canonical_record_json(&record) != record_json {
-        return Err(corrupt(
-            "record_json is not the canonical encoding of its record".into(),
-        ));
-    }
-
-    let expect = |name: &str, stored: &str, actual: &str| -> Result<(), AuditError> {
-        if stored == actual {
-            Ok(())
-        } else {
-            Err(corrupt(format!(
-                "column `{name}` ({stored}) disagrees with record_json ({actual})"
-            )))
-        }
-    };
-    expect("decision", &decision, record.decision.as_str())?;
-    expect("kind", &kind, record.kind.as_str())?;
-    if chain_id != record.chain_id {
-        return Err(corrupt(format!(
-            "column `chain_id` ({chain_id:?}) disagrees with record_json ({:?})",
-            record.chain_id
-        )));
-    }
-    expect("reason", &reason, &record.reason)?;
-    expect("originating_subject", &subject, &record.originating_subject)?;
-    expect("agents", &agents, &serde_json::to_string(&record.agents)?)?;
-    expect("chain_digest", &chain_digest, &record.chain_digest)?;
-    expect("leases", &leases, &serde_json::to_string(&record.leases)?)?;
-    expect("server", &server, &record.server)?;
-    expect("tool", &tool, &record.tool)?;
-    expect(
-        "arguments_digest",
-        &arguments_digest,
-        &record.arguments_digest,
-    )?;
-    expect(
-        "policy_ids",
-        &policy_ids,
-        &serde_json::to_string(&record.policy_ids)?,
-    )?;
-    if session_id != record.session_id {
-        return Err(corrupt(format!(
-            "column `session_id` ({session_id:?}) disagrees with record_json ({:?})",
-            record.session_id
-        )));
-    }
-    if u64::try_from(chain_depth).ok() != Some(record.chain_depth as u64) {
-        return Err(corrupt(format!(
-            "column `chain_depth` ({chain_depth}) disagrees with record_json ({})",
-            record.chain_depth
-        )));
-    }
-
-    Ok(AuditEntry {
-        seq,
-        prev_hash,
-        record,
-        entry_hash,
+    crate::log::entry_from_columns(crate::log::EntryColumns {
+        seq: row.get(0)?,
+        prev_hash: row.get(1)?,
+        entry_hash: row.get(2)?,
+        decision: row.get(3)?,
+        reason: row.get(4)?,
+        originating_subject: row.get(5)?,
+        agents: row.get(6)?,
+        chain_depth: row.get(7)?,
+        chain_digest: row.get(8)?,
+        leases: row.get(9)?,
+        server: row.get(10)?,
+        tool: row.get(11)?,
+        arguments_digest: row.get(12)?,
+        session_id: row.get(13)?,
+        policy_ids: row.get(14)?,
+        record_json: row.get(15)?,
+        kind: row.get(16)?,
+        chain_id: row.get(17)?,
     })
 }
 
@@ -2241,7 +2170,12 @@ impl SqliteAudit {
                 Start::Genesis,
             );
         }
-        super::retention::verify_pruned(self, upper, checkpoints, anchors, keys)
+        chain_engine::verify_pruned(
+            |after| self.entries_through(after, upper),
+            checkpoints,
+            anchors,
+            keys,
+        )
     }
 
     /// Run `f` against the underlying connection while holding the write lock.

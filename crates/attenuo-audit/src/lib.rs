@@ -36,6 +36,7 @@ pub mod fsutil;
 pub mod lease;
 pub mod log;
 pub mod memory;
+pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod prune;
@@ -76,8 +77,9 @@ pub use log::{
     AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
 };
 pub use memory::MemoryAudit;
+pub use pending::{PendingRecords, Recorded};
 #[cfg(feature = "postgres")]
-pub use postgres::{PasswordSource, PostgresConfig, PostgresLeaseStore, TlsSetting};
+pub use postgres::{PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, TlsSetting};
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
     PrunePlan, PruneStep, SinkProgress, StoredAnchor,
