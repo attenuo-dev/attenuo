@@ -27,9 +27,10 @@
 //! drained pending rows only is never taken as ours: another drain of the same rows writes
 //! the same entries.
 //!
-//! **Reads.** Every read is one statement, so one snapshot, bounded by the head in that
-//! statement and by the read floor (`retained!`): the newest anchor that verifies under a
-//! trusted key or that the prune role marked done, read just before (`trust.rs`). A verify reads the head, the newest seq,
+//! **Reads.** Every read takes its floor and its rows in one `REPEATABLE READ` snapshot,
+//! bounded by the head in its statement and by the read floor (`retained!`): the newest
+//! anchor the prune role marked done, or a newer one that verifies under a trusted key
+//! (`trust.rs`). So a prune that commits meanwhile is never seen half done. A verify reads the head, the newest seq,
 //! the checkpoints and the anchors in one `REPEATABLE READ` snapshot, walks the entries a page
 //! at a time, and reports a log whose newest row is not the head's as broken there. `len` is
 //! counted from the head.
