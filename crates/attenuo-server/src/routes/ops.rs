@@ -48,6 +48,12 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// fails readiness by itself: appends go on until the log reaches its bound of unsigned
 /// entries, and then `checks.audit_append` fails.
 ///
+/// When the audit log's single-writer latch is closed (another process appended to this
+/// server's audit log; see `audit_single_writer_latched`), the answer is 503 with
+/// `checks.audit_single_writer` = `"latched"` until the server restarts: it writes no audit
+/// record, so it can make no decision that needs one. The member is absent otherwise. The store
+/// logs the latch once; the probe says no more.
+///
 /// When the lease store keeps a change whose audit record could not be written and whose
 /// undo failed too (a lease or an approval held in memory, see `undo_failed_total`),
 /// `"degraded"` is true and `checks.undo` is `"failed"` until the last such hold expires;
@@ -87,7 +93,16 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         );
     }
     let fenced = state.dpop_fenced_until();
-    let mut ready = audit.is_ok() && leases.is_ok() && !appends_failing && fenced.is_none();
+    // Another process appended to the audit log: no record is written until a restart.
+    let single_writer_latched = state
+        .metrics
+        .audit_append_stats()
+        .is_some_and(|s| s.single_writer_latched.is_some());
+    let mut ready = audit.is_ok()
+        && leases.is_ok()
+        && !appends_failing
+        && fenced.is_none()
+        && !single_writer_latched;
     let mut body = json!({
         "ready": ready,
         "checks": {
@@ -115,6 +130,9 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
                 "readiness: the external signer signs again"
             );
         }
+    }
+    if single_writer_latched {
+        body["checks"]["audit_single_writer"] = json!("latched");
     }
     if fenced.is_some() {
         // Moments after a restart, every DPoP proof made now is refused: keep traffic away.

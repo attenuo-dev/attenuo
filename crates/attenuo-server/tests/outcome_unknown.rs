@@ -168,6 +168,52 @@ async fn a_root_mint_whose_record_may_be_in_the_log_is_refused_and_its_lease_rev
     assert_eq!(status, StatusCode::OK);
 }
 
+/// ADR-0038: a record this server wrote but could not confirm is its own, not another
+/// writer's. The mint's commit lands and the lookup gives no answer, so the outcome stays
+/// unknown; the next write finds that record at the head and goes on, with no single-writer
+/// latch, and `/readyz` has no `audit_single_writer` member.
+#[tokio::test]
+async fn its_own_unconfirmed_record_does_not_latch_the_single_writer() {
+    let h = Harness::start().await;
+    h.state
+        .audit
+        .fail_next_commit(CommitFault::ErrorAfterCommit, false);
+    let (status, v) = h
+        .post(
+            "/admin/root-token",
+            json!({"subject": "alice", "issuer": "https://idp.example",
+                   "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "audit_outcome_unknown", "{v}");
+    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.record.tool, "token.root", "the record is in the log");
+    let (status, v) = h
+        .post(
+            "/admin/root-token",
+            json!({"subject": "alice", "issuer": "https://idp.example",
+                   "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let stats = h.state.metrics.audit_append_stats().unwrap();
+    assert_eq!(stats.single_writer_latched, None);
+    let r = reqwest::get(h.server.url("/readyz")).await.unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert!(
+        body["checks"].get("audit_single_writer").is_none(),
+        "{body}"
+    );
+    assert!(h
+        .state
+        .metrics
+        .render()
+        .contains("attenuo_audit_single_writer_latched 0\n"));
+}
+
 /// An operator's grant whose record may be in the log: the approval is removed all the same
 /// (a grant record with no grant behind it lets nothing through), and the answer says so.
 #[tokio::test]

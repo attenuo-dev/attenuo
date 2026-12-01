@@ -346,6 +346,10 @@ pub struct AppendStats {
     pub queue_full: u64,
     /// Appends that waited the whole append timeout without an answer.
     pub timeouts: u64,
+    /// Where the single-writer latch closed ([`SqliteAudit::with_single_writer`]): another
+    /// process wrote to the log, and this store appends nothing more until the process
+    /// restarts. `None` while it is open or off.
+    pub single_writer_latched: Option<super::SingleWriterLatch>,
 }
 
 /// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
@@ -524,6 +528,8 @@ pub(super) struct Inner {
     append_timeout: Duration,
     /// Appends shed so far.
     shed: ShedCounters,
+    /// The single-writer latch ([`SqliteAudit::with_single_writer`], `single_writer.rs`).
+    pub(super) single: super::single_writer::SingleWriter,
     /// Tests: every commit and the `synchronous` level it ran at, in one log with the hook.
     #[cfg(test)]
     probe: Option<Arc<Mutex<Vec<String>>>>,
@@ -1020,6 +1026,10 @@ impl Inner {
             // The commit's error, and whether SQLite left the transaction open.
             Sent(AuditError, bool, chain_engine::Appended),
         }
+        // Latched: another process wrote to the log. Nothing more is written (ADR-0038).
+        if let Err(e) = self.single.refuse_if_latched() {
+            return Err(CommitFailure::NotCommitted(e, records));
+        }
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
@@ -1041,9 +1051,12 @@ impl Inner {
                 drop(tx);
                 Ended::Committed(appended)
             }
-            Ok(appended) => match self.check_commit(&tx, &appended) {
-                // A row this process committed was changed: latched, and this batch is not
-                // written (it rolls back).
+            Ok(appended) => match self
+                .check_commit(&tx, &appended)
+                .and_then(|()| self.check_single_writer(&appended))
+            {
+                // A row this process committed was changed, or another process appended:
+                // latched, and this batch is not written (it rolls back).
                 Err(e) => {
                     drop(tx);
                     Ended::Failed(CommitFailure::NotCommitted(e, records_of(appended)))
@@ -1105,6 +1118,12 @@ impl Inner {
                     // Committed after all: hand its rows over as any commit does, so that a
                     // change to them is still caught and the next commit chains as usual.
                     self.after_commit(conn, &appended);
+                } else if outcome != Outcome::Absent {
+                    // It may be in the log, now or later: when the next write finds the head
+                    // at its last entry, it is this store's own, not another writer's.
+                    if let Some((from, to)) = batch_links(&appended) {
+                        self.single.unsettled(from, to);
+                    }
                 }
                 return Err(CommitFailure::Uncertain(chain_engine::Uncertain {
                     outcome,
@@ -1127,6 +1146,9 @@ impl Inner {
         let seq = appended.head;
         let entries = &appended.entries;
         let n = entries.len() as u64;
+        if let Some((_, to)) = batch_links(appended) {
+            self.single.committed(to);
+        }
         if self.checkpointing.is_some() {
             self.note_tail(seq.saturating_sub(appended.last));
             if let Some(head) = entries.last() {
@@ -1306,6 +1328,17 @@ impl Inner {
                 .push(format!("{what} synchronous={level}"));
         }
     }
+}
+
+/// The head a batch chained onto and its own last entry, each as `(seq, entry_hash)`; `None`
+/// for a batch that took no record.
+fn batch_links(appended: &chain_engine::Appended) -> Option<((u64, String), (u64, String))> {
+    let first = appended.entries.first()?;
+    let last = appended.entries.last()?;
+    Some((
+        (first.seq - 1, first.prev_hash.clone()),
+        (last.seq, last.entry_hash.clone()),
+    ))
 }
 
 /// Every record of `appended` back, in order: its entries' records, then the rest.
@@ -1531,6 +1564,7 @@ impl SqliteAudit {
                 append_queue: DEFAULT_APPEND_QUEUE,
                 append_timeout: DEFAULT_APPEND_TIMEOUT,
                 shed: ShedCounters::default(),
+                single: super::single_writer::SingleWriter::default(),
                 #[cfg(test)]
                 probe: None,
                 #[cfg(test)]
@@ -2161,7 +2195,35 @@ impl SqliteAudit {
         AppendStats {
             queue_full: self.inner.shed.queue_full.load(Ordering::Relaxed),
             timeouts: self.inner.shed.timeouts.load(Ordering::Relaxed),
+            single_writer_latched: self.inner.single.latched(),
         }
+    }
+
+    /// Turn on the single-writer latch (ADR-0038, `single_writer.rs`): the head of the log as
+    /// it is now is taken as this store's own, and from then on every write transaction of
+    /// this store (an append batch, a checkpoint signer pass, both transactions of a prune)
+    /// checks, before it writes, that the head is still the one this store wrote last. When it
+    /// is not, and it is not a batch of this store whose commit had an unknown outcome, another
+    /// process wrote to the log: the store latches, writes nothing more and refuses every
+    /// append, pass and prune with [`AuditError::SingleWriterLatched`] until the process
+    /// restarts ([`append_stats`](Self::append_stats) says where it latched). It never chains
+    /// onto, overwrites or removes the other writer's rows.
+    ///
+    /// Writes through [`with_connection`](Self::with_connection) are the store's own: the head
+    /// they leave is taken as such. A second store on the same file, in this process or
+    /// another, is another writer. Off by default, so that several stores may share one file
+    /// (tools and tests); the server turns it on for the one store it writes through.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock, or a store
+    /// fault reading the head.
+    pub fn with_single_writer(self) -> Result<Self, AuditError> {
+        {
+            let conn = self.inner.conn.lock()?;
+            self.inner.single.enable(head_link(&conn)?);
+        }
+        Ok(self)
     }
 
     /// Sign checkpoints with `signer`: one every `every` appended entries (0 turns the
@@ -2248,6 +2310,9 @@ impl SqliteAudit {
     ///
     /// Meant for operational tooling and tests (export, vacuum, deliberate tampering in a test).
     /// Anything written through here bypasses the chain, which `verify_chain` will report.
+    /// With the single-writer latch on ([`with_single_writer`](Self::with_single_writer)), the
+    /// head is checked before `f` runs (a write of another process latches the store then), and
+    /// the head `f` leaves is taken as the store's own.
     ///
     /// # Errors
     ///
@@ -2258,7 +2323,20 @@ impl SqliteAudit {
         f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         let mut conn = self.inner.conn.lock()?;
-        f(&mut conn)
+        // A write of another process before this call is not taken as the store's own: it
+        // latches here (the next append is refused), as it would in the next write.
+        if self.inner.single.watching() {
+            let _ = self.inner.check_single_writer_head(&conn);
+        }
+        let out = f(&mut conn);
+        // The store's own connection: what it leaves at the head is the store's own. Not read
+        // when it cannot be (the closure broke the table, say): the next write checks.
+        if self.inner.single.watching() {
+            if let Ok(head) = head_link(&conn) {
+                self.inner.single.committed(head);
+            }
+        }
+        out
     }
 
     /// Entries for one originating subject, newest first, at most `limit`.
@@ -2398,6 +2476,12 @@ impl SqliteAudit {
         self.inner
             .signer
             .request_and_wait(deadline, head_request, self.inner.signer_backend())
+    }
+
+    /// Tests: appends handed to the writer thread and not answered yet.
+    #[cfg(test)]
+    pub(super) fn pending_appends(&self) -> usize {
+        self.inner.activity.pending.load(Ordering::Acquire)
     }
 
     /// [`AuditSink::append`] and [`AuditSink::append_synced`].

@@ -749,6 +749,15 @@ impl SqliteAudit {
         })?;
         drop(current);
         drop(gate);
+        if done.is_err() {
+            // Its commit may have failed with the outcome open: when a later write finds its
+            // record at the head, it is this store's own, not another writer's (ADR-0038).
+            // Nothing else can put a row with this entry hash there.
+            self.inner.single.unsettled(
+                (prepared.entry.seq - 1, prepared.entry.prev_hash.clone()),
+                (prepared.entry.seq, prepared.entry.entry_hash.clone()),
+            );
+        }
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
             // The prune record is the head, one past the "before" checkpoint.
             self.inner.note_tail(1);
@@ -761,6 +770,10 @@ impl SqliteAudit {
             );
             // Its "before" checkpoint covers rows it checked in this transaction.
             self.inner.signer.trust(prepared.head);
+            // The prune record is this store's own write: the head it wrote last.
+            self.inner
+                .single
+                .committed((prepared.entry.seq, prepared.entry.entry_hash.clone()));
         }
         drop(conn);
         let pruned = done?;

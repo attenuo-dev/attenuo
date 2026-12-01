@@ -1,0 +1,298 @@
+//! The single-writer latch of a SQLite audit log (ADR-0038): the store remembers the head it
+//! wrote last, and stops for good when it finds the log's head somewhere else.
+//!
+//! **Why.** The server assumes it is the only writer of its audit log. The single-writer fence
+//! ([`WriterFence`](super::WriterFence)) keeps a second server off the same file at start-up,
+//! but it is advisory: a process that does not take it (a server on a network filesystem whose
+//! locks do not work, a tool run by hand, later a deposed leader of a cluster) can still append.
+//! SQLite itself never lets the chain fork (each append reads the head inside its `IMMEDIATE`
+//! transaction, and `seq` and `entry_hash` are unique), so before this latch the server simply
+//! chained its next record onto the other writer's rows and went on, while its own in-memory
+//! state (run locks, replay caches, the loaded policy) no longer covered every record.
+//!
+//! **What it remembers.** [`SingleWriter::enable`] takes the head as it is when the server
+//! opens the log: a restart trusts the file. After that the remembered head moves only with
+//! this store's own writes: every append it commits, the prune record of a prune it commits,
+//! and whatever [`SqliteAudit::with_connection`](super::SqliteAudit::with_connection) leaves
+//! (the store's own connection).
+//!
+//! **Where it checks.** Inside the write transaction, under the connection's lock and the
+//! write gate, before the `COMMIT`: an append compares the head its batch chains onto (which
+//! it read in that transaction anyway) with the remembered one, so there is no window between
+//! the check and the write. A checkpoint signer pass and both transactions of a prune check
+//! too, reading the head in their own transaction. A head that differs, and is not the end of
+//! a batch of this store whose commit had an unknown outcome (see below), latches the store.
+//!
+//! **Latched.** The batch, pass or prune that found it writes nothing. From then on the store
+//! refuses every append before it opens a transaction, and every signer pass and prune, with
+//! [`AuditError::SingleWriterLatched`]. It never writes over, deletes or "repairs" the other
+//! writer's rows, and never chains onto them, so the log keeps one chain and the other
+//! writer's records stay as they are, for the operator to look at. Only a restart clears the
+//! latch. It is logged once, at error level.
+//!
+//! **Commits with an unknown outcome** (ADR-0037 section 10). A batch whose `COMMIT` failed
+//! and which the store could not show absent may be in the log, now or later. It is kept as
+//! unsettled: its first link (the head it chained onto) and its last `(seq, entry_hash)`.
+//! When a check finds the head at the last link of an unsettled batch that chained onto the
+//! remembered head, the batch committed after all: it is this store's own, so the remembered
+//! head moves to it and nothing latches. A batch committed later by this store takes the same
+//! seqs, so once a commit succeeds the unsettled batches can no longer appear and are
+//! forgotten. An entry hash covers the seq, the previous hash and the record, so a row of
+//! another writer cannot match an unsettled batch's last link by chance.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::error::AuditError;
+
+/// Where the log's head was found, against where this store remembered it, when the
+/// single-writer latch closed ([`AuditError::SingleWriterLatched`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleWriterLatch {
+    /// The seq of the head this store wrote last (or found when it opened).
+    pub expected: u64,
+    /// The seq of the head found in the log instead.
+    pub found: u64,
+}
+
+impl SingleWriterLatch {
+    /// The error for the append, pass or prune that this latch refuses.
+    pub(super) fn error(self) -> AuditError {
+        AuditError::SingleWriterLatched {
+            expected: self.expected,
+            found: self.found,
+        }
+    }
+}
+
+/// A link of the chain: `(seq, entry_hash)`.
+type Link = (u64, String);
+
+/// A batch of this store whose commit had an unknown outcome: the head it chained onto, and
+/// its own last entry.
+#[derive(Debug)]
+struct Unsettled {
+    from: Link,
+    to: Link,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The head this store wrote last; `None` while the latch is off.
+    head: Option<Link>,
+    /// Batches whose commit had an unknown outcome since the last commit that succeeded.
+    unsettled: Vec<Unsettled>,
+    /// Set once, never cleared.
+    latched: Option<SingleWriterLatch>,
+}
+
+/// The latch's state, in the store's `Inner`.
+#[derive(Debug, Default)]
+pub(super) struct SingleWriter {
+    state: Mutex<State>,
+}
+
+impl SingleWriter {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Turn the latch on, remembering `head` as this store's own.
+    pub(super) fn enable(&self, head: Link) {
+        let mut s = self.state();
+        if s.latched.is_none() {
+            s.head = Some(head);
+            s.unsettled.clear();
+        }
+    }
+
+    /// Where the latch closed, if it did.
+    pub(super) fn latched(&self) -> Option<SingleWriterLatch> {
+        self.state().latched
+    }
+
+    /// Refuse at once when latched; nothing to do otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SingleWriterLatched`] once the latch has closed.
+    pub(super) fn refuse_if_latched(&self) -> Result<(), AuditError> {
+        match self.latched() {
+            Some(l) => Err(l.error()),
+            None => Ok(()),
+        }
+    }
+
+    /// The head found in a write transaction, `(seq, entry_hash)`: `Ok` when it is the one
+    /// this store wrote last (or the end of an unsettled batch of its own that chained onto
+    /// it, which becomes the head this store wrote last). Otherwise the latch closes. Always
+    /// `Ok` while the latch is off.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SingleWriterLatched`] when the latch is closed, now or before.
+    pub(super) fn check(&self, found: (u64, &str)) -> Result<(), AuditError> {
+        let mut s = self.state();
+        if let Some(l) = s.latched {
+            return Err(l.error());
+        }
+        let Some(head) = s.head.clone() else {
+            return Ok(());
+        };
+        if head.0 == found.0 && head.1 == found.1 {
+            return Ok(());
+        }
+        let ours = s
+            .unsettled
+            .iter()
+            .any(|u| u.from == head && u.to.0 == found.0 && u.to.1 == found.1);
+        if ours {
+            // A batch whose commit had an unknown outcome committed after all.
+            s.head = Some((found.0, found.1.to_string()));
+            s.unsettled.clear();
+            return Ok(());
+        }
+        let latch = SingleWriterLatch {
+            expected: head.0,
+            found: found.0,
+        };
+        s.latched = Some(latch);
+        drop(s);
+        tracing::error!(
+            expected = latch.expected,
+            found = latch.found,
+            "attenuo-audit: the audit log's head is not the one this server wrote last: \
+             another process wrote to the audit database. This server appends nothing more, \
+             so every decision that needs an audit record is denied, until it restarts. Stop \
+             every server and tool that uses this database file, find the other writer, and \
+             run `attenuo audit verify` before you start one server again"
+        );
+        Err(latch.error())
+    }
+
+    /// This store committed a write whose last entry is `to`: the head it wrote last. The
+    /// unsettled batches can no longer appear (their seqs are taken).
+    pub(super) fn committed(&self, to: Link) {
+        let mut s = self.state();
+        if s.head.is_some() && s.latched.is_none() {
+            s.head = Some(to);
+            s.unsettled.clear();
+        }
+    }
+
+    /// The commit of a batch from `from` (the head it chained onto) to `to` (its last entry)
+    /// had an unknown outcome: it may be in the log.
+    pub(super) fn unsettled(&self, from: Link, to: Link) {
+        let mut s = self.state();
+        if s.head.is_some() && s.latched.is_none() {
+            s.unsettled.push(Unsettled { from, to });
+        }
+    }
+
+    /// Whether the latch is on and still open: a write through the store's own connection
+    /// should be taken as the store's own ([`Self::committed`]).
+    pub(super) fn watching(&self) -> bool {
+        let s = self.state();
+        s.head.is_some() && s.latched.is_none()
+    }
+}
+
+impl super::log::Inner {
+    /// An append batch's check, in its transaction before the `COMMIT`: the head it chained
+    /// onto (its first entry's seq minus one and `prev_hash`, read in this transaction) is the
+    /// one this store wrote last. A batch that took no record writes nothing and is not
+    /// checked.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SingleWriterLatched`] when the latch is closed, now or before.
+    pub(super) fn check_single_writer(
+        &self,
+        appended: &crate::chain_engine::Appended,
+    ) -> Result<(), AuditError> {
+        match appended.entries.first() {
+            Some(first) => self.single.check((first.seq - 1, &first.prev_hash)),
+            None => Ok(()),
+        }
+    }
+
+    /// The check of a signer pass or a prune, in its own transaction under the connection's
+    /// lock: the head read now is the one this store wrote last.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SingleWriterLatched`] when the latch is closed, now or before; a store
+    /// fault reading the head.
+    pub(super) fn check_single_writer_head(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<(), AuditError> {
+        self.single.refuse_if_latched()?;
+        if !self.single.watching() {
+            return Ok(());
+        }
+        let (seq, hash) = super::log::head_link(conn)?;
+        self.single.check((seq, &hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(seq: u64, h: &str) -> Link {
+        (seq, h.to_string())
+    }
+
+    #[test]
+    fn off_until_enabled_and_sticky_once_latched() {
+        let w = SingleWriter::default();
+        assert!(w.check((9, "x")).is_ok(), "off: nothing is checked");
+        w.enable(link(3, "c"));
+        assert!(w.check((3, "c")).is_ok());
+        let e = w.check((4, "d")).unwrap_err();
+        assert!(matches!(
+            e,
+            AuditError::SingleWriterLatched {
+                expected: 3,
+                found: 4
+            }
+        ));
+        // Sticky: the remembered head again, a commit, an enable: still latched.
+        w.committed(link(4, "d"));
+        w.enable(link(4, "d"));
+        assert!(w.check((3, "c")).is_err());
+        assert!(w.refuse_if_latched().is_err());
+        assert_eq!(
+            w.latched(),
+            Some(SingleWriterLatch {
+                expected: 3,
+                found: 4
+            })
+        );
+    }
+
+    #[test]
+    fn an_unsettled_batch_of_its_own_is_adopted_and_a_foreign_one_is_not() {
+        let w = SingleWriter::default();
+        w.enable(link(3, "c"));
+        w.unsettled(link(3, "c"), link(5, "e"));
+        // Same seq, another hash: not the batch.
+        assert!(w.check((5, "x")).is_err());
+        let w = SingleWriter::default();
+        w.enable(link(3, "c"));
+        w.unsettled(link(3, "c"), link(5, "e"));
+        assert!(w.check((5, "e")).is_ok());
+        assert!(w.check((5, "e")).is_ok(), "the batch is the head now");
+        assert!(w.check((3, "c")).is_err(), "and the old head is not");
+    }
+
+    #[test]
+    fn a_commit_forgets_the_unsettled_batches() {
+        let w = SingleWriter::default();
+        w.enable(link(3, "c"));
+        w.unsettled(link(3, "c"), link(4, "d"));
+        w.committed(link(4, "z"));
+        assert!(w.check((4, "z")).is_ok());
+        assert!(w.check((4, "d")).is_err());
+    }
+}

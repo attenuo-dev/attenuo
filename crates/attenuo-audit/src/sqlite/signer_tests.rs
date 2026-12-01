@@ -176,7 +176,7 @@ fn hook_channel() -> (
     )
 }
 
-fn limits() -> PruneLimits {
+pub(super) fn limits() -> PruneLimits {
     PruneLimits {
         min_age: time::Duration::ZERO,
         sink: None,
@@ -184,7 +184,7 @@ fn limits() -> PruneLimits {
     }
 }
 
-fn prune_record(args: &serde_json::Value) -> attenuo_core::DecisionRecord {
+pub(super) fn prune_record(args: &serde_json::Value) -> attenuo_core::DecisionRecord {
     let mut r = own_record(
         99,
         RecordKind::Admin,

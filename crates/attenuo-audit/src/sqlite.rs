@@ -48,6 +48,9 @@ mod schema;
 mod signer;
 #[cfg(test)]
 mod signer_tests;
+mod single_writer;
+#[cfg(test)]
+mod single_writer_tests;
 mod span_counts;
 #[cfg(test)]
 mod tests;
@@ -78,6 +81,7 @@ pub use log::{
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 pub use outbox::{NewNotice, OutboxNotice};
+pub use single_writer::SingleWriterLatch;
 pub use span_counts::SpanCountMismatch;
 pub use wal::{
     WalCheckpoint, WalStats, CHECKPOINT_PRESYNC_LEAD, DEFAULT_WAL_CHECKPOINT_INTERVAL,

@@ -283,6 +283,7 @@ impl IntoResponse for ApiError {
 /// | `PruneRefused` | 409, or 410 for `audit_pruned` | the guard's code (`prune_too_recent`, ...) |
 /// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
+/// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
@@ -376,6 +377,19 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 )
                 .with_code("audit_outcome_unknown")
             }
+            // Logged once, with the seqs, by the store when it latched; each refusal says
+            // only that it was refused.
+            E::SingleWriterLatched { .. } => {
+                tracing::error!(
+                    "refused: the audit log is latched because another process wrote to it"
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    AUDIT_SINGLE_WRITER_LATCHED_DETAIL,
+                )
+                .with_code("audit_single_writer_latched")
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -400,6 +414,12 @@ impl From<attenuo_audit::AuditError> for ApiError {
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
      that this server wrote changed on disk; no checkpoint or prune is made until the server \
      restarts. Verify and restore the audit database before restarting (see the server log)";
+
+/// The `detail` of `500 audit_single_writer_latched`: fixed, with no seq (SR-43).
+pub const AUDIT_SINGLE_WRITER_LATCHED_DETAIL: &str = "another process wrote to this server's \
+     audit log, so the server writes no audit record until it restarts and refuses every \
+     request that needs one. Stop every server on the database and verify it before \
+     restarting one (see the server log)";
 
 /// The `detail` of `500 audit_outcome_unknown`: fixed (SR-43).
 pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say whether this \
@@ -864,6 +884,10 @@ mod tests {
             )),
             E::SignerLatched { seq: 7 },
             E::OutcomeUnknown { found: false },
+            E::SingleWriterLatched {
+                expected: 7,
+                found: 8,
+            },
         ]
     }
 
@@ -911,6 +935,8 @@ mod tests {
                 E::SignerLatched { .. } => (25, true),
                 // A 500 with its own code and a fixed detail (below).
                 E::OutcomeUnknown { .. } => (26, true),
+                // A 500 with its own code and a fixed detail (below).
+                E::SingleWriterLatched { .. } => (27, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -926,7 +952,19 @@ mod tests {
             let signer = matches!(e, E::Signer(_));
             let latched = matches!(e, E::SignerLatched { .. });
             let unknown = matches!(e, E::OutcomeUnknown { .. });
+            let single = matches!(e, E::SingleWriterLatched { .. });
             let got = ApiError::from(e);
+            if single {
+                assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(got.stable_code(), "audit_single_writer_latched", "{name}");
+                assert_eq!(got.detail, AUDIT_SINGLE_WRITER_LATCHED_DETAIL, "{name}");
+                assert!(
+                    !got.detail.contains('7') && !got.detail.contains('8'),
+                    "{name}: {}",
+                    got.detail
+                );
+                continue;
+            }
             if unknown {
                 assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
                 assert_eq!(got.stable_code(), "audit_outcome_unknown", "{name}");
