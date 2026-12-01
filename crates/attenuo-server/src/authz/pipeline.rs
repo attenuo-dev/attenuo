@@ -1306,11 +1306,18 @@ impl Pipeline {
         );
     }
 
-    /// Remove a pending approval whose `approval_request` record could not be written. If the
-    /// removal fails too, the approval is held ([`Quarantine::hold_approval`]): no call can
-    /// take it or join it and no one can decide it, until it expires; the failure is logged
-    /// and counted (`undo_failed_total{kind="approval_request"}`).
+    /// Remove a pending approval whose `approval_request` record could not be written. It is
+    /// held ([`Quarantine::hold_approval`]) before the removal is tried, so that no call
+    /// takes or joins it and no one decides it while the removal runs, and the hold stays
+    /// whether the removal works or not (a removed approval has nothing left to refuse). If
+    /// the removal fails, the hold is shown on `/readyz` until the approval expires, and the
+    /// failure is logged and counted (`undo_failed_total{kind="approval_request"}`).
     fn drop_unrecorded_request(&self, stored: &Approval, now: OffsetDateTime) {
+        self.quarantine
+            .hold_approval(&stored.id, stored.expires_at, false, now);
+        #[cfg(test)]
+        self.quarantine
+            .run_hook(super::quarantine::HookPoint::BeforeRequestUndo);
         if let Err((e, tries)) = retry_undo(|| self.leases.remove_approval(&stored.id)) {
             self.quarantine
                 .hold_approval(&stored.id, stored.expires_at, true, now);

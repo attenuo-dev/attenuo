@@ -183,7 +183,7 @@ when { !context.approval.present };"#,
         method: ApprovalMethod::AdminToken,
     };
     // The grant is in the store, its record is still being written.
-    let deciding = p.quarantine().begin_decide(&id);
+    let deciding = p.quarantine().begin_decide(&id, p.metrics());
     leases.decide_approval(&id, true, &operator, now).unwrap();
     let d = p.decide_with(&chain, &call, &ctx, now);
     assert!(!d.is_allow(), "{d:#?}");
@@ -199,4 +199,76 @@ when { !context.approval.present };"#,
         leases.approval(&id).unwrap().unwrap().state,
         attenuo_audit::ApprovalState::Consumed
     );
+}
+
+/// A pending approval whose request record failed is held before its removal is tried, so
+/// that an operator listing pending approvals cannot decide it, and no call take it, while
+/// the removal runs. The hold stays once the approval is removed.
+#[test]
+fn a_pending_approval_is_held_before_its_removal_is_tried() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(ToolCatalog::new().with("bank", "send", ToolAttrs::new()))
+        .with_policies_str(
+            r#"permit(principal, action, resource);
+@id("ask")
+@obligation("approval")
+forbid (principal, action == Action::"bank/send", resource)
+when { !context.approval.present };"#,
+        )
+        .build()
+        .unwrap();
+    let p = Arc::new(Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        Arc::new(NoRequests::default()),
+    ));
+    let seen: Arc<std::sync::Mutex<Option<(String, bool)>>> = Arc::default();
+    {
+        let (weak, leases, seen) = (Arc::downgrade(&p), leases.clone(), seen.clone());
+        p.quarantine().set_hook(move |at| {
+            if at != super::quarantine::HookPoint::BeforeRequestUndo {
+                return;
+            }
+            let p = weak.upgrade().expect("the pipeline is alive");
+            let pending = leases.pending_approvals(10).unwrap();
+            let id = pending[0].id.clone();
+            let held = p.quarantine().approval_held(&id, now);
+            *seen.lock().unwrap() = Some((id, held));
+        });
+    }
+    let chain = DelegationChain::root(
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "idp".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        },
+        AgentId::new("planner"),
+        CapabilitySet::from_iter([Capability::new("bank", "send")]),
+        now,
+        Duration::hours(1),
+        LeaseId::new("l1"),
+    )
+    .unwrap();
+    let call = ToolCall::new("bank", "send", json!({"to": "x"}));
+    let ctx = CallContext {
+        token_presented: true,
+        ..CallContext::default()
+    };
+    let d = p.decide_with(&chain, &call, &ctx, now);
+    assert!(!d.is_allow(), "{d:#?}");
+    let (id, held) = seen.lock().unwrap().take().expect("the hook ran");
+    assert!(
+        held,
+        "the approval was decidable while its removal was tried"
+    );
+    // Removed, and still held; no undo failed.
+    assert!(leases.approval(&id).unwrap().is_none());
+    assert!(p.quarantine().approval_held(&id, now));
+    assert!(!p.quarantine().undo_failed(now));
 }

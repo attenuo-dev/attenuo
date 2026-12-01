@@ -224,8 +224,19 @@ fn renew_verified(
     // revoked, since renewing a lease whose expiry has passed is what renewal is for.
     let quarantine = state.pipeline.quarantine();
     // Renewals of one lease run one at a time from here (on this blocking thread), so that
-    // one renewal's hold is never released or put back by another's.
-    let _one_at_a_time = quarantine.renewal_lock(&hop.lease);
+    // one renewal's hold is never released or put back by another's, and each reads the
+    // expiry the one before it recorded. The wait is bounded like a stalled append's, and
+    // ends the same way: a 500 `server_error` with nothing changed; the caller retries.
+    let Some(_one_at_a_time) = quarantine.renewal_lock(&hop.lease) else {
+        tracing::warn!(
+            lease = %hop.lease.0,
+            "renewal refused: another renewal of this lease, or of one on its lock stripe, \
+             held the renewal lock for longer than [audit] append_timeout_seconds"
+        );
+        return Err(Failure::Other(ApiError::internal(
+            "timed out waiting for the renewal lock",
+        )));
+    };
     if let Some((reason, _)) = quarantine.lease_refusal(ancestors, now) {
         return Err(Failure::Refused {
             reason,
@@ -244,6 +255,8 @@ fn renew_verified(
     let Some(previous) = state.leases.get(&hop.lease)? else {
         return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
     };
+    #[cfg(test)]
+    tests::after_read(&hop.lease, now);
     let mut new_expiry = state.initial_lease_expiry(now, hop.expires_at);
     if chain.hops.len() >= 2 {
         let parent_lease = &chain.hops[chain.hops.len() - 2].lease;
@@ -343,9 +356,25 @@ mod tests {
     /// and request time.
     static BEFORE_APPEND: Mutex<Vec<((String, OffsetDateTime), Hook)>> = Mutex::new(Vec::new());
 
+    /// Hooks run by [`renew_verified`] between its read of the lease and its hold, by lease
+    /// and request time.
+    static AFTER_READ: Mutex<Vec<((String, OffsetDateTime), Hook)>> = Mutex::new(Vec::new());
+
+    pub(super) fn after_read(lease: &LeaseId, now: OffsetDateTime) {
+        run_hook(&AFTER_READ, lease, now);
+    }
+
     pub(super) fn before_append(lease: &LeaseId, now: OffsetDateTime) {
+        run_hook(&BEFORE_APPEND, lease, now);
+    }
+
+    fn run_hook(
+        hooks: &Mutex<Vec<((String, OffsetDateTime), Hook)>>,
+        lease: &LeaseId,
+        now: OffsetDateTime,
+    ) {
         let hook = {
-            let mut hooks = BEFORE_APPEND.lock().unwrap();
+            let mut hooks = hooks.lock().unwrap();
             let i = hooks
                 .iter()
                 .position(|((l, t), _)| *l == lease.0 && *t == now);
@@ -375,9 +404,14 @@ mod tests {
 
     impl Run {
         fn new(name: &str) -> Self {
+            Self::with_config(name, |_| {})
+        }
+
+        fn with_config(name: &str, change: impl FnOnce(&mut crate::Config)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = crate::Config::default();
             cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+            change(&mut cfg);
             let (_router, state) = crate::build(&cfg).unwrap();
             let t0 = state.now();
             let lease = LeaseId::new(name);
@@ -548,6 +582,107 @@ mod tests {
         assert_eq!(run.live_at(300.5), Ok(()));
         assert_eq!(run.live_at(301.5), Err(REASON_LEASE_EXPIRED));
         assert!(!run.state.pipeline.quarantine().undo_failed(run.at(3.0)));
+    }
+
+    /// R1 stops right after it read the lease, before its hold and store write, and starts
+    /// R2. R2 must read the lease only once R1 is done, so its record's
+    /// `previous_expires_at` is the expiry R1 recorded: a renewal that read before R1 wrote
+    /// would record (and, if undone, put back) the expiry from before R1.
+    #[test]
+    fn a_renewal_reads_the_expiry_the_one_before_it_recorded() {
+        let run = Arc::new(Run::new("race-read"));
+        let r2_done = Arc::new(AtomicBool::new(false));
+        let r2_thread: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+        {
+            let (run1, done, slot) = (run.clone(), r2_done.clone(), r2_thread.clone());
+            AFTER_READ.lock().unwrap().push((
+                (run.lease.0.clone(), run.at(1.0)),
+                Box::new(move || {
+                    let run2 = run1.clone();
+                    let done2 = done.clone();
+                    *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let ok = run2.renew(2.0);
+                        done2.store(true, Ordering::SeqCst);
+                        ok
+                    }));
+                    // R2 waits for the lock (it read nothing yet), or, with no lock, reads
+                    // and waits for nothing: let it get past its read first.
+                    wait_for("R2 to wait for the lock or finish", || {
+                        run1.state.pipeline.quarantine().renewals_waiting() > 0
+                            || done.load(Ordering::SeqCst)
+                    });
+                }),
+            ));
+        }
+        let r1 = run.renew(1.0);
+        let r2 = r2_thread
+            .lock()
+            .unwrap()
+            .take()
+            .expect("R1 started R2")
+            .join()
+            .unwrap();
+        assert!(r1 && r2, "{r1} {r2}");
+        let renewals: Vec<_> = attenuo_audit::AuditSink::range(run.state.audit.as_ref(), 1, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.record.kind == RecordKind::LeaseRenew)
+            .map(|e| e.record.arguments_digest)
+            .collect();
+        let digest = |previous: f64, to: f64| {
+            let args = json!({
+                "lease": run.lease,
+                "previous_expires_at": run.at(previous).format(&Rfc3339).unwrap(),
+                "expires_at": run.at(to).format(&Rfc3339).unwrap(),
+            });
+            ToolCall::new(super::super::AUDIT_SERVER, RENEW_TOOL, args).arguments_digest()
+        };
+        assert_eq!(
+            renewals,
+            [digest(300.0, 301.0), digest(301.0, 302.0)],
+            "R2 recorded an expiry it read before R1 wrote its own"
+        );
+    }
+
+    /// A renewal that cannot take its lease's lock within `[audit] append_timeout_seconds`
+    /// (another renewal of the lease is stuck on a stalled append) gives up as a stalled
+    /// append does: 500 `server_error`, with nothing changed.
+    #[test]
+    fn a_renewal_gives_up_waiting_for_the_lock() {
+        let run = Run::with_config("lock-wait", |c| c.audit.append_timeout_seconds = 1);
+        let stuck = run
+            .state
+            .pipeline
+            .quarantine()
+            .renewal_lock(&run.lease)
+            .expect("free");
+        let started = std::time::Instant::now();
+        let r = renew_verified(
+            &run.state,
+            &run.chain,
+            crate::cert_binding::Binding::None,
+            run.at(1.0),
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        match r {
+            Err(Failure::Other(e)) => {
+                assert_eq!(e.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(e.code, "server_error");
+            }
+            Err(Failure::Refused { reason, .. }) => panic!("refused as {reason}"),
+            Ok(_) => panic!("renewed while another renewal held the lock"),
+        }
+        assert_eq!(
+            run.state
+                .leases
+                .get(&run.lease)
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            run.at(300.0)
+        );
+        drop(stuck);
+        assert!(run.renew(2.0));
     }
 
     /// R1's record must not release R2's hold while R2's record is still being written.

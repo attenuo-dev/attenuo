@@ -301,7 +301,7 @@ fn decide(
     // A call that takes the approval between the grant below and its record waits for the
     // record (`Quarantine::await_decided`). The guard, once armed by the grant, holds the
     // approval when it is dropped without the record (an error, an early return, a panic).
-    let mut deciding = grant.then(|| quarantine.begin_decide(id));
+    let mut deciding = grant.then(|| quarantine.begin_decide(id, &state.metrics));
     let a = state
         .leases
         .decide_approval(id, grant, &approver, now)
@@ -343,6 +343,9 @@ fn decide(
         // Also when the record may be in the log (ADR-0037 section 10): a grant record with
         // no grant behind it lets nothing through.
         drop_unrecorded_grant(state, &a, grant, now);
+        if let Some(d) = deciding.as_mut() {
+            d.undone();
+        }
         if e.may_be_in_log() {
             return Err(e.into());
         }
@@ -463,9 +466,10 @@ async fn verify_user(
 /// token does not verify; 403 `agent_token_refused` for a delegation token and 403 `wrong_user` for
 /// another user's ID token; 400 `invalid_grant` (`replayed`) for an ID token already used, and 503
 /// when its use cannot be recorded (`replay_cache_full`, `replay_store_unavailable`); 404 `not_found` for an unknown approval; 409
-/// `approval_not_pending`, `approval_expired` or `lease_revoked` when it cannot be decided; 500
-/// `server_error` when the store fails or the decision cannot be audited (the decision is then
-/// dropped).
+/// `approval_not_pending`, `approval_expired` or `lease_revoked` when it cannot be decided, and
+/// 409 `approval_unrecorded` when the server holds it after a change to it was not recorded;
+/// 500 `server_error` when the store fails or the decision cannot be audited (the decision is
+/// then dropped).
 pub async fn user_decide(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -598,8 +602,10 @@ pub async fn user_get(
 ///
 /// 400 `invalid_request` when the body is not JSON or its `decision` is neither `grant` nor
 /// `decline`; 404 `not_found` for an unknown approval; 409 `approval_not_pending`,
-/// `approval_expired` or `lease_revoked` when it cannot be decided; 500 `server_error` when the
-/// store fails or the decision cannot be audited (the decision is then dropped).
+/// `approval_expired` or `lease_revoked` when it cannot be decided, and 409
+/// `approval_unrecorded` when the server holds it after a change to it was not recorded; 500
+/// `server_error` when the store fails or the decision cannot be audited (the decision is then
+/// dropped).
 pub async fn admin_decide(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,
@@ -882,7 +888,8 @@ mod tests {
 
     /// The route stops between the grant and its record (a panic here; an early return
     /// drops the guard the same way) while a call that took the approval waits: the call is
-    /// refused, since the grant has no record.
+    /// refused, since the grant has no record, and the hold is counted and shown on
+    /// `/readyz` like a failed undo.
     #[test]
     fn a_grant_dropped_before_its_record_lets_no_waiting_call_through() {
         type Slot =
@@ -943,6 +950,13 @@ mod tests {
         assert!(!d.is_allow(), "{d:#?}");
         assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
         assert!(state.pipeline.quarantine().approval_held(&id, now));
+        // Seen like a failed undo: counted, and on `/readyz`.
+        let metrics = state.metrics.render();
+        assert!(
+            metrics.contains("attenuo_undo_failed_total{kind=\"approval_decision\"} 1\n"),
+            "{metrics}"
+        );
+        assert!(state.pipeline.quarantine().undo_failed(now));
     }
 
     /// A finished approval (consumed, declined, or expired) looks nothing up, so a page of

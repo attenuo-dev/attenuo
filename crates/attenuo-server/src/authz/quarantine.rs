@@ -15,7 +15,9 @@
 //!   expiry on, until a later renewal of it is recorded, it reaches the expiry it was given,
 //!   or the server restarts;
 //! - an approval whose grant or request could not be recorded is refused when a call takes
-//!   it, and cannot be decided, until it expires or the server restarts.
+//!   it, and cannot be decided, until it expires or the server restarts. A grant whose
+//!   decision ended with neither its record nor a failed append (a panic or an early return
+//!   between the store's grant and the append) is held the same way, with no undo tried.
 //!
 //! Every such failure is logged at error level with the id and the store's error, counted in
 //! `undo_failed_total{kind}`, and shown on `/readyz` as `degraded` while a hold is in force.
@@ -39,6 +41,7 @@ use attenuo_core::LeaseId;
 use time::OffsetDateTime;
 
 use super::pipeline::{REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED};
+use crate::metrics::Metrics;
 
 /// The pauses between the tries of an undo: three tries in all, about 30 ms. Long enough
 /// for a lock or a pooled connection to come back, short enough that the request that
@@ -173,11 +176,12 @@ impl Holds {
 
     /// Forget the holds whose `until` passed more than [`PRUNE_GRACE`] before `now`.
     fn prune(&mut self, now: OffsetDateTime) {
-        if self.earliest.is_none_or(|e| e + PRUNE_GRACE > now) {
+        let kept = |until: OffsetDateTime| until.saturating_add(PRUNE_GRACE) > now;
+        if self.earliest.is_none_or(kept) {
             return;
         }
-        self.leases.retain(|_, h| h.until + PRUNE_GRACE > now);
-        self.approvals.retain(|_, h| h.until + PRUNE_GRACE > now);
+        self.leases.retain(|_, h| kept(h.until));
+        self.approvals.retain(|_, h| kept(h.until));
         self.earliest = self
             .leases
             .values()
@@ -190,6 +194,53 @@ impl Holds {
 /// How many stripes [`Quarantine::renewal_lock`] spreads leases over.
 const RENEWAL_STRIPES: usize = 64;
 
+/// One stripe of the renewal locks: a flag and a condition variable, so that a renewal can
+/// give up waiting for it after a deadline (a `Mutex` cannot).
+#[derive(Debug, Default)]
+struct Stripe {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
+
+/// A stripe taken by [`Quarantine::renewal_lock`]; dropping it frees the stripe.
+#[derive(Debug)]
+#[must_use = "the stripe is freed when this is dropped"]
+pub(crate) struct RenewalGuard<'a>(&'a Stripe);
+
+impl Drop for RenewalGuard<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.busy) = false;
+        self.0.freed.notify_all();
+    }
+}
+
+/// Where [`Quarantine`] calls its test hook.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookPoint {
+    /// In every write or read of the holds that takes the lock, after the lock is let go.
+    AfterUnlock,
+    /// In the pipeline, after a pending approval's request record failed, before its
+    /// removal is tried.
+    BeforeRequestUndo,
+}
+
+/// A test hook, called at each [`HookPoint`].
+#[cfg(test)]
+type Hook = std::sync::Arc<dyn Fn(HookPoint) + Send + Sync>;
+
+/// The test hook of a [`Quarantine`], if one is set.
+#[cfg(test)]
+#[derive(Default)]
+struct HookSlot(Mutex<Option<Hook>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for HookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HookSlot")
+    }
+}
+
 /// The holds of this module. One per [`Pipeline`](super::Pipeline).
 #[derive(Debug)]
 pub(crate) struct Quarantine {
@@ -199,15 +250,19 @@ pub(crate) struct Quarantine {
     held: AtomicUsize,
     /// Renewals of one lease run one at a time (`routes::renew`), so that their holds do not
     /// overwrite each other.
-    renewals: Box<[Mutex<()>]>,
+    renewals: Box<[Stripe]>,
     /// Approvals whose grant is being recorded, by id, with how many deciders are at it.
     deciding: Mutex<HashMap<String, usize>>,
     decided: Condvar,
+    /// `[audit] append_timeout_seconds`: the longest wait for a grant's record, and for a
+    /// renewal lock.
     decide_wait: Duration,
     /// How many calls wait in [`await_decided`](Self::await_decided) now (tests watch it).
     waiting: AtomicUsize,
     /// How many renewals wait for [`renewal_lock`](Self::renewal_lock) now (tests watch it).
     renewals_waiting: AtomicUsize,
+    #[cfg(test)]
+    hook: HookSlot,
 }
 
 impl Default for Quarantine {
@@ -228,12 +283,29 @@ impl Quarantine {
         Self {
             holds: Mutex::default(),
             held: AtomicUsize::new(0),
-            renewals: (0..RENEWAL_STRIPES).map(|_| Mutex::new(())).collect(),
+            renewals: (0..RENEWAL_STRIPES).map(|_| Stripe::default()).collect(),
             deciding: Mutex::default(),
             decided: Condvar::new(),
             decide_wait,
             waiting: AtomicUsize::new(0),
             renewals_waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            hook: HookSlot::default(),
+        }
+    }
+
+    /// Tests: call `hook` at each [`HookPoint`] from now on.
+    #[cfg(test)]
+    pub(crate) fn set_hook(&self, hook: impl Fn(HookPoint) + Send + Sync + 'static) {
+        *lock(&self.hook.0) = Some(std::sync::Arc::new(hook));
+    }
+
+    /// Tests: run the hook, if one is set, at `at`. Not under any lock of this type.
+    #[cfg(test)]
+    pub(crate) fn run_hook(&self, at: HookPoint) {
+        let hook = lock(&self.hook.0).clone();
+        if let Some(h) = hook {
+            h(at);
         }
     }
 
@@ -253,6 +325,9 @@ impl Quarantine {
         holds.prune(now);
         let r = f(&mut holds);
         self.held.store(holds.len(), Ordering::Release);
+        drop(holds);
+        #[cfg(test)]
+        self.run_hook(HookPoint::AfterUnlock);
         Some(r)
     }
 
@@ -307,24 +382,39 @@ impl Quarantine {
 
     /// The lock that makes renewals of `lease` run one at a time: taken by the renewal route
     /// around its read, store write, append, undo and hold changes, on the blocking thread.
-    /// Leases share 64 stripes.
-    pub(crate) fn renewal_lock(&self, lease: &LeaseId) -> MutexGuard<'_, ()> {
+    /// Leases share 64 stripes. A renewal waits for it at most `decide_wait` (`[audit]
+    /// append_timeout_seconds`, as long as a stalled append makes it wait), and gets `None`
+    /// once that has run out: so a stalled audit log does not queue renewals of one lease,
+    /// or of the leases on its stripe, without bound.
+    pub(crate) fn renewal_lock(&self, lease: &LeaseId) -> Option<RenewalGuard<'_>> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         lease.0.hash(&mut h);
         // The remainder is below the stripe count, so it fits a usize.
         let n = self.renewals.len() as u64;
         let stripe = &self.renewals[usize::try_from(h.finish() % n).unwrap_or(0)];
-        match stripe.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.renewals_waiting.fetch_add(1, Ordering::AcqRel);
-                let g = lock(stripe);
-                self.renewals_waiting.fetch_sub(1, Ordering::AcqRel);
-                g
+        let mut busy = lock(&stripe.busy);
+        if *busy {
+            let deadline = Instant::now() + self.decide_wait;
+            self.renewals_waiting.fetch_add(1, Ordering::AcqRel);
+            while *busy {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                busy = stripe
+                    .freed
+                    .wait_timeout(busy, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            self.renewals_waiting.fetch_sub(1, Ordering::AcqRel);
+            if *busy {
+                return None;
             }
         }
+        *busy = true;
+        Some(RenewalGuard(stripe))
     }
 
     /// Tests: how many renewals wait for their lease's renewal lock now.
@@ -527,15 +617,17 @@ impl Quarantine {
     /// A grant of approval `id` is about to be written: a call that takes it waits until the
     /// returned guard is dropped ([`await_decided`](Self::await_decided)). Once the grant is
     /// in the store, [`Deciding::granted`] arms the guard; [`Deciding::recorded`] once its
-    /// record is in. An armed guard dropped without its record (an early return, a panic)
-    /// holds the approval before it wakes the waiting calls.
-    pub(crate) fn begin_decide(&self, id: &str) -> Deciding<'_> {
+    /// record is in, or [`Deciding::undone`] once a failed append was dealt with. An armed
+    /// guard dropped with neither (an early return, a panic) holds the approval before it
+    /// wakes the waiting calls, and logs and counts that like a failed undo.
+    pub(crate) fn begin_decide<'a>(&'a self, id: &str, metrics: &'a Metrics) -> Deciding<'a> {
         *lock(&self.deciding).entry(id.to_owned()).or_insert(0) += 1;
         Deciding {
             quarantine: self,
+            metrics,
             id: id.to_owned(),
             armed: None,
-            recorded: false,
+            settled: false,
         }
     }
 
@@ -584,10 +676,12 @@ impl Quarantine {
 #[derive(Debug)]
 pub(crate) struct Deciding<'a> {
     quarantine: &'a Quarantine,
+    metrics: &'a Metrics,
     id: String,
     /// Set once the grant is in the store: the approval's expiry and the time of the grant.
     armed: Option<(OffsetDateTime, OffsetDateTime)>,
-    recorded: bool,
+    /// The grant was recorded, or its failed append was dealt with by the route.
+    settled: bool,
 }
 
 impl Deciding<'_> {
@@ -598,15 +692,29 @@ impl Deciding<'_> {
 
     /// The grant's record is in the log.
     pub(crate) fn recorded(&mut self) {
-        self.recorded = true;
+        self.settled = true;
+    }
+
+    /// The grant's record failed and the route removed the approval, or held it and
+    /// counted the failed removal itself.
+    pub(crate) fn undone(&mut self) {
+        self.settled = true;
     }
 }
 
 impl Drop for Deciding<'_> {
     fn drop(&mut self) {
-        if let (Some((until, now)), false) = (self.armed, self.recorded) {
-            // A grant in the store with no record: never let a waiting call use it.
-            self.quarantine.hold_approval(&self.id, until, false, now);
+        if let (Some((until, now)), false) = (self.armed, self.settled) {
+            // A grant in the store with no record and no undo tried: never let a waiting
+            // call use it. Shown like a failed undo, since the store keeps it.
+            self.quarantine.hold_approval(&self.id, until, true, now);
+            self.metrics.undo_failed(UndoKind::ApprovalDecision);
+            tracing::error!(
+                approval = %self.id,
+                expires_at = %until,
+                "an approval grant ended with neither its audit record nor an undo; it is \
+                 refused in memory until it expires or the server restarts"
+            );
         }
         let mut deciding = lock(&self.quarantine.deciding);
         if let Some(n) = deciding.get_mut(&self.id) {
@@ -735,10 +843,11 @@ mod tests {
 
     #[test]
     fn a_call_waits_for_the_grant_being_recorded() {
+        let m = Metrics::new();
         let q = std::sync::Arc::new(Quarantine::new(Duration::from_secs(30)));
         assert!(q.await_decided("x"));
-        let guard = q.begin_decide("x");
-        let second = q.begin_decide("x");
+        let guard = q.begin_decide("x", &m);
+        let second = q.begin_decide("x", &m);
         assert_eq!(q.deciding_count(), 2);
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = {
@@ -756,14 +865,117 @@ mod tests {
         assert_eq!(q.deciding_count(), 0);
         // A wait that runs out says so.
         let q = Quarantine::new(Duration::ZERO);
-        let _guard = q.begin_decide("x");
+        let _guard = q.begin_decide("x", &m);
         assert!(!q.await_decided("x"));
+    }
+
+    /// A revocation hold taken while a renewal was being recorded stays when that renewal is
+    /// undone and its prior hold put back.
+    #[test]
+    fn an_undone_renewal_keeps_a_revocation_hold_taken_meanwhile() {
+        let q = Quarantine::default();
+        let l = LeaseId::new("l");
+        let prior = q.hold_renewal(&l, t(10), t(100), t(0));
+        q.hold_unrevoked(&l, t(500), t(1));
+        q.restore(&l, prior, t(2));
+        assert_eq!(
+            q.lease_refusal(&[&l], t(3)).unwrap().0,
+            REASON_LEASE_REVOKED
+        );
+        assert!(q.undo_failed(t(3)));
+    }
+
+    /// A hold whose end is the latest time there is does not overflow the prune.
+    #[test]
+    fn a_hold_until_the_end_of_time_is_kept() {
+        let q = Quarantine::default();
+        let end = time::PrimitiveDateTime::MAX.assume_utc();
+        q.hold_approval("x", end, true, t(0));
+        assert!(q.approval_held("x", t(1)));
+        assert!(q.undo_failed(end - time::Duration::seconds(1)));
+    }
+
+    /// A renewal waits for its lease's lock at most `decide_wait`, then gives up; leases on
+    /// other stripes are not held up, and a freed stripe is taken again.
+    #[test]
+    fn a_renewal_lock_wait_runs_out() {
+        let q = std::sync::Arc::new(Quarantine::new(Duration::from_millis(50)));
+        let a = LeaseId::new("a");
+        let held = q.renewal_lock(&a).expect("free");
+        let other = (0..1000).map(|i| LeaseId::new(format!("o{i}"))).find(|l| {
+            // A lease on another stripe: its lock is free at once.
+            q.renewal_lock(l).is_some()
+        });
+        assert!(other.is_some());
+        let started = Instant::now();
+        let waiter = {
+            let (q, a) = (q.clone(), a.clone());
+            std::thread::spawn(move || q.renewal_lock(&a).is_some())
+        };
+        assert!(!waiter.join().unwrap(), "the wait should have run out");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited past decide_wait"
+        );
+        drop(held);
+        assert!(q.renewal_lock(&a).is_some());
+        // A waiter is let in when the stripe is freed before its wait runs out.
+        let q = std::sync::Arc::new(Quarantine::new(Duration::from_secs(30)));
+        let held = q.renewal_lock(&a).expect("free");
+        let waiter = {
+            let (q, a) = (q.clone(), a.clone());
+            std::thread::spawn(move || q.renewal_lock(&a).is_some())
+        };
+        while q.renewals_waiting() == 0 {
+            std::thread::yield_now();
+        }
+        drop(held);
+        assert!(waiter.join().unwrap());
+    }
+
+    /// The count is stored before the lock is let go: a thread that stops right after its
+    /// unlock (the hook) cannot store an older count over a hold another thread took
+    /// meanwhile. With the store after the unlock, this thread's late 0 would hide the hold.
+    #[test]
+    fn a_count_is_never_stored_after_the_lock_is_let_go() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+        let q = std::sync::Arc::new(Quarantine::default());
+        let other = LeaseId::new("other");
+        let _ = q.hold_renewal(&other, t(10), t(100), t(0));
+        let (paused_tx, paused) = channel();
+        let (go, go_rx) = channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let fired = AtomicBool::new(false);
+        q.set_hook(move |at| {
+            if at == HookPoint::AfterUnlock && !fired.swap(true, Ordering::SeqCst) {
+                paused_tx.send(()).unwrap();
+                lock(&go_rx).recv().unwrap();
+            }
+        });
+        let releaser = {
+            let (q, other) = (q.clone(), other.clone());
+            std::thread::spawn(move || q.release_renewal(&other, t(0)))
+        };
+        paused.recv().unwrap();
+        // The other thread has let the lock go with 0 holds; this one takes a hold now.
+        let mine = LeaseId::new("mine");
+        let _ = q.hold_renewal(&mine, t(10), t(100), t(0));
+        go.send(()).unwrap();
+        releaser.join().unwrap();
+        assert!(
+            q.lease_refusal(&[&mine], t(50)).is_some(),
+            "a count stored late hid the hold"
+        );
     }
 
     /// The fast path never misses a hold whose insert has returned, while other threads
     /// take and release renewal holds of other leases (the count is kept under the lock).
     /// Every thread brings the count back to 0 each round, so a count stored late by
-    /// another thread would show 0 while this thread's hold is there.
+    /// another thread would show 0 while this thread's hold is there. That needs the
+    /// threads to interleave in a narrow window, so this test may miss a late store; the
+    /// hook test above shows it every time.
     #[test]
     fn a_hold_is_seen_while_other_holds_come_and_go() {
         let q = std::sync::Arc::new(Quarantine::default());
@@ -821,30 +1033,44 @@ mod tests {
     }
 
     /// A deciding guard armed by a grant and dropped without its record (an early return, a
-    /// panic) holds the approval before the waiting calls wake; one dropped unarmed or
-    /// recorded does not.
+    /// panic) holds the approval before the waiting calls wake, counts it in
+    /// `undo_failed_total{kind="approval_decision"}` and shows it on `/readyz`; one dropped
+    /// unarmed, recorded, or undone by the route does not.
     #[test]
     fn a_grant_dropped_without_its_record_is_held() {
+        let m = Metrics::new();
+        let counted = |m: &Metrics| {
+            m.render()
+                .contains("attenuo_undo_failed_total{kind=\"approval_decision\"} 1\n")
+        };
         let q = Quarantine::default();
         {
-            let _g = q.begin_decide("never-granted");
+            let _g = q.begin_decide("never-granted", &m);
         }
         assert!(!q.approval_held("never-granted", t(1)));
         {
-            let mut g = q.begin_decide("recorded");
+            let mut g = q.begin_decide("recorded", &m);
             g.granted(t(100), t(0));
             g.recorded();
         }
+        {
+            let mut g = q.begin_decide("undone", &m);
+            g.granted(t(100), t(0));
+            g.undone();
+        }
         assert!(!q.approval_held("recorded", t(1)));
+        assert!(!q.approval_held("undone", t(1)));
+        assert!(!q.undo_failed(t(1)));
+        assert!(!counted(&m));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut g = q.begin_decide("panicked");
+            let mut g = q.begin_decide("panicked", &m);
             g.granted(t(100), t(0));
             panic!("between the grant and its record");
         }));
         assert!(r.is_err());
         assert!(q.approval_held("panicked", t(1)));
         assert_eq!(q.deciding_count(), 0);
-        // Only an undo that failed counts on `/readyz`.
-        assert!(!q.undo_failed(t(1)));
+        assert!(q.undo_failed(t(1)));
+        assert!(counted(&m));
     }
 }
