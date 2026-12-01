@@ -1020,7 +1020,7 @@ impl Inner {
         };
         drop(tx);
         drop(conn);
-        let mut all = drained.entries;
+        let mut all = drained.entries.clone();
         all.extend(appended.entries.iter().cloned());
         #[cfg(any(test, feature = "testing"))]
         let found = match fault {
@@ -1032,16 +1032,7 @@ impl Inner {
         let outcome = chain_engine::settle_commit(&all, left_open, found);
         if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
             // Committed after all: handed over to the signer as any commit.
-            let mut a = appended;
-            let entries = std::mem::take(&mut a.entries);
-            self.after_commit(&all[..all.len() - entries.len()], &a);
-            a.entries = entries;
-            return Err(CommitFailure::Uncertain(Uncertain {
-                outcome,
-                error,
-                written: a.entries.len(),
-                rest: a.rest.len(),
-            }));
+            self.after_commit(&drained.entries, &appended);
         }
         Err(CommitFailure::Uncertain(Uncertain {
             outcome,
