@@ -693,8 +693,14 @@ async fn run(cli: Cli) -> Result<Outcome> {
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::SingleWriter {
             db,
-            acknowledge_found_seq,
-        }) => single_writer_cmd::audit_single_writer(&db, acknowledge_found_seq, json),
+            acknowledge_head_seq,
+            acknowledge_unreadable,
+        }) => single_writer_cmd::audit_single_writer(
+            &db,
+            acknowledge_head_seq,
+            acknowledge_unreadable,
+            json,
+        ),
         Command::Audit(AuditCmd::Export {
             from,
             to,

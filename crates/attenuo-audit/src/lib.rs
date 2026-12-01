@@ -102,8 +102,9 @@ pub use sqlite::{
     PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
 pub use sqlite::{
-    single_writer_latch, Acknowledged, SingleWriterMarker, SingleWriterReport,
-    SINGLE_WRITER_MARKER_KEY,
+    single_writer_latch, Acknowledged, ForeignRow, SingleWriterAck, SingleWriterMarker,
+    SingleWriterReport, ACKNOWLEDGE_REASON, ACKNOWLEDGE_SUBJECT, ACKNOWLEDGE_TOOL,
+    FOREIGN_ROWS_SHOWN, SINGLE_WRITER_ACK_KEY, SINGLE_WRITER_MARKER_KEY,
 };
 pub use sqlite::{
     AppendStats, Durability, Filesystem, NewNotice, OutboxNotice, SchemaState, SignerStats,

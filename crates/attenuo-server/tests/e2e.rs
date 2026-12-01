@@ -3098,6 +3098,7 @@ fn append_synthetic(h: &Harness, n: usize) {
             search: None,
             id_jag_ceiling: None,
             upstream_credential: None,
+            single_writer: None,
         };
         h.state.audit.append(record).unwrap();
     }

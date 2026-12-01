@@ -436,6 +436,7 @@ pub(crate) fn admin_record(
         search: None,
         id_jag_ceiling: None,
         upstream_credential: None,
+        single_writer: None,
     }
 }
 

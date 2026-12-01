@@ -48,9 +48,10 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// fails readiness by itself: appends go on until the log reaches its bound of unsigned
 /// entries, and then `checks.audit_append` fails.
 ///
-/// When the audit log's single-writer latch is closed (another process appended to this
-/// server's audit log; see `audit_single_writer_latched`), the answer is 503 with
-/// `checks.audit_single_writer` = `"latched"` until the server restarts: it writes no audit
+/// When the audit log's single-writer latch is closed (another process wrote to this server's
+/// audit log; see `audit_single_writer_latched`), the answer is 503 with
+/// `checks.audit_single_writer` = `"latched"`, also after a restart, until an operator
+/// acknowledges the latch offline (`attenuo audit single-writer`): it writes no audit
 /// record, so it can make no decision that needs one. The member is absent otherwise. The store
 /// logs the latch once; the probe says no more.
 ///
@@ -93,7 +94,8 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         );
     }
     let fenced = state.dpop_fenced_until();
-    // Another process appended to the audit log: no record is written until a restart.
+    // Another process wrote to the audit log: no record is written, also after a restart,
+    // until an operator acknowledges the latch (`attenuo audit single-writer`).
     let single_writer_latched = state
         .metrics
         .audit_append_stats()

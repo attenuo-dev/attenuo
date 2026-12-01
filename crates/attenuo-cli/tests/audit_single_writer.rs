@@ -70,30 +70,31 @@ fn assert_exit(out: &Output, code: i32) -> String {
 }
 
 #[tokio::test]
-async fn a_latched_file_is_shown_and_cleared_only_with_the_found_seq() {
+async fn a_latched_file_is_shown_and_acknowledged_only_with_the_head_seq() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
     let mine = state.audit.append(audit_common::record(0)).unwrap();
-    let foreign = attenuo_audit::SqliteAudit::open(&db)
-        .unwrap()
-        .append(audit_common::record(1))
-        .unwrap();
+    let other = attenuo_audit::SqliteAudit::open(&db).unwrap();
+    let foreign = other.append(audit_common::record(1)).unwrap();
     assert!(matches!(
         state.audit.append(audit_common::record(2)),
         Err(attenuo_audit::AuditError::SingleWriterLatched { .. })
     ));
-    let found = foreign.seq.to_string();
+    // The other writer goes on after the latch: the head moves past the marker's found seq.
+    let later = other.append(audit_common::record(3)).unwrap();
+    drop(other);
+    let head = later.seq.to_string();
 
     // Refused while the server runs: the file is not changed.
     let t = assert_exit(
-        &single_writer(&db, false, &["--acknowledge-found-seq", &found]).await,
+        &single_writer(&db, false, &["--acknowledge-head-seq", &head]).await,
         2,
     );
     assert!(t.contains("refused: in_use: "), "{t}");
     stop(server, state).await;
 
-    // Shown: both heads and the rows after the server's.
+    // Shown: both heads, the head now and every row after the server's.
     let out = single_writer(&db, true, &[]).await;
     assert_exit(&out, 2);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -110,39 +111,109 @@ async fn a_latched_file_is_shown_and_cleared_only_with_the_found_seq() {
         foreign.entry_hash.as_str(),
         "{v}"
     );
-    assert_eq!(v["rows_after_expected"], 1, "{v}");
+    assert_eq!(v["head_seq"], later.seq, "{v}");
+    assert_eq!(v["rows_after_expected"], 2, "{v}");
+    assert_eq!(v["foreign_rows"][0]["seq"], foreign.seq, "{v}");
+    assert_eq!(v["foreign_rows"][1]["seq"], later.seq, "{v}");
     assert_eq!(v["expected_row_intact"], true, "{v}");
     assert_eq!(v["acknowledgement"], "not_asked", "{v}");
     let t = assert_exit(&single_writer(&db, false, &[]).await, 2);
     assert!(t.contains("LATCHED (single writer)"), "{t}");
-    assert!(
-        t.contains(&format!("--acknowledge-found-seq {found}")),
-        "{t}"
-    );
+    assert!(t.contains(&format!("  seq {} ", later.seq)), "{t}");
+    assert!(t.contains(&format!("--acknowledge-head-seq {head}")), "{t}");
 
-    // The wrong seq changes nothing; the found seq clears it.
-    let wrong = (foreign.seq + 1).to_string();
+    // The marker's found seq is not the head now: refused, nothing changes.
+    let found = foreign.seq.to_string();
     let t = assert_exit(
-        &single_writer(&db, false, &["--acknowledge-found-seq", &wrong]).await,
+        &single_writer(&db, false, &["--acknowledge-head-seq", &found]).await,
         2,
     );
-    assert!(
-        t.contains("refused: --acknowledge-found-seq must be"),
-        "{t}"
-    );
+    assert!(t.contains("refused: --acknowledge-head-seq must be"), "{t}");
     let t = assert_exit(
-        &single_writer(&db, false, &["--acknowledge-found-seq", &found]).await,
+        &single_writer(&db, false, &["--acknowledge-head-seq", &head]).await,
         0,
     );
-    assert!(t.contains("cleared: the marker is removed"), "{t}");
+    assert!(t.contains("acknowledged: the marker is replaced"), "{t}");
     let t = assert_exit(&single_writer(&db, false, &[]).await, 0);
     assert!(t.contains("no single-writer latch marker"), "{t}");
+    assert!(t.contains("1 acknowledgement(s) not yet written"), "{t}");
 
-    // The next server starts clean and goes on from the other writer's record.
+    // The next server writes the acknowledgement first, then goes on.
     let (server, state) = start(dir.path()).await;
-    let next = state.audit.append(audit_common::record(3)).unwrap();
-    assert_eq!(next.seq, foreign.seq + 1);
-    assert_eq!(next.prev_hash, foreign.entry_hash);
+    let ack = state.audit.head().unwrap().unwrap();
+    assert_eq!(ack.seq, later.seq + 1);
+    assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
+    let next = state.audit.append(audit_common::record(4)).unwrap();
+    assert_eq!(next.seq, ack.seq + 1);
+    stop(server, state).await;
+    let t = assert_exit(&single_writer(&db, false, &[]).await, 0);
+    assert!(!t.contains("not yet written"), "{t}");
+}
+
+/// What the file holds is printed with its control characters escaped: a planted marker
+/// cannot send terminal escapes or forge lines. An unreadable one is removed only when named.
+#[tokio::test]
+async fn a_planted_marker_is_printed_escaped_and_removed_only_when_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (server, state) = start(dir.path()).await;
+    state.audit.append(audit_common::record(0)).unwrap();
+    stop(server, state).await;
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let marker = serde_json::json!({
+        "expected_seq": 1, "expected_hash": "\u{1b}[31mred\nforged line",
+        "found_seq": 2, "found_hash": "x\u{7}", "at": "now"
+    });
+    c.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', ?1)",
+        [marker.to_string()],
+    )
+    .unwrap();
+    drop(c);
+    let out = single_writer(&db, false, &[]).await;
+    let t = assert_exit(&out, 2);
+    assert!(!out.stdout.contains(&0x1b), "{t}");
+    assert!(!out.stdout.contains(&0x07), "{t}");
+    assert!(!t.contains("\nforged line"), "{t}");
+    let out = single_writer(&db, true, &[]).await;
+    assert!(!out.stdout.contains(&0x1b));
+
+    // Not a marker at all: shown escaped, refused without the flag, removed with it.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE audit_meta SET value = 'not json \u{1b}[2J' WHERE key = 'single_writer_latch'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let out = single_writer(&db, false, &[]).await;
+    let t = assert_exit(&out, 2);
+    assert!(t.contains("marker unreadable"), "{t}");
+    assert!(!out.stdout.contains(&0x1b), "{t}");
+    let t = assert_exit(
+        &single_writer(&db, false, &["--acknowledge-head-seq", "1"]).await,
+        2,
+    );
+    assert!(t.contains("add --acknowledge-unreadable"), "{t}");
+    assert_exit(
+        &single_writer(
+            &db,
+            false,
+            &["--acknowledge-head-seq", "1", "--acknowledge-unreadable"],
+        )
+        .await,
+        0,
+    );
+    // The next server starts, and writes the acknowledgement first.
+    let (server, state) = start(dir.path()).await;
+    let ack = state.audit.head().unwrap().unwrap();
+    assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
+    assert!(ack
+        .record
+        .single_writer
+        .unwrap()
+        .unreadable_marker_sha256
+        .is_some());
     stop(server, state).await;
 }
 

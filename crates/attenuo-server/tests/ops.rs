@@ -867,12 +867,14 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
     );
     // Refused while this server runs.
     assert!(matches!(
-        attenuo_audit::single_writer_latch(&db, Some(foreign.seq)),
+        attenuo_audit::single_writer_latch(&db, attenuo_audit::SingleWriterAck::Head(foreign.seq)),
         Err(attenuo_audit::AuditError::Fenced { .. })
     ));
     let dir = h.stop().await;
-    let cleared = attenuo_audit::single_writer_latch(&db, Some(foreign.seq)).unwrap();
-    assert_eq!(cleared.outcome, attenuo_audit::Acknowledged::Cleared);
+    let acked =
+        attenuo_audit::single_writer_latch(&db, attenuo_audit::SingleWriterAck::Head(foreign.seq))
+            .unwrap();
+    assert_eq!(acked.outcome, attenuo_audit::Acknowledged::Acknowledged);
 
     let h = Harness::start_in(dir).await;
     let body: Value = h.get("/readyz").await.json().await.unwrap();
@@ -885,10 +887,27 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
         .metrics
         .render()
         .contains("attenuo_audit_single_writer_latched 0\n"));
+    // Its first record says what the operator accepted, right after the other writer's.
+    let ack = h.state.audit.range(foreign.seq + 1, 1).unwrap().remove(0);
+    assert_eq!(ack.seq, foreign.seq + 1);
+    assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
+    let info = ack.record.single_writer.unwrap();
+    assert_eq!(
+        (info.found_seq, info.head_seq),
+        (Some(foreign.seq), foreign.seq)
+    );
+    // No checkpoint was signed at the other writer's record, before the acknowledgement.
+    assert!(h
+        .state
+        .audit
+        .checkpoints_between(0, u64::MAX)
+        .unwrap()
+        .iter()
+        .all(|c| c.seq != foreign.seq));
     h.admin_post("/admin/root-token", root).await;
-    // It goes on from the other writer's record, on one chain.
+    // It goes on from the acknowledgement, on one chain.
     let next = h.state.audit.head().unwrap().unwrap();
-    assert!(next.seq > foreign.seq, "{} {}", next.seq, foreign.seq);
+    assert!(next.seq > ack.seq, "{} {}", next.seq, ack.seq);
     assert!(
         attenuo_audit::SqliteAudit::open(&db)
             .unwrap()

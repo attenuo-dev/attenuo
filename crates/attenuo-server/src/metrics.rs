@@ -1228,14 +1228,27 @@ impl Metrics {
         header_lines(
             &mut out,
             "audit_single_writer_latched",
-            "1 once another process appended to this server's audit log: the server writes no \
-             audit record, and denies every decision that needs one, until it restarts.",
+            "1 once another process wrote to this server's audit log: the server writes no \
+             audit record, and denies every decision that needs one, also after a restart, \
+             until an operator acknowledges the latch.",
             "gauge",
         );
         let _ = writeln!(
             out,
             "{PREFIX}_audit_single_writer_latched {}",
             u8::from(shed.single_writer_latched.is_some())
+        );
+        header_lines(
+            &mut out,
+            "audit_single_writer_marker_unwritten",
+            "1 while the single-writer latch is closed and its marker is not in the database \
+             yet (the server keeps trying): a restart now would start clean.",
+            "gauge",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_audit_single_writer_marker_unwritten {}",
+            u8::from(shed.single_writer_marker_unwritten)
         );
         let signer = self.signer.get().and_then(|s| (s.0)()).unwrap_or_default();
         header_lines(
@@ -2512,6 +2525,7 @@ mod tests {
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"timeout\"} 0\n"));
         assert!(text.contains("# TYPE attenuo_audit_single_writer_latched gauge\n"));
         assert!(text.contains("attenuo_audit_single_writer_latched 0\n"));
+        assert!(text.contains("attenuo_audit_single_writer_marker_unwritten 0\n"));
         m.set_append_source(|| {
             Some(AppendStats {
                 queue_full: 3,
@@ -2520,6 +2534,7 @@ mod tests {
                     expected: 4,
                     found: 5,
                 }),
+                single_writer_marker_unwritten: true,
             })
         });
         let text = m.render();
@@ -2527,6 +2542,7 @@ mod tests {
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"queue_full\"} 3\n"));
         assert!(text.contains("attenuo_audit_append_shed_total{cause=\"timeout\"} 7\n"));
         assert!(text.contains("attenuo_audit_single_writer_latched 1\n"));
+        assert!(text.contains("attenuo_audit_single_writer_marker_unwritten 1\n"));
     }
 
     /// `audit_unsigned_tail`, `audit_checkpoint_signer_failing`,

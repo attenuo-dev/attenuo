@@ -42,10 +42,11 @@
 //! another writer cannot match an unsettled batch's last link by chance.
 
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::latch_marker::{self, SingleWriterMarker};
+use super::latch_marker::{self, MarkerState, MarkerThread, SingleWriterMarker};
 use crate::error::AuditError;
 
 /// Where the log's head was found, against where this store remembered it, when the
@@ -95,17 +96,32 @@ struct State {
 #[derive(Debug, Default)]
 pub(super) struct SingleWriter {
     state: Mutex<State>,
-    /// Hears when the thread that writes the marker is done ([`latch_marker::persist`]).
-    marker: Mutex<Option<mpsc::Receiver<()>>>,
+    /// The thread that writes the marker ([`latch_marker::persist`]) while it runs.
+    marker: Mutex<Option<MarkerThread>>,
+    /// Whether the marker is written yet, and how many tries failed.
+    marker_state: MarkerState,
+    /// A marker whose thread could not start: the store's drop tries once itself.
+    marker_left: Mutex<Option<(PathBuf, SingleWriterMarker)>>,
+    /// Set while acknowledgements found at open are not yet written into the log: no signer
+    /// pass and no prune runs until they are (`latch_marker.rs`, "Acknowledged").
+    ack_pending: AtomicBool,
 }
 
-/// How long dropping the store waits for the marker's thread: its connection's busy timeout
-/// and some.
+/// How long dropping the store waits for the marker's thread to make its last try: that
+/// try's busy timeout and some.
 const MARKER_WAIT: Duration = Duration::from_secs(15);
 
 impl Drop for SingleWriter {
     fn drop(&mut self) {
-        self.wait_for_marker(MARKER_WAIT);
+        self.stop_marker(MARKER_WAIT);
+        let left = self
+            .marker_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((file, marker)) = left {
+            latch_marker::last_try(&file, &marker, &self.marker_state);
+        }
     }
 }
 
@@ -145,22 +161,52 @@ impl SingleWriter {
              wrote to it, and the latch stays closed across restarts. This server appends \
              nothing, so every decision that needs an audit record is denied. Stop every \
              server and tool that uses this database file, copy it, verify the copy, and when \
-             you have decided the log is fit to go on, clear the latch with `attenuo audit \
-             single-writer --db <file> --acknowledge-found-seq <found>` while the server is \
-             stopped"
+             you have decided the log is fit to go on, acknowledge it with `attenuo audit \
+             single-writer --db <file> --acknowledge-head-seq <head>` while the server is \
+             stopped. A marker that is not this server's own can be planted by anyone who can \
+             write the file"
         );
     }
 
-    /// Wait at most `wait` for the marker's thread, if one runs.
+    /// Tests: wait at most `wait` for the marker's thread to write the marker (or stop).
     pub(super) fn wait_for_marker(&self, wait: Duration) {
-        let rx = self
+        let guard = self.marker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(t) = guard.as_ref() {
+            let _ = t.done.recv_timeout(wait);
+        }
+    }
+
+    /// Ask the marker's thread for its last try, and wait at most `wait` for it.
+    fn stop_marker(&self, wait: Duration) {
+        let thread = self
             .marker
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(rx) = rx {
-            let _ = rx.recv_timeout(wait);
+        if let Some(t) = thread {
+            let _ = t.stop.send(());
+            let _ = t.done.recv_timeout(wait);
         }
+    }
+
+    /// Whether a latch's marker is not yet in the file (the thread keeps trying).
+    pub(super) fn marker_unwritten(&self) -> bool {
+        self.marker_state.unwritten.load(Ordering::Acquire)
+    }
+
+    /// Tests: how many tries to write the marker failed.
+    pub(super) fn marker_failed_tries(&self) -> u64 {
+        self.marker_state.failed_tries.load(Ordering::Acquire)
+    }
+
+    /// Acknowledgements were found at open and are not yet in the log.
+    pub(super) fn set_ack_pending(&self, pending: bool) {
+        self.ack_pending.store(pending, Ordering::Release);
+    }
+
+    /// Whether acknowledgements found at open are not yet in the log.
+    pub(super) fn ack_pending(&self) -> bool {
+        self.ack_pending.load(Ordering::Acquire)
     }
 
     /// Where the latch closed, if it did.
@@ -224,8 +270,15 @@ impl SingleWriter {
                 found_hash: found.1.to_string(),
                 at: super::fmt_time(time::OffsetDateTime::now_utc()).unwrap_or_default(),
             };
-            *self.marker.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(latch_marker::persist(file, marker));
+            match latch_marker::persist(file.clone(), marker.clone(), &self.marker_state) {
+                Some(t) => *self.marker.lock().unwrap_or_else(PoisonError::into_inner) = Some(t),
+                None => {
+                    *self
+                        .marker_left
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some((file, marker));
+                }
+            }
         }
         tracing::error!(
             expected = latch.expected,
@@ -234,7 +287,7 @@ impl SingleWriter {
              another process wrote to the audit database. This server appends nothing more, \
              so every decision that needs an audit record is denied, also after a restart. \
              Stop every server and tool that uses this database file, find the other writer, \
-             copy the file and verify the copy; then clear the latch with `attenuo audit \
+             copy the file and verify the copy; then acknowledge the latch with `attenuo audit \
              single-writer` while every server is stopped"
         );
         Err(latch.error())
@@ -312,8 +365,86 @@ impl super::log::Inner {
         if !self.single.watching() {
             return Ok(());
         }
+        // Nothing is signed or pruned over an acknowledged foreign range before the record
+        // of the acknowledgement is in the log.
+        if self.single.ack_pending() {
+            return Err(AuditError::Storage(
+                "the acknowledgement of a single-writer latch is not written into the audit \
+                 log yet; it is written by the next append"
+                    .into(),
+            ));
+        }
         let (seq, hash) = super::log::head_link(conn)?;
         self.single.check((seq, &hash))
+    }
+
+    /// Write the acknowledgements found at open into the log: one record each, appended past
+    /// the run-limit bound (the foreign range may be longer than it), and the row removed, in
+    /// one transaction under the write gate. Clears the pending flag once the row is gone.
+    /// The caller holds the connection's lock.
+    ///
+    /// # Errors
+    ///
+    /// A store fault; the latch, when another process wrote since the store opened. The row
+    /// then stays and the next append tries again.
+    pub(super) fn record_acknowledgements(
+        &self,
+        conn: &mut rusqlite::Connection,
+    ) -> Result<(), AuditError> {
+        use crate::chain_engine;
+        if !self.single.ack_pending() {
+            return Ok(());
+        }
+        self.single.refuse_if_latched()?;
+        let gate = self.gate.hold();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let acks = latch_marker::read_acknowledgements(&tx)?;
+        if acks.is_empty() {
+            // An earlier try committed though its `COMMIT` failed.
+            drop(tx);
+            drop(gate);
+            self.single.set_ack_pending(false);
+            return Ok(());
+        }
+        let records = acks
+            .iter()
+            .map(latch_marker::acknowledgement_record)
+            .collect();
+        let appended = chain_engine::append_in(
+            &mut super::log::SqliteTx {
+                conn: &tx,
+                log: None,
+            },
+            records,
+            None,
+            false,
+        )
+        .map_err(|(e, _)| e)?;
+        self.check_single_writer(&appended)?;
+        latch_marker::remove_acknowledgements(&tx)?;
+        if let Err(e) = tx.commit() {
+            drop(gate);
+            if let Some((from, to)) = super::log::batch_links(&appended) {
+                self.single.unsettled(from, to);
+            }
+            return Err(e.into());
+        }
+        drop(gate);
+        self.single.set_ack_pending(false);
+        if let Some((_, to)) = super::log::batch_links(&appended) {
+            self.single.committed(to.clone());
+            if self.checkpointing.is_some() {
+                self.signer.hand_off(to, None);
+            }
+        }
+        tracing::warn!(
+            records = appended.entries.len(),
+            head = appended.head,
+            "attenuo-audit: an operator's acknowledgement of a single-writer latch is written \
+             into the audit log; the log goes on from the acknowledged head, and its next \
+             checkpoint signs the other writer's rows with this server's key"
+        );
+        Ok(())
     }
 }
 

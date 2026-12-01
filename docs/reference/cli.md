@@ -719,27 +719,32 @@ It writes no audit entry: it changes no row, and the server is not running to wr
 
 ```sh
 attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite
-attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite --acknowledge-found-seq 1042
+attenuo audit single-writer --db /var/lib/attenuo/attenuo.sqlite --acknowledge-head-seq 1042
 ```
 
-Unreleased. Show the single-writer latch marker of the server's SQLite file, and clear it ([ADR-0038](../decisions/0038-single-writer-latch.md)). Offline: stop every server on the file first. It talks to no server and needs no token.
+Unreleased. Show the single-writer latch marker of the server's SQLite file, and acknowledge it ([ADR-0038](../decisions/0038-single-writer-latch.md)). Offline: stop every server on the file first. It talks to no server and needs no token.
 
-A server that finds another process's write in its audit log latches: it appends nothing more and writes a marker into the file (an `audit_meta` row), so that it starts latched again after a restart. This command prints the marker: when the latch closed, the head the server had written last (seq and entry hash), the head it found instead, the head now, and how many rows lie after the server's head. When the row at the server's head no longer has its hash, it says that the head moved back or its row was replaced.
+A server that finds another process's write in its audit log latches: it appends nothing more and writes a marker into the file (an `audit_meta` row), so that it starts latched again after a restart. This command prints the marker: when the latch closed, the head the server had written last (seq and entry hash), the head it found instead, the head now, how many rows lie after the server's head, and the first 100 of them (seq, time, kind, tool, decision, entry hash). When the row at the server's head no longer has its hash, it says that the head moved back or its row was replaced. Every text read from the file is printed with its control characters escaped.
 
-With `--acknowledge-found-seq` set to the marker's found seq, it removes the marker, and the next server starts on the log as it is and goes on from its head. Do that only after the other writer is found and stopped and a copy of the file was verified ([When another process writes to the audit log](../guides/deploying.md#when-another-process-writes-to-the-audit-log)). Any other seq is refused and changes nothing. The command takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It changes nothing but the marker row, and writes no audit entry.
+With `--acknowledge-head-seq` set to the head seq now (the `head now` line), it replaces the marker with an acknowledgement: the marker's contents, the head seq and hash now, and the time, in the `audit_meta` row `single_writer_acknowledged`. Any other seq is refused and changes nothing, so rows the other writer added after the latch are named too. The next server writes the acknowledgement into the audit log as its first record (kind `admin`, tool `admin.audit.single_writer.acknowledge`, with a `single_writer` member naming both heads and the acknowledged head), goes on from that head, and signs the other writer's rows with its key; it signs and prunes nothing before that record is in. Do that only after the other writer is found and stopped and a copy of the file was verified ([When another process writes to the audit log](../guides/deploying.md#when-another-process-writes-to-the-audit-log)).
+
+A marker row that does not parse (planted or damaged) keeps a server from starting. The command shows its text, and removes it only with `--acknowledge-unreadable` as well; the record then carries the SHA-256 of that text.
+
+The command first checks that the file is an attenuo database, then takes the server's lock file (`<PATH>.lock`), so it refuses while a server runs on the file. It changes nothing but the two `audit_meta` rows, and writes no audit entry itself.
 
 | Flag | Meaning |
 |---|---|
 | `--db <PATH>` | Required. The database file (`[audit] sqlite_path`). It is never created. |
-| `--acknowledge-found-seq <SEQ>` | Remove the marker. Must be the found seq that the command prints. |
+| `--acknowledge-head-seq <SEQ>` | Acknowledge the marker. Must be the head seq now, which the command prints. |
+| `--acknowledge-unreadable` | With `--acknowledge-head-seq`: also remove a marker row that does not parse. |
 
-With `--json`: `{ok, path, latched, marker: {expected_seq, expected_hash, found_seq, found_hash, at} | null, head_seq, head_hash, rows_after_expected, expected_row_intact, acknowledgement}`, where `acknowledgement` is `not_asked`, `no_marker`, `wrong_seq` or `cleared`.
+With `--json`: `{ok, path, latched, marker: {expected_seq, expected_hash, found_seq, found_hash, at} | null, unreadable_marker, head_seq, head_hash, rows_after_expected, foreign_rows: [{seq, entry_hash, at, kind, tool, decision}], expected_row_intact, pending_acknowledgements, acknowledgement}`, where `acknowledgement` is `not_asked`, `no_marker`, `wrong_head`, `unreadable_not_named` or `acknowledged`.
 
 Exit status:
 
-- 0 when there is no marker, or it was cleared.
-- 2 when a marker is left: no `--acknowledge-found-seq`, or the wrong seq. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
-- 1 on any other error, such as a missing file.
+- 0 when there is no marker, or it was acknowledged.
+- 2 when a marker is left: no `--acknowledge-head-seq`, the wrong seq, or an unreadable marker without `--acknowledge-unreadable`. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
+- 1 on any other error, such as a missing file or one that is not an attenuo database.
 
 ### `policy reload`
 

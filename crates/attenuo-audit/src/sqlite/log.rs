@@ -356,6 +356,9 @@ pub struct AppendStats {
     /// process wrote to the log, and this store appends nothing more until the process
     /// restarts. `None` while it is open or off.
     pub single_writer_latched: Option<super::SingleWriterLatch>,
+    /// The latch closed and its marker is not in the file yet: a restart now would start
+    /// clean. The store keeps trying to write it.
+    pub single_writer_marker_unwritten: bool,
 }
 
 /// The checkpoint signer's state, for metrics ([`SqliteAudit::signer_stats`]).
@@ -1039,6 +1042,10 @@ impl Inner {
         if let Err(e) = self.single.refuse_if_latched() {
             return Err(CommitFailure::NotCommitted(e, records));
         }
+        // An operator's acknowledgement found at open goes into the log first (ADR-0038).
+        if let Err(e) = self.record_acknowledgements(conn) {
+            return Err(CommitFailure::NotCommitted(e, records));
+        }
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
@@ -1350,7 +1357,9 @@ impl Inner {
 
 /// The head a batch chained onto and its own last entry, each as `(seq, entry_hash)`; `None`
 /// for a batch that took no record.
-fn batch_links(appended: &chain_engine::Appended) -> Option<((u64, String), (u64, String))> {
+pub(super) fn batch_links(
+    appended: &chain_engine::Appended,
+) -> Option<((u64, String), (u64, String))> {
     let first = appended.entries.first()?;
     let last = appended.entries.last()?;
     Some((
@@ -2216,6 +2225,7 @@ impl SqliteAudit {
             queue_full: self.inner.shed.queue_full.load(Ordering::Relaxed),
             timeouts: self.inner.shed.timeouts.load(Ordering::Relaxed),
             single_writer_latched: self.inner.single.latched(),
+            single_writer_marker_unwritten: self.inner.single.marker_unwritten(),
         }
     }
 
@@ -2250,13 +2260,27 @@ impl SqliteAudit {
     /// marker (the file was changed by hand).
     pub fn with_single_writer(self) -> Result<Self, AuditError> {
         {
-            let conn = self.inner.conn.lock()?;
+            let mut conn = self.inner.conn.lock()?;
             match super::latch_marker::read(&conn)? {
                 Some(marker) => self.inner.single.restore(&marker),
                 None => self
                     .inner
                     .single
                     .enable(head_link(&conn)?, self.inner.file.clone()),
+            }
+            // An operator acknowledged a latch: its record goes into the log now, before any
+            // signer pass or prune; if that fails, the next append tries again, and nothing is
+            // signed or pruned until it is in.
+            if !super::latch_marker::read_acknowledgements(&conn)?.is_empty() {
+                self.inner.single.set_ack_pending(true);
+                if let Err(e) = self.inner.record_acknowledgements(&mut conn) {
+                    tracing::error!(
+                        error = %e,
+                        "attenuo-audit: the acknowledgement of a single-writer latch could not \
+                         be written into the audit log at open; the next append tries again, \
+                         and no checkpoint is signed and no prune runs until it is in"
+                    );
+                }
             }
         }
         Ok(self)
@@ -2759,6 +2783,12 @@ impl SqliteAudit {
         self.inner
             .single
             .wait_for_marker(std::time::Duration::from_secs(30));
+    }
+
+    /// Tests: how many tries to write the single-writer latch's marker failed.
+    #[doc(hidden)]
+    pub fn single_writer_marker_failed_tries(&self) -> u64 {
+        self.inner.single.marker_failed_tries()
     }
 
     /// Tests: make the next prune transaction's `COMMIT` fail as `fault` says, once.

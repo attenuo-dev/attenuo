@@ -41,6 +41,8 @@ time = { workspace = true }
 rusqlite = { workspace = true }
 ring = { workspace = true }
 tracing = { workspace = true }
+# A fresh id for the record of a single-writer acknowledgement (`sqlite/latch_marker.rs`).
+uuid = { workspace = true }
 # The `postgres` feature only.
 tokio-postgres = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -61,6 +63,5 @@ tempfile = { workspace = true }
 # Captures the errors the span-count checks log (`tests/span_counts.rs`).
 tracing-subscriber = { workspace = true }
 proptest = { workspace = true }
-uuid = { workspace = true }
 # A CA and certificates made in the Postgres TLS tests (`postgres` feature).
 rcgen = { workspace = true }

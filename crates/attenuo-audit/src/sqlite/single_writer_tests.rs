@@ -12,7 +12,7 @@ use time::macros::datetime;
 use super::log::{CommitFault, SqliteAudit};
 use super::signer_tests::{limits, prune_record};
 use super::tests::{issuer, record};
-use super::SingleWriterLatch;
+use super::{SingleWriterAck, SingleWriterLatch};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, AuditSink};
@@ -323,11 +323,30 @@ fn a_latch_survives_a_restart_and_signs_nothing() {
     assert_eq!(links(&theirs(&path)), before, "nothing written");
 }
 
-/// The marker records both heads, and only an acknowledgement that names the found seq,
-/// with no server on the file, clears it. The next store then starts clean on the file as it
-/// is.
+/// The `audit_meta` rows of the latch: (marker, acknowledgements).
+fn latch_rows(path: &Path) -> (Option<String>, Option<String>) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let get = |key: &str| {
+        c.query_row("SELECT value FROM audit_meta WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap()
+    };
+    (
+        get(super::SINGLE_WRITER_MARKER_KEY),
+        get(super::SINGLE_WRITER_ACK_KEY),
+    )
+}
+
+use rusqlite::OptionalExtension as _;
+
+/// The marker records both heads. Only an acknowledgement that names the head seq as it is
+/// now, with no server on the file, replaces it; the report lists the whole foreign range,
+/// also when the other writer went on after the latch. The next store writes the
+/// acknowledgement into the log as its first record, then goes on.
 #[test]
-fn only_the_found_seq_clears_the_marker() {
+fn an_acknowledgement_names_the_head_now_and_goes_into_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("k.sqlite");
     let (ours_head, foreign) = {
@@ -337,8 +356,11 @@ fn only_the_found_seq_clears_the_marker() {
         assert!(is_latched(&a.append(record(2)), 1, 2));
         (mine, foreign)
     };
+    // The other writer goes on after the latch.
+    let later = theirs(&path).append(record(3)).unwrap();
+    assert_eq!(later.seq, 3);
     // Shown, not changed.
-    let report = super::single_writer_latch(&path, None).unwrap();
+    let report = super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
     let marker = report.marker.clone().expect("a marker");
     assert_eq!(
         (marker.expected_seq, marker.expected_hash.as_str()),
@@ -349,35 +371,254 @@ fn only_the_found_seq_clears_the_marker() {
         (2, foreign.entry_hash.as_str())
     );
     assert_eq!(report.outcome, super::Acknowledged::NotAsked);
-    assert_eq!(report.rows_after_expected, 1);
+    assert_eq!(report.rows_after_expected, 2);
+    assert_eq!(
+        report
+            .foreign_rows
+            .iter()
+            .map(|r| (r.seq, r.entry_hash.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (2, foreign.entry_hash.clone()),
+            (3, later.entry_hash.clone())
+        ]
+    );
     assert!(report.expected_row_intact);
-    assert_eq!(report.head, Some((2, foreign.entry_hash.clone())));
+    assert_eq!(report.head, Some((3, later.entry_hash.clone())));
     // Refused while a server holds the fence.
     {
         let _server = super::WriterFence::acquire(&path).unwrap();
         assert!(matches!(
-            super::single_writer_latch(&path, Some(2)),
+            super::single_writer_latch(&path, SingleWriterAck::Head(3)),
             Err(AuditError::Fenced { .. })
         ));
     }
-    // The wrong seq changes nothing.
-    for wrong in [1, 3] {
-        let r = super::single_writer_latch(&path, Some(wrong)).unwrap();
-        assert_eq!(r.outcome, super::Acknowledged::WrongSeq);
+    // The marker's found seq, or any seq but the head now, changes nothing.
+    for wrong in [1, 2, 4] {
+        let r = super::single_writer_latch(&path, SingleWriterAck::Head(wrong)).unwrap();
+        assert_eq!(r.outcome, super::Acknowledged::WrongHead);
         assert!(ours(&path).append_stats().single_writer_latched.is_some());
     }
-    let r = super::single_writer_latch(&path, Some(2)).unwrap();
-    assert_eq!(r.outcome, super::Acknowledged::Cleared);
-    assert_eq!(r.marker, Some(marker));
-    let again = super::single_writer_latch(&path, Some(2)).unwrap();
+    assert_eq!(latch_rows(&path).1, None);
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(3)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::Acknowledged);
+    assert_eq!(r.marker, Some(marker.clone()));
+    assert_eq!(r.pending_acknowledgements, 1);
+    let (m, acks) = latch_rows(&path);
+    assert_eq!(m, None, "the marker is replaced");
+    assert!(acks.is_some());
+    let again = super::single_writer_latch(&path, SingleWriterAck::Head(3)).unwrap();
     assert_eq!(
         (again.marker, again.outcome),
         (None, super::Acknowledged::NoMarker)
     );
+
+    // The next store writes it into the log at open, as its first record, and removes it.
     let a = ours(&path);
     assert_eq!(a.append_stats().single_writer_latched, None);
-    assert_eq!(a.append(record(3)).unwrap().seq, 3);
+    assert_eq!(latch_rows(&path), (None, None));
+    let ack = a.head().unwrap().unwrap();
+    assert_eq!(ack.seq, 4);
+    assert_eq!(ack.prev_hash, later.entry_hash);
+    assert_eq!(ack.record.tool, super::ACKNOWLEDGE_TOOL);
+    assert_eq!(ack.record.reason, super::ACKNOWLEDGE_REASON);
+    let info = ack.record.single_writer.clone().expect("what was accepted");
+    assert_eq!(
+        (info.expected_seq, info.expected_hash.as_deref()),
+        (Some(1), Some(ours_head.entry_hash.as_str()))
+    );
+    assert_eq!(
+        (info.found_seq, info.found_hash.as_deref()),
+        (Some(2), Some(foreign.entry_hash.as_str()))
+    );
+    assert_eq!(
+        (info.head_seq, info.head_hash.as_str()),
+        (3, later.entry_hash.as_str())
+    );
+    assert_eq!(info.latched_at.as_deref(), Some(marker.at.as_str()));
+    assert_eq!(a.append(record(4)).unwrap().seq, 5);
     assert!(a.verify_chain().unwrap().ok);
+    drop(a);
+    // Written once: the next start adds nothing.
+    let a = ours(&path);
+    assert_eq!(a.head().unwrap().unwrap().seq, 5);
+}
+
+/// An acknowledgement whose record cannot be written at open (another process holds the
+/// file's write lock) stays in the file, and nothing is signed until it is in: the next
+/// append writes it first, then its own record, and only then does a checkpoint sign the
+/// other writer's rows.
+#[test]
+fn a_pending_acknowledgement_is_written_before_anything_is_signed() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sqlite");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 100)
+            .with_inline_signer()
+            .with_single_writer()
+            .unwrap()
+    };
+    {
+        let a = open();
+        a.append(record(0)).unwrap();
+        theirs(&path).append(record(1)).unwrap();
+        assert!(is_latched(&a.append(record(2)), 1, 2));
+    }
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(2)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::Acknowledged);
+    let foreign = rusqlite::Connection::open(&path).unwrap();
+    foreign.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let a = open();
+    foreign.execute_batch("ROLLBACK").unwrap();
+    assert!(latch_rows(&path).1.is_some(), "not written at open");
+    let at = datetime!(2026-11-01 00:00 UTC);
+    assert!(a.checkpoint_signed(at).is_err(), "nothing signed before it");
+    assert!(a.settle_checkpoints().is_err());
+    assert!(a.last_checkpoint().unwrap().is_none());
+    let mine = a.append(record(3)).unwrap();
+    assert_eq!(mine.seq, 4, "after the acknowledgement at seq 3");
+    assert_eq!(latch_rows(&path).1, None);
+    let cp = a.checkpoint_signed(at).unwrap();
+    assert_eq!(cp.seq, 4);
+    assert!(a.verify_chain().unwrap().ok);
+}
+
+/// A second latch while a marker is in the file (another store with the latch on, on the same
+/// file) keeps the first marker: the one that says where the first foreign write was.
+#[test]
+fn a_second_latch_keeps_the_first_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.sqlite");
+    let a = ours(&path);
+    let b = ours(&path);
+    a.append(record(0)).unwrap();
+    assert!(is_latched(&b.append(record(1)), 0, 1));
+    b.wait_for_single_writer_marker();
+    let first = latch_rows(&path).0.expect("b's marker");
+    // `a` read no marker at open and goes on; a third writer then latches it.
+    a.append(record(2)).unwrap();
+    theirs(&path).append(record(3)).unwrap();
+    assert!(is_latched(&a.append(record(4)), 2, 3));
+    a.wait_for_single_writer_marker();
+    assert_eq!(latch_rows(&path).0, Some(first));
+    drop((a, b));
+    let m = super::single_writer_latch(&path, SingleWriterAck::Show)
+        .unwrap()
+        .marker
+        .unwrap();
+    assert_eq!((m.expected_seq, m.found_seq), (0, 1));
+}
+
+/// The latch can close in a read transaction while another process holds the file's write
+/// lock. The marker is then tried again until it is written: it is not in the file while
+/// the lock is held (the stats say so), it is once the lock is let go, and the next start is
+/// latched.
+#[test]
+fn a_marker_that_cannot_be_written_yet_is_tried_again() {
+    let issuer = issuer();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r1.sqlite");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2)
+            .with_inline_signer()
+            .with_single_writer()
+            .unwrap()
+    };
+    let a = open();
+    a.append(record(0)).unwrap();
+    assert_eq!(theirs(&path).append(record(1)).unwrap().seq, 2);
+    let foreign = rusqlite::Connection::open(&path).unwrap();
+    foreign.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The signer's pass finds the other row in its read transaction.
+    assert!(is_latched(&a.settle_checkpoints(), 1, 2));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while a.single_writer_marker_failed_tries() < 2 {
+        assert!(std::time::Instant::now() < deadline, "no try failed");
+        std::thread::yield_now();
+    }
+    assert!(a.append_stats().single_writer_marker_unwritten);
+    assert_eq!(latch_rows(&path).0, None);
+    foreign.execute_batch("ROLLBACK").unwrap();
+    drop(foreign);
+    a.wait_for_single_writer_marker();
+    assert!(!a.append_stats().single_writer_marker_unwritten);
+    assert!(latch_rows(&path).0.is_some());
+    drop(a);
+    let a = open();
+    assert!(is_latched(&a.settle_checkpoints(), 1, 2));
+    assert!(a.last_checkpoint().unwrap().is_none());
+}
+
+/// A marker row that does not parse is shown as it is, and removed only when the operator
+/// names it as unreadable, with the head seq; the record in the log carries its digest.
+#[test]
+fn an_unreadable_marker_is_removed_only_when_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.sqlite");
+    {
+        let a = ours(&path);
+        a.append(record(0)).unwrap();
+    }
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute(
+        "INSERT INTO audit_meta (key, value) VALUES (?1, 'latched by hand')",
+        [super::SINGLE_WRITER_MARKER_KEY],
+    )
+    .unwrap();
+    drop(c);
+    assert!(SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .is_err());
+    let r = super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+    assert_eq!(r.unreadable_marker.as_deref(), Some("latched by hand"));
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::UnreadableNotNamed);
+    let r = super::single_writer_latch(&path, SingleWriterAck::HeadUnreadable(2)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::WrongHead);
+    let r = super::single_writer_latch(&path, SingleWriterAck::HeadUnreadable(1)).unwrap();
+    assert_eq!(r.outcome, super::Acknowledged::Acknowledged);
+    let a = ours(&path);
+    let info = a.head().unwrap().unwrap().record.single_writer.unwrap();
+    assert_eq!(info.expected_seq, None);
+    assert_eq!(
+        info.unreadable_marker_sha256.as_deref(),
+        Some(attenuo_core::digest::sha256_bytes(b"latched by hand").as_str())
+    );
+}
+
+/// The command refuses a file that is not an attenuo database, without leaving the fence's
+/// lock file next to it.
+#[test]
+fn a_file_that_is_not_an_audit_log_is_refused_with_no_lock_file_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x)")
+        .unwrap();
+    let r = super::single_writer_latch(&path, SingleWriterAck::Show);
+    assert!(matches!(r, Err(AuditError::Storage(_))), "{r:?}");
+    assert!(!super::WriterFence::lock_path(&path).exists());
+}
+
+/// The check before its own connection's closure runs finds a row another process wrote
+/// before the call, so what the closure then writes does not make that row the store's own.
+#[test]
+fn its_own_connection_checks_the_head_before_the_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pre.sqlite");
+    let a = ours(&path);
+    a.append(record(0)).unwrap();
+    theirs(&path).append(record(1)).unwrap();
+    a.with_connection(|c| Ok(c.execute("UPDATE audit SET decision = decision WHERE seq = 1", [])?))
+        .unwrap();
+    assert!(is_latched(&a.append(record(2)), 1, 2));
 }
 
 /// A store without the latch ignores the marker: tools and tests that share the file work as
@@ -559,4 +800,21 @@ fn a_prune_whose_commit_outcome_is_open_is_its_own() {
     assert_eq!(head, 5, "the prune record committed");
     assert_eq!(a.append(record(5)).unwrap().seq, head + 1);
     assert_eq!(a.append_stats().single_writer_latched, None);
+}
+
+/// A backup of a latched file holds the marker, so a server restored from it starts
+/// latched too.
+#[test]
+fn a_backup_of_a_latched_file_restores_latched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.sqlite");
+    {
+        let a = ours(&path);
+        a.append(record(0)).unwrap();
+        theirs(&path).append(record(1)).unwrap();
+        assert!(is_latched(&a.append(record(2)), 1, 2));
+    }
+    let copy = dir.path().join("copy.sqlite");
+    super::backup(&path, &copy).unwrap();
+    assert!(is_latched(&ours(&copy).append(record(3)), 1, 2));
 }

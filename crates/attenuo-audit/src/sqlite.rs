@@ -73,8 +73,9 @@ pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec
 pub use fence::WriterFence;
 pub use filesystem::Filesystem;
 pub use latch_marker::{
-    single_writer_latch, Acknowledged, SingleWriterMarker, SingleWriterReport,
-    SINGLE_WRITER_MARKER_KEY,
+    single_writer_latch, Acknowledged, ForeignRow, SingleWriterAck, SingleWriterMarker,
+    SingleWriterReport, ACKNOWLEDGE_REASON, ACKNOWLEDGE_SUBJECT, ACKNOWLEDGE_TOOL,
+    FOREIGN_ROWS_SHOWN, SINGLE_WRITER_ACK_KEY, SINGLE_WRITER_MARKER_KEY,
 };
 pub use leases::SqliteLeaseStore;
 #[cfg(any(test, feature = "testing"))]

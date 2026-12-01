@@ -1348,26 +1348,30 @@ pub(crate) enum AuditCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show the single-writer latch marker of the server's SQLite file, and clear it, offline,
-    /// with every server stopped. Talks to no server and needs no token.
+    /// Show the single-writer latch marker of the server's SQLite file, and acknowledge it,
+    /// offline, with every server stopped. Talks to no server and needs no token.
     ///
     /// A server that finds another process's write in its audit log latches: it appends
     /// nothing more and leaves a marker in the file, so that it starts latched again after a
     /// restart. This prints the marker (the head the server had written last, and the head it
-    /// found instead), the head now and how many rows lie after the server's head. With
-    /// `--acknowledge-found-seq` set to the marker's found seq, it removes the marker, and the
-    /// next server starts on the log as it is: do that only after the other writer is stopped
-    /// and a copy of the file was verified. It refuses while a server holds the file (its
-    /// `<db>.lock`). It changes nothing else. Exits 0 when there is no marker or it was
-    /// cleared, 2 when a marker is left (no acknowledgement, or the wrong seq) or the file is
-    /// in use, 1 on an error.
+    /// found instead), the head now, and the rows after the server's head (the first 100). With
+    /// `--acknowledge-head-seq` set to the head seq now, it replaces the marker with an
+    /// acknowledgement: the next server writes it into the audit log as its first record,
+    /// goes on from that head, and signs the other writer's rows with its key. Do that only
+    /// after the other writer is stopped and a copy of the file was verified. It refuses while
+    /// a server holds the file (its `<db>.lock`). It changes nothing else. Exits 0 when there
+    /// is no marker or it was acknowledged, 2 when a marker is left or the file is in use, 1
+    /// on an error.
     SingleWriter {
         /// The database file: the server's `[audit] sqlite_path`.
         #[arg(long, value_name = "PATH")]
         db: std::path::PathBuf,
-        /// Remove the marker. Must be the marker's found seq, which the command prints.
+        /// Acknowledge the marker. Must be the head seq now, which the command prints.
         #[arg(long, value_name = "SEQ")]
-        acknowledge_found_seq: Option<u64>,
+        acknowledge_head_seq: Option<u64>,
+        /// Also accept a marker row that does not parse as one (it was planted or damaged).
+        #[arg(long, requires = "acknowledge_head_seq")]
+        acknowledge_unreadable: bool,
     },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.

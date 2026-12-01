@@ -418,8 +418,8 @@ pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found
 /// The `detail` of `500 audit_single_writer_latched`: fixed, with no seq (SR-43).
 pub const AUDIT_SINGLE_WRITER_LATCHED_DETAIL: &str = "another process wrote to this server's \
      audit log, so the server writes no audit record and refuses every request that needs \
-     one, also after a restart. Stop every server on the database, verify a copy, then clear \
-     the latch with `attenuo audit single-writer` (see the server log)";
+     one, also after a restart. Stop every server on the database, verify a copy, then \
+     acknowledge the latch with `attenuo audit single-writer` (see the server log)";
 
 /// The `detail` of `500 audit_outcome_unknown`: fixed (SR-43).
 pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say whether this \
