@@ -321,7 +321,7 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
             allow_write: config.admin_ui.allow_write,
         }))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
-        .with_state(state);
+        .with_state(state.clone());
 
     let assets = Router::new()
         .route("/", get(redirect_to_ui))
@@ -331,7 +331,16 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/admin/ui/{file}", get(asset))
         .with_state(asset_table());
 
-    let app = api.merge(assets).fallback(not_found);
+    // The self-fence ([`crate::cluster::gate`]): the static files are served on every node,
+    // the admin routes only by the leader.
+    let leadership = state.leadership.clone();
+    let app = api
+        .merge(assets)
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(
+            leadership,
+            crate::cluster::gate,
+        ));
     // With `[server.forwarded_client_cert]`: a `Client-Cert` header here is refused (400).
     let app = match forwarded {
         Some(pki) => app.layer(middleware::from_fn_with_state(

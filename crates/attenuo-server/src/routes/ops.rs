@@ -1,4 +1,4 @@
-//! Operational endpoints: `/readyz`.
+//! Operational endpoints: `/readyz` and `/leaderz`.
 
 use std::sync::Arc;
 
@@ -64,7 +64,18 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// (`crate::dpop`, "Restart fence"; at most about 21 seconds with the defaults), the answer is
 /// 503 with `checks.dpop_restart_fence` = `"fenced"`, so a rolling deploy sends no DPoP traffic
 /// to the new server yet. The member is absent otherwise. `/healthz` is not affected.
+///
+/// **On Postgres** (ADR-0037 section 2), `/readyz` still means "healthy", so it is 200 on a
+/// healthy standby too: a node that does not lead cannot read its stores (their reads are
+/// fenced), so there `checks.audit` and `checks.leases` say `"standby"` and the database's health is
+/// whether a tick of the leader lease got an answer within the TTL (`checks.database`, `"ok"`
+/// or `"error"`). `checks.leader` says `"leader"` or `"standby"`. Neither member is present on
+/// SQLite. Whether the node serves is [`leaderz`].
 pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    let leadership = &state.leadership;
+    if leadership.has_lease() && !leadership.is_serving() {
+        return standby_readyz(&state);
+    }
     let (audit, leases) = state
         .blocking(|s| {
             let audit = s.audit.head().map(|_| ()).map_err(|e| e.to_string());
@@ -215,10 +226,63 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         body["degraded"] = json!(true);
         body["checks"]["undo"] = json!("failed");
     }
+    if leadership.has_lease() {
+        body["checks"]["leader"] = json!("leader");
+        let database = leadership.database_answers();
+        body["checks"]["database"] = json!(if database { "ok" } else { "error" });
+        if !database {
+            ready = false;
+            body["ready"] = json!(false);
+        }
+    }
     let code = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (code, Json(body))
+}
+
+/// `/readyz` on a node with a leader lease that does not serve (see [`readyz`]): healthy when
+/// the database answered its lease lately. Nothing else is checked: a standby appends nothing,
+/// signs nothing and holds no queue.
+fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
+    let database = state.leadership.database_answers();
+    if !database {
+        tracing::warn!(
+            check = "database",
+            "readiness check failed: the leader lease got no answer from the database within its TTL"
+        );
+    }
+    let body = json!({
+        "ready": database,
+        "checks": {
+            "audit": "standby",
+            "leases": "standby",
+            "database": if database { "ok" } else { "error" },
+            "leader": "standby",
+        },
+    });
+    let code = if database {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body))
+}
+
+/// `GET /leaderz`: 200 `{"leader":true}` while this node leads and serves (its lease is
+/// renewed and inside its self-fence), 503 `{"leader":false}` otherwise. Load balancers route
+/// on it, and keep `/readyz` for health (ADR-0037 section 2). On SQLite the node is the only
+/// one and always leads. No credentials, and nothing else in the body: not the epoch, not
+/// the leader's name.
+pub async fn leaderz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    if state.leadership.is_serving() {
+        (StatusCode::OK, Json(json!({ "leader": true })))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "leader": false })),
+        )
+    }
 }

@@ -757,6 +757,13 @@ impl PostgresAudit {
             .store(step, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests: how many passes the checkpoint signer of this handle has finished, idle ones
+    /// on a node that does not lead included.
+    #[doc(hidden)]
+    pub fn signer_passes(&self) -> u64 {
+        self.inner.signer.passes()
+    }
+
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
     #[doc(hidden)]
     pub fn gate_waits(&self) -> u64 {

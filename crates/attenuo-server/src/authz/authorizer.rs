@@ -34,6 +34,9 @@ pub struct ServerAuthorizer {
     /// The server, for the `[[agents]]` in force: the revocation check of a token bound to a
     /// certificate (`crate::cert_binding::check_revocation`).
     clients: Option<Arc<crate::state::AppState>>,
+    /// Whether this node leads ([`crate::cluster`]): a node that does not answers every lease
+    /// check `not_leader`, so an open stream ends at its next re-check. `None` leads.
+    leadership: Option<Arc<crate::cluster::Leadership>>,
 }
 
 impl ServerAuthorizer {
@@ -50,7 +53,18 @@ impl ServerAuthorizer {
             trace: None,
             limits: None,
             clients: None,
+            leadership: None,
         }
+    }
+
+    /// Refuse every lease check (`check_active`, which the stream re-check and the requests
+    /// forwarded without a decision make) with `not_leader` while `leadership` does not serve,
+    /// before the store is read (ADR-0037 section 2, rule 5: a node that fenced itself ends its
+    /// streams). On Postgres the store's fenced read refuses too; this also covers a node that
+    /// fenced itself on its own clock.
+    pub(crate) fn with_leadership(mut self, leadership: Arc<crate::cluster::Leadership>) -> Self {
+        self.leadership = Some(leadership);
+        self
     }
 
     /// Check a certificate-bound token's certificate against the CRLs of its agents' entries
@@ -365,6 +379,11 @@ impl Authorizer for ServerAuthorizer {
         chain: &DelegationChain,
         now: OffsetDateTime,
     ) -> Result<(), AuthError> {
+        if self.leadership.as_ref().is_some_and(|l| !l.is_serving()) {
+            return Err(AuthError::Unavailable(
+                crate::cluster::NOT_LEADER.to_owned(),
+            ));
+        }
         let chain = chain.clone();
         on_blocking_pool(&self.pipeline, move |p| p.check_leases(&chain, now))
             .await

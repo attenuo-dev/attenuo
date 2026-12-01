@@ -180,14 +180,19 @@ impl SignerState {
         f.trusted = f.trusted.max(seq);
     }
 
+    /// Tests: the passes finished.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn passes(&self) -> u64 {
+        self.flags().finished
+    }
+
     /// `(failing, latched at)`: the last pass failed, the signer is latched, or its thread
     /// did not start.
     pub(super) fn state(&self) -> (bool, Option<u64>) {
         let f = self.flags();
-        (
-            matches!(f.last, Some(Err(_))) || f.latched.is_some() || f.start_failed,
-            f.latched,
-        )
+        // A pass the leader fence refused is no fault of the signer: the node does not lead.
+        let failed = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
+        (failed || f.latched.is_some() || f.start_failed, f.latched)
     }
 
     /// An append's check, under the head's lock: the head it locked is the head this handle
@@ -265,6 +270,22 @@ impl SignerState {
         f.last = Some(Err(PassError::Store(
             "the checkpoint signer thread could not start".into(),
         )));
+        drop(f);
+        self.changed.notify_all();
+    }
+
+    /// A pass on a node that does not lead: nothing is read or signed; the callers that wait
+    /// are answered with the fence's refusal, which [`state`](Self::state) does not count as
+    /// a failure.
+    fn idle_pass(&self, fence: &super::Fence) {
+        let mut f = self.flags();
+        f.started += 1;
+        f.finished += 1;
+        f.head_request = None;
+        f.last = Some(Err(PassError::Fenced {
+            write: false,
+            epoch: fence.held_epoch(),
+        }));
         drop(f);
         self.changed.notify_all();
     }
@@ -507,6 +528,17 @@ fn signer_loop(inner: &Inner) {
     let mut failing = false;
     loop {
         let stopping = inner.signer.next_pass(failing);
+        if !inner.store.leader_fence().is_leading() {
+            // A standby (ADR-0037 section 2): nothing to sign, and no failure to report. A
+            // caller that waits is answered at once, refused by the fence; the next look is
+            // in `RETRY_EVERY`, so a new leader signs what is owed within that.
+            inner.signer.idle_pass(inner.store.leader_fence());
+            if stopping {
+                break;
+            }
+            failing = true;
+            continue;
+        }
         let deadline = stopping.then(|| Instant::now() + SIGNING_BUDGET);
         failing = inner.sign_pass(deadline).is_err();
         if stopping {
@@ -520,6 +552,11 @@ fn drain_loop(inner: &Inner) {
     loop {
         if inner.drain.next(inner.drain_interval) {
             break;
+        }
+        if !inner.store.leader_fence().is_leading() {
+            // A standby: the leader drains. Quiet, and not failing.
+            failing = false;
+            continue;
         }
         let pending = inner.store.read(|tx| {
             super::get::<bool>(
@@ -576,7 +613,7 @@ impl Inner {
         }))
         .unwrap_or_else(|_| Err((None, PassError::Store("the pass panicked".into()))));
         let mut f = state.flags();
-        let was_failing = matches!(f.last, Some(Err(_)));
+        let was_failing = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
         let (head, result) = match outcome {
             Ok(head) => (Some(head), Ok(())),
             Err((head, e)) => (head, Err(e)),
@@ -589,6 +626,12 @@ impl Inner {
         drop(f);
         state.changed.notify_all();
         match (&result, was_failing) {
+            // Deposed during the pass: the new leader signs what is owed.
+            (Err(PassError::Fenced { .. }), _) => {
+                tracing::info!(
+                    "attenuo-audit: the checkpoint signer stops: this node no longer leads"
+                );
+            }
             (Err(e), false) => tracing::error!(
                 error = %e,
                 "attenuo-audit: the checkpoint signer is failing: no checkpoint is signed until \

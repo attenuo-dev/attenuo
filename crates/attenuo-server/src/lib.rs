@@ -20,6 +20,7 @@
 //! | `GET /healthz` | none | liveness |
 //! | `GET /metrics` | none | Prometheus metrics, on `[metrics] listen` only (separate port) |
 //! | `GET /readyz` | none | readiness: audit store and lease store answer; `[audit.sink]` health ([`sink`]); `[[audit.export]]` state, which never fails readiness ([`audit_export`]) |
+//! | `GET /leaderz` | none | 200 while this node leads and serves, 503 otherwise (always 200 on SQLite, the only node); load balancers route on it ([`cluster`]) |
 //! | `POST/GET/DELETE /mcp/{server}` | delegation token | MCP proxy |
 //! | `POST/GET/DELETE /ext-authz/v1/mcp/{server}` | gateway secret, then the delegation token it forwards | the proxy's decision for a gateway's `extAuthz` check, mounted only with an `[[ext_authz]]` entry |
 //! | `POST /admin/root-token` | admin | dev-only hop-0 mint ([`routes::dev_root`]), mounted only with `[dev] allow_root_mint = true` |
@@ -97,6 +98,8 @@ pub(crate) mod client_spiffe;
 pub(crate) mod client_spiffe_endpoint;
 pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
+// Used by the integration tests (the route lists, a manual leadership).
+pub mod cluster;
 pub mod config;
 // Used by the fuzz targets.
 pub mod dpop;
@@ -550,6 +553,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     let mut api = Router::new()
         .route("/healthz", get(wellknown::healthz))
         .route("/readyz", get(routes::ops::readyz))
+        .route("/leaderz", get(routes::ops::leaderz))
         .route("/.well-known/jwks.json", get(wellknown::jwks))
         .route(
             "/.well-known/authzen-configuration",
@@ -591,7 +595,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             .with_dpop(state.dpop.clone())
             .with_trace(state.trace.clone())
             .with_limits(state.limits.clone())
-            .with_clients(state.clone()),
+            .with_clients(state.clone())
+            .with_leadership(state.leadership.clone()),
     );
     let proxy = attenuo_proxy::router_with_clock(
         // Validated in `AppState::from_config`.
@@ -631,6 +636,12 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .layer(axum::middleware::from_fn_with_state(
             state.limits.clone(),
             limits::shed,
+        ))
+        // The self-fence: a node that does not lead answers `503 not_leader` before anything
+        // else runs, but on the routes every node serves ([`cluster::gate`]).
+        .layer(axum::middleware::from_fn_with_state(
+            state.leadership.clone(),
+            cluster::gate,
         ));
     let app = outer_layers(app, &state);
     // `[server.tls]`: so nothing runs for a request that did not come over TLS (or from a
@@ -658,7 +669,11 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
     let admin = admin_routes(&state)
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
+        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        .layer(axum::middleware::from_fn_with_state(
+            state.leadership.clone(),
+            cluster::gate,
+        ));
     outer_layers(admin, &state)
 }
 
@@ -764,13 +779,12 @@ async fn checkpoint_ticks(
     stop: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(stop);
-    let mut tick = tokio::time::interval(period);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate
+    // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
+    let mut timer = cluster::JobTimer::new(period, &state.leadership);
     loop {
         tokio::select! {
             () = &mut stop => return,
-            _ = tick.tick() => {}
+            () = timer.next(&state.leadership) => {}
         }
         let result = state
             .blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc()))
@@ -1003,13 +1017,12 @@ pub fn spawn_lease_maintenance(state: Arc<AppState>) -> tokio::task::JoinHandle<
 /// between runs, as in [`checkpoint_ticks`]: a run in progress finishes its passes first.
 async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<Output = ()>) {
     tokio::pin!(stop);
-    let mut tick = tokio::time::interval(state.lease_maintenance.interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate
+    // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
+    let mut timer = cluster::JobTimer::new(state.lease_maintenance.interval, &state.leadership);
     loop {
         tokio::select! {
             () = &mut stop => return,
-            _ = tick.tick() => {}
+            () = timer.next(&state.leadership) => {}
         }
         prune_session_bindings(&state).await;
         prune_lease_registry(&state).await;

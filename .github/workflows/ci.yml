@@ -208,6 +208,9 @@ jobs:
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
       - run: cargo test -p attenuo-audit --features postgres --lib --locked
+      # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a
+      # node replaced before it noticed (plan PR 7b).
+      - run: cargo test -p attenuo-server --features postgres --test cluster_postgres --locked
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or

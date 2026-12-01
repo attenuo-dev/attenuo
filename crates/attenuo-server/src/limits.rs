@@ -471,14 +471,14 @@ fn is_mcp(path: &str) -> bool {
     path.starts_with("/mcp/")
 }
 
-/// Liveness and readiness, which the in-flight cap never refuses.
+/// Liveness, readiness and leadership, which the in-flight cap never refuses.
 fn is_probe(path: &str) -> bool {
-    matches!(path, "/healthz" | "/readyz")
+    matches!(path, "/healthz" | "/readyz" | "/leaderz")
 }
 
 /// A `503` with `Retry-After: 1` in the route's shape: JSON-RPC `-32006` on `/mcp/{server}`,
 /// the REST error shape elsewhere.
-fn unavailable(mcp: bool, description: &'static str, detail: &str) -> Response {
+pub(crate) fn unavailable(mcp: bool, description: &'static str, detail: &str) -> Response {
     if mcp {
         let body = attenuo_proxy::jsonrpc::attenuo_error(
             serde_json::Value::Null,

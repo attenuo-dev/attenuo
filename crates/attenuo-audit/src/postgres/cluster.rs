@@ -166,6 +166,11 @@ impl Fence {
         self.acting().ok().and_then(|e| u64::try_from(e).ok())
     }
 
+    /// The epoch the fence holds, acting or not (past its self-fence): what a refusal names.
+    pub fn held_epoch(&self) -> Option<u64> {
+        self.state().epoch.and_then(|e| u64::try_from(e).ok())
+    }
+
     /// Whether the node may act now ([`epoch`](Self::epoch) is `Some`).
     pub fn is_leading(&self) -> bool {
         self.acting().is_ok()

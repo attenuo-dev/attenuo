@@ -172,6 +172,10 @@ pub struct AppState {
     /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
     /// value. A new secret takes a restart.
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
+    /// Whether this node leads ([`crate::cluster`]): the only node, for good, on SQLite; the
+    /// holder of the leader lease, or a standby, on Postgres. Every router's self-fence, the
+    /// background jobs, the stream re-check and the probes read it.
+    pub leadership: Arc<crate::cluster::Leadership>,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -206,6 +210,63 @@ impl AppState {
     pub(crate) fn from_config_with_clock(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_with(config, clock, Storage::Sqlite(None))
+    }
+
+    /// Tests: [`AppState::from_config`] on SQLite (or memory) with `leadership` in place of the
+    /// only node's, so a test can make the server a standby without a second database. It
+    /// changes only what the server's own rules read ([`crate::cluster`]); the stores fence
+    /// nothing on SQLite.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`].
+    #[doc(hidden)]
+    pub fn from_config_with_leadership(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        leadership: crate::cluster::Leadership,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_with(config, clock, Storage::Sqlite(Some(leadership)))
+    }
+
+    /// [`AppState::from_config`] on the experimental Postgres store (ADR-0037), with a leader
+    /// lease of `leader`: the node takes the lease if it ran out, or waits as a standby, and
+    /// a thread ticks it ([`crate::cluster`]). Not reachable from the config until plan PR 11;
+    /// the tests use it.
+    ///
+    /// Until the takeover steps of plan PR 7b-2 are built, a config that needs them is refused:
+    /// `[token] dpop` other than `off` (the DPoP restart fence is taken at takeover),
+    /// `[audit.sink]`, `[[audit.export]]`, `[approvals.notify]` and `[leases.notify]` (their
+    /// queues and outbox are recovered at takeover).
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`]; a config this build refuses on Postgres; a schema that is
+    /// not current; a lease that cannot be ticked once.
+    #[cfg(feature = "postgres")]
+    pub fn from_config_on_postgres(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config)?;
+        Self::from_config_with(
+            config,
+            clock,
+            Storage::Postgres {
+                config: Box::new(postgres.clone()),
+                leader,
+            },
+        )
+    }
+
+    fn from_config_with(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        storage: Storage,
     ) -> anyhow::Result<Self> {
         config.check_server_names()?;
         config.check_ext_authz()?;
@@ -333,21 +394,34 @@ impl AppState {
         let keys = SharedKeys::new(
             IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
         );
-        let (audit, leases, store_fence) = open_storage(
+        let (audit, leases, store_fence, leadership) = open_storage(
             &config.audit,
             signer,
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
+            storage,
+            &keys.snapshot().checkpoint_keys,
         )?;
         check_external_audit_kids(&keys.snapshot(), &*audit)?;
         if let Some(sink) = &checkpoint_sink {
             ship_unshipped_anchors(sink, &audit, clock.clone())?;
         }
-        let audit_export = audit_export.start(&audit, metrics.clone(), clock.clone())?;
-        // `audit_prune_last_timestamp_seconds` starts from the newest prune in the file.
-        if let Some(t) = audit
-            .newest_anchor()?
-            .and_then(|a| OffsetDateTime::parse(&a.anchor.at, &Rfc3339).ok())
+        // With a leader lease (Postgres), `[[audit.export]]` is refused (above), and a standby
+        // may not write the cursors' registration.
+        let audit_export = if leadership.is_single() {
+            audit_export.start(&audit, metrics.clone(), clock.clone())?
+        } else {
+            None
+        };
+        // `audit_prune_last_timestamp_seconds` starts from the newest prune in the file. A
+        // standby cannot read it (its reads are fenced).
+        let newest_anchor = if leadership.is_single() {
+            audit.newest_anchor()?
+        } else {
+            audit.newest_anchor().ok().flatten()
+        };
+        if let Some(t) =
+            newest_anchor.and_then(|a| OffsetDateTime::parse(&a.anchor.at, &Rfc3339).ok())
         {
             metrics.audit_pruned_at(u64::try_from(t.unix_timestamp()).unwrap_or(0));
         }
@@ -521,6 +595,7 @@ impl AppState {
             main_tls,
             forwarded,
             upstream_credentials,
+            leadership: Arc::new(leadership),
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
@@ -1009,19 +1084,72 @@ fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
     metrics.set_db_size_source(move || weak.upgrade().and_then(|a| a.try_db_size().ok().flatten()));
 }
 
-/// What [`open_storage`] opens: the audit log, the lease store and, for a file, the
-/// single-writer fence.
+/// What [`open_storage`] opens: the audit log, the lease store, for a file the single-writer
+/// fence, and the node's leadership.
 type OpenedStores = (
     Arc<dyn AuditStore>,
     Arc<dyn ServerStore>,
     Option<attenuo_audit::WriterFence>,
+    crate::cluster::Leadership,
 );
+
+/// The store [`AppState`] opens.
+pub(crate) enum Storage {
+    /// `[audit] sqlite_path`; with a leadership of the test's (`None`: the only node).
+    Sqlite(Option<crate::cluster::Leadership>),
+    /// Postgres, with a leader lease.
+    #[cfg(feature = "postgres")]
+    Postgres {
+        config: Box<attenuo_audit::PostgresConfig>,
+        leader: attenuo_audit::LeaderConfig,
+    },
+}
+
+/// What [`AppState::from_config_on_postgres`] refuses until the takeover steps that need it
+/// are built (plan PR 7b-2): each of these keeps state on the node that the next leader must
+/// take over, and taking over is not built yet. Fail closed: no start, rather than a node that
+/// would serve without it.
+#[cfg(feature = "postgres")]
+fn check_postgres_seam(config: &Config) -> anyhow::Result<()> {
+    let refuse = |what: &str, why: &str| {
+        Err(anyhow::anyhow!(
+            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2)"
+        ))
+    };
+    if config.token.dpop != crate::config::DpopMode::Off {
+        return refuse(
+            "[token] dpop",
+            "a new leader takes the DPoP restart fence at takeover",
+        );
+    }
+    if config.audit.sink.is_some() {
+        return refuse(
+            "[audit.sink]",
+            "a new leader ships what the old one queued at takeover",
+        );
+    }
+    if !config.audit.export.is_empty() {
+        return refuse(
+            "[[audit.export]]",
+            "a new leader starts the export sinks at takeover",
+        );
+    }
+    if config.approvals.notify.is_some() || config.leases.notify.is_some() {
+        return refuse(
+            "[approvals.notify] and [leases.notify]",
+            "a new leader recovers the notice outbox at takeover",
+        );
+    }
+    Ok(())
+}
 
 fn open_storage(
     cfg: &crate::config::AuditSection,
     signer: attenuo_token::DetachedSigner,
     metrics: Arc<Metrics>,
     sink: Option<crate::sink::SinkHandle>,
+    storage: Storage,
+    checkpoint_keys: &attenuo_audit::CheckpointKeys,
 ) -> anyhow::Result<OpenedStores> {
     let (append_queue, append_timeout) = cfg.append_limits()?;
     let wal_metrics = Arc::clone(&metrics);
@@ -1039,6 +1167,25 @@ fn open_storage(
             sink.push(cp);
         }
     };
+    let leadership = match storage {
+        Storage::Sqlite(leadership) => {
+            leadership.unwrap_or_else(crate::cluster::Leadership::single)
+        }
+        #[cfg(feature = "postgres")]
+        Storage::Postgres { config, leader } => {
+            return open_postgres(
+                cfg,
+                &config,
+                leader,
+                signer,
+                count,
+                ship_anchor,
+                checkpoint_keys,
+            );
+        }
+    };
+    #[cfg(not(feature = "postgres"))]
+    let _ = checkpoint_keys;
     let path = cfg.sqlite_path.as_str();
     if path == ":memory:" {
         tracing::warn!("audit.sqlite_path is :memory:; the audit log is lost on exit");
@@ -1056,7 +1203,7 @@ fn open_storage(
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
-        return Ok((audit, leases, None));
+        return Ok((audit, leases, None, leadership));
     }
     let p = Path::new(path);
     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1121,7 +1268,50 @@ fn open_storage(
         "audit store opened (WAL)"
     );
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
-    Ok((audit, leases, Some(fence)))
+    Ok((audit, leases, Some(fence), leadership))
+}
+
+/// The Postgres stores of a node with a leader lease of `leader` (ADR-0037 section 2): the
+/// lease is made and ticked once (the node leads at once when the lease ran out), then the
+/// stores are opened with its fence, so every write and enforcement read is fenced by the
+/// database's epoch. The schema must be current (`attenuo store migrate`, plan PR 9); the
+/// server never migrates Postgres.
+#[cfg(feature = "postgres")]
+fn open_postgres(
+    cfg: &crate::config::AuditSection,
+    pg: &attenuo_audit::PostgresConfig,
+    leader: attenuo_audit::LeaderConfig,
+    signer: attenuo_token::DetachedSigner,
+    count: impl Fn(&attenuo_audit::Checkpoint) + Send + Sync + 'static,
+    ship_anchor: impl Fn(&attenuo_audit::Anchor) + Send + Sync + 'static,
+    checkpoint_keys: &attenuo_audit::CheckpointKeys,
+) -> anyhow::Result<OpenedStores> {
+    use attenuo_audit::{LeaderLease, PostgresAudit, PostgresLeaseStore};
+    let lease = LeaderLease::new(pg, leader).context("the leader lease")?;
+    let fence = lease.fence();
+    // Opened before the first tick: a node that cannot open its stores never takes the lease.
+    let leases =
+        PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
+    let audit = PostgresAudit::open(pg, &fence)
+        .context("opening the Postgres audit log")?
+        // Every handle on one database gets every key, retired ones too (plan PR 6, note 14).
+        .with_trusted_keys(checkpoint_keys)
+        .with_checkpointing(signer, cfg.checkpoint_every)
+        .with_checkpoint_hook(count)
+        .with_anchor_hook(ship_anchor);
+    // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
+    audit.start();
+    let leadership =
+        crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
+    tracing::info!(
+        schema = %pg.schema,
+        node = leadership.node_id().unwrap_or(""),
+        leads = leadership.is_serving(),
+        "Postgres store opened (experimental); this node holds the leader lease or waits for it"
+    );
+    let audit: Arc<dyn AuditStore> = Arc::new(audit);
+    let leases: Arc<dyn ServerStore> = Arc::new(leases);
+    Ok((audit, leases, None, leadership))
 }
 
 /// Refuse a database whose directory is on a network filesystem, unless `allow` (the
@@ -1196,6 +1386,47 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Postgres, the sections whose state a new leader must take over are refused until
+    /// the takeover steps exist (plan PR 7b-2); a config without them passes.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_postgres_store_refuses_what_a_takeover_cannot_carry_yet() {
+        let off = "[token]\ndpop = \"off\"\n";
+        assert!(check_postgres_seam(&Config::from_toml(off).unwrap()).is_ok());
+        let cases = [
+            ("[token] dpop", "[token]\ndpop = \"optional\"\n".to_owned()),
+            ("[token] dpop", "[token]\ndpop = \"required\"\n".to_owned()),
+            (
+                "[audit.sink]",
+                format!("{off}[audit.sink]\nkind = \"file\"\npath = \"/var/lib/a.jsonl\"\n"),
+            ),
+            (
+                "[[audit.export]]",
+                format!(
+                    "{off}[[audit.export]]\nname = \"p\"\nformat = \"webhook\"\n\
+                     url = \"https://logs.example.com/a\"\ntoken_env = \"P\"\n"
+                ),
+            ),
+            (
+                "[approvals.notify]",
+                format!("{off}[approvals.notify]\nurl = \"https://hooks.example.com/a\"\n"),
+            ),
+            (
+                "[approvals.notify]",
+                format!("{off}[leases.notify]\nurl = \"https://hooks.example.com/a\"\n"),
+            ),
+        ];
+        for (what, text) in cases {
+            let cfg = Config::from_toml(&text).unwrap();
+            let err = check_postgres_seam(&cfg).expect_err(&text).to_string();
+            assert!(err.starts_with(what), "{text}: {err}");
+            assert!(
+                err.contains("not supported with the Postgres store yet"),
+                "{err}"
+            );
+        }
+    }
 
     /// The shipped example config and policy file load together (the policy validates against
     /// the example catalog).
