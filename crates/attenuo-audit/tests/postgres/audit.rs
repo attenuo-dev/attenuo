@@ -623,8 +623,8 @@ fn an_append_racing_a_revocation_with_a_pending_record() {
     assert_eq!(a.pending_records().unwrap(), 0);
 }
 
-/// A pending row committed while an append waits for the head is drained by that append,
-/// before its own record.
+/// Pending rows committed while an append waits for the head are drained by that append, in
+/// the order they were written, before its own record.
 #[test]
 fn an_append_drains_what_committed_while_it_waited() {
     let Some(schema) = setup("an_append_drains_what_committed_while_it_waited") else {
@@ -632,8 +632,9 @@ fn an_append_drains_what_committed_while_it_waited() {
     };
     let (a, gate, w) = (log(&schema), schema.open(|_| {}), schema.open(|_| {}));
     a.append(record(0)).unwrap();
-    let r = record(1);
-    let json = attenuo_audit::canonical_record_json(&r);
+    // Three pending rows written while the head is held: they reach the chain together, in
+    // the order they were written, before the append that waited.
+    let pending: Vec<DecisionRecord> = [1, 3, 4].into_iter().map(record).collect();
     std::thread::scope(|scope| {
         let held = hold(
             scope,
@@ -643,26 +644,32 @@ fn an_append_drains_what_committed_while_it_waited() {
         );
         let append = scope.spawn(|| a.append(record(2)));
         assert!(wait_blocked(&w, held.pid, 1, || append.is_finished()));
-        sql(
-            &schema,
-            &format!(
-                "INSERT INTO audit_pending (record_id, record_json, slack, created_at) \
-                 VALUES ('{}', '{}', false, 'now')",
-                r.id,
-                json.replace('\'', "''")
-            ),
-        )
-        .unwrap();
+        for r in &pending {
+            let json = attenuo_audit::canonical_record_json(r);
+            sql(
+                &schema,
+                &format!(
+                    "INSERT INTO audit_pending (record_id, record_json, slack, created_at) \
+                     VALUES ('{}', '{}', false, 'now')",
+                    r.id,
+                    json.replace('\'', "''")
+                ),
+            )
+            .unwrap();
+        }
         held.finish();
-        assert_eq!(append.join().unwrap().unwrap().seq, 3);
+        assert_eq!(append.join().unwrap().unwrap().seq, 5);
     });
-    assert_eq!(
-        a.entry_by_record_id(&r.id.to_string())
-            .unwrap()
-            .unwrap()
-            .seq,
-        2
-    );
+    let seqs: Vec<u64> = pending
+        .iter()
+        .map(|r| {
+            a.entry_by_record_id(&r.id.to_string())
+                .unwrap()
+                .unwrap()
+                .seq
+        })
+        .collect();
+    assert_eq!(seqs, vec![2, 3, 4]);
     assert_eq!(a.pending_records().unwrap(), 0);
 }
 

@@ -936,7 +936,11 @@ impl CheckpointTx for PgChainTx<'_, '_> {
 /// The error of a commit whose answer was lost on purpose (a test).
 #[cfg(any(test, feature = "testing"))]
 fn lost(what: &str) -> AuditError {
-    AuditError::Storage(format!("the connection was lost {what} (test hook)"))
+    // The shape a real lost connection has: a database error the server did not send.
+    super::pool::db_error(std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        format!("the connection was lost {what} (test hook)"),
+    ))
 }
 
 impl Inner {
