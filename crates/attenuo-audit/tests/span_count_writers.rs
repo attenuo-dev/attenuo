@@ -182,9 +182,9 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "attenuo-audit/src/postgres/migrations.rs",
-        "run_spans",
+        "GRANT SELECT, INSERT, DELETE ON run_spans TO attenuo_runtime;",
         Kind::Other,
-        "the tables granted to the runtime role (RUNTIME_TABLES)",
+        "the runtime role's grants on run_spans, without UPDATE (grant_runtime)",
     ),
 ];
 
