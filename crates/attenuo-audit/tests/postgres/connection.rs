@@ -292,11 +292,12 @@ fn a_read_past_its_deadline_drops_the_connection() {
     let schema = Schema::new(base);
     let store = schema.open(|c| {
         c.pool_size = 1;
-        c.io_timeout = Duration::from_millis(300);
+        // Opening the store runs under this deadline too, so it leaves room for a loaded machine.
+        c.io_timeout = Duration::from_secs(2);
         c.statement_timeout = Duration::from_secs(30);
     });
     let before = store.backend_pid().unwrap();
-    let err = store.execute_batch("SELECT pg_sleep(5)").unwrap_err();
+    let err = store.execute_batch("SELECT pg_sleep(10)").unwrap_err();
     let AuditError::Database(db) = &err else {
         panic!("{err:?}")
     };

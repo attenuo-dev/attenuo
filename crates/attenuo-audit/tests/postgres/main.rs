@@ -231,8 +231,9 @@ fn a_call_past_the_deadline_is_abandoned() {
     let schema = Schema::new(base);
     let store = schema.open(|c| {
         c.pool_size = 1;
-        c.io_timeout = Duration::from_millis(500);
-        c.statement_timeout = Duration::from_secs(3);
+        // Opening the store runs under this deadline too, so it leaves room for a loaded machine.
+        c.io_timeout = Duration::from_secs(2);
+        c.statement_timeout = Duration::from_secs(20);
     });
     let start = Instant::now();
     let err = store
