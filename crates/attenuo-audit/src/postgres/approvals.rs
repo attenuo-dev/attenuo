@@ -238,7 +238,8 @@ impl ApprovalStore for PostgresLeaseStore {
     }
 
     fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
-        self.read(|tx| approval_in(tx, id, false))
+        // A fenced read (plan section 2): the approval-token signing reads it.
+        self.fenced_snapshot(|tx| approval_in(tx, id, false))
     }
 
     fn approvals_for_call(

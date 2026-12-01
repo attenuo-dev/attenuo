@@ -1,13 +1,20 @@
 //! The Postgres store's own tests (the `postgres` feature), beside the conformance suite
 //! (`tests/conformance`), which runs every store case on it: the pool, the client deadline,
 //! the retries of section 2 of the plan, TLS verification, the role script, the migration gate,
-//! and that no password reaches an error.
+//! and that no password reaches an error (here); the locks of section 2, each shown by a
+//! deterministic interleaving (`locks.rs`); and the connection rules: no TLS only to a socket
+//! or loopback address and only with SCRAM, the session timeouts, the pool's handling of
+//! broken connections (`connection.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
-//! `ATTENUO_REQUIRE_POSTGRES=1`. The TLS tests need no database: they talk to a fake server
-//! made here.
+//! `ATTENUO_REQUIRE_POSTGRES=1`. The TLS and SCRAM tests need no database: they talk to a fake
+//! server made here. The role script test changes roles of the whole cluster, so it runs only
+//! with `ATTENUO_TEST_POSTGRES_THROWAWAY=1` (a cluster made for the tests).
 #![cfg(feature = "postgres")]
+
+mod connection;
+mod locks;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -15,7 +22,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::postgres::{DeadlineMissed, PoolExhausted, ROLES_SQL};
+use attenuo_audit::postgres::{DeadlineMissed, PoolExhausted, ServerError, ROLES_SQL};
 use attenuo_audit::{
     AuditError, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
     PostgresLeaseStore, TlsSetting,
@@ -28,7 +35,7 @@ const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
 
 /// The test database's config with the password from `PGPASSWORD`, or `None` after saying
 /// why the test does not run.
-fn base(test: &str) -> Option<PostgresConfig> {
+pub(crate) fn base(test: &str) -> Option<PostgresConfig> {
     let Ok(url) = std::env::var(URL_ENV) else {
         let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
         assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -43,25 +50,25 @@ fn base(test: &str) -> Option<PostgresConfig> {
 }
 
 /// A random lower-case name for a schema or a role.
-fn fresh(prefix: &str) -> String {
+pub(crate) fn fresh(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// A schema of its own, migrated, dropped at the end of the test.
-struct Schema {
-    config: PostgresConfig,
-    admin: PostgresLeaseStore,
+pub(crate) struct Schema {
+    pub(crate) config: PostgresConfig,
+    pub(crate) admin: PostgresLeaseStore,
 }
 
 impl Schema {
-    fn new(mut config: PostgresConfig) -> Self {
+    pub(crate) fn new(mut config: PostgresConfig) -> Self {
         config.schema = fresh("pgtest");
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
         let admin = PostgresLeaseStore::open(&config).expect("open it");
         Self { config, admin }
     }
 
-    fn open(&self, edit: impl FnOnce(&mut PostgresConfig)) -> PostgresLeaseStore {
+    pub(crate) fn open(&self, edit: impl FnOnce(&mut PostgresConfig)) -> PostgresLeaseStore {
         let mut config = self.config.clone();
         edit(&mut config);
         PostgresLeaseStore::open(&config).expect("open the store")
@@ -77,18 +84,106 @@ impl Drop for Schema {
     }
 }
 
-fn t0() -> OffsetDateTime {
+pub(crate) fn t0() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
 }
 
 /// The SQLSTATE of a store error, if Postgres reported one.
-fn sqlstate(e: &AuditError) -> Option<String> {
+pub(crate) fn sqlstate(e: &AuditError) -> Option<String> {
     let AuditError::Database(db) = e else {
         return None;
     };
-    db.downcast_ref::<tokio_postgres::Error>()
-        .and_then(tokio_postgres::Error::code)
-        .map(|c| c.code().to_owned())
+    db.downcast_ref::<ServerError>()
+        .map(|e| e.code().to_owned())
+}
+
+/// Write `text` to `path`, readable by its owner only, as the store wants a password file.
+pub(crate) fn write_secret(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Poll `ready` until it holds, at most 30 s; false when it never did.
+pub(crate) fn eventually(mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// Wait until at least `n` backends wait, directly or through others, for a lock backend `pid`
+/// holds, or `done` says the waiter finished first. True when they wait.
+pub(crate) fn wait_blocked(
+    watcher: &PostgresLeaseStore,
+    pid: i32,
+    n: i64,
+    done: impl Fn() -> bool,
+) -> bool {
+    let mut blocked = false;
+    eventually(|| {
+        blocked = watcher.blocked_by(pid).unwrap() >= n;
+        blocked || done()
+    });
+    blocked
+}
+
+/// A transaction held open on `store`: it ran `sql`, and commits (or rolls back) when
+/// released. Dropping it without [`Held::finish`] releases it too, so a failed test never
+/// leaves a thread waiting.
+pub(crate) struct Held<'s> {
+    pub(crate) pid: i32,
+    release: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::ScopedJoinHandle<'s, Result<(), AuditError>>>,
+}
+
+pub(crate) fn hold<'s>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    store: &'s PostgresLeaseStore,
+    sql: String,
+    commit: bool,
+) -> Held<'s> {
+    let (ready, ready_rx) = mpsc::channel::<i32>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let thread = scope.spawn(move || {
+        store.with_write_tx(|_, tx| {
+            tx.batch(&sql)?;
+            ready.send(tx.backend_pid()?).unwrap();
+            let _ = release_rx.recv();
+            if commit {
+                Ok(())
+            } else {
+                Err(AuditError::Storage("held: rolled back".into()))
+            }
+        })
+    });
+    let pid = ready_rx.recv().expect("the held transaction started");
+    Held {
+        pid,
+        release: Some(release),
+        thread: Some(thread),
+    }
+}
+
+impl Held<'_> {
+    /// Release the transaction and wait for it to end.
+    pub(crate) fn finish(mut self) {
+        self.release.take();
+        let out = self.thread.take().unwrap().join().unwrap();
+        if let Err(e) = out {
+            assert!(e.to_string().contains("held: rolled back"), "{e}");
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.release.take();
+    }
 }
 
 /// A full pool fails a call once the checkout timeout passes, with `PoolExhausted`, and the
@@ -346,12 +441,15 @@ fn a_failed_commit_is_not_retried() {
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_at_commit();",
         )
         .unwrap();
-    let store = schema.open(|_| {});
+    let store = schema.open(|c| c.pool_size = 1);
+    let before = store.backend_pid().unwrap();
     let err = store
         .with_write_tx(|_, tx| tx.batch("INSERT INTO commit_fail VALUES (1)"))
         .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("40001"), "{err:?}");
     assert_eq!(store.write_counters(), (1, 1), "run once");
+    // A connection whose `COMMIT` failed is not used again.
+    assert_ne!(store.backend_pid().unwrap(), before);
 }
 
 /// The schema gate: a schema not migrated, an older one, and a newer one this build cannot run
@@ -409,7 +507,7 @@ fn a_wrong_password_is_never_shown() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("pw");
     let secret = fresh("wrong");
-    std::fs::write(&file, format!("{secret}\n")).unwrap();
+    write_secret(&file, &format!("{secret}\n"));
     let mut config = base;
     config.schema = fresh("pgpw");
     config.password = PasswordSource::File(file);
@@ -420,12 +518,21 @@ fn a_wrong_password_is_never_shown() {
 }
 
 /// The role script runs twice without error; the runtime login can use the lease store and
-/// can create, drop or alter nothing, nor make temporary tables. Needs a superuser.
+/// can create, drop or alter nothing, nor make temporary tables, nor update `run_spans`. A
+/// schema owned by another role is refused. Needs a superuser, and changes the passwords of
+/// the `attenuo_*` roles of the cluster: runs only with `ATTENUO_TEST_POSTGRES_THROWAWAY=1`.
 #[test]
 fn the_role_script_limits_the_runtime_role() {
     let Some(base) = base("the_role_script_limits_the_runtime_role") else {
         return;
     };
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!(
+            "the_role_script_limits_the_runtime_role: skipped, it changes cluster roles; set \
+             ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster made for the tests"
+        );
+        return;
+    }
     let schema = Schema::new(base.clone());
     let a = &schema.admin;
     let superuser = a.execute_batch(
@@ -447,7 +554,7 @@ fn the_role_script_limits_the_runtime_role() {
         a.execute_batch(&format!("ALTER ROLE {role} PASSWORD '{pw}'"))
             .unwrap();
         let file = dir.path().join(role);
-        std::fs::write(&file, &pw).unwrap();
+        write_secret(&file, &pw);
         let url = base.url.clone();
         let mut config = PostgresConfig::new(replace_user(&url, role));
         config.password = PasswordSource::File(file);
@@ -475,6 +582,27 @@ fn the_role_script_limits_the_runtime_role() {
     }
     let err = PostgresLeaseStore::migrate(&runtime).unwrap_err();
     assert!(sqlstate(&err).is_some(), "{err}");
+    // `run_spans` rows are never updated: the runtime role may not, and the trigger's
+    // function has its `search_path` fixed (ADR-0037 section 8).
+    let err = store
+        .execute_batch("UPDATE attenuo.run_spans SET seq = seq")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    a.execute_batch(
+        "DO $$ BEGIN IF NOT (SELECT proconfig = ARRAY['search_path=pg_catalog, attenuo'] \
+         FROM pg_proc WHERE proname = 'run_spans_no_update' \
+         AND pronamespace = 'attenuo'::regnamespace) THEN RAISE EXCEPTION 'search_path'; \
+         END IF; END $$",
+    )
+    .unwrap();
+    // A schema of that name owned by another role is refused, not taken over.
+    let taken = fresh("pgroles");
+    a.execute_batch(&format!("CREATE SCHEMA {taken}")).unwrap();
+    let err = a
+        .execute_batch(&attenuo_audit::postgres::roles_sql(&taken).unwrap())
+        .unwrap_err();
+    a.execute_batch(&format!("DROP SCHEMA {taken}")).unwrap();
+    assert!(err.to_string().contains("not attenuo_migrate"), "{err}");
 }
 
 /// `url` with its user replaced by `user` (a `postgres://` URL or a `key=value` string).
@@ -575,11 +703,16 @@ fn fake_server(
 
 /// Open a store on the fake server at `port` as `localhost`, trusting the CA in `ca_pem`.
 fn tls_open(port: u16, ca_pem: &str) -> AuditError {
+    tls_open_as(port, ca_pem, "localhost")
+}
+
+/// Open a store on the fake server at `port` as `host`, trusting the CA in `ca_pem`.
+fn tls_open_as(port: u16, ca_pem: &str, host: &str) -> AuditError {
     let dir = tempfile::tempdir().unwrap();
     let ca_file = dir.path().join("ca.pem");
     std::fs::write(&ca_file, ca_pem).unwrap();
     let mut config = PostgresConfig::new(format!(
-        "host=localhost hostaddr=127.0.0.1 port={port} user=u dbname=d"
+        "host={host} hostaddr=127.0.0.1 port={port} user=u dbname=d"
     ));
     config.tls = TlsSetting::VerifyFull {
         ca_file,
@@ -628,4 +761,46 @@ fn tls_with_a_wrong_host_is_refused() {
     let text = format!("{err} {err:?}");
     assert!(!text.contains(HANDSHAKE_OK), "{text}");
     assert!(text.contains("NotValidForName"), "{text}");
+}
+
+/// The name checked is the host the URL dials, whatever it is: a certificate for `db.test`
+/// passes when dialing `db.test`, and one for `localhost` does not.
+#[test]
+fn tls_checks_the_name_dialed() {
+    let (ca, chain, key) = server_cert("db.test");
+    let (port, server) = fake_server(chain, key);
+    let err = tls_open_as(port, &ca, "db.test");
+    assert_eq!(server.join().unwrap(), "verified");
+    assert!(format!("{err:?}").contains(HANDSHAKE_OK), "{err:?}");
+
+    let (ca, chain, key) = server_cert("localhost");
+    let (port, server) = fake_server(chain, key);
+    let err = tls_open_as(port, &ca, "db.test");
+    assert!(server.join().unwrap().starts_with("refused"));
+    assert!(format!("{err:?}").contains("NotValidForName"), "{err:?}");
+}
+
+/// A server that answers the `SSLRequest` with `N` (no TLS) is refused: the client sends
+/// nothing more, no startup message in the clear.
+#[test]
+fn a_server_without_tls_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut request = [0u8; 8];
+        sock.read_exact(&mut request).unwrap();
+        assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47], "an SSLRequest");
+        sock.write_all(b"N").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = sock.read_to_end(&mut rest);
+        rest
+    });
+    let (ca, _, _) = server_cert("localhost");
+    let err = tls_open(port, &ca);
+    let sent = server.join().unwrap();
+    assert!(sent.is_empty(), "the client went on in the clear: {sent:?}");
+    assert!(!format!("{err:?}").contains(HANDSHAKE_OK), "{err:?}");
 }

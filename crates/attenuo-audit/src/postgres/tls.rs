@@ -102,12 +102,16 @@ where
     type TlsConnect = RustlsConnect;
     type Error = io::Error;
 
+    /// `tokio-postgres` calls this for every connection, TLS or not, with an empty `domain`
+    /// when the URL gives no host name (a `hostaddr` alone). A name that does not parse is
+    /// kept as the error and returned by [`TlsConnect::connect`], which runs only when TLS is
+    /// negotiated: there is then no name to check the server's certificate against.
     fn make_tls_connect(&mut self, domain: &str) -> io::Result<RustlsConnect> {
-        let name = ServerName::try_from(domain.to_owned())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(RustlsConnect {
             config: self.config.clone(),
-            name,
+            name: ServerName::try_from(domain.to_owned()).map_err(|_| {
+                format!("`{domain}` is not a host name a server certificate can be checked against")
+            }),
         })
     }
 }
@@ -115,7 +119,8 @@ where
 /// The TLS connection to one host.
 pub(crate) struct RustlsConnect {
     config: Arc<rustls::ClientConfig>,
-    name: ServerName<'static>,
+    /// The name the certificate must carry, or why there is none.
+    name: Result<ServerName<'static>, String>,
 }
 
 impl<S> TlsConnect<S> for RustlsConnect
@@ -129,7 +134,10 @@ where
     fn connect(self, stream: S) -> Self::Future {
         let connector = tokio_rustls::TlsConnector::from(self.config);
         Box::pin(async move {
-            let tls = connector.connect(self.name, stream).await?;
+            let name = self
+                .name
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let tls = connector.connect(name, stream).await?;
             Ok(RustlsStream(Box::new(tls)))
         })
     }

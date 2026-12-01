@@ -284,7 +284,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                   chain_id TEXT   PRIMARY KEY,
                   spans    BIGINT NOT NULL CHECK (spans > 0)
               );
-              CREATE FUNCTION run_spans_no_update() RETURNS trigger LANGUAGE plpgsql AS $$
+              CREATE FUNCTION run_spans_no_update() RETURNS trigger LANGUAGE plpgsql
+                  SET search_path = pg_catalog, {schema} AS $$
               BEGIN
                   RAISE EXCEPTION 'run_spans rows are never updated (run_span_counts counts them)';
               END $$;
@@ -300,6 +301,7 @@ const _: () = assert!(
 
 /// The lease-store tables the runtime role works on, granted to `attenuo_runtime` by
 /// [`migrate`] when that role exists.
+/// `run_spans` is granted apart, without `UPDATE`.
 const RUNTIME_TABLES: &[&str] = &[
     "leases",
     "lease_bindings",
@@ -308,7 +310,6 @@ const RUNTIME_TABLES: &[&str] = &[
     "lease_resources",
     "lease_cnf",
     "run_labels",
-    "run_spans",
     "run_span_counts",
     "approvals",
     "budget_counters",
@@ -442,7 +443,8 @@ pub(crate) fn migrate(
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
             };
-            tx.batch(m.sql)?;
+            // `{schema}` in a step is the schema's name (checked: letters, digits, `_`).
+            tx.batch(&m.sql.replace("{schema}", schema))?;
             if m.version == 1 {
                 for name in ["value_key", "span_key", "user_key"] {
                     let value = key_hex()?;
@@ -496,9 +498,12 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
         return Ok(());
     }
     let tables = RUNTIME_TABLES.join(", ");
+    // `run_spans` rows are inserted and deleted, never updated (a trigger refuses it).
     tx.batch(&format!(
         "GRANT USAGE ON SCHEMA {schema} TO attenuo_runtime;
          GRANT SELECT, INSERT, UPDATE, DELETE ON {tables} TO attenuo_runtime;
+         GRANT SELECT, INSERT, DELETE ON run_spans TO attenuo_runtime;
+         REVOKE UPDATE ON run_spans FROM attenuo_runtime;
          GRANT SELECT ON budget_meta, schema_migrations TO attenuo_runtime;"
     ))
 }

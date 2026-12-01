@@ -23,6 +23,11 @@ impl ReplayStore for PostgresLeaseStore {
     /// same moment each count without the other's markers, so the table can hold a few more
     /// than `capacity` (at most one call's keys per connection of the pool); it never grows
     /// without bound, as every call that sees it full is refused.
+    ///
+    /// Because of that overshoot, a call that finds the table over capacity after its prune of
+    /// a batch deletes as many more expired markers as the table is over, so expired markers
+    /// never keep it full. When it is still over (live markers only), the call answers `Full`:
+    /// its own markers are taken out again and the prunes are kept.
     fn use_all_once(
         &self,
         keys: &[(&str, i64)],
@@ -56,12 +61,30 @@ impl ReplayStore for PostgresLeaseStore {
                  WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
                 &[&now, &batch],
             )?;
-            let stored: i64 = get(
-                &tx.query_one("SELECT count(*) FROM used_credentials", &[])?,
-                0,
-            )?;
+            let count = |tx: &mut super::Tx<'_>| -> Result<i64, AuditError> {
+                get(
+                    &tx.query_one("SELECT count(*) FROM used_credentials", &[])?,
+                    0,
+                )
+            };
+            let mut stored = count(tx)?;
             if stored > capacity {
-                return Ok(End::Rollback(ReplayOutcome::Full));
+                let over = stored - capacity;
+                stored -= i64::try_from(tx.execute(
+                    "DELETE FROM used_credentials WHERE key IN (SELECT key FROM used_credentials \
+                     WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+                    &[&now, &over],
+                )?)
+                .unwrap_or(i64::MAX);
+            }
+            if stored > capacity {
+                // Every marker this call wrote was new or replaced an expired one, so taking
+                // them out leaves the table as without the call, less what was pruned.
+                tx.execute(
+                    "DELETE FROM used_credentials WHERE key = ANY($1)",
+                    &[&digests],
+                )?;
+                return Ok(End::Commit(ReplayOutcome::Full));
             }
             Ok(End::Commit(ReplayOutcome::Recorded))
         })

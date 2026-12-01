@@ -288,27 +288,44 @@ fn logged_windows(
     Ok((out, refunded))
 }
 
-/// The refund, in the method's transaction: the counters the decision logged are locked
-/// (found by a first read, then read again under the locks), then as SQLite's refund.
-fn refund_in(tx: &mut Tx<'_>, decision_id: &str, at: &str) -> Result<u64, AuditError> {
-    let distinct = LimitKind::Distinct.as_str();
-    let (rows, _) = logged(tx, decision_id)?;
-    let (windows, _) = logged_windows(tx, decision_id)?;
+/// The locks a refund of a decision that logged `rows` and `windows` takes.
+fn refund_locks(decision_id: &str, rows: &[Logged], windows: &[LoggedWindow]) -> Vec<LockKey> {
     let mut locks = vec![decision_lock(decision_id)];
-    for l in &rows {
+    for l in rows {
         locks.push(counter_lock(&l.lease, l.cap, &l.kind, &l.arg, &l.value));
         if l.kind == DISTINCT_VALUE_KIND {
             locks.push(count_lock(&l.lease, l.cap, &l.arg));
         }
     }
-    for w in &windows {
+    for w in windows {
         locks.push(window_lock(&w.user, &w.kind, w.start, &w.tool, &w.measure));
     }
+    locks.sort();
+    locks.dedup();
+    locks
+}
+
+/// The refund, in the method's transaction: the counters the decision logged are locked
+/// (found by a first read, then read again under the locks), then as SQLite's refund. `None`
+/// (and a rollback) when the read under the locks names counters the first read did not (the
+/// charge was committing): the caller runs it again, and the first read then sees them all.
+fn refund_in(tx: &mut Tx<'_>, decision_id: &str, at: &str) -> Result<End<Option<u64>>, AuditError> {
+    let distinct = LimitKind::Distinct.as_str();
+    let (rows, _) = logged(tx, decision_id)?;
+    let (windows, _) = logged_windows(tx, decision_id)?;
+    let locks = refund_locks(decision_id, &rows, &windows);
     lock_all(tx, &locks)?;
-    // Read again under the locks: a concurrent refund or prune may have got there first. The
-    // charges of one decision are written once, under its lock, so the set cannot grow.
+    // Read again under the locks: a concurrent refund or prune may have got there first, or
+    // the charge's commit was pending at the first read. The charges of one decision are
+    // written once, under its lock, so after this read the set cannot grow.
     let (rows, refunded) = logged(tx, decision_id)?;
     let (windows, window_refunded) = logged_windows(tx, decision_id)?;
+    if refund_locks(decision_id, &rows, &windows)
+        .iter()
+        .any(|k| !locks.contains(k))
+    {
+        return Ok(End::Rollback(None));
+    }
     if rows.is_empty() && windows.is_empty() {
         return Err(AuditError::UnknownCharge(decision_id.to_owned()));
     }
@@ -440,7 +457,7 @@ fn refund_in(tx: &mut Tx<'_>, decision_id: &str, at: &str) -> Result<u64, AuditE
             &[&lease, &cap, &kind, &arg, &value, &total],
         )?;
     }
-    Ok(limits + freed)
+    Ok(End::Commit(Some(limits + freed)))
 }
 
 impl PostgresLeaseStore {
@@ -502,7 +519,14 @@ impl RunLimits for PostgresLeaseStore {
 
     fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
         let at = fmt_time(at)?;
-        self.write(|tx| refund_in(tx, decision_id, &at))
+        for _ in 0..2 {
+            if let Some(n) = self.write_with(|tx| refund_in(tx, decision_id, &at))? {
+                return Ok(n);
+            }
+        }
+        Err(AuditError::Storage(format!(
+            "the charges of decision `{decision_id}` kept changing while it was refunded"
+        )))
     }
 
     fn window_used(&self, windows: &[WindowCharge]) -> Result<Vec<u64>, AuditError> {

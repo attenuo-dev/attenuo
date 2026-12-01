@@ -191,6 +191,8 @@ jobs:
       # throwaway database comes from the environment, as libpq reads it.
       ATTENUO_TEST_POSTGRES_URL: postgres://attenuo@localhost:5432/attenuo_test
       PGPASSWORD: attenuo-ci
+      # The service is made for this job only, so the role script test may change its roles.
+      ATTENUO_TEST_POSTGRES_THROWAWAY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -201,6 +203,8 @@ jobs:
       - run: cargo test -p attenuo-audit --features postgres --locked --no-run
       - run: cargo test -p attenuo-audit --features postgres --test conformance --locked -- --nocapture
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
+      # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
+      - run: cargo test -p attenuo-audit --features postgres --lib --locked
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or

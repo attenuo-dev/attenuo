@@ -10,6 +10,18 @@
 //! by walking up, locked, and the walk is read again under the lock; if the root changed
 //! meanwhile (a parent registered above it), the new root is locked too.
 //!
+//! A register changes which row is a tree's root in two ways, and locks for both, so that two
+//! writes of one tree always meet on a lock:
+//!
+//! * **A new lease above existing ones.** Rows whose parent is the new id are roots until it
+//!   commits, and a write in their trees locks them. The register locks those rows too (with
+//!   the other roots, in id order), so it waits for such a write, and such a write waits for
+//!   it and then finds the new root above.
+//! * **A parent not known yet.** A register under an unknown parent has no root row to lock
+//!   in the parent's tree. Every register takes a transaction advisory lock on its own id and
+//!   on its parent's (after the subject lock, before any row lock), so a register of that
+//!   parent waits for it, and then finds its row among the rows it locks above.
+//!
 //! **The subject lock.** A revocation by user reads the leases of a subject. A lease whose
 //! issue is committing meanwhile is not in that read's snapshot, and nothing it would wait for
 //! covers it when it has no known ancestor (a run's root). So both take a transaction advisory
@@ -27,7 +39,7 @@ use attenuo_core::LeaseId;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
-use super::{fmt_time, get, limit, parse_time, PostgresLeaseStore, Tx};
+use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx};
 use crate::approval::LeaseCnf;
 use crate::budget::USAGE_KINDS;
 use crate::error::AuditError;
@@ -98,25 +110,45 @@ pub(super) fn lock_roots(
     tx: &mut Tx<'_>,
     starts: &[&LeaseId],
 ) -> Result<Vec<Vec<(LeaseId, LeaseRow)>>, AuditError> {
+    lock_roots_above(tx, starts, None)
+}
+
+/// [`lock_roots`], and with `new` an id the store does not know (a lease being registered),
+/// the rows whose parent is `new` too: roots until `new` is stored.
+fn lock_roots_above(
+    tx: &mut Tx<'_>,
+    starts: &[&LeaseId],
+    new: Option<&LeaseId>,
+) -> Result<Vec<Vec<(LeaseId, LeaseRow)>>, AuditError> {
     let mut locked: BTreeSet<String> = BTreeSet::new();
     for _ in 0..16 {
         let paths = starts
             .iter()
             .map(|s| path_up(tx, s))
             .collect::<Result<Vec<_>, _>>()?;
-        let roots: BTreeSet<String> = paths
+        let mut roots: BTreeSet<String> = paths
             .iter()
             .filter_map(|p| p.last().map(|(id, _)| id.0.clone()))
             .collect();
+        if let Some(new) = new {
+            if path_up(tx, new)?.is_empty() {
+                for r in tx.query("SELECT id FROM leases WHERE parent = $1", &[&new.0])? {
+                    roots.insert(get(&r, 0)?);
+                }
+            }
+        }
         if roots.is_subset(&locked) {
             return Ok(paths);
         }
-        let new: Vec<String> = roots.difference(&locked).cloned().collect();
-        tx.query(
+        let wanted: Vec<String> = roots.difference(&locked).cloned().collect();
+        // Only the rows the statement returned are locked: a row deleted meanwhile is not,
+        // and the paths are read again.
+        for r in tx.query(
             "SELECT id FROM leases WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-            &[&new],
-        )?;
-        locked.extend(new);
+            &[&wanted],
+        )? {
+            locked.insert(get(&r, 0)?);
+        }
     }
     Err(AuditError::Storage(
         "the lease tree kept changing while its root was locked".into(),
@@ -469,16 +501,20 @@ fn revoke_subtree(
     Ok(changed)
 }
 
-/// The paths of `lease` and of `parent`, under the roots' locks, and the prune guard for a
-/// registration of `lease` there.
+/// The locks of a registration of `lease` under `parent` (see the module docs): the advisory
+/// locks of both ids, then the roots' rows, the rows below `lease` included when it is new.
+/// Returns the path of `parent` read under them, after the prune guard.
 fn register_locks(
     tx: &mut Tx<'_>,
     lease: &LeaseId,
     parent: Option<&LeaseId>,
 ) -> Result<Vec<(LeaseId, LeaseRow)>, AuditError> {
+    let mut ids_locked = vec![("lease", vec![lease.0.as_str()])];
+    ids_locked.extend(parent.map(|p| ("lease", vec![p.0.as_str()])));
+    tx.lock_keys(ids_locked)?;
     let mut starts = vec![lease];
     starts.extend(parent);
-    let paths = lock_roots(tx, &starts)?;
+    let paths = lock_roots_above(tx, &starts, Some(lease))?;
     let parent_path = paths.get(1).cloned().unwrap_or_default();
     // The lease's run as it is (a lease registered again) and the run it joins.
     let mut guard: Vec<String> = ids(&paths[0]);
@@ -488,6 +524,69 @@ fn register_locks(
     guard.dedup();
     prune_guard(tx, &guard, Some(lease))?;
     Ok(parent_path)
+}
+
+/// The issue of `issued`, in the method's transaction. With `subject_lock`, the subject lock
+/// is taken whatever the parent; without, only when no ancestor is known. `None` (and a
+/// rollback) when it was not taken and the parent's tree is gone under the locks: the caller
+/// runs it again with the lock.
+fn issue_in(
+    tx: &mut Tx<'_>,
+    issued: &IssuedLease,
+    expires: &str,
+    subject_lock: bool,
+) -> Result<End<Option<()>>, AuditError> {
+    let lease = &issued.lease;
+    let parent = issued.parent.as_ref();
+    let parent_id = parent.map(|p| p.0.as_str());
+    // An issue with no known ancestor (a run's root) takes the subject lock before any row
+    // lock, as a revocation by user does; a child is covered by the root-row lock its
+    // ancestor check takes.
+    let has_ancestor = match parent {
+        Some(p) if !subject_lock => !path_up(tx, p)?.is_empty(),
+        _ => false,
+    };
+    if !has_ancestor {
+        tx.lock_keys([("subject", vec![issued.subject.as_str()])])?;
+    }
+    let path = register_locks(tx, lease, parent)?;
+    if has_ancestor && path.is_empty() {
+        return Ok(End::Rollback(None));
+    }
+    refuse_revoked_ancestor(parent, &path)?;
+    // A lease id is issued once: the same issue again is a no-op, anything else on a known
+    // id is refused. `ON CONFLICT DO NOTHING` waits for a concurrent insert of the same id,
+    // which is then compared like any known lease.
+    let inserted = tx.execute(
+        "INSERT INTO leases (id, parent, expires_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (id) DO NOTHING",
+        &[&lease.0, &parent_id, &expires],
+    )?;
+    if inserted == 0 {
+        let row = get_row(tx, lease)?;
+        let same = match row {
+            Some(row) => {
+                row.parent == issued.parent
+                    && row.expires_at == parse_time(expires)?
+                    && binding_of(tx, lease)?.as_deref() == Some(issued.binding.as_str())
+                    && resources_of(tx, lease)? == issued.resources
+                    && cnf_of(tx, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
+                    && user_of(tx, lease)?
+                        == Some((Some(issued.issuer.clone()), issued.subject.clone()))
+            }
+            None => false,
+        };
+        return if same {
+            Ok(End::Commit(Some(())))
+        } else {
+            Err(AuditError::BindingConflict(lease.0.clone()))
+        };
+    }
+    resources_in(tx, lease, &issued.resources)?;
+    cnf_in(tx, lease, issued.cnf.as_ref())?;
+    user_in(tx, lease, Some(&issued.issuer), &issued.subject)?;
+    bind_in(tx, lease, &issued.binding)?;
+    Ok(End::Commit(Some(())))
 }
 
 impl LeaseRegistry for PostgresLeaseStore {
@@ -515,57 +614,18 @@ impl LeaseRegistry for PostgresLeaseStore {
 
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
         crate::approval::check_cnf(issued.cnf.as_ref())?;
-        let lease = &issued.lease;
-        let parent = issued.parent.as_ref();
         let expires = fmt_time(issued.expires_at)?;
-        let parent_id = parent.map(|p| p.0.as_str());
-        self.write(|tx| {
-            // An issue with no known ancestor (a run's root) takes the subject lock before
-            // any row lock, as a revocation by user does; a child is covered by the root-row
-            // lock its ancestor check takes.
-            let has_ancestor = match parent {
-                Some(p) => !path_up(tx, p)?.is_empty(),
-                None => false,
-            };
-            if !has_ancestor {
-                tx.lock_keys([("subject", vec![issued.subject.as_str()])])?;
+        // Run again with the subject lock when the parent's tree went away (a prune) between
+        // the first read and the locks: the lease is then a run's root after all.
+        for subject_lock in [false, true] {
+            if let Some(()) = self.write_with(|tx| issue_in(tx, issued, &expires, subject_lock))? {
+                return Ok(());
             }
-            let path = register_locks(tx, lease, parent)?;
-            refuse_revoked_ancestor(parent, &path)?;
-            // A lease id is issued once: the same issue again is a no-op, anything else on a
-            // known id is refused. `ON CONFLICT DO NOTHING` waits for a concurrent insert of
-            // the same id, which is then compared like any known lease.
-            let inserted = tx.execute(
-                "INSERT INTO leases (id, parent, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (id) DO NOTHING",
-                &[&lease.0, &parent_id, &expires],
-            )?;
-            if inserted == 0 {
-                let row = get_row(tx, lease)?;
-                let same = match row {
-                    Some(row) => {
-                        row.parent == issued.parent
-                            && row.expires_at == parse_time(&expires)?
-                            && binding_of(tx, lease)?.as_deref() == Some(issued.binding.as_str())
-                            && resources_of(tx, lease)? == issued.resources
-                            && cnf_of(tx, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
-                            && user_of(tx, lease)?
-                                == Some((Some(issued.issuer.clone()), issued.subject.clone()))
-                    }
-                    None => false,
-                };
-                return if same {
-                    Ok(())
-                } else {
-                    Err(AuditError::BindingConflict(lease.0.clone()))
-                };
-            }
-            resources_in(tx, lease, &issued.resources)?;
-            cnf_in(tx, lease, issued.cnf.as_ref())?;
-            user_in(tx, lease, Some(&issued.issuer), &issued.subject)?;
-            bind_in(tx, lease, &issued.binding)?;
-            Ok(())
-        })
+        }
+        Err(AuditError::Storage(format!(
+            "the tree of lease `{}` kept changing while it was issued",
+            issued.lease.0
+        )))
     }
 
     fn revoke(
@@ -601,16 +661,25 @@ impl LeaseRegistry for PostgresLeaseStore {
             if revoked {
                 return Err(AuditError::LeaseRevoked(lease.0.clone()));
             }
-            tx.execute(
+            let renewed = tx.execute(
                 "UPDATE leases SET expires_at = $2 WHERE id = $1 AND revoked_at IS NULL",
                 &[&lease.0, &expires],
             )?;
+            if renewed == 0 {
+                // Revoked (or gone) after the read: never answered as renewed.
+                return Err(match get_row(tx, lease)? {
+                    Some(_) => AuditError::LeaseRevoked(lease.0.clone()),
+                    None => AuditError::UnknownLease(lease.0.clone()),
+                });
+            }
             Ok(())
         })
     }
 
     fn is_active(&self, lease: &LeaseId, now: OffsetDateTime) -> Result<bool, AuditError> {
-        self.read(|tx| Ok(get_row(tx, lease)?.is_some_and(|r| r.is_active(now))))
+        // A fenced read (plan section 2): from PR 7 a node that is no longer the leader
+        // answers no lease check.
+        self.fenced_snapshot(|tx| Ok(get_row(tx, lease)?.is_some_and(|r| r.is_active(now))))
     }
 
     fn bind(&self, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {

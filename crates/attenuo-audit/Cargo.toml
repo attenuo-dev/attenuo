@@ -25,6 +25,7 @@ postgres = [
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:rustls-pki-types",
+    "dep:socket2",
 ]
 
 [dependencies]
@@ -46,6 +47,7 @@ tokio = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true, features = ["std"] }
+socket2 = { workspace = true, optional = true }
 
 # `statfs(2)` without `unsafe`, to refuse a database on a network filesystem
 # (`sqlite::filesystem`). Already in the lock file through `tempfile`.

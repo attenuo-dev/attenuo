@@ -14,6 +14,12 @@
 //! makes it: a call still waiting when the deadline passes is abandoned and the connection is
 //! dropped (`DeadlineMissed`), so a hung network or server never holds a caller longer than
 //! the method's I/O budget. Statements are prepared once per connection and kept.
+//!
+//! **Called from async code.** A thread that runs a Tokio runtime cannot block on another
+//! (`block_on` panics there). On such a thread, which includes a `spawn_blocking` thread, each
+//! call is run on a short-lived helper thread instead, so the store never panics. It still
+//! blocks the calling thread for the call: the server must call the store from blocking
+//! threads (`spawn_blocking`), never directly from an async task (PR 11).
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
@@ -23,6 +29,22 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Row, Statement};
 
 use crate::error::{AuditError, DatabaseError};
+
+/// Run `fut` to completion on `rt`. On a thread inside a Tokio runtime, where `block_on` would
+/// panic, it runs on a helper thread (see the module docs).
+fn run<F>(rt: &tokio::runtime::Runtime, fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return rt.block_on(fut);
+    }
+    std::thread::scope(|s| match s.spawn(|| rt.block_on(fut)).join() {
+        Ok(out) => out,
+        Err(panic) => std::panic::resume_unwind(panic),
+    })
+}
 
 /// What a pool opens and checks connections with.
 pub(crate) trait Manage: Send + Sync {
@@ -83,6 +105,77 @@ pub(crate) fn db_error(
     e: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
 ) -> AuditError {
     AuditError::Database(DatabaseError::new("postgres", e))
+}
+
+/// An error the Postgres server reported: its severity, SQLSTATE code and message only. The
+/// `DETAIL`, `HINT`, `WHERE` and the other fields are dropped, since they can quote row values
+/// ("Failing row contains ..."), so they never reach a log line or a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerError {
+    severity: String,
+    code: String,
+    message: String,
+}
+
+impl ServerError {
+    /// The SQLSTATE code, such as `40001`.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The severity, such as `ERROR` or `FATAL`.
+    pub fn severity(&self) -> &str {
+        &self.severity
+    }
+
+    /// The primary message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+#[cfg(test)]
+impl ServerError {
+    pub(crate) fn for_tests(severity: &str, code: &str, message: &str) -> Self {
+        Self {
+            severity: severity.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.severity, self.code, self.message)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+/// A `tokio-postgres` error as a store error: a server's error as a [`ServerError`], anything
+/// else as it is.
+pub(crate) fn pg_error(e: tokio_postgres::Error) -> AuditError {
+    match e.as_db_error() {
+        Some(db) => db_error(ServerError {
+            severity: db.severity().to_owned(),
+            code: db.code().code().to_owned(),
+            message: db.message().to_owned(),
+        }),
+        None => db_error(e),
+    }
+}
+
+/// Whether `e` leaves the connection unusable: anything but a server error (I/O, a closed
+/// socket, a protocol error), and a server error that ends the session (`FATAL`, `PANIC`).
+pub(crate) fn breaks(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::Severity;
+    e.as_db_error().is_none_or(|db| {
+        matches!(
+            db.parsed_severity(),
+            Some(Severity::Fatal | Severity::Panic)
+        )
+    })
 }
 
 struct State<C> {
@@ -152,19 +245,14 @@ impl<M: Manage> Pool<M> {
             if state.open < self.size {
                 state.open += 1;
                 drop(state);
-                return match self.manager.connect() {
-                    Ok(conn) => Ok(Pooled {
-                        pool: self,
-                        conn: Some(conn),
-                    }),
-                    Err(e) => {
-                        let mut state = self.state.lock()?;
-                        state.open -= 1;
-                        drop(state);
-                        self.freed.notify_one();
-                        Err(e)
-                    }
-                };
+                // The slot is given back if `connect` fails or panics.
+                let slot = Slot { pool: self };
+                let conn = self.manager.connect()?;
+                std::mem::forget(slot);
+                return Ok(Pooled {
+                    pool: self,
+                    conn: Some(conn),
+                });
             }
             let now = Instant::now();
             if now >= deadline {
@@ -190,6 +278,25 @@ impl<M: Manage> Pool<M> {
             drop(conn);
         }
         self.freed.notify_one();
+    }
+}
+
+/// A slot of the pool taken for a connection being opened: freed when dropped, which happens
+/// only when the open failed or panicked.
+struct Slot<'a, M: Manage> {
+    pool: &'a Pool<M>,
+}
+
+impl<M: Manage> Drop for Slot<'_, M> {
+    fn drop(&mut self) {
+        // A poisoned lock still holds the count: free the slot all the same.
+        let mut state = match self.pool.state.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        state.open -= 1;
+        drop(state);
+        self.pool.freed.notify_one();
     }
 }
 
@@ -227,8 +334,12 @@ impl<M: Manage> Drop for Pooled<'_, M> {
 
 /// One Postgres connection with its private runtime (see the module docs).
 pub(crate) struct PgConn {
-    rt: tokio::runtime::Runtime,
-    client: tokio_postgres::Client,
+    /// `None` only while dropped.
+    rt: Option<tokio::runtime::Runtime>,
+    /// `None` only while dropped.
+    client: Option<tokio_postgres::Client>,
+    /// The task that drives the socket.
+    task: Option<tokio::task::JoinHandle<()>>,
     statements: HashMap<&'static str, Statement>,
     born: Instant,
     /// An I/O error, a missed deadline or a transaction left open: never used again.
@@ -246,23 +357,28 @@ impl std::fmt::Debug for PgConn {
     }
 }
 
+/// What [`PgConn::open`] connects with: a future that opens the connection and answers its
+/// client and the task that drives its socket.
+pub(crate) type Opened<C> = Result<(tokio_postgres::Client, C), AuditError>;
+
 impl PgConn {
-    /// Wrap a connected client whose connection task runs on `rt`.
-    pub(crate) fn new(rt: tokio::runtime::Runtime, client: tokio_postgres::Client) -> Self {
-        Self {
-            rt,
-            client,
-            statements: HashMap::new(),
-            born: Instant::now(),
-            broken: false,
-            server_version: 0,
-        }
+    fn client(&self) -> &tokio_postgres::Client {
+        self.client.as_ref().expect("a client until dropped")
+    }
+
+    /// The runtime, the client and the broken flag, borrowed apart.
+    fn parts(&mut self) -> (&tokio::runtime::Runtime, &tokio_postgres::Client, &mut bool) {
+        (
+            self.rt.as_ref().expect("a runtime until dropped"),
+            self.client.as_ref().expect("a client until dropped"),
+            &mut self.broken,
+        )
     }
 
     /// Whether the connection may be used again: not broken, not closed, younger than
     /// `lifetime`.
     pub(crate) fn usable(&self, lifetime: Duration) -> bool {
-        !self.broken && !self.client.is_closed() && self.born.elapsed() < lifetime
+        !self.broken && !self.client().is_closed() && self.born.elapsed() < lifetime
     }
 
     /// Mark the connection as not to be used again.
@@ -270,24 +386,24 @@ impl PgConn {
         self.broken = true;
     }
 
-    /// Run `fut` (a call on this connection's client) until `deadline`.
-    fn wait<T>(
+    /// Run `fut` (a call on this connection's client) on `rt` until `deadline`.
+    fn wait<T: Send>(
         rt: &tokio::runtime::Runtime,
         broken: &mut bool,
         deadline: Deadline,
-        fut: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>,
+        fut: impl std::future::Future<Output = Result<T, tokio_postgres::Error>> + Send,
     ) -> Result<T, AuditError> {
         let left = deadline.at.saturating_duration_since(Instant::now());
-        match rt.block_on(async { tokio::time::timeout(left, fut).await }) {
+        match run(rt, async { tokio::time::timeout(left, fut).await }) {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => {
-                // A database error leaves the connection usable (in a failed transaction the
-                // caller rolls back); anything else (I/O, a closed socket, a protocol error)
-                // does not.
-                if e.as_db_error().is_none() {
+                // A server's error leaves the connection usable (in a failed transaction the
+                // caller rolls back), unless it ends the session; anything else (I/O, a closed
+                // socket, a protocol error) does not.
+                if breaks(&e) {
                     *broken = true;
                 }
-                Err(db_error(e))
+                Err(pg_error(e))
             }
             Err(_) => {
                 *broken = true;
@@ -307,24 +423,16 @@ impl PgConn {
         if let Some(s) = self.statements.get(sql) {
             return Ok(s.clone());
         }
-        let stmt = Self::wait(
-            &self.rt,
-            &mut self.broken,
-            deadline,
-            self.client.prepare(sql),
-        )?;
+        let (rt, client, broken) = self.parts();
+        let stmt = Self::wait(rt, broken, deadline, client.prepare(sql))?;
         self.statements.insert(sql, stmt.clone());
         Ok(stmt)
     }
 
     /// Run `sql` (one or more statements, no parameters) with the simple protocol.
     pub(crate) fn batch(&mut self, sql: &str, deadline: Deadline) -> Result<(), AuditError> {
-        Self::wait(
-            &self.rt,
-            &mut self.broken,
-            deadline,
-            self.client.batch_execute(sql),
-        )
+        let (rt, client, broken) = self.parts();
+        Self::wait(rt, broken, deadline, client.batch_execute(sql))
     }
 
     /// The rows of `sql`.
@@ -335,12 +443,8 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<Vec<Row>, AuditError> {
         let stmt = self.statement(sql, deadline)?;
-        Self::wait(
-            &self.rt,
-            &mut self.broken,
-            deadline,
-            self.client.query(&stmt, params),
-        )
+        let (rt, client, broken) = self.parts();
+        Self::wait(rt, broken, deadline, client.query(&stmt, params))
     }
 
     /// How many rows `sql` changed.
@@ -351,40 +455,67 @@ impl PgConn {
         deadline: Deadline,
     ) -> Result<u64, AuditError> {
         let stmt = self.statement(sql, deadline)?;
-        Self::wait(
-            &self.rt,
-            &mut self.broken,
-            deadline,
-            self.client.execute(&stmt, params),
-        )
+        let (rt, client, broken) = self.parts();
+        Self::wait(rt, broken, deadline, client.execute(&stmt, params))
     }
 
-    /// Open the connection: `connect` runs on the new connection's runtime and returns the
-    /// client and the connection task, which is spawned there.
-    pub(crate) fn open<F, C>(
-        connect: F,
-        budget: Duration,
-    ) -> Result<(tokio::runtime::Runtime, tokio_postgres::Client), AuditError>
+    /// Open a connection on a new runtime of its own: `connect` runs there, within `budget`,
+    /// and answers the client and the task that drives the socket, which is spawned there. On
+    /// a failure the runtime is shut down without waiting, so a host name lookup still running
+    /// on its blocking pool does not hold the caller past `budget`.
+    pub(crate) fn open<F, C>(connect: F, budget: Duration) -> Result<PgConn, AuditError>
     where
-        F: std::future::Future<Output = Result<(tokio_postgres::Client, C), tokio_postgres::Error>>,
+        F: std::future::Future<Output = Opened<C>> + Send,
         C: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(db_error)?;
-        let out = rt.block_on(async { tokio::time::timeout(budget, connect).await });
+        let out = run(&rt, async { tokio::time::timeout(budget, connect).await });
         let (client, connection) = match out {
             Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(db_error(e)),
-            Err(_) => return Err(db_error(DeadlineMissed { budget })),
+            Ok(Err(e)) => {
+                rt.shutdown_background();
+                return Err(e);
+            }
+            Err(_) => {
+                rt.shutdown_background();
+                return Err(db_error(DeadlineMissed { budget }));
+            }
         };
-        rt.spawn(async move {
+        let task = rt.spawn(async move {
             // The connection task ends when the client is dropped or the socket fails; the
             // client's next call then reports the failure.
             let _ = connection.await;
         });
-        Ok((rt, client))
+        Ok(PgConn {
+            rt: Some(rt),
+            client: Some(client),
+            task: Some(task),
+            statements: HashMap::new(),
+            born: Instant::now(),
+            broken: false,
+            server_version: 0,
+        })
+    }
+}
+
+impl Drop for PgConn {
+    /// Close the connection: the client goes first, so the socket task sends `Terminate` and
+    /// ends (given at most 100 ms), then the runtime is shut down without waiting for anything
+    /// left on it.
+    fn drop(&mut self) {
+        drop(self.client.take());
+        let (Some(rt), task) = (self.rt.take(), self.task.take()) else {
+            return;
+        };
+        if let Some(task) = task {
+            let _ = run(&rt, async {
+                tokio::time::timeout(Duration::from_millis(100), task).await
+            });
+        }
+        rt.shutdown_background();
     }
 }
 
@@ -417,6 +548,7 @@ mod tests {
     struct Numbers {
         opened: AtomicUsize,
         fail: std::sync::atomic::AtomicBool,
+        panic: std::sync::atomic::AtomicBool,
     }
 
     impl Manage for Arc<Numbers> {
@@ -426,6 +558,7 @@ mod tests {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(AuditError::Storage("refused".into()));
             }
+            assert!(!self.panic.load(Ordering::SeqCst), "connect panicked");
             Ok((self.opened.fetch_add(1, Ordering::SeqCst), true))
         }
 
@@ -492,5 +625,18 @@ mod tests {
         assert!(matches!(pool.get(), Err(AuditError::Storage(_))));
         m.fail.store(false, Ordering::SeqCst);
         assert_eq!(pool.get().unwrap().0, 2, "the slot was freed");
+    }
+
+    /// A `connect` that panics gives its slot back: a pool of one still opens a connection
+    /// afterwards instead of waiting for a slot that never frees.
+    #[test]
+    fn a_panic_in_connect_frees_its_slot() {
+        let m = Arc::new(Numbers::default());
+        let pool = Pool::new(m.clone(), 1, Duration::from_millis(10));
+        m.panic.store(true, Ordering::SeqCst);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.get().map(|_| ())));
+        assert!(out.is_err(), "connect panicked");
+        m.panic.store(false, Ordering::SeqCst);
+        assert_eq!(pool.get().unwrap().0, 0, "the slot was freed");
     }
 }
