@@ -220,6 +220,33 @@ pub enum AuditError {
         /// The seq of the head found instead.
         found: u64,
     },
+    /// A write of the Postgres store was refused by the leader fence (ADR-0037 section 2,
+    /// rule 3): this node does not lead at `epoch`, so it may write nothing. Either the
+    /// database's epoch is no longer `epoch` (another node took over: this node was deposed,
+    /// whether it had noticed or not), or the node holds no epoch at all (it is a standby, or
+    /// it stopped itself because its lease could not be renewed in time). Nothing was written
+    /// and the transaction was rolled back, so the caller may undo what it charged.
+    #[error(
+        "refused: this node is not the leader{} (a write is fenced by the database's leader \
+         epoch); nothing was written",
+        epoch.map_or_else(String::new, |e| format!(" at epoch {e}"))
+    )]
+    LeaderFenced {
+        /// The epoch this handle wrote with, or `None` when it held none.
+        epoch: Option<u64>,
+    },
+    /// A fenced read of the Postgres store (the lease checks, approval-token signing, the
+    /// admin and export reads: ADR-0037 section 2, rule 4) was refused: in the snapshot it
+    /// read, the database's epoch was not `epoch`, or the node holds no epoch. A node that is
+    /// not the leader must not answer it, even when it has not noticed yet.
+    #[error(
+        "refused: this node is not the leader{}; the read is answered only by the leader",
+        epoch.map_or_else(String::new, |e| format!(" at epoch {e}"))
+    )]
+    NotLeader {
+        /// The epoch this handle read with, or `None` when it held none.
+        epoch: Option<u64>,
+    },
 }
 
 impl AuditError {

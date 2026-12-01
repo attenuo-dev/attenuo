@@ -123,7 +123,7 @@ fn with_password(url: String, dir: &std::path::Path) -> PostgresConfig {
 }
 
 fn open_err(config: &PostgresConfig) -> AuditError {
-    match PostgresLeaseStore::open(config) {
+    match PostgresLeaseStore::open(config, &attenuo_audit::Fence::new()) {
         Err(e) => e,
         Ok(_) => panic!("a fake server cannot open a store"),
     }

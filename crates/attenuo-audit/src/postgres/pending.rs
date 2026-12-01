@@ -342,7 +342,7 @@ impl PendingRecords for PostgresAudit {
     }
 
     fn pending_records(&self) -> Result<u64, AuditError> {
-        self.inner.store.read(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             seq_of(get(
                 &tx.query_one("SELECT count(*) FROM audit_pending", &[])?,
                 0,

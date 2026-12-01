@@ -4,8 +4,9 @@
 //! [`PostgresLeaseStore`] implements every lease-store trait ([`LeaseStore`](crate::LeaseStore),
 //! [`ReplayStore`](crate::ReplayStore), [`LeaseTree`](crate::LeaseTree) and
 //! [`NoticeOutbox`](crate::NoticeOutbox)) on one Postgres schema, with the locks of the plan's
-//! section 2. The audit log, pending records and the node marker come with PR 6, the leader
-//! fence with PR 7.
+//! section 2. The audit log, pending records and the node marker came with PR 6, the leader
+//! fence with PR 7 (`cluster.rs`): every store is opened with the [`Fence`] of the node's
+//! [`LeaderLease`], and every write and fenced read checks the database's epoch against it.
 //!
 //! **Client.** `tokio-postgres` on a private current-thread runtime per connection, in a
 //! bounded pool (`pool.rs`), so the store traits stay synchronous and every call carries a
@@ -42,6 +43,7 @@
 
 mod approvals;
 mod budgets;
+mod cluster;
 mod export_cursor;
 mod leases;
 mod liveness;
@@ -71,6 +73,9 @@ use crate::budget::ValueKey;
 use crate::error::AuditError;
 use crate::spans::SpanKey;
 use crate::window::UserKey;
+#[cfg(any(test, feature = "testing"))]
+pub use cluster::lead_for_tests;
+pub use cluster::{Fence, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
@@ -111,9 +116,6 @@ pub fn roles_sql(schema: &str) -> Result<String, AuditError> {
 
 /// How many times a method is run again after a deadlock or a serialization failure.
 pub const MAX_RETRIES: u32 = 3;
-
-/// The epoch every write is fenced with until the leader fence exists (PR 7).
-pub(crate) const FIXED_EPOCH: i64 = 1;
 
 /// Where the password of each new connection comes from. Never the URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,6 +535,9 @@ pub(crate) struct Tx<'c> {
     schema: &'c str,
     /// A transaction is open on `conn`.
     open: bool,
+    /// The leader epoch the transaction's fence checked, once it did
+    /// ([`PostgresLeaseStore::fence`]): the epoch its audit rows are written with.
+    pub(crate) epoch: Option<i64>,
 }
 
 impl Tx<'_> {
@@ -678,6 +683,8 @@ pub struct PostgresLeaseStore {
     session_cursor: Mutex<i64>,
     /// Where the next `prune_run_state` pass starts: the table and the position in it.
     run_state_cursor: Mutex<(u8, i64)>,
+    /// The node's leader fence: the epoch every write and fenced read is checked with.
+    fence: Fence,
     /// Tests: how many write transactions passed the fence, and how many attempts ran.
     #[cfg(any(test, feature = "testing"))]
     counters: TestCounters,
@@ -721,7 +728,10 @@ impl PostgresLeaseStore {
     }
 
     /// Open the store on a schema [`migrate`](Self::migrate) brought to
-    /// [`POSTGRES_SCHEMA_VERSION`] (or to a later version that is still compatible with it).
+    /// [`POSTGRES_SCHEMA_VERSION`] (or to a later version that is still compatible with it),
+    /// fenced by `fence`, the [`Fence`] of this node's [`LeaderLease`]: every write and every
+    /// fenced read is refused ([`AuditError::LeaderFenced`], [`AuditError::NotLeader`]) unless
+    /// the node leads at the database's epoch.
     ///
     /// # Errors
     ///
@@ -731,17 +741,29 @@ impl PostgresLeaseStore {
     /// the transaction timeouts do not take effect; [`AuditError::SchemaTooNew`]
     /// for a schema this build cannot run on; [`AuditError::Database`] when the database
     /// cannot be reached.
-    pub fn open(config: &PostgresConfig) -> Result<Self, AuditError> {
-        Self::open_with(config, true)
+    pub fn open(config: &PostgresConfig, fence: &Fence) -> Result<Self, AuditError> {
+        Self::open_with(config, fence, true)
     }
 
     /// Open a store for a prune's deletes only: the budget keys are not read (the prune role
     /// has no grant on `budget_meta`), and the store gets random ones, never used.
-    pub(crate) fn open_for_prune(config: &PostgresConfig) -> Result<Self, AuditError> {
-        Self::open_with(config, false)
+    pub(crate) fn open_for_prune(
+        config: &PostgresConfig,
+        fence: &Fence,
+    ) -> Result<Self, AuditError> {
+        Self::open_with(config, fence, false)
     }
 
-    fn open_with(config: &PostgresConfig, budget_keys: bool) -> Result<Self, AuditError> {
+    /// The node's fence this store was opened with.
+    pub fn leader_fence(&self) -> &Fence {
+        &self.fence
+    }
+
+    fn open_with(
+        config: &PostgresConfig,
+        fence: &Fence,
+        budget_keys: bool,
+    ) -> Result<Self, AuditError> {
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
         let keys = {
@@ -768,12 +790,13 @@ impl PostgresLeaseStore {
             }
             keys
         };
-        Self::assemble(config, pool, &keys)
+        Self::assemble(config, pool, fence, &keys)
     }
 
     fn assemble(
         config: &PostgresConfig,
         pool: Pool<Connector>,
+        fence: &Fence,
         keys: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self, AuditError> {
         let key = |name: &str| -> Result<Vec<u8>, AuditError> {
@@ -790,6 +813,7 @@ impl PostgresLeaseStore {
             pool,
             session_cursor: Mutex::new(0),
             run_state_cursor: Mutex::new((0, 0)),
+            fence: fence.clone(),
             #[cfg(any(test, feature = "testing"))]
             counters: TestCounters::default(),
         };
@@ -828,6 +852,7 @@ impl PostgresLeaseStore {
             deadline,
             schema: &self.schema,
             open: false,
+            epoch: None,
         };
         tx.open = true;
         if let Err(e) = tx.batch(&sql) {
@@ -846,15 +871,45 @@ impl PostgresLeaseStore {
         out
     }
 
-    /// The fence: the first statement of every write transaction (ADR-0037 section 2, rule
-    /// 3), and of the fenced reads (`write` false) of plan section 2:
-    /// [`check_all`](crate::LeaseRegistry::check_all),
-    /// [`is_active`](crate::LeaseRegistry::is_active) and
-    /// [`approval`](crate::ApprovalStore::approval). Until the leader fence exists (PR 7) every write runs at [`FIXED_EPOCH`] and
-    /// the fence checks nothing in the database; it is called here so that PR 7 changes one
-    /// function.
-    fn fence(&self, _tx: &mut Tx<'_>, write: bool) -> Result<(), AuditError> {
-        let _ = FIXED_EPOCH;
+    /// The fence (ADR-0037 section 2): the first statement of every write transaction
+    /// (`write`, rule 3), and the first of every fenced read (rule 4), in the read's snapshot.
+    /// The node must hold an epoch and be before its self-fence ([`Fence`]), else the call is
+    /// refused here; then the database's epoch must be that one. A write locks the epoch row
+    /// `FOR SHARE` until its transaction ends, so a takeover waits for it, and a takeover that
+    /// committed first makes the statement find no row. Answers the epoch, also kept in `tx`
+    /// for the audit rows the transaction writes.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::LeaderFenced`] (a write) or [`AuditError::NotLeader`] (a read) when the
+    /// node does not lead at the database's epoch; the fence then holds no epoch from now
+    /// on.
+    fn fence(&self, tx: &mut Tx<'_>, write: bool) -> Result<i64, AuditError> {
+        let refused = |held: Option<i64>| {
+            let epoch = held.and_then(|e| u64::try_from(e).ok());
+            if write {
+                AuditError::LeaderFenced { epoch }
+            } else {
+                AuditError::NotLeader { epoch }
+            }
+        };
+        let epoch = self.fence.acting().map_err(refused)?;
+        let found = if write {
+            tx.query_opt(
+                "SELECT 1 FROM cluster_epoch WHERE id = 1 AND epoch = $1 FOR SHARE",
+                &[&epoch],
+            )?
+        } else {
+            tx.query_opt(
+                "SELECT 1 FROM cluster_epoch WHERE id = 1 AND epoch = $1",
+                &[&epoch],
+            )?
+        };
+        if found.is_none() {
+            self.fence.deposed(epoch);
+            return Err(refused(Some(epoch)));
+        }
+        tx.epoch = Some(epoch);
         #[cfg(any(test, feature = "testing"))]
         if write {
             self.counters
@@ -865,9 +920,7 @@ impl PostgresLeaseStore {
                 .fenced_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        #[cfg(not(any(test, feature = "testing")))]
-        let _ = write;
-        Ok(())
+        Ok(epoch)
     }
 
     /// Run `f` in one `READ COMMITTED` write transaction: the fence first, then `f`, then
@@ -887,7 +940,7 @@ impl PostgresLeaseStore {
             let mut conn = self.pool.get()?;
             let deadline = Deadline::after(self.io_timeout());
             let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
-            let out = self.fence(&mut tx, true).and_then(|()| f(&mut tx));
+            let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
             match out {
                 Ok(End::Commit(r)) => {
                     // A failed COMMIT is not retried: it may have committed.
@@ -948,7 +1001,9 @@ impl PostgresLeaseStore {
     }
 
     /// [`snapshot`](Self::snapshot) behind the fence: a read whose answer a node that is no
-    /// longer the leader must not give (the lease check of ADR-0037 section 11).
+    /// longer the leader must not give (the lease checks of ADR-0037 section 11, approval-token
+    /// signing, the admin and export reads). The epoch is compared in the read's own snapshot,
+    /// so the answer is one the database gave while this node led.
     pub(crate) fn fenced_snapshot<R>(
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
@@ -1106,6 +1161,7 @@ impl PostgresLeaseStore {
             deadline,
             schema: &self.schema,
             open: false,
+            epoch: None,
         };
         f(&mut tx)
     }
@@ -1355,7 +1411,7 @@ mod tests {
             let config = PostgresConfig::new(url.clone());
             let debug = format!("{config:?}");
             assert!(!debug.contains(&secret), "{debug}");
-            let err = match PostgresLeaseStore::open(&config) {
+            let err = match PostgresLeaseStore::open(&config, &Fence::new()) {
                 Err(e) => e,
                 Ok(_) => panic!("a URL with a password must be refused"),
             };
@@ -1365,9 +1421,10 @@ mod tests {
             let err = PostgresLeaseStore::migrate(&config).unwrap_err();
             assert!(!format!("{err} {err:?}").contains(&secret));
         }
-        let refusal = PostgresLeaseStore::open(&PostgresConfig::new(format!(
-            "postgres://u:{secret}@127.0.0.1/db"
-        )))
+        let refusal = PostgresLeaseStore::open(
+            &PostgresConfig::new(format!("postgres://u:{secret}@127.0.0.1/db")),
+            &Fence::new(),
+        )
         .unwrap_err()
         .to_string();
         assert!(

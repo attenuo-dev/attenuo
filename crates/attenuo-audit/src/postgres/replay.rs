@@ -91,7 +91,7 @@ impl ReplayStore for PostgresLeaseStore {
     }
 
     fn replay_markers(&self) -> Result<usize, AuditError> {
-        let n: i64 = self.read(|tx| {
+        let n: i64 = self.fenced_snapshot(|tx| {
             get(
                 &tx.query_one("SELECT count(*) FROM used_credentials", &[])?,
                 0,
@@ -102,7 +102,7 @@ impl ReplayStore for PostgresLeaseStore {
 
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {
         let key = digest(key);
-        self.read(|tx| {
+        self.fenced_snapshot(|tx| {
             get(
                 &tx.query_one(
                     "SELECT EXISTS (SELECT 1 FROM used_credentials WHERE key = $1 \

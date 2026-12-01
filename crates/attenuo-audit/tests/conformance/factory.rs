@@ -433,6 +433,9 @@ mod pg {
         config: PostgresConfig,
         opts: Options,
         admin: PostgresLeaseStore,
+        /// The schema's leader fence: its lease is taken when the schema is made, and every
+        /// handle on it is opened with it, as the stores of one leading node would be.
+        fence: attenuo_audit::Fence,
     }
 
     impl Drop for Schema {
@@ -464,19 +467,23 @@ mod pg {
             let mut config = self.base.clone();
             config.schema = format!("conformance_{}", uuid::Uuid::new_v4().simple());
             PostgresLeaseStore::migrate(&config)?;
-            let admin = PostgresLeaseStore::open(&config)?;
+            let fence = attenuo_audit::postgres::lead_for_tests(&config)?;
+            let admin = PostgresLeaseStore::open(&config, &fence)?;
             Ok(Arc::new(Schema {
                 config,
                 opts,
                 admin,
+                fence,
             }))
         }
 
         fn handle(schema: Arc<Schema>) -> Db {
             let leases = Arc::new(
-                PostgresLeaseStore::open(&schema.config).expect("open the Postgres store"),
+                PostgresLeaseStore::open(&schema.config, &schema.fence)
+                    .expect("open the Postgres store"),
             );
-            let mut log = PostgresAudit::open(&schema.config).expect("open the Postgres audit log");
+            let mut log = PostgresAudit::open(&schema.config, &schema.fence)
+                .expect("open the Postgres audit log");
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);
             }

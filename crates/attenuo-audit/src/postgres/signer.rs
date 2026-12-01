@@ -66,6 +66,9 @@ enum PassError {
     Refused { seq: u64, fault: &'static str },
     /// The row at `seq` is not the one this handle committed there: the signer is latched.
     Latched { seq: u64 },
+    /// The leader fence refused the pass (this node does not lead): a write
+    /// ([`AuditError::LeaderFenced`]) or a read ([`AuditError::NotLeader`]), at the epoch it held.
+    Fenced { write: bool, epoch: Option<u64> },
 }
 
 impl std::fmt::Display for PassError {
@@ -75,6 +78,7 @@ impl std::fmt::Display for PassError {
             Self::Store(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
+            Self::Fenced { .. } => write!(f, "{}", self.to_audit()),
         }
     }
 }
@@ -89,6 +93,11 @@ impl PassError {
                 seq,
                 fault: fault::class(&detail),
             },
+            AuditError::LeaderFenced { epoch } => Self::Fenced { write: true, epoch },
+            AuditError::NotLeader { epoch } => Self::Fenced {
+                write: false,
+                epoch,
+            },
             other => Self::Store(other.to_string()),
         }
     }
@@ -97,6 +106,11 @@ impl PassError {
         match self {
             Self::Signer(s) => AuditError::Signer(s.clone()),
             Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
+            Self::Fenced { write: true, epoch } => AuditError::LeaderFenced { epoch: *epoch },
+            Self::Fenced {
+                write: false,
+                epoch,
+            } => AuditError::NotLeader { epoch: *epoch },
             other => AuditError::Storage(format!("checkpoint not stored: {other}")),
         }
     }
@@ -121,6 +135,14 @@ struct Flags {
     trusted: u64,
     start_failed: bool,
     last_refused: Option<u64>,
+}
+
+/// What a handle handed over to the signer: read in one piece before a snapshot starts.
+pub(super) struct HandedOff {
+    latched: Option<u64>,
+    head: Option<(u64, String)>,
+    boundary: Option<(u64, String)>,
+    trusted: u64,
 }
 
 /// The signer's shared state, in the handle's `Inner`.
@@ -590,10 +612,14 @@ impl Inner {
         deadline: Option<Instant>,
     ) -> Result<u64, (Option<u64>, PassError)> {
         let state = &self.signer;
-        // 1. What is owed, in one snapshot, after the rows this handle handed over.
-        let owed = self.store.snapshot(|tx| {
+        // 1. What is owed, in one snapshot, after the rows this handle handed over; behind
+        // the fence, so a node that does not lead signs nothing and says so. The fence's
+        // statement starts the snapshot, so what was handed over is read before it: a head
+        // committed after the snapshot began would not be in it, and would latch the signer.
+        let handed = self.handed_off();
+        let owed = self.store.fenced_snapshot(|tx| {
             let mut ctx = PgChainTx::new(tx, false, &self.trust);
-            match self.check_handed_off(&mut ctx) {
+            match self.check_handed_off_from(&mut ctx, handed) {
                 Err(AuditError::SignerLatched { seq }) => {
                     return Ok(Err((None, PassError::Latched { seq })))
                 }
@@ -692,22 +718,44 @@ impl Inner {
     /// The rows this handle handed over (the head and the newest boundary its commits
     /// wrote, above the trusted floor) still hold what it wrote, in `ctx`'s transaction. A row
     /// that is gone passes only under the newest prune anchor, verified under a key this handle
-    /// signed with.
+    /// signed with. What was handed over is read before the transaction's first statement
+    /// when `ctx` is a snapshot, so that every row named is in it: use
+    /// [`handed_off`](Self::handed_off) and [`check_handed_off_from`](Self::check_handed_off_from)
+    /// when the snapshot starts before this is called.
     ///
     /// # Errors
     ///
     /// [`AuditError::SignerLatched`] when the signer is latched, or latches now; a store
     /// fault.
     pub(super) fn check_handed_off(&self, ctx: &mut PgChainTx<'_, '_>) -> Result<(), AuditError> {
-        if let Some(seq) = self.signer.latched() {
+        let handed = self.handed_off();
+        self.check_handed_off_from(ctx, handed)
+    }
+
+    /// What this handle handed over, as [`check_handed_off`](Self::check_handed_off) checks it.
+    pub(super) fn handed_off(&self) -> HandedOff {
+        let f = self.signer.flags();
+        HandedOff {
+            latched: f.latched,
+            head: f.head.clone(),
+            boundary: f.boundary.clone(),
+            trusted: f.trusted,
+        }
+    }
+
+    /// [`check_handed_off`](Self::check_handed_off) of what was read before.
+    pub(super) fn check_handed_off_from(
+        &self,
+        ctx: &mut PgChainTx<'_, '_>,
+        handed: HandedOff,
+    ) -> Result<(), AuditError> {
+        if let Some(seq) = handed.latched.or_else(|| self.signer.latched()) {
             return Err(AuditError::SignerLatched { seq });
         }
-        let (head, boundary, trusted) = {
-            let f = self.signer.flags();
-            (f.head.clone(), f.boundary.clone(), f.trusted)
-        };
-        let floor = trusted.min(chain_engine::ChainTx::newest_checkpoint_seq(ctx)?);
-        for (seq, hash) in [boundary, head].into_iter().flatten() {
+        let floor = handed
+            .trusted
+            .min(chain_engine::ChainTx::newest_checkpoint_seq(ctx)?);
+        for (seq, hash) in [handed.boundary, handed.head].into_iter().flatten() {
             if seq > floor && !self.row_holds(ctx, seq, &hash)? {
                 return Err(AuditError::SignerLatched {
                     seq: self.signer.latch(seq),

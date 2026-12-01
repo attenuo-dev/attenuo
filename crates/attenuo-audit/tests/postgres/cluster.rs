@@ -1,0 +1,1217 @@
+//! The leader fence (ADR-0037 section 2; plan PR 7a): one node leads, a standby takes over
+//! once the leader's lease runs out by the database's clock, and a node that no longer leads
+//! can neither write nor make an enforcement read, even before it notices. Each test runs on a
+//! schema of its own; none sleeps: a waiter is shown waiting (`wait_blocked`), and a takeover
+//! is polled for with a deadline.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use attenuo_audit::postgres::lead_for_tests;
+use attenuo_audit::{
+    Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
+    AuditExportCursors, AuditLog, AuditRetention, AuditSink, EntryFilter, ExportProgress,
+    ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease, LeaderConfig, LeaderLease,
+    LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox,
+    Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter,
+    ReplayStore, RunLabel, RunLimits, RunState, StoreRetention, GENESIS_HASH,
+};
+use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
+use attenuo_core::{
+    Charge, Decision, LeaseId, LimitKind, Limits, RecordKind, WindowCharge, WindowKind,
+    WindowMeasure,
+};
+use serde_json::json;
+
+use crate::audit::{forged_row, issuer, keys, limits, now, prune_record, roles_ready, signed};
+use crate::common::{chain, record};
+use crate::{base, eventually, fresh, hold, sqlstate, wait_blocked, Schema};
+
+/// A migrated schema that nobody leads yet (epoch 0, the lease run out), with a handle that
+/// runs SQL outside the fence (`execute_batch`: one implicit transaction per call, as the
+/// superuser of the tests). Dropped at the end of the test.
+struct Bare {
+    config: PostgresConfig,
+    admin: PostgresLeaseStore,
+}
+
+impl Bare {
+    fn new(test: &str) -> Option<Self> {
+        let mut config = base(test)?;
+        config.schema = fresh("pgcluster");
+        PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
+        let admin = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
+        Some(Self { config, admin })
+    }
+
+    fn lease(&self, name: &str, ttl_ms: u64, every_ms: u64, margin_ms: u64) -> LeaderLease {
+        let mut c = LeaderConfig::new(name);
+        c.ttl = Duration::from_millis(ttl_ms);
+        c.renew_every = Duration::from_millis(every_ms);
+        c.margin = Duration::from_millis(margin_ms);
+        LeaderLease::new(&self.config, c).expect("a lease holder")
+    }
+
+    /// A store of this schema that acts on `fence`.
+    fn store(&self, fence: &Fence) -> PostgresLeaseStore {
+        PostgresLeaseStore::open(&self.config, fence).expect("open the store")
+    }
+
+    /// A fence that acts on `epoch` with no time limit (a node whose clock stopped).
+    fn pinned(epoch: u64) -> Fence {
+        let f = Fence::new();
+        f.pin_for_tests(epoch);
+        f
+    }
+
+    /// Whether both rows name `node` at `epoch` (read outside the fence).
+    fn rows_are(&self, node: &str, epoch: i64) -> bool {
+        self.sql(&format!(
+            "DO $$ BEGIN IF (SELECT count(*) FROM cluster_epoch e, cluster_lease l \
+             WHERE e.node_id = '{node}' AND l.node_id = '{node}' AND e.epoch = {epoch} \
+             AND l.epoch = {epoch}) <> 1 THEN RAISE EXCEPTION 'other rows'; END IF; END $$"
+        ))
+        .is_ok()
+    }
+
+    /// Whether the epoch row names `epoch`.
+    fn epoch_is(&self, epoch: i64) -> bool {
+        self.sql(&format!(
+            "DO $$ BEGIN IF (SELECT epoch FROM cluster_epoch) <> {epoch} \
+             THEN RAISE EXCEPTION 'another epoch'; END IF; END $$"
+        ))
+        .is_ok()
+    }
+
+    /// Run the lease out now, as a release by its holder would: the shape the triggers let
+    /// the runtime role write too (a renewal that keeps node and epoch).
+    fn run_out(&self) {
+        self.admin
+            .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+            .unwrap();
+    }
+
+    fn sql(&self, sql: &str) -> Result<(), AuditError> {
+        self.admin.execute_batch(sql)
+    }
+}
+
+impl Drop for Bare {
+    fn drop(&mut self) {
+        let _ = self.admin.execute_batch(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.config.schema
+        ));
+    }
+}
+
+fn leader(epoch: u64) -> LeaderRole {
+    LeaderRole::Leader { epoch }
+}
+
+/// The fence's refusal: `(true, epoch)` for [`AuditError::LeaderFenced`] (a write), `(false,
+/// epoch)` for [`AuditError::NotLeader`] (a read), `None` for any other answer.
+fn fenced<T>(r: &Result<T, AuditError>) -> Option<(bool, Option<u64>)> {
+    match r {
+        Err(AuditError::LeaderFenced { epoch }) => Some((true, *epoch)),
+        Err(AuditError::NotLeader { epoch }) => Some((false, *epoch)),
+        _ => None,
+    }
+}
+
+fn resources_row(id: &str) -> String {
+    format!("INSERT INTO lease_resources (id, resources) VALUES ('{id}', '[\"{id}\"]')")
+}
+
+/// Two nodes on one database: one takes the lease, the other stays a standby that names it,
+/// also when both try at the same moment; the epoch row names the leader at epoch 1.
+#[test]
+fn only_one_node_leads() {
+    let Some(db) = Bare::new("only_one_node_leads") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert!(!a.fence().is_leading() && !b.fence().is_leading());
+    let start = Arc::new(Barrier::new(2));
+    let (ra, rb) = std::thread::scope(|s| {
+        let (a, b, start) = (&mut a, &mut b, &start);
+        let ta = s.spawn(move || {
+            start.wait();
+            a.try_take_over().unwrap()
+        });
+        let tb = s.spawn(move || {
+            start.wait();
+            b.try_take_over().unwrap()
+        });
+        (ta.join().unwrap(), tb.join().unwrap())
+    });
+    let (win, lose, lost) = match (&ra, &rb) {
+        (LeaderRole::Leader { .. }, _) => (&mut a, &mut b, rb.clone()),
+        _ => (&mut b, &mut a, ra.clone()),
+    };
+    assert_eq!(
+        lost,
+        LeaderRole::Standby {
+            leader: Some(win.node_id().to_string()),
+            epoch: 1
+        },
+        "{ra:?} {rb:?}"
+    );
+    assert_eq!(win.fence().epoch(), Some(1));
+    assert_eq!(lose.fence().epoch(), None);
+    assert_eq!(win.tick().unwrap(), leader(1));
+    assert!(matches!(
+        lose.tick().unwrap(),
+        LeaderRole::Standby { epoch: 1, .. }
+    ));
+    assert!(db.rows_are(win.node_id(), 1));
+    // The loser's stores are refused before they reach the database.
+    let r = db.store(&lose.fence()).bind(&LeaseId::new("x"), "b");
+    assert_eq!(fenced(&r), Some((true, None)), "{r:?}");
+    db.store(&win.fence())
+        .register(&LeaseId::new("x"), None, now())
+        .unwrap();
+}
+
+/// The leader's connection dies and it renews no more: the standby, ticking all along, is a
+/// standby naming the leader until the lease runs out by the database's clock, then takes it
+/// over within the TTL and one renewal. By then the old leader has fenced itself, and its
+/// next tick finds it a standby.
+#[test]
+fn a_dead_leader_is_taken_over_within_the_ttl() {
+    let Some(db) = Bare::new("a_dead_leader_is_taken_over_within_the_ttl") else {
+        return;
+    };
+    let (ttl, every) = (Duration::from_millis(2_000), Duration::from_millis(200));
+    let mut a = db.lease("a", 2_000, 200, 500);
+    let mut b = db.lease("b", 2_000, 200, 500);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let pid = a.backend_pid().unwrap();
+    db.sql(&format!("SELECT pg_terminate_backend({pid})"))
+        .unwrap();
+    let killed = Instant::now();
+    let renewed = a.last_renewed().unwrap();
+    let a_fence = a.fence();
+    let mut standby_ticks = 0;
+    let mut took = None;
+    // The standby's timer, as fast as the test polls: tick until it leads, 30 s at most.
+    let ticked = eventually(|| {
+        let at = Instant::now();
+        match b.tick().unwrap() {
+            LeaderRole::Leader { epoch } => {
+                took = Some((epoch, at));
+                true
+            }
+            LeaderRole::Standby { leader, epoch } => {
+                assert_eq!((leader.as_deref(), epoch), (Some(a.node_id()), 1));
+                standby_ticks += 1;
+                false
+            }
+        }
+    });
+    assert!(ticked, "never taken over");
+    let took = took.unwrap();
+    assert_eq!(took.0, 2);
+    assert!(standby_ticks > 0);
+    let since_renewal = took.1.duration_since(renewed);
+    assert!(
+        since_renewal + Duration::from_millis(50) >= ttl,
+        "taken over {since_renewal:?} after the last renewal, before the TTL ran out"
+    );
+    let since_kill = took.1.duration_since(killed);
+    assert!(
+        since_kill <= ttl + every + Duration::from_millis(500),
+        "taken over {since_kill:?} after the leader died"
+    );
+    assert!(!a_fence.is_leading(), "the old leader did not fence itself");
+    assert_eq!(b.fence().epoch(), Some(2));
+    // Its first tick may find its connection gone (not renewed); the next one, on a new
+    // connection, finds the lease taken.
+    let first = a.tick();
+    assert!(!a.fence().is_leading());
+    let role = match first {
+        Ok(role) => role,
+        Err(_) => a.tick().unwrap(),
+    };
+    assert_eq!(
+        role,
+        LeaderRole::Standby {
+            leader: Some(b.node_id().to_string()),
+            epoch: 2
+        }
+    );
+    assert_eq!(a.fence().epoch(), None);
+}
+
+/// A node deposed while it believes it leads (its lease taken over while its clock stopped):
+/// the database refuses its enforcement read with `NotLeader` and its write with
+/// `LeaderFenced`, at the epoch it held, and its fence holds no epoch afterwards. The new
+/// leader writes.
+#[test]
+fn a_deposed_leader_is_refused_before_it_notices() {
+    let Some(db) = Bare::new("a_deposed_leader_is_refused_before_it_notices") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let sa = db.store(&a.fence());
+    let lease = LeaseId::new("l1");
+    sa.register(&lease, None, now() + time::Duration::hours(1))
+        .unwrap();
+    db.run_out();
+    assert_eq!(b.tick().unwrap(), leader(2));
+    // A's fence still acts: it has not ticked since.
+    assert_eq!(a.fence().epoch(), Some(1));
+    let r = sa.is_active(&lease, now());
+    assert_eq!(fenced(&r), Some((false, Some(1))), "{r:?}");
+    assert_eq!(a.fence().epoch(), None, "the refusal deposes the fence");
+    // The same once more with the clock stopped: the database refuses the write.
+    a.fence().pin_for_tests(1);
+    let r = sa.revoke(&lease, "late", now());
+    assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
+    a.fence().pin_for_tests(1);
+    let r = sa.check_all(&[&lease], now());
+    assert_eq!(fenced(&r), Some((false, Some(1))), "{r:?}");
+    let sb = db.store(&b.fence());
+    assert!(
+        sb.is_active(&lease, now()).unwrap(),
+        "A's revocation went nowhere"
+    );
+    assert_eq!(sb.revoke(&lease, "b", now()).unwrap(), 1);
+}
+
+/// A write that passed the fence before a takeover commits, and the takeover waits for it:
+/// the epoch is raised only after. A write of the old epoch after it is refused.
+#[test]
+fn a_write_in_flight_commits_before_the_takeover() {
+    let Some(db) = Bare::new("a_write_in_flight_commits_before_the_takeover") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let sa = db.store(&Bare::pinned(1));
+    std::thread::scope(|s| {
+        let held = hold(s, &sa, resources_row("held"), true);
+        db.run_out();
+        let takeover = s.spawn(|| b.try_take_over());
+        assert!(
+            wait_blocked(&db.admin, held.pid, 1, || takeover.is_finished()),
+            "the takeover did not wait for the write in flight"
+        );
+        assert!(db.epoch_is(1), "the epoch moved under a write in flight");
+        held.finish();
+        assert_eq!(takeover.join().unwrap().unwrap(), leader(2));
+    });
+    let sb = db.store(&b.fence());
+    assert_eq!(
+        sb.resources(&LeaseId::new("held")).unwrap(),
+        vec!["held".to_string()]
+    );
+    let r = sa.record_resources(&LeaseId::new("late"), &["late".into()]);
+    assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
+}
+
+/// A renewal touches only the lease row: a long write holding the epoch `FOR SHARE` does not
+/// delay it.
+#[test]
+fn a_long_write_does_not_delay_a_renewal() {
+    let Some(db) = Bare::new("a_long_write_does_not_delay_a_renewal") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let sa = db.store(&Bare::pinned(1));
+    std::thread::scope(|s| {
+        let held = hold(s, &sa, resources_row("long"), true);
+        let before = a.last_renewed().unwrap();
+        let t = Instant::now();
+        assert_eq!(a.renew().unwrap(), Some(1));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the renewal waited {:?}",
+            t.elapsed()
+        );
+        assert!(a.last_renewed().unwrap() > before);
+        held.finish();
+    });
+}
+
+/// A renewal that is not confirmed does not count: the server's `WARNING` with the commit
+/// (as a commit not replicated to a synchronous standby gets), and a lock wait past its
+/// timeout. The fence keeps its old end; a later renewal resumes.
+#[test]
+fn an_unconfirmed_renewal_does_not_count() {
+    let Some(db) = Bare::new("an_unconfirmed_renewal_does_not_count") else {
+        return;
+    };
+    let mut a = db.lease("a", 2_000, 200, 500);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let first = a.last_renewed().unwrap();
+    a.warn_on_next_transaction();
+    let err = a.renew().unwrap_err();
+    assert!(err.to_string().contains("warning"), "{err}");
+    assert_eq!(a.last_renewed(), Some(first));
+    let since = a.last_renewed().unwrap().elapsed();
+    let left = a.fence().time_left().unwrap();
+    // The self-fence: the TTL less the margin, from the moment the renewal was sent.
+    assert!(
+        since + left <= Duration::from_millis(1_500),
+        "{since:?} + {left:?}"
+    );
+    assert_eq!(a.renew().unwrap(), Some(1));
+    let second = a.last_renewed().unwrap();
+    assert!(second > first);
+    // The lease row locked by another transaction: the renewal gives up at its lock timeout.
+    let sa = db.store(&Bare::pinned(1));
+    std::thread::scope(|s| {
+        let held = hold(
+            s,
+            &sa,
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE".into(),
+            false,
+        );
+        // The lock timeout and the statement timeout are the same: either ends the wait.
+        let err = a.renew().unwrap_err();
+        let code = sqlstate(&err);
+        assert!(matches!(code.as_deref(), Some("55P03" | "57014")), "{err}");
+        assert_eq!(a.last_renewed(), Some(second));
+        held.finish();
+    });
+    assert_eq!(a.renew().unwrap(), Some(1));
+    assert!(a.last_renewed().unwrap() > second);
+}
+
+/// A renewal whose connection dies while it waits is not confirmed either; the next one, on
+/// a new connection, is.
+#[test]
+fn a_renewal_cut_off_does_not_count() {
+    let Some(db) = Bare::new("a_renewal_cut_off_does_not_count") else {
+        return;
+    };
+    let mut a = db.lease("a", 20_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let first = a.last_renewed().unwrap();
+    let pid = a.backend_pid().unwrap();
+    let sa = db.store(&Bare::pinned(1));
+    std::thread::scope(|s| {
+        let held = hold(
+            s,
+            &sa,
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE".into(),
+            false,
+        );
+        let renewal = s.spawn(|| {
+            let r = a.renew();
+            (r, a.last_renewed())
+        });
+        assert!(
+            wait_blocked(&db.admin, held.pid, 1, || renewal.is_finished()),
+            "the renewal did not wait for the row"
+        );
+        db.sql(&format!("SELECT pg_terminate_backend({pid})"))
+            .unwrap();
+        let (r, last) = renewal.join().unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(last, Some(first));
+        held.finish();
+    });
+    assert_eq!(a.renew().unwrap(), Some(1));
+    assert!(a.last_renewed().unwrap() > first);
+}
+
+/// A leader that steps down stops acting at once and lets the lease go: a standby takes over
+/// at its next tick, without waiting for the TTL.
+#[test]
+fn a_leader_that_steps_down_is_taken_over_at_once() {
+    let Some(db) = Bare::new("a_leader_that_steps_down_is_taken_over_at_once") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert!(matches!(b.tick().unwrap(), LeaderRole::Standby { .. }));
+    a.step_down().unwrap();
+    assert!(!a.fence().is_leading());
+    assert_eq!(b.tick().unwrap(), leader(2));
+}
+
+/// The runtime role (which renews and takes the lease over itself) cannot bend the two rows:
+/// no row added, removed or emptied, the epoch never lowered nor raised without a takeover,
+/// a live lease never taken, no lease past 60 seconds, no epoch skipped, and the two rows
+/// agree at every commit. A real takeover by the same role goes through. The prune role can
+/// change neither row. The triggers that a missing grant already covers are shown as the
+/// superuser.
+#[test]
+fn the_runtime_role_cannot_forge_the_epoch_or_the_lease() {
+    const TEST: &str = "the_runtime_role_cannot_forge_the_epoch_or_the_lease";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let db = Bare::new(TEST).unwrap();
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let me = a.node_id().to_string();
+    let runtime = |stmt: &str| db.sql(&format!("SET LOCAL ROLE attenuo_runtime; {stmt}"));
+    let prune = |stmt: &str| db.sql(&format!("SET LOCAL ROLE attenuo_prune; {stmt}"));
+    let only_updated = "the leader rows are only updated";
+    for table in ["cluster_epoch", "cluster_lease"] {
+        // No grant to add, remove or empty a row; and the superuser, standing in for a
+        // grant made by mistake, is refused by the triggers.
+        for stmt in [
+            format!("INSERT INTO {table} (id, node_id, epoch) VALUES (2, 'x', 5)"),
+            format!("DELETE FROM {table}"),
+            format!("TRUNCATE {table}"),
+        ] {
+            refused(runtime(&stmt), "42501", "");
+            refused(db.sql(&stmt), "P0001", only_updated);
+        }
+        refused(
+            runtime(&format!("ALTER TABLE {table} DISABLE TRIGGER USER")),
+            "42501",
+            "",
+        );
+    }
+    refused(
+        runtime("SET LOCAL session_replication_role = replica"),
+        "42501",
+        "",
+    );
+    let takeover_only = "moves only by a takeover";
+    refused(
+        runtime("UPDATE cluster_epoch SET epoch = 0"),
+        "P0001",
+        takeover_only,
+    );
+    refused(
+        runtime(&format!(
+            "UPDATE cluster_epoch SET epoch = 2, node_id = '{me}'"
+        )),
+        "P0001",
+        takeover_only,
+    );
+    refused(
+        runtime("UPDATE cluster_epoch SET epoch = 2, node_id = 'evil'"),
+        "P0001",
+        takeover_only,
+    );
+    refused(
+        runtime("UPDATE cluster_epoch SET node_id = 'evil'"),
+        "P0001",
+        takeover_only,
+    );
+    // A live lease is not taken, with or without the epoch.
+    let live = "has not run out";
+    refused(
+        runtime(
+            "UPDATE cluster_lease SET node_id = 'evil', epoch = 2, \
+             lease_until = now() + interval '10 seconds'",
+        ),
+        "P0001",
+        live,
+    );
+    refused(
+        runtime(
+            "UPDATE cluster_lease SET node_id = 'evil', epoch = 2, \
+             lease_until = now() + interval '10 seconds'; \
+             UPDATE cluster_epoch SET epoch = 2, node_id = 'evil'",
+        ),
+        "P0001",
+        live,
+    );
+    let sixty = "at most 60 seconds";
+    refused(
+        runtime("UPDATE cluster_lease SET lease_until = 'infinity'"),
+        "P0001",
+        sixty,
+    );
+    refused(
+        runtime("UPDATE cluster_lease SET lease_until = now() + interval '61 seconds'"),
+        "P0001",
+        sixty,
+    );
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = NULL"),
+        "P0001",
+        sixty,
+    );
+    // Run out (a release keeps node and epoch: the runtime role may write it).
+    runtime("UPDATE cluster_lease SET lease_until = '-infinity'").unwrap();
+    let by_one = "raises the leader lease's epoch by one";
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = 'evil', epoch = 3, lease_until = now()"),
+        "P0001",
+        by_one,
+    );
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = 'evil', epoch = 0, lease_until = now()"),
+        "P0001",
+        by_one,
+    );
+    // The lease taken without the epoch, or the epoch raised to another node: not at commit.
+    let agree = "name another node or epoch at commit";
+    refused(
+        runtime("UPDATE cluster_lease SET node_id = 'evil', epoch = 2, lease_until = now()"),
+        "P0001",
+        agree,
+    );
+    refused(
+        runtime(
+            "UPDATE cluster_lease SET node_id = 'evil', epoch = 2, lease_until = '-infinity'; \
+             UPDATE cluster_epoch SET epoch = 2, node_id = 'evil'; \
+             UPDATE cluster_lease SET node_id = 'other', epoch = 3, lease_until = now()",
+        ),
+        "P0001",
+        agree,
+    );
+    // The prune role: no grant on the lease, and on the epoch only its node (to take the
+    // fence's share lock), whose change the epoch's trigger refuses: it cannot even read
+    // the lease that trigger compares with.
+    refused(
+        prune("UPDATE cluster_lease SET lease_until = '-infinity'"),
+        "42501",
+        "",
+    );
+    refused(
+        prune("UPDATE cluster_epoch SET epoch = epoch + 1"),
+        "42501",
+        "table cluster_epoch",
+    );
+    refused(
+        prune("UPDATE cluster_epoch SET node_id = 'evil'"),
+        "42501",
+        "cluster_lease",
+    );
+    // What the grant is for: the fence's share lock.
+    prune("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR SHARE").unwrap();
+    assert!(db.rows_are(&me, 1));
+    // An audit row of the epoch, then a takeover in the same transaction: the row is refused
+    // at commit, as it is not of the leader's epoch any more.
+    refused(
+        runtime(&format!(
+            "{}; UPDATE audit_head SET seq = 1, epoch = 1, entry_hash = (SELECT entry_hash \
+             FROM audit WHERE seq = 1) WHERE id = 1; \
+             UPDATE cluster_lease SET node_id = 'other', epoch = 2, lease_until = now(); \
+             UPDATE cluster_epoch SET epoch = 2, node_id = 'other'",
+            forged_row(1, &format!("'{GENESIS_HASH}'"), "r1", r#"{"id":"r1"}"#, "1")
+        )),
+        "P0001",
+        "at commit",
+    );
+    // A real takeover, by the same role, goes through.
+    runtime(
+        "UPDATE cluster_lease SET node_id = 'other', epoch = 2, \
+         lease_until = now() + interval '5 seconds'; \
+         UPDATE cluster_epoch SET epoch = 2, node_id = 'other'",
+    )
+    .unwrap();
+    assert!(db.rows_are("other", 2));
+    assert_eq!(
+        a.tick().unwrap(),
+        LeaderRole::Standby {
+            leader: Some("other".into()),
+            epoch: 2
+        }
+    );
+}
+
+#[track_caller]
+fn refused(r: Result<(), AuditError>, code: &str, text: &str) {
+    let err = r.expect_err("refused");
+    assert_eq!(sqlstate(&err).as_deref(), Some(code), "{err}");
+    assert!(err.to_string().contains(text), "{err}");
+}
+
+/// How a method of the store traits stands to the leader fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fenced {
+    /// A write: refused with `LeaderFenced`.
+    Write,
+    /// An enforcement or admin read: refused with `NotLeader`.
+    Read,
+    /// A write whose first statement is a fenced read (its transaction starts from a
+    /// snapshot), or one that waits on such a read: refused with either.
+    Either(&'static str),
+    /// Not fenced, for the reason given: its answer must not be a fence refusal.
+    Plain(&'static str),
+}
+
+const WRITE_ONCE: &str = "a record of a lease's issue, written once with the lease: a \
+    standby's answer is the leader's (plan PR 7, fenced reads)";
+const NO_DATABASE: &str = "reaches no database";
+
+/// Every method of the store traits, as `(trait, method, class)`. The test below reads the
+/// trait sources: a method missing here, or here but not there, fails it.
+const CLASSES: &[(&str, &str, Fenced)] = {
+    use Fenced::*;
+    &[
+        ("LeaseRegistry", "register", Write),
+        ("LeaseRegistry", "register_issued", Write),
+        ("LeaseRegistry", "revoke", Write),
+        ("LeaseRegistry", "renew", Write),
+        ("LeaseRegistry", "is_active", Read),
+        ("LeaseRegistry", "bind", Write),
+        ("LeaseRegistry", "binding", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "record_resources", Write),
+        ("LeaseRegistry", "resources", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "record_cnf", Write),
+        ("LeaseRegistry", "lease_cnf", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "record_subject", Write),
+        ("LeaseRegistry", "record_originating_user", Write),
+        ("LeaseRegistry", "originating_user", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "subject", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "subjects", Plain(WRITE_ONCE)),
+        ("LeaseRegistry", "preview_selected", Read),
+        ("LeaseRegistry", "revoke_selected", Write),
+        ("LeaseRegistry", "check_all", Read),
+        ("RunState", "record_session", Write),
+        ("RunState", "sessions", Read),
+        ("RunState", "add_label", Write),
+        ("RunState", "labels", Read),
+        ("RunState", "add_spans", Write),
+        ("RunState", "find_spans", Read),
+        ("RunState", "span_count_mismatches", Read),
+        ("ApprovalStore", "create_approval", Write),
+        ("ApprovalStore", "approval", Read),
+        ("ApprovalStore", "approvals_for_call", Read),
+        ("ApprovalStore", "approvals", Read),
+        ("ApprovalStore", "decide_approval", Write),
+        (
+            "ApprovalStore",
+            "take_approval",
+            Either("looks for a granted approval in a fenced snapshot first"),
+        ),
+        ("ApprovalStore", "take_approval_by_id", Write),
+        ("ApprovalStore", "restore_approval", Write),
+        ("ApprovalStore", "remove_approval", Write),
+        ("ApprovalStore", "pending_approvals", Read),
+        ("RunLimits", "budget_used", Read),
+        ("RunLimits", "charge", Write),
+        ("RunLimits", "charge_sync_deferred", Write),
+        ("RunLimits", "sync_file", Plain(NO_DATABASE)),
+        ("RunLimits", "refund", Write),
+        ("RunLimits", "window_used", Read),
+        ("RunLimits", "charge_windowed", Write),
+        ("RunLimits", "record_hop_limits", Write),
+        ("RunLimits", "hop_limits", Read),
+        ("RunLimits", "budget_summary", Read),
+        ("StoreRetention", "prune_sessions", Write),
+        ("StoreRetention", "prune_leases", Write),
+        ("StoreRetention", "prune_run_state", Write),
+        ("StoreRetention", "prune_user_windows", Write),
+        ("LeaseTree", "get", Read),
+        ("LeaseTree", "parents", Read),
+        ("LeaseTree", "subtree", Read),
+        ("NoticeOutbox", "outbox_insert", Write),
+        ("NoticeOutbox", "outbox_open_between_of", Read),
+        ("NoticeOutbox", "outbox_last_open_id_of", Read),
+        ("NoticeOutbox", "outbox_open_count_of", Read),
+        ("NoticeOutbox", "outbox_delivered", Write),
+        ("NoticeOutbox", "outbox_given_up", Write),
+        ("NoticeOutbox", "outbox_retry", Write),
+        ("NoticeOutbox", "outbox_prune_of", Write),
+        ("NodeMarker", "dpop_max_iat", Read),
+        ("NodeMarker", "extend_dpop_max_iat", Write),
+        ("ReplayStore", "use_all_once", Write),
+        ("ReplayStore", "replay_markers", Read),
+        ("ReplayStore", "is_used", Read),
+        ("PendingRecords", "revoke_recorded", Write),
+        ("PendingRecords", "revoke_selected_recorded", Write),
+        ("PendingRecords", "refund_recorded", Write),
+        ("PendingRecords", "grant_approval_recorded", Write),
+        ("PendingRecords", "pending_records", Read),
+        (
+            "PendingRecords",
+            "wait_recorded",
+            Either("drains first, a write; the reads after it are refused on this node"),
+        ),
+        ("AuditSink", "append", Write),
+        ("AuditSink", "head", Read),
+        ("AuditSink", "range", Read),
+        ("AuditSink", "verify_chain", Read),
+        ("AuditSink", "checkpoint", Read),
+        ("AuditSink", "append_synced", Write),
+        ("AuditSink", "sync_file", Plain(NO_DATABASE)),
+        ("AuditLog", "append_with_slack", Write),
+        ("AuditLog", "set_checkpoint_signer", Plain(NO_DATABASE)),
+        ("AuditLog", "checkpoint_signer_kid", Plain(NO_DATABASE)),
+        (
+            "AuditLog",
+            "signing_kids",
+            Plain("the start-up check of the signing keys, made on a standby too"),
+        ),
+        (
+            "AuditLog",
+            "checkpoint_signed",
+            Either("signs from a snapshot"),
+        ),
+        (
+            "AuditLog",
+            "checkpoint_if_new",
+            Either("signs from a snapshot"),
+        ),
+        (
+            "AuditLog",
+            "settle_checkpoints",
+            Either("waits for the signer's pass"),
+        ),
+        ("AuditLog", "checkpoints_between", Read),
+        ("AuditLog", "checkpoints_before", Read),
+        ("AuditLog", "checkpoint_covering", Read),
+        ("AuditLog", "verify_chain_signed", Read),
+        ("AuditLog", "range_filtered", Read),
+        ("AuditLog", "entries_matching", Read),
+        ("AuditLog", "entry_at", Read),
+        ("AuditLog", "entry_by_record_id", Read),
+        ("AuditLog", "first_entry_after", Read),
+        ("AuditLog", "issuance_records", Read),
+        ("AuditLog", "flush_storage", Plain(NO_DATABASE)),
+        ("AuditRetention", "pruned_through", Read),
+        ("AuditRetention", "first_retained_seq", Read),
+        ("AuditRetention", "newest_anchor", Read),
+        ("AuditRetention", "anchors_before", Read),
+        ("AuditRetention", "unshipped_anchors", Read),
+        ("AuditRetention", "mark_anchor_shipped", Write),
+        ("AuditRetention", "prune_plan", Read),
+        (
+            "AuditRetention",
+            "prune_through_expecting",
+            Either("plans from a snapshot"),
+        ),
+        ("AuditRetention", "verify_retained_through", Read),
+        ("AuditRetention", "write_export", Read),
+        (
+            "AuditRetention",
+            "prune_step",
+            Either("looks for a prune to finish in a fenced snapshot first"),
+        ),
+        ("AuditExportCursors", "export_register", Write),
+        ("AuditExportCursors", "export_cursor", Read),
+        ("AuditExportCursors", "export_cursors", Read),
+        ("AuditExportCursors", "export_mark_inflight", Write),
+        ("AuditExportCursors", "export_blind_key", Read),
+        ("AuditExportCursors", "export_prune_hold", Read),
+        ("AuditExportCursors", "export_commit", Write),
+        (
+            "AuditExportCursors",
+            "export_skip_pruned",
+            Either("reads its start from a snapshot"),
+        ),
+        ("AuditExportCursors", "export_head", Read),
+    ]
+};
+
+/// The traits of the stores, by the file that defines them (as `tests/conformance/coverage.rs`
+/// reads them).
+const TRAITS: &[(&str, &[&str])] = &[
+    (
+        "store.rs",
+        &[
+            "LeaseRegistry",
+            "RunState",
+            "ApprovalStore",
+            "RunLimits",
+            "StoreRetention",
+            "LeaseTree",
+            "NoticeOutbox",
+            "NodeMarker",
+        ],
+    ),
+    ("replay.rs", &["ReplayStore"]),
+    ("pending.rs", &["PendingRecords"]),
+    ("log.rs", &["AuditSink"]),
+    (
+        "audit_store.rs",
+        &["AuditLog", "AuditRetention", "AuditExportCursors"],
+    ),
+];
+
+/// The methods of trait `name` in `source`: every `fn` at the trait's first indent.
+fn methods(source: &str, name: &str) -> Vec<String> {
+    let start = source
+        .find(&format!("pub trait {name}"))
+        .unwrap_or_else(|| panic!("no trait {name}"));
+    let body = &source[start..];
+    let end = body.find("\n}\n").expect("the trait's closing brace");
+    body[..end]
+        .lines()
+        .filter_map(|l| l.strip_prefix("    fn "))
+        .map(|rest| {
+            rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Every method of the store traits read from their sources, as `(trait, method)`.
+fn trait_methods() -> BTreeSet<(String, String)> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = BTreeSet::new();
+    for (file, traits) in TRAITS {
+        let source = std::fs::read_to_string(src.join(file)).unwrap();
+        for t in *traits {
+            let found = methods(&source, t);
+            assert!(!found.is_empty(), "no methods read for {t}");
+            all.extend(found.into_iter().map(|m| (t.to_string(), m)));
+        }
+    }
+    all
+}
+
+fn charge() -> Charge {
+    Charge {
+        hop: 0,
+        cap: 0,
+        lease: LeaseId::new("l1"),
+        kind: LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max: 5,
+        usage: false,
+    }
+}
+
+fn window() -> WindowCharge {
+    WindowCharge {
+        issuer: "https://idp.example".into(),
+        subject: "alice".into(),
+        kind: WindowKind::Hour,
+        start: 0,
+        tool: "github/delete_repo".into(),
+        measure: WindowMeasure::Calls,
+        amount: 1,
+    }
+}
+
+fn approval() -> Approval {
+    Approval {
+        id: "00000000-0000-4000-8000-000000000001".into(),
+        chain_id: LeaseId::new("l1"),
+        lease: LeaseId::new("l2"),
+        call_hash: "h1".into(),
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        arguments: json!({"repo": "alice/site"}),
+        labels: vec![],
+        untrusted_args: vec![],
+        decision_id: "d-gated-1".into(),
+        chain: chain("alice", ("l1", "l2")),
+        created_at: now(),
+        expires_at: now() + time::Duration::hours(1),
+        state: ApprovalState::Pending,
+        approver: None,
+        decided_at: None,
+        consumed_by: None,
+        jkt: None,
+        x5t_s256: None,
+    }
+}
+
+fn approver() -> Approver {
+    Approver {
+        subject: "alice".into(),
+        method: ApprovalMethod::IdToken,
+    }
+}
+
+fn unit<T>(r: Result<T, AuditError>) -> Result<(), AuditError> {
+    r.map(|_| ())
+}
+
+/// Call `method` of `trait_` on the deposed node's stores, with arguments that would pass;
+/// `None` when this test has no call for it (a new method: add one).
+#[allow(clippy::too_many_lines)]
+fn call(
+    trait_: &str,
+    method: &str,
+    s: &PostgresLeaseStore,
+    log: &attenuo_audit::PostgresAudit,
+    keys: &attenuo_audit::CheckpointKeys,
+) -> Option<Result<(), AuditError>> {
+    let l1 = LeaseId::new("l1");
+    let l = &l1;
+    let t = now();
+    let ret = time::Duration::days(1);
+    let sel = LeaseSelector::Chain(l1.clone());
+    let notice = NewNotice {
+        event_id: "e1",
+        kind: "approval.requested",
+        approval_id: "a-1",
+        body: b"{}",
+    };
+    let label = RunLabel {
+        source: "s".into(),
+        decision_id: "d-l".into(),
+        seq: 1,
+        at: t,
+    };
+    let hop = HopLimit {
+        cap: 0,
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        limits: Limits::default(),
+    };
+    let fp = [Fingerprint::of(FingerprintKind::Leaf, "x")];
+    let spec = ExportSinkSpec {
+        name: "sink".into(),
+        max_lag_records: None,
+        start: ExportStart::Beginning,
+    };
+    let progress = ExportProgress {
+        after: 0,
+        through: 1,
+        through_hash: "0".repeat(64),
+        last_sent: Some(1),
+    };
+    let rf = RecordFilter {
+        kind: None,
+        chain_id: None,
+        tool: None,
+        decision: None,
+    };
+    let issued = IssuedLease::new(l1.clone(), None, t, "b", "https://idp.example", "alice");
+    let none = Holder::NONE;
+
+    Some(match (trait_, method) {
+        ("LeaseRegistry", "register") => unit(s.register(l, None, t)),
+        ("LeaseRegistry", "register_issued") => unit(s.register_issued(&issued)),
+        ("LeaseRegistry", "revoke") => unit(s.revoke(l, "r", t)),
+        ("LeaseRegistry", "renew") => unit(LeaseRegistry::renew(s, l, t, t)),
+        ("LeaseRegistry", "is_active") => unit(s.is_active(l, t)),
+        ("LeaseRegistry", "bind") => unit(s.bind(l, "b")),
+        ("LeaseRegistry", "binding") => unit(s.binding(l)),
+        ("LeaseRegistry", "record_resources") => unit(s.record_resources(l, &["r".into()])),
+        ("LeaseRegistry", "resources") => unit(s.resources(l)),
+        ("LeaseRegistry", "record_cnf") => unit(s.record_cnf(l, None)),
+        ("LeaseRegistry", "lease_cnf") => unit(s.lease_cnf(l)),
+        ("LeaseRegistry", "record_subject") => unit(s.record_subject(l, "alice")),
+        ("LeaseRegistry", "record_originating_user") => {
+            unit(s.record_originating_user(l, "https://idp.example", "alice"))
+        }
+        ("LeaseRegistry", "originating_user") => unit(s.originating_user(l)),
+        ("LeaseRegistry", "subject") => unit(s.subject(l)),
+        ("LeaseRegistry", "subjects") => unit(s.subjects(&[l])),
+        ("LeaseRegistry", "preview_selected") => unit(s.preview_selected(&sel)),
+        ("LeaseRegistry", "revoke_selected") => unit(s.revoke_selected(&sel, "r", t)),
+        ("LeaseRegistry", "check_all") => unit(s.check_all(&[l], t)),
+        ("RunState", "record_session") => unit(s.record_session("s1", "github", l, t)),
+        ("RunState", "sessions") => unit(s.sessions("s1")),
+        ("RunState", "add_label") => unit(s.add_label(l, &label)),
+        ("RunState", "labels") => unit(s.labels(l)),
+        ("RunState", "add_spans") => unit(s.add_spans(l, 1, &fp)),
+        ("RunState", "find_spans") => unit(s.find_spans(l, &fp)),
+        ("RunState", "span_count_mismatches") => unit(s.span_count_mismatches()),
+        ("ApprovalStore", "create_approval") => unit(s.create_approval(&approval())),
+        ("ApprovalStore", "approval") => unit(s.approval("a-1")),
+        ("ApprovalStore", "approvals_for_call") => {
+            unit(s.approvals_for_call(l, "h1", ApprovalState::Pending))
+        }
+        ("ApprovalStore", "approvals") => unit(s.approvals(None, None, None, 10)),
+        ("ApprovalStore", "decide_approval") => {
+            unit(s.decide_approval("a-1", true, &approver(), t))
+        }
+        ("ApprovalStore", "take_approval") => unit(s.take_approval(l, l, "h1", none, "d1", t)),
+        ("ApprovalStore", "take_approval_by_id") => {
+            unit(s.take_approval_by_id("a-1", l, l, "h1", none, "d1", t))
+        }
+        ("ApprovalStore", "restore_approval") => unit(s.restore_approval("a-1", "d1")),
+        ("ApprovalStore", "remove_approval") => unit(s.remove_approval("a-1")),
+        ("ApprovalStore", "pending_approvals") => unit(s.pending_approvals(10)),
+        ("RunLimits", "budget_used") => unit(s.budget_used(&[charge()])),
+        ("RunLimits", "charge") => unit(s.charge("d1", &[charge()], t)),
+        ("RunLimits", "charge_sync_deferred") => unit(s.charge_sync_deferred("d1", &[charge()], t)),
+        ("RunLimits", "sync_file") => unit(Ok(RunLimits::sync_file(s))),
+        ("RunLimits", "refund") => unit(s.refund("d1", t)),
+        ("RunLimits", "window_used") => unit(s.window_used(&[window()])),
+        ("RunLimits", "charge_windowed") => {
+            unit(s.charge_windowed("d1", &[charge()], &[window()], t, false))
+        }
+        ("RunLimits", "record_hop_limits") => unit(s.record_hop_limits(l, &[hop])),
+        ("RunLimits", "hop_limits") => unit(s.hop_limits(l)),
+        ("RunLimits", "budget_summary") => unit(s.budget_summary(l)),
+        ("StoreRetention", "prune_sessions") => unit(s.prune_sessions(t, ret, 10)),
+        ("StoreRetention", "prune_leases") => unit(s.prune_leases(t, ret, 10)),
+        ("StoreRetention", "prune_run_state") => unit(s.prune_run_state(t, ret, 10)),
+        ("StoreRetention", "prune_user_windows") => unit(s.prune_user_windows(t, ret, 10)),
+        ("LeaseTree", "get") => unit(LeaseTree::get(s, l)),
+        ("LeaseTree", "parents") => unit(s.parents(&[l])),
+        ("LeaseTree", "subtree") => unit(s.subtree(l, 10)),
+        ("NoticeOutbox", "outbox_insert") => unit(s.outbox_insert(notice, t)),
+        ("NoticeOutbox", "outbox_open_between_of") => {
+            unit(s.outbox_open_between_of("approval.", 0, i64::MAX, 10))
+        }
+        ("NoticeOutbox", "outbox_last_open_id_of") => unit(s.outbox_last_open_id_of("a")),
+        ("NoticeOutbox", "outbox_open_count_of") => unit(s.outbox_open_count_of("a")),
+        ("NoticeOutbox", "outbox_delivered") => unit(s.outbox_delivered(1, t)),
+        ("NoticeOutbox", "outbox_given_up") => unit(s.outbox_given_up(1, 3, t)),
+        ("NoticeOutbox", "outbox_retry") => unit(s.outbox_retry(1, 1, t)),
+        ("NoticeOutbox", "outbox_prune_of") => unit(s.outbox_prune_of("a", t)),
+        ("NodeMarker", "dpop_max_iat") => unit(s.dpop_max_iat()),
+        ("NodeMarker", "extend_dpop_max_iat") => unit(s.extend_dpop_max_iat(5)),
+        ("ReplayStore", "use_all_once") => unit(s.use_all_once(&[("k", 10)], 1, 100)),
+        ("ReplayStore", "replay_markers") => unit(s.replay_markers()),
+        ("ReplayStore", "is_used") => unit(s.is_used("k", 1)),
+        ("PendingRecords", "revoke_recorded") => {
+            unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
+        }
+        ("PendingRecords", "revoke_selected_recorded") => {
+            unit(log.revoke_selected_recorded(&sel, "r", t, &|_| record(1)))
+        }
+        ("PendingRecords", "refund_recorded") => unit(log.refund_recorded("d1", t, &|_| record(1))),
+        ("PendingRecords", "grant_approval_recorded") => {
+            unit(log.grant_approval_recorded("a-1", &approver(), t, &|_| record(1)))
+        }
+        ("PendingRecords", "pending_records") => unit(log.pending_records()),
+        ("PendingRecords", "wait_recorded") => {
+            unit(log.wait_recorded("r1", Duration::from_millis(100)))
+        }
+        ("AuditSink", "append") => unit(log.append(record(1))),
+        ("AuditSink", "head") => unit(log.head()),
+        ("AuditSink", "range") => unit(log.range(1, 10)),
+        ("AuditSink", "verify_chain") => unit(log.verify_chain()),
+        ("AuditSink", "checkpoint") => unit(log.checkpoint()),
+        ("AuditSink", "append_synced") => unit(log.append_synced(record(2))),
+        ("AuditSink", "sync_file") => unit(Ok(AuditSink::sync_file(log))),
+        ("AuditLog", "append_with_slack") => unit(log.append_with_slack(record(3))),
+        ("AuditLog", "set_checkpoint_signer") => {
+            unit(log.set_checkpoint_signer(issuer().detached_signer()))
+        }
+        ("AuditLog", "checkpoint_signer_kid") => unit(Ok(log.checkpoint_signer_kid())),
+        ("AuditLog", "signing_kids") => unit(log.signing_kids()),
+        ("AuditLog", "checkpoint_signed") => unit(log.checkpoint_signed(t)),
+        ("AuditLog", "checkpoint_if_new") => unit(log.checkpoint_if_new(t)),
+        ("AuditLog", "settle_checkpoints") => unit(log.settle_checkpoints()),
+        ("AuditLog", "checkpoints_between") => unit(log.checkpoints_between(1, 10)),
+        ("AuditLog", "checkpoints_before") => unit(log.checkpoints_before(10, 10)),
+        ("AuditLog", "checkpoint_covering") => unit(log.checkpoint_covering(1)),
+        ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
+        ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
+        ("AuditLog", "entries_matching") => {
+            unit(log.entries_matching(1, 10, &EntryFilter::default(), Order::Ascending, 10))
+        }
+        ("AuditLog", "entry_at") => unit(log.entry_at(1)),
+        ("AuditLog", "entry_by_record_id") => unit(log.entry_by_record_id("r1")),
+        ("AuditLog", "first_entry_after") => {
+            unit(log.first_entry_after(0, RecordKind::Decision, "t", &Decision::Allow))
+        }
+        ("AuditLog", "issuance_records") => unit(log.issuance_records("l1", &[l])),
+        ("AuditLog", "flush_storage") => unit(log.flush_storage()),
+        ("AuditRetention", "pruned_through") => unit(log.pruned_through()),
+        ("AuditRetention", "first_retained_seq") => unit(log.first_retained_seq()),
+        ("AuditRetention", "newest_anchor") => unit(log.newest_anchor()),
+        ("AuditRetention", "anchors_before") => unit(log.anchors_before(10, 10)),
+        ("AuditRetention", "unshipped_anchors") => unit(log.unshipped_anchors()),
+        ("AuditRetention", "mark_anchor_shipped") => unit(log.mark_anchor_shipped(1, t)),
+        ("AuditRetention", "prune_plan") => unit(log.prune_plan(PlanBound::Through(1), &limits())),
+        ("AuditRetention", "prune_through_expecting") => unit(log.prune_through_expecting(
+            1,
+            None,
+            &Default::default(),
+            &limits(),
+            &prune_record,
+        )),
+        ("AuditRetention", "verify_retained_through") => unit(log.verify_retained_through(1, keys)),
+        ("AuditRetention", "write_export") => {
+            unit(log.write_export(1, 1, "t".into(), &mut Vec::new()))
+        }
+        ("AuditRetention", "prune_step") => unit(log.prune_step(10)),
+        ("AuditExportCursors", "export_register") => unit(log.export_register(&[spec], t)),
+        ("AuditExportCursors", "export_cursor") => unit(log.export_cursor("sink")),
+        ("AuditExportCursors", "export_cursors") => unit(log.export_cursors()),
+        ("AuditExportCursors", "export_mark_inflight") => unit(log.export_mark_inflight("sink", 1)),
+        ("AuditExportCursors", "export_blind_key") => unit(log.export_blind_key("sink")),
+        ("AuditExportCursors", "export_prune_hold") => unit(log.export_prune_hold()),
+        ("AuditExportCursors", "export_commit") => unit(log.export_commit("sink", &progress, t)),
+        ("AuditExportCursors", "export_skip_pruned") => unit(log.export_skip_pruned("sink", t)),
+        ("AuditExportCursors", "export_head") => unit(log.export_head()),
+        _ => return None,
+    })
+}
+
+/// Every write and every enforcement read of the store traits is fenced: on a node deposed
+/// while its clock stood still (its fence still names epoch 1, the database's epoch is 2),
+/// each is refused by the database with `LeaderFenced` or `NotLeader` at epoch 1. The methods
+/// are read from the trait sources: a method added later fails this test until it is
+/// classified here and called, and every unfenced one carries its reason.
+#[test]
+fn every_write_and_enforcement_read_is_fenced() {
+    let Some(config) = base("every_write_and_enforcement_read_is_fenced") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let issuer = issuer();
+    let keys = keys(&issuer);
+    let log = signed(&schema, &issuer, 2);
+    for i in 0..3 {
+        log.append(record(100 + i)).unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    // Depose the node: its lease runs out and another takes over, epoch 2.
+    schema
+        .admin
+        .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+        .unwrap();
+    let other = lead_for_tests(&schema.config).unwrap();
+    assert_eq!(other.epoch(), Some(2));
+
+    let read: BTreeSet<(String, String)> = trait_methods();
+    let classed: BTreeSet<(String, String)> = CLASSES
+        .iter()
+        .map(|(t, m, _)| (t.to_string(), m.to_string()))
+        .collect();
+    assert_eq!(classed.len(), CLASSES.len(), "a method is classed twice");
+    let unclassed: Vec<_> = read.difference(&classed).collect();
+    assert!(unclassed.is_empty(), "classify these: {unclassed:?}");
+    let gone: Vec<_> = classed.difference(&read).collect();
+    assert!(gone.is_empty(), "no trait has these: {gone:?}");
+
+    let mut wrong = Vec::new();
+    let mut counted = (0, 0);
+    for (t, m, class) in CLASSES {
+        // The clock stood still: the fence names epoch 1 again for each call.
+        schema.fence.pin_for_tests(1);
+        let r = call(t, m, &schema.admin, &log, &keys)
+            .unwrap_or_else(|| panic!("no call for {t}::{m}: add one"));
+        let got = fenced(&r);
+        // A refusal by the database deposes the fence: one made before the database (by the
+        // fence alone) would leave it naming epoch 1.
+        let deposed = schema.fence.epoch().is_none();
+        let ok = match class {
+            Fenced::Write => got == Some((true, Some(1))) && deposed,
+            Fenced::Read => got == Some((false, Some(1))) && deposed,
+            // A later statement of the call may be refused by the fence alone, once the
+            // first deposed it: `None` then.
+            Fenced::Either(_) => got.is_some() && deposed,
+            Fenced::Plain(_) => got.is_none() && !deposed,
+        };
+        if matches!(class, Fenced::Plain(_)) {
+            counted.1 += 1;
+        } else {
+            counted.0 += 1;
+        }
+        if !ok {
+            wrong.push(format!("{t}::{m} ({class:?}): {r:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not fenced as classed:\n{}",
+        wrong.join("\n")
+    );
+    assert!(counted.0 > 100, "{counted:?}");
+    // Nothing of the deposed node reached the database: the chain is as it was.
+    let fresh = PostgresLeaseStore::open(&schema.config, &other).unwrap();
+    fresh.register(&LeaseId::new("after"), None, now()).unwrap();
+    assert!(!fresh.is_active(&LeaseId::new("l1"), now()).unwrap());
+}

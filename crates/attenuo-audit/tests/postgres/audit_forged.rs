@@ -599,18 +599,18 @@ fn each_anchor_guard_refuses_on_its_own() {
     );
 }
 
-/// The head of an empty log stays at 0; the head's epoch grows by one at most in a
-/// transaction, savepoints or not, and never after the head moved in it; and every row a
-/// transaction commits is of the head's epoch at commit, even with its check run early.
+/// The head of an empty log stays at 0; the head and every row are of the leader epoch
+/// (`cluster_epoch`), whatever the transaction does, savepoints or not; after a takeover the
+/// rows of the epoch before are refused and the new leader's appends move the head's epoch.
 #[test]
-fn the_head_and_the_epochs_hold_per_transaction() {
-    let Some(schema) = setup("the_head_and_the_epochs_hold_per_transaction") else {
+fn the_head_and_the_rows_keep_the_leader_epoch() {
+    let Some(schema) = setup("the_head_and_the_rows_keep_the_leader_epoch") else {
         return;
     };
     refused_with(
         sql(
             &schema,
-            "UPDATE audit_head SET seq = 1, entry_hash = repeat('a', 64) WHERE id = 1",
+            "UPDATE audit_head SET seq = 1, entry_hash = repeat('a', 64), epoch = 1 WHERE id = 1",
         ),
         "P0001",
         "but the log is empty",
@@ -621,94 +621,79 @@ fn the_head_and_the_epochs_hold_per_transaction() {
     }
     let raise = "UPDATE audit_head SET epoch = epoch + 1 WHERE id = 1";
     for stmt in [
-        format!("{raise}; {raise}"),
-        format!("{raise}; SAVEPOINT s; {raise}; RELEASE SAVEPOINT s"),
-        format!("SAVEPOINT s; {raise}; RELEASE SAVEPOINT s; {raise}"),
+        raise.to_owned(),
+        format!("SAVEPOINT s; {raise}; RELEASE SAVEPOINT s"),
     ] {
-        refused_with(
-            sql(&schema, &stmt),
-            "P0001",
-            "by one at most in a transaction",
-        );
+        refused_with(sql(&schema, &stmt), "P0001", "moves at the leader epoch 1");
     }
-    refused_with(
-        sql(&schema, "UPDATE audit_head SET epoch_xid = 7 WHERE id = 1"),
-        "P0001",
-        "set by its trigger only",
-    );
-    let next_epoch = "(SELECT epoch + 1 FROM audit_head WHERE id = 1)";
-    let row = forged_row(
-        3,
-        "SELECT entry_hash FROM audit WHERE seq = 2",
-        "e3",
-        r#"{"id":"e3"}"#,
-        next_epoch,
-    );
-    // A row of the next epoch, the head left at its epoch: refused at commit.
-    refused_with(
-        sql(&schema, &format!("{row}; {}", head_to(3))),
-        "P0001",
-        "the head's is 1 at commit",
-    );
-    // With the head raised to that epoch in the same transaction, before the head moves or
-    // in the same statement: taken (rolled back here, so that the handle's appends, of the
-    // fixed epoch, go on).
-    let move_and_raise = "UPDATE audit_head SET seq = 3, entry_hash = (SELECT entry_hash FROM \
-                          audit WHERE seq = 3), epoch = epoch + 1 WHERE id = 1";
+    let row_of = |epoch: &str| {
+        forged_row(
+            3,
+            "SELECT entry_hash FROM audit WHERE seq = 2",
+            "e3",
+            r#"{"id":"e3"}"#,
+            epoch,
+        )
+    };
+    // A row of the next epoch: refused at its insert, with the head moved or not.
     for stmt in [
-        format!("{row}; {raise}; {}; SELECT 1 / 0", head_to(3)),
-        format!("{row}; {move_and_raise}; SELECT 1 / 0"),
-    ] {
-        refused_with(sql(&schema, &stmt), "22012", "division by zero");
-    }
-    // Raised after the head moved in the transaction: refused, savepoint or not.
-    for stmt in [
-        format!("{row}; {}; {raise}", head_to(3)),
+        row_of("2"),
+        format!("{}; {}", row_of("2"), head_to(3)),
         format!(
-            "{row}; {}; SAVEPOINT s; {raise}; RELEASE SAVEPOINT s",
+            "SAVEPOINT s; {}; RELEASE SAVEPOINT s; {}",
+            row_of("2"),
             head_to(3)
         ),
     ] {
-        refused_with(sql(&schema, &stmt), "P0001", "never after");
+        refused_with(sql(&schema, &stmt), "P0001", "the leader epoch is 1");
     }
-    // A row of the head's epoch, its check run early, then the epoch raised: the row would
-    // be committed under the raised epoch. Refused.
-    let same = forged_row(
-        3,
-        "SELECT entry_hash FROM audit WHERE seq = 2",
-        "e3",
-        r#"{"id":"e3"}"#,
-        "(SELECT epoch FROM audit_head WHERE id = 1)",
-    );
+    // A row of the leader epoch with the head over it is taken (rolled back here).
     refused_with(
         sql(
             &schema,
-            &format!(
-                "{same}; {}; SET CONSTRAINTS ALL IMMEDIATE; {raise}",
-                head_to(3)
-            ),
+            &format!("{}; {}; SELECT 1 / 0", row_of("1"), head_to(3)),
         ),
-        "P0001",
-        "never after",
-    );
-    // Without the early check: refused at commit.
-    refused_with(
-        sql(&schema, &format!("{same}; {raise}; {}", head_to(3))),
-        "P0001",
-        "the head's is 2 at commit",
-    );
-    refused_with(
-        sql(&schema, "UPDATE audit_head SET seq_xid = 7 WHERE id = 1"),
-        "P0001",
-        "set by its trigger only",
-    );
-    // One raise in a transaction is taken.
-    refused_with(
-        sql(&schema, &format!("{raise}; SELECT 1 / 0")),
         "22012",
         "division by zero",
     );
-    assert_eq!(a.append(record(2)).unwrap().seq, 3);
+    // A takeover: the lease run out (its holder may shorten it), another node takes it.
+    sql(
+        &schema,
+        "UPDATE cluster_lease SET lease_until = '-infinity' WHERE id = 1",
+    )
+    .unwrap();
+    let fence = attenuo_audit::postgres::lead_for_tests(&schema.config).unwrap();
+    assert_eq!(fence.epoch(), Some(2));
+    // The rows and the head of epoch 1 are refused now, as the old leader's appends are.
+    let new_admin = attenuo_audit::PostgresLeaseStore::open(&schema.config, &fence).unwrap();
+    let as_new = |stmt: &str| new_admin.with_write_tx(|_, tx| tx.batch(stmt));
+    refused_with(
+        as_new(&format!("{}; {}", row_of("1"), head_to(3))),
+        "P0001",
+        "the leader epoch is 2",
+    );
+    assert!(matches!(
+        a.append(record(2)),
+        Err(AuditError::LeaderFenced { epoch: Some(1) })
+    ));
+    let b = PostgresAudit::open(&schema.config, &fence)
+        .unwrap()
+        .with_drain_interval(std::time::Duration::from_secs(3600));
+    assert_eq!(b.append(record(3)).unwrap().seq, 3);
+    let holds_now = |cond: &str| {
+        as_new(&format!(
+            "DO $c$ BEGIN IF NOT ({cond}) THEN RAISE EXCEPTION 'false'; END IF; END $c$"
+        ))
+        .unwrap_or_else(|e| panic!("does not hold: {cond}: {e}"));
+    };
+    holds_now("(SELECT epoch FROM audit_head) = 2");
+    holds_now("(SELECT array_agg(epoch ORDER BY seq) FROM audit) = ARRAY[1, 1, 2]::bigint[]");
+    // The head's epoch never goes back.
+    refused_with(
+        as_new("UPDATE audit_head SET epoch = 1 WHERE id = 1"),
+        "P0001",
+        "only moves forward",
+    );
 }
 
 /// The repair of a row the triggers keep (here a pending row that does not decode): the
@@ -766,63 +751,6 @@ fn the_owner_repairs_with_the_trigger_disabled_in_one_transaction() {
         sql(&schema, "DELETE FROM audit_pending WHERE record_id = 'def'"),
         "P0001",
         "not in the audit log yet",
-    );
-}
-
-/// The repair of an epoch the runtime role raised (this build appends at its fixed epoch, so
-/// its appends stop): the owner disables the head's trigger, sets the epoch back and the two
-/// transaction ids to NULL, runs the deferred checks, and enables the trigger again, in one
-/// transaction. Enabling it with the checks still pending fails (55006).
-#[test]
-fn the_owner_repairs_a_raised_epoch() {
-    let Some(schema) = with_roles("the_owner_repairs_a_raised_epoch") else {
-        return;
-    };
-    let a = log(&schema);
-    a.append(record(0)).unwrap();
-    let name = &schema.config.schema;
-    sql(
-        &schema,
-        &format!(
-            "GRANT USAGE ON SCHEMA {name} TO attenuo_migrate; \
-             ALTER TABLE audit_head OWNER TO attenuo_migrate; \
-             ALTER TABLE audit OWNER TO attenuo_migrate"
-        ),
-    )
-    .unwrap();
-    as_role(
-        &schema,
-        "attenuo_runtime",
-        "UPDATE audit_head SET epoch = epoch + 1 WHERE id = 1",
-    )
-    .unwrap();
-    assert!(a.append(record(1)).is_err());
-    let owner = |stmt: &str| as_role(&schema, "attenuo_migrate", stmt);
-    let set_back = "ALTER TABLE audit_head DISABLE TRIGGER audit_head_forward; \
-                    UPDATE audit_head SET epoch = 1, epoch_xid = NULL, seq_xid = NULL \
-                    WHERE id = 1;";
-    refused_with(
-        owner(&format!(
-            "{set_back} ALTER TABLE audit_head ENABLE TRIGGER audit_head_forward"
-        )),
-        "55006",
-        "pending trigger events",
-    );
-    owner(&format!(
-        "{set_back} SET CONSTRAINTS ALL IMMEDIATE; \
-         ALTER TABLE audit_head ENABLE TRIGGER audit_head_forward"
-    ))
-    .unwrap();
-    assert_eq!(a.append(record(2)).unwrap().seq, 2);
-    assert!(a.verify_chain().unwrap().ok);
-    // The trigger is on again.
-    refused_with(
-        sql(
-            &schema,
-            "UPDATE audit_head SET epoch = epoch - 1 WHERE id = 1",
-        ),
-        "P0001",
-        "only moves forward",
     );
 }
 

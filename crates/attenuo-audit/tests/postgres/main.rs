@@ -22,6 +22,7 @@ mod audit_age;
 mod audit_bound;
 mod audit_forged;
 mod audit_trust;
+mod cluster;
 mod connection;
 mod locks;
 
@@ -31,9 +32,11 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::postgres::{DeadlineMissed, PoolExhausted, ServerError, ROLES_SQL};
+use attenuo_audit::postgres::{
+    lead_for_tests, DeadlineMissed, PoolExhausted, ServerError, ROLES_SQL,
+};
 use attenuo_audit::{
-    AuditError, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
+    AuditError, Fence, IssuedLease, LeaseRegistry, LeaseSelector, PasswordSource, PostgresConfig,
     PostgresLeaseStore, TlsSetting,
 };
 use attenuo_core::LeaseId;
@@ -67,20 +70,28 @@ pub(crate) fn fresh(prefix: &str) -> String {
 pub(crate) struct Schema {
     pub(crate) config: PostgresConfig,
     pub(crate) admin: PostgresLeaseStore,
+    /// The leader fence of the test's node: the schema's lease is taken at once and the
+    /// fence pinned (`lead_for_tests`), so every handle of the test leads.
+    pub(crate) fence: Fence,
 }
 
 impl Schema {
     pub(crate) fn new(mut config: PostgresConfig) -> Self {
         config.schema = fresh("pgtest");
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
-        let admin = PostgresLeaseStore::open(&config).expect("open it");
-        Self { config, admin }
+        let fence = lead_for_tests(&config).expect("lead the fresh schema");
+        let admin = PostgresLeaseStore::open(&config, &fence).expect("open it");
+        Self {
+            config,
+            admin,
+            fence,
+        }
     }
 
     pub(crate) fn open(&self, edit: impl FnOnce(&mut PostgresConfig)) -> PostgresLeaseStore {
         let mut config = self.config.clone();
         edit(&mut config);
-        PostgresLeaseStore::open(&config).expect("open the store")
+        PostgresLeaseStore::open(&config, &self.fence).expect("open the store")
     }
 }
 
@@ -479,7 +490,7 @@ fn the_migration_gate() {
 
     let mut bare = schema.config.clone();
     bare.schema = fresh("pgbare");
-    let err = PostgresLeaseStore::open(&bare).unwrap_err();
+    let err = PostgresLeaseStore::open(&bare, &schema.fence).unwrap_err();
     assert!(err.to_string().contains("not migrated"), "{err}");
 
     let a = &schema.admin;
@@ -488,13 +499,13 @@ fn the_migration_gate() {
          VALUES (11, 10, 'a later step this build can run on')",
     )
     .unwrap();
-    PostgresLeaseStore::open(&schema.config).expect("compatible");
+    PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
          VALUES (12, 12, 'a later step this build cannot run on')",
     )
     .unwrap();
-    let err = PostgresLeaseStore::open(&schema.config).unwrap_err();
+    let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
         matches!(err, AuditError::SchemaTooNew { found: 12, .. }),
         "{err:?}"
@@ -503,7 +514,7 @@ fn the_migration_gate() {
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
     a.execute_batch("DELETE FROM schema_migrations WHERE version >= 10")
         .unwrap();
-    let err = PostgresLeaseStore::open(&schema.config).unwrap_err();
+    let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(err.to_string().contains("version 9"), "{err}");
 }
 
@@ -574,7 +585,9 @@ fn the_role_script_limits_the_runtime_role() {
     let migrate = login("attenuo_migrate");
     PostgresLeaseStore::migrate(&migrate).unwrap();
     let runtime = login("attenuo_runtime_a");
-    let store = PostgresLeaseStore::open(&runtime).unwrap();
+    // The runtime login takes the lease itself: it needs nothing more than its grants.
+    let fence = lead_for_tests(&runtime).unwrap();
+    let store = PostgresLeaseStore::open(&runtime, &fence).unwrap();
     let lease = LeaseId::new(fresh("lease"));
     store.register(&lease, None, t0()).unwrap();
     store.revoke(&lease, "test", t0()).unwrap();
@@ -739,7 +752,7 @@ fn tls_open_as(port: u16, ca_pem: &str, host: &str) -> AuditError {
         client: None,
     };
     config.io_timeout = Duration::from_secs(10);
-    match PostgresLeaseStore::open(&config) {
+    match PostgresLeaseStore::open(&config, &Fence::new()) {
         Err(e) => e,
         Ok(_) => panic!("the fake server cannot open a store"),
     }

@@ -56,7 +56,7 @@ impl NoticeOutbox for PostgresLeaseStore {
         through: i64,
         n: usize,
     ) -> Result<Vec<OutboxNotice>, AuditError> {
-        let rows = self.read(|tx| {
+        let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
                  WHERE delivered_at IS NULL AND given_up_at IS NULL AND id > $1 AND id <= $2 \
@@ -68,7 +68,7 @@ impl NoticeOutbox for PostgresLeaseStore {
     }
 
     fn outbox_last_open_id_of(&self, prefix: &str) -> Result<Option<i64>, AuditError> {
-        self.read(|tx| {
+        self.fenced_snapshot(|tx| {
             get(
                 &tx.query_one(
                     "SELECT max(id) FROM notice_outbox WHERE delivered_at IS NULL \
@@ -81,7 +81,7 @@ impl NoticeOutbox for PostgresLeaseStore {
     }
 
     fn outbox_open_count_of(&self, prefix: &str) -> Result<u64, AuditError> {
-        let n: i64 = self.read(|tx| {
+        let n: i64 = self.fenced_snapshot(|tx| {
             get(
                 &tx.query_one(
                     "SELECT count(*) FROM notice_outbox WHERE delivered_at IS NULL \

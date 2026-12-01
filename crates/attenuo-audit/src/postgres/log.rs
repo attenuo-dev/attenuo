@@ -44,7 +44,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::pool::Deadline;
-use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx, FIXED_EPOCH};
+use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain_engine::{
     self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain, SIGNING_BUDGET,
@@ -278,15 +278,17 @@ pub const DEFAULT_DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 
 impl PostgresAudit {
     /// Open the audit log on a schema [`PostgresLeaseStore::migrate`] brought to the current
-    /// version. It refuses a database whose entry hash construction is not this build's or
-    /// whose `min_reader_version` is above [`READER_VERSION`].
+    /// version, fenced by `fence`, the [`Fence`](super::Fence) of this node's
+    /// [`LeaderLease`](super::LeaderLease) (as [`PostgresLeaseStore::open`]). It refuses a
+    /// database whose entry hash construction is not this build's or whose
+    /// `min_reader_version` is above [`READER_VERSION`].
     ///
     /// # Errors
     ///
     /// As [`PostgresLeaseStore::open`], and [`AuditError::Storage`] for a record format this
     /// build cannot read.
-    pub fn open(config: &PostgresConfig) -> Result<Self, AuditError> {
-        let store = PostgresLeaseStore::open(config)?;
+    pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
+        let store = PostgresLeaseStore::open(config, fence)?;
         let meta: BTreeMap<String, String> = store.read(|tx| {
             tx.query(
                 "SELECT key, value FROM audit_meta WHERE key IN ('entry_hash', \
@@ -376,7 +378,7 @@ impl PostgresAudit {
     /// A store fault.
     pub fn unverified_kids(&self) -> Result<BTreeSet<String>, AuditError> {
         let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             Ok(super::trust::named_kids(tx, trust, floor)?.1)
         })
@@ -425,7 +427,7 @@ impl PostgresAudit {
     ///
     /// As [`PostgresLeaseStore::open`].
     pub fn with_prune_login(mut self, config: &PostgresConfig) -> Result<Self, AuditError> {
-        let prune = PostgresLeaseStore::open_for_prune(config)?;
+        let prune = PostgresLeaseStore::open_for_prune(config, self.inner.store.leader_fence())?;
         self.inner_mut().prune = Some(prune);
         Ok(self)
     }
@@ -490,7 +492,7 @@ impl PostgresAudit {
         n: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let (from, to) = (bound(lo), bound(hi));
-        let (floor, head, rows) = self.inner.store.snapshot(|tx| {
+        let (floor, head, rows) = self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let head = super::trust::head_seq(tx)?;
             let rows = match order {
@@ -545,7 +547,7 @@ impl PostgresAudit {
     ///
     /// A store fault.
     pub fn len(&self) -> Result<u64, AuditError> {
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let floor = super::trust::read_floor(tx, &self.inner.trust)?;
             let head = super::trust::head_seq(tx)?;
             Ok(head.saturating_sub(floor))
@@ -570,7 +572,7 @@ impl PostgresAudit {
     pub fn last_checkpoint(&self) -> Result<Option<Checkpoint>, AuditError> {
         self.inner
             .store
-            .read(|tx| super::trust::newest_signed(tx, &self.inner.trust))
+            .fenced_snapshot(|tx| super::trust::newest_signed(tx, &self.inner.trust))
     }
 
     /// Whether the signer's last pass failed, and the seq of a row it found changed after
@@ -585,7 +587,7 @@ impl PostgresAudit {
     pub(super) fn verify_snapshot(
         &self,
     ) -> Result<(u64, u64, Vec<Checkpoint>, Vec<StoredAnchor>), AuditError> {
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let (head, top) = head_and_top(tx)?;
             let (checkpoints, anchors) = super::trust::rows_for_verify(tx)?;
             Ok((
@@ -649,7 +651,7 @@ impl PostgresAudit {
                 }
                 return None;
             }
-            let read = self.inner.store.read(|tx| {
+            let read = self.inner.store.fenced_snapshot(|tx| {
                 tx.query(
                     concat!(
                         "SELECT ",
@@ -722,7 +724,7 @@ impl PostgresAudit {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         // The floor and the rows in one snapshot: a prune that commits between them is not
         // seen half done.
-        let rows = self.inner.store.snapshot(|tx| {
+        let rows = self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let mut all: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.to_vec();
             all.push(&floor);
@@ -860,7 +862,6 @@ pub(super) struct PgChainTx<'a, 'c> {
     head: Option<(u64, String)>,
     last: Option<u64>,
     rows: Vec<(AuditEntry, String)>,
-    epoch: i64,
     /// What counts as signed (`trust.rs`).
     pub(super) trust: &'a super::trust::Trust,
     /// How a prune's age check walks its rows (`retention.rs`).
@@ -878,7 +879,6 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
             head: None,
             last: None,
             rows: Vec::new(),
-            epoch: FIXED_EPOCH,
             trust,
             walk: super::retention::AgeWalk::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -891,6 +891,10 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
         if self.rows.is_empty() {
             return Ok(());
         }
+        // The epoch the transaction's fence checked: the triggers refuse any other.
+        let epoch = self.tx.epoch.ok_or_else(|| {
+            AuditError::Storage("audit rows written in a transaction without the fence".into())
+        })?;
         let n = self.rows.len();
         let mut seq = Vec::with_capacity(n);
         let mut prev = Vec::with_capacity(n);
@@ -944,27 +948,9 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
              $11::text[], $12::text[], $13::text[], $14::text[], $15::text[], $16::text[], \
              $17::text[], $18::text[], $19::text[], $20::text[]) AS u ORDER BY 1",
             &[
-                &seq,
-                &prev,
-                &hash,
-                &id,
-                &at,
-                &decision,
-                &reason,
-                &subject,
-                &agents,
-                &depth,
-                &digest,
-                &leases,
-                &server,
-                &tool,
-                &args,
-                &session,
-                &policies,
-                &json,
-                &kind,
-                &chain,
-                &self.epoch,
+                &seq, &prev, &hash, &id, &at, &decision, &reason, &subject, &agents, &depth,
+                &digest, &leases, &server, &tool, &args, &session, &policies, &json, &kind, &chain,
+                &epoch,
             ],
         )?;
         let (top, top_hash) = self
@@ -974,7 +960,7 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
         let top = big(top, "seq")?;
         self.tx.execute(
             "UPDATE audit_head SET seq = $1, entry_hash = $2, epoch = $3 WHERE id = 1",
-            &[&top, &top_hash, &self.epoch],
+            &[&top, &top_hash, &epoch],
         )?;
         self.rows.clear();
         Ok(())
@@ -1167,7 +1153,7 @@ impl Inner {
             };
             store
                 .fence(&mut tx, true)
-                .and_then(|()| tx.batch("SET LOCAL synchronous_commit = on"))
+                .and_then(|_| tx.batch("SET LOCAL synchronous_commit = on"))
                 .map_err(|e| not(e, &mut records))?;
             let mut ctx = PgChainTx::new(&mut tx, true, &self.trust);
             let head = ctx.head_link().map_err(|e| not(e, &mut records))?;
@@ -1410,7 +1396,7 @@ impl AuditSink for PostgresAudit {
     /// Fails rather than answer over a hole: the rows past the floor are never missing.
     fn range(&self, from_seq: u64, n: usize) -> Result<Vec<AuditEntry>, AuditError> {
         let from = bound(from_seq);
-        let (floor, rows) = self.inner.store.snapshot(|tx| {
+        let (floor, rows) = self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let rows = tx.query(
                 concat!(
@@ -1433,7 +1419,7 @@ impl AuditSink for PostgresAudit {
     /// From the anchor this handle trusts (`trust.rs`), as the reads: an anchor nobody signed
     /// does not move where the walk starts.
     fn verify_chain(&self) -> Result<VerifyReport, AuditError> {
-        let (head, top, anchor) = self.inner.store.snapshot(|tx| {
+        let (head, top, anchor) = self.inner.store.fenced_snapshot(|tx| {
             let (head, top) = head_and_top(tx)?;
             Ok((
                 head,
@@ -1510,7 +1496,7 @@ impl AuditLog for PostgresAudit {
             return Err(AuditError::NoCheckpointSigner);
         }
         let trust = &self.inner.trust;
-        let (head, existing) = self.inner.store.snapshot(|tx| {
+        let (head, existing) = self.inner.store.fenced_snapshot(|tx| {
             let r = tx.query_one("SELECT seq, entry_hash FROM audit_head WHERE id = 1", &[])?;
             let seq = seq_of(get(&r, 0)?)?;
             let hash: String = get(&r, 1)?;
@@ -1536,7 +1522,7 @@ impl AuditLog for PostgresAudit {
         }
         let deadline = Instant::now() + SIGNING_BUDGET;
         self.request_pass(deadline, Some(now))?;
-        let signed = self.inner.store.read(|tx| {
+        let signed = self.inner.store.fenced_snapshot(|tx| {
             super::trust::SignedScan::new(head.0, u64::MAX, false, super::trust::SCAN_MAX)
                 .next(tx, trust)
         })?;
@@ -1551,7 +1537,7 @@ impl AuditLog for PostgresAudit {
     fn checkpoint_if_new(&self, now: OffsetDateTime) -> Result<Option<Checkpoint>, AuditError> {
         // The newest checkpoint that verifies: a row nobody signed does not make the head
         // look checkpointed.
-        let (head, last) = self.inner.store.snapshot(|tx| {
+        let (head, last) = self.inner.store.fenced_snapshot(|tx| {
             let head = super::trust::head_seq(tx)?;
             Ok((
                 head,
@@ -1575,7 +1561,7 @@ impl AuditLog for PostgresAudit {
     /// anchor names it): an export never ships a row nobody signed.
     fn checkpoints_between(&self, from: u64, to: u64) -> Result<Vec<Checkpoint>, AuditError> {
         let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let floor = super::trust::read_floor(tx, trust)?;
             let mut walk = super::trust::SignedScan::new(from.max(floor), to, false, i64::MAX);
             let mut out = Vec::new();
@@ -1592,7 +1578,7 @@ impl AuditLog for PostgresAudit {
         let Some(top) = before.checked_sub(1) else {
             return Ok(Vec::new());
         };
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let floor = super::trust::read_floor(tx, trust)?;
             let mut walk = super::trust::SignedScan::new(floor, top, true, i64::MAX);
             let mut out = Vec::new();
@@ -1609,7 +1595,7 @@ impl AuditLog for PostgresAudit {
     /// The first one at or after `seq` that verifies.
     fn checkpoint_covering(&self, seq: u64) -> Result<Option<Checkpoint>, AuditError> {
         let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let floor = super::trust::read_floor(tx, trust)?;
             super::trust::SignedScan::new(seq.max(floor), u64::MAX, false, i64::MAX).next(tx, trust)
         })
@@ -1785,7 +1771,7 @@ impl AuditLog for PostgresAudit {
         let Ok(at) = i64::try_from(seq) else {
             return Ok(None);
         };
-        let (floor, head, row) = self.inner.store.snapshot(|tx| {
+        let (floor, head, row) = self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             let head = super::trust::head_seq(tx)?;
             let row = tx.query_opt(
@@ -1853,7 +1839,7 @@ impl AuditLog for PostgresAudit {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let wanted: BTreeSet<&LeaseId> = leases.iter().copied().collect();
         let mut found: BTreeMap<LeaseId, AuditEntry> = BTreeMap::new();
-        let rows = self.inner.store.snapshot(|tx| {
+        let rows = self.inner.store.fenced_snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
             tx.query(
                 concat!(

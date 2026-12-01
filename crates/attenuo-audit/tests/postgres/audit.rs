@@ -30,7 +30,7 @@ pub(crate) fn setup(test: &str) -> Option<Schema> {
 /// A handle on the log of `schema`, its drain timer an hour apart (so that only the appends
 /// of a test drain pending rows, unless the test wakes it).
 pub(crate) fn log(schema: &Schema) -> PostgresAudit {
-    PostgresAudit::open(&schema.config)
+    PostgresAudit::open(&schema.config, &schema.fence)
         .expect("open the audit log")
         .with_drain_interval(StdDuration::from_secs(3600))
 }
@@ -152,15 +152,15 @@ fn the_triggers_keep_the_chain_and_the_head() {
         "P0001",
         "another record id",
     );
-    // An epoch older than the head's, or more than one past it.
-    for epoch in ["0", "a.epoch + 2"] {
+    // An epoch other than the leader epoch (1 here): older, or past it.
+    for epoch in ["0", "a.epoch + 1", "a.epoch + 2"] {
         refused_with(
             sql(
                 &schema,
                 &copy_row(1, 4).replace("a.epoch FROM", &format!("{epoch} FROM")),
             ),
             "P0001",
-            "the head's is 1",
+            "the leader epoch is 1",
         );
     }
     // A row at or below the head, even where no row is (here one deleted with the triggers
@@ -201,9 +201,15 @@ fn the_triggers_keep_the_chain_and_the_head() {
     for stmt in [
         "UPDATE audit_head SET seq = seq - 1 WHERE id = 1",
         "UPDATE audit_head SET epoch = epoch - 1 WHERE id = 1",
-        "UPDATE audit_head SET epoch = epoch + 2 WHERE id = 1",
     ] {
         refused_with(sql(&schema, stmt), "P0001", "only moves forward");
+    }
+    // The head's epoch is the leader epoch's, never one past it.
+    for stmt in [
+        "UPDATE audit_head SET epoch = epoch + 1 WHERE id = 1",
+        "UPDATE audit_head SET epoch = epoch + 2 WHERE id = 1",
+    ] {
+        refused_with(sql(&schema, stmt), "P0001", "moves at the leader epoch 1");
     }
     // Rows are never updated, deleted outside a prune, or truncated; neither are checkpoints,
     // the head or pending rows.

@@ -762,7 +762,7 @@ impl LeaseRegistry for PostgresLeaseStore {
     }
 
     fn preview_selected(&self, selector: &LeaseSelector) -> Result<SelectorRevocation, AuditError> {
-        self.snapshot(|tx| selected(tx, selector))
+        self.fenced_snapshot(|tx| selected(tx, selector))
     }
 
     fn revoke_selected(
@@ -846,7 +846,7 @@ pub(super) fn revoke_selected_in(
 
 impl LeaseTree for PostgresLeaseStore {
     fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        self.read(|tx| get_row(tx, lease))
+        self.fenced_snapshot(|tx| get_row(tx, lease))
     }
 
     fn parents(
@@ -857,7 +857,7 @@ impl LeaseTree for PostgresLeaseStore {
         // One query per chunk, each on its own, so a long list holds nothing back.
         for chunk in leases.chunks(1000) {
             let wanted: Vec<&str> = chunk.iter().map(|l| l.0.as_str()).collect();
-            let rows = self.read(|tx| {
+            let rows = self.fenced_snapshot(|tx| {
                 tx.query(
                     "SELECT id, parent FROM leases WHERE id = ANY($1)",
                     &[&wanted],
@@ -876,7 +876,7 @@ impl LeaseTree for PostgresLeaseStore {
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
-        self.snapshot(|tx| {
+        self.fenced_snapshot(|tx| {
             let Some(row) = get_row(tx, lease)? else {
                 return Ok(None);
             };
@@ -931,7 +931,7 @@ impl RunState for PostgresLeaseStore {
     }
 
     fn sessions(&self, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
-        self.read(|tx| sessions_of(tx, session))
+        self.fenced_snapshot(|tx| sessions_of(tx, session))
     }
 
     fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
@@ -955,7 +955,7 @@ impl RunState for PostgresLeaseStore {
     }
 
     fn labels(&self, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
-        self.read(|tx| {
+        self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT source, decision_id, seq, at FROM run_labels WHERE chain_id = $1 \
                  ORDER BY seq",
@@ -1100,7 +1100,7 @@ impl RunState for PostgresLeaseStore {
             .map(|f| self.span_key.hash(f).to_vec())
             .collect();
         let per = limit(MAX_SEQS_PER_PROBE);
-        self.read(|tx| {
+        self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT p.i, s.seq FROM unnest($2::bytea[]) WITH ORDINALITY AS p (h, i) \
                  CROSS JOIN LATERAL ( \
@@ -1124,7 +1124,7 @@ impl RunState for PostgresLeaseStore {
     }
 
     fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
-        self.snapshot(|tx| {
+        self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT coalesce(c.chain_id, r.chain_id), coalesce(r.n, 0), c.spans \
                  FROM run_span_counts c \

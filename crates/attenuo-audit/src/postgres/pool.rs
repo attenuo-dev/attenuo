@@ -22,7 +22,8 @@
 //! threads (`spawn_blocking`), never directly from an async task (PR 11).
 
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio_postgres::types::ToSql;
@@ -363,6 +364,8 @@ pub(crate) struct PgConn {
     broken: bool,
     /// `server_version_num`.
     pub(crate) server_version: u32,
+    /// `WARNING` notices the server sent, counted by the connection task.
+    warnings: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for PgConn {
@@ -376,7 +379,8 @@ impl std::fmt::Debug for PgConn {
 
 /// What [`PgConn::open`] connects with: a future that opens the connection and answers its
 /// client and the task that drives its socket.
-pub(crate) type Opened<C> = Result<(tokio_postgres::Client, C), AuditError>;
+pub(crate) type Opened<S, T> =
+    Result<(tokio_postgres::Client, tokio_postgres::Connection<S, T>), AuditError>;
 
 impl PgConn {
     fn client(&self) -> &tokio_postgres::Client {
@@ -477,20 +481,24 @@ impl PgConn {
     }
 
     /// Open a connection on a new runtime of its own: `connect` runs there, within `budget`,
-    /// and answers the client and the task that drives the socket, which is spawned there. On
-    /// a failure the runtime is shut down without waiting, so a host name lookup still running
-    /// on its blocking pool does not hold the caller past `budget`.
-    pub(crate) fn open<F, C>(connect: F, budget: Duration) -> Result<PgConn, AuditError>
+    /// and answers the client and the connection that drives the socket, which is spawned
+    /// there as a task. The task counts the `WARNING` notices the server sends
+    /// ([`warnings`](Self::warnings)), in the order of the socket: a notice sent before a
+    /// statement's answer is counted before the caller sees the answer. On a failure the
+    /// runtime is shut down without waiting, so a host name lookup still running on its
+    /// blocking pool does not hold the caller past `budget`.
+    pub(crate) fn open<F, S, T>(connect: F, budget: Duration) -> Result<PgConn, AuditError>
     where
-        F: std::future::Future<Output = Opened<C>> + Send,
-        C: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+        F: std::future::Future<Output = Opened<S, T>> + Send,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(db_error)?;
         let out = run(&rt, async { tokio::time::timeout(budget, connect).await });
-        let (client, connection) = match out {
+        let (client, mut connection) = match out {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 rt.shutdown_background();
@@ -501,10 +509,22 @@ impl PgConn {
                 return Err(db_error(DeadlineMissed { budget }));
             }
         };
+        let warnings = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&warnings);
         let task = rt.spawn(async move {
             // The connection task ends when the client is dropped or the socket fails; the
             // client's next call then reports the failure.
-            let _ = connection.await;
+            while let Some(Ok(message)) =
+                std::future::poll_fn(|cx| connection.poll_message(cx)).await
+            {
+                if let tokio_postgres::AsyncMessage::Notice(notice) = message {
+                    if notice.parsed_severity() == Some(tokio_postgres::error::Severity::Warning)
+                        || notice.severity() == "WARNING"
+                    {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
         });
         Ok(PgConn {
             rt: Some(rt),
@@ -514,7 +534,16 @@ impl PgConn {
             born: Instant::now(),
             broken: false,
             server_version: 0,
+            warnings,
         })
+    }
+
+    /// How many `WARNING` notices the server has sent on this connection so far. The
+    /// leader's renewal counts one sent during it as "not renewed": Postgres sends one when
+    /// a commit's wait for a synchronous standby was cancelled ("committed locally, but might
+    /// not have been replicated").
+    pub(crate) fn warnings(&self) -> u64 {
+        self.warnings.load(Ordering::SeqCst)
     }
 }
 

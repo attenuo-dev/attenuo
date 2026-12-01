@@ -263,11 +263,11 @@ impl AuditExportCursors for PostgresAudit {
     }
 
     fn export_cursor(&self, name: &str) -> Result<Option<ExportCursor>, AuditError> {
-        self.inner.store.read(|tx| cursor_in(tx, name))
+        self.inner.store.fenced_snapshot(|tx| cursor_in(tx, name))
     }
 
     fn export_cursors(&self) -> Result<Vec<ExportCursor>, AuditError> {
-        self.inner.store.read(all_cursors)
+        self.inner.store.fenced_snapshot(all_cursors)
     }
 
     fn export_mark_inflight(&self, name: &str, through: u64) -> Result<(), AuditError> {
@@ -286,7 +286,7 @@ impl AuditExportCursors for PostgresAudit {
     }
 
     fn export_blind_key(&self, name: &str) -> Result<Option<[u8; 32]>, AuditError> {
-        let v: Option<Vec<u8>> = self.inner.store.read(|tx| {
+        let v: Option<Vec<u8>> = self.inner.store.fenced_snapshot(|tx| {
             tx.query_opt(
                 "SELECT blind_key FROM audit_export_cursors WHERE name = $1",
                 &[&name],
@@ -305,7 +305,7 @@ impl AuditExportCursors for PostgresAudit {
     }
 
     fn export_prune_hold(&self) -> Result<Option<(u64, String)>, AuditError> {
-        self.inner.store.snapshot(|tx| {
+        self.inner.store.fenced_snapshot(|tx| {
             let (head, _) = head_of(tx)?;
             prune_bound(tx, head)
         })
@@ -367,7 +367,7 @@ impl AuditExportCursors for PostgresAudit {
     ) -> Result<Option<(u64, u64)>, AuditError> {
         // A read first: the write is needed only after a prune that passed the cursor while
         // the sink was not active, which is rare.
-        let behind = self.inner.store.snapshot(|tx| {
+        let behind = self.inner.store.fenced_snapshot(|tx| {
             let c = cursor_in(tx, name)?.ok_or_else(|| no_row(name))?;
             Ok(c.delivered_seq < floor_of(tx, &self.inner.trust)?.0)
         })?;
@@ -387,7 +387,7 @@ impl AuditExportCursors for PostgresAudit {
     }
 
     fn export_head(&self) -> Result<u64, AuditError> {
-        self.inner.store.read(|tx| Ok(head_of(tx)?.0))
+        self.inner.store.fenced_snapshot(|tx| Ok(head_of(tx)?.0))
     }
 }
 
