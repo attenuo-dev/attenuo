@@ -4,7 +4,8 @@
 //! and that no password reaches an error (here); the locks of section 2, each shown by a
 //! deterministic interleaving (`locks.rs`); and the connection rules: no TLS only to a socket
 //! or loopback address and only with SCRAM, the session timeouts, the pool's handling of
-//! broken connections (`connection.rs`).
+//! broken connections (`connection.rs`); and the audit log: its triggers, the runtime role,
+//! outcome-unknown commits, pending records and the races of the chain (`audit.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -13,6 +14,14 @@
 //! with `ATTENUO_TEST_POSTGRES_THROWAWAY=1` (a cluster made for the tests).
 #![cfg(feature = "postgres")]
 
+#[path = "../common/mod.rs"]
+mod common;
+
+mod audit;
+mod audit_age;
+mod audit_bound;
+mod audit_forged;
+mod audit_trust;
 mod connection;
 mod locks;
 
@@ -592,7 +601,7 @@ fn the_role_script_limits_the_runtime_role() {
     a.execute_batch(
         "DO $$ BEGIN IF (SELECT proconfig FROM pg_proc WHERE proname = 'run_spans_no_update' \
          AND pronamespace = 'attenuo'::regnamespace) \
-         IS DISTINCT FROM ARRAY['search_path=pg_catalog, attenuo'] \
+         IS DISTINCT FROM ARRAY['search_path=pg_catalog, attenuo, pg_temp'] \
          THEN RAISE EXCEPTION 'search_path'; END IF; END $$",
     )
     .unwrap();

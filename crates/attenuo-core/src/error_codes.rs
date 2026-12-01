@@ -283,6 +283,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("prune_in_progress", &[r(409, "prune_in_progress")], NO_RPC, "The rows of an earlier prune are still being deleted."),
     e("prune_live_run", &[r(409, "prune_live_run")], NO_RPC, "A run still in the lease registry has entries at or below the requested boundary."),
     e("prune_not_at_checkpoint", &[r(409, "prune_not_at_checkpoint")], NO_RPC, "The requested boundary is not a signed checkpoint that matches the log."),
+    e("prune_too_large", &[r(409, "prune_too_large")], NO_RPC, "The prune would delete more entries than one prune may on Postgres; prune through an earlier boundary first (the plan names one)."),
     e("prune_too_recent", &[r(409, "prune_too_recent")], NO_RPC, "The entry at the requested boundary is younger than `[audit.retention] min_age_seconds`."),
     e("rate_limited", &[r(429, "rate_limited")], &[j(TOO_MANY, 429)], "A rate limit is used up; retry after `Retry-After`."),
     e("reload_unavailable", &[r(409, "reload_unavailable")], NO_RPC, "The policy, the admin operators, the agents and peps, the issuer keys or the TLS certificate cannot be reloaded in this configuration (no policy file; a server not started from a config file; no `[server.tls]`)."),

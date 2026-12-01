@@ -84,6 +84,118 @@ pub fn entry_hash_from_json(seq: u64, prev_hash: &str, record_json: &str) -> Str
     sha256_bytes(&buf)
 }
 
+/// The columns of one stored audit row, as a database store reads them (SQLite and
+/// Postgres keep the same columns), for [`entry_from_columns`].
+pub(crate) struct EntryColumns {
+    pub(crate) seq: i64,
+    pub(crate) prev_hash: String,
+    pub(crate) entry_hash: String,
+    pub(crate) decision: String,
+    pub(crate) reason: String,
+    pub(crate) originating_subject: String,
+    pub(crate) agents: String,
+    pub(crate) chain_depth: i64,
+    pub(crate) chain_digest: String,
+    pub(crate) leases: String,
+    pub(crate) server: String,
+    pub(crate) tool: String,
+    pub(crate) arguments_digest: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) policy_ids: String,
+    pub(crate) record_json: String,
+    pub(crate) kind: String,
+    pub(crate) chain_id: Option<String>,
+}
+
+/// Rebuild an entry from its stored columns and cross-check the indexed columns against
+/// `record_json`.
+///
+/// The hash covers `record_json`; the denormalized columns exist for queries. If someone edits a
+/// column (say, flips `decision` from `deny` to `allow`) without touching the JSON, the hash would
+/// still verify, so the mismatch is surfaced as a corrupt entry instead.
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a negative seq, a `record_json` that does not decode or is not
+/// the canonical encoding of its record, or a column that disagrees with it;
+/// [`AuditError::Serde`] when a list cannot be encoded for the comparison.
+pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditError> {
+    let seq = u64::try_from(c.seq).map_err(|_| AuditError::Corrupt {
+        seq: 0,
+        detail: format!("negative seq {}", c.seq),
+    })?;
+    let corrupt = |detail: String| AuditError::Corrupt { seq, detail };
+    let record: DecisionRecord =
+        serde_json::from_str(&c.record_json).map_err(|e| corrupt(format!("record_json: {e}")))?;
+    // The hash covers the *decoded* record, and some decoders are lenient (RFC 3339 accepts any
+    // date/time separator, for instance), so a byte-level edit could decode to the same value.
+    // Rows are written in canonical (RFC 8785) form; anything that no longer round-trips was
+    // edited.
+    if canonical_record_json(&record) != c.record_json {
+        return Err(corrupt(
+            "record_json is not the canonical encoding of its record".into(),
+        ));
+    }
+
+    let expect = |name: &str, stored: &str, actual: &str| -> Result<(), AuditError> {
+        if stored == actual {
+            Ok(())
+        } else {
+            Err(corrupt(format!(
+                "column `{name}` ({stored}) disagrees with record_json ({actual})"
+            )))
+        }
+    };
+    expect("decision", &c.decision, record.decision.as_str())?;
+    expect("kind", &c.kind, record.kind.as_str())?;
+    if c.chain_id != record.chain_id {
+        return Err(corrupt(format!(
+            "column `chain_id` ({:?}) disagrees with record_json ({:?})",
+            c.chain_id, record.chain_id
+        )));
+    }
+    expect("reason", &c.reason, &record.reason)?;
+    expect(
+        "originating_subject",
+        &c.originating_subject,
+        &record.originating_subject,
+    )?;
+    expect("agents", &c.agents, &serde_json::to_string(&record.agents)?)?;
+    expect("chain_digest", &c.chain_digest, &record.chain_digest)?;
+    expect("leases", &c.leases, &serde_json::to_string(&record.leases)?)?;
+    expect("server", &c.server, &record.server)?;
+    expect("tool", &c.tool, &record.tool)?;
+    expect(
+        "arguments_digest",
+        &c.arguments_digest,
+        &record.arguments_digest,
+    )?;
+    expect(
+        "policy_ids",
+        &c.policy_ids,
+        &serde_json::to_string(&record.policy_ids)?,
+    )?;
+    if c.session_id != record.session_id {
+        return Err(corrupt(format!(
+            "column `session_id` ({:?}) disagrees with record_json ({:?})",
+            c.session_id, record.session_id
+        )));
+    }
+    if u64::try_from(c.chain_depth).ok() != Some(record.chain_depth as u64) {
+        return Err(corrupt(format!(
+            "column `chain_depth` ({}) disagrees with record_json ({})",
+            c.chain_depth, record.chain_depth
+        )));
+    }
+
+    Ok(AuditEntry {
+        seq,
+        prev_hash: c.prev_hash,
+        record,
+        entry_hash: c.entry_hash,
+    })
+}
+
 /// Result of walking the chain from the first entry to the head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyReport {

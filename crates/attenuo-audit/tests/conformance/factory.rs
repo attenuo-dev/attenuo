@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     AuditSink, AuditStore, LeaseStore, LeaseTree, MemoryAudit, MemoryLeaseStore, NodeMarker,
-    NoticeOutbox, ReplayStore, SqliteAudit, SqliteLeaseStore,
+    NoticeOutbox, PendingRecords, ReplayStore, SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_token::DetachedSigner;
 
@@ -34,9 +34,8 @@ pub enum Cap {
     /// [`Factory::edit`]: change stored audit rows behind the store's back, as someone with
     /// write access to the database could, so that a case can check that verify finds it.
     RawEdit,
-    /// Pending records (ADR-0037 section 5): a revocation, refund or grant written with its
-    /// record outside the chain, drained by the next append. Postgres only, from PR 6; no
-    /// backend has it yet.
+    /// Pending records (ADR-0037 section 5, [`PendingRecords`]): a revocation, refund or grant
+    /// written with its record outside the chain, drained by the next append. Postgres only.
     PendingRecords,
     /// The node marker ([`NodeMarker`]): the DPoP restart fence's `dpop_max_iat`.
     NodeMarker,
@@ -93,6 +92,8 @@ pub struct Db {
     pub audit: Option<Arc<dyn AuditStore>>,
     /// `Some` exactly when the factory has [`Cap::NodeMarker`].
     pub marker: Option<Arc<dyn NodeMarker>>,
+    /// `Some` exactly when the factory has [`Cap::PendingRecords`].
+    pub pending: Option<Arc<dyn PendingRecords>>,
     /// `Some` exactly when the factory has [`Cap::LeaseTree`].
     pub tree: Option<Arc<dyn LeaseTree>>,
     /// The database file, kept alive as long as a handle on it is, and the options it was
@@ -112,6 +113,7 @@ impl Db {
             log: self.log.clone(),
             audit: self.audit.clone(),
             marker: self.marker.clone(),
+            pending: self.pending.clone(),
             tree: self.tree.clone(),
             file: self.file.clone(),
             #[cfg(feature = "postgres")]
@@ -138,6 +140,13 @@ impl Db {
         self.marker
             .as_deref()
             .expect("a case that uses the node marker needs Cap::NodeMarker")
+    }
+
+    /// The pending records; the case must need [`Cap::PendingRecords`].
+    pub fn pending(&self) -> &(dyn PendingRecords + 'static) {
+        self.pending
+            .as_deref()
+            .expect("a case that uses pending records needs Cap::PendingRecords")
     }
 
     /// The lease tree reads; the case must need [`Cap::LeaseTree`].
@@ -214,6 +223,7 @@ impl Factory for Memory {
             log: Arc::new(MemoryAudit::new()),
             audit: None,
             marker: None,
+            pending: None,
             tree: None,
             file: None,
             #[cfg(feature = "postgres")]
@@ -252,6 +262,7 @@ fn sqlite_db(
         log: log.clone(),
         audit: Some(log),
         marker: Some(leases.clone()),
+        pending: None,
         tree: Some(leases),
         file,
         #[cfg(feature = "postgres")]
@@ -382,11 +393,19 @@ impl Factory for SqliteMemory {
     }
 }
 
-/// What the Postgres backend offers today: its lease store, with the outbox and the tree
-/// reads, on one database many handles reach. The audit log, pending records and the node
-/// marker come with PR 6. Here even in a build without the backend, so that the skip list is
-/// checked against it in every build.
-pub const POSTGRES_CAPS: &[Cap] = &[Cap::SecondHandle, Cap::Outbox, Cap::LeaseTree];
+/// What the Postgres backend offers: its lease store, with the outbox, the tree reads and the
+/// node marker, and its audit log ([`attenuo_audit::PostgresAudit`]) with pending records, on
+/// one database many handles reach. Here even in a build without the backend, so that the
+/// skip list is checked against it in every build.
+pub const POSTGRES_CAPS: &[Cap] = &[
+    Cap::SecondHandle,
+    Cap::Outbox,
+    Cap::SignedLog,
+    Cap::RawEdit,
+    Cap::PendingRecords,
+    Cap::NodeMarker,
+    Cap::LeaseTree,
+];
 
 #[cfg(feature = "postgres")]
 pub use pg::Postgres;
@@ -395,23 +414,24 @@ pub use pg::Postgres;
 mod pg {
     use std::sync::Arc;
 
-    use attenuo_audit::{MemoryAudit, PasswordSource, PostgresConfig, PostgresLeaseStore};
+    use attenuo_audit::{PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore};
 
-    use super::{Cap, Db, Edit, Factory, Options, POSTGRES_CAPS};
+    use super::{Db, Edit, Factory, Options, POSTGRES_CAPS};
+    use crate::factory::Cap;
 
-    /// [`PostgresLeaseStore`] on a schema of its own per database (a fresh, random name,
-    /// migrated by [`Factory::open`] and dropped with the database's last handle), on the
-    /// test database. The audit log is a [`MemoryAudit`] shared by the database's handles
-    /// until the Postgres log exists (PR 6); the cases that need more of a log are skipped.
+    /// [`PostgresLeaseStore`] and [`PostgresAudit`] on a schema of their own per database (a
+    /// fresh, random name, migrated by [`Factory::open`] and dropped with the database's last
+    /// handle), on the test database. Each handle opens its own stores, as a second server
+    /// process would.
     pub struct Postgres {
         base: PostgresConfig,
     }
 
-    /// One database of the suite: its schema, the log its handles share, and a handle that
-    /// drops the schema when the last [`Db`] on it goes.
+    /// One database of the suite: its schema, the options its log is opened with, and a
+    /// handle that drops the schema when the last [`Db`] on it goes.
     pub(super) struct Schema {
         config: PostgresConfig,
-        log: Arc<MemoryAudit>,
+        opts: Options,
         admin: PostgresLeaseStore,
     }
 
@@ -436,18 +456,18 @@ mod pg {
             base.checkout_timeout = std::time::Duration::from_secs(30);
             base.io_timeout = std::time::Duration::from_secs(30);
             let f = Self { base };
-            f.schema().map_err(|e| e.to_string())?;
+            f.schema(Options::default()).map_err(|e| e.to_string())?;
             Ok(f)
         }
 
-        fn schema(&self) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
+        fn schema(&self, opts: Options) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
             let mut config = self.base.clone();
             config.schema = format!("conformance_{}", uuid::Uuid::new_v4().simple());
             PostgresLeaseStore::migrate(&config)?;
             let admin = PostgresLeaseStore::open(&config)?;
             Ok(Arc::new(Schema {
                 config,
-                log: Arc::new(MemoryAudit::new()),
+                opts,
                 admin,
             }))
         }
@@ -456,17 +476,28 @@ mod pg {
             let leases = Arc::new(
                 PostgresLeaseStore::open(&schema.config).expect("open the Postgres store"),
             );
+            let mut log = PostgresAudit::open(&schema.config).expect("open the Postgres audit log");
+            if let Some((signer, every)) = &schema.opts.checkpoints {
+                log = log.with_checkpointing(signer.clone(), *every);
+            }
+            let log = Arc::new(log);
             Db {
                 leases: leases.clone(),
                 outbox: Some(leases.clone()),
-                log: schema.log.clone(),
-                audit: None,
-                marker: None,
+                log: log.clone(),
+                audit: Some(log.clone()),
+                marker: Some(leases.clone()),
+                pending: Some(log),
                 tree: Some(leases),
                 file: None,
                 pg: Some(schema),
             }
         }
+    }
+
+    /// `text` as a SQL string literal.
+    fn lit(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "''"))
     }
 
     impl Factory for Postgres {
@@ -479,19 +510,59 @@ mod pg {
         }
 
         fn open_with(&self, opts: Options) -> Db {
-            assert!(
-                opts.checkpoints.is_none(),
-                "the Postgres backend has no signed log yet (no Cap::SignedLog)"
-            );
-            Self::handle(self.schema().expect("a fresh Postgres schema"))
+            Self::handle(self.schema(opts).expect("a fresh Postgres schema"))
         }
 
         fn open_second(&self, db: &Db) -> Db {
             Self::handle(db.pg.clone().expect("a Postgres handle has its schema"))
         }
 
-        fn edit(&self, _: &Db, _: Edit) {
-            panic!("the Postgres backend has no audit rows yet (no Cap::RawEdit)")
+        /// The change, as the owner or a superuser could make it: the triggers that keep the
+        /// audit tables append-only are off for the transaction (`session_replication_role =
+        /// replica`, which takes a superuser), the table constraints are not.
+        fn edit(&self, db: &Db, edit: Edit) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            let statements: Vec<String> = match edit {
+                Edit::RecordTool { seq, from, to } => {
+                    let from = lit(&format!("\"tool\":\"{from}\""));
+                    vec![format!(
+                        "UPDATE audit SET record_json = replace(record_json, {from}, {}), \
+                         tool = {} WHERE seq = {seq} AND strpos(record_json, {from}) > 0",
+                        lit(&format!("\"tool\":\"{to}\"")),
+                        lit(&to),
+                    )]
+                }
+                Edit::DeleteEntry(seq) => vec![format!("DELETE FROM audit WHERE seq = {seq}")],
+                // Through a free seq: the key is checked row by row, and `seq > 0` holds.
+                Edit::SwapEntries(a, b) => {
+                    let tmp = i64::MAX;
+                    vec![
+                        format!("UPDATE audit SET seq = {tmp} WHERE seq = {a}"),
+                        format!("UPDATE audit SET seq = {a} WHERE seq = {b}"),
+                        format!("UPDATE audit SET seq = {b} WHERE seq = {tmp}"),
+                    ]
+                }
+                Edit::CheckpointHeadHash { seq, hash } => vec![format!(
+                    "UPDATE checkpoints SET head_hash = {} WHERE seq = {seq}",
+                    lit(&hash)
+                )],
+            };
+            // Each statement must change a row, or the edit is not what the case asked for.
+            let body: String = statements
+                .iter()
+                .map(|s| {
+                    format!("{s}; IF NOT FOUND THEN RAISE EXCEPTION 'the edit changed nothing'; END IF; ")
+                })
+                .collect();
+            let sql = format!("DO $edit$ BEGIN {body}END $edit$");
+            schema
+                .admin
+                .with_write_tx(|_, tx| {
+                    tx.batch(&format!(
+                        "SET LOCAL session_replication_role = replica; {sql}"
+                    ))
+                })
+                .expect("edit the Postgres database");
         }
     }
 }

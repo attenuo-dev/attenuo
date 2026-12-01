@@ -290,37 +290,7 @@ impl ApprovalStore for PostgresLeaseStore {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        let decided = fmt_time(now)?;
-        self.write(|tx| {
-            // The lease's root first (as every write to the tree), then the approval's row.
-            let lease = approval_in(tx, id, false)?
-                .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?
-                .lease;
-            lock_roots(tx, &[&lease])?;
-            let mut a = approval_in(tx, id, true)?
-                .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-            rules::decidable(&a, now)?;
-            rules::live_lease(&a.lease, get_row(tx, &a.lease)?.as_ref(), now)?;
-            a.state = if grant {
-                ApprovalState::Granted
-            } else {
-                ApprovalState::Declined
-            };
-            a.approver = Some(approver.clone());
-            a.decided_at = Some(now);
-            tx.execute(
-                "UPDATE approvals SET state = $2, approver_subject = $3, approver_method = $4, \
-                 decided_at = $5 WHERE id = $1 AND state = 'pending'",
-                &[
-                    &id,
-                    &a.state.as_str(),
-                    &approver.subject,
-                    &approver.method.as_str(),
-                    &decided,
-                ],
-            )?;
-            Ok(a)
-        })
+        self.write(|tx| decide_in(tx, id, grant, approver, now))
     }
 
     fn take_approval(
@@ -407,4 +377,44 @@ impl ApprovalStore for PostgresLeaseStore {
         self.write(|tx| tx.execute("DELETE FROM approvals WHERE id = $1", &[&id]))?;
         Ok(())
     }
+}
+
+/// [`ApprovalStore::decide_approval`] in the caller's write transaction (the store's, or a
+/// pending record's, `postgres/pending.rs`).
+pub(super) fn decide_in(
+    tx: &mut Tx<'_>,
+    id: &str,
+    grant: bool,
+    approver: &Approver,
+    now: OffsetDateTime,
+) -> Result<Approval, AuditError> {
+    let decided = fmt_time(now)?;
+    // The lease's root first (as every write to the tree), then the approval's row.
+    let lease = approval_in(tx, id, false)?
+        .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?
+        .lease;
+    lock_roots(tx, &[&lease])?;
+    let mut a =
+        approval_in(tx, id, true)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
+    rules::decidable(&a, now)?;
+    rules::live_lease(&a.lease, get_row(tx, &a.lease)?.as_ref(), now)?;
+    a.state = if grant {
+        ApprovalState::Granted
+    } else {
+        ApprovalState::Declined
+    };
+    a.approver = Some(approver.clone());
+    a.decided_at = Some(now);
+    tx.execute(
+        "UPDATE approvals SET state = $2, approver_subject = $3, approver_method = $4, \
+         decided_at = $5 WHERE id = $1 AND state = 'pending'",
+        &[
+            &id,
+            &a.state.as_str(),
+            &approver.subject,
+            &approver.method.as_str(),
+            &decided,
+        ],
+    )?;
+    Ok(a)
 }

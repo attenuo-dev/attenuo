@@ -24,8 +24,8 @@
 //!
 //! Plan item to cases: 1 `leases_*`; 2 `register_race_*`; 3 `write_once_*`; 4 `run_state_*`;
 //! 5 `approvals_*`; 6 `limits_*`; 7 `replay_*`; 8 `outbox_*`; 9 `audit_*`; 10
-//! `checkpoint_conflict_*`; 11 `boundary_batch_*`; 12 `pending_records_*` (Postgres only, from
-//! PR 6); 13 `two_handles_*`; 14 `retention_*`.
+//! `checkpoint_conflict_*`; 11 `boundary_batch_*`; 12 `pending_records_*` (Postgres only);
+//! 13 `two_handles_*`; 14 `retention_*`.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -184,7 +184,7 @@ macro_rules! with_cases {
             // Item 11. A batch at a boundary the signer cannot sign.
             boundary_batch_only_slack_records_get_through => cases::signed_log::a_batch_at_an_unsignable_boundary, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
-            pending_records_drained_and_refused_at_the_bound => cases::pending_records::placeholder, [PendingRecords];
+            pending_records_drained_and_refused_at_the_bound => cases::pending_records::drained_and_refused_at_the_bound, [PendingRecords];
             // Item 13. Concurrency, with two handles where the backend has them.
             two_handles_charges_never_pass_the_limit => cases::two_handles::charges_never_pass_the_limit, [];
             two_handles_decides_have_one_winner => cases::two_handles::decides_have_one_winner, [];

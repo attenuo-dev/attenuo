@@ -23,14 +23,47 @@
 //!   inactive, not revoked), and the lease is then left whose parent the sweep deletes; it
 //!   becomes the top of a run of its own. An exchange never asks this (it needs its parent
 //!   live), so the stricter answer costs nothing and leaves no lease without its parent.
+//!
+//! **Postgres** (PR 6):
+//!
+//! - An export cursor committed past the head of the log: refused (`AuditError::Storage`)
+//!   and the cursor stays; SQLite moves the cursor there. The exporter only commits what it
+//!   read, so neither answer is reached in use; Postgres takes the stricter one, fail closed.
+//! - A record that holds the character U+0000 (in its JSON text, the escape `\u0000`):
+//!   SQLite stores it; Postgres refuses it before anything is written
+//!   (`AuditError::Storage`), because its JSON functions, which the chain trigger runs, cannot
+//!   hold that character. A tool's arguments are kept as a digest, a session id as a digest
+//!   and a revocation's reason in the arguments, so none of them brings it in. Two callers
+//!   can: an MCP client, through the name of a call the proxy refuses as `invalid_name`, and
+//!   whoever sets a user subject (the admin API, an IdP's `sub`). The server does not use the
+//!   Postgres store yet; its wiring (PR 9) denies such a request before its record is built
+//!   (ADR-0037, the note of PR 6).
+//! - A stored checkpoint whose signature does not verify under the handle's keys:
+//!   `checkpoints_between`, `checkpoints_before` and `checkpoint_covering` leave it out on
+//!   Postgres, and list it on SQLite. On Postgres the runtime role may insert checkpoint rows,
+//!   so the store hands out only the ones it verified (`postgres/trust.rs`); on SQLite only
+//!   the store writes the file. A signed verify reports the row on both.
+//! - The age of the rows a prune deletes: Postgres looks at the time of every row from the
+//!   floor to the boundary, SQLite at the boundary's alone (its plan searches the times as if
+//!   they grew with the seqs). On Postgres the runtime role can append a row of any time, so
+//!   a row dated long ago at the boundary would otherwise let a prune delete young rows below
+//!   it; on SQLite only the store writes the file, and its one writer stamps the records as
+//!   they come. A caller that appends a record dated before the ones it follows sees the
+//!   difference.
+//! - One prune deletes at most 250,000 entries on Postgres, as its age check reads every one
+//!   of them under the head's lock: the plan stops there (`prune_too_large`) and a prune past
+//!   it is refused with that guard. SQLite has no cap. Not asserted here (it needs that many
+//!   rows); `tests/postgres/audit_age.rs` runs it with a small cap.
 
-use attenuo_audit::{AuditError, LeaseStore, ReplayOutcome, RunLabel};
+use attenuo_audit::{
+    AuditError, ExportProgress, ExportSinkSpec, ExportStart, LeaseStore, ReplayOutcome, RunLabel,
+};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use time::Duration;
 
 use crate::cases::leases::{known, prune_until_deleting, wide_run, RETAIN};
-use crate::common::t0;
+use crate::common::{record, t0};
 use crate::factory::{Factory, Memory, Sqlite};
 use crate::postgres::factory_or_skip;
 
@@ -328,4 +361,131 @@ fn new_lease_under_a_run_being_deleted_sqlite_registers_postgres_refuses() {
         }
     }
     assert!(known(s, &["w", "w-c0", "w-c0-late"]).is_empty());
+}
+
+/// An export cursor committed past the head: SQLite moves it there, Postgres refuses.
+#[test]
+fn export_commit_past_the_head_sqlite_moves_postgres_refuses() {
+    let commit = |f: &dyn Factory| {
+        let (_, _, db) = crate::cases::signed_log::signed(f, 5);
+        let log = db.audit();
+        crate::cases::signed_log::fill_signed(log, 0, 3);
+        let sink = ExportSinkSpec {
+            name: "s".into(),
+            max_lag_records: None,
+            start: ExportStart::Beginning,
+        };
+        log.export_register(&[sink], crate::cases::signed_log::now())
+            .unwrap();
+        let p = ExportProgress {
+            after: 0,
+            through: 9,
+            through_hash: "0".repeat(64),
+            last_sent: Some(9),
+        };
+        let out = log.export_commit("s", &p, crate::cases::signed_log::now());
+        (out, log.export_cursor("s").unwrap().unwrap().delivered_seq)
+    };
+    let (out, delivered) = commit(&Sqlite);
+    assert_eq!(out.unwrap().delivered_seq, 9);
+    assert_eq!(delivered, 9);
+    let Some(f) = factory_or_skip("export_commit_past_the_head_sqlite_moves_postgres_refuses")
+    else {
+        return;
+    };
+    let (out, delivered) = commit(&*f);
+    assert!(matches!(out, Err(AuditError::Storage(_))), "{out:?}");
+    assert_eq!(delivered, 0);
+}
+
+/// A record holding U+0000: SQLite stores it, Postgres refuses it and writes nothing.
+#[test]
+fn a_record_with_u0000_sqlite_stores_postgres_refuses() {
+    let append = |f: &dyn Factory| {
+        let db = f.open();
+        let log = db.audit();
+        log.append(record(0)).unwrap();
+        let mut r = record(1);
+        r.reason = "before\u{0}after".into();
+        let out = log.append(r);
+        (
+            out,
+            log.checkpoint().unwrap().0,
+            log.append(record(2)).unwrap().seq,
+        )
+    };
+    let (out, len, next) = append(&Sqlite);
+    assert_eq!(out.unwrap().seq, 2);
+    assert_eq!((len, next), (2, 3));
+    let Some(f) = factory_or_skip("a_record_with_u0000_sqlite_stores_postgres_refuses") else {
+        return;
+    };
+    let (out, len, next) = append(&*f);
+    assert!(
+        matches!(&out, Err(AuditError::Storage(m)) if m.contains("U+0000")),
+        "{out:?}"
+    );
+    assert_eq!((len, next), (1, 2));
+}
+
+/// A checkpoint row that does not verify: SQLite lists it, Postgres leaves it out of every
+/// checkpoint read; the signed verify reports it on both.
+#[test]
+fn a_checkpoint_that_does_not_verify_sqlite_lists_postgres_leaves_out() {
+    use crate::cases::signed_log::{checkpoint_seqs, fill_signed, signed};
+    use crate::support::keys;
+    let run = |f: &dyn Factory| {
+        let (_, issuer, db) = signed(f, 100);
+        let log = db.audit();
+        fill_signed(log, 0, 3);
+        log.checkpoint_signed(t0() + Duration::hours(1)).unwrap();
+        f.edit(
+            &db,
+            crate::factory::Edit::CheckpointHeadHash {
+                seq: 3,
+                hash: "0".repeat(64),
+            },
+        );
+        (
+            checkpoint_seqs(log),
+            log.checkpoints_before(10, 5).unwrap().len(),
+            log.checkpoint_covering(1).unwrap().map(|c| c.seq),
+            log.verify_chain_signed(&keys(&issuer)).unwrap().ok,
+        )
+    };
+    assert_eq!(run(&Sqlite), (vec![3], 1, Some(3), false));
+    let Some(f) =
+        factory_or_skip("a_checkpoint_that_does_not_verify_sqlite_lists_postgres_leaves_out")
+    else {
+        return;
+    };
+    assert_eq!(run(&*f), (vec![], 0, None, false));
+}
+
+/// A young row, then an old-dated one at a checkpoint: SQLite's plan prunes through the old
+/// row (it looks at the boundary's time), Postgres's prunes nothing (the young row is in the
+/// range).
+#[test]
+fn a_back_dated_boundary_sqlite_plans_through_it_postgres_does_not() {
+    use crate::cases::signed_log::{limits, signed};
+    use attenuo_audit::{PlanBound, PruneGuard};
+    let run = |f: &dyn Factory| {
+        let (_, _, db) = signed(f, 100);
+        let log = db.audit();
+        let limits = limits();
+        let mut young = record(0);
+        young.at = limits.now - Duration::hours(1);
+        log.append(young).unwrap();
+        log.append(record(1)).unwrap();
+        log.checkpoint_signed(limits.now).unwrap();
+        let plan = log.prune_plan(PlanBound::Through(2), &limits).unwrap();
+        (plan.through, plan.guards.limited_by)
+    };
+    assert_eq!(run(&Sqlite), (Some(2), None));
+    let Some(f) =
+        factory_or_skip("a_back_dated_boundary_sqlite_plans_through_it_postgres_does_not")
+    else {
+        return;
+    };
+    assert_eq!(run(&*f), (None, Some(PruneGuard::TooRecent.code())));
 }

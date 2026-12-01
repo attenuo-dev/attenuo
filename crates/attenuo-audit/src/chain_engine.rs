@@ -29,7 +29,10 @@ use attenuo_core::DecisionRecord;
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::checkpoint::{Anchor, Checkpoint};
+use crate::checkpoint::{
+    verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
+    Start,
+};
 use crate::error::AuditError;
 use crate::log::{canonical_record_json, entry_hash_from_json, AuditEntry};
 use crate::prune::{AnchorState, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, StoredAnchor};
@@ -166,7 +169,9 @@ pub(crate) trait ChainTx {
     /// A store fault, including a seq or an entry hash that is stored already.
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError>;
 
-    /// The checkpoint stored at `seq`, if any.
+    /// The checkpoint stored at `seq`, if any. On Postgres, only one whose signature
+    /// verifies under a key the handle trusts (`postgres/trust.rs`): the runtime role may
+    /// insert checkpoint rows.
     ///
     /// # Errors
     ///
@@ -192,7 +197,8 @@ pub(crate) trait CheckpointTx: ChainTx {
     /// A store fault, or [`AuditError::Corrupt`] for a row that does not decode.
     fn entry(&mut self, seq: u64) -> Result<Option<AuditEntry>, AuditError>;
 
-    /// The newest anchor (the largest `through_seq`), if any.
+    /// The newest anchor (the largest `through_seq`), if any. On Postgres, the newest one
+    /// whose signature verifies under a key the handle trusts (`postgres/trust.rs`).
     ///
     /// # Errors
     ///
@@ -213,7 +219,8 @@ pub(crate) trait PruneTx: CheckpointTx {
     ///
     /// # Errors
     ///
-    /// A store fault.
+    /// A store fault. On Postgres also an error when the newest anchor row, or that one,
+    /// does not verify under a key the handle trusts: no prune runs past it.
     fn deleting_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError>;
 
     /// `(entry_hash, at)` of the entry at `seq` as stored (`at` as RFC 3339 text), read
@@ -223,6 +230,29 @@ pub(crate) trait PruneTx: CheckpointTx {
     ///
     /// A store fault.
     fn entry_link(&mut self, seq: u64) -> Result<Option<(String, String)>, AuditError>;
+
+    /// The first entry in `(floor, through]` written after `cutoff`, with its time: what the
+    /// age guard refuses. By default only the entry at `through` is looked at, as on SQLite,
+    /// whose one writer stamps the times in the order of the seqs. Postgres looks at every
+    /// entry in the range: the runtime role can append rows of any time (ADR-0037's update of
+    /// PR 6), so the boundary's time says nothing of the rows below it.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or a stored time that does not parse.
+    fn first_too_recent(
+        &mut self,
+        floor: u64,
+        through: u64,
+        cutoff: OffsetDateTime,
+    ) -> Result<Option<(u64, OffsetDateTime)>, AuditError> {
+        let _ = floor;
+        let Some((_, at)) = self.entry_link(through)? else {
+            return Ok(None);
+        };
+        let at = parse_time(&at)?;
+        Ok((at > cutoff).then_some((through, at)))
+    }
 
     /// The first seq of any delegation chain whose root lease is still in the registry.
     ///
@@ -486,7 +516,8 @@ pub(crate) enum Outcome {
 
 /// The rule of ADR-0037 section 10 for a commit whose outcome was open, the same for every
 /// store: `found` is the store's lookup of the first record id of `entries` (the entries the
-/// transaction wrote), as `(seq, entry_hash)` of the row that holds it, and `left_open` says
+/// transaction wrote; Postgres passes its last entry alone), as `(seq, entry_hash)` of the
+/// row that holds it, and `left_open` says
 /// whether the store's transaction was still open right after the failed commit (the store
 /// then rolled it back before the lookup, and the lookup fails if it could not).
 ///
@@ -1113,8 +1144,8 @@ fn check_guards<T: PruneTx + ?Sized>(
     }
     let cp = tx.checkpoint_at(through)?;
     let link = tx.entry_link(through)?;
-    let (cp, at) = match (cp, link) {
-        (Some(cp), Some((hash, at))) if cp.head_hash == hash => (cp, at),
+    let cp = match (cp, link) {
+        (Some(cp), Some((hash, _))) if cp.head_hash == hash => cp,
         _ => {
             return Err(refused(
                 PruneGuard::NotAtCheckpoint,
@@ -1125,12 +1156,11 @@ fn check_guards<T: PruneTx + ?Sized>(
             ))
         }
     };
-    let at = parse_time(&at)?;
-    if at > age_cutoff(limits) {
+    if let Some((seq, at)) = tx.first_too_recent(floor, through, age_cutoff(limits))? {
         return Err(refused(
             PruneGuard::TooRecent,
             format!(
-                "the entry at seq {through} was written at {}, less than [audit.retention] \
+                "the entry at seq {seq} was written at {}, less than [audit.retention] \
                  min_age_seconds ({}) ago",
                 fmt_utc(at),
                 limits.min_age.whole_seconds()
@@ -1414,10 +1444,17 @@ pub(crate) fn prune_sign(
 /// another prune committed, the key was swapped): nothing is written, and a new request signs
 /// again.
 fn moved(what: &str) -> AuditError {
-    AuditError::Storage(format!(
-        "{what} changed between the prune's signatures and its transaction; nothing was \
-         written, try again"
-    ))
+    AuditError::Storage(format!("{what} {MOVED}; nothing was written, try again"))
+}
+
+/// What [`moved`] says happened.
+const MOVED: &str = "changed between the prune's signatures and its transaction";
+
+/// Whether `e` is a prune refused because the log moved between its signatures and its
+/// transaction ([`prune_commit`]): nothing was written, and the prune can be run again.
+#[cfg(feature = "postgres")]
+pub(crate) fn is_moved(e: &AuditError) -> bool {
+    matches!(e, AuditError::Storage(m) if m.contains(MOVED))
 }
 
 /// The transaction of a prune signed by [`prune_sign`], inside `tx`; the store then commits
@@ -1502,6 +1539,117 @@ pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
         created_before: inserted.then_some(before),
         created: Some(s.anchor.clone()),
     })
+}
+
+/// `verify_chain_signed` of a log with anchors (`anchors` oldest first, read in the same
+/// snapshot as `upper` and `checkpoints`).
+///
+/// The newest anchor decides where the log starts. When its signature verifies and the stored
+/// checkpoint at its `through_seq` verifies and names its `through_hash`, the retained entries
+/// are walked from `through_seq + 1` ([`Start::Anchored`]), and the entry at its `prune_seq`
+/// must be its prune record ([`Anchor::check_prune_record`]). Otherwise the anchor is reported
+/// in `bad_anchors` and every row is walked from genesis, as for a log never pruned: a prefix
+/// cut without a valid anchor is a broken chain at its first row. Older anchors are checked for
+/// their signature and that each names the one before it (`previous_through_seq`); their
+/// checkpoints and prune records may be pruned by a later prune.
+///
+/// `entries(after)` walks the stored entries in seq order up to the store's upper bound, from
+/// `after + 1` (from the first when `None`), each row that does not decode as its
+/// [`AuditError::Corrupt`].
+///
+/// # Errors
+///
+/// A store fault the walk meets.
+pub(crate) fn verify_pruned<I>(
+    mut entries: impl FnMut(Option<u64>) -> I,
+    checkpoints: &[Checkpoint],
+    anchors: &[StoredAnchor],
+    keys: &CheckpointKeys,
+) -> Result<SignedVerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    let mut bad: Vec<BadAnchor> = Vec::new();
+    let fail = |bad: &mut Vec<BadAnchor>, a: &Anchor, reason: String| {
+        bad.push(BadAnchor {
+            through_seq: a.through_seq,
+            reason,
+        })
+    };
+    let mut previous: Option<u64> = None;
+    for s in anchors {
+        let a = &s.anchor;
+        if let Err(reason) = keys.verify_anchor(a) {
+            fail(&mut bad, a, reason);
+        } else if a.previous_through_seq != previous {
+            fail(
+                &mut bad,
+                a,
+                format!(
+                    "previous_through_seq is {:?}, but the anchor before it is through {:?}",
+                    a.previous_through_seq, previous
+                ),
+            );
+        }
+        previous = Some(a.through_seq);
+    }
+    let newest = &anchors[anchors.len() - 1].anchor;
+    let newest_ok = !bad.iter().any(|b| b.through_seq == newest.through_seq)
+        && match checkpoints.iter().find(|c| c.seq == newest.through_seq) {
+            None => {
+                fail(
+                    &mut bad,
+                    newest,
+                    "no stored checkpoint at through_seq (it is never pruned)".into(),
+                );
+                false
+            }
+            Some(cp) if keys.verify(cp).is_err() || cp.head_hash != newest.through_hash => {
+                fail(
+                    &mut bad,
+                    newest,
+                    "the checkpoint at through_seq does not verify or names another hash".into(),
+                );
+                false
+            }
+            Some(_) => true,
+        };
+    let mut report = if newest_ok {
+        let b = newest.through_seq;
+        let mut prune_record: Option<Result<(), String>> = None;
+        let walked = entries(Some(b)).into_iter().inspect(|item| {
+            if let Ok(e) = item {
+                if e.seq == newest.prune_seq {
+                    prune_record = Some(newest.check_prune_record(e));
+                }
+            }
+        });
+        let retained: Vec<Checkpoint> =
+            checkpoints.iter().filter(|c| c.seq >= b).cloned().collect();
+        let report = verify_with_checkpoints(
+            walked,
+            &retained,
+            keys,
+            Start::Anchored {
+                seq: b,
+                hash: newest.through_hash.clone(),
+            },
+        )?;
+        match prune_record {
+            Some(Ok(())) => {}
+            Some(Err(reason)) => fail(&mut bad, newest, reason),
+            None => fail(&mut bad, newest, "no entry at prune_seq".into()),
+        }
+        report
+    } else {
+        verify_with_checkpoints(entries(None), checkpoints, keys, Start::Genesis)?
+    };
+    report.anchors = anchors.len() as u64;
+    if !bad.is_empty() {
+        report.ok = false;
+    }
+    report.bad_anchors = bad;
+    Ok(report)
 }
 
 #[cfg(test)]

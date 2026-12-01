@@ -212,6 +212,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `prune_in_progress` | 409 |  |  | The rows of an earlier prune are still being deleted. |
 | `prune_live_run` | 409 |  |  | A run still in the lease registry has entries at or below the requested boundary. |
 | `prune_not_at_checkpoint` | 409 |  |  | The requested boundary is not a signed checkpoint that matches the log. |
+| `prune_too_large` | 409 |  |  | The prune would delete more entries than one prune may on Postgres; prune through an earlier boundary first (the plan names one). |
 | `prune_too_recent` | 409 |  |  | The entry at the requested boundary is younger than `[audit.retention] min_age_seconds`. |
 | `rate_limited` | 429 | `-32007` (429) |  | A rate limit is used up; retry after `Retry-After`. |
 | `reload_unavailable` | 409 |  |  | The policy, the admin operators, the agents and peps, the issuer keys or the TLS certificate cannot be reloaded in this configuration (no policy file; a server not started from a config file; no `[server.tls]`). |
@@ -1064,6 +1065,7 @@ From then on every read starts at B + 1. The rows at or below B are deleted afte
 | --- | --- |
 | `prune_not_at_checkpoint` | B has no stored checkpoint, or its `head_hash` is not the entry's hash |
 | `prune_too_recent` | the entry at B is younger than `min_age_seconds` |
+| `prune_too_large` | Postgres only: B is more than 250,000 entries past the log's first retained entry; one prune deletes at most that many, and the plan then names the largest boundary within them (`limited_by: "prune_too_large"`) |
 | `prune_live_run` | a run whose root lease is still in the lease registry has an entry at or below B |
 | `sink_behind` | `[audit.sink]` is degraded, has not delivered the checkpoint at B or a later one since the server started, or has not delivered the anchor of the previous prune |
 | `export_behind` | an active `[[audit.export]]` sink has not delivered the records through B, and B is above `head - max_lag_records` for it (or it has no `max_lag_records`); see [ADR-0036](../decisions/0036-audit-export-to-siem.md) |

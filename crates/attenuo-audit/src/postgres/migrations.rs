@@ -3,10 +3,13 @@
 //!
 //! **One list per backend, the same versions.** [`MIGRATIONS`] has one step per version of
 //! the SQLite list (`sqlite/migrations.rs`), so a version names the same point in both
-//! schemas; a test checks that the two lists have the same versions. A step that changes only
-//! what the Postgres store does not keep yet (the audit tables, from PR 6) has nothing to do
-//! here and says so. The Postgres-only tables (`schema_migrations`, the lease-prune sweep
-//! state) are created by version 1.
+//! schemas; a test checks that the two lists have the same versions. The Postgres-only tables
+//! (`schema_migrations`, the lease-prune sweep state, `audit_head`, `audit_pending`) are
+//! created by version 1, and the triggers of the audit tables by version 5, with the anchors.
+//!
+//! A schema migrated by a build of PR 5 (no audit tables: its versions 5 and 9 were empty) is
+//! not brought forward: no such schema was ever shipped. [`check`] refuses it, since its
+//! `audit_head` is missing; drop the schema and migrate again.
 //!
 //! **Who migrates.** Only [`PostgresLeaseStore::migrate`](super::PostgresLeaseStore::migrate)
 //! (for `attenuo store migrate`, PR 9, and the tests). The server never migrates Postgres:
@@ -48,9 +51,10 @@ pub struct SchemaVersion {
     pub migrated_from: Option<u32>,
 }
 
-/// Version 1: the lease-store tables as SQLite's version 1 has them, plus what only Postgres
-/// keeps in the database: the lease-prune sweep state. Every ordered walk (the retention
-/// passes) uses a `pos` identity column where SQLite uses its `rowid`.
+/// Version 1: the lease-store and audit tables as SQLite's version 1 has them, plus what only
+/// Postgres keeps in the database: the lease-prune sweep state, the audit head and the pending
+/// records. Every ordered walk (the retention passes) uses a `pos` identity column where
+/// SQLite uses its `rowid`.
 const V1: &str = r#"
 CREATE TABLE leases (
     id            TEXT PRIMARY KEY,
@@ -205,16 +209,127 @@ CREATE TABLE lease_prune_runs (
     tainted    BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX lease_prune_runs_parent_idx ON lease_prune_runs (top_parent);
+-- The audit log (ADR-0037 section 5), as SQLite's version 1 has it, plus what only Postgres
+-- keeps: `record_id` (the record's `id`, which SQLite reads with an expression index),
+-- `epoch` (the leader epoch that wrote the row; the fixed epoch until PR 7), and
+-- `audit_head`, the one row every append locks, which names the newest seq and its hash.
+CREATE TABLE audit (
+    seq                 BIGINT PRIMARY KEY CHECK (seq > 0),
+    prev_hash           TEXT   NOT NULL,
+    entry_hash          TEXT   NOT NULL UNIQUE,
+    record_id           TEXT   NOT NULL,
+    at                  TEXT   NOT NULL,
+    decision            TEXT   NOT NULL,
+    reason              TEXT   NOT NULL,
+    originating_subject TEXT   NOT NULL,
+    agents              TEXT   NOT NULL,
+    chain_depth         BIGINT NOT NULL,
+    chain_digest        TEXT   NOT NULL,
+    leases              TEXT   NOT NULL,
+    server              TEXT   NOT NULL,
+    tool                TEXT   NOT NULL,
+    arguments_digest    TEXT   NOT NULL,
+    session_id          TEXT   NULL,
+    policy_ids          TEXT   NOT NULL,
+    record_json         TEXT   NOT NULL,
+    kind                TEXT   NOT NULL,
+    chain_id            TEXT   NULL,
+    epoch               BIGINT NOT NULL
+);
+CREATE INDEX audit_record_id_idx ON audit (record_id);
+CREATE INDEX audit_subject_idx ON audit (originating_subject, seq);
+CREATE INDEX audit_chain_idx ON audit (chain_digest, seq);
+CREATE INDEX audit_kind_idx ON audit (kind, seq);
+CREATE INDEX audit_chain_id_idx ON audit (chain_id, seq);
+CREATE TABLE checkpoints (
+    seq       BIGINT PRIMARY KEY CHECK (seq >= 0),
+    head_hash TEXT   NOT NULL,
+    at        TEXT   NOT NULL,
+    kid       TEXT   NOT NULL,
+    signature TEXT   NOT NULL
+);
+CREATE TABLE audit_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT INTO audit_meta (key, value) VALUES
+    ('entry_hash', 'attenuo-audit-entry-v2'),
+    ('min_reader_version', '1');
+-- `epoch_xid` is the transaction that last raised `epoch`, `seq_xid` the one that last moved
+-- `seq`: set by the head trigger (version 5), so that the epoch moves by one at most in a
+-- transaction, and never after the head moved in it.
+CREATE TABLE audit_head (
+    id         SMALLINT PRIMARY KEY CHECK (id = 1),
+    seq        BIGINT   NOT NULL CHECK (seq >= 0),
+    entry_hash TEXT     NOT NULL,
+    epoch      BIGINT   NOT NULL,
+    epoch_xid  BIGINT   NULL,
+    seq_xid    BIGINT   NULL
+);
+INSERT INTO audit_head (id, seq, entry_hash, epoch)
+    VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000', 0);
+-- Pending records (ADR-0037 section 5): a revocation, refund or grant writes its record here in
+-- its own transaction; the next append moves it into the chain, in id order.
+CREATE TABLE audit_pending (
+    id          BIGINT  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    record_id   TEXT    NOT NULL UNIQUE,
+    record_json TEXT    NOT NULL,
+    slack       BOOLEAN NOT NULL,
+    created_at  TEXT    NOT NULL
+);
+"#;
+
+/// Version 9: the cursors of `[[audit.export]]` (ADR-0036), as SQLite's version 9 has them.
+const V9: &str = r#"
+CREATE TABLE audit_export_cursors (
+    name              TEXT    PRIMARY KEY,
+    delivered_seq     BIGINT  NOT NULL CHECK (delivered_seq >= 0),
+    delivered_hash    TEXT    NULL,
+    last_sent_seq     BIGINT  NOT NULL DEFAULT 0 CHECK (last_sent_seq >= 0),
+    inflight_through  BIGINT  NULL,
+    pending_dropped   BIGINT  NOT NULL DEFAULT 0 CHECK (pending_dropped >= 0),
+    dropped_total     BIGINT  NOT NULL DEFAULT 0 CHECK (dropped_total >= 0),
+    last_drop_from    BIGINT  NULL,
+    last_drop_through BIGINT  NULL,
+    last_drop_at      TEXT    NULL,
+    max_lag_records   BIGINT  NULL CHECK (max_lag_records IS NULL OR max_lag_records >= 0),
+    active            BOOLEAN NOT NULL DEFAULT true,
+    delivered_at      TEXT    NULL,
+    created_at        TEXT    NOT NULL,
+    blind_key         BYTEA   NOT NULL CHECK (length(blind_key) = 32)
+);
+-- A cursor moves forward only, never past the head, and keeps its name, its creation time and
+-- its blind key. What the runtime role can still do to a cursor (move it forward, mark it
+-- inactive) is in ADR-0037's update of PR 6.
+CREATE FUNCTION audit_export_cursor_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+BEGIN
+    SELECT * INTO h FROM {schema}.audit_head_row();
+    IF NEW.delivered_seq > h.head_seq THEN
+        RAISE EXCEPTION 'attenuo: an export cursor is not moved past the head';
+    END IF;
+    IF TG_OP = 'UPDATE' AND (NEW.delivered_seq < OLD.delivered_seq
+        OR NEW.name IS DISTINCT FROM OLD.name OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.blind_key IS DISTINCT FROM OLD.blind_key) THEN
+        RAISE EXCEPTION 'attenuo: an export cursor only moves forward';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER audit_export_cursors_guard BEFORE INSERT OR UPDATE ON audit_export_cursors
+    FOR EACH ROW EXECUTE FUNCTION audit_export_cursor_guard();
 "#;
 
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
-        description: "the lease store as first versioned: leases and their bindings, subjects \
-                      and sessions, run labels, approvals, run-limit counters and charges, the \
-                      keys (generated here), hop limits, span index, per-user windows, notice \
-                      outbox; and the lease-prune sweep state, which SQLite keeps in memory",
+        description: "the store as first versioned: leases and their bindings, subjects and \
+                      sessions, run labels, approvals, run-limit counters and charges, the keys \
+                      (generated here), hop limits, span index, per-user windows, notice outbox, \
+                      the audit log, checkpoints and audit_meta; and what only Postgres keeps: \
+                      the lease-prune sweep state, the audit head and the pending records",
         compatible_from: 1,
         sql: V1,
     },
@@ -241,10 +356,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 5,
-        description: "audit retention anchors: nothing here, the Postgres audit tables come \
-                      with its audit log (PR 6)",
+        description: "audit retention anchors, and the triggers that keep the audit tables \
+                      append-only (ADR-0037 section 8)",
         compatible_from: 5,
-        sql: "",
+        sql: include_str!("triggers.sql"),
     },
     Migration {
         version: 6,
@@ -269,10 +384,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 9,
-        description: "audit export cursors: nothing here, the Postgres audit tables come with \
-                      its audit log (PR 6)",
+        description: "audit export cursors (`audit_export_cursors`)",
         compatible_from: 9,
-        sql: "",
+        sql: V9,
     },
     Migration {
         version: 10,
@@ -285,7 +399,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                   spans    BIGINT NOT NULL CHECK (spans > 0)
               );
               CREATE FUNCTION run_spans_no_update() RETURNS trigger LANGUAGE plpgsql
-                  SET search_path = pg_catalog, {schema} AS $$
+                  SET search_path = pg_catalog, {schema}, pg_temp AS $$
               BEGIN
                   RAISE EXCEPTION 'run_spans rows are never updated (run_span_counts counts them)';
               END $$;
@@ -323,7 +437,7 @@ const RUNTIME_TABLES: &[&str] = &[
     "lease_prune_runs",
 ];
 
-fn key_hex() -> Result<String, AuditError> {
+pub(super) fn key_hex() -> Result<String, AuditError> {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 32];
     ring::rand::SystemRandom::new()
@@ -377,7 +491,7 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
         )),
         Some((found, compatible_from)) => {
             if runs_on(POSTGRES_SCHEMA_VERSION, found, compatible_from) {
-                Ok(())
+                audit_ready(&mut tx)
             } else if found > POSTGRES_SCHEMA_VERSION {
                 Err(AuditError::SchemaTooNew {
                     found,
@@ -440,6 +554,7 @@ pub(crate) fn migrate(
                 });
             }
             let Some(m) = MIGRATIONS.iter().find(|m| m.version == at + 1) else {
+                audit_ready(&mut tx)?;
                 grant_runtime(&mut tx, schema)?;
                 return Ok(None);
             };
@@ -484,28 +599,127 @@ pub(crate) fn migrate(
     }
 }
 
-/// Grant the lease-store tables to the group role `attenuo_runtime`, when it exists (the role
-/// script made it); without it nothing is granted, and only the owner can use the tables.
-fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
-    let exists: bool = get(
-        &tx.query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'attenuo_runtime')",
-            &[],
-        )?,
+/// The triggers of the audit tables and of the span index, by name, each name used once in
+/// the schema (ADR-0037 section 8): every one must be there and enabled for a store to open.
+const AUDIT_TRIGGERS: &[&str] = &[
+    "audit_no_update",
+    "audit_no_truncate",
+    "audit_delete",
+    "audit_chain",
+    "audit_head_covers",
+    "checkpoints_no_update",
+    "checkpoints_no_truncate",
+    "checkpoints_delete",
+    "checkpoints_insert",
+    "audit_head_no_insert_delete",
+    "audit_head_no_truncate",
+    "audit_head_forward",
+    "audit_head_names_the_top",
+    "audit_pending_insert",
+    "audit_pending_no_update",
+    "audit_pending_no_truncate",
+    "audit_pending_delete",
+    "audit_anchors_insert",
+    "audit_anchors_no_delete",
+    "audit_anchors_no_truncate",
+    "audit_anchors_update",
+    "audit_meta_changes",
+    "audit_meta_no_truncate",
+    "audit_export_cursors_guard",
+    "run_spans_no_update",
+];
+
+/// Refuse a schema at the current version that is not one this build made: one a build of
+/// PR 5 migrated (every version, no audit tables), or one whose audit triggers are missing or
+/// disabled (a schema restored without them, or a trigger an owner turned off).
+fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    let head: bool = get(
+        &tx.query_one("SELECT to_regclass('audit_head') IS NOT NULL", &[])?,
         0,
     )?;
-    if !exists {
-        return Ok(());
+    if !head {
+        return Err(AuditError::Storage(
+            "the Postgres schema has no audit tables (it was migrated by a build from before \
+             the Postgres audit log): drop it and run `attenuo store migrate` again"
+                .into(),
+        ));
     }
-    let tables = RUNTIME_TABLES.join(", ");
-    // `run_spans` rows are inserted and deleted, never updated (a trigger refuses it).
-    tx.batch(&format!(
-        "GRANT USAGE ON SCHEMA {schema} TO attenuo_runtime;
-         GRANT SELECT, INSERT, UPDATE, DELETE ON {tables} TO attenuo_runtime;
-         GRANT SELECT, INSERT, DELETE ON run_spans TO attenuo_runtime;
-         REVOKE UPDATE ON run_spans FROM attenuo_runtime;
-         GRANT SELECT ON budget_meta, schema_migrations TO attenuo_runtime;"
-    ))
+    let rows = tx.query(
+        "SELECT t.tgname::text FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+           AND t.tgenabled IN ('O', 'A')",
+        &[],
+    )?;
+    let mut enabled = std::collections::BTreeSet::new();
+    for r in &rows {
+        let name: String = get(r, 0)?;
+        enabled.insert(name);
+    }
+    let missing: Vec<&str> = AUDIT_TRIGGERS
+        .iter()
+        .copied()
+        .filter(|n| !enabled.contains(*n))
+        .collect();
+    if !missing.is_empty() {
+        return Err(AuditError::Storage(format!(
+            "the Postgres schema's audit triggers are missing or disabled ({}): the audit \
+             tables are not protected; restore the schema from a migration and run `attenuo \
+             store migrate`",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the cluster has the role `name`.
+fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+            &[&name],
+        )?,
+        0,
+    )
+}
+
+/// Grant the tables to the group roles `attenuo_runtime` and `attenuo_prune`, each when it
+/// exists (the role script made it); without them nothing is granted, and only the owner can
+/// use the tables.
+///
+/// The audit tables as ADR-0037 section 8 lists them: the runtime role inserts into `audit`,
+/// `checkpoints` and `audit_anchors` and never updates or deletes them (the triggers refuse
+/// it too), moves `audit_head`, and inserts and deletes pending records. Only `attenuo_prune`
+/// marks an anchor done or shipped and deletes audit rows and checkpoints, and only those a
+/// prune anchor covers (the delete triggers).
+fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
+    if role_exists(tx, "attenuo_runtime")? {
+        let tables = RUNTIME_TABLES.join(", ");
+        // `run_spans` rows are inserted and deleted, never updated (a trigger refuses it).
+        tx.batch(&format!(
+            "GRANT USAGE ON SCHEMA {schema} TO attenuo_runtime;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON {tables} TO attenuo_runtime;
+             GRANT SELECT, INSERT, DELETE ON run_spans TO attenuo_runtime;
+             REVOKE UPDATE ON run_spans FROM attenuo_runtime;
+             GRANT SELECT ON budget_meta, schema_migrations TO attenuo_runtime;
+             GRANT SELECT, INSERT ON audit, checkpoints, audit_anchors TO attenuo_runtime;
+             GRANT SELECT, UPDATE ON audit_head TO attenuo_runtime;
+             GRANT SELECT, INSERT, DELETE ON audit_pending TO attenuo_runtime;
+             GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
+                 TO attenuo_runtime;"
+        ))?;
+    }
+    if role_exists(tx, "attenuo_prune")? {
+        tx.batch(&format!(
+            "GRANT USAGE ON SCHEMA {schema} TO attenuo_prune;
+             GRANT SELECT ON schema_migrations TO attenuo_prune;
+             GRANT SELECT ON audit_head TO attenuo_prune;
+             GRANT SELECT, DELETE ON audit, checkpoints TO attenuo_prune;
+             GRANT SELECT ON audit_anchors TO attenuo_prune;
+             GRANT UPDATE (state, shipped_at) ON audit_anchors TO attenuo_prune;"
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

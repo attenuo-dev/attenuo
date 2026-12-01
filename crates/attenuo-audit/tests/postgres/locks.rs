@@ -604,12 +604,29 @@ fn two_refunds_at_once_refund_once() {
 
 /// A charge aborted by a deadlock after it read its counter reads the counter again when it
 /// runs again: the counter used up meanwhile refuses it.
+///
+/// Postgres aborts the waiter whose own deadlock check finds the cycle: the charge, which
+/// waits first, unless the holder starts to wait more than `deadlock_timeout` after it (a
+/// loaded machine). A round where the holder was the victim shows nothing about the charge,
+/// so the scenario runs again, on a fresh schema, until the charge is the victim.
 #[test]
 fn a_retried_charge_reads_its_counter_again() {
-    let Some(schema) = setup("a_retried_charge_reads_its_counter_again") else {
-        return;
-    };
-    let (s, hs, w) = (store(&schema), store(&schema), store(&schema));
+    const ROUNDS: usize = 10;
+    for _ in 0..ROUNDS {
+        let Some(schema) = setup("a_retried_charge_reads_its_counter_again") else {
+            return;
+        };
+        if retried_charge_round(&schema) {
+            return;
+        }
+    }
+    panic!("the holder was the deadlock's victim in all {ROUNDS} rounds");
+}
+
+/// One round of `a_retried_charge_reads_its_counter_again`: false when the holder, not the
+/// charge, was the deadlock's victim.
+fn retried_charge_round(schema: &Schema) -> bool {
+    let (s, hs, w) = (store(schema), store(schema), store(schema));
     s.register(&id("run"), None, hour()).unwrap();
     s.charge("D0", &[calls(3)], t0()).unwrap();
     let counter = PostgresLeaseStore::lock_key(
@@ -619,14 +636,15 @@ fn a_retried_charge_reads_its_counter_again() {
     );
     let (ready, ready_rx) = mpsc::channel::<i32>();
     let (go, go_rx) = mpsc::channel::<()>();
+    let holder_attempts = std::sync::atomic::AtomicU32::new(0);
     std::thread::scope(|scope| {
-        let hs = &hs;
+        let (hs, holder_attempts) = (&hs, &holder_attempts);
         let holder = scope.spawn(move || {
             hs.with_write_tx(|attempt, tx| {
-                assert_eq!(attempt, 1, "the holder must not be the deadlock's victim");
+                holder_attempts.store(attempt, std::sync::atomic::Ordering::SeqCst);
                 // The counter's row: the charge reads it, then waits here to write it.
                 tx.batch("SELECT 1 FROM budget_counters FOR UPDATE")?;
-                ready.send(tx.backend_pid()?).unwrap();
+                let _ = ready.send(tx.backend_pid()?);
                 let _ = go_rx.recv();
                 // The charge holds this lock: a deadlock, which the charge (waiting longer)
                 // finds first.
@@ -643,13 +661,19 @@ fn a_retried_charge_reads_its_counter_again() {
         holder.join().unwrap().unwrap();
         let out = charge.join().unwrap();
         assert!(waited, "the charge never waited for the counter's row");
+        if holder_attempts.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+            // The holder was the victim: the charge went through first, as it should.
+            assert!(matches!(out, Ok(ChargeOutcome::Charged { .. })), "{out:?}");
+            return false;
+        }
         assert!(
             matches!(out, Ok(ChargeOutcome::Exhausted { .. })),
             "{out:?}"
         );
         // The register, D0, and the charge twice.
         assert_eq!(s.write_counters().1, 4);
-    });
+        true
+    })
 }
 
 /// An outbox insert waits for one in flight, so ids commit in order.

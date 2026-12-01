@@ -42,13 +42,20 @@
 
 mod approvals;
 mod budgets;
+mod export_cursor;
 mod leases;
+mod liveness;
+mod log;
 mod migrations;
 mod outbox;
+mod pending;
 mod plain;
 pub(crate) mod pool;
 mod replay;
+mod retention;
+mod signer;
 mod tls;
+mod trust;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -64,6 +71,9 @@ use crate::budget::ValueKey;
 use crate::error::AuditError;
 use crate::spans::SpanKey;
 use crate::window::UserKey;
+#[cfg(any(test, feature = "testing"))]
+pub use log::CommitFault;
+pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
@@ -139,6 +149,22 @@ pub enum TlsSetting {
     Disable,
 }
 
+/// The `-c role=...` of a test's [`PostgresConfig::session_role`], or nothing.
+#[cfg(any(test, feature = "testing"))]
+fn session_role(config: &PostgresConfig) -> Result<String, AuditError> {
+    match &config.session_role {
+        None => Ok(String::new()),
+        Some(r) if valid_schema(r) => Ok(format!(" -c role={r}")),
+        Some(_) => Err(AuditError::Storage("a session role is a plain name".into())),
+    }
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+#[allow(clippy::unnecessary_wraps)]
+fn session_role(_config: &PostgresConfig) -> Result<String, AuditError> {
+    Ok(String::new())
+}
+
 /// How to reach the database, and the limits every connection runs with. Defaults are those
 /// of ADR-0037 sections 2 and 9.
 #[derive(Clone)]
@@ -183,6 +209,12 @@ pub struct PostgresConfig {
     /// A connection older than this is closed instead of reused, so a rotated password
     /// reaches every connection. Default 1800 s.
     pub max_connection_lifetime: Duration,
+    /// Tests: every connection runs as this group role (`-c role=...` at connect), so a test
+    /// can open a store as `attenuo_runtime` or `attenuo_prune` through a login that is a
+    /// member. Letters, digits and `_` only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub session_role: Option<String>,
 }
 
 impl PostgresConfig {
@@ -206,6 +238,8 @@ impl PostgresConfig {
             keepalive_retries: 3,
             tcp_user_timeout: Duration::from_secs(5),
             max_connection_lifetime: Duration::from_secs(1800),
+            #[cfg(any(test, feature = "testing"))]
+            session_role: None,
         }
     }
 }
@@ -400,10 +434,11 @@ impl Connector {
             // The session's own timeouts, for reads outside a transaction; every transaction
             // sets its own again (`begin`).
             .options(format!(
-                "-c search_path={} -c statement_timeout={} -c lock_timeout={}",
+                "-c search_path={} -c statement_timeout={} -c lock_timeout={}{}",
                 config.schema,
                 ms(config.statement_timeout),
-                ms(config.lock_timeout)
+                ms(config.lock_timeout),
+                session_role(config)?
             ));
         Ok(Self {
             config: config.clone(),
@@ -697,25 +732,50 @@ impl PostgresLeaseStore {
     /// for a schema this build cannot run on; [`AuditError::Database`] when the database
     /// cannot be reached.
     pub fn open(config: &PostgresConfig) -> Result<Self, AuditError> {
+        Self::open_with(config, true)
+    }
+
+    /// Open a store for a prune's deletes only: the budget keys are not read (the prune role
+    /// has no grant on `budget_meta`), and the store gets random ones, never used.
+    pub(crate) fn open_for_prune(config: &PostgresConfig) -> Result<Self, AuditError> {
+        Self::open_with(config, false)
+    }
+
+    fn open_with(config: &PostgresConfig, budget_keys: bool) -> Result<Self, AuditError> {
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
         let keys = {
             let mut conn = pool.get()?;
             let deadline = Deadline::after(config.io_timeout);
             migrations::check(&mut conn, deadline)?;
-            let rows = conn.query(
-                "SELECT key, value FROM budget_meta WHERE key IN ('value_key', 'span_key', 'user_key')",
-                &[],
-                deadline,
-            )?;
             let mut keys = std::collections::BTreeMap::new();
-            for r in rows {
-                let k: String = r.try_get(0).map_err(db_error)?;
-                let v: String = r.try_get(1).map_err(db_error)?;
-                keys.insert(k, v);
+            if budget_keys {
+                let rows = conn.query(
+                    "SELECT key, value FROM budget_meta \
+                     WHERE key IN ('value_key', 'span_key', 'user_key')",
+                    &[],
+                    deadline,
+                )?;
+                for r in rows {
+                    let k: String = r.try_get(0).map_err(db_error)?;
+                    let v: String = r.try_get(1).map_err(db_error)?;
+                    keys.insert(k, v);
+                }
+            } else {
+                for name in ["value_key", "span_key", "user_key"] {
+                    keys.insert(name.to_owned(), migrations::key_hex()?);
+                }
             }
             keys
         };
+        Self::assemble(config, pool, &keys)
+    }
+
+    fn assemble(
+        config: &PostgresConfig,
+        pool: Pool<Connector>,
+        keys: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, AuditError> {
         let key = |name: &str| -> Result<Vec<u8>, AuditError> {
             let v = keys
                 .get(name)

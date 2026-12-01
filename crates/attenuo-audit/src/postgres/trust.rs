@@ -1,0 +1,1164 @@
+//! What a Postgres audit handle trusts (ADR-0037 section 8): a checkpoint or a prune anchor
+//! counts only when its signature verifies under a key the handle knows. The runtime role may
+//! insert checkpoints and anchors (the signer and the prune write them), and the triggers can
+//! check where such a row points but not its signature, so the store checks it before it
+//! relies on one.
+//!
+//! **This module is the only reader of the `checkpoints` and `audit_anchors` tables.** The
+//! row decoders are private to it, and what it hands out is a checkpoint or an anchor it
+//! verified, or an error (fail closed). The one exception is [`rows_for_verify`], whose rows
+//! come wrapped in [`Unverified`]: the signed verify checks each signature itself, against the
+//! keys it is given, and reports what does not hold. A test reads the other modules' source
+//! and fails when one of them selects from either table.
+//!
+//! - The bound of unsigned entries counts from the newest checkpoint that verifies
+//!   ([`newest_signed_seq`]), never from a row someone inserted past it. It looks at the
+//!   newest [`SCAN_MAX`] checkpoint rows at most: past that it counts from 0, so the log
+//!   stops at its bound until the rows are removed (see the ADR's repairs).
+//! - Reads start after the newest anchor that verifies, or that the prune role marked done
+//!   ([`trusted_anchor`]). An anchor nobody signed hides no row. Past [`ANCHOR_SCAN_MAX`]
+//!   such anchors above the trusted one, a read fails (it never starts from 0 instead).
+//! - The signer and a prune take an anchor's values only from one that verifies
+//!   ([`signed_anchor`]); a prune refuses to run past a newest anchor row that does not
+//!   verify ([`prune_blocker`]), and deletes under an anchor only when the anchor, the
+//!   checkpoint at its boundary and its prune record all check out ([`lock_deleting_anchor`]).
+//! - Every checkpoint a reader gets verifies ([`checkpoint_at`], [`SignedScan`]): a prune
+//!   boundary, the checkpoint of the head, the checkpoints an export ships.
+//!
+//! The keys are the ones this handle signed with, and those given with
+//! [`PostgresAudit::with_trusted_keys`](super::PostgresAudit::with_trusted_keys) (the JWKS,
+//! with the keys retired by a rotation). A checkpoint signed by a key the handle does not
+//! know counts as unsigned: fail closed.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use tokio_postgres::Row;
+
+use super::log::{bound, seq_of};
+use super::{big, get, Tx};
+use crate::checkpoint::{Anchor, Checkpoint, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT};
+use crate::error::AuditError;
+use crate::prune::{AnchorState, StoredAnchor};
+
+/// The columns of a checkpoint, in the order [`checkpoint_of`] reads them.
+macro_rules! checkpoint_columns {
+    () => {
+        "seq, head_hash, at, kid, signature"
+    };
+}
+
+/// The columns of an anchor, in the order [`anchor_of`] reads them.
+macro_rules! anchor_columns {
+    () => {
+        "through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq, \
+         archive_sha256, at, kid, signature, state, shipped_at"
+    };
+}
+
+/// Signatures remembered as verified, and as not verified, at most each (a set is emptied
+/// when full).
+const SEEN_MAX: usize = 4096;
+
+/// Checkpoint rows a search for the newest signed one looks at, at most: past that the bound
+/// counts from 0 (fail closed) until a new checkpoint is signed or the rows are removed.
+pub(super) const SCAN_MAX: i64 = 256;
+
+/// Anchor rows that do not verify a read passes over before it fails: the runtime role can
+/// insert anchors, and a cap it could fill would move every read to the start of the log.
+pub(super) const ANCHOR_SCAN_MAX: usize = 256;
+
+/// Rows one statement of a scan reads.
+const PAGE: i64 = 64;
+
+/// The keys a handle trusts, and the signatures it checked already: the rows are never
+/// changed (only an anchor's state and `shipped_at`, which no signature covers), so a row
+/// checked once needs no second check under the same keys. Rows that do not verify are
+/// remembered too, so that rows the runtime role inserts cost each read a lookup, not a
+/// signature check (ADR-0037's update of PR 6).
+#[derive(Debug, Default)]
+pub(super) struct Trust {
+    keys: Mutex<BTreeMap<String, Vec<u8>>>,
+    seen: Mutex<BTreeSet<[u8; 32]>>,
+    failed: Mutex<BTreeSet<[u8; 32]>>,
+    /// Whether a row that does not verify was logged: once per handle.
+    warned: AtomicBool,
+    /// Signature checks made (tests).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) checks: std::sync::atomic::AtomicU64,
+}
+
+impl Trust {
+    /// Trust `key` under `kid` from now on. A row that did not verify may now: the ones
+    /// remembered as not verified are forgotten.
+    pub(super) fn add(&self, kid: String, key: Vec<u8>) {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kid, key);
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Whether `cp` carries a valid signature by a trusted key.
+    fn checkpoint(&self, cp: &Checkpoint) -> bool {
+        self.verifies(
+            &cp.kid,
+            CHECKPOINT_CONTEXT,
+            &cp.signing_payload(),
+            &cp.signature,
+        )
+    }
+
+    /// Whether `a` carries a valid signature by a trusted key.
+    fn anchor(&self, a: &Anchor) -> bool {
+        self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
+    }
+
+    /// Whether `a` counts for a read: it verifies, or the prune role marked it done (only it
+    /// may, after it checked the anchor under its keys).
+    fn anchor_trusted(&self, a: &StoredAnchor) -> bool {
+        a.state == AnchorState::Done || self.anchor(&a.anchor)
+    }
+
+    fn verifies(&self, kid: &str, context: &str, payload: &[u8], signature: &str) -> bool {
+        let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+        for part in [
+            kid.as_bytes(),
+            context.as_bytes(),
+            payload,
+            signature.as_bytes(),
+        ] {
+            d.update(&(part.len() as u64).to_be_bytes());
+            d.update(part);
+        }
+        let mut id = [0u8; 32];
+        id.copy_from_slice(d.finish().as_ref());
+        if self
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id)
+        {
+            return true;
+        }
+        // Held across the check, so that a key added meanwhile empties the set after this
+        // row is put in it, never before.
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed.contains(&id) {
+            return false;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ok = self
+            .keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(kid)
+            .is_some_and(|key| attenuo_token::verify_detached(key, context, payload, signature));
+        if ok {
+            drop(failed);
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.len() >= SEEN_MAX {
+                seen.clear();
+            }
+            seen.insert(id);
+        } else {
+            if failed.len() >= SEEN_MAX {
+                failed.clear();
+            }
+            failed.insert(id);
+            drop(failed);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    kid,
+                    "a checkpoint or prune anchor row in the Postgres audit log does not verify \
+                     under a key this handle trusts; it is passed over. If a retired key \
+                     signed it, give that key to the handle (the JWKS); otherwise the schema \
+                     owner removes the row (ADR-0037, repairs). Logged once."
+                );
+            }
+        }
+        ok
+    }
+}
+
+/// A row read from `checkpoints` or `audit_anchors` that nobody checked. Only
+/// [`for_verify`](Self::for_verify) opens it, for a verifier that checks every signature
+/// itself against the keys it is given and reports what does not hold.
+#[derive(Debug)]
+pub(super) struct Unverified<T>(T);
+
+impl<T> Unverified<T> {
+    /// The row, for a signed verify (`verify_chain_signed`, `verify_retained_through`): it
+    /// checks the signature itself. Nothing else may act on it.
+    pub(super) fn for_verify(self) -> T {
+        self.0
+    }
+}
+
+fn checkpoint_of(row: &Row) -> Result<Checkpoint, AuditError> {
+    Ok(Checkpoint {
+        seq: seq_of(get(row, 0)?)?,
+        head_hash: get(row, 1)?,
+        at: get(row, 2)?,
+        kid: get(row, 3)?,
+        signature: get(row, 4)?,
+    })
+}
+
+fn anchor_of(row: &Row) -> Result<StoredAnchor, AuditError> {
+    let state: String = get(row, 9)?;
+    Ok(StoredAnchor {
+        anchor: Anchor {
+            through_seq: seq_of(get(row, 0)?)?,
+            through_hash: get(row, 1)?,
+            prune_seq: seq_of(get(row, 2)?)?,
+            prune_entry_hash: get(row, 3)?,
+            previous_through_seq: get::<Option<i64>>(row, 4)?.map(seq_of).transpose()?,
+            archive_sha256: get(row, 5)?,
+            at: get(row, 6)?,
+            kid: get(row, 7)?,
+            signature: get(row, 8)?,
+        },
+        state: if state == "done" {
+            AnchorState::Done
+        } else {
+            AnchorState::Deleting
+        },
+        shipped_at: get(row, 10)?,
+    })
+}
+
+/// What `checkpoints` holds at one seq.
+#[derive(Debug)]
+pub(super) enum Stored {
+    /// No row.
+    Empty,
+    /// A row whose signature verifies.
+    Signed(Checkpoint),
+    /// A row whose signature does not verify under a trusted key.
+    Unsigned,
+}
+
+/// The checkpoint row at `seq`, verified.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn checkpoint_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    seq: u64,
+) -> Result<Stored, AuditError> {
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(Stored::Empty);
+    };
+    let Some(row) = tx.query_opt(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM checkpoints WHERE seq = $1"
+        ),
+        &[&seq],
+    )?
+    else {
+        return Ok(Stored::Empty);
+    };
+    let cp = checkpoint_of(&row)?;
+    Ok(if trust.checkpoint(&cp) {
+        Stored::Signed(cp)
+    } else {
+        Stored::Unsigned
+    })
+}
+
+/// The checkpoint at `seq` when its signature verifies; `None` when there is none or it does
+/// not verify.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn signed_checkpoint_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    seq: u64,
+) -> Result<Option<Checkpoint>, AuditError> {
+    Ok(match checkpoint_at(tx, trust, seq)? {
+        Stored::Signed(cp) => Some(cp),
+        Stored::Empty | Stored::Unsigned => None,
+    })
+}
+
+/// A walk over the checkpoints with `lo <= seq <= hi`, up or down, that yields the ones that
+/// verify and passes over the others, reading at most `max_rows` rows.
+#[derive(Debug)]
+pub(super) struct SignedScan {
+    lo: i64,
+    hi: i64,
+    down: bool,
+    rows_left: i64,
+    buf: VecDeque<Checkpoint>,
+    exhausted: bool,
+}
+
+impl SignedScan {
+    /// From `hi` down to `lo` when `down`, else from `lo` up to `hi`.
+    pub(super) fn new(lo: u64, hi: u64, down: bool, max_rows: i64) -> Self {
+        Self {
+            lo: bound(lo),
+            hi: bound(hi),
+            down,
+            rows_left: max_rows,
+            buf: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    /// The next checkpoint that verifies, or `None` at the end of the range or once it read
+    /// `max_rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub(super) fn next(
+        &mut self,
+        tx: &mut Tx<'_>,
+        trust: &Trust,
+    ) -> Result<Option<Checkpoint>, AuditError> {
+        loop {
+            if let Some(cp) = self.buf.pop_front() {
+                return Ok(Some(cp));
+            }
+            if self.exhausted || self.lo > self.hi {
+                return Ok(None);
+            }
+            if self.rows_left <= 0 {
+                return Ok(None);
+            }
+            let n = PAGE.min(self.rows_left);
+            let rows = tx.query(
+                if self.down {
+                    concat!(
+                        "SELECT ",
+                        checkpoint_columns!(),
+                        " FROM checkpoints WHERE seq >= $1 AND seq <= $2 \
+                         ORDER BY seq DESC LIMIT $3"
+                    )
+                } else {
+                    concat!(
+                        "SELECT ",
+                        checkpoint_columns!(),
+                        " FROM checkpoints WHERE seq >= $1 AND seq <= $2 ORDER BY seq LIMIT $3"
+                    )
+                },
+                &[&self.lo, &self.hi, &n],
+            )?;
+            let got = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+            self.rows_left -= got;
+            if got < n {
+                self.exhausted = true;
+            }
+            for row in &rows {
+                let cp = checkpoint_of(row)?;
+                let s = big(cp.seq, "seq")?;
+                if self.down {
+                    self.hi = s - 1;
+                } else {
+                    self.lo = s.saturating_add(1);
+                }
+                if trust.checkpoint(&cp) {
+                    self.buf.push_back(cp);
+                }
+            }
+        }
+    }
+}
+
+/// The seq of the newest checkpoint at or below the head whose signature `trust` verifies,
+/// or 0: what the bound of unsigned entries counts from. A checkpoint row nobody signed (or
+/// signed by a key this handle does not know) is passed over.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn newest_signed_seq(tx: &mut Tx<'_>, trust: &Trust) -> Result<u64, AuditError> {
+    Ok(newest_signed(tx, trust)?.map_or(0, |cp| cp.seq))
+}
+
+/// The newest checkpoint at or below the head whose signature `trust` verifies, among the
+/// newest [`SCAN_MAX`] rows.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn newest_signed(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<Option<Checkpoint>, AuditError> {
+    let head = head_seq(tx)?;
+    SignedScan::new(0, head, true, SCAN_MAX).next(tx, trust)
+}
+
+/// The anchor rows, newest first, below `below` (exclusive), [`PAGE`] at a time.
+fn anchors_below(
+    tx: &mut Tx<'_>,
+    below: i64,
+    state: Option<&str>,
+) -> Result<Vec<StoredAnchor>, AuditError> {
+    match state {
+        None => tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors WHERE through_seq < $1 ORDER BY through_seq DESC LIMIT $2"
+            ),
+            &[&below, &PAGE],
+        )?,
+        Some(s) => tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors WHERE through_seq < $1 AND state = $3 \
+                 ORDER BY through_seq DESC LIMIT $2"
+            ),
+            &[&below, &PAGE, &s],
+        )?,
+    }
+    .iter()
+    .map(anchor_of)
+    .collect()
+}
+
+fn too_many_unsigned(above: u64) -> AuditError {
+    AuditError::Storage(format!(
+        "more than {ANCHOR_SCAN_MAX} prune anchor rows above seq {above} do not verify under a \
+         key this handle trusts; no read is answered until the schema owner removes them \
+         (ADR-0037, repairs)"
+    ))
+}
+
+/// The newest anchor a read may start after: the newest one the prune role marked done, or
+/// a newer one whose signature `trust` verifies (a prune still deleting). An anchor that is
+/// neither is passed over, and hides no row. Every row above the done one is looked at, up to
+/// [`ANCHOR_SCAN_MAX`] that do not verify: past that it fails, as no cap the runtime role can
+/// fill may push the trusted anchor out of sight.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] past [`ANCHOR_SCAN_MAX`] anchor rows that do not verify; a store
+/// fault.
+pub(super) fn trusted_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    Ok(trusted_and_passed(tx, trust)?.0)
+}
+
+/// [`trusted_anchor`], and whether a `deleting` anchor that does not verify was passed over.
+fn trusted_and_passed(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<(Option<StoredAnchor>, bool), AuditError> {
+    let done = anchors_below(tx, i64::MAX, Some("done"))?
+        .into_iter()
+        .next();
+    let floor = done.as_ref().map_or(-1, |a| bound(a.anchor.through_seq));
+    let mut below = i64::MAX;
+    let mut passed = 0usize;
+    loop {
+        let rows = anchors_below(tx, below, Some("deleting"))?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+        for a in rows {
+            let t = bound(a.anchor.through_seq);
+            if t <= floor {
+                return Ok((done, passed > 0));
+            }
+            below = t;
+            if trust.anchor(&a.anchor) {
+                return Ok((Some(a), passed > 0));
+            }
+            passed += 1;
+            if passed > ANCHOR_SCAN_MAX {
+                return Err(too_many_unsigned(done.map_or(0, |d| d.anchor.through_seq)));
+            }
+        }
+        if !full {
+            return Ok((done, passed > 0));
+        }
+    }
+}
+
+/// The newest anchor whose signature `trust` verifies, among the ones [`trusted_anchor`]
+/// takes: what the signer and a prune take values from (the time of a prune record, the
+/// previous boundary). A done anchor that does not verify gives `None` here.
+///
+/// # Errors
+///
+/// As [`trusted_anchor`].
+pub(super) fn signed_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    Ok(trusted_anchor(tx, trust)?.filter(|a| trust.anchor(&a.anchor)))
+}
+
+fn untrusted(through: u64) -> AuditError {
+    AuditError::Storage(format!(
+        "the prune anchor through seq {through} does not verify under a key this handle \
+         trusts; no prune runs past it. If a retired key signed it, give that key to the \
+         handle (the JWKS); otherwise the schema owner removes the row (ADR-0037, repairs)"
+    ))
+}
+
+/// What stops a prune, read before anything is signed and again in its transaction: an
+/// error when the newest anchor row does not verify (a row the runtime role inserted, or one
+/// marked done by hand: a prune would sign over it), or when the oldest anchor still
+/// deleting does not; otherwise that anchor, verified, if any (the in-progress guard).
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] naming the anchor that does not verify; a store fault.
+pub(super) fn prune_blocker(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    if let Some(top) = anchors_below(tx, i64::MAX, None)?.into_iter().next() {
+        if !trust.anchor(&top.anchor) {
+            return Err(untrusted(top.anchor.through_seq));
+        }
+    }
+    let Some(oldest) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors WHERE state = 'deleting' ORDER BY through_seq LIMIT 1"
+            ),
+            &[],
+        )?
+        .map(|r| anchor_of(&r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    if !trust.anchor(&oldest.anchor) {
+        return Err(untrusted(oldest.anchor.through_seq));
+    }
+    Ok(Some(oldest))
+}
+
+/// The anchor through `through`, when its signature verifies (a repeat of a prune answers
+/// with it).
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] for a row there that does not verify; a store fault.
+pub(super) fn anchor_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    through: u64,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let Ok(t) = i64::try_from(through) else {
+        return Ok(None);
+    };
+    let Some(a) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors WHERE through_seq = $1"
+            ),
+            &[&t],
+        )?
+        .map(|r| anchor_of(&r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    if !trust.anchor(&a.anchor) {
+        return Err(untrusted(through));
+    }
+    Ok(Some(a))
+}
+
+/// Whether an anchor is still deleting, read without its content: a prune step that finds
+/// none needs no write transaction ([`lock_deleting_anchor`] checks the one it finds).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn any_deleting(tx: &mut Tx<'_>) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM audit_anchors WHERE state = 'deleting')",
+            &[],
+        )?,
+        0,
+    )
+}
+
+/// The oldest anchor still deleting, row-locked (the lock orders two steps of the same
+/// prune), checked before any delete (ADR-0037 section 8), since the runtime role may insert
+/// anchors and the triggers cannot check a signature: its signature under a key `trust`
+/// holds; a stored checkpoint at its boundary, of its `through_hash`, signed by a trusted
+/// key; its prune record at `prune_seq`, of its `prune_entry_hash`, the record of this prune;
+/// and the anchor before it, as it names it.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] naming what does not hold; a store fault.
+pub(super) fn lock_deleting_anchor(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let Some(a) = tx
+        .query_opt(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors WHERE state = 'deleting' ORDER BY through_seq \
+                 LIMIT 1 FOR UPDATE"
+            ),
+            &[],
+        )?
+        .map(|r| anchor_of(&r))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    check_anchor(tx, trust, &a)?;
+    Ok(Some(a))
+}
+
+fn check_anchor(tx: &mut Tx<'_>, trust: &Trust, a: &StoredAnchor) -> Result<(), AuditError> {
+    let anchor = &a.anchor;
+    let refuse = |why: &str| {
+        AuditError::Storage(format!(
+            "the prune anchor through seq {} is not trusted ({why}); nothing was deleted",
+            anchor.through_seq
+        ))
+    };
+    if !trust.anchor(anchor) {
+        return Err(refuse("its signature does not verify under a trusted key"));
+    }
+    let through = big(anchor.through_seq, "seq")?;
+    let cp = signed_checkpoint_at(tx, trust, anchor.through_seq)?;
+    if !cp.is_some_and(|cp| cp.head_hash == anchor.through_hash) {
+        return Err(refuse("no signed checkpoint of its hash at its boundary"));
+    }
+    let record = super::log::entry_at(tx, anchor.prune_seq)?;
+    if !record.is_some_and(|e| {
+        e.entry_hash == anchor.prune_entry_hash && anchor.check_prune_record(&e).is_ok()
+    }) {
+        return Err(refuse("its prune record is not in the log"));
+    }
+    let previous: Option<i64> = get(
+        &tx.query_one(
+            "SELECT max(through_seq) FROM audit_anchors WHERE through_seq < $1",
+            &[&through],
+        )?,
+        0,
+    )?;
+    if previous.map(seq_of).transpose()? != anchor.previous_through_seq {
+        return Err(refuse("it does not name the anchor before it"));
+    }
+    Ok(())
+}
+
+/// The anchors a read lists (for the sink, for `GET /admin/audit/anchors`): the ones
+/// [`Trust::anchor_trusted`] takes, below `before` newest first, or not shipped yet oldest
+/// first. A row that is not trusted is left out; it is never shipped.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn listed_anchors(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    list: AnchorList,
+) -> Result<Vec<StoredAnchor>, AuditError> {
+    let mut out = Vec::new();
+    match list {
+        // A page at a time, so that a read of a few reads a few pages, not every row.
+        AnchorList::Before(before, n) => {
+            let mut below = bound(before);
+            while out.len() < n {
+                let rows = anchors_below(tx, below, None)?;
+                let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+                for a in rows {
+                    below = bound(a.anchor.through_seq);
+                    if trust.anchor_trusted(&a) {
+                        out.push(a);
+                        if out.len() >= n {
+                            break;
+                        }
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        AnchorList::Unshipped => {
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    anchor_columns!(),
+                    " FROM audit_anchors WHERE shipped_at IS NULL ORDER BY through_seq"
+                ),
+                &[],
+            )?;
+            for row in &rows {
+                let a = anchor_of(row)?;
+                if trust.anchor_trusted(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which anchors [`listed_anchors`] lists.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AnchorList {
+    /// Below the seq, newest first, at most the count.
+    Before(u64, usize),
+    /// Not shipped yet, oldest first.
+    Unshipped,
+}
+
+/// Every checkpoint and anchor row, oldest first, unverified: for a signed verify only.
+///
+/// # Errors
+///
+/// A store fault.
+#[allow(clippy::type_complexity)]
+pub(super) fn rows_for_verify(
+    tx: &mut Tx<'_>,
+) -> Result<(Vec<Unverified<Checkpoint>>, Vec<Unverified<StoredAnchor>>), AuditError> {
+    let checkpoints = tx
+        .query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM checkpoints ORDER BY seq"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|r| checkpoint_of(r).map(Unverified))
+        .collect::<Result<Vec<_>, _>>()?;
+    let anchors = tx
+        .query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM audit_anchors ORDER BY through_seq"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|r| anchor_of(r).map(Unverified))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((checkpoints, anchors))
+}
+
+/// The `kid`s of the checkpoints at or past `floor` and of the anchors: first those of rows
+/// that verify under a key the handle trusts, then the names the other rows carry (a key the
+/// handle does not hold cannot be told from a forged name, so these are for a warning only).
+/// The server refuses to start, or to drop a key, while a row that verifies names it.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn named_kids(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    floor: i64,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), AuditError> {
+    let mut verified = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    let checkpoints = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM checkpoints WHERE seq >= $1 ORDER BY seq"
+        ),
+        &[&floor],
+    )?;
+    for row in &checkpoints {
+        let cp = checkpoint_of(row)?;
+        if trust.checkpoint(&cp) {
+            verified.insert(cp.kid);
+        } else {
+            other.insert(cp.kid);
+        }
+    }
+    let anchors = tx.query(
+        concat!(
+            "SELECT ",
+            anchor_columns!(),
+            " FROM audit_anchors ORDER BY through_seq"
+        ),
+        &[],
+    )?;
+    for row in &anchors {
+        let a = anchor_of(row)?;
+        if trust.anchor(&a.anchor) {
+            verified.insert(a.anchor.kid);
+        } else {
+            other.insert(a.anchor.kid);
+        }
+    }
+    other.retain(|k| !verified.contains(k));
+    Ok((verified, other))
+}
+
+/// The first seq a read returns is past this: the trusted anchor's `through_seq`, or 0.
+///
+/// When a `deleting` anchor above it does not verify, a prune this handle cannot check may
+/// have deleted rows past the floor (another handle's, signed by a key this one lacks, or rows
+/// deleted by hand): then the row past the floor must be there, or the read fails rather than
+/// answer over a hole. The deletes go from the oldest row up, so a step's hole starts there.
+///
+/// # Errors
+///
+/// As [`trusted_anchor`]; [`AuditError::Corrupt`] when the row past the floor is missing
+/// in that case.
+pub(super) fn read_floor(tx: &mut Tx<'_>, trust: &Trust) -> Result<u64, AuditError> {
+    let (anchor, passed) = trusted_and_passed(tx, trust)?;
+    let floor = anchor.map_or(0, |a| a.anchor.through_seq);
+    if passed {
+        let next = floor.saturating_add(1);
+        if next <= head_seq(tx)? && !row_there(tx, next)? {
+            return Err(missing(next, floor));
+        }
+    }
+    Ok(floor)
+}
+
+/// Whether `audit` holds a row at `seq`.
+fn row_there(tx: &mut Tx<'_>, seq: u64) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM audit WHERE seq = $1)",
+            &[&bound(seq)],
+        )?,
+        0,
+    )
+}
+
+/// The error of a read that finds the row at `seq` missing past the floor at `floor`.
+pub(super) fn missing(seq: u64, floor: u64) -> AuditError {
+    AuditError::Corrupt {
+        seq,
+        detail: format!(
+            "the row is missing, past the newest prune anchor this handle trusts (through seq \
+             {floor}): a prune under an anchor this handle cannot verify deleted rows. Give \
+             the handle every key of the JWKS; otherwise see ADR-0037, repairs"
+        ),
+    }
+}
+
+/// The head's seq, read in `tx`.
+pub(super) fn head_seq(tx: &mut Tx<'_>) -> Result<u64, AuditError> {
+    seq_of(get(
+        &tx.query_one("SELECT seq FROM audit_head WHERE id = 1", &[])?,
+        0,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// Files that may name the two tables anywhere: this module, the schema (`migrations.rs`,
+    /// the SQL it runs) and the SQLite store, which has tables of its own of the same names.
+    const FREE: &[&str] = &[
+        "postgres/trust.rs",
+        "postgres/migrations.rs",
+        "postgres/triggers.sql",
+        "postgres/roles.sql",
+        "sqlite/",
+    ];
+
+    /// Every other string in the crate's source that names either table, word for word (white
+    /// space aside), with the one file it may be in: the writes the signer and a prune make,
+    /// and messages. A new one fails the test until it is added here, after a look at whether
+    /// it reads a row.
+    const ALLOWED: &[(&str, &str)] = &[
+        // The signer stores a checkpoint it signed.
+        (
+            "postgres/log.rs",
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ($1, $2, $3, \
+             $4, $5) ON CONFLICT (seq) DO NOTHING",
+        ),
+        // A prune inserts its anchor, a step deletes and marks done, the sink's delivery
+        // marks shipped.
+        (
+            "postgres/retention.rs",
+            "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+             previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) VALUES \
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
+        ),
+        (
+            "postgres/retention.rs",
+            "UPDATE audit_anchors SET shipped_at = $2 WHERE through_seq = $1 AND shipped_at IS \
+             NULL",
+        ),
+        (
+            "postgres/retention.rs",
+            "DELETE FROM checkpoints WHERE seq < $1",
+        ),
+        (
+            "postgres/retention.rs",
+            "UPDATE audit_anchors SET state = 'done' WHERE through_seq = $1",
+        ),
+        // Messages, and the JSON key of an export.
+        (
+            "chain_engine.rs",
+            "the checkpoint at seq {} was signed by kid `{}`, but kid `{current_kid}` signs \
+             checkpoints now; it is not stored and is signed again",
+        ),
+        ("chain_engine.rs", "the key that signs checkpoints"),
+        ("shipped.rs", "checkpoints have a canonical form"),
+        ("shipped.rs", "shipped checkpoints have a canonical form"),
+        ("shipped.rs", "shipped checkpoints, line {}: {e}"),
+        (
+            "shipped.rs",
+            "the sink holds two different checkpoints for this seq (lines {} and {}): the seq \
+             was signed again after the first was shipped",
+        ),
+        ("export.rs", "checkpoints"),
+        (
+            "postgres/signer.rs",
+            "attenuo-audit: a thread of the Postgres audit log did not stop within {} s and is \
+             abandoned; the checkpoints owed are signed at the next start",
+        ),
+        (
+            "postgres/signer.rs",
+            "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+        ),
+    ];
+
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The string literals of Rust source `src`, a line continuation (`\` and a line end)
+    /// taken out, comments left out.
+    fn literals(src: &str) -> Vec<String> {
+        let b: Vec<char> = src.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                '/' if b.get(i + 1) == Some(&'/') => {
+                    while i < b.len() && b[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if b.get(i + 1) == Some(&'*') => {
+                    i += 2;
+                    while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                '\'' => {
+                    // A char literal ('x', '\n', '\u{..}'), or a lifetime.
+                    if b.get(i + 1) == Some(&'\\') {
+                        i += 2;
+                        while i < b.len() && b[i] != '\'' {
+                            i += 1;
+                        }
+                        i += 1;
+                    } else if b.get(i + 2) == Some(&'\'') {
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                'r' if (b.get(i + 1) == Some(&'"') || b.get(i + 1) == Some(&'#'))
+                    && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_')) =>
+                {
+                    let mut j = i + 1;
+                    let mut hashes = 0;
+                    while b.get(j) == Some(&'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if b.get(j) != Some(&'"') {
+                        i += 1;
+                        continue;
+                    }
+                    j += 1;
+                    let start = j;
+                    let end = loop {
+                        if b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#')) {
+                            break j;
+                        }
+                        j += 1;
+                    };
+                    out.push(b[start..end].iter().collect());
+                    i = end + 1 + hashes;
+                }
+                '"' => {
+                    let mut j = i + 1;
+                    let mut text = String::new();
+                    while b[j] != '"' {
+                        if b[j] == '\\' {
+                            if b[j + 1] == '\n' {
+                                j += 2;
+                                while b[j].is_whitespace() {
+                                    j += 1;
+                                }
+                                text.push(' ');
+                                continue;
+                            }
+                            text.push(b[j]);
+                            j += 1;
+                        }
+                        text.push(b[j]);
+                        j += 1;
+                    }
+                    out.push(text);
+                    i = j + 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    /// Whether `text` names either table: any case, quoted or schema-qualified.
+    fn names_a_table(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        ["checkpoints", "audit_anchors"].iter().any(|t| {
+            lower.match_indices(t).any(|(i, _)| {
+                let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let before = i.checked_sub(1).map(|k| lower.as_bytes()[k]);
+                let after = lower.as_bytes().get(i + t.len()).copied();
+                !before.is_some_and(word) && !after.is_some_and(word)
+            })
+        })
+    }
+
+    fn flat(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The [`ALLOWED`] entry for `text` in the file `name`: an entry for another file
+    /// does not count.
+    fn allowed_at(allowed: &[(&str, String)], name: &str, text: &str) -> Option<usize> {
+        allowed.iter().position(|(f, a)| *f == name && *a == text)
+    }
+
+    /// No code but this module reads the checkpoint or anchor tables: every checkpoint or
+    /// anchor the store acts on comes through the verified readers above. Any string in the
+    /// crate's source that names either table, in any form, fails the test unless its file
+    /// is in [`FREE`] or the string is one of [`ALLOWED`] for its file.
+    #[test]
+    fn only_trust_reads_checkpoints_and_anchors() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&root, &mut all);
+        let allowed: Vec<(&str, String)> = ALLOWED.iter().map(|(f, a)| (*f, flat(a))).collect();
+        let mut used = vec![false; allowed.len()];
+        let mut rust = 0;
+        for path in &all {
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(path).unwrap();
+            if FREE
+                .iter()
+                .any(|f| name == *f || (f.ends_with('/') && name.starts_with(f)))
+            {
+                continue;
+            }
+            if !name.ends_with(".rs") {
+                assert!(
+                    !names_a_table(&src),
+                    "{name} names a checkpoint or anchor table"
+                );
+                continue;
+            }
+            rust += 1;
+            for decoder in ["checkpoint_of", "anchor_of"] {
+                assert!(
+                    !src.contains(decoder),
+                    "{name} names {decoder}, which only trust.rs may use"
+                );
+            }
+            for text in literals(&src) {
+                if !names_a_table(&text) {
+                    continue;
+                }
+                let text = flat(&text);
+                let Some(k) = allowed_at(&allowed, &name, &text) else {
+                    panic!("{name} names a checkpoint or anchor table outside trust.rs: {text}");
+                };
+                used[k] = true;
+            }
+        }
+        assert!(rust >= 30, "found {rust} Rust files in {}", root.display());
+        // Every directory of the source is looked at, not only this one's.
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            if dir.is_dir() {
+                assert!(
+                    all.iter().any(|f| f.starts_with(&dir)),
+                    "{} was not scanned",
+                    dir.display()
+                );
+            }
+        }
+        for ((f, a), used) in ALLOWED.iter().zip(used) {
+            assert!(used, "no longer in {f}, take it out of ALLOWED: {a}");
+        }
+    }
+
+    /// A string allowed in one file is refused in every other: the bare table name is
+    /// allowed in export.rs only.
+    #[test]
+    fn an_allowed_string_counts_only_in_its_own_file() {
+        let allowed: Vec<(&str, String)> = ALLOWED.iter().map(|(f, a)| (*f, flat(a))).collect();
+        assert!(allowed_at(&allowed, "export.rs", "checkpoints").is_some());
+        for other in ["log.rs", "retention.rs", "postgres/log.rs", "lib.rs"] {
+            assert_eq!(allowed_at(&allowed, other, "checkpoints"), None, "{other}");
+        }
+    }
+
+    /// The scan finds the forms a plain search for `FROM <table>` misses.
+    #[test]
+    fn the_scan_finds_every_form_of_a_name() {
+        let src = r##"
+            // checkpoints in a comment is no read
+            let lifetime: &'a str = "x"; let c = '"';
+            let a = "SELECT 1 FROM audit a JOIN Checkpoints c ON true";
+            let b = "SELECT 1 FROM audit a, \
+                     checkpoints c";
+            let c = "SELECT 1 FROM attenuo.\"audit_anchors\"";
+            let d = r#"UPDATE x SET y = 1 RETURNING (SELECT 1 FROM CHECKPOINTS)"#;
+            let e = "audit_anchorsx and xcheckpoints";
+        "##;
+        let found: Vec<bool> = literals(src).iter().map(|t| names_a_table(t)).collect();
+        assert_eq!(found, [false, true, true, true, true, false]);
+    }
+}

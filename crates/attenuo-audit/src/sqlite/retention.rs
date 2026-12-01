@@ -30,10 +30,7 @@ use super::log::{checkpoint_at, checkpoint_from_row, head_link, SqliteTx};
 use super::{parse_time, seq_to_i64, usize_to_i64, SqliteAudit};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::chain_engine::{self, age_cutoff, fmt_utc, PruneTx};
-use crate::checkpoint::{
-    verify_with_checkpoints, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
-    Start,
-};
+use crate::checkpoint::{Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 // `log.rs` names `StoredAnchor` through this module, where it was defined before.
 pub(super) use crate::prune::StoredAnchor;
@@ -852,112 +849,6 @@ impl SqliteAudit {
 
 /// Most checkpoints a plan looks at below the tightest bound before it gives up.
 const PLAN_SCAN: i64 = 100_000;
-
-/// `verify_chain_signed` of a log with anchors (`anchors` oldest first, read in the same
-/// snapshot as `upper` and `checkpoints`).
-///
-/// The newest anchor decides where the log starts. When its signature verifies and the stored
-/// checkpoint at its `through_seq` verifies and names its `through_hash`, the retained entries
-/// are walked from `through_seq + 1` ([`Start::Anchored`]), and the entry at its `prune_seq`
-/// must be its prune record ([`Anchor::check_prune_record`]). Otherwise the anchor is reported
-/// in `bad_anchors` and every row is walked from genesis, as for a log never pruned: a prefix
-/// cut without a valid anchor is a broken chain at its first row. Older anchors are checked for
-/// their signature and that each names the one before it (`previous_through_seq`); their
-/// checkpoints and prune records may be pruned by a later prune.
-pub(super) fn verify_pruned(
-    log: &SqliteAudit,
-    upper: i64,
-    checkpoints: &[Checkpoint],
-    anchors: &[StoredAnchor],
-    keys: &CheckpointKeys,
-) -> Result<SignedVerifyReport, AuditError> {
-    let mut bad: Vec<BadAnchor> = Vec::new();
-    let fail = |bad: &mut Vec<BadAnchor>, a: &Anchor, reason: String| {
-        bad.push(BadAnchor {
-            through_seq: a.through_seq,
-            reason,
-        })
-    };
-    let mut previous: Option<u64> = None;
-    for s in anchors {
-        let a = &s.anchor;
-        if let Err(reason) = keys.verify_anchor(a) {
-            fail(&mut bad, a, reason);
-        } else if a.previous_through_seq != previous {
-            fail(
-                &mut bad,
-                a,
-                format!(
-                    "previous_through_seq is {:?}, but the anchor before it is through {:?}",
-                    a.previous_through_seq, previous
-                ),
-            );
-        }
-        previous = Some(a.through_seq);
-    }
-    let newest = &anchors[anchors.len() - 1].anchor;
-    let newest_ok = !bad.iter().any(|b| b.through_seq == newest.through_seq)
-        && match checkpoints.iter().find(|c| c.seq == newest.through_seq) {
-            None => {
-                fail(
-                    &mut bad,
-                    newest,
-                    "no stored checkpoint at through_seq (it is never pruned)".into(),
-                );
-                false
-            }
-            Some(cp) if keys.verify(cp).is_err() || cp.head_hash != newest.through_hash => {
-                fail(
-                    &mut bad,
-                    newest,
-                    "the checkpoint at through_seq does not verify or names another hash".into(),
-                );
-                false
-            }
-            Some(_) => true,
-        };
-    let mut report = if newest_ok {
-        let b = newest.through_seq;
-        let mut prune_record: Option<Result<(), String>> = None;
-        let entries = log.entries_through(Some(b), upper).inspect(|item| {
-            if let Ok(e) = item {
-                if e.seq == newest.prune_seq {
-                    prune_record = Some(newest.check_prune_record(e));
-                }
-            }
-        });
-        let retained: Vec<Checkpoint> =
-            checkpoints.iter().filter(|c| c.seq >= b).cloned().collect();
-        let report = verify_with_checkpoints(
-            entries,
-            &retained,
-            keys,
-            Start::Anchored {
-                seq: b,
-                hash: newest.through_hash.clone(),
-            },
-        )?;
-        match prune_record {
-            Some(Ok(())) => {}
-            Some(Err(reason)) => fail(&mut bad, newest, reason),
-            None => fail(&mut bad, newest, "no entry at prune_seq".into()),
-        }
-        report
-    } else {
-        verify_with_checkpoints(
-            log.entries_through(None, upper),
-            checkpoints,
-            keys,
-            Start::Genesis,
-        )?
-    };
-    report.anchors = anchors.len() as u64;
-    if !bad.is_empty() {
-        report.ok = false;
-    }
-    report.bad_anchors = bad;
-    Ok(report)
-}
 
 /// Entries with `seq <= through` that are still in the table (deleted or not yet): for tests.
 #[cfg(any(test, feature = "testing"))]

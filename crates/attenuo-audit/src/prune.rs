@@ -72,6 +72,10 @@ pub enum PruneGuard {
     /// An `[[audit.export]]` sink has not delivered the records through the boundary, and
     /// its `max_lag_records` does not let the prune drop them (ADR-0036).
     ExportBehind,
+    /// The prune would delete more entries than one prune may (Postgres only: its age check
+    /// reads every entry it deletes, under the head's lock). Prune through an earlier
+    /// boundary first; the plan names one.
+    TooLarge,
 }
 
 impl PruneGuard {
@@ -87,6 +91,7 @@ impl PruneGuard {
             Self::ArchiveMismatch => "prune_archive_mismatch",
             Self::AlreadyPruned => "audit_pruned",
             Self::ExportBehind => "export_behind",
+            Self::TooLarge => "prune_too_large",
         }
     }
 }
