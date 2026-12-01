@@ -489,11 +489,14 @@ async fn stopping_the_bridge_stops_what_the_child_started_sr135() {
         let end = Instant::now() + Duration::from_secs(10);
         let pid = loop {
             let err = b.stderr();
-            if let Some(pid) = err
-                .lines()
-                .find_map(|l| l.strip_prefix("grandchild "))
-                .map(str::to_string)
-            {
+            // The script and the bridge share stderr and write at the same time, so the
+            // line may start in the middle of one of the bridge's: look for the marker
+            // anywhere, and take its digits once the number is complete (a newline follows).
+            if let Some(pid) = err.split_once("grandchild ").and_then(|(_, rest)| {
+                let (num, _) = rest.split_once('\n')?;
+                Some(num.to_string())
+                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }) {
                 break pid;
             }
             assert!(Instant::now() < end, "no pid from the script: {err}");
