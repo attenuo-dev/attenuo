@@ -239,8 +239,10 @@ impl<P> LeasePruneState<P> {
 /// A run being pruned across passes. First it is walked from its top, breadth-first, checking
 /// that every lease ended longer than the retention ago. Once the whole run has been seen and
 /// no write touched it meanwhile, it is deleted children before parents, the top last. Both
-/// take a bounded number of rows per pass.
+/// take a bounded number of rows per pass. The Postgres store keeps it in its database between
+/// passes (`lease_prune_state`), so it can be written and read back.
 #[derive(Debug)]
+#[cfg_attr(feature = "postgres", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct RunSweep {
     /// The parent the top names, if any (a store that lost rows): registering it again would
     /// make the top part of another run.
@@ -249,11 +251,13 @@ pub(crate) struct RunSweep {
     /// children to read. While deleting, what is left to delete, taken from the end.
     order: Vec<(LeaseId, bool)>,
     /// The leases in `order`.
+    #[cfg_attr(feature = "postgres", serde(skip))]
     members: HashSet<LeaseId>,
     phase: SweepPhase,
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "postgres", derive(serde::Serialize, serde::Deserialize))]
 enum SweepPhase {
     /// `order[next]` is the lease whose children are being read, `after` the last child read.
     /// `tainted`: a write touched a lease already seen, so the walk is abandoned.
@@ -288,6 +292,30 @@ impl RunSweep {
                 tainted: false,
             },
         }
+    }
+
+    /// The run's top: the lease it is decided at, deleted last.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn top(&self) -> Option<&LeaseId> {
+        self.order.first().map(|(id, _)| id)
+    }
+
+    /// The parent the top names, if any.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn top_parent(&self) -> Option<&LeaseId> {
+        self.top_parent.as_ref()
+    }
+
+    /// Whether the run is being deleted (no longer walked).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn deleting(&self) -> bool {
+        matches!(self.phase, SweepPhase::Delete)
+    }
+
+    /// Fill `members` again from `order`, after the sweep was read back from a database.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn restore_members(&mut self) {
+        self.members = self.order.iter().map(|(id, _)| id.clone()).collect();
     }
 
     fn before_revival(&mut self, lease: &LeaseId) -> Result<(), AuditError> {

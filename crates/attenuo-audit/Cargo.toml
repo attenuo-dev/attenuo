@@ -16,6 +16,17 @@ default = []
 # Test-only hooks (parking the WAL checkpointer, WAL checkpoint timings) for this crate's own
 # integration tests and measurements.
 testing = []
+# The Postgres lease store (ADR-0037, `docs/design/postgres-ha-plan.md` PR 5): experimental,
+# not reachable from the server's config yet. Off by default, so a default build has none of
+# these dependencies.
+postgres = [
+    "dep:tokio-postgres",
+    "dep:tokio",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
+    "dep:socket2",
+]
 
 [dependencies]
 attenuo-core = { workspace = true }
@@ -30,6 +41,13 @@ time = { workspace = true }
 rusqlite = { workspace = true }
 ring = { workspace = true }
 tracing = { workspace = true }
+# The `postgres` feature only.
+tokio-postgres = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true, features = ["std"] }
+socket2 = { workspace = true, optional = true }
 
 # `statfs(2)` without `unsafe`, to refuse a database on a network filesystem
 # (`sqlite::filesystem`). Already in the lock file through `tempfile`.
@@ -44,3 +62,5 @@ tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 proptest = { workspace = true }
 uuid = { workspace = true }
+# A CA and certificates made in the Postgres TLS tests (`postgres` feature).
+rcgen = { workspace = true }

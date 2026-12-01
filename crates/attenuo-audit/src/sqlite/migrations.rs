@@ -48,9 +48,9 @@ use crate::log::ENTRY_HASH_VERSION;
 pub const SCHEMA_VERSION: u32 = 10;
 
 /// One step of the schema: from version `version - 1` to `version`.
-pub(super) struct Migration {
+pub(crate) struct Migration {
     /// The version the file is at once this step has run; numbered from 1 without gaps.
-    pub(super) version: u32,
+    pub(crate) version: u32,
     /// What the step does, one line, for errors and the design page.
     pub(super) description: &'static str,
     /// The step itself, run inside the migration's transaction.
@@ -58,7 +58,7 @@ pub(super) struct Migration {
 }
 
 /// Every migration, oldest first. Append only.
-pub(super) const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         description: "the schema as first versioned: audit log, checkpoints, audit_meta, leases \
