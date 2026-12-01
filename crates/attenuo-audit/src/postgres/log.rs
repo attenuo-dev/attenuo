@@ -189,6 +189,8 @@ pub(super) struct TestHooks {
     pub(super) prune_fail_at: std::sync::atomic::AtomicU8,
     pub(super) on_prune_signed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) on_pending_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Appends that found the prune gate held and waited for it.
+    pub(super) gate_waits: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -636,6 +638,15 @@ impl PostgresAudit {
             .store(step, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests: how many appends of this handle found the prune gate held and waited for it.
+    #[doc(hidden)]
+    pub fn gate_waits(&self) -> u64 {
+        self.inner
+            .hooks
+            .gate_waits
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Tests: run `f` once, after the next prune signed and before its transaction.
     #[doc(hidden)]
     pub fn on_next_prune_signed(&self, f: impl FnOnce() + Send + 'static) {
@@ -945,6 +956,19 @@ impl Inner {
     /// One append transaction (see the module docs): the pending records drained first, then
     /// the longest prefix of `records` under the bound.
     pub(super) fn commit(&self, records: Vec<DecisionRecord>, slack: bool) -> Committed {
+        #[cfg(any(test, feature = "testing"))]
+        let _gate = match self.gate.try_read() {
+            Ok(g) => g,
+            Err(_) => {
+                self.hooks
+                    .gate_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.gate
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
+        #[cfg(not(any(test, feature = "testing")))]
         let _gate = self
             .gate
             .read()
@@ -1059,15 +1083,16 @@ impl Inner {
                 }
                 self.commit_now(tx)
             }
+            // Both lost faults go through `commit_failed`, so its classification of an error
+            // the server did not send is what decides.
             Some(CommitFault::LostBeforeCommit) => {
                 tx.conn.poison();
                 tx.open = false;
-                Err((false, lost("before its commit")))
+                Err(self.commit_failed(tx, lost("before its commit")))
             }
             Some(CommitFault::ErrorAfterCommit) => {
                 self.commit_now(tx)?;
-                tx.conn.poison();
-                Err((false, lost("after its commit")))
+                Err(self.commit_failed(tx, lost("after its commit")))
             }
             None => self.commit_now(tx),
         }

@@ -558,13 +558,22 @@ fn an_append_racing_a_prune_makes_it_start_again() {
     assert_eq!(done.anchor.anchor.prune_seq, 6);
     while !a.prune_step(100).unwrap().done {}
     // An append of the same handle waits for the prune: started while the prune signs, it
-    // comes after the prune record.
+    // comes after the prune record. The hook returns once the append is blocked on the
+    // handle's prune gate (or, without the gate, once it is done, and the prune is refused).
     let r = record(20);
     let id = r.id.to_string();
     let started = Arc::new(std::sync::Mutex::new(None));
     let (same, slot) = (a.clone(), started.clone());
+    let waits = a.gate_waits();
     a.on_next_prune_signed(move || {
-        *slot.lock().unwrap() = Some(std::thread::spawn(move || same.append(r).unwrap()));
+        let watch = same.clone();
+        let thread = std::thread::spawn(move || same.append(r).unwrap());
+        crate::common::wait_for(
+            "the append at the prune gate",
+            StdDuration::from_secs(10),
+            || watch.gate_waits() > waits || thread.is_finished(),
+        );
+        *slot.lock().unwrap() = Some(thread);
     });
     a.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
         .unwrap();

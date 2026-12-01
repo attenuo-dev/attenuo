@@ -27,7 +27,9 @@
 -- * attenuo_prune (no login): the group that may delete pruned audit rows. The migrations
 --   grant it `DELETE` on `audit` and `checkpoints`, and the delete triggers let it remove
 --   only rows a prune anchor covers. Make the login that runs the prune deletes a member of
---   it (`GRANT attenuo_prune TO ...`); the server's runtime logins should not be.
+--   it and of attenuo_runtime (`GRANT attenuo_prune, attenuo_runtime TO ...`), since a store
+--   opened with that login reads the runtime tables too; the server's runtime logins should
+--   not be members of attenuo_prune.
 --
 -- Running it again is safe. A role that exists already keeps its password and memberships;
 -- the script stops with an error if it is a superuser or may create roles or databases or

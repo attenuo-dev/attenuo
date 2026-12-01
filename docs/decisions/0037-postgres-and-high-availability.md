@@ -386,6 +386,20 @@ The Postgres lease store (PR 5 of the plan) differs from this ADR in these point
 - **Lease-prune sweep.** Kept in the database as planned. Stricter than SQLite in one case: a new lease under a run being deleted is refused as unknown, so no lease is left whose parent the sweep deletes.
 - **Notice outbox.** Inserts take one advisory lock, held to their commit, so notice ids increase in commit order as the trait requires.
 
+### Update 2026-12-01: PR 6 as built
+
+The Postgres audit log (PR 6 of the plan) differs from this ADR in these points; the plan's PR 6 **Status** lists what was built.
+
+- **The writer during a prune (section 5).** "The writer takes no batches during a prune" is a gate inside each `PostgresAudit` handle: an append holds it shared, a prune holds it alone. A second handle on the same database does not see that gate, so the prune also checks, inside its transaction, that the head is the one its signatures name. If another handle appended meanwhile, the prune is refused and deletes nothing; the caller runs it again. It is not retried inside, so a prune asks the signer once and a busy log cannot make it loop.
+- **The bound for a refund or a grant (section 5).** Checked in the effect's transaction under a transaction advisory lock and the head row `FOR SHARE`, counting the unsigned tail and the pending rows. Two refunds can then not both take the last place below the bound. A revocation is not checked: it always applies, as section 5 says.
+- **A pending row that cannot be read (section 5).** A row that does not decode, or whose record names another id, fails every append with a `Corrupt` error and stays where it is. Skipping it would let the chain go on without a record whose effect committed. An operator has to look at the row.
+- **Waiting for a pending record.** `wait_recorded` drains once on the caller's thread, then waits for the drain thread or another append, at most for the time it is given. The admin revocation's answer (`audit_id` or `"audit_pending": true`) uses it in PR 11.
+- **The prune login (section 8).** The login that runs prune deletes must be a member of `attenuo_prune` and also of `attenuo_runtime`, since a store opened with it reads the runtime tables (`budget_meta`, the schema version). `roles.sql` says so. The server's runtime logins should not be members of `attenuo_prune`.
+- **The signer latch (section 6).** Kept small: the signer remembers the newest head it was handed; if the head it reads later names another hash at that seq, or a lower seq, it latches and signs nothing more until the process restarts. The append that saw the change fails with `SignerLatched`; later appends run on to the bound of unsigned entries, which no checkpoint shortens any more.
+- **`export_commit` past the head (ADR-0036).** Refused on Postgres with a storage error. SQLite moves the cursor; `differences.rs` asserts both.
+- **Schema.** Version 1 on Postgres now creates the audit tables and version 5 the triggers, so a schema made by a build of PR 5 is refused by the migration check. No such schema was shipped.
+- **Left to the server wiring (PR 11).** The start-up privilege check of section 8, the pooler test with PgBouncer, and the admin revocation's answer. The tests run as a superuser.
+
 ## Pros and Cons of the Options
 
 - **T1** no idle capacity; the seven problems of section 16. **T2** every in-process structure keeps its single-node meaning; idle standbys and a TTL wait. **T3** familiar to operators; cannot fence in-flight transactions.
