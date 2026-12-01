@@ -606,9 +606,11 @@ fn the_role_script_limits_the_runtime_role() {
     // An existing attenuo role with more power than the script gives is refused, not kept.
     a.execute_batch("ALTER ROLE attenuo_prune CREATEDB")
         .unwrap();
-    let err = a.execute_batch(ROLES_SQL).unwrap_err();
+    let refused = a.execute_batch(ROLES_SQL);
+    // Put the role back before any assert, so a failure leaves the cluster as it was.
     a.execute_batch("ALTER ROLE attenuo_prune NOCREATEDB")
         .unwrap();
+    let err = refused.expect_err("a role with CREATEDB was kept");
     assert!(err.to_string().contains("attenuo_prune"), "{err}");
     a.execute_batch(ROLES_SQL).unwrap();
 }
