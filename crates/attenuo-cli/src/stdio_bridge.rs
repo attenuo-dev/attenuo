@@ -735,34 +735,72 @@ pub(crate) fn check_listen(addr: SocketAddr, allow_non_loopback: bool) -> Result
     Ok(())
 }
 
-/// Resolve on SIGINT, SIGTERM, SIGHUP or SIGQUIT. `attenuo connect` stops on the same.
+/// The stop signals, registered. Resolves on SIGINT, SIGTERM, SIGHUP or SIGQUIT.
+/// `attenuo connect` stops on the same.
 ///
 /// For the bridge, SIGHUP and SIGQUIT are here because the child is in a process group of its own: a
 /// closing terminal or Ctrl-\ reaches the bridge and no longer the child, so the bridge
 /// has to stop the child itself.
-pub(crate) async fn stop_signal() {
+///
+/// The handlers are installed by [`StopSignals::new`], not by the first poll of
+/// [`StopSignals::recv`]: a signal that arrives in between would take its default action and
+/// kill the process. The bridge creates this before it starts the child, so that a stop
+/// signal at any moment after that is queued and not fatal.
+pub(crate) struct StopSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        async fn got(kind: SignalKind) {
-            match signal(kind) {
-                Ok(mut s) => {
-                    s.recv().await;
+    streams: [Option<tokio::signal::unix::Signal>; 4],
+}
+
+impl StopSignals {
+    /// Install the handlers now. A signal that cannot be registered is left out, as before.
+    pub(crate) fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let streams = [
+                SignalKind::interrupt(),
+                SignalKind::terminate(),
+                SignalKind::hangup(),
+                SignalKind::quit(),
+            ]
+            .map(|kind| signal(kind).ok());
+            Self { streams }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Resolve when one of the signals has arrived (also one that arrived before this call).
+    pub(crate) async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn one(s: &mut Option<tokio::signal::unix::Signal>) {
+                match s {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
                 }
-                Err(_) => std::future::pending::<()>().await,
+            }
+            let [a, b, c, d] = &mut self.streams;
+            tokio::select! {
+                () = one(a) => {}
+                () = one(b) => {}
+                () = one(c) => {}
+                () = one(d) => {}
             }
         }
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            () = got(SignalKind::terminate()) => {}
-            () = got(SignalKind::hangup()) => {}
-            () = got(SignalKind::quit()) => {}
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+/// Resolve on SIGINT, SIGTERM, SIGHUP or SIGQUIT, registering the handlers on the first poll.
+/// Use [`StopSignals`] where a signal must not be missed before that.
+pub(crate) async fn stop_signal() {
+    StopSignals::new().recv().await;
 }
 
 /// Kills the child's process group when dropped, unless [`stop_child`] already stopped it
@@ -801,6 +839,8 @@ pub(crate) async fn run(args: StdioBridgeArgs) -> Result<()> {
         .with_context(|| format!("cannot listen on {}", args.listen))?;
     let addr = listener.local_addr()?;
 
+    // Before the child starts: a stop signal from then on must not take its default action.
+    let mut stop = StopSignals::new();
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(child_args)
         .stdin(std::process::Stdio::piped())
@@ -850,7 +890,7 @@ pub(crate) async fn run(args: StdioBridgeArgs) -> Result<()> {
         _ = &mut reader => Err(anyhow::anyhow!(
             "the STDIO server `{name}` closed its standard output"
         )),
-        () = stop_signal() => Ok(()),
+        () = stop.recv() => Ok(()),
     };
     stop_child(&bridge, &mut child, group.0.take()).await;
     if let Some(line) = bridge.counts.summary() {
