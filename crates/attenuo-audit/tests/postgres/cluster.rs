@@ -1263,3 +1263,50 @@ fn every_write_and_enforcement_read_is_fenced() {
     fresh.register(&LeaseId::new("after"), None, now()).unwrap();
     assert!(!fresh.is_active(&LeaseId::new("l1"), now()).unwrap());
 }
+
+/// The fence's function is checked at open: there, `SECURITY DEFINER`, its `search_path`
+/// fixed, and not executable by `PUBLIC` (as the migration leaves it). A changed or missing
+/// one is refused.
+#[test]
+fn the_fence_function_is_checked_at_open() {
+    let Some(db) = Bare::new("the_fence_function_is_checked_at_open") else {
+        return;
+    };
+    assert_eq!(
+        db.value(
+            "SELECT has_function_privilege('public', 'cluster_fence(bigint)'::regprocedure, \
+             'EXECUTE')::int"
+        ),
+        0
+    );
+    let schema = db.config.schema.clone();
+    let opens = || PostgresLeaseStore::open(&db.config, &Fence::new()).map(|_| ());
+    opens().unwrap();
+    for (change, undo) in [
+        (
+            "GRANT EXECUTE ON FUNCTION cluster_fence(bigint) TO PUBLIC".to_string(),
+            "REVOKE EXECUTE ON FUNCTION cluster_fence(bigint) FROM PUBLIC".to_string(),
+        ),
+        (
+            "ALTER FUNCTION cluster_fence(bigint) SECURITY INVOKER".into(),
+            "ALTER FUNCTION cluster_fence(bigint) SECURITY DEFINER".into(),
+        ),
+        (
+            "ALTER FUNCTION cluster_fence(bigint) SET search_path = public".into(),
+            format!("ALTER FUNCTION cluster_fence(bigint) SET search_path = pg_catalog, {schema}, pg_temp"),
+        ),
+        (
+            "ALTER FUNCTION cluster_fence(bigint) RESET search_path".into(),
+            format!("ALTER FUNCTION cluster_fence(bigint) SET search_path = pg_catalog, {schema}, pg_temp"),
+        ),
+    ] {
+        db.sql(&change).unwrap();
+        let err = opens().unwrap_err();
+        assert!(err.to_string().contains("cluster_fence"), "{change}: {err}");
+        db.sql(&undo).unwrap();
+        opens().unwrap();
+    }
+    db.sql("DROP FUNCTION cluster_fence(bigint)").unwrap();
+    let err = opens().unwrap_err();
+    assert!(err.to_string().contains("cluster_fence"), "{err}");
+}

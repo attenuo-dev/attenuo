@@ -17,12 +17,13 @@
 //!    but might not have been replicated"). An error, a missed deadline, a lost connection or
 //!    such a warning: not renewed.
 //! 2. *Take over.* Once `lease_until < now()` (the database's clock), in one transaction: the
-//!    lease is given to this node with the epoch one more, then `cluster_epoch` is raised to
-//!    it. The second statement waits for every write that holds the share lock, so a write
+//!    lease is read without a lock (a live lease: nothing more, so a standby's tick never
+//!    holds up a renewal), locked and read again, given to this node with the epoch one more,
+//!    then `cluster_epoch` is raised to it. The second statement waits for every write that holds the share lock, so a write
 //!    of the old epoch commits before the takeover or is refused after it.
 //! 3. *Fence every write.* The first statement of every write transaction of the stores is
-//!    `SELECT 1 FROM cluster_epoch WHERE id = 1 AND epoch = $mine FOR SHARE`; no row:
-//!    [`AuditError::LeaderFenced`] and a rollback. The triggers check it again: an audit row
+//!    `SELECT cluster_fence($mine)`, which reads `cluster_epoch` at that epoch `FOR SHARE` as
+//!    the schema's owner; false: [`AuditError::LeaderFenced`] and a rollback. The triggers check it again: an audit row
 //!    or a head of another epoch than the leader's is refused.
 //! 4. *Fence the enforcement reads.* The lease checks, approval-token signing, and the admin
 //!    and export reads compare the epoch in the snapshot they read; another epoch:
@@ -293,6 +294,9 @@ pub struct LeaderLease {
     last_sent: Option<Instant>,
     #[cfg(any(test, feature = "testing"))]
     warn_next: bool,
+    /// Tests: run once in the next takeover attempt, right after its probe of the lease.
+    #[cfg(any(test, feature = "testing"))]
+    after_probe: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl std::fmt::Debug for LeaderLease {
@@ -355,6 +359,8 @@ impl LeaderLease {
             last_sent: None,
             #[cfg(any(test, feature = "testing"))]
             warn_next: false,
+            #[cfg(any(test, feature = "testing"))]
+            after_probe: None,
         })
     }
 
@@ -527,17 +533,36 @@ impl LeaderLease {
     /// Not confirmed (see [`tick`](Self::tick)); this node holds no epoch then.
     pub fn try_take_over(&mut self) -> Result<LeaderRole, AuditError> {
         let sent = Instant::now();
+        #[cfg(any(test, feature = "testing"))]
+        let probed = self.after_probe.take();
         let out = self.transaction(|tx, me, ttl| {
-            let row = tx.query_one(
+            let read = |tx: &mut Tx<'_>, sql: &'static str| -> Result<LeaseRow, AuditError> {
+                let row = tx.query_one(sql, &[])?;
+                Ok(LeaseRow {
+                    node_id: get(&row, 0)?,
+                    epoch: get(&row, 1)?,
+                    expired: get(&row, 2)?,
+                })
+            };
+            // A probe without a row lock first: a standby that finds a live lease (every tick
+            // of every standby) must not lock the row, or a leader's renewal would wait for it.
+            let row = read(
+                tx,
+                "SELECT node_id, epoch, lease_until < now() FROM cluster_lease WHERE id = 1",
+            )?;
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(hook) = probed {
+                hook();
+            }
+            if row.node_id.as_deref() == Some(me) || !row.expired {
+                return Ok((false, Err(row)));
+            }
+            // It looks run out: lock it and look again.
+            let row = read(
+                tx,
                 "SELECT node_id, epoch, lease_until < now() FROM cluster_lease WHERE id = 1 \
                  FOR UPDATE",
-                &[],
             )?;
-            let row = LeaseRow {
-                node_id: get(&row, 0)?,
-                epoch: get(&row, 1)?,
-                expired: get(&row, 2)?,
-            };
             if row.node_id.as_deref() == Some(me) || !row.expired {
                 return Ok((false, Err(row)));
             }
@@ -642,6 +667,14 @@ impl LeaderLease {
     #[doc(hidden)]
     pub fn warn_on_next_transaction(&mut self) {
         self.warn_next = true;
+    }
+
+    /// Tests: run `f` once in the next takeover attempt, right after its first read of the
+    /// lease, with its transaction open.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn after_next_probe(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.after_probe = Some(Box::new(f));
     }
 }
 

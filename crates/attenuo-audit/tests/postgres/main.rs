@@ -525,7 +525,8 @@ fn the_migration_gate() {
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
 /// config's; a password file is read for each connection. A cluster that checks no password
 /// (peer or trust login) accepts the wrong one: the test then drops the schema it made and
-/// says it was skipped.
+/// says it was skipped, unless the run requires Postgres and gives a password
+/// (`ATTENUO_REQUIRE_POSTGRES=1` and `PGPASSWORD`), where it fails.
 #[test]
 fn a_wrong_password_is_never_shown() {
     const TEST: &str = "a_wrong_password_is_never_shown";
@@ -544,11 +545,18 @@ fn a_wrong_password_is_never_shown() {
     let err = match PostgresLeaseStore::migrate(&config) {
         Err(err) => err,
         Ok(_) => {
-            // Logged in with the wrong password: this cluster checks none.
+            // Logged in with the wrong password: this cluster checks none. A run that
+            // requires Postgres and gives a password expects a cluster that checks it.
+            let required = std::env::var("ATTENUO_REQUIRE_POSTGRES").is_ok_and(|v| v == "1")
+                && std::env::var_os("PGPASSWORD").is_some();
             let store = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
             store
                 .execute_batch(&format!("DROP SCHEMA {} CASCADE", config.schema))
                 .expect("drop the schema this test made");
+            assert!(
+                !required,
+                "a wrong password was accepted, with ATTENUO_REQUIRE_POSTGRES=1 and PGPASSWORD set"
+            );
             eprintln!("{TEST}: skipped, the cluster accepts any password (peer or trust login)");
             return;
         }

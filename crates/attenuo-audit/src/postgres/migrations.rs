@@ -667,7 +667,6 @@ fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
         let row = tx.query_one(
             "SELECT to_regclass('audit_head') IS NOT NULL, \
              to_regclass('cluster_epoch') IS NOT NULL AND to_regclass('cluster_lease') IS NOT NULL \
-             AND to_regprocedure('cluster_fence(bigint)') IS NOT NULL \
              AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
                  WHERE a.attrelid = to_regclass('audit_head') AND a.attname = 'seq_xid' \
                  AND NOT a.attisdropped)",
@@ -686,6 +685,27 @@ fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
         return Err(AuditError::Storage(
             "the Postgres schema has no audit tables (it was migrated by a build from before \
              the Postgres audit log): drop it and run `attenuo store migrate` again"
+                .into(),
+        ));
+    }
+    // The fence's function: there, `SECURITY DEFINER` with its `search_path` fixed, and not
+    // callable by every role (a write's share lock goes through it).
+    let fence_fn: Option<bool> = tx
+        .query_opt(
+            "SELECT p.prosecdef \
+             AND p.proconfig IS NOT DISTINCT FROM ARRAY['search_path=pg_catalog, ' \
+                 || pg_catalog.current_schema() || ', pg_temp'] \
+             AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') \
+             FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('cluster_fence(bigint)')",
+            &[],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    if fence_fn != Some(true) {
+        return Err(AuditError::Storage(
+            "the Postgres schema's function cluster_fence is missing or changed (it must be \
+             SECURITY DEFINER, with its search_path fixed, and not executable by PUBLIC): \
+             restore the schema from a migration and run `attenuo store migrate`"
                 .into(),
         ));
     }

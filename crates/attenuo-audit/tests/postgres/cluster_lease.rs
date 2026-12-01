@@ -432,3 +432,68 @@ fn a_renewal_that_hides_warnings_is_refused() {
     assert!(err.to_string().contains("client_min_messages"), "{err}");
     assert_eq!(a.last_renewed(), Some(first));
 }
+
+/// A committed prune whose read of the checkpoint after it fails for another reason than the
+/// fence answers that error: only a deposed node's refusal is taken as "done, no checkpoint".
+#[test]
+fn a_committed_prune_answers_another_read_error() {
+    let Some(config) = base("a_committed_prune_answers_another_read_error") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let issuer = issuer();
+    let log = Arc::new(signed(&schema, &issuer, 2));
+    for i in 1..=6 {
+        log.append(record(i)).unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    let admin = PostgresLeaseStore::open(&schema.config, &Fence::new()).unwrap();
+    let same = Arc::clone(&log);
+    // After the commit, the next fenced read finds the checkpoints gone (a broken schema).
+    log.on_next_prune_signed(move || {
+        same.store().after_next_fenced_read(move || {
+            admin
+                .execute_batch("ALTER TABLE checkpoints RENAME TO checkpoints_gone")
+                .unwrap();
+        });
+    });
+    let r = log.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(fenced(&r), None, "{r:?}");
+    assert_eq!(schema.fence.epoch(), Some(1), "the node still leads");
+}
+
+/// A standby's takeover attempt that finds a live lease takes no lock on it: the leader's
+/// renewal, made while the standby's transaction is still open after its probe, does not
+/// wait for it.
+#[test]
+fn a_standby_probing_a_live_lease_takes_no_row_lock() {
+    let Some(db) = Bare::new("a_standby_probing_a_live_lease_takes_no_row_lock") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    let b_pid = b.backend_pid().unwrap();
+    let (probed, probed_rx) = mpsc::channel::<()>();
+    let (go, go_rx) = mpsc::channel::<()>();
+    b.after_next_probe(move || {
+        probed.send(()).unwrap();
+        let _ = go_rx.recv();
+    });
+    std::thread::scope(|s| {
+        let standby = s.spawn(|| b.try_take_over());
+        probed_rx.recv().expect("the standby probed the lease");
+        let renewal = s.spawn(|| a.renew());
+        let blocked = wait_blocked(&db.admin, b_pid, 1, || renewal.is_finished());
+        drop(go);
+        let renewed = renewal.join().unwrap();
+        let role = standby.join().unwrap().unwrap();
+        assert!(!blocked, "the renewal waited for the standby's probe");
+        assert_eq!(renewed.unwrap(), Some(1));
+        assert!(
+            matches!(role, LeaderRole::Standby { epoch: 1, .. }),
+            "{role:?}"
+        );
+    });
+}
