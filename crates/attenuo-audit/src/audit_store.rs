@@ -81,6 +81,18 @@ pub trait AuditLog: AuditSink {
     /// [`SqliteAudit::with_checkpointing`].
     fn checkpoint_signer_kid(&self) -> Option<String>;
 
+    /// Trust the checkpoints and anchors signed by `keys` too, from now on (the server's
+    /// verifying set after a keys reload, the keys a rotation retired among them). A key
+    /// trusted once stays trusted for the life of the handle. Where a checkpoint that does
+    /// not verify counts as unsigned (Postgres, `with_trusted_keys`), a node that never
+    /// learned a key another node signed with takes that node's checkpoints for unsigned
+    /// rows, and its signer then refuses the seqs they hold. The default does nothing: the
+    /// SQLite and memory logs keep every checkpoint row as signed and check signatures only
+    /// in `verify`.
+    fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) {
+        let _ = keys;
+    }
+
     /// The `kid`s that signed a checkpoint or an anchor this log still holds (a checkpoint
     /// pruned with its entries is not counted), in order. A key whose `kid` is listed must stay
     /// in the verifying set (the JWKS) for `audit verify` to pass.

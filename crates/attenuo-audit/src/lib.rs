@@ -80,8 +80,8 @@ pub use memory::MemoryAudit;
 pub use pending::{PendingRecords, Recorded};
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    Fence, LeaderConfig, LeaderLease, LeaderRole, PasswordSource, PostgresAudit, PostgresConfig,
-    PostgresLeaseStore, TlsSetting,
+    Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, PasswordSource, PostgresAudit,
+    PostgresConfig, PostgresLeaseStore, TlsSetting,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

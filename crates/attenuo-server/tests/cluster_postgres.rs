@@ -493,9 +493,10 @@ async fn two_nodes_on_one_database_and_only_one_leads() {
 }
 
 /// The leader's process stops ticking and its lease connection is killed: the standby, ticking
-/// on its own timer, leads within the TTL plus one renewal (and a tolerance for the test's own
-/// scheduling), by which time the old leader's self-fence has run out, so the two never serve
-/// at once. The old leader then answers `not_leader` and, ticking again, finds the new one.
+/// on its own timer, takes the lead, and only after the old leader's self-fence ran out (the
+/// old leader's last moment to act comes before the new leader's takeover was sent), so the
+/// two never act at once. The old leader then answers `not_leader` and, ticking again, finds
+/// the new one. Order, not durations: nothing here depends on how fast the machine is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn killing_the_leaders_lease_connection_promotes_the_standby() {
     let Some(db) = Db::new("killing_the_leaders_lease_connection_promotes_the_standby").await
@@ -517,28 +518,23 @@ async fn killing_the_leaders_lease_connection_promotes_the_standby() {
     })
     .await
     .unwrap();
+    // Its last renewal: it may act until then, and no later (no tick runs while paused).
+    let a_until = a.fence().until_for_tests().expect("a leads");
     db.admin
         .execute_batch(&format!("SELECT pg_terminate_backend({pid})"))
         .unwrap();
-    let killed = Instant::now();
-    let mut both = false;
-    let deadline = killed + Duration::from_secs(30);
-    loop {
-        let sa = a.serving();
-        let sb = b.ready().await;
-        both |= sa.is_some() && sb.is_some();
-        if sb == Some(2) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the standby never led");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let took = killed.elapsed();
-    // The scheduling tolerance: the standby's tick that finds the lease run out may begin up to
-    // a renewal after it did, and runs a round trip; the test's own polling adds a little.
-    let tolerance = Duration::from_millis(1_000);
-    assert!(took <= TTL + RENEW_EVERY + tolerance, "took {took:?}");
-    assert!(!both, "two nodes served at once");
+    assert_eq!(
+        eventually_serving(&b).await,
+        Some(2),
+        "the standby never led"
+    );
+    // The takeover was sent at its fence's end less the TTL less the margin.
+    let b_sent = b.fence().until_for_tests().expect("b leads") - (TTL - MARGIN);
+    assert!(
+        a_until <= b_sent,
+        "the old leader could act until {:?} after the new one took over",
+        a_until - b_sent
+    );
     assert_eq!(a.serving(), None, "the old leader still serves");
     let (status, v) = a.get("/admin/audit").await;
     assert_eq!(
@@ -688,6 +684,12 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
             "GET /admin/policies/check",
             "reads the policy file and compares it with the loaded set",
         ),
+        ("GET /.well-known/jwks.json", "the keys in memory"),
+        (
+            "GET /.well-known/authzen-configuration",
+            "metadata built from the config",
+        ),
+        ("GET /admin/whoami", "the operators in memory"),
     ];
     let mut succeeded = Vec::new();
     for (route, why) in LEADER_ONLY_ROUTES {
@@ -811,6 +813,7 @@ async fn a_new_leader_enforces_the_files_the_old_leader_reloaded() {
         let (status, v) = a.send("POST", path, ADMIN, &[], &body).await;
         assert_eq!(status, StatusCode::OK, "{path}: {v}");
     }
+    let (_, on_a) = a.get("/.well-known/jwks.json").await;
     let signed_with_k2 = a.mint_root().await;
     let (status, v) = a
         .send(
@@ -834,8 +837,8 @@ async fn a_new_leader_enforces_the_files_the_old_leader_reloaded() {
         .send("GET", "/admin/audit", &old_operator, &[], &Value::Null)
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
-    // A standby does not reload (the routes are leader-only): until it takes over, its
-    // any-node answers show the files it loaded at start.
+    // A standby does not reload (the routes are leader-only), nor vouch for an operator from
+    // the files it loaded at start (`/admin/whoami` is leader-only too).
     let (status, v) = b
         .send("POST", "/admin/policies/reload", ADMIN, &[], &json!({}))
         .await;
@@ -843,7 +846,7 @@ async fn a_new_leader_enforces_the_files_the_old_leader_reloaded() {
     let (status, v) = b
         .send("GET", "/admin/whoami", &old_operator, &[], &Value::Null)
         .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(code_of(&v), Some("not_leader"), "{status} {v}");
 
     // `b` takes over.
     let _stalled = a.stall();
@@ -897,7 +900,6 @@ async fn a_new_leader_enforces_the_files_the_old_leader_reloaded() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
     let (_, jwks) = b.get("/.well-known/jwks.json").await;
-    let (_, on_a) = a.get("/.well-known/jwks.json").await;
     assert_eq!(
         jwks, on_a,
         "the new leader publishes the keys the old one did"
@@ -1007,12 +1009,12 @@ async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
     let stalled = a.stall();
-    let since = Instant::now();
+    // Its last renewal's end: the node stops serving then, and not before.
+    let until = a.fence().until_for_tests().expect("a leads");
     assert!(eventually(|| a.serving().is_none()).await);
     assert!(
-        since.elapsed() <= TTL - MARGIN + Duration::from_secs(1),
-        "{:?}",
-        since.elapsed()
+        Instant::now() >= until,
+        "it stopped serving before its self-fence"
     );
     assert_eq!(a.state().leadership.state().role, Role::Leader { epoch: 1 });
     assert_eq!(
@@ -1203,4 +1205,587 @@ async fn a_deposed_leader_forwards_nothing_upstream() {
         );
         assert!(db.fake.deleted_sessions().is_empty(), "{method}");
     }
+}
+
+/// A request whose headers passed the gate, with its body still to come (held at the
+/// socket): it was admitted in the term the node served then.
+struct Held {
+    conn: tokio::net::TcpStream,
+    rest: Vec<u8>,
+}
+
+impl Held {
+    async fn start(
+        node: &Node,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        extra: &[(&str, &str)],
+        body: &Value,
+    ) -> Self {
+        use tokio::io::AsyncWriteExt;
+        let url = node.main.url(path);
+        let addr = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = body.to_string().into_bytes();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {bearer}\r\n\
+             accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let admitted = || {
+            node.counters()
+                .admitted
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = admitted();
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        conn.write_all(head.as_bytes()).await.unwrap();
+        conn.write_all(&body[..1]).await.unwrap();
+        conn.flush().await.unwrap();
+        let held = Self {
+            conn,
+            rest: body[1..].to_vec(),
+        };
+        // The handler runs (it waits for the body) once the gate admitted the request.
+        assert!(
+            eventually(|| admitted() > before).await,
+            "the request never passed the gate"
+        );
+        held
+    }
+
+    /// Send the rest of the body and read the answer: the status and the JSON body.
+    async fn finish(mut self) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.conn.write_all(&self.rest).await.unwrap();
+        self.conn.flush().await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.conn.read_to_string(&mut answer),
+        )
+        .await
+        .expect("an answer")
+        .unwrap();
+        let status = answer
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = answer.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body = serde_json::from_str(body)
+            .ok()
+            .or_else(|| {
+                body.lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .and_then(|d| serde_json::from_str(d).ok())
+            })
+            .unwrap_or(Value::Null);
+        (status, body)
+    }
+}
+
+/// When the held request's body comes: before the new term's takeover reload, or after it.
+#[derive(Debug, Clone, Copy)]
+enum BodyComes {
+    BeforeTheReload,
+    AfterTheReload,
+}
+
+/// `a` led in term 1 and admitted a request; then `b` led (and tightened the policy), then
+/// `a` took the lease back (term 3). Answers the epoch `a` holds in its new term.
+async fn lose_and_take_back(db: &Db, a: &Node, b: &Node, comes: BodyComes) {
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    db.write_policy("forbid(principal, action, resource);");
+    let (status, v) = b
+        .send("POST", "/admin/policies/reload", ADMIN, &[], &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    db.run_out();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 3 });
+    assert_eq!(a.serving(), None, "served before its reload");
+    if matches!(comes, BodyComes::AfterTheReload) {
+        assert_eq!(a.ready().await, Some(3));
+    }
+}
+
+/// Two nodes, `a` leading at epoch 1 and serving; both lease threads paused, so the test
+/// moves the lease.
+async fn two_paused(db: &Db) -> (Node, Node) {
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.pause_ticks(true);
+    b.state().leadership.pause_ticks(true);
+    (a, b)
+}
+
+/// A request admitted in one term never acts in another (the round-two finding: a call
+/// whose body came after the node lost the lead and took it back was forwarded on the
+/// policy of before). Its body comes once the node leads again in term 3, before the
+/// takeover reload of term 3 and after it: the call is not forwarded, a root token is not
+/// minted (no lease, no record), a lease is not revoked; each is answered `not_leader`, and
+/// the node serves term 3 after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_admitted_in_one_term_never_acts_in_another() {
+    for comes in [BodyComes::BeforeTheReload, BodyComes::AfterTheReload] {
+        let Some(db) = Db::new("a_request_admitted_in_one_term_never_acts_in_another").await else {
+            return;
+        };
+        let (a, b) = two_paused(&db).await;
+        let token = a.mint_root().await;
+        let sid = a.initialize(&token).await;
+        let lease = {
+            let (status, v) = a
+                .send("POST", "/token/renew", &token, &[], &json!({}))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            v["lease"].as_str().unwrap().to_owned()
+        };
+        let (_, before) = a.get("/admin/audit?order=desc&limit=1").await;
+        let head = before["entries"][0]["seq"].as_u64().unwrap();
+        let call = Held::start(
+            &a,
+            "POST",
+            "/mcp/github",
+            &token,
+            &[("mcp-session-id", &sid)],
+            &read_file_call(),
+        )
+        .await;
+        let mint = Held::start(
+            &a,
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "mallory", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+        let revoke = Held::start(
+            &a,
+            "POST",
+            &format!("/admin/leases/{lease}/revoke"),
+            ADMIN,
+            &[],
+            &json!({"reason": "held across terms"}),
+        )
+        .await;
+        lose_and_take_back(&db, &a, &b, comes).await;
+        let calls = db.fake.recorded_calls().len();
+        for (what, held) in [("call", call), ("mint", mint), ("revoke", revoke)] {
+            let (status, v) = held.finish().await;
+            assert_eq!(
+                (status, code_of(&v)),
+                (503, Some("not_leader")),
+                "{comes:?} {what}: {v}"
+            );
+        }
+        assert_eq!(
+            db.fake.recorded_calls().len(),
+            calls,
+            "{comes:?}: the held call was forwarded"
+        );
+        // Term 3 is served, and nothing of the held requests is in it.
+        assert_eq!(a.ready().await, Some(3));
+        let (status, v) = a.get(&format!("/admin/leases/{lease}")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["active"], json!(true), "{comes:?}: revoked: {v}");
+        let (_, v) = a
+            .get(&format!("/admin/audit?from={}&limit=200", head + 1))
+            .await;
+        let text = v.to_string();
+        assert!(v["entries"].is_array(), "{v}");
+        for marker in ["mallory", "held across terms", "read_file"] {
+            assert!(
+                !text.contains(marker),
+                "{comes:?}: {marker} was recorded: {v}"
+            );
+        }
+    }
+}
+
+/// A stream opened in term 1 ends at its next re-check with `not_leader` once the node
+/// serves term 3 (it lost the lead and took it back, reload done): its re-check runs as the
+/// request that opened it, in term 1, which is not served any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_opened_in_one_term_ends_in_another() {
+    use futures_util::StreamExt;
+    let Some(db) = Db::new("a_stream_opened_in_one_term_ends_in_another").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    let resp = a
+        .client
+        .get(a.main.url("/mcp/github"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    while !text.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first event")
+            .expect("stream open")
+            .unwrap();
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    lose_and_take_back(&db, &a, &b, BodyComes::AfterTheReload).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    })
+    .await
+    .expect("the stream ends in the new term");
+    let last: Value = serde_json::from_str(
+        text.split("\n\n")
+            .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")))
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last["error"]["data"]["code"], "not_leader", "{last}");
+    assert_eq!(a.serving(), Some(3), "the node serves its new term");
+}
+
+/// The takeover never waives `config_file_mismatch`: a config file whose `[issuer]` is
+/// another server's fails the takeover (the node does not serve), and once the file is right
+/// again the node serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_file_of_another_server_fails_the_takeover() {
+    let Some(db) = Db::new("a_config_file_of_another_server_fails_the_takeover").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let good = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    let other = good.replace(
+        "audience = \"attenuo-test\"",
+        "audience = \"another-server\"",
+    );
+    assert_ne!(other, good);
+    std::fs::write(db.path("attenuo.toml"), other).unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served a file of another server");
+    assert_eq!(
+        b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    std::fs::write(db.path("attenuo.toml"), good).unwrap();
+    b.state().leadership.pause_ticks(false);
+    eventually_serving(&b)
+        .await
+        .expect("b serves once the file is its own again");
+    // The refusal is the keys reload's, the first step, made without `allow_mismatch`.
+    let (_, v) = b.get("/admin/audit?order=desc&limit=50").await;
+    let refusals: Vec<String> = v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(Value::to_string)
+        .filter(|e| e.contains("config_file_mismatch"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{v}");
+    assert!(refusals[0].contains("admin.keys.reload"), "{}", refusals[0]);
+    assert!(refusals[0].contains("cluster.takeover"), "{}", refusals[0]);
+}
+
+/// A refused takeover leaves nothing of it in memory: the policies, the operators and the
+/// keys a reload put in force before the refusal go back to what the node held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_puts_every_set_back() {
+    let Some(db) = Db::new("a_refused_takeover_puts_every_set_back").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let policy = b.state().pipeline.policy().snapshot();
+    let operators = b.state().admin_credentials.snapshot();
+    let keys = b.state().keys.snapshot();
+    let kid = b.state().audit.checkpoint_signer_kid();
+    // New keys, a new policy and a new operator, then agents that fail the reload: the agents
+    // reload comes after the keys, policies and operators.
+    db.write_policy("forbid(principal, action, resource);");
+    db.write_config(&Files {
+        signing: "k2.pem",
+        operators: &["carol"],
+        ..Files::default()
+    });
+    let text = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    std::fs::write(
+        db.path("attenuo.toml"),
+        format!(
+            "{text}\n[[agents]]\nid = \"attenuo\"\nsecret_sha256 = \"{}\"\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served after a refused reload");
+    let state = b.state();
+    assert!(
+        Arc::ptr_eq(&state.pipeline.policy().snapshot(), &policy),
+        "the policy stayed"
+    );
+    assert!(
+        Arc::ptr_eq(&state.admin_credentials.snapshot(), &operators),
+        "the operators stayed"
+    );
+    assert!(
+        Arc::ptr_eq(&state.keys.snapshot(), &keys),
+        "the keys stayed"
+    );
+    assert_eq!(
+        state.audit.checkpoint_signer_kid(),
+        kid,
+        "the signer stayed"
+    );
+    db.write_config(&Files::default());
+    db.write_policy("permit(principal, action, resource);");
+    b.state().leadership.pause_ticks(false);
+    eventually_serving(&b)
+        .await
+        .expect("b serves once the files are fixed");
+    // The refusal was the agents reload's, after the keys, policies and operators were
+    // reloaded (their records are in the log, before it).
+    let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
+    let tools: Vec<String> = v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(Value::to_string)
+        .filter(|e| e.contains("cluster.takeover"))
+        .collect();
+    let at = |what: &str| tools.iter().position(|e| e.contains(what));
+    let refused = at("agents_invalid").unwrap_or_else(|| panic!("{tools:#?}"));
+    for done in [
+        "admin.keys.reload",
+        "admin.policies.reload",
+        "admin.operators.reload",
+    ] {
+        assert!(at(done).is_some_and(|i| i < refused), "{done}: {tools:#?}");
+    }
+}
+
+/// The checkpoint interval of the shared config file, set to `every`.
+fn checkpoint_every(db: &Db, every: u64) {
+    let p = db.path("attenuo.toml");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let text = text.replace(
+        "[audit]\n",
+        &format!("[audit]\ncheckpoint_every = {every}\n"),
+    );
+    let tmp = db.path("attenuo.toml.every");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
+}
+
+/// The kid of every checkpoint `node` reads, by seq.
+async fn checkpoint_kids(node: &Node) -> Vec<(u64, String)> {
+    let (status, v) = node.get("/admin/audit/checkpoints?limit=200").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let mut out: Vec<(u64, String)> = v["checkpoints"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(|c| {
+            (
+                c["seq"].as_u64().unwrap(),
+                c["kid"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `kid` of the key in `file`.
+fn kid_of(db: &Db, file: &str) -> String {
+    let pem = std::fs::read_to_string(db.path(file)).unwrap();
+    attenuo_token::Issuer::from_pem(
+        attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        },
+        &pem,
+    )
+    .unwrap()
+    .key_id()
+}
+
+/// A standby takes over after the leader rotated its key, at small checkpoint intervals and
+/// whether or not the file keeps the old key: it trusts every key the file lists (the
+/// round-two finding: at `checkpoint_every` 1 or 2 it never could, since it took the
+/// leader's checkpoints under the new key for unsigned), and from the takeover on it signs
+/// with the key the file names, never with the one it started with (it did before).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_takes_over_after_a_key_rotation() {
+    for (every, keep_previous, rotations) in [
+        (1, true, 2),
+        (1, true, 1),
+        (1, false, 1),
+        (2, true, 1),
+        (2, false, 1),
+        (10, false, 1),
+    ] {
+        let Some(db) = Db::new("a_standby_takes_over_after_a_key_rotation").await else {
+            return;
+        };
+        let k3 = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        });
+        std::fs::write(db.path("k3.pem"), k3.private_key_pem()).unwrap();
+        checkpoint_every(&db, every);
+        let a = db.node("a").await;
+        let b = db.node("b").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(b.tick().await, Role::Standby);
+        assert_eq!(a.ready().await, Some(1));
+        a.mint_root().await;
+        let chain: &[(&str, &[&str])] = if rotations == 2 {
+            &[("k2.pem", &["k1.pem"]), ("k3.pem", &["k2.pem", "k1.pem"])]
+        } else if keep_previous {
+            &[("k2.pem", &["k1.pem"])]
+        } else {
+            &[("k2.pem", &[])]
+        };
+        for (signing, previous) in chain {
+            db.write_config(&Files {
+                signing,
+                previous,
+                ..Files::default()
+            });
+            checkpoint_every(&db, every);
+            let (status, v) = a
+                .send(
+                    "POST",
+                    "/admin/keys/reload",
+                    ADMIN,
+                    &[],
+                    &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            a.mint_root().await;
+        }
+        let (status, _) = a.get("/admin/audit/checkpoint").await;
+        assert_eq!(status, StatusCode::OK);
+        let current = kid_of(&db, chain.last().unwrap().0);
+        let label = format!("every {every}, keep {keep_previous}, rotations {rotations}");
+        let (_, v) = a.get("/admin/audit?order=desc&limit=1").await;
+        let a_head = v["entries"][0]["seq"].as_u64().unwrap();
+        let _stalled = a.stall();
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{label}");
+        assert_eq!(
+            eventually_serving(&b).await,
+            Some(2),
+            "{label}: the standby never served"
+        );
+        b.mint_root().await;
+        let (status, cp) = b.get("/admin/audit/checkpoint").await;
+        assert_eq!(status, StatusCode::OK, "{label}: {cp}");
+        // Every checkpoint at or after the takeover is signed with the file's key.
+        let (_, v) = b.get("/admin/audit?order=desc&limit=200").await;
+        let takeover_seq = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.to_string().contains("cluster.takeover"))
+            .filter_map(|e| e["seq"].as_u64())
+            .filter(|seq| *seq > a_head)
+            .min()
+            .expect("the takeover's records");
+        let after: Vec<(u64, String)> = checkpoint_kids(&b)
+            .await
+            .into_iter()
+            .filter(|(seq, _)| *seq >= takeover_seq)
+            .collect();
+        assert!(
+            !after.is_empty(),
+            "{label}: no checkpoint since the takeover"
+        );
+        for (seq, kid) in &after {
+            assert_eq!(kid, &current, "{label}: seq {seq} signed with another key");
+        }
+        let (status, v) = b.get("/admin/audit/verify").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        if keep_previous || rotations == 2 {
+            assert_eq!(v["ok"], json!(true), "{label}: {v}");
+        }
+    }
+}
+
+/// A node whose takeover reload keeps failing (a broken policy file) and is alone: it does
+/// not take the lease over and over. After each failure it waits, and while it waits no
+/// request (an unauthenticated one included) starts a reload and it does not take the
+/// lease; each reason is logged once a wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_takeover_backs_off() {
+    let Some(db) = Db::new("a_failing_takeover_backs_off").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    db.write_policy("this is not a policy");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None);
+    let failed = || b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(failed(), 1);
+    assert!(b.state().leadership.backing_off());
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    // Within the wait: ticks do not take the lease, requests start no reload.
+    for _ in 0..20 {
+        let r = b.try_tick().await;
+        assert!(matches!(r, Ok(Role::Standby)), "{r:?}");
+        let resp = b
+            .client
+            .post(b.main.url("/token"))
+            .form(&[("grant_type", "client_credentials")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = b.get("/leaderz").await;
+    }
+    assert_eq!(failed(), 1, "a reload ran within the wait");
+    assert!(b.state().leadership.backing_off());
+    // After the wait it takes the lease and tries once more; fixed, it serves.
+    db.write_policy("permit(principal, action, resource);");
+    b.state().leadership.pause_ticks(false);
+    eventually_serving(&b)
+        .await
+        .expect("b serves after the wait");
+    assert_eq!(failed(), 1);
 }

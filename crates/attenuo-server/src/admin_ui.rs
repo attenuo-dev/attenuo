@@ -337,6 +337,11 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
     let app = api
         .merge(assets)
         .fallback(not_found)
+        // `[limits] request_body_timeout_seconds`, as on the other listeners.
+        .layer(middleware::from_fn_with_state(
+            state.limits.clone(),
+            crate::limits::deadlines,
+        ))
         .layer(middleware::from_fn_with_state(
             (leadership, crate::cluster::Listener::Console),
             crate::cluster::gate,

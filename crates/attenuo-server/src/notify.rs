@@ -1224,7 +1224,13 @@ impl ApprovalNotifier {
         let (w, e) = (watch.clone(), emit.clone());
         let watcher = std::thread::Builder::new()
             .name("attenuo-approval-expiry".into())
-            .spawn(move || maintain(&w, &e, outbox_retention, expire_if_pending))?;
+            // The server's own thread: it acts while the node serves a term whose takeover is
+            // done (`crate::cluster::Scope::Serving`).
+            .spawn(move || {
+                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
+                    maintain(&w, &e, outbox_retention, expire_if_pending);
+                })
+            })?;
         Ok(Self {
             queue,
             emit,
@@ -1343,7 +1349,12 @@ impl LeaseNotifier {
         let (w, e) = (watch.clone(), emit.clone());
         let pruner = std::thread::Builder::new()
             .name("attenuo-lease-notify-prune".into())
-            .spawn(move || maintain(&w, &e, outbox_retention, |_, _, _| {}))?;
+            // As the approval watcher: `crate::cluster::Scope::Serving`.
+            .spawn(move || {
+                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
+                    maintain(&w, &e, outbox_retention, |_, _, _| {});
+                })
+            })?;
         Ok(Self {
             queue,
             emit,

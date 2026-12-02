@@ -5,14 +5,32 @@
 //! reload routes are leader-only), so it makes them all when it takes over.
 //!
 //! Each reload runs as its route would, with its audit record, as the operator
-//! [`TAKEOVER_OPERATOR`]: policies, `[[admin.operators]]`, `[[agents]]` and `[[peps]]` (with
-//! their CRLs), the `[issuer]` keys, and the `[server.tls]` certificate. A set that is not
-//! configured (`reload_unavailable`) is skipped. The checks of a reload that guard against a
-//! file that lowers trust by mistake (a dropped signing key, a dropped audit key, an empty
-//! agent list) are waived here: the file is what the old leader enforced, and less trust is
-//! the safe side. The check that the file is this server's at all (`config_file_mismatch`) is
-//! not waived. Any other refusal fails the takeover: the node does not serve, steps down, and
-//! tries again at its next term ([`crate::cluster::Leadership::ensure_ready`]).
+//! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
+//! `[[agents]]` and `[[peps]]` (with their CRLs), and the `[server.tls]` certificate. The
+//! keys come first so that the checkpoints of the takeover's own records, and of everything
+//! after, are signed with the key the file names, and so that the node trusts every key the
+//! file lists (current and previous) before it checks a checkpoint another node signed; the
+//! stores' checkpoint signer does not run at the new epoch before that
+//! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
+//! (`reload_unavailable`) is skipped.
+//!
+//! **What the takeover trusts.** It enforces the files on this node's own disk. Nothing
+//! checks yet that they are the files the old leader enforced: a node whose disk is behind
+//! (a policy file not yet copied to it) enforces the older file once it leads. Keeping the
+//! nodes' files the same is the operator's job until the cluster compares their digests
+//! (`cluster_nodes`, plan PR 7b-2, which PR 11 waits for). So the checks of a reload that
+//! guard against a file that lowers trust by mistake (a dropped signing key, a dropped audit
+//! key, an empty agent list) are waived here, as less trust is the safe side; the check that
+//! the file is this server's at all (`config_file_mismatch`) is not waived.
+//!
+//! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
+//! do a panic and a reload cut off at its time limit: what the sets reloaded before put in
+//! force is put back, so the node holds what it held before; it does not serve, steps down,
+//! and tries again later ([`crate::cluster::Leadership::ensure_ready`]). The records of the
+//! sets reloaded before the refusal stay in the log, followed by the refusal. One gap: a
+//! reload cut off while its last step runs on the blocking pool can still swap that one set
+//! after the put back (a task there runs to its end); its record is then refused (nothing
+//! is admitted any more), the node does not serve, and its next takeover reloads every set.
 
 use std::sync::Arc;
 
@@ -34,13 +52,23 @@ pub(crate) fn install(state: &Arc<AppState>) {
         return;
     }
     let weak = Arc::downgrade(state);
-    state.leadership.install_takeover(Box::new(move || {
+    state.leadership.install_takeover(Box::new(move |_pair| {
         let weak = weak.clone();
         Box::pin(async move {
             let Some(state) = weak.upgrade() else {
                 return Err("the server is stopping".to_owned());
             };
-            reload_files(&state).await
+            // Put back on a refusal, and also when the reload panics or is cut off at its
+            // time limit (the future is dropped): the guard runs on drop.
+            let mut guard = PutBack {
+                state: state.clone(),
+                before: Some(InForce::take(&state)),
+            };
+            let out = reload_files(&state).await;
+            if out.is_ok() {
+                guard.before = None;
+            }
+            out
         })
     }));
 }
@@ -62,8 +90,68 @@ fn outcome<T>(set: &str, r: Result<T, ApiError>) -> Result<(), String> {
     }
 }
 
-/// Re-read every reloadable file set, in the order of the admin table: the first refusal
-/// stops the reload and is answered.
+/// Puts `before` back when dropped with it still set.
+struct PutBack {
+    state: Arc<AppState>,
+    before: Option<InForce>,
+}
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            before.put_back(&self.state);
+        }
+    }
+}
+
+/// What the reloads of a takeover may change in memory, as it was before them.
+struct InForce {
+    policy: Arc<attenuo_policy::PolicyEngine>,
+    loaded: crate::state::LoadedPolicies,
+    operators: Arc<crate::operators::AdminCredentials>,
+    clients: Arc<crate::clientauth::ClientSets>,
+    keys: Arc<crate::issuer_keys::IssuerKeys>,
+}
+
+impl InForce {
+    fn take(state: &AppState) -> Self {
+        Self {
+            policy: state.pipeline.policy().snapshot(),
+            loaded: state
+                .loaded_policies
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            operators: state.admin_credentials.snapshot(),
+            clients: state.clients.snapshot(),
+            keys: state.keys.snapshot(),
+        }
+    }
+
+    /// Put every set back as it was (the TLS certificate is reloaded last, so a refused
+    /// takeover never changed it).
+    fn put_back(self, state: &AppState) {
+        state.pipeline.policy().swap(self.policy);
+        *state
+            .loaded_policies
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.loaded;
+        state.admin_credentials.swap(self.operators);
+        state.clients.swap(self.clients);
+        let kid = self.keys.issuer.key_id();
+        let signer = self.keys.issuer.detached_signer();
+        state.keys.put_back(self.keys);
+        if state.audit.checkpoint_signer_kid().as_deref() != Some(kid.as_str()) {
+            if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+                tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+            }
+        }
+        tracing::warn!("takeover reload refused: every file set in memory is as it was before it");
+    }
+}
+
+/// Re-read every reloadable file set, the keys first (see the module docs): the first
+/// refusal stops the reload and is answered.
 ///
 /// # Errors
 ///
@@ -71,6 +159,17 @@ fn outcome<T>(set: &str, r: Result<T, ApiError>) -> Result<(), String> {
 pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     use crate::routes::{admin, keys, tls_reload};
     let body = |json: &'static [u8]| Body(Bytes::from_static(json));
+    outcome(
+        "keys",
+        keys::reload_keys(
+            State(state.clone()),
+            Extension(who()),
+            body(br#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#),
+        )
+        .await,
+    )?;
+    // Also when there was no key file to reload: the keys in force are the file's.
+    state.leadership.keys_in_force();
     outcome(
         "policies",
         admin::reload_policies(State(state.clone()), Extension(who())).await,
@@ -85,15 +184,6 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
             State(state.clone()),
             Extension(who()),
             body(br#"{"allow_empty": true}"#),
-        )
-        .await,
-    )?;
-    outcome(
-        "keys",
-        keys::reload_keys(
-            State(state.clone()),
-            Extension(who()),
-            body(br#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#),
         )
         .await,
     )?;

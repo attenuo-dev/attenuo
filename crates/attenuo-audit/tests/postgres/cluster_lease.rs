@@ -162,6 +162,42 @@ fn finding_another_leader_clears_the_fence() {
     );
 }
 
+/// `observe` never takes the lease: a node that holds it renews it, and one that does not
+/// stays a standby even when the lease ran out, so another node can take it.
+#[test]
+fn observing_renews_a_held_lease_and_never_takes_one() {
+    let Some(db) = Bare::new("observing_renews_a_held_lease_and_never_takes_one") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(
+        a.observe().unwrap(),
+        LeaderRole::Standby {
+            leader: None,
+            epoch: 0
+        }
+    );
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert_eq!(a.observe().unwrap(), leader(1), "renewed");
+    db.run_out();
+    assert!(matches!(
+        b.observe().unwrap(),
+        LeaderRole::Standby { epoch: 1, .. }
+    ));
+    assert!(!b.fence().is_leading());
+    a.step_down().unwrap();
+    assert!(matches!(
+        a.observe().unwrap(),
+        LeaderRole::Standby { epoch: 1, .. }
+    ));
+    assert!(
+        !a.fence().is_leading(),
+        "its own run-out lease is not adopted"
+    );
+    assert_eq!(b.tick().unwrap(), leader(2));
+}
+
 /// A node that finds the lease naming itself (after it stepped down) renews it before it
 /// leads: a standby then finds a live lease.
 #[test]

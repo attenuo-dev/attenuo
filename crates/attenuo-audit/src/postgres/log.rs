@@ -463,6 +463,11 @@ impl PostgresAudit {
         deadline: Instant,
         head_request: Option<OffsetDateTime>,
     ) -> Result<(), AuditError> {
+        if let Some(held) = self.inner.store.leader_fence().scope_refusal() {
+            return Err(AuditError::LeaderFenced {
+                epoch: held.and_then(|e| u64::try_from(e).ok()),
+            });
+        }
         self.ensure_threads();
         self.inner
             .signer
@@ -1038,14 +1043,16 @@ impl ChainTx for PgChainTx<'_, '_> {
         }
         // Another row holds the seq. One whose signature this handle cannot verify is not
         // taken as signed, and cannot be replaced (no update, no delete): refused, so the
-        // signer fails and the log stops at its bound until someone looks (fail closed).
+        // signer fails and the log stops at its bound until someone looks (fail closed). Most
+        // often it is signed by a key this handle was not given: another node rotated its
+        // key, and this one must trust the new key ([`AuditLog::trust_checkpoint_keys`]).
         if matches!(
             super::trust::checkpoint_at(self.tx, self.trust, cp.seq)?,
             super::trust::Stored::Unsigned
         ) {
             return Err(AuditError::Corrupt {
                 seq: cp.seq,
-                detail: chain_engine::fault::STORED_CONFLICT.into(),
+                detail: chain_engine::fault::STORED_UNTRUSTED.into(),
             });
         }
         Ok(false)
@@ -1485,6 +1492,12 @@ impl AuditLog for PostgresAudit {
 
     fn checkpoint_signer_kid(&self) -> Option<String> {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
+    }
+
+    fn trust_checkpoint_keys(&self, keys: &CheckpointKeys) {
+        for (kid, key) in keys.entries() {
+            self.inner.trust.add(kid.to_owned(), key.to_vec());
+        }
     }
 
     /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`):

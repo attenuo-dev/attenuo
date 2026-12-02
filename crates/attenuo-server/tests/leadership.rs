@@ -210,15 +210,6 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
         (&[Main], "/healthz"),
         (&[Main], "/readyz"),
         (&[Main], "/leaderz"),
-        (&[Main], "/.well-known/jwks.json"),
-        (&[Main], "/.well-known/authzen-configuration"),
-        (&[Main], "/.well-known/oauth-protected-resource"),
-        (
-            &[Main],
-            "/.well-known/oauth-protected-resource/mcp/{server}",
-        ),
-        (&[Main], "/.well-known/oauth-authorization-server"),
-        (&[Main, Admin, Console], "/admin/whoami"),
         (&[Console], "/"),
         (&[Console], "/admin/ui"),
         (&[Console], "/favicon.svg"),
@@ -476,13 +467,10 @@ async fn no_path_spelling_or_method_passes_the_gate_on_a_standby() {
         "/approvals/00000000-0000-0000-0000-000000000001",
     ];
     // The answers below 400 the spelling earns from an any-node route: `/healthz` (its query
-    // is not part of the path), `/admin/whoami` (the fragment is not either), and the
-    // console's `/`, which redirects to the console.
+    // is not part of the path) and the console's `/`, which redirects to the console.
     let allowed = |on: Listener, method: &str, target: &str| {
         matches!(method, "GET" | "HEAD")
-            && (target == "/healthz?x=/../token"
-                || target == "/admin/whoami#/../audit"
-                || (on == Listener::Console && target == "/"))
+            && (target == "/healthz?x=/../token" || (on == Listener::Console && target == "/"))
     };
     let mut passed = Vec::new();
     for on in [Listener::Main, Listener::Admin, Listener::Console] {
@@ -502,4 +490,53 @@ async fn no_path_spelling_or_method_passes_the_gate_on_a_standby() {
         records,
         "a standby wrote a record"
     );
+}
+
+/// `[limits] request_body_timeout_seconds` holds on the `[admin] listen` and console
+/// listeners too: a request whose body trickles is answered `408` and does not stay open.
+#[tokio::test]
+async fn a_slow_body_times_out_on_the_admin_and_console_listeners() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+    cfg.admin.token = Some(ADMIN.into());
+    cfg.limits.request_body_timeout_seconds = 1;
+    let (_, state) = attenuo_server::build(&cfg).unwrap();
+    let admin = spawn_router(attenuo_server::admin_router(state.clone()))
+        .await
+        .unwrap();
+    let console = spawn_router(attenuo_server::admin_ui::router(state.clone(), &cfg))
+        .await
+        .unwrap();
+    for (name, on) in [("admin", &admin), ("console", &console)] {
+        let url = on.url("/admin/policies/evaluate");
+        let addr = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut slow = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        slow.write_all(
+            format!(
+                "POST /admin/policies/evaluate HTTP/1.1\r\nHost: {addr}\r\n\
+                 Authorization: Bearer {ADMIN}\r\nContent-Type: application/json\r\n\
+                 Content-Length: 100\r\n\r\n{{\"server"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            slow.read_to_end(&mut buf),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name}: the slow request was never answered"))
+        .unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 408"), "{name}: {text}");
+    }
 }

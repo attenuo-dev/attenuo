@@ -672,6 +672,12 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        // `[limits] request_body_timeout_seconds` (the `/admin/*` routes have no handler
+        // deadline): a body that trickles in does not hold a request open.
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            limits::deadlines,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             (state.leadership.clone(), cluster::Listener::Admin),
             cluster::gate,
@@ -785,17 +791,20 @@ async fn checkpoint_ticks(
     // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
     let mut timer = cluster::JobTimer::new(period, &state.leadership);
     loop {
-        tokio::select! {
+        // Each run acts in the term it was started in, and no other.
+        let scope = tokio::select! {
             () = &mut stop => return,
-            () = timer.next(&state.leadership) => {}
-        }
+            scope = timer.next(&state.leadership) => scope,
+        };
         state
             .leadership
             .counters()
             .job_ran(cluster::Job::Checkpoint);
-        let result = state
-            .blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc()))
-            .await;
+        let result = cluster::scoped(
+            scope,
+            state.blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc())),
+        )
+        .await;
         match result {
             Ok(Some(cp)) => {
                 tracing::info!(seq = cp.seq, kid = %cp.kid, "audit checkpoint signed")
@@ -1027,19 +1036,23 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
     // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
     let mut timer = cluster::JobTimer::new(state.lease_maintenance.interval, &state.leadership);
     loop {
-        tokio::select! {
+        // Each run acts in the term it was started in, and no other.
+        let scope = tokio::select! {
             () = &mut stop => return,
-            () = timer.next(&state.leadership) => {}
-        }
+            scope = timer.next(&state.leadership) => scope,
+        };
         state
             .leadership
             .counters()
             .job_ran(cluster::Job::LeaseMaintenance);
-        prune_session_bindings(&state).await;
-        prune_lease_registry(&state).await;
-        prune_run_state(&state).await;
-        prune_user_windows(&state).await;
-        prune_audit_log(&state).await;
+        cluster::scoped(scope, async {
+            prune_session_bindings(&state).await;
+            prune_lease_registry(&state).await;
+            prune_run_state(&state).await;
+            prune_user_windows(&state).await;
+            prune_audit_log(&state).await;
+        })
+        .await;
     }
 }
 
@@ -1734,7 +1747,12 @@ mod maintenance_tests {
         // A takeover: each job runs at once, without waiting a period.
         let at = tokio::time::Instant::now();
         state.leadership.set_serving(Some(1));
+        // Time stands still here (it is paused), so the bound is a count of yields: far more
+        // than the few each job needs, and a job that never runs fails instead of hanging.
+        let mut yields = 0;
         while runs().contains(&0) {
+            yields += 1;
+            assert!(yields < 100_000, "a job never ran: {:?}", runs());
             tokio::task::yield_now().await;
             assert_eq!(
                 tokio::time::Instant::now(),

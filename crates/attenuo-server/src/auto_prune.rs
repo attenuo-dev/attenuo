@@ -1199,11 +1199,12 @@ pub(crate) async fn auto_prune_ticks(
     // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
     let mut timer = crate::cluster::JobTimer::new(state.retention.interval(), &state.leadership);
     loop {
-        tokio::select! {
+        // Each run acts in the term it was started in, and no other.
+        let scope = tokio::select! {
             biased;
             () = &mut stop => return,
-            () = timer.next(&state.leadership) => {}
-        }
+            scope = timer.next(&state.leadership) => scope,
+        };
         if stop.as_mut().now_or_never().is_some() {
             return;
         }
@@ -1213,7 +1214,8 @@ pub(crate) async fn auto_prune_ticks(
             .job_ran(crate::cluster::Job::AutoPrune);
         let s = state.clone();
         let started = state.now();
-        if let Err(e) = tokio::spawn(async move { auto_prune_once(&s).await }).await {
+        let run = crate::cluster::scoped(scope, async move { auto_prune_once(&s).await });
+        if let Err(e) = tokio::spawn(run).await {
             finish(
                 &state,
                 AutoPruneRun {

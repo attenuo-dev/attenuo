@@ -791,6 +791,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("AuditLog", "append_with_slack", Write),
         ("AuditLog", "set_checkpoint_signer", Plain(NO_DATABASE)),
         ("AuditLog", "checkpoint_signer_kid", Plain(NO_DATABASE)),
+        ("AuditLog", "trust_checkpoint_keys", Plain(NO_DATABASE)),
         (
             "AuditLog",
             "signing_kids",
@@ -1136,6 +1137,10 @@ fn call(
             unit(log.set_checkpoint_signer(issuer().detached_signer()))
         }
         ("AuditLog", "checkpoint_signer_kid") => unit(Ok(log.checkpoint_signer_kid())),
+        ("AuditLog", "trust_checkpoint_keys") => {
+            log.trust_checkpoint_keys(keys);
+            unit(Ok(()))
+        }
         ("AuditLog", "signing_kids") => unit(log.signing_kids()),
         ("AuditLog", "checkpoint_signed") => unit(log.checkpoint_signed(t)),
         ("AuditLog", "checkpoint_if_new") => unit(log.checkpoint_if_new(t)),
@@ -1309,4 +1314,86 @@ fn the_fence_function_is_checked_at_open() {
     db.sql("DROP FUNCTION cluster_fence(bigint)").unwrap();
     let err = opens().unwrap_err();
     assert!(err.to_string().contains("cluster_fence"), "{err}");
+}
+
+/// With admission required (the server's fence, ADR-0037 section 2), every write and every
+/// enforcement read of the store traits acts only inside the scope the admission allows: no
+/// scope, the scope of another term or epoch, and the takeover's scope once the term is
+/// admitted are each refused by the fence alone, before the database (the fence keeps its
+/// epoch); the admitted term's scope is not refused. The methods are those of
+/// [`every_write_and_enforcement_read_is_fenced`], read from the trait sources, so a method
+/// added later is covered here too.
+#[test]
+fn every_fenced_method_acts_only_in_an_admitted_scope() {
+    use attenuo_audit::FenceScope;
+    let Some(config) = base("every_fenced_method_acts_only_in_an_admitted_scope") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let issuer = issuer();
+    let keys = keys(&issuer);
+    let log = signed(&schema, &issuer, 2);
+    for i in 0..3 {
+        log.append(record(100 + i)).unwrap();
+    }
+    log.settle_checkpoints().unwrap();
+    let fence = &schema.fence;
+    fence.require_admission();
+    // Nothing admitted yet: not even the store's own threads act.
+    assert!(!fence.background_allowed());
+    assert!(fence.begin_takeover(1, 7));
+    assert!(!fence.background_allowed());
+    assert!(fence.open_background(1, 7));
+    assert!(fence.background_allowed());
+    assert!(!fence.admit(2, 7), "an epoch the fence does not hold");
+    assert!(!fence.admit(1, 8), "another term than the takeover's");
+    let serving_scope = || FenceScope::Serving.run(|| log.append(record(300)).map(|_| ()));
+    assert!(
+        fenced(&serving_scope()).is_some(),
+        "the server's threads wait for the term"
+    );
+    assert!(fence.admit(1, 7));
+    assert_eq!(fence.admitted(), Some((1, 7)));
+    let r = serving_scope();
+    assert!(fenced(&r).is_none(), "{r:?}");
+    let admitted = FenceScope::Term { term: 7, epoch: 1 };
+    let refused_scopes = [
+        None,
+        Some(FenceScope::Term { term: 6, epoch: 1 }),
+        Some(FenceScope::Term { term: 7, epoch: 2 }),
+        Some(FenceScope::Takeover { term: 7, epoch: 1 }),
+    ];
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for (t, m, class) in CLASSES {
+        if matches!(class, Fenced::Plain(_)) {
+            continue;
+        }
+        for scope in refused_scopes {
+            let run = || {
+                call(t, m, &schema.admin, &log, &keys)
+                    .unwrap_or_else(|| panic!("no call for {t}::{m}: add one"))
+            };
+            let r = match scope {
+                Some(s) => s.run(run),
+                None => run(),
+            };
+            let got = fenced(&r);
+            if got.map(|(_, e)| e) != Some(Some(1)) || fence.epoch() != Some(1) {
+                wrong.push(format!("{t}::{m} under {scope:?}: {r:?}"));
+            }
+            checked += 1;
+        }
+        let r = admitted.run(|| call(t, m, &schema.admin, &log, &keys).unwrap());
+        if fenced(&r).is_some() {
+            wrong.push(format!("{t}::{m} under the admitted scope: {r:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not as admitted:\n{}", wrong.join("\n"));
+    assert!(checked > 400, "{checked}");
+    // A new epoch drops the admission; so does a withdrawal.
+    fence.withdraw();
+    assert_eq!(fence.admitted(), None);
+    let r = admitted.run(|| log.append(record(200)).map(|_| ()));
+    assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
 }

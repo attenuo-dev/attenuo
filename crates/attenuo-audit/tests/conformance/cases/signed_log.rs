@@ -23,7 +23,9 @@ use time::{Duration, OffsetDateTime};
 
 use crate::common::{record, t0};
 use crate::factory::{Db, Edit, Factory, Options};
-use crate::support::{keys, policies_reload, prune_record, revocation, switched_issuer, Switch};
+use crate::support::{
+    keys, keys_of, policies_reload, prune_record, revocation, switched_issuer, Switch,
+};
 
 /// A fresh database whose log signs a checkpoint every `every` entries with a switchable key.
 pub(crate) fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
@@ -511,4 +513,28 @@ pub fn a_checkpoint_at_a_seq_is_one_row_across_handles(f: &dyn Factory) {
     assert_eq!(checkpoint_seqs(a), [3, 5], "{name}");
     assert_eq!(checkpoint_seqs(b), [3, 5], "{name}");
     assert!(b.verify_chain_signed(&keys(&issuer)).unwrap().ok, "{name}");
+}
+
+/// A second handle that is given the keys a first handle rotated to goes on signing after
+/// the first handle's checkpoints, as a standby does after a keys reload.
+pub fn a_second_handle_signs_on_with_the_keys_it_is_given(f: &dyn Factory) {
+    let name = f.name();
+    let (_, first, db) = signed(f, 2);
+    let second = f.open_second(&db);
+    let (a, b) = (db.audit(), second.audit());
+    fill_signed(a, 0, 2);
+    let (_, rotated) = switched_issuer();
+    a.set_checkpoint_signer(rotated.detached_signer()).unwrap();
+    fill_signed(a, 2, 6);
+    assert_eq!(checkpoint_seqs(a), [2, 4, 6], "{name}");
+    // The second handle keeps its own signer and learns every listed key.
+    b.trust_checkpoint_keys(&keys_of(&[&first, &rotated]));
+    fill_signed(b, 6, 8);
+    assert_eq!(checkpoint_seqs(b), [2, 4, 6, 8], "{name}");
+    assert!(
+        b.verify_chain_signed(&keys_of(&[&first, &rotated]))
+            .unwrap()
+            .ok,
+        "{name}"
+    );
 }

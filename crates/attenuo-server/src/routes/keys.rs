@@ -363,6 +363,10 @@ pub async fn reload_keys(
     let (audit_signing_kid, audit_id) = state
         .blocking(move |state| {
             let _reloading = reloading;
+            // The audit log trusts every key the file lists, the previous ones too, before
+            // anything is swapped: checkpoints another node signed with them (a leader that
+            // rotated its key while this node stood by) verify here from now on.
+            state.audit.trust_checkpoint_keys(&new.checkpoint_keys);
             if !changed && !reconnected && other_paths {
                 // The same keys from other files: only what an agents reload compares changes.
                 state.keys.swap(new);
@@ -377,6 +381,9 @@ pub async fn reload_keys(
                     tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                 }
             }
+            // In a takeover, the stores' checkpoint signer may run from here: it signs with
+            // the key the file names.
+            state.leadership.keys_in_force();
             let (new_signing, old_signing, added, removed) = logged;
             tracing::info!(
                 signing_kid = %new_signing,

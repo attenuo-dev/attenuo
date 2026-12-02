@@ -1586,6 +1586,38 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.tick_panics.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_lease_tick_panics_total {n}");
+        header_lines(
+            out,
+            "cluster_takeover_reload_faults_total",
+            "Failed takeover reloads that panicked or ran past their time limit (Postgres), by \
+             fault; also counted as failed in cluster_takeover_reloads_total. Always 0 on \
+             SQLite.",
+            "counter",
+        );
+        for (fault, n) in [
+            (
+                "panic",
+                counters.map_or(0, |c| c.takeover_panics.load(Ordering::Relaxed)),
+            ),
+            (
+                "timeout",
+                counters.map_or(0, |c| c.takeover_timeouts.load(Ordering::Relaxed)),
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_cluster_takeover_reload_faults_total{{fault=\"{fault}\"}} {n}"
+            );
+        }
+        header_lines(
+            out,
+            "cluster_takeover_backoffs_total",
+            "Times a node held a new term while it waited after failed takeover reloads, and \
+             stepped down at once without a reload (Postgres). Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.takeover_backoffs.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_takeover_backoffs_total {n}");
     }
 
     fn render_tls(&self, out: &mut String) {

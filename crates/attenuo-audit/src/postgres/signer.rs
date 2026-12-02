@@ -528,10 +528,12 @@ fn signer_loop(inner: &Inner) {
     let mut failing = false;
     loop {
         let stopping = inner.signer.next_pass(failing);
-        if !inner.store.leader_fence().is_leading() {
-            // A standby (ADR-0037 section 2): nothing to sign, and no failure to report. A
-            // caller that waits is answered at once, refused by the fence; the next look is
-            // in `RETRY_EVERY`, so a new leader signs what is owed within that.
+        if !inner.store.leader_fence().background_allowed() {
+            // A standby (ADR-0037 section 2), or a new leader whose takeover has not reloaded
+            // its keys yet (a checkpoint signed now could be signed by a key the old leader
+            // retired): nothing to sign, and no failure to report. A caller that waits is
+            // answered at once, refused by the fence; the next look is in `RETRY_EVERY`, so a
+            // new leader signs what is owed within that of its keys reload.
             inner.signer.idle_pass(inner.store.leader_fence());
             if stopping {
                 break;
@@ -540,7 +542,9 @@ fn signer_loop(inner: &Inner) {
             continue;
         }
         let deadline = stopping.then(|| Instant::now() + SIGNING_BUDGET);
-        failing = inner.sign_pass(deadline).is_err();
+        failing = super::FenceScope::Background
+            .run(|| inner.sign_pass(deadline))
+            .is_err();
         if stopping {
             break;
         }
@@ -553,22 +557,13 @@ fn drain_loop(inner: &Inner) {
         if inner.drain.next(inner.drain_interval) {
             break;
         }
-        if !inner.store.leader_fence().is_leading() {
-            // A standby: the leader drains. Quiet, and not failing.
+        if !inner.store.leader_fence().background_allowed() {
+            // A standby, or a takeover before its keys reload: the leader drains. Quiet, and
+            // not failing.
             failing = false;
             continue;
         }
-        let pending = inner.store.read(|tx| {
-            super::get::<bool>(
-                &tx.query_one("SELECT EXISTS (SELECT 1 FROM audit_pending)", &[])?,
-                0,
-            )
-        });
-        let result = match pending {
-            Ok(false) => Ok(()),
-            Ok(true) => inner.drain_now(),
-            Err(e) => Err(e),
-        };
+        let result = super::FenceScope::Background.run(|| drain_pass(inner));
         match (&result, failing) {
             (Err(e), false) => tracing::warn!(
                 error = %e,
@@ -579,6 +574,23 @@ fn drain_loop(inner: &Inner) {
             _ => {}
         }
         failing = result.is_err();
+    }
+}
+
+/// One look of the drain timer: an append of no records when pending records wait.
+fn drain_pass(inner: &Inner) -> Result<(), AuditError> {
+    {
+        let pending = inner.store.read(|tx| {
+            super::get::<bool>(
+                &tx.query_one("SELECT EXISTS (SELECT 1 FROM audit_pending)", &[])?,
+                0,
+            )
+        });
+        match pending {
+            Ok(false) => Ok(()),
+            Ok(true) => inner.drain_now(),
+            Err(e) => Err(e),
+        }
     }
 }
 

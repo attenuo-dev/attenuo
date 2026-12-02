@@ -584,12 +584,14 @@ pub(crate) fn record_exhausted(kind: attenuo_core::LimitKind, at: crate::metrics
 }
 
 /// What a blocking-pool closure needs to stay inside the request that queued it: the
-/// subscriber, the current span (the log context) and the current trace context (the parent
-/// of the spans it opens). `spawn_blocking` carries none of them (design section 3.2,
-/// "Blocking pool").
+/// subscriber, the current span (the log context), the current trace context (the parent
+/// of the spans it opens), and the scope the work was admitted in
+/// ([`crate::cluster::Scope`], which the stores check). `spawn_blocking` carries none of them
+/// (design section 3.2, "Blocking pool").
 pub(crate) struct Carry {
     dispatch: tracing::Dispatch,
     span: tracing::Span,
+    scope: Option<crate::cluster::Scope>,
     #[cfg(feature = "otel")]
     cx: opentelemetry::Context,
 }
@@ -600,6 +602,7 @@ impl Carry {
         Self {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::current(),
+            scope: crate::cluster::Scope::current(),
             #[cfg(feature = "otel")]
             cx: opentelemetry::Context::current(),
         }
@@ -610,13 +613,14 @@ impl Carry {
         let Self {
             dispatch,
             span,
+            scope,
             #[cfg(feature = "otel")]
             cx,
         } = self;
         tracing::dispatcher::with_default(&dispatch, || {
             #[cfg(feature = "otel")]
             let _attached = cx.attach();
-            span.in_scope(f)
+            crate::cluster::Scope::run(scope, || span.in_scope(f))
         })
     }
 }

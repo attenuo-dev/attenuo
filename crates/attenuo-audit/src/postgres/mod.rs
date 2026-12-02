@@ -75,7 +75,7 @@ use crate::spans::SpanKey;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
-pub use cluster::{Fence, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
+pub use cluster::{Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
@@ -916,7 +916,7 @@ impl PostgresLeaseStore {
                 AuditError::NotLeader { epoch }
             }
         };
-        let epoch = self.fence.acting().map_err(refused)?;
+        let epoch = self.fence.acting_here().map_err(refused)?;
         // A write locks the epoch row `FOR SHARE` (through `cluster_fence`, which runs as the
         // schema's owner, so the prune login needs no `UPDATE` grant): a takeover waits for
         // it. A read compares the epoch in its snapshot.

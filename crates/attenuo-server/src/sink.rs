@@ -553,7 +553,13 @@ impl<T: QueueItem> Queue<T> {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name(role.thread_name().into())
-            .spawn(move || run(worker, deliver))?;
+            // The server's own thread: what it settles in a store (a notice outbox) it settles
+            // while the node serves a term whose takeover is done.
+            .spawn(move || {
+                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
+                    run(worker, deliver)
+                })
+            })?;
         Ok(Self {
             handle: QueueHandle { shared },
             thread: Mutex::new(Some(thread)),

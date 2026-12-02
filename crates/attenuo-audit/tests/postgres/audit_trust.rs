@@ -13,8 +13,8 @@ use attenuo_audit::{
 };
 
 use crate::audit::{
-    as_role, forged_row, head_to, issuer, keys, limits, log, now, pending_sql, prune_record,
-    refused_with, revocation, roles_ready, setup, signed, sql, switched_issuer,
+    as_role, forged_row, head_to, issuer, keys, keys_of, limits, log, now, pending_sql,
+    prune_record, refused_with, revocation, roles_ready, setup, signed, sql, switched_issuer,
 };
 use crate::common::record;
 use crate::{base, Schema};
@@ -663,4 +663,45 @@ fn a_finished_prune_under_another_key_does_not_latch_the_signer() {
     a.settle_checkpoints().unwrap();
     assert_eq!(a.signer_state(), (false, None));
     assert_eq!(a.append(record(9)).unwrap().seq, 8);
+}
+
+/// A standby that was not given the key the leader rotated to finds the leader's checkpoints
+/// unsigned, so its signer owes a boundary where a row already stands and is refused with the
+/// cause named. Told every key the keys file lists (`trust_checkpoint_keys`), it signs on.
+/// This is the store half of a standby that could never take over after a rotation at a
+/// small `checkpoint_every`.
+#[test]
+fn a_standby_signs_on_after_it_trusts_a_rotated_key() {
+    let Some(schema) = setup("a_standby_signs_on_after_it_trusts_a_rotated_key") else {
+        return;
+    };
+    let (first, rotated) = (issuer(), issuer());
+    let leader = signed(&schema, &first, 1);
+    let standby = signed(&schema, &first, 1);
+    leader.append(record(0)).unwrap();
+    leader.settle_checkpoints().unwrap();
+    leader
+        .set_checkpoint_signer(rotated.detached_signer())
+        .unwrap();
+    for i in 1..4 {
+        leader.append(record(i)).unwrap();
+        leader.settle_checkpoints().unwrap();
+    }
+    // The append commits; the pass it waits for is refused.
+    let err = standby
+        .append(record(4))
+        .map(|_| ())
+        .and_then(|()| standby.settle_checkpoints())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("a checkpoint is stored at its seq under a key this handle does not trust"),
+        "{err:?}"
+    );
+    let both = keys_of(&[&first, &rotated]);
+    standby.trust_checkpoint_keys(&both);
+    standby.append(record(5)).unwrap();
+    standby.settle_checkpoints().unwrap();
+    let report = standby.verify_chain_signed(&both).unwrap();
+    assert!(report.ok, "{report:?}");
 }

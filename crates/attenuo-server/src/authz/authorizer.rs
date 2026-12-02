@@ -379,7 +379,12 @@ impl Authorizer for ServerAuthorizer {
         chain: &DelegationChain,
         now: OffsetDateTime,
     ) -> Result<(), AuthError> {
-        if self.leadership.as_ref().is_some_and(|l| !l.is_serving()) {
+        // Not served, or not the term this request or stream was admitted in.
+        if self
+            .leadership
+            .as_ref()
+            .is_some_and(|l| !l.serves_admitted())
+        {
             return Err(AuthError::Unavailable(
                 crate::cluster::NOT_LEADER.to_owned(),
             ));
@@ -390,7 +395,11 @@ impl Authorizer for ServerAuthorizer {
             .map_err(|(reason, detail)| {
                 // The store refused the read because this node no longer leads (the refusal
                 // cleared its fence): that is `not_leader`, not a fault of the leases.
-                if self.leadership.as_ref().is_some_and(|l| !l.is_serving()) {
+                if self
+                    .leadership
+                    .as_ref()
+                    .is_some_and(|l| !l.serves_admitted())
+                {
                     return AuthError::Unavailable(crate::cluster::NOT_LEADER.to_owned());
                 }
                 tracing::warn!(reason, detail = ?detail.join("; "), "lease check failed");

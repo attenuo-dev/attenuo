@@ -138,6 +138,9 @@ impl IssuerKeys {
 #[derive(Clone)]
 pub struct SharedKeys {
     current: Arc<RwLock<Arc<IssuerKeys>>>,
+    /// The highest generation ever put in force: a swap after [`put_back`](Self::put_back)
+    /// never reuses the generation of the keys put back from.
+    highest: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for SharedKeys {
@@ -150,6 +153,7 @@ impl SharedKeys {
     /// Put `keys` in force.
     pub fn new(keys: IssuerKeys) -> Self {
         Self {
+            highest: Arc::new(std::sync::atomic::AtomicU64::new(keys.generation)),
             current: Arc::new(RwLock::new(Arc::new(keys))),
         }
     }
@@ -162,8 +166,19 @@ impl SharedKeys {
     /// Put `keys` in force, one generation after the keys they replace, and return those.
     pub fn swap(&self, mut keys: IssuerKeys) -> Arc<IssuerKeys> {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        keys.generation = current.generation + 1;
+        let highest = self.highest.load(std::sync::atomic::Ordering::SeqCst);
+        keys.generation = highest.max(current.generation) + 1;
+        self.highest
+            .store(keys.generation, std::sync::atomic::Ordering::SeqCst);
         std::mem::replace(&mut *current, Arc::new(keys))
+    }
+
+    /// Put back `keys`, taken by [`snapshot`](Self::snapshot) before a swap that is undone (a
+    /// refused takeover reload), with their own generation: what was verified with them stays
+    /// valid, and what was verified with the keys undone never is again, since no later swap
+    /// reuses their generation.
+    pub(crate) fn put_back(&self, keys: Arc<IssuerKeys>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = keys;
     }
 }
 

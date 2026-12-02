@@ -972,6 +972,8 @@ pub(crate) mod fault {
     pub(crate) const CONFLICT: &str = "a stored checkpoint disagrees with the log at its seq";
     pub(crate) const STORED_CONFLICT: &str =
         "a stored checkpoint names another head hash than the one signed for its seq";
+    pub(crate) const STORED_UNTRUSTED: &str =
+        "a checkpoint is stored at its seq under a key this handle does not trust";
     pub(crate) const CHANGED: &str =
         "the entry changed between the read the checkpoint was signed from and its insert";
     /// Any other fault: the row does not decode (its own detail can quote the record).
@@ -987,6 +989,7 @@ pub(crate) mod fault {
             ANCHOR,
             CONFLICT,
             STORED_CONFLICT,
+            STORED_UNTRUSTED,
             CHANGED,
         ]
         .into_iter()
