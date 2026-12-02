@@ -172,7 +172,7 @@ impl Db {
     /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
     async fn node_with(&self, name: &str, ttl: Duration, margin: Duration) -> Node {
         let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
-        // Refused on Postgres until a new leader takes the DPoP fence at takeover (PR 7b-2).
+        // Refused on Postgres until a new leader takes the DPoP fence at takeover (PR 7b-2b).
         assert_eq!(cfg.token.dpop, attenuo_server::config::DpopMode::Off);
         let mut leader = LeaderConfig::new(name);
         leader.ttl = ttl;

@@ -236,7 +236,7 @@ impl AppState {
     /// a thread ticks it ([`crate::cluster`]). Not reachable from the config until plan PR 11;
     /// the tests use it.
     ///
-    /// Until the takeover steps of plan PR 7b-2 are built, a config that needs them is refused:
+    /// Until the takeover steps of plan PR 7b-2b are built, a config that needs them is refused:
     /// `[token] dpop` other than `off` (the DPoP restart fence is taken at takeover),
     /// `[audit.sink]`, `[[audit.export]]`, `[approvals.notify]` and `[leases.notify]` (their
     /// queues and outbox are recovered at takeover).
@@ -1107,14 +1107,14 @@ pub(crate) enum Storage {
 }
 
 /// What [`AppState::from_config_on_postgres`] refuses until the takeover steps that need it
-/// are built (plan PR 7b-2): each of these keeps state on the node that the next leader must
+/// are built (plan PR 7b-2b): each of these keeps state on the node that the next leader must
 /// take over, and taking over is not built yet. Fail closed: no start, rather than a node that
 /// would serve without it.
 #[cfg(feature = "postgres")]
 fn check_postgres_seam(config: &Config) -> anyhow::Result<()> {
     let refuse = |what: &str, why: &str| {
         Err(anyhow::anyhow!(
-            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2)"
+            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2b)"
         ))
     };
     if config.token.dpop != crate::config::DpopMode::Off {
@@ -1393,7 +1393,7 @@ mod tests {
     use super::*;
 
     /// On Postgres, the sections whose state a new leader must take over are refused until
-    /// the takeover steps exist (plan PR 7b-2); a config without them passes.
+    /// the takeover steps exist (plan PR 7b-2b); a config without them passes.
     #[cfg(feature = "postgres")]
     #[test]
     fn the_postgres_store_refuses_what_a_takeover_cannot_carry_yet() {
