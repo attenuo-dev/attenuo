@@ -4,9 +4,14 @@
 //! **Digests.** Each file set a takeover reloads has a digest ([`SETS`]): the keys (the
 //! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
 //! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
-//! (the digests an agents reload reports), and the TLS certificate. A node computes them from
-//! what it holds in memory (`in_memory`) and from its files on disk, read as the reloads
-//! read them, without putting anything in force (`on_disk`).
+//! (the digests an agents reload reports), and the TLS settings (whether `[server.tls]` is
+//! set, and its `client_certificates`). A node computes them from what it holds in memory
+//! (`in_memory`) and from its files on disk, read as the reloads read them, without putting
+//! anything in force (`on_disk`).
+//!
+//! **This node's own certificate** is not compared (plan PR 7b-2b): each node may serve its
+//! own certificate, for its own name. Its SHA-256 is reported only (`tls_certificate`, in
+//! memory and on disk), in `GET /admin/cluster` and in each node's row.
 //!
 //! **The digests in force.** The leader records the digests it enforces in
 //! `cluster_in_force` (Postgres) when it serves a new term, and in every `/admin/*/reload`,
@@ -135,14 +140,33 @@ pub fn in_memory(state: &AppState) -> Digests {
         state.admin_credentials.snapshot().fingerprint(),
     );
     d.set("agents", agents_digest(&state.clients.snapshot()));
-    d.set(
-        "tls",
-        state
-            .main_tls
-            .as_ref()
-            .map_or_else(|| NONE.to_owned(), |t| t.current().leaf_sha256_hex()),
-    );
+    d.set("tls", tls_digest(state));
     d
+}
+
+/// The `tls` set's digest: whether `[server.tls]` is set and its `client_certificates`, as
+/// read at start-up (a reload changes neither). [`NONE`] without `[server.tls]`. Not this
+/// node's certificate (see the module docs).
+pub(crate) fn tls_digest(state: &AppState) -> String {
+    state.main_tls.as_ref().map_or_else(
+        || NONE.to_owned(),
+        |t| {
+            let mode = match t.section().client_certificates {
+                crate::config::ClientCertificates::Off => "off",
+                crate::config::ClientCertificates::Optional => "optional",
+            };
+            sha_hex(format!("server.tls on\nclient_certificates {mode}").as_bytes())
+        },
+    )
+}
+
+/// The SHA-256 of this node's own TLS certificate in force (hex); `None` without
+/// `[server.tls]`. Reported, not compared.
+pub(crate) fn own_certificate(state: &AppState) -> Option<String> {
+    state
+        .main_tls
+        .as_ref()
+        .map(|t| t.current().leaf_sha256_hex())
 }
 
 /// The digests of this node's files, read as the reloads read them, and the checkpoint keys
@@ -151,6 +175,19 @@ pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) keys: Option<attenuo_audit::CheckpointKeys>,
+    /// The SHA-256 of the certificate `[server.tls] cert_pem_path` holds now (hex), as a TLS
+    /// reload would read it; `None` without `[server.tls]`. Reported, not compared.
+    pub(crate) tls_certificate: Option<String>,
+}
+
+impl OnDisk {
+    fn json(&self) -> Value {
+        json!({
+            "digests": self.digests.0,
+            "combined": self.digests.combined(),
+            "tls_certificate": self.tls_certificate,
+        })
+    }
 }
 
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
@@ -220,14 +257,21 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             .0;
         d.set("agents", agents_digest(&clients));
     }
+    // The `tls` set is the settings read at start-up (a reload changes none of them); the
+    // certificate is read, as a reload would, to report it and to find a file it would refuse.
+    let mut tls_certificate = None;
     if let Some(tls) = state.main_tls.clone() {
         let leaf = state
             .blocking(move |s| tls.read_new(s.now()).map(|m| m.leaf_sha256_hex()))
             .await
             .map_err(|e| format!("tls: {}", e.reload_message()))?;
-        d.set("tls", leaf);
+        tls_certificate = Some(leaf);
     }
-    Ok(OnDisk { digests: d, keys })
+    Ok(OnDisk {
+        digests: d,
+        keys,
+        tls_certificate,
+    })
 }
 
 /// The seam of plan PR 8's rollback checks (ADR-0037 section 7): a takeover runs them after
@@ -377,6 +421,38 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
 pub(crate) async fn reload_failed(state: &Arc<AppState>) {
     let held = end_holding(state);
     let _ = write_held(state, held, false).await;
+}
+
+/// The takeover's schema and record-format gates (ADR-0037 section 9; plan PR 7b-2b), its
+/// first step: on Postgres, read at the new epoch the schema's version and the record format
+/// `audit_meta` names, and refuse one this build may not lead on (a migration or a format
+/// activation may have run while the node waited as a standby). Nothing elsewhere: the only
+/// node checked them when it opened its file.
+///
+/// # Errors
+///
+/// Why this node may not lead on the database, as text.
+pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> {
+    #[cfg(feature = "postgres")]
+    if state.leadership.cluster_store().is_some() {
+        return state
+            .blocking(|s| {
+                s.leadership
+                    .cluster_store()
+                    .map_or(Ok(()), attenuo_audit::ClusterStore::check_versions)
+            })
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    "takeover refused: this build may not lead on the database's schema or \
+                     record format"
+                );
+                format!("schema_or_format: {e}")
+            });
+    }
+    let _ = state;
+    Ok(())
 }
 
 /// The takeover's steps after its reload, which put the files in force and held its records
@@ -823,10 +899,14 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
     let _ = &in_force;
     let report = json!({
         "files": match &files {
-            Ok(f) => json!({"digests": f.digests.0, "combined": f.digests.combined()}),
+            Ok(f) => f.json(),
             Err(e) => json!({"error": e}),
         },
-        "in_memory": {"digests": memory.0, "combined": memory.combined()},
+        "in_memory": {
+            "digests": memory.0,
+            "combined": memory.combined(),
+            "tls_certificate": own_certificate(state),
+        },
         "drift": drift,
         "in_force_verified": verified,
         "clock_skew_seconds": clock_seconds(state),
@@ -974,10 +1054,14 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             },
         },
         "files": match &files {
-            Ok(f) => json!({"digests": f.digests.0, "combined": f.digests.combined()}),
+            Ok(f) => f.json(),
             Err(e) => json!({"error": e}),
         },
-        "in_memory": {"digests": memory.0, "combined": memory.combined()},
+        "in_memory": {
+            "digests": memory.0,
+            "combined": memory.combined(),
+            "tls_certificate": own_certificate(&state),
+        },
         "accepted_digests": leadership.accepted_digests(),
         "lease": Value::Null,
         "clock": Value::Null,

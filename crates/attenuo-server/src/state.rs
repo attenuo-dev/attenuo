@@ -236,10 +236,9 @@ impl AppState {
     /// a thread ticks it ([`crate::cluster`]). Not reachable from the config until plan PR 11;
     /// the tests use it.
     ///
-    /// Until the takeover steps of plan PR 7b-2b are built, a config that needs them is refused:
-    /// `[token] dpop` other than `off` (the DPoP restart fence is taken at takeover),
-    /// `[audit.sink]`, `[[audit.export]]`, `[approvals.notify]` and `[leases.notify]` (their
-    /// queues and outbox are recovered at takeover).
+    /// A file `[audit.sink]` is refused (each node would write its own file; plan PR 8). The
+    /// server's own threads act only while the node serves, and rebuild what they owe at each
+    /// new term (`crate::cluster::Workers`).
     ///
     /// # Errors
     ///
@@ -403,16 +402,29 @@ impl AppState {
             &keys.snapshot().checkpoint_keys,
         )?;
         check_external_audit_kids(&keys.snapshot(), &*audit)?;
+        let leadership = Arc::new(leadership);
+        // With a leader lease (Postgres) the server's own threads act only in a term the node
+        // serves, each unit admitted in that term, and rebuild what they owe at each new term
+        // (`crate::cluster::Workers`, plan PR 7b-2b). The only node is not gated: it serves one
+        // term for good, and its threads start as before.
+        let workers = leadership
+            .has_lease()
+            .then(|| crate::cluster::Workers::of(&leadership));
         if let Some(sink) = &checkpoint_sink {
-            ship_unshipped_anchors(sink, &audit, clock.clone())?;
+            match &workers {
+                Some(gate) => gate_checkpoint_sink(sink, &audit, gate, clock.clone()),
+                None => ship_unshipped_anchors(sink, &audit, clock.clone())?,
+            }
         }
-        // With a leader lease (Postgres), `[[audit.export]]` is refused (above), and a standby
-        // may not write the cursors' registration.
-        let audit_export = if leadership.is_single() {
-            audit_export.start(&audit, metrics.clone(), clock.clone())?
-        } else {
-            None
-        };
+        // A standby may not write the cursors' registration: with a gate, each term the node
+        // serves registers them when it begins.
+        let audit_export = audit_export.start(
+            &audit,
+            metrics.clone(),
+            clock.clone(),
+            workers.clone(),
+            workers.is_none(),
+        )?;
         // `audit_prune_last_timestamp_seconds` starts from the newest prune in the file. A
         // standby cannot read it (its reads are fenced).
         let newest_anchor = if leadership.is_single() {
@@ -426,8 +438,13 @@ impl AppState {
             metrics.audit_pruned_at(u64::try_from(t.unix_timestamp()).unwrap_or(0));
         }
         // The DPoP restart fence, from the liveness marker in the same file; none in memory.
+        // On Postgres each takeover reads the marker and fences what the old leader may have
+        // accepted (`crate::cluster::takeover`); the heartbeat writes only while the node serves.
         let (dpop, dpop_heartbeat) = if store_fence.is_some() {
             let (dpop, heartbeat) = restart_fence(dpop, &leases, clock.clone())?;
+            (dpop, Some(heartbeat))
+        } else if let Some(gate) = &workers {
+            let (dpop, heartbeat) = leader_liveness(dpop, &leases, clock.clone(), gate)?;
             (dpop, Some(heartbeat))
         } else {
             (dpop, None)
@@ -442,6 +459,7 @@ impl AppState {
                 metrics.clone(),
                 leases.clone(),
                 clock.clone(),
+                workers.clone(),
             )?),
             None => None,
         };
@@ -451,6 +469,7 @@ impl AppState {
                 metrics.clone(),
                 leases.clone(),
                 clock.clone(),
+                workers.clone(),
             )?),
             None => None,
         };
@@ -596,7 +615,7 @@ impl AppState {
             main_tls,
             forwarded,
             upstream_credentials,
-            leadership: Arc::new(leadership),
+            leadership,
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
@@ -1040,9 +1059,89 @@ fn restart_fence(
         }
     }
     let period = std::time::Duration::from_secs(LIVENESS_HEARTBEAT_SECONDS.unsigned_abs());
-    let heartbeat = LivenessHeartbeat::spawn(liveness.clone(), clock, period)
+    let heartbeat = LivenessHeartbeat::spawn(liveness.clone(), clock, period, None)
         .context("starting the DPoP liveness thread")?;
     Ok((dpop.with_restart_fence(previous, liveness), heartbeat))
+}
+
+/// The DPoP liveness marker of a node with a leader lease (Postgres): nothing is read or
+/// written now, since the node may not lead. Each takeover reads the marker the last leader
+/// left, refuses every proof with `iat` at or before it, and writes this node's
+/// ([`crate::takeover`]); the heartbeat then keeps it ahead of the clock while the node serves.
+/// No proof is accepted before the first write.
+fn leader_liveness(
+    dpop: crate::dpop::Dpop,
+    leases: &Arc<dyn ServerStore>,
+    clock: Arc<dyn attenuo_core::Clock>,
+    gate: &crate::cluster::Workers,
+) -> anyhow::Result<(crate::dpop::Dpop, crate::dpop::LivenessHeartbeat)> {
+    use crate::dpop::{Liveness, LivenessHeartbeat, LIVENESS_HEARTBEAT_SECONDS};
+    let store = Arc::downgrade(leases);
+    let write: crate::dpop::MarkerWrite = Box::new(move |until| {
+        let store = store
+            .upgrade()
+            .ok_or_else(|| "the lease store is closed".to_owned())?;
+        store.extend_dpop_max_iat(until).map_err(|e| e.to_string())
+    });
+    let liveness = Arc::new(Liveness::unwritten(write, dpop.future_skew_seconds()));
+    let period = std::time::Duration::from_secs(LIVENESS_HEARTBEAT_SECONDS.unsigned_abs());
+    let heartbeat = LivenessHeartbeat::spawn(liveness.clone(), clock, period, Some(gate.clone()))
+        .context("starting the DPoP liveness thread")?;
+    Ok((dpop.with_restart_fence(None, liveness), heartbeat))
+}
+
+/// `[audit.sink]` on a node with a leader lease: the queue delivers only in the term the node
+/// serves, and at each new term ships first what the log says is owed (the prune anchors not
+/// recorded as delivered, and the newest checkpoint, which the last leader may have queued and
+/// not delivered), read under that term's scope. A delivered anchor is recorded when this
+/// node's store allows it.
+fn gate_checkpoint_sink(
+    sink: &crate::sink::CheckpointSink,
+    audit: &Arc<dyn AuditStore>,
+    gate: &crate::cluster::Workers,
+    clock: Arc<dyn attenuo_core::Clock>,
+) {
+    use attenuo_audit::{ShippedAnchor, ShippedCheckpoint};
+    let public_url = sink.public_url();
+    let weak = Arc::downgrade(audit);
+    sink.on_new_term(move || {
+        let Some(audit) = weak.upgrade() else {
+            return Vec::new();
+        };
+        let mut owed = Vec::new();
+        match audit.unshipped_anchors() {
+            Ok(anchors) => owed.extend(anchors.iter().map(|a| {
+                crate::sink::Shipped::Anchor(ShippedAnchor::new(&a.anchor, public_url.clone()))
+            })),
+            Err(e) => {
+                tracing::error!(error = %e, "[audit.sink] the prune anchors not yet shipped could not be read");
+            }
+        }
+        match audit.checkpoints_before(u64::MAX, 1) {
+            Ok(cps) => owed.extend(cps.iter().map(|cp| {
+                crate::sink::Shipped::Checkpoint(ShippedCheckpoint::new(cp, public_url.clone()))
+            })),
+            Err(e) => {
+                tracing::error!(error = %e, "[audit.sink] the newest checkpoint could not be read");
+            }
+        }
+        if !owed.is_empty() {
+            tracing::info!(
+                items = owed.len(),
+                "[audit.sink] a new term: shipping again what the log says may not be delivered"
+            );
+        }
+        owed
+    });
+    let weak = Arc::downgrade(audit);
+    sink.on_anchor_delivered(move |a| {
+        let Some(audit) = weak.upgrade() else { return };
+        if let Err(e) = audit.mark_anchor_shipped(a.through_seq, clock.now_utc()) {
+            // Read again at the next term and shipped again; a second copy is harmless.
+            tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
+        }
+    });
+    sink.gate(gate.clone());
 }
 
 /// Record each anchor `[audit.sink]` delivers (`shipped_at`, ADR-0015), and queue again every
@@ -1106,39 +1205,23 @@ pub(crate) enum Storage {
     },
 }
 
-/// What [`AppState::from_config_on_postgres`] refuses until the takeover steps that need it
-/// are built (plan PR 7b-2b): each of these keeps state on the node that the next leader must
-/// take over, and taking over is not built yet. Fail closed: no start, rather than a node that
-/// would serve without it.
+/// What [`AppState::from_config_on_postgres`] refuses: a file `[audit.sink]`. The file is on
+/// each node's own disk, so after a failover the checkpoints are split across the nodes' files
+/// and no one file is the off-host copy the sink is for; checking the shipped copy against the
+/// log across nodes is plan PR 8 (ADR-0037 section 7). A webhook or S3 sink is one place every
+/// leader ships to. Fail closed: no start, rather than a node whose copy would have gaps.
 #[cfg(feature = "postgres")]
 fn check_postgres_seam(config: &Config) -> anyhow::Result<()> {
-    let refuse = |what: &str, why: &str| {
-        Err(anyhow::anyhow!(
-            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2b)"
-        ))
-    };
-    if config.token.dpop != crate::config::DpopMode::Off {
-        return refuse(
-            "[token] dpop",
-            "a new leader takes the DPoP restart fence at takeover",
-        );
-    }
-    if config.audit.sink.is_some() {
-        return refuse(
-            "[audit.sink]",
-            "a new leader ships what the old one queued at takeover",
-        );
-    }
-    if !config.audit.export.is_empty() {
-        return refuse(
-            "[[audit.export]]",
-            "a new leader starts the export sinks at takeover",
-        );
-    }
-    if config.approvals.notify.is_some() || config.leases.notify.is_some() {
-        return refuse(
-            "[approvals.notify] and [leases.notify]",
-            "a new leader recovers the notice outbox at takeover",
+    if config
+        .audit
+        .sink
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::config::SinkKind::File)
+    {
+        anyhow::bail!(
+            "[audit.sink] kind = \"file\" is not supported with the Postgres store yet: each \
+             node would write its own file, so no one file holds every checkpoint; use kind = \
+             \"webhook\" or \"s3\" (ADR-0037 section 7, plan PR 8)"
         );
     }
     Ok(())
@@ -1392,45 +1475,31 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 mod tests {
     use super::*;
 
-    /// On Postgres, the sections whose state a new leader must take over are refused until
-    /// the takeover steps exist (plan PR 7b-2b); a config without them passes.
+    /// On Postgres every section a new leader takes over starts (plan PR 7b-2b), but a file
+    /// `[audit.sink]`, which would split the shipped copy across the nodes' disks (plan PR 8).
     #[cfg(feature = "postgres")]
     #[test]
-    fn the_postgres_store_refuses_what_a_takeover_cannot_carry_yet() {
-        let off = "[token]\ndpop = \"off\"\n";
-        assert!(check_postgres_seam(&Config::from_toml(off).unwrap()).is_ok());
-        let cases = [
-            ("[token] dpop", "[token]\ndpop = \"optional\"\n".to_owned()),
-            ("[token] dpop", "[token]\ndpop = \"required\"\n".to_owned()),
-            (
-                "[audit.sink]",
-                format!("{off}[audit.sink]\nkind = \"file\"\npath = \"/var/lib/a.jsonl\"\n"),
-            ),
-            (
-                "[[audit.export]]",
-                format!(
-                    "{off}[[audit.export]]\nname = \"p\"\nformat = \"webhook\"\n\
-                     url = \"https://logs.example.com/a\"\ntoken_env = \"P\"\n"
-                ),
-            ),
-            (
-                "[approvals.notify]",
-                format!("{off}[approvals.notify]\nurl = \"https://hooks.example.com/a\"\n"),
-            ),
-            (
-                "[approvals.notify]",
-                format!("{off}[leases.notify]\nurl = \"https://hooks.example.com/a\"\n"),
-            ),
+    fn the_postgres_store_refuses_only_a_file_sink() {
+        let ok = [
+            "[token]\ndpop = \"off\"\n".to_owned(),
+            "[token]\ndpop = \"required\"\ndpop_nonce = \"required\"\n".to_owned(),
+            "[audit.sink]\nkind = \"webhook\"\nurl = \"https://sink.example.com/a\"\n".to_owned(),
+            "[[audit.export]]\nname = \"p\"\nformat = \"webhook\"\n\
+             url = \"https://logs.example.com/a\"\ntoken_env = \"P\"\n"
+                .to_owned(),
+            "[approvals.notify]\nurl = \"https://hooks.example.com/a\"\n".to_owned(),
+            "[leases.notify]\nurl = \"https://hooks.example.com/a\"\n".to_owned(),
         ];
-        for (what, text) in cases {
+        for text in ok {
             let cfg = Config::from_toml(&text).unwrap();
-            let err = check_postgres_seam(&cfg).expect_err(&text).to_string();
-            assert!(err.starts_with(what), "{text}: {err}");
-            assert!(
-                err.contains("not supported with the Postgres store yet"),
-                "{err}"
-            );
+            assert!(check_postgres_seam(&cfg).is_ok(), "{text}");
         }
+        let file = "[audit.sink]\nkind = \"file\"\npath = \"/var/lib/a.jsonl\"\n";
+        let err = check_postgres_seam(&Config::from_toml(file).unwrap())
+            .expect_err("a file sink")
+            .to_string();
+        assert!(err.starts_with("[audit.sink] kind = \"file\""), "{err}");
+        assert!(err.contains("plan PR 8"), "{err}");
     }
 
     /// The shipped example config and policy file load together (the policy validates against
