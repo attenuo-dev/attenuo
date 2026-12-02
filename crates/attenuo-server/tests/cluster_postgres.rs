@@ -1841,3 +1841,134 @@ async fn a_failing_takeover_backs_off() {
         .expect("b serves after the wait");
     assert_eq!(failed(), 1);
 }
+
+/// `files`, then `[[agents]]` with `ids` (secrets their own).
+fn write_with_agents(db: &Db, files: &Files, ids: &[&str]) {
+    use sha2::Digest;
+    db.write_config(files);
+    let mut text = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    for id in ids {
+        text.push_str(&format!(
+            "\n[[agents]]\nid = \"{id}\"\nsecret_sha256 = \"{}\"\n",
+            hex::encode(sha2::Sha256::digest(format!("{id}-secret").as_bytes()))
+        ));
+    }
+    let tmp = db.path("attenuo.toml.tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, db.path("attenuo.toml")).unwrap();
+}
+
+/// The `admin.*.reload` records after `head`, made by an operator (not the takeover).
+async fn reload_records_after(node: &Node, head: u64) -> Vec<String> {
+    let (_, v) = node
+        .get(&format!("/admin/audit?from={}&limit=200", head + 1))
+        .await;
+    v["entries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|e| {
+            let text = e.to_string();
+            text.contains(".reload") && !text.contains("cluster.takeover")
+        })
+        .map(|e| e["record"]["tool"].to_string())
+        .collect()
+}
+
+/// A reload admitted in one term changes nothing in another (round three of the review: a
+/// keys reload whose body came in term 3 swapped the keys and the audit signer, with no
+/// record, and answered 503). Its body comes in term 3, after the takeover reload of term 3
+/// and after the file changed: the keys reload and a narrowing agents reload answer
+/// `not_leader`, swap nothing and record nothing. A policies and an operators reload (no
+/// body: held at their reload lock) reach their swap in term 3 before its takeover reload:
+/// `not_leader` too, and no record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
+    let Some(db) = Db::new("a_reload_admitted_in_one_term_changes_nothing_in_another").await
+    else {
+        return;
+    };
+    write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
+    let (a, b) = two_paused(&db).await;
+    let keys = Held::start(
+        &a,
+        "POST",
+        "/admin/keys/reload",
+        ADMIN,
+        &[],
+        &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+    )
+    .await;
+    let agents = Held::start(&a, "POST", "/admin/agents/reload", ADMIN, &[], &json!({})).await;
+    lose_and_take_back(&db, &a, &b, BodyComes::AfterTheReload).await;
+    // Records after this point: b's own reload of term 2 and a's takeover come before.
+    let (_, before) = a.get("/admin/audit?order=desc&limit=1").await;
+    let head = before["entries"][0]["seq"].as_u64().unwrap();
+    // The files change after the takeover; nobody of term 3 asked for a reload.
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            previous: &["k1.pem"],
+            ..Files::default()
+        },
+        &["agent-a"],
+    );
+    let (in_force, signer, clients) = (
+        a.state().keys.snapshot(),
+        a.state().audit.checkpoint_signer_kid(),
+        a.state().clients.snapshot(),
+    );
+    for (what, held) in [("keys", keys), ("agents", agents)] {
+        let (status, v) = held.finish().await;
+        assert_eq!(
+            (status, code_of(&v)),
+            (503, Some("not_leader")),
+            "{what}: {v}"
+        );
+    }
+    assert!(Arc::ptr_eq(&a.state().keys.snapshot(), &in_force), "keys swapped");
+    assert_eq!(a.state().audit.checkpoint_signer_kid(), signer, "signer swapped");
+    assert!(
+        Arc::ptr_eq(&a.state().clients.snapshot(), &clients),
+        "agents swapped"
+    );
+    assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
+
+    // Policies and operators: held at their reload lock while the node leaves term 3 and
+    // takes the lease back in term 5; they reach their swap before term 5's takeover reload.
+    let (_, before) = a.get("/admin/audit?order=desc&limit=1").await;
+    let head = before["entries"][0]["seq"].as_u64().unwrap();
+    let policy_lock = Arc::clone(&a.state().policy_reload).lock_owned().await;
+    let operators_lock = Arc::clone(&a.state().operators_reload).lock_owned().await;
+    let policies = Held::start(&a, "POST", "/admin/policies/reload", ADMIN, &[], &json!({})).await;
+    let operators =
+        Held::start(&a, "POST", "/admin/operators/reload", ADMIN, &[], &json!({})).await;
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 4 });
+    db.run_out();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 5 });
+    db.write_policy("permit(principal, action, resource);");
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            previous: &["k1.pem"],
+            operators: &["carol"],
+        },
+        &["agent-a"],
+    );
+    drop(policy_lock);
+    drop(operators_lock);
+    for (what, held) in [("policies", policies), ("operators", operators)] {
+        let (status, v) = held.finish().await;
+        assert_eq!(
+            (status, code_of(&v)),
+            (503, Some("not_leader")),
+            "{what}: {v}"
+        );
+    }
+    assert_eq!(eventually_serving(&a).await, Some(5));
+    assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
+}
