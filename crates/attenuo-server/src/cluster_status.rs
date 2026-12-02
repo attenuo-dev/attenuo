@@ -955,7 +955,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
     let (role, _) = role_and_epoch(&state);
     let serving = leadership.serving();
     let mut body = json!({
-        "store": if leadership.is_single() { "single" } else { "cluster" },
+        "single_node": leadership.is_single(),
         "node": {
             "role": role,
             "serving": serving.is_some(),

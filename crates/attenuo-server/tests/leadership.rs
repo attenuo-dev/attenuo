@@ -226,6 +226,7 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
         (&[Main], "/healthz"),
         (&[Main], "/readyz"),
         (&[Main], "/leaderz"),
+        (&[Main, Admin], "/admin/cluster"),
         (&[Console], "/"),
         (&[Console], "/admin/ui"),
         (&[Console], "/favicon.svg"),
@@ -305,6 +306,61 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
     }
     let (status, body) = h.send(&h.main, "GET", "/leaderz").await;
     assert_eq!((status, body), (StatusCode::OK, json!({"leader": true})));
+}
+
+/// `GET /admin/cluster` on SQLite: the one node, leading, with the digests of its files and
+/// of what it holds (the same), and no lease, record of the digests in force, other node or
+/// stored key ceiling. It needs the `admin` role.
+#[tokio::test]
+async fn the_only_node_shows_itself_in_the_cluster_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policies.cedar");
+    std::fs::write(&policy, "permit(principal, action, resource);").unwrap();
+    let mut cfg = Config::from_toml(CONFIG).unwrap();
+    cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
+    cfg.policy.policies_path = Some(policy.clone());
+    cfg.admin.token = Some(ADMIN.into());
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    assert!(state.leadership.is_single());
+    let server = spawn_router(router).await.unwrap();
+    let client = reqwest::Client::new();
+    let view = || async {
+        let r = client
+            .get(server.url("/admin/cluster"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (status, v) = view().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["single_node"], true, "{v}");
+    assert_eq!(v["node"]["role"], "leader", "{v}");
+    assert_eq!(v["node"]["serving"], true, "{v}");
+    assert_eq!(v["files"]["combined"], v["in_memory"]["combined"], "{v}");
+    for set in ["keys", "policies", "operators", "agents", "tls"] {
+        assert!(v["in_memory"]["digests"][set].is_string(), "{set}: {v}");
+    }
+    assert_eq!(v["in_memory"]["digests"]["tls"], "none", "{v}");
+    for empty in ["lease", "clock", "in_force"] {
+        assert_eq!(v[empty], Value::Null, "{empty}: {v}");
+    }
+    for list in ["drift", "nodes", "key_ceilings"] {
+        assert_eq!(v[list], json!([]), "{list}: {v}");
+    }
+    // The files change: the view shows it, the digests in memory stay.
+    std::fs::write(&policy, "forbid(principal, action, resource);").unwrap();
+    let (_, w) = view().await;
+    assert_ne!(w["files"]["digests"]["policies"], v["files"]["digests"]["policies"]);
+    assert_eq!(w["in_memory"], v["in_memory"]);
+    assert_eq!(
+        attenuo_server::operators::required_role(
+            &reqwest::Method::GET,
+            Some("/admin/cluster")
+        ),
+        attenuo_server::operators::AdminRole::Admin
+    );
 }
 
 /// On SQLite the server is the only node: `/leaderz` is 200 and `/readyz` keeps its body.
