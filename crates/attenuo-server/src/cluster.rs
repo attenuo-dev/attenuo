@@ -3,9 +3,9 @@
 //!
 //! **One leader.** On SQLite (and in memory) the node is the only one: it leads for good
 //! ([`Leadership::single`]) and nothing here changes what it does. On Postgres (the `postgres`
-//! feature, reached only through [`crate::AppState::from_config_on_postgres`] until the server
+//! feature, reached only through `crate::AppState::from_config_on_postgres` until the server
 //! config takes it, plan PR 11) the node holds the database's leader lease
-//! ([`attenuo_audit::LeaderLease`]) or waits as a standby, and a thread of its own ticks the
+//! (`attenuo_audit::LeaderLease`) or waits as a standby, and a thread of its own ticks the
 //! lease every `renew_every`.
 //!
 //! **The role** is the pair (role, epoch) a tick answers, never one of them alone: a tick can
@@ -26,7 +26,7 @@
 //! node served at epoch `E` and ends after it lost `E` is answered `503 not_leader` too, what
 //! its handler answered notwithstanding: that is how a node that had not noticed its
 //! deposition (the database refused one of its statements on the way, see
-//! [`attenuo_audit::Fence`]) answers like one that had.
+//! `attenuo_audit::Fence`) answers like one that had.
 //!
 //! The rules that make this a second line, not the fence: on Postgres every write and every
 //! enforcement read of the stores is fenced by the database's epoch (plan PR 7a), so no path
@@ -705,8 +705,8 @@ impl Leadership {
     /// term is ready at once.
     ///
     /// With a lease, the stores admit the takeover's own work only
-    /// ([`attenuo_audit::Fence::begin_takeover`]) until it is done, then the term's
-    /// ([`attenuo_audit::Fence::admit`]): nothing else acts at the epoch before the reload
+    /// (`attenuo_audit::Fence::begin_takeover`) until it is done, then the term's
+    /// (`attenuo_audit::Fence::admit`): nothing else acts at the epoch before the reload
     /// finished, and nothing admitted in another term acts in this one.
     ///
     /// A reload that fails, panics or runs past its time limit leaves the node not serving:
