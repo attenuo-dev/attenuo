@@ -2519,11 +2519,13 @@ async fn nothing_is_signed_before_the_takeover_reloads_the_keys() {
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    a.state().leadership.pause_ticks(true);
     a.mint_root().await;
     checkpoint_every(&db, 1);
+    // `a` renews until `b` is up (opening a node can take longer than the TTL on a loaded
+    // machine), then both stop ticking.
     let b = db.node("b").await;
     assert_eq!(b.tick().await, Role::Standby);
+    a.state().leadership.pause_ticks(true);
     b.state().leadership.pause_ticks(true);
     let checkpoints = || {
         db.admin
@@ -2696,11 +2698,13 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    a.state().leadership.pause_ticks(true);
+    // `a` renews until `b` is up (opening a node can take longer than the TTL on a loaded
+    // machine), then both stop ticking.
     let b = db
         .node_with("b", Duration::from_secs(20), Duration::from_secs(2))
         .await;
     assert_eq!(b.tick().await, Role::Standby);
+    a.state().leadership.pause_ticks(true);
     b.state().leadership.pause_ticks(true);
     let _stalled_a = a.stall();
     db.run_out();
