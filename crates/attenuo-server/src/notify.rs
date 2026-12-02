@@ -466,7 +466,7 @@ impl Settle<Notice> for OutboxSettle {
     }
 
     /// A new term: drop what an earlier term queued, and read every open row again, oldest
-    /// first, with new notices waiting behind them ([`Backlog`]).
+    /// first, with new notices waiting behind them (`Backlog`).
     fn begin_term(&self, term: (u64, u64), clear: &dyn Fn()) -> Vec<Notice> {
         let mut cursor = self.backlog.lock();
         clear();
