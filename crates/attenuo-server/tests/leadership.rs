@@ -352,13 +352,13 @@ async fn the_only_node_shows_itself_in_the_cluster_view() {
     // The files change: the view shows it, the digests in memory stay.
     std::fs::write(&policy, "forbid(principal, action, resource);").unwrap();
     let (_, w) = view().await;
-    assert_ne!(w["files"]["digests"]["policies"], v["files"]["digests"]["policies"]);
+    assert_ne!(
+        w["files"]["digests"]["policies"],
+        v["files"]["digests"]["policies"]
+    );
     assert_eq!(w["in_memory"], v["in_memory"]);
     assert_eq!(
-        attenuo_server::operators::required_role(
-            &reqwest::Method::GET,
-            Some("/admin/cluster")
-        ),
+        attenuo_server::operators::required_role(&reqwest::Method::GET, Some("/admin/cluster")),
         attenuo_server::operators::AdminRole::Admin
     );
 }

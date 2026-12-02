@@ -92,9 +92,10 @@ pub const SLACK_TOOLS: [&str; 5] = [
     PROMOTE_TOOL,
 ];
 
-/// The tool of a new leader's promotion record (ADR-0037 section 2, takeover step 4). Nothing
-/// writes it yet (PR 7 will). It may use the slack only when the record says that no
-/// configuration digest differs from the old leader's ([`PROMOTE_NO_DRIFT`]).
+/// The tool of a new leader's promotion record (ADR-0037 section 2, takeover step 4). The
+/// server's takeover writes it (PR 7b-2a, `attenuo_server::cluster_status`). It may use the
+/// slack only when the record says that no configuration digest differs from the old
+/// leader's ([`PROMOTE_NO_DRIFT`]).
 pub const PROMOTE_TOOL: &str = "cluster.promote";
 
 /// The `reason` of a promotion record ([`PROMOTE_TOOL`]) whose new leader found every
