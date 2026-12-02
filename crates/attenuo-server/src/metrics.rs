@@ -1618,6 +1618,69 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.takeover_backoffs.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_takeover_backoffs_total {n}");
+        header_lines(
+            out,
+            "cluster_takeover_digest_mismatches_total",
+            "Takeovers refused because a file set's digest differs from the digests in force \
+             the last leader recorded (Postgres), by set. Always 0 on SQLite.",
+            "counter",
+        );
+        for (i, set) in crate::cluster_status::SETS.iter().enumerate() {
+            let n = counters.map_or(0, |c| {
+                c.takeover_digest_mismatches[i].load(Ordering::Relaxed)
+            });
+            let _ = writeln!(
+                out,
+                "{PREFIX}_cluster_takeover_digest_mismatches_total{{set=\"{set}\"}} {n}"
+            );
+        }
+        header_lines(
+            out,
+            "cluster_digest_drift",
+            "1 when this node's files of a set differ from the digests in force at its last \
+             check (its report every 5 s, or a refused takeover), 0 otherwise (Postgres), by \
+             set. Always 0 on SQLite.",
+            "gauge",
+        );
+        for (i, set) in crate::cluster_status::SETS.iter().enumerate() {
+            let n = counters.map_or(0, |c| c.digest_drift[i].load(Ordering::Relaxed));
+            let _ = writeln!(out, "{PREFIX}_cluster_digest_drift{{set=\"{set}\"}} {n}");
+        }
+        header_lines(
+            out,
+            "cluster_clock_skew_seconds",
+            "The database's clock less this node's, at the last tick of the leader lease \
+             (Postgres): positive when this node's clock is behind. 0 on SQLite and before the \
+             first tick.",
+            "gauge",
+        );
+        let skew = counters.map_or(0.0, |c| {
+            if c.clock_skew_known.load(Ordering::Relaxed) {
+                c.clock_skew_micros.load(Ordering::Relaxed) as f64 / 1e6
+            } else {
+                0.0
+            }
+        });
+        let _ = writeln!(out, "{PREFIX}_cluster_clock_skew_seconds {skew}");
+        header_lines(
+            out,
+            "cluster_takeover_skew_refusals_total",
+            "Takeovers of the leader lease this node did not try because its clock was further \
+             from the database's than the bound (2 s by default). Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.takeover_skew_refusals.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_takeover_skew_refusals_total {n}");
+        header_lines(
+            out,
+            "cluster_key_ceiling_conflicts_total",
+            "Ceilings of dropped audit keys this leader stored and found another row for, or \
+             found capped at the audit head (Postgres): readers then trust the key less or not \
+             at all. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.key_ceiling_conflicts.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_key_ceiling_conflicts_total {n}");
     }
 
     fn render_tls(&self, out: &mut String) {
