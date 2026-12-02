@@ -71,6 +71,21 @@ impl Harness {
         }];
         cfg.admin.token = Some(ADMIN.into());
         cfg.dev.allow_root_mint = true;
+        // A config file for the operators and agents reloads: the same server, the same
+        // admin.
+        let file = dir.path().join("attenuo.toml");
+        let key = dir.path().join("issuer.pem");
+        std::fs::write(
+            &file,
+            format!(
+                "{CONFIG}private_key_pem_path = {:?}\n\n[audit]\nsqlite_path = {:?}\n\n\
+                 [admin]\ntoken = \"{ADMIN}\"\n",
+                key.to_string_lossy(),
+                cfg.audit.sqlite_path,
+            ),
+        )
+        .unwrap();
+        cfg.source_path = Some(file);
         cfg.proxy.stream_recheck_seconds = recheck_seconds;
         let state = Arc::new(
             AppState::from_config_with_leadership(
@@ -561,4 +576,89 @@ fn hang_watchdog() {
                 std::process::abort();
             });
     });
+}
+
+/// A reload admitted in one term that reaches its record after the node stopped serving that
+/// term writes no record and changes nothing (round five of the PR 7b-1 review, mutants S5,
+/// S5b). On SQLite nothing else refuses the record: the check before it is the only one.
+/// Each reload waits at its lock, held here, while the term ends.
+#[tokio::test]
+async fn a_reload_admitted_in_a_term_that_ended_writes_no_record() {
+    let h = Harness::start(Some(1), 2).await;
+    let locks = [
+        (
+            "/admin/policies/reload",
+            "admin.policies.reload",
+            &h.state.policy_reload,
+        ),
+        (
+            "/admin/operators/reload",
+            "admin.operators.reload",
+            &h.state.operators_reload,
+        ),
+        (
+            "/admin/agents/reload",
+            "admin.agents.reload",
+            &h.state.agents_reload,
+        ),
+    ];
+    let records = |tool: &str| {
+        h.state
+            .audit
+            .range(1, 10_000)
+            .unwrap()
+            .iter()
+            .filter(|e| e.record.tool == tool)
+            .count()
+    };
+    let admitted = || {
+        h.state
+            .leadership
+            .counters()
+            .admitted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    for ended in [false, true] {
+        for (path, tool, lock) in locks {
+            // The takeover reload of the term first: it takes the same locks.
+            h.state.leadership.ensure_ready().await;
+            let before = records(tool);
+            let held = Arc::clone(lock).lock_owned().await;
+            let was = admitted();
+            let req = h
+                .client
+                .post(h.admin.url(path))
+                .bearer_auth(ADMIN)
+                .json(&json!({}))
+                .send();
+            let answer = tokio::spawn(req);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while admitted() == was {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{path} never admitted"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if ended {
+                h.state.leadership.set_serving(None);
+            }
+            drop(held);
+            let resp = answer.await.unwrap().unwrap();
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if ended {
+                assert_eq!(
+                    (status, code_of(&body)),
+                    (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+                    "{path}: {body}"
+                );
+                assert_eq!(records(tool), before, "{path}: a record of another term");
+                h.state.leadership.set_serving(Some(1));
+            } else {
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                assert_eq!(records(tool), before + 1, "{path}");
+            }
+        }
+    }
 }
