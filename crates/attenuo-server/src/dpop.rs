@@ -169,6 +169,10 @@ pub const DPOP_REPLAY_CACHE_FULL: &str = "dpop_replay_cache_full";
 pub const DPOP_LIVENESS_STALE: &str = "dpop_liveness_stale";
 /// The value of [`Dpop`]'s fence when there is none.
 const NO_FENCE: i64 = i64::MIN;
+/// The text of `invalid_dpop_proof` for a proof the takeover's fence refuses
+/// ([`Dpop::raise_fence`]): the last leader could have accepted it, so this node does not.
+pub const BEFORE_TAKEOVER: &str =
+    "DPoP proof iat is from before this server took over as leader; make a new proof";
 /// Seconds between two writes of the liveness marker ([`Liveness::extend`]).
 pub const LIVENESS_HEARTBEAT_SECONDS: i64 = 5;
 /// How far ahead of the clock a marker write reaches: two heartbeats, so one late or failed
@@ -483,6 +487,9 @@ pub struct Dpop {
     /// when this node took over (the highest so far): a proof with `iat` at or before it is
     /// refused. [`NO_FENCE`] without one.
     fence: AtomicI64,
+    /// Whether a takeover set the fence in force ([`Self::raise_fence`]), not the start: only
+    /// the text of the refusal depends on it.
+    fence_by_takeover: AtomicBool,
     /// This process's marker; `None` with no database file (`:memory:`).
     liveness: Option<Arc<Liveness>>,
 }
@@ -514,6 +521,7 @@ impl Dpop {
             replay: ProofReplayCache::new(replay_capacity, secs),
             nonces: None,
             fence: AtomicI64::new(NO_FENCE),
+            fence_by_takeover: AtomicBool::new(false),
             liveness: None,
         }
     }
@@ -539,7 +547,9 @@ impl Dpop {
     /// refuse every proof with `iat <= marker` too, `marker` being the liveness marker the
     /// last leader left, read at the new epoch. The fence only rises.
     pub fn raise_fence(&self, marker: i64) {
-        self.fence.fetch_max(marker, Ordering::SeqCst);
+        if self.fence.fetch_max(marker, Ordering::SeqCst) < marker {
+            self.fence_by_takeover.store(true, Ordering::SeqCst);
+        }
     }
 
     /// This process's liveness marker, if it keeps one.
@@ -683,6 +693,9 @@ impl Dpop {
         // `iat <= marker`: refuse exactly those. `iat = marker + 1` could not have been
         // accepted there, and is accepted here.
         if self.fence().is_some_and(|marker| verified.iat <= marker) {
+            if self.fence_by_takeover.load(Ordering::SeqCst) {
+                return Err(DpopFailure::Invalid(BEFORE_TAKEOVER.to_owned()));
+            }
             return Err(DpopError::BeforeRestart.into());
         }
         Ok(verified)
@@ -1531,7 +1544,8 @@ mod tests {
         // The takeover: the last leader's marker, then this node's write.
         d.raise_fence(1_000_020);
         live.extend(1_000_012).unwrap();
-        let before = DpopFailure::Invalid(DpopError::BeforeRestart.to_string());
+        // Its own text: this node did not restart, it took over.
+        let before = DpopFailure::Invalid(BEFORE_TAKEOVER.to_owned());
         assert_eq!(bind(1_000_020, 1_000_015), Err(before.clone()));
         assert!(bind(1_000_021, 1_000_015).unwrap().is_some());
         // A later takeover with an older marker (it cannot be, but) never lowers the fence.

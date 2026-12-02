@@ -3824,6 +3824,12 @@ async fn a_new_leader_refuses_the_dpop_proofs_the_old_one_accepted() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["error"], "invalid_dpop_proof", "{v}");
+    // Its own text: the node took over, it did not restart.
+    assert_eq!(
+        v["detail"],
+        "DPoP proof iat is from before this server took over as leader; make a new proof",
+        "{v}"
+    );
     // A proof made now, with the old leader's nonce: refused too while the clock is at or
     // before the marker, and `/leaderz` keeps the load balancer away meanwhile. (Checked
     // only when the clock is still there after the answer, so the test does not depend on
