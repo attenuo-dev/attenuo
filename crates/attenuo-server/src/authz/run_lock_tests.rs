@@ -43,6 +43,9 @@ pub(super) struct Rendezvous {
     /// The lease check cannot read the store (`check_all` fails), for the re-check after the
     /// append (ADR-0037 section 11).
     pub(super) no_check: std::sync::atomic::AtomicBool,
+    /// Run by a `check_all` that fails (`no_check`), before it answers: a test changes the
+    /// world in the middle of the read.
+    pub(super) on_failed_check: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Rendezvous {
@@ -59,6 +62,7 @@ impl Rendezvous {
             no_declined: false.into(),
             no_cnf: false.into(),
             no_check: false.into(),
+            on_failed_check: Mutex::new(None),
         }
     }
 }
@@ -154,6 +158,9 @@ impl LeaseRegistry for Rendezvous {
 
     fn check_all(&self, l: &[&LeaseId], n: OffsetDateTime) -> Result<LeaseStatus, AuditError> {
         if self.no_check.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(f) = self.on_failed_check.lock().unwrap().as_ref() {
+                f();
+            }
             return Err(AuditError::Storage("leases unreadable".into()));
         }
         self.inner.check_all(l, n)
@@ -432,6 +439,7 @@ fn runs_with_audit(
         no_declined: false.into(),
         no_cnf: false.into(),
         no_check: false.into(),
+        on_failed_check: Mutex::new(None),
     });
     for l in ["l1", "l2"] {
         leases
@@ -783,6 +791,7 @@ fn declining_run_with_policy(
         no_declined: false.into(),
         no_cnf: false.into(),
         no_check: false.into(),
+        on_failed_check: Mutex::new(None),
     });
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))

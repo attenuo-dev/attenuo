@@ -534,6 +534,7 @@ impl AppState {
                  pruned while its token is still valid, and its renewal then fails as lease_unknown"
             );
         }
+        metrics.watch_cluster(leadership.counters());
 
         Ok(Self {
             keys,

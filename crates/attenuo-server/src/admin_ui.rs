@@ -338,9 +338,10 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
         .merge(assets)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
-            leadership,
+            (leadership, crate::cluster::Listener::Console),
             crate::cluster::gate,
         ));
+    crate::takeover::install(&state);
     // With `[server.forwarded_client_cert]`: a `Client-Cert` header here is refused (400).
     let app = match forwarded {
         Some(pki) => app.layer(middleware::from_fn_with_state(

@@ -9,18 +9,14 @@
 //! one), as for the audit crate's Postgres tests; without it these tests print why and pass,
 //! unless `ATTENUO_REQUIRE_POSTGRES=1`. Each test migrates a schema of its own and drops it.
 #![cfg(feature = "postgres")]
-// Configs are built field by field from `Config::default()`, as in the other server tests.
-#![allow(clippy::field_reassign_with_default)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{Fence, LeaderConfig, PasswordSource, PostgresConfig, PostgresLeaseStore};
-use attenuo_policy::ToolAttrs;
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
-use attenuo_proxy::{ExtAuthzRoute, UpstreamConfig};
-use attenuo_server::cluster::{Role, LEADER_ONLY_ROUTES};
+use attenuo_server::cluster::{ClusterCounters, Role, LEADER_ONLY_ROUTES};
+use attenuo_server::operators::token_sha256_hex;
 use attenuo_server::{AppState, Config};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -34,11 +30,30 @@ const TTL: Duration = Duration::from_millis(2_000);
 const RENEW_EVERY: Duration = Duration::from_millis(200);
 const MARGIN: Duration = Duration::from_millis(500);
 
-const CONFIG: &str = r#"
-[issuer]
-issuer = "https://attenuo.example"
-audience = "attenuo-test"
-"#;
+/// The deployment's files, as the replicas share them: the config file names the signing key,
+/// the retired keys still trusted, and the operators; the policy file is beside it.
+struct Files<'a> {
+    signing: &'a str,
+    previous: &'a [&'a str],
+    /// `[[admin.operators]]` with role `admin`; the credential of `name` is
+    /// [`operator_credential`] of it.
+    operators: &'a [&'a str],
+}
+
+impl Default for Files<'_> {
+    fn default() -> Self {
+        Self {
+            signing: "k1.pem",
+            previous: &[],
+            operators: &[],
+        }
+    }
+}
+
+/// An operator's credential, made at run time.
+fn operator_credential(name: &str) -> String {
+    format!("{name}-cluster-credential")
+}
 
 /// A migrated schema of its own, with a handle that runs SQL outside the fence; dropped at the
 /// end of the test. `None` after saying why the test does not run.
@@ -47,6 +62,7 @@ struct Db {
     admin: PostgresLeaseStore,
     dir: tempfile::TempDir,
     upstream: Spawned,
+    fake: FakeMcpServer,
 }
 
 impl Db {
@@ -71,46 +87,87 @@ impl Db {
         })
         .await
         .unwrap();
-        let upstream = FakeMcpServer::new(&["read_file"]).spawn().await.unwrap();
-        Some(Self {
+        let fake = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
+        let upstream = fake.spawn().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["k1.pem", "k2.pem"] {
+            let key = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+                issuer: "https://attenuo.example".into(),
+                audience: "attenuo-test".into(),
+                max_depth: 4,
+                default_ttl: time::Duration::minutes(5),
+            });
+            std::fs::write(dir.path().join(name), key.private_key_pem()).unwrap();
+        }
+        let db = Self {
             config,
             admin,
-            dir: tempfile::tempdir().unwrap(),
+            dir,
             upstream,
-        })
+            fake,
+        };
+        db.write_policy("permit(principal, action, resource);");
+        db.write_config(&Files::default());
+        Some(db)
     }
 
-    /// Start a node named `name`. The nodes of one test share the issuer key and the policy
-    /// file, as the replicas of one deployment do.
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn write_policy(&self, text: &str) {
+        std::fs::write(self.path("policies.cedar"), text).unwrap();
+    }
+
+    /// Write the shared config file (whole, then renamed into place).
+    fn write_config(&self, files: &Files) {
+        let gateway = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(GATEWAY.as_bytes()))
+        };
+        let previous: Vec<String> = files
+            .previous
+            .iter()
+            .map(|p| format!("{:?}", self.path(p).display().to_string()))
+            .collect();
+        let operators: String = files
+            .operators
+            .iter()
+            .map(|name| {
+                format!(
+                    "[[admin.operators]]\nname = \"{name}\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n\n",
+                    token_sha256_hex(&operator_credential(name))
+                )
+            })
+            .collect();
+        let text = format!(
+            "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
+             private_key_pem_path = {signing:?}\nprevious_key_paths = [{previous}]\n\n\
+             [audit]\nsqlite_path = {sqlite:?}\n\n\
+             [token]\ndpop = \"off\"\n\n\
+             [proxy]\nstream_recheck_seconds = 1\n\n\
+             [dev]\nallow_root_mint = true\n\n\
+             [policy]\npolicies_path = {policy:?}\n\n\
+             [policy.catalog.github.read_file]\n\n\
+             [[upstreams]]\nname = \"github\"\nurl = {upstream:?}\n\n\
+             [[ext_authz]]\nserver = \"github\"\nsecret_sha256 = \"{gateway}\"\n\n\
+             [admin]\ntoken = \"{ADMIN}\"\n\n{operators}",
+            signing = self.path(files.signing).display().to_string(),
+            previous = previous.join(", "),
+            sqlite = self.path("unused.sqlite").display().to_string(),
+            policy = self.path("policies.cedar").display().to_string(),
+            upstream = self.upstream.url("/mcp"),
+        );
+        let tmp = self.path("attenuo.toml.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, self.path("attenuo.toml")).unwrap();
+    }
+
+    /// Start a node named `name` from the shared files, as they are now.
     async fn node(&self, name: &str) -> Node {
-        let mut cfg = Config::from_toml(CONFIG).unwrap();
-        cfg.issuer.private_key_pem_path = Some(self.dir.path().join("issuer.pem"));
-        cfg.audit.sqlite_path = self
-            .dir
-            .path()
-            .join(format!("{name}.sqlite"))
-            .to_string_lossy()
-            .into_owned();
-        let policy = self.dir.path().join("policies.cedar");
-        std::fs::write(&policy, "permit(principal, action, resource);").unwrap();
-        cfg.policy.policies_path = Some(policy);
-        cfg.policy.catalog = BTreeMap::from([(
-            "github".to_string(),
-            BTreeMap::from([("read_file".to_string(), ToolAttrs::new())]),
-        )]);
-        cfg.upstreams = vec![UpstreamConfig::new("github", self.upstream.url("/mcp"))];
-        cfg.ext_authz = vec![ExtAuthzRoute {
-            server: "github".into(),
-            secret_sha256: {
-                use sha2::Digest;
-                hex::encode(sha2::Sha256::digest(GATEWAY.as_bytes()))
-            },
-            dpop_url: None,
-        }];
-        cfg.admin.token = Some(ADMIN.into());
-        cfg.dev.allow_root_mint = true;
+        let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
         // Refused on Postgres until a new leader takes the DPoP fence at takeover (PR 7b-2).
-        cfg.token.dpop = attenuo_server::config::DpopMode::Off;
+        assert_eq!(cfg.token.dpop, attenuo_server::config::DpopMode::Off);
         let mut leader = LeaderConfig::new(name);
         leader.ttl = TTL;
         leader.renew_every = RENEW_EVERY;
@@ -168,6 +225,37 @@ impl Node {
 
     fn serving(&self) -> Option<u64> {
         self.state().leadership.serving_epoch()
+    }
+
+    /// Run the takeover reload when one is owed (as the next request would), then
+    /// [`serving`](Self::serving).
+    async fn ready(&self) -> Option<u64> {
+        self.state().leadership.ensure_ready().await;
+        self.serving()
+    }
+
+    /// Block the lease thread, as a process that stopped would: it neither ticks nor publishes
+    /// a role until the guard is dropped, so the published role stays what it was while the
+    /// fence runs out on its own clock.
+    fn stall(&self) -> Stall {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let state = self.state.clone().unwrap();
+        let thread = std::thread::spawn(move || {
+            state.leadership.with_lease_for_tests(move |_| {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+        });
+        running.recv().expect("the lease thread runs the stall");
+        Stall {
+            release: Some(release),
+            thread: Some(thread),
+        }
+    }
+
+    fn counters(&self) -> Arc<ClusterCounters> {
+        self.state().leadership.counters()
     }
 
     fn fence(&self) -> &Fence {
@@ -264,6 +352,21 @@ impl Node {
     }
 }
 
+/// A stalled lease thread ([`Node::stall`]); dropping it lets the thread go on.
+struct Stall {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Stall {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
         // The lease thread steps down and is joined: blocking, so not on a runtime thread.
@@ -279,6 +382,19 @@ type Request<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], Value);
 /// The stable code of an answer: REST `code`, or JSON-RPC `error.data.code`.
 fn code_of(v: &Value) -> Option<&str> {
     v["code"].as_str().or(v["error"]["data"]["code"].as_str())
+}
+
+/// Poll `node` until it serves (running an owed takeover reload, as a request would), at most
+/// 30 s: the epoch it serves at, `None` when it never did.
+async fn eventually_serving(node: &Node) -> Option<u64> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Some(epoch) = node.ready().await {
+            return Some(epoch);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    None
 }
 
 /// Poll `ready` until it holds, at most 30 s; false when it never did.
@@ -306,11 +422,14 @@ async fn two_nodes_on_one_database_and_only_one_leads() {
         assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
         assert_eq!(b.tick().await, Role::Standby);
     }
-    assert_eq!((a.serving(), b.serving()), (Some(1), None));
+    // A new leader serves once its takeover reload has run: `/leaderz` runs it when no
+    // request has.
+    assert_eq!(a.serving(), None);
     assert_eq!(
         a.get("/leaderz").await,
         (StatusCode::OK, json!({"leader": true}))
     );
+    assert_eq!((a.serving(), b.ready().await), (Some(1), None));
     assert_eq!(
         b.get("/leaderz").await,
         (StatusCode::SERVICE_UNAVAILABLE, json!({"leader": false}))
@@ -387,6 +506,7 @@ async fn killing_the_leaders_lease_connection_promotes_the_standby() {
     let b = db.node("b").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
     let la = a.state.clone().unwrap();
     let pid = tokio::task::spawn_blocking(move || {
         la.leadership.pause_ticks(true);
@@ -402,15 +522,17 @@ async fn killing_the_leaders_lease_connection_promotes_the_standby() {
         .unwrap();
     let killed = Instant::now();
     let mut both = false;
-    assert!(
-        eventually(|| {
-            let (sa, sb) = (a.serving(), b.serving());
-            both |= sa.is_some() && sb.is_some();
-            sb == Some(2)
-        })
-        .await,
-        "the standby never led"
-    );
+    let deadline = killed + Duration::from_secs(30);
+    loop {
+        let sa = a.serving();
+        let sb = b.ready().await;
+        both |= sa.is_some() && sb.is_some();
+        if sb == Some(2) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the standby never led");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let took = killed.elapsed();
     // The scheduling tolerance: the standby's tick that finds the lease run out may begin up to
     // a renewal after it did, and runs a round trip; the test's own polling adds a little.
@@ -442,8 +564,9 @@ async fn killing_the_leaders_lease_connection_promotes_the_standby() {
     assert_eq!(a.serving(), None);
 }
 
-/// A leader replaced while its ticks were stopped, whose own clock says it still leads (its
-/// fence pinned, as a node whose clock stopped): every enforcement and write route answers
+/// A leader replaced while its lease thread was stalled (its published role still says it
+/// leads), whose own clock says it still leads (its fence pinned, as a node whose clock
+/// stopped): every enforcement and write route answers
 /// `503 not_leader`, because the database refuses the old epoch and the server turns the
 /// refusal into the answer; no route answers a success; and the node has learned it was
 /// deposed. The fence is pinned again before each request, so each one is the first the node
@@ -457,7 +580,8 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
     let a = db.node("a").await;
     let b = db.node("b").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
-    a.state().leadership.pause_ticks(true);
+    assert_eq!(a.ready().await, Some(1));
+    let _stalled = a.stall();
     b.state().leadership.pause_ticks(true);
     a.fence().pin_for_tests(1);
     // Made while `a` leads: a token, its lease, and a session.
@@ -589,9 +713,494 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
             .collect::<Vec<_>>(),
         "a deposed leader answered a success"
     );
+    // The dry run with a valid body: when the body states the run's labels (`session`) and
+    // limits (`budget`) it reads no store, so a deposed node that has not noticed answers it
+    // from what it holds in memory (no record, no charge, nothing changed). Without them it
+    // reads them from the lease store, which refuses the old epoch: the node learns it was
+    // deposed, and the gate turns the answer into `not_leader`.
+    let mut dry_run = evaluation.clone();
+    dry_run["token"] = json!(token);
+    a.fence().pin_for_tests(1);
+    let (status, v) = a
+        .send("POST", "/admin/policies/evaluate", ADMIN, &[], &dry_run)
+        .await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+    dry_run["session"] = json!({});
+    dry_run["budget"] = json!({});
+    a.fence().pin_for_tests(1);
+    let (status, v) = a
+        .send("POST", "/admin/policies/evaluate", ADMIN, &[], &dry_run)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["lease_check"], "skipped", "{v}");
     // `b` serves the same token and session's lease.
     let (status, v) = b
         .send("POST", "/token/renew", &token, &[], &json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{v}");
+}
+
+/// An AuthZEN evaluation of `github/read_file` for the bearer's own chain.
+fn evaluation() -> Value {
+    json!({
+        "subject": {"type": "agent", "id": ""},
+        "action": {"name": "read_file"},
+        "resource": {"type": "tool", "id": "github/read_file",
+                     "properties": {"server": "github"}},
+        "context": {"input": {}},
+    })
+}
+
+fn read_file_call() -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+           "params": {"name": "read_file", "arguments": {}}})
+}
+
+/// A new leader enforces the files as they are when it takes over, not as it loaded them at
+/// start: the old leader reloaded a tighter policy, removed an operator and retired a signing
+/// key; the standby, started before all that, takes over and enforces each change, before it
+/// serves its first request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_enforces_the_files_the_old_leader_reloaded() {
+    let Some(db) = Db::new("a_new_leader_enforces_the_files_the_old_leader_reloaded").await else {
+        return;
+    };
+    db.write_config(&Files {
+        operators: &["ops-old"],
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    let old_operator = operator_credential("ops-old");
+    // A token signed with k1, and an operator who works, while `a` leads.
+    let token = a.mint_root().await;
+    let (status, v) = a
+        .send("POST", "/access/v1/evaluation", &token, &[], &evaluation())
+        .await;
+    assert_eq!(
+        (status, &v["decision"]),
+        (StatusCode::OK, &json!(true)),
+        "{v}"
+    );
+    let (status, v) = a
+        .send("GET", "/admin/audit", &old_operator, &[], &Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // The files change: a policy that forbids everything, the operator removed, k1 retired
+    // for k2 (and no longer trusted). The leader reloads each.
+    db.write_policy("forbid(principal, action, resource);");
+    db.write_config(&Files {
+        signing: "k2.pem",
+        ..Files::default()
+    });
+    for (path, body) in [
+        ("/admin/policies/reload", json!({})),
+        ("/admin/operators/reload", json!({})),
+        (
+            "/admin/keys/reload",
+            json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+        ),
+    ] {
+        let (status, v) = a.send("POST", path, ADMIN, &[], &body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {v}");
+    }
+    let signed_with_k2 = a.mint_root().await;
+    let (status, v) = a
+        .send(
+            "POST",
+            "/access/v1/evaluation",
+            &signed_with_k2,
+            &[],
+            &evaluation(),
+        )
+        .await;
+    assert_eq!(
+        (status, &v["decision"]),
+        (StatusCode::OK, &json!(false)),
+        "{v}"
+    );
+    let (status, v) = a
+        .send("POST", "/access/v1/evaluation", &token, &[], &evaluation())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+    let (status, v) = a
+        .send("GET", "/admin/audit", &old_operator, &[], &Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+    // A standby does not reload (the routes are leader-only): until it takes over, its
+    // any-node answers show the files it loaded at start.
+    let (status, v) = b
+        .send("POST", "/admin/policies/reload", ADMIN, &[], &json!({}))
+        .await;
+    assert_eq!(code_of(&v), Some("not_leader"), "{status} {v}");
+    let (status, v) = b
+        .send("GET", "/admin/whoami", &old_operator, &[], &Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // `b` takes over.
+    let _stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let reloads = b.counters().takeover_reloads[0].load(std::sync::atomic::Ordering::Relaxed);
+    // Its first request runs the takeover reload, and is decided by the files as they are.
+    let fresh = b.mint_root().await;
+    assert_eq!(
+        b.counters().takeover_reloads[0].load(std::sync::atomic::Ordering::Relaxed),
+        reloads + 1
+    );
+    let (status, v) = b
+        .send("POST", "/access/v1/evaluation", &fresh, &[], &evaluation())
+        .await;
+    assert_eq!(
+        (status, &v["decision"]),
+        (StatusCode::OK, &json!(false)),
+        "{v}"
+    );
+    assert_eq!(v["context"]["reason"], "policy_deny", "{v}");
+    let sid = b.initialize(&fresh).await;
+    let calls = db.fake.recorded_calls().len();
+    let (status, v) = b
+        .send(
+            "POST",
+            "/mcp/github",
+            &fresh,
+            &[("mcp-session-id", &sid)],
+            &read_file_call(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(
+        !v["error"].is_null(),
+        "the forbidden call was answered: {v}"
+    );
+    assert_eq!(
+        db.fake.recorded_calls().len(),
+        calls,
+        "the forbidden call was forwarded"
+    );
+    // The removed operator is refused, everywhere on the node.
+    for path in ["/admin/audit", "/admin/whoami"] {
+        let (status, v) = b.send("GET", path, &old_operator, &[], &Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {v}");
+    }
+    // The token signed with the retired key is not trusted, and `/jwks` lists k2 only.
+    let (status, v) = b
+        .send("POST", "/access/v1/evaluation", &token, &[], &evaluation())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+    let (_, jwks) = b.get("/.well-known/jwks.json").await;
+    let (_, on_a) = a.get("/.well-known/jwks.json").await;
+    assert_eq!(
+        jwks, on_a,
+        "the new leader publishes the keys the old one did"
+    );
+    assert_eq!(jwks["keys"].as_array().map(Vec::len), Some(1), "{jwks}");
+    // The reload's records name the takeover.
+    let (status, v) = b.get("/admin/audit?order=desc&limit=50").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains(attenuo_server::takeover::TAKEOVER_OPERATOR),
+        "{v}"
+    );
+}
+
+/// A takeover reload that fails (the policy file does not parse): the new leader does not
+/// serve, forwards nothing, steps down and counts it; once the file is fixed it takes the
+/// lease again and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_takeover_reload_keeps_the_node_from_serving() {
+    let Some(db) = Db::new("a_failed_takeover_reload_keeps_the_node_from_serving").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    db.write_policy("this is not a policy");
+    a.state().leadership.pause_ticks(true);
+    b.state().leadership.pause_ticks(true);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let requests = db.fake.recorded_requests().len();
+    let (status, v) = b
+        .send(
+            "POST",
+            "/mcp/github",
+            &token,
+            &[("mcp-session-id", &sid)],
+            &read_file_call(),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+    assert_eq!(
+        db.fake.recorded_requests().len(),
+        requests,
+        "a request was forwarded"
+    );
+    let (status, v) = b
+        .send("POST", "/access/v1/evaluation", &token, &[], &evaluation())
+        .await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+    assert_eq!(
+        b.get("/leaderz").await,
+        (StatusCode::SERVICE_UNAVAILABLE, json!({"leader": false}))
+    );
+    let failed = b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed);
+    assert!(failed >= 1, "the failed reload was not counted");
+    // It stepped down: its role is no longer a leader's.
+    assert_eq!(b.serving(), None);
+    assert!(
+        eventually(|| b.state().leadership.state().role == Role::Standby).await,
+        "{:?}",
+        b.state().leadership.state()
+    );
+    // Fixed: the next tick takes the lease again (a new term) and the reload succeeds.
+    let term = b.state().leadership.state().term;
+    db.write_policy("permit(principal, action, resource);");
+    b.state().leadership.pause_ticks(false);
+    eventually_serving(&b)
+        .await
+        .expect("b serves once the file is fixed");
+    assert!(b.state().leadership.state().term > term);
+    let (status, v) = b
+        .send("POST", "/access/v1/evaluation", &token, &[], &evaluation())
+        .await;
+    assert_eq!(
+        (status, &v["decision"]),
+        (StatusCode::OK, &json!(true)),
+        "{v}"
+    );
+}
+
+/// A leader whose lease thread stalls (so its published role still says it leads) stops
+/// serving at its self-fence, TTL minus the margin after its last renewal: `/leaderz` and the
+/// leader-only routes answer 503 although nobody deposed it. A standby whose thread stalls is
+/// not ready once the database's last answer is older than the TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_lease_thread_stops_serving_at_the_self_fence() {
+    let Some(db) = Db::new("a_stalled_lease_thread_stops_serving_at_the_self_fence").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let stalled = a.stall();
+    let since = Instant::now();
+    assert!(eventually(|| a.serving().is_none()).await);
+    assert!(
+        since.elapsed() <= TTL - MARGIN + Duration::from_secs(1),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_eq!(a.state().leadership.state().role, Role::Leader { epoch: 1 });
+    assert_eq!(
+        a.get("/leaderz").await,
+        (StatusCode::SERVICE_UNAVAILABLE, json!({"leader": false}))
+    );
+    let (status, v) = a.get("/admin/audit").await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+    drop(stalled);
+    // One of the two leads again (`a` renewed in time, or `b` took the lease).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let standby = loop {
+        if a.ready().await.is_some() {
+            break &b;
+        }
+        if b.ready().await.is_some() {
+            break &a;
+        }
+        assert!(Instant::now() < deadline, "nobody leads again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    // The standby's thread stalls: its readiness is the database's last answer.
+    let (status, _) = standby.get("/readyz").await;
+    assert_eq!(status, StatusCode::OK);
+    let _stalled = standby.stall();
+    assert!(eventually(|| !standby.state().leadership.database_answers()).await);
+    let (status, v) = standby.get("/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["checks"]["database"], "error", "{v}");
+    assert_eq!(v["checks"]["leader"], "standby", "{v}");
+}
+
+/// A tick that panics is caught and counted and the thread goes on (the node still leads);
+/// a lease thread that ended makes `/healthz` answer 503, so the process is restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_lease_thread_fails_the_health_check() {
+    let Some(db) = Db::new("a_dead_lease_thread_fails_the_health_check").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.panic_next_tick();
+    let panics = || {
+        a.counters()
+            .tick_panics
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    // The next tick panics: this one, or the timer's if it comes first.
+    let _ = a.try_tick().await;
+    assert!(eventually(|| panics() == 1).await);
+    assert_eq!(a.get("/healthz").await.0, StatusCode::OK);
+    assert!(a.state().leadership.ticking());
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+
+    a.state().leadership.kill_ticks();
+    assert!(eventually(|| !a.state().leadership.ticking()).await);
+    let (status, v) = a.get("/healthz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["status"], "lease_thread_stopped", "{v}");
+}
+
+/// A listen stream on a leader deposed before it noticed (its thread stalled, its clock
+/// stopped) ends at its next re-check with `not_leader`, not `lease_error`: the database
+/// refuses the old epoch (to the re-check's lease read, or to a job that read first), and
+/// the node then knows it does not lead. The unit test
+/// `authz::recheck_tests::a_lease_check_refused_because_the_node_was_deposed_is_not_leader`
+/// pins the case where the re-check's own read is the one refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_on_a_deposed_leader_ends_with_not_leader() {
+    use futures_util::StreamExt;
+    let Some(db) = Db::new("a_stream_on_a_deposed_leader_ends_with_not_leader").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let _stalled = a.stall();
+    b.state().leadership.pause_ticks(true);
+    a.fence().pin_for_tests(1);
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    let resp = a
+        .client
+        .get(a.main.url("/mcp/github"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    while !text.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first event")
+            .expect("stream open")
+            .unwrap();
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    })
+    .await
+    .expect("the stream ends once the node was deposed");
+    let last: Value = serde_json::from_str(
+        text.split("\n\n")
+            .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")))
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last["error"]["data"]["code"], "not_leader", "{last}");
+    assert_eq!(a.serving(), None);
+}
+
+/// A deposed leader that has not noticed forwards nothing upstream on any path of the MCP
+/// endpoint: every request is refused before it reaches the upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_leader_forwards_nothing_upstream() {
+    let Some(db) = Db::new("a_deposed_leader_forwards_nothing_upstream").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let _stalled = a.stall();
+    b.state().leadership.pause_ticks(true);
+    a.fence().pin_for_tests(1);
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let session = [("mcp-session-id", sid.as_str())];
+    let bodies = [
+        read_file_call(),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!([{"jsonrpc": "2.0", "id": 5, "method": "ping"}, read_file_call()]),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {}}),
+    ];
+    let before = db.fake.recorded_requests().len();
+    for body in &bodies {
+        a.fence().pin_for_tests(1);
+        let (status, v) = a.send("POST", "/mcp/github", &token, &session, body).await;
+        assert_eq!(
+            (status, code_of(&v)),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+            "{body}: {v}"
+        );
+        assert_eq!(
+            db.fake.recorded_requests().len(),
+            before,
+            "{body} was forwarded"
+        );
+    }
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        a.fence().pin_for_tests(1);
+        let resp = a
+            .client
+            .request(method.clone(), a.main.url("/mcp/github"))
+            .bearer_auth(&token)
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(
+            db.fake.recorded_requests().len(),
+            before,
+            "{method} was forwarded"
+        );
+        assert!(db.fake.deleted_sessions().is_empty(), "{method}");
+    }
 }

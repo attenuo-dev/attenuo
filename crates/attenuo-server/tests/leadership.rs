@@ -12,7 +12,7 @@ use std::sync::Arc;
 use attenuo_policy::ToolAttrs;
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::{ExtAuthzRoute, UpstreamConfig};
-use attenuo_server::cluster::{Leadership, ANY_NODE_ROUTES, LEADER_ONLY_ROUTES};
+use attenuo_server::cluster::{Leadership, Listener, ANY_NODE_ROUTES, LEADER_ONLY_ROUTES};
 use attenuo_server::{AppState, Config};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -155,13 +155,12 @@ fn concrete(route: &str) -> String {
         .replace("{file}", "app.js")
 }
 
-/// Which listener mounts a route: the console's own, the admin listener's, or the main one.
-fn listener_of<'h>(h: &'h Harness, route: &str) -> Option<&'h Spawned> {
-    match route {
-        "/" | "/admin/ui" | "/favicon.svg" | "/admin/ui/" | "/admin/ui/{file}" => Some(&h.console),
-        // The metrics listener's router and the proxy crate's test fake: not wrapped.
-        "/metrics" | "/mcp" => None,
-        _ => Some(&h.main),
+/// The spawned router of a listener.
+fn spawned(h: &Harness, on: Listener) -> &Spawned {
+    match on {
+        Listener::Main => &h.main,
+        Listener::Admin => &h.admin,
+        Listener::Console => &h.console,
     }
 }
 
@@ -204,44 +203,60 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
     // The allowlist, spelled out: a route added to it must be added here too, after checking
     // that it reads no store and changes nothing (a write on a standby is refused by the
     // database anyway, but the route should not get that far).
-    let allowed: Vec<&str> = ANY_NODE_ROUTES.iter().map(|(r, _)| *r).collect();
-    assert_eq!(
-        allowed,
-        [
-            "/healthz",
-            "/readyz",
-            "/leaderz",
-            "/.well-known/jwks.json",
-            "/.well-known/authzen-configuration",
-            "/.well-known/oauth-protected-resource",
+    use Listener::{Admin, Console, Main};
+    let allowed: Vec<(&[Listener], &str)> =
+        ANY_NODE_ROUTES.iter().map(|(on, r, _)| (*on, *r)).collect();
+    let expected: Vec<(&[Listener], &str)> = vec![
+        (&[Main], "/healthz"),
+        (&[Main], "/readyz"),
+        (&[Main], "/leaderz"),
+        (&[Main], "/.well-known/jwks.json"),
+        (&[Main], "/.well-known/authzen-configuration"),
+        (&[Main], "/.well-known/oauth-protected-resource"),
+        (
+            &[Main],
             "/.well-known/oauth-protected-resource/mcp/{server}",
-            "/.well-known/oauth-authorization-server",
-            "/admin/whoami",
-            "/",
-            "/admin/ui",
-            "/favicon.svg",
-            "/admin/ui/",
-            "/admin/ui/{file}",
-            "/metrics",
-            "/mcp",
-        ]
-    );
+        ),
+        (&[Main], "/.well-known/oauth-authorization-server"),
+        (&[Main, Admin, Console], "/admin/whoami"),
+        (&[Console], "/"),
+        (&[Console], "/admin/ui"),
+        (&[Console], "/favicon.svg"),
+        (&[Console], "/admin/ui/"),
+        (&[Console], "/admin/ui/{file}"),
+    ];
+    assert_eq!(allowed, expected);
     let records = h.state.audit.len().unwrap();
-    for (route, _) in ANY_NODE_ROUTES {
-        let Some(on) = listener_of(&h, route) else {
-            continue;
-        };
-        let (status, body) = h.send(on, "GET", &concrete(route)).await;
-        assert_ne!(code_of(&body), Some("not_leader"), "GET {route}: {body}");
-        let expected_503 = *route == "/leaderz";
+    // Each entry on each router it names: mounted there (a path the router does not mount
+    // is leader-only, so it would answer `not_leader`), and served.
+    for (listeners, route, _) in ANY_NODE_ROUTES {
+        for on in *listeners {
+            let on = spawned(&h, *on);
+            let (status, body) = h.send(on, "GET", &concrete(route)).await;
+            assert_ne!(code_of(&body), Some("not_leader"), "GET {route}: {body}");
+            let expected_503 = *route == "/leaderz";
+            assert_eq!(
+                status == StatusCode::SERVICE_UNAVAILABLE,
+                expected_503,
+                "GET {route}: {status} {body}"
+            );
+            // A POST to a route served on any node is no write either.
+            let (status, body) = h.send(on, "POST", &concrete(route)).await;
+            assert!(!status.is_success(), "POST {route}: {status} {body}");
+        }
+    }
+    // A template served on any node by one router is leader-only on the others.
+    for (on, route) in [
+        (&h.admin, "/healthz"),
+        (&h.console, "/leaderz"),
+        (&h.main, "/favicon.svg"),
+    ] {
+        let (status, body) = h.send(on, "GET", route).await;
         assert_eq!(
-            status == StatusCode::SERVICE_UNAVAILABLE,
-            expected_503,
-            "GET {route}: {status} {body}"
+            (status, code_of(&body)),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+            "GET {route}: {body}"
         );
-        // A POST to a route served on any node is no write either.
-        let (status, body) = h.send(on, "POST", &concrete(route)).await;
-        assert!(!status.is_success(), "POST {route}: {status} {body}");
     }
     assert_eq!(
         h.state.audit.len().unwrap(),
@@ -260,17 +275,25 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
 
     // The same server once it leads: nothing answers `not_leader`.
     h.state.leadership.set_serving(Some(1));
-    for (route, _) in LEADER_ONLY_ROUTES.iter().chain(ANY_NODE_ROUTES) {
-        let Some(on) = listener_of(&h, route) else {
-            continue;
+    let leader_only = LEADER_ONLY_ROUTES.iter().map(|(r, _)| {
+        let on: &[Listener] = if r.starts_with("/admin/") {
+            &[Main, Admin, Console]
+        } else {
+            &[Main]
         };
-        for method in ["GET", "POST"] {
-            let (_, body) = h.send(on, method, &concrete(route)).await;
-            assert_ne!(
-                code_of(&body),
-                Some("not_leader"),
-                "{method} {route}: {body}"
-            );
+        (on, *r)
+    });
+    let any = ANY_NODE_ROUTES.iter().map(|(on, r, _)| (*on, *r));
+    for (listeners, route) in leader_only.chain(any) {
+        for on in listeners {
+            for method in ["GET", "POST"] {
+                let (_, body) = h.send(spawned(&h, *on), method, &concrete(route)).await;
+                assert_ne!(
+                    code_of(&body),
+                    Some("not_leader"),
+                    "{method} {route}: {body}"
+                );
+            }
         }
     }
     let (status, body) = h.send(&h.main, "GET", "/leaderz").await;
@@ -361,4 +384,122 @@ async fn a_node_that_stops_leading_ends_its_streams() {
     .unwrap();
     assert_eq!(last["error"]["data"]["code"], "not_leader", "{last}");
     assert_eq!(h.state.audit.len().unwrap(), records);
+}
+
+/// Send `method target` as raw HTTP/1.1 (so the target reaches the server as spelled), with
+/// the admin's credential and a `{}` body for the methods that carry one: the status and the
+/// whole answer.
+async fn raw(on: &Spawned, method: &str, target: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = on.url("/");
+    let addr = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let body = if matches!(method, "POST" | "PUT" | "PATCH") {
+        "{}"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {target} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {ADMIN}\r\n\
+         content-type: application/json\r\naccept: application/json, text/event-stream\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut out))
+        .await
+        .expect("the server answers and closes")
+        .unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+/// On a standby, no spelling of a leader-only path (dot segments, encoded characters, doubled
+/// slashes, case, a query or fragment that looks like a path) and no method gets past the gate:
+/// the only answers below 400 are the any-node routes the spelling really names, and nothing
+/// is recorded.
+#[tokio::test]
+async fn no_path_spelling_or_method_passes_the_gate_on_a_standby() {
+    let h = Harness::start(None, 2).await;
+    let records = h.state.audit.len().unwrap();
+    let targets = [
+        "/admin/audit",
+        "//admin/audit",
+        "/admin//audit",
+        "/admin/audit/",
+        "/ADMIN/AUDIT",
+        "/admin/%61udit",
+        "/admin/whoami/../audit",
+        "/admin/whoami/%2e%2e/audit",
+        "/admin/whoami/..%2faudit",
+        "/admin/whoami;x/../audit",
+        "/healthz/../admin/audit",
+        "/healthz/../token",
+        "/healthz/%2e%2e/token",
+        "/healthz?x=/../token",
+        "/admin/ui/../audit",
+        "/admin/ui/%2e%2e/audit",
+        "/admin/ui/..%2faudit",
+        "/admin/ui/..%2f..%2fadmin%2faudit",
+        "/admin/ui/audit",
+        "/admin/ui/whoami",
+        "/mcp",
+        "/mcp/",
+        "/mcp/github",
+        "/mcp/github/",
+        "/Mcp/github",
+        "/.well-known/oauth-protected-resource/mcp/github/../../../../token",
+        "/.well-known/oauth-protected-resource/mcp/..%2f..%2f..%2ftoken",
+        "/token",
+        "/token/",
+        "/token/renew",
+        "//token",
+        "/%74oken",
+        "/admin/root-token",
+        "/admin/whoami/",
+        "http://x/admin/audit",
+        "/admin/policies",
+        "/admin/policies/evaluate",
+        "/",
+        "/admin/whoami#/../audit",
+        "/access/v1/evaluation",
+        "/ext-authz/v1/mcp/github",
+        "/approvals/00000000-0000-0000-0000-000000000001",
+    ];
+    // The answers below 400 the spelling earns from an any-node route: `/healthz` (its query
+    // is not part of the path), `/admin/whoami` (the fragment is not either), and the
+    // console's `/`, which redirects to the console.
+    let allowed = |on: Listener, method: &str, target: &str| {
+        matches!(method, "GET" | "HEAD")
+            && (target == "/healthz?x=/../token"
+                || target == "/admin/whoami#/../audit"
+                || (on == Listener::Console && target == "/"))
+    };
+    let mut passed = Vec::new();
+    for on in [Listener::Main, Listener::Admin, Listener::Console] {
+        for target in targets {
+            for method in ["GET", "POST", "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS"] {
+                let (status, text) = raw(spawned(&h, on), method, target).await;
+                if (200..400).contains(&status) && !allowed(on, method, target) {
+                    let head = text.lines().next().unwrap_or("").to_owned();
+                    passed.push(format!("{on:?} {method} {target}: {head}"));
+                }
+            }
+        }
+    }
+    assert!(passed.is_empty(), "past the gate on a standby: {passed:#?}");
+    assert_eq!(
+        h.state.audit.len().unwrap(),
+        records,
+        "a standby wrote a record"
+    );
 }

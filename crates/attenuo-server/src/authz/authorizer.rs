@@ -388,6 +388,11 @@ impl Authorizer for ServerAuthorizer {
         on_blocking_pool(&self.pipeline, move |p| p.check_leases(&chain, now))
             .await
             .map_err(|(reason, detail)| {
+                // The store refused the read because this node no longer leads (the refusal
+                // cleared its fence): that is `not_leader`, not a fault of the leases.
+                if self.leadership.as_ref().is_some_and(|l| !l.is_serving()) {
+                    return AuthError::Unavailable(crate::cluster::NOT_LEADER.to_owned());
+                }
                 tracing::warn!(reason, detail = ?detail.join("; "), "lease check failed");
                 AuthError::LeaseInactive(reason.to_string())
             })

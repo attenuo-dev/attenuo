@@ -1207,6 +1207,10 @@ pub(crate) async fn auto_prune_ticks(
         if stop.as_mut().now_or_never().is_some() {
             return;
         }
+        state
+            .leadership
+            .counters()
+            .job_ran(crate::cluster::Job::AutoPrune);
         let s = state.clone();
         let started = state.now();
         if let Err(e) = tokio::spawn(async move { auto_prune_once(&s).await }).await {

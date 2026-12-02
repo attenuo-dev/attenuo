@@ -99,10 +99,58 @@ enum Kind {
     Lease(lease::LeaseNode),
 }
 
+/// What a node runs at each new term before it serves (the takeover reload, set by
+/// [`crate::takeover`]): `Ok` when every reloadable file set is in force.
+pub type TakeoverHook = Box<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Counters of this node's leadership, read by the metrics.
+#[derive(Debug, Default)]
+pub struct ClusterCounters {
+    /// Takeover reloads: `[ok, failed]`.
+    pub takeover_reloads: [AtomicU64; 2],
+    /// Ticks of the lease that panicked (the thread goes on).
+    pub tick_panics: AtomicU64,
+    /// Runs of the background jobs, by [`Job`] (tests read them).
+    pub job_runs: [AtomicU64; 3],
+}
+
+/// The background jobs that run on the leader only.
+#[derive(Debug, Clone, Copy)]
+pub enum Job {
+    /// The checkpoint timer.
+    Checkpoint = 0,
+    /// Lease maintenance.
+    LeaseMaintenance = 1,
+    /// The automatic prune of the audit log.
+    AutoPrune = 2,
+}
+
+impl ClusterCounters {
+    /// Count one run of `job`.
+    pub(crate) fn job_ran(&self, job: Job) {
+        self.job_runs[job as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The runs of `job` so far.
+    pub fn job_runs(&self, job: Job) -> u64 {
+        self.job_runs[job as usize].load(Ordering::Relaxed)
+    }
+}
+
 /// This node's place in the cluster (see the module docs). One per [`crate::AppState`].
 pub struct Leadership {
     kind: Kind,
     role: Arc<watch::Sender<RoleState>>,
+    /// The (term, epoch) whose takeover reload finished: the node serves only at that pair.
+    ready: std::sync::Mutex<Option<(u64, u64)>>,
+    /// One takeover reload at a time.
+    reloading: tokio::sync::Mutex<()>,
+    takeover: std::sync::OnceLock<TakeoverHook>,
+    counters: Arc<ClusterCounters>,
 }
 
 impl std::fmt::Debug for Leadership {
@@ -117,12 +165,24 @@ impl std::fmt::Debug for Leadership {
 impl Leadership {
     /// The only node (SQLite, memory): it leads for good, at epoch 0.
     pub fn single() -> Self {
-        Self {
-            kind: Kind::Single,
-            role: Arc::new(watch::Sender::new(RoleState {
+        Self::of(
+            Kind::Single,
+            Arc::new(watch::Sender::new(RoleState {
                 role: Role::Leader { epoch: 0 },
                 term: 1,
             })),
+            Arc::default(),
+        )
+    }
+
+    fn of(kind: Kind, role: Arc<watch::Sender<RoleState>>, counters: Arc<ClusterCounters>) -> Self {
+        Self {
+            kind,
+            role,
+            ready: std::sync::Mutex::new(None),
+            reloading: tokio::sync::Mutex::new(()),
+            takeover: std::sync::OnceLock::new(),
+            counters,
         }
     }
 
@@ -131,13 +191,14 @@ impl Leadership {
     /// the stream re-check, the probes); a store keeps its own fence.
     #[doc(hidden)]
     pub fn manual(serving: Option<u64>) -> Self {
-        let l = Self {
-            kind: Kind::Manual(AtomicU64::new(u64::MAX)),
-            role: Arc::new(watch::Sender::new(RoleState {
+        let l = Self::of(
+            Kind::Manual(AtomicU64::new(u64::MAX)),
+            Arc::new(watch::Sender::new(RoleState {
                 role: Role::Unknown,
                 term: 0,
             })),
-        };
+            Arc::default(),
+        );
         l.set_serving(serving);
         l
     }
@@ -168,14 +229,136 @@ impl Leadership {
         matches!(self.kind, Kind::Single)
     }
 
-    /// The epoch this node may serve at now, `None` when it may not: it does not lead, its
-    /// self-fence has come, or the database found it deposed. Read live, at every request.
-    pub fn serving_epoch(&self) -> Option<u64> {
+    /// The epoch the node holds and may act on by its fence, whether or not it serves yet.
+    fn held_epoch(&self) -> Option<u64> {
         match &self.kind {
             Kind::Single => Some(0),
             Kind::Manual(at) => Some(at.load(Ordering::SeqCst)).filter(|&e| e != u64::MAX),
             #[cfg(feature = "postgres")]
             Kind::Lease(node) => node.fence.epoch(),
+        }
+    }
+
+    /// The (term, epoch) this node may serve at now, `None` when it may not: it does not lead,
+    /// its self-fence has come, the database found it deposed, the published role is not that
+    /// leader pair yet, or the takeover reload of this term has not finished
+    /// ([`ensure_ready`](Self::ensure_ready)). Read live, at every request.
+    pub fn serving(&self) -> Option<(u64, u64)> {
+        let epoch = self.held_epoch()?;
+        if self.is_single() {
+            return Some((1, epoch));
+        }
+        let state = self.state();
+        if state.role != (Role::Leader { epoch }) {
+            return None;
+        }
+        let ready = *self
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (ready == Some((state.term, epoch))).then_some((state.term, epoch))
+    }
+
+    /// The epoch of [`serving`](Self::serving).
+    pub fn serving_epoch(&self) -> Option<u64> {
+        self.serving().map(|(_, epoch)| epoch)
+    }
+
+    /// The leader pair whose takeover reload is owed: the fence holds `epoch`, the published
+    /// role is `Leader { epoch }` at `term`, and that pair is not ready.
+    fn owed(&self) -> Option<(u64, u64)> {
+        if self.is_single() {
+            return None;
+        }
+        let epoch = self.held_epoch()?;
+        let state = self.state();
+        if state.role != (Role::Leader { epoch }) {
+            return None;
+        }
+        let ready = *self
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (ready != Some((state.term, epoch))).then_some((state.term, epoch))
+    }
+
+    /// Set what runs at each new term before the node serves. The first call wins.
+    pub fn install_takeover(&self, hook: TakeoverHook) {
+        let _ = self.takeover.set(hook);
+    }
+
+    /// The counters the metrics read.
+    pub fn counters(&self) -> Arc<ClusterCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// Run the takeover reload when this node entered a leader pair (a new term) whose reload
+    /// has not run: every request of a leader-only route, `/leaderz` and the job timers call it
+    /// before they read [`serving`](Self::serving). One reload runs at a time; the callers
+    /// that wait find it done. When it fails the node does not serve: it steps down (a
+    /// standby may take over) and tries again at the next term. Without a hook (tests that
+    /// build a router of their own) the term is ready at once.
+    pub async fn ensure_ready(&self) {
+        let Some(pair) = self.owed() else {
+            return;
+        };
+        let _one = self.reloading.lock().await;
+        if self.owed() != Some(pair) {
+            return;
+        }
+        let outcome = match self.takeover.get() {
+            Some(hook) => hook().await,
+            None => Ok(()),
+        };
+        match outcome {
+            Ok(()) => {
+                self.counters.takeover_reloads[0].fetch_add(1, Ordering::Relaxed);
+                *self
+                    .ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pair);
+                tracing::info!(
+                    term = pair.0,
+                    epoch = pair.1,
+                    "takeover reload done: this node serves"
+                );
+            }
+            Err(e) => {
+                self.counters.takeover_reloads[1].fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    term = pair.0,
+                    epoch = pair.1,
+                    error = %e,
+                    "takeover reload failed: this node does not serve and steps down; it tries \
+                     again when it next takes the lease"
+                );
+                self.step_down();
+            }
+        }
+    }
+
+    /// Give up the lead after a failed takeover reload.
+    fn step_down(&self) {
+        match &self.kind {
+            Kind::Single => {}
+            Kind::Manual(at) => {
+                at.store(u64::MAX, Ordering::SeqCst);
+                self.publish(Role::Standby);
+            }
+            #[cfg(feature = "postgres")]
+            Kind::Lease(node) => {
+                node.send(lease::Command::StepDown);
+            }
+        }
+    }
+
+    /// Whether the thread that ticks the lease runs (always true without a lease). `/healthz`
+    /// answers 503 when it stopped: the node could never lead again.
+    pub fn ticking(&self) -> bool {
+        match &self.kind {
+            Kind::Single | Kind::Manual(_) => true,
+            #[cfg(feature = "postgres")]
+            Kind::Lease(node) => node.alive(),
         }
     }
 
@@ -279,6 +462,7 @@ impl JobTimer {
                 _ = self.tick.tick() => {}
                 () = next_takeover(&mut self.rx, &mut self.seen) => {}
             }
+            leadership.ensure_ready().await;
             if leadership.is_serving() {
                 return;
             }
@@ -286,59 +470,79 @@ impl JobTimer {
     }
 }
 
-/// The routes every node serves, leader or not, each with the reason. Every other route is
-/// leader-only ([`LEADER_ONLY_ROUTES`]); a test reads the sources and fails for a route in
-/// neither list.
-pub const ANY_NODE_ROUTES: &[(&str, &str)] = &[
-    ("/healthz", "liveness: the process runs"),
+/// The routers the gate wraps. A route is served on every node only on the routers its
+/// [`ANY_NODE_ROUTES`] entry names: the same template on another router is leader-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listener {
+    /// The main listener ([`crate::router`]), with the admin routes when they are mounted there.
+    Main,
+    /// The `[admin] listen` listener ([`crate::admin_router`]).
+    Admin,
+    /// The console listener ([`crate::admin_ui::router`]).
+    Console,
+}
+
+const MAIN: &[Listener] = &[Listener::Main];
+const CONSOLE: &[Listener] = &[Listener::Console];
+
+/// The routes every node serves, leader or not, by router, each with the reason. Every other
+/// route is leader-only ([`LEADER_ONLY_ROUTES`]); a test reads the sources and fails for a
+/// route in neither list, and the server tests fail for an entry its router does not mount.
+pub const ANY_NODE_ROUTES: &[(&[Listener], &str, &str)] = &[
+    (MAIN, "/healthz", "liveness: the process runs"),
     (
+        MAIN,
         "/readyz",
         "readiness: healthy, also on a standby, so rollouts and disruption budgets work",
     ),
     (
+        MAIN,
         "/leaderz",
         "says whether this node leads; load balancers route on it",
     ),
     (
+        MAIN,
         "/.well-known/jwks.json",
-        "public keys, read from the files every node has",
+        "public keys from the files the node loaded (at start, or at its last takeover)",
     ),
     (
+        MAIN,
         "/.well-known/authzen-configuration",
         "public metadata built from the config",
     ),
     (
+        MAIN,
         "/.well-known/oauth-protected-resource",
         "public metadata built from the config (RFC 9728)",
     ),
     (
+        MAIN,
         "/.well-known/oauth-protected-resource/mcp/{server}",
         "public metadata built from the config (RFC 9728)",
     ),
     (
+        MAIN,
         "/.well-known/oauth-authorization-server",
         "public metadata built from the config (RFC 8414)",
     ),
     (
+        &[Listener::Main, Listener::Admin, Listener::Console],
         "/admin/whoami",
-        "the caller's own name and role from the config; reads no store",
+        "the caller's own name and role, from the operators the node loaded; reads no store",
     ),
-    ("/", "the console listener's redirect to its page"),
-    ("/admin/ui", "the console listener's redirect to its page"),
-    ("/favicon.svg", "a static file of the console"),
+    (CONSOLE, "/", "the console listener's redirect to its page"),
     (
+        CONSOLE,
+        "/admin/ui",
+        "the console listener's redirect to its page",
+    ),
+    (CONSOLE, "/favicon.svg", "a static file of the console"),
+    (
+        CONSOLE,
         crate::admin_ui::UI_PREFIX,
         "the console's page, a static file",
     ),
-    ("/admin/ui/{file}", "the console's static files"),
-    (
-        "/metrics",
-        "the metrics listener's own router, which the gate does not wrap",
-    ),
-    (
-        "/mcp",
-        "the fake MCP server of the proxy crate's testing module, never mounted by the server",
-    ),
+    (CONSOLE, "/admin/ui/{file}", "the console's static files"),
 ];
 
 /// The routes only the leader serves, each with the reason; a node that does not serve answers
@@ -421,9 +625,13 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
 ];
 
 /// Whether `route` (a matched route template, `None` for a path no route matched) is served
-/// on every node.
-pub fn any_node(route: Option<&str>) -> bool {
-    route.is_some_and(|r| ANY_NODE_ROUTES.iter().any(|(p, _)| *p == r))
+/// on every node by the router `on`.
+pub fn any_node(on: Listener, route: Option<&str>) -> bool {
+    route.is_some_and(|r| {
+        ANY_NODE_ROUTES
+            .iter()
+            .any(|(at, p, _)| *p == r && at.contains(&on))
+    })
 }
 
 /// `503 not_leader` with `Retry-After: 1`, in the route's shape: JSON-RPC on `/mcp/{server}`,
@@ -436,7 +644,7 @@ pub(crate) fn not_leader(mcp: bool) -> Response {
 /// `503 not_leader`, before anything else runs; and so is one that began while the node served
 /// at an epoch and ended after it lost it.
 pub(crate) async fn gate(
-    State(leadership): State<Arc<Leadership>>,
+    State((leadership, on)): State<(Arc<Leadership>, Listener)>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -444,18 +652,23 @@ pub(crate) async fn gate(
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    if any_node(route) {
+    if any_node(on, route) {
         return next.run(req).await;
     }
     let mcp = req.uri().path().starts_with("/mcp/");
-    let Some(epoch) = leadership.serving_epoch() else {
+    // A new term is served only once its takeover reload is done (checked by `serving`).
+    leadership.ensure_ready().await;
+    let Some(serving) = leadership.serving() else {
         return not_leader(mcp);
     };
     let answer = next.run(req).await;
-    if leadership.serving_epoch() != Some(epoch) {
+    // Another term or epoch, or none, at the end: the answer is not that of the node that
+    // began it.
+    if leadership.serving() != Some(serving) {
         tracing::warn!(
-            epoch,
-            "a request ended after this node lost its epoch: answered 503 not_leader"
+            term = serving.0,
+            epoch = serving.1,
+            "a request ended after this node lost its term: answered 503 not_leader"
         );
         return not_leader(mcp);
     }
@@ -473,7 +686,7 @@ pub(crate) mod lease {
     use attenuo_audit::{Fence, LeaderLease, LeaderRole};
     use tokio::sync::watch;
 
-    use super::{publish, Role, RoleState};
+    use super::{publish, ClusterCounters, Role, RoleState};
 
     /// What the test hooks ask of the thread.
     pub(super) enum Command {
@@ -483,6 +696,13 @@ pub(crate) mod lease {
         Pause(bool),
         /// Run this on the lease, then answer.
         With(Box<dyn FnOnce(&mut LeaderLease) + Send>, mpsc::Sender<()>),
+        /// Give up the lease (a takeover reload failed): another node may take it, and this
+        /// one tries again at its next tick.
+        StepDown,
+        /// Tests: the next tick panics.
+        PanicNextTick,
+        /// Tests: the thread ends at once, without stepping down (a thread that died).
+        Exit,
     }
 
     pub(crate) struct LeaseNode {
@@ -495,12 +715,16 @@ pub(crate) mod lease {
         thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
+    /// The longest wait after ticks that panicked, in renewal periods.
+    const MAX_BACKOFF_PERIODS: u32 = 16;
+
     impl LeaseNode {
         /// Tick `lease` once now (so a lone node leads before it serves its first request),
         /// then on a thread every `renew_every`.
         pub(super) fn start(
             mut lease: LeaderLease,
             role: Arc<watch::Sender<RoleState>>,
+            counters: Arc<ClusterCounters>,
         ) -> std::io::Result<Self> {
             let fence = lease.fence();
             let node_id = lease.node_id().to_owned();
@@ -512,8 +736,11 @@ pub(crate) mod lease {
                 role,
                 answered: answered.clone(),
                 failing: false,
+                counters,
+                panic_next: false,
+                panics_in_a_row: 0,
             };
-            let _ = ticker.tick(&mut lease);
+            let _ = ticker.guarded_tick(&mut lease);
             let (tx, rx) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name("attenuo-leader-lease".into())
@@ -537,6 +764,16 @@ pub(crate) mod lease {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_some_and(|at| at.elapsed() < self.ttl)
+        }
+
+        /// Whether the thread runs: it ends only when the node is dropped, so a thread that
+        /// ended otherwise has died.
+        pub(super) fn alive(&self) -> bool {
+            self.thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|t| !t.is_finished())
         }
 
         pub(super) fn send(&self, c: Command) -> bool {
@@ -572,6 +809,10 @@ pub(crate) mod lease {
         role: Arc<watch::Sender<RoleState>>,
         answered: Arc<Mutex<Option<Instant>>>,
         failing: bool,
+        counters: Arc<ClusterCounters>,
+        /// Tests: panic in the next tick.
+        panic_next: bool,
+        panics_in_a_row: u32,
     }
 
     impl Ticker {
@@ -582,8 +823,16 @@ pub(crate) mod lease {
                 let wait = next.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
                     Ok(Command::Tick(reply)) => {
-                        let _ = reply.send(self.tick(&mut lease));
+                        let _ = reply.send(self.guarded_tick(&mut lease));
                     }
+                    Ok(Command::StepDown) => {
+                        if let Err(e) = lease.step_down() {
+                            tracing::warn!(error = %e, "stepping down failed: the lease runs out at its TTL");
+                        }
+                        publish(&self.role, Role::Standby);
+                    }
+                    Ok(Command::PanicNextTick) => self.panic_next = true,
+                    Ok(Command::Exit) => return,
                     Ok(Command::Pause(p)) => paused = p,
                     Ok(Command::With(f, done)) => {
                         f(&mut lease);
@@ -591,13 +840,16 @@ pub(crate) mod lease {
                         let _ = done.send(());
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        next = Instant::now() + every;
                         if paused {
                             // The fence still runs out on its own clock.
                             self.publish_fence();
                         } else {
-                            let _ = self.tick(&mut lease);
+                            let _ = self.guarded_tick(&mut lease);
                         }
+                        // After ticks that panicked, wait longer: twice as long each time, at
+                        // most `MAX_BACKOFF_PERIODS` periods.
+                        let periods = 1u32 << self.panics_in_a_row.min(4);
+                        next = Instant::now() + every * periods.min(MAX_BACKOFF_PERIODS);
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         if let Err(e) = lease.step_down() {
@@ -620,7 +872,34 @@ pub(crate) mod lease {
             publish(&self.role, role);
         }
 
+        /// [`tick`](Self::tick), with a panic caught: it is logged and counted, the fence runs
+        /// out on its own clock (nothing was renewed), and the thread goes on.
+        fn guarded_tick(&mut self, lease: &mut LeaderLease) -> Result<Role, String> {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick(lease)));
+            match out {
+                Ok(out) => {
+                    self.panics_in_a_row = 0;
+                    out
+                }
+                Err(_) => {
+                    self.panics_in_a_row = self.panics_in_a_row.saturating_add(1);
+                    self.counters
+                        .tick_panics
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(
+                        in_a_row = self.panics_in_a_row,
+                        "the leader lease tick panicked; the next tick waits longer"
+                    );
+                    self.publish_fence();
+                    Err("the tick panicked".into())
+                }
+            }
+        }
+
         fn tick(&mut self, lease: &mut LeaderLease) -> Result<Role, String> {
+            if std::mem::take(&mut self.panic_next) {
+                panic!("a tick made to panic by a test");
+            }
             let out = lease.tick();
             let role = match &out {
                 Ok(LeaderRole::Leader { epoch }) => Role::Leader { epoch: *epoch },
@@ -669,11 +948,9 @@ impl Leadership {
             role: Role::Unknown,
             term: 0,
         }));
-        let node = lease::LeaseNode::start(lease, role.clone())?;
-        Ok(Self {
-            kind: Kind::Lease(node),
-            role,
-        })
+        let counters = Arc::new(ClusterCounters::default());
+        let node = lease::LeaseNode::start(lease, role.clone(), Arc::clone(&counters))?;
+        Ok(Self::of(Kind::Lease(node), role, counters))
     }
 
     fn node(&self) -> Option<&lease::LeaseNode> {
@@ -715,6 +992,22 @@ impl Leadership {
     pub fn pause_ticks(&self, paused: bool) {
         if let Some(n) = self.node() {
             n.send(lease::Command::Pause(paused));
+        }
+    }
+
+    /// Tests: make the lease thread's next tick panic.
+    #[doc(hidden)]
+    pub fn panic_next_tick(&self) {
+        if let Some(n) = self.node() {
+            n.send(lease::Command::PanicNextTick);
+        }
+    }
+
+    /// Tests: end the lease thread at once, without stepping down, as a thread that died.
+    #[doc(hidden)]
+    pub fn kill_ticks(&self) {
+        if let Some(n) = self.node() {
+            n.send(lease::Command::Exit);
         }
     }
 
@@ -822,8 +1115,62 @@ mod tests {
         let m = Leadership::manual(None);
         assert_eq!(m.serving_epoch(), None);
         m.set_serving(Some(7));
-        assert_eq!(m.serving_epoch(), Some(7));
         assert_eq!(m.state().role, Role::Leader { epoch: 7 });
+        // Not before the takeover reload of the term.
+        assert_eq!(m.serving_epoch(), None);
+    }
+
+    /// A node serves a new term only once that term's takeover reload is done, checked at
+    /// every read; a failed reload steps down and the next term tries again. Each entry into a
+    /// leader pair is a new term: a re-take at the same epoch, and a higher epoch with no
+    /// standby in between.
+    #[tokio::test]
+    async fn a_new_term_is_served_only_after_its_takeover_reload() {
+        let l = Leadership::manual(None);
+        let runs = Arc::new(AtomicU64::new(0));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, f) = (runs.clone(), fail.clone());
+        l.install_takeover(Box::new(move || {
+            let (r, f) = (r.clone(), f.clone());
+            Box::pin(async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                if f.load(Ordering::SeqCst) {
+                    Err("a broken file".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+        }));
+        l.set_serving(Some(1));
+        assert_eq!(l.serving(), None, "served before its reload");
+        l.ensure_ready().await;
+        assert_eq!(l.serving(), Some((1, 1)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // Ready: no second reload.
+        l.ensure_ready().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // A higher epoch with no standby in between: a new term.
+        l.set_serving(Some(2));
+        assert_eq!(l.serving(), None);
+        l.ensure_ready().await;
+        assert_eq!(l.serving(), Some((2, 2)));
+        // Stepped down and back at the same epoch: a new term again.
+        l.set_serving(None);
+        l.set_serving(Some(2));
+        assert_eq!(l.serving(), None);
+        // A reload that fails: not served, stepped down, counted.
+        fail.store(true, Ordering::SeqCst);
+        l.ensure_ready().await;
+        assert_eq!(l.serving(), None);
+        assert_eq!(l.state().role, Role::Standby);
+        assert_eq!(l.counters().takeover_reloads[1].load(Ordering::SeqCst), 1);
+        // The next term tries again.
+        fail.store(false, Ordering::SeqCst);
+        l.set_serving(Some(3));
+        l.ensure_ready().await;
+        assert_eq!(l.serving(), Some((4, 3)));
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        assert_eq!(l.counters().takeover_reloads[0].load(Ordering::SeqCst), 3);
     }
 
     /// The gate: a leader-only route on a node that does not serve is refused before its
@@ -835,7 +1182,7 @@ mod tests {
         use tower::ServiceExt;
         let l = Arc::new(Leadership::manual(Some(1)));
         let ran = Arc::new(AtomicU64::new(0));
-        let (lc, rc) = (l.clone(), ran.clone());
+        let (lc, rc, lm) = (l.clone(), ran.clone(), l.clone());
         let app = axum::Router::new()
             .route(
                 "/token",
@@ -851,7 +1198,25 @@ mod tests {
             )
             .route("/healthz", get(|| async { "ok" }))
             .route("/token/renew", get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn_with_state(l.clone(), gate));
+            .route(
+                "/access/v1/evaluation",
+                get(move || {
+                    let l = lm.clone();
+                    async move {
+                        // Another epoch with no standby between, served (its reload done)
+                        // before the handler answers: still not this request's term.
+                        let next = l.serving_epoch().unwrap() + 1;
+                        l.set_serving(Some(next));
+                        l.ensure_ready().await;
+                        assert_eq!(l.serving_epoch(), Some(next));
+                        "ok"
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                (l.clone(), Listener::Main),
+                gate,
+            ));
         let call = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -882,6 +1247,27 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 2);
         l.set_serving(Some(3));
         assert_eq!(call("/token/renew").await.0, 200);
+        // A request that ends at another epoch the node serves at: refused too.
+        let (status, body) = call("/access/v1/evaluation").await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(call("/token/renew").await.0, 200);
+        // An any-node route of another router is leader-only here.
+        let console_only = axum::Router::new()
+            .route("/favicon.svg", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                (l.clone(), Listener::Main),
+                gate,
+            ));
+        l.set_serving(None);
+        let r = console_only
+            .oneshot(
+                Request::get("/favicon.svg")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
     }
 
     /// Every router path in the server and proxy crates (`.route(`, `.route_service(`,
@@ -939,9 +1325,21 @@ mod tests {
                 }
             }
         }
+        // Routes of routers the gate does not wrap, so in neither list.
+        const UNGATED: &[(&str, &str)] = &[
+            ("/metrics", "the metrics listener's own router"),
+            (
+                "/mcp",
+                "the fake MCP server of the proxy crate's testing module, never mounted by the \
+                 server",
+            ),
+        ];
         assert!(found.len() > 40, "{found:?}");
         for path in &found {
-            let any = ANY_NODE_ROUTES.iter().any(|(r, _)| r == path);
+            if UNGATED.iter().any(|(r, _)| r == path) {
+                continue;
+            }
+            let any = ANY_NODE_ROUTES.iter().any(|(_, r, _)| r == path);
             let leader = LEADER_ONLY_ROUTES.iter().any(|(r, _)| r == path);
             assert!(
                 any != leader,
@@ -949,12 +1347,20 @@ mod tests {
                  the reason (and say so in docs/reference/http-api.md)"
             );
         }
-        for (r, why) in ANY_NODE_ROUTES.iter().chain(LEADER_ONLY_ROUTES) {
+        let classed = ANY_NODE_ROUTES
+            .iter()
+            .map(|(_, r, why)| (r, why))
+            .chain(LEADER_ONLY_ROUTES.iter().map(|(r, why)| (r, why)))
+            .chain(UNGATED.iter().map(|(r, why)| (r, why)));
+        for (r, why) in classed {
             assert!(
                 found.iter().any(|f| f == r),
                 "{r} is classed but not mounted"
             );
             assert!(!why.is_empty(), "{r}: no reason");
+        }
+        for (on, r, _) in ANY_NODE_ROUTES {
+            assert!(!on.is_empty(), "{r}: on no router");
         }
     }
 }

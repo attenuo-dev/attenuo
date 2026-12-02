@@ -268,7 +268,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("no_peps_configured", BAD_CLIENT, NO_RPC, "No `[[peps]]` are configured, so no PEP can authenticate."),
     e("no_root_grant", &[r(403, "no_root_grant"), r(400, "invalid_scope")], NO_RPC, "No `[[root_grants]]` entry covers the agent and user."),
     e("not_found", &[r(404, "not_found")], NO_RPC, "The resource does not exist, or is not visible to the caller."),
-    e("not_leader", UNAVAILABLE_503, &[j(UNAVAILABLE, 503), j(UNAUTHORIZED, 200)], "This node does not lead the cluster (experimental Postgres store): a standby, a node past its self-fence, or one the database found deposed. Every route but the probes, `/leaderz` and the public metadata answers so; retry after `Retry-After`, and route on `/leaderz`."),
+    e("not_leader", UNAVAILABLE_503, &[j(UNAVAILABLE, 503), j(UNAUTHORIZED, 200)], "This node does not lead the cluster (experimental Postgres store): a standby, a node past its self-fence, one the database found deposed, or a new leader whose takeover reload failed. Every route but the probes, `/leaderz` and the public metadata answers so; retry after `Retry-After`, and route on `/leaderz`."),
     e("not_yet_valid", CREDENTIAL, NO_RPC, "The credential is not valid yet."),
     e("one_of_too_long", &[r(400, "invalid_scope")], NO_RPC, "A requested capability (an exchange, a hop-0 request, `POST /admin/root-token`) has a `one_of` constraint with more than 1,024 values."),
     e("operators_invalid", &[r(422, "operators_invalid")], NO_RPC, "The reloaded `[[admin.operators]]` list is not TOML or breaks a startup rule; the operators in force are unchanged."),

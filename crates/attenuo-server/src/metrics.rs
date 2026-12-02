@@ -338,6 +338,8 @@ pub struct Metrics {
     tls_handshake_failures: [AtomicU64; HandshakeFailure::ALL.len()],
     tls_certificate_not_after_unix: AtomicU64,
     tls_reloads: [AtomicU64; 2],
+    /// The node's leadership counters (Postgres), once [`Metrics::watch_cluster`] set them.
+    cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// Client certificates accepted through an intermediate CA the client sent that has no
     /// CRL in its entry (`tls_client_crl_missing = "allow"`), by list (agents, peps).
     client_certificate_crl_unchecked: [AtomicU64; 2],
@@ -454,6 +456,7 @@ impl Default for Metrics {
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
+            cluster: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
@@ -709,6 +712,11 @@ impl Metrics {
             1 => Some(false),
             _ => Some(true),
         }
+    }
+
+    /// Read the leadership counters of this node at every render.
+    pub fn watch_cluster(&self, counters: Arc<crate::cluster::ClusterCounters>) {
+        let _ = self.cluster.set(counters);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -1480,6 +1488,7 @@ impl Metrics {
             );
         }
         self.render_tls(&mut out);
+        self.render_cluster(&mut out);
         self.authorize.render(
             &mut out,
             "authorize_duration_seconds",
@@ -1550,6 +1559,33 @@ impl Metrics {
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
         out
+    }
+
+    fn render_cluster(&self, out: &mut String) {
+        let counters = self.cluster.get();
+        header_lines(
+            out,
+            "cluster_takeover_reloads_total",
+            "Takeover reloads of the file sets at a new term (Postgres), by result: ok (the node \
+             serves) or failed (it does not, and steps down). Always 0 on SQLite.",
+            "counter",
+        );
+        for (i, result) in ["ok", "failed"].iter().enumerate() {
+            let n = counters.map_or(0, |c| c.takeover_reloads[i].load(Ordering::Relaxed));
+            let _ = writeln!(
+                out,
+                "{PREFIX}_cluster_takeover_reloads_total{{result=\"{result}\"}} {n}"
+            );
+        }
+        header_lines(
+            out,
+            "cluster_lease_tick_panics_total",
+            "Ticks of the leader lease that panicked (Postgres); the thread goes on after a \
+             longer wait. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.tick_panics.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_lease_tick_panics_total {n}");
     }
 
     fn render_tls(&self, out: &mut String) {

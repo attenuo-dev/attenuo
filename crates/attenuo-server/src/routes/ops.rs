@@ -276,7 +276,11 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
 /// on it, and keep `/readyz` for health (ADR-0037 section 2). On SQLite the node is the only
 /// one and always leads. No credentials, and nothing else in the body: not the epoch, not
 /// the leader's name.
+///
+/// A node that has just taken the lease runs its takeover reload first ([`crate::takeover`]):
+/// `/leaderz` starts it when no request has, and is 200 only once it is done.
 pub async fn leaderz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    state.leadership.ensure_ready().await;
     if state.leadership.is_serving() {
         (StatusCode::OK, Json(json!({ "leader": true })))
     } else {
