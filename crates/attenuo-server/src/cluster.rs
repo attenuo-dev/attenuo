@@ -295,6 +295,7 @@ pub struct Leadership {
     /// Held by a leader's reload from the record of the digests in force to its swap, so
     /// that two reloads of different sets never record each other's sets out of date
     /// ([`crate::cluster_status`]).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
     /// The combined digest an operator accepted for the next takeover only
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
@@ -386,6 +387,7 @@ impl Leadership {
     }
 
     /// Forget the accepted digest once a takeover used it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn accepted_digests_used(&self, combined: &str) {
         let mut a = self
             .accepted_digests

@@ -70,7 +70,7 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
             "SELECT cluster_node_report('n 2', {}, 'leader', 2, '{{}}')",
             nonce(1)
         ),
-        format!("SELECT cluster_node_report('n2', '\\x01'::bytea, 'leader', 2, '{{}}')"),
+        "SELECT cluster_node_report('n2', '\\x01'::bytea, 'leader', 2, '{}')".to_owned(),
         format!(
             "SELECT cluster_node_report('n2', {}, 'king', 2, '{{}}')",
             nonce(1)

@@ -5,21 +5,21 @@
 //! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
 //! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
 //! (the digests an agents reload reports), and the TLS certificate. A node computes them from
-//! what it holds in memory ([`in_memory`]) and from its files on disk, read as the reloads
-//! read them, without putting anything in force ([`on_disk`]).
+//! what it holds in memory (`in_memory`) and from its files on disk, read as the reloads
+//! read them, without putting anything in force (`on_disk`).
 //!
 //! **The digests in force.** The leader records the digests it enforces in
 //! `cluster_in_force` (Postgres) when it serves a new term, and in every `/admin/*/reload`,
-//! before the reload's record and swap ([`record_change`]); each record is signed with the
+//! before the reload's record and swap (`record_change`); each record is signed with the
 //! leader's issuer key. A node that takes over compares the digests of its own files with the
 //! newest record, which must verify under a key its own keys file lists. When they differ it
-//! does not serve ([`promote`]), unless an operator accepted exactly these files for one
+//! does not serve (`promote`), unless an operator accepted exactly these files for one
 //! takeover ([`crate::cluster::Leadership::accept_cluster_digests`]). No record at all means
 //! the first leader ever: it goes ahead and writes the first record.
 //!
 //! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
 //! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
-//! with the records of its reloads held back ([`hold`]); it compares the digests of what the
+//! with the records of its reloads held back (`hold`); it compares the digests of what the
 //! reload put in force, then writes the promotion record, then the held records. It may use
 //! the checkpoint slack only when no digest differs.
 //!
@@ -149,6 +149,7 @@ pub fn in_memory(state: &AppState) -> Digests {
 /// its keys file lists (to check a signed record with).
 pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) keys: Option<attenuo_audit::CheckpointKeys>,
 }
 
@@ -232,6 +233,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
 /// The seam of plan PR 8's rollback checks (ADR-0037 section 7): a takeover runs them after
 /// the digest check and before the promotion record. Not built: always `Ok`, and every
 /// promotion record says so (`rollback_check`).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 #[allow(clippy::unnecessary_wraps)]
 fn rollback_checks(_state: &AppState) -> Result<(), String> {
     Ok(())
@@ -581,6 +583,7 @@ async fn promote_on_postgres(
 /// The record of a leader's reload in the digests in force, held from before the reload's
 /// own record to its swap ([`record_change`]). Dropped without [`done`](Self::done) (the
 /// reload failed after the record), the digests of what is in memory are recorded again.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) struct InForceWrite<'a> {
     state: &'a AppState,
     epoch: u64,
@@ -785,6 +788,7 @@ pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// What this node says of itself in `cluster_nodes`, and the drift it found: the digests of
 /// its files and of what it holds in memory, the sets whose files differ from the digests in
 /// force, and its clock gap.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
     let files = on_disk(state).await;
     let memory = in_memory(state);
@@ -802,8 +806,10 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
         .flatten();
     #[cfg(not(feature = "postgres"))]
     let in_force: Option<()> = None;
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut drift = Vec::new();
-    let mut verified = None;
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut verified: Option<bool> = None;
     #[cfg(feature = "postgres")]
     if let (Ok(f), Some(row)) = (&files, &in_force) {
         let ok = f.keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
@@ -828,6 +834,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
     (report, drift)
 }
 
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 fn clock_seconds(state: &AppState) -> Option<f64> {
     #[cfg(feature = "postgres")]
     {
@@ -954,6 +961,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
     let rs = leadership.state();
     let (role, _) = role_and_epoch(&state);
     let serving = leadership.serving();
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut body = json!({
         "single_node": leadership.is_single(),
         "node": {

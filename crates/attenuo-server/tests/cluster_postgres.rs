@@ -3125,6 +3125,64 @@ async fn a_planted_record_of_the_digests_in_force_refuses_the_takeover() {
     );
 }
 
+/// A takeover that cannot write its promotion record does not serve: it steps down and waits,
+/// as for a refused reload, and writes nothing of the new term. Once the record can be written
+/// it takes over, with the promotion record first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_that_cannot_write_its_promotion_record_does_not_serve() {
+    let Some(db) =
+        Db::new("a_takeover_that_cannot_write_its_promotion_record_does_not_serve").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let head = head_of(&a).await;
+    // The owner refuses every allowed promotion record (a signer or a database that fails at
+    // just that moment).
+    db.admin
+        .execute_batch(
+            "CREATE FUNCTION test_refuse_promote() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: no promotion record'; END $$; \
+             CREATE TRIGGER test_refuse_promote BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'cluster.promote' AND NEW.decision = 'allow') \
+             EXECUTE FUNCTION test_refuse_promote();",
+        )
+        .unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with no promotion record");
+    assert_eq!(takeover_count(&b, false), 1);
+    assert!(b.state().leadership.backing_off());
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(
+        newest_in_force(&db).await.map(|r| r.epoch),
+        Some(1),
+        "the failed takeover recorded digests in force"
+    );
+    db.admin
+        .execute_batch(
+            "DROP TRIGGER test_refuse_promote ON audit; DROP FUNCTION test_refuse_promote();",
+        )
+        .unwrap();
+    b.state().leadership.pause_ticks(false);
+    let epoch = eventually_serving(&b)
+        .await
+        .expect("b serves after the wait");
+    let records = records_after(&b, head).await;
+    let first = records
+        .iter()
+        .position(|r| r.0 == PROMOTE && r.2 == "allow")
+        .unwrap_or_else(|| panic!("{records:#?}"));
+    assert_eq!(records[first].1, NO_DRIFT, "{records:#?}");
+    // Nothing of the term that failed was written before it.
+    assert!(
+        records[..first].iter().all(|r| r.0 != "admin.keys.reload"),
+        "{records:#?}"
+    );
+    assert_eq!(newest_in_force(&db).await.map(|r| r.epoch), Some(epoch));
+}
+
 /// The checkpoints `node` lists as signed by `kid`, by seq.
 async fn signed_by(node: &Node, kid: &str) -> Vec<u64> {
     checkpoint_kids(node)
