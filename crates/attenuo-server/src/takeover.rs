@@ -8,9 +8,10 @@
 //! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
 //! `[[agents]]` and `[[peps]]` (with their CRLs), and the `[server.tls]` certificate. The
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
-//! after, are signed with the key the file names, and so that the node trusts every key the
-//! file lists (current and previous) before it checks a checkpoint another node signed; the
-//! stores' checkpoint signer does not run at the new epoch before that
+//! after, are signed with the key the file names, and so that the node trusts the keys the
+//! file lists (current and previous), and no others but the keys of checkpoints still in the
+//! log, before it checks a checkpoint another node signed; the stores' checkpoint signer
+//! does not run at the new epoch before that
 //! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
 //! (`reload_unavailable`) is skipped.
 //!
@@ -24,13 +25,15 @@
 //! the file is this server's at all (`config_file_mismatch`) is not waived.
 //!
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
-//! do a panic and a reload cut off at its time limit: what the sets reloaded before put in
-//! force is put back, so the node holds what it held before; it does not serve, steps down,
-//! and tries again later ([`crate::cluster::Leadership::ensure_ready`]). The records of the
-//! sets reloaded before the refusal stay in the log, followed by the refusal. One gap: a
-//! reload cut off while its last step runs on the blocking pool can still swap that one set
-//! after the put back (a task there runs to its end); its record is then refused (nothing
-//! is admitted any more), the node does not serve, and its next takeover reloads every set.
+//! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
+//! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
+//! too), so the node holds what it held before; it does not serve, steps down, and tries
+//! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
+//! blocking pool (setting the audit signer waits for a checkpoint transaction). The records
+//! of the sets reloaded before the refusal stay in the log, followed by the refusal. A
+//! reload cut off while its last step runs on the blocking pool cannot swap that set after
+//! the put back: each swap is checked by [`crate::cluster::Leadership::change_memory`],
+//! which refuses the takeover's own work once the takeover ended.
 
 use std::sync::Arc;
 

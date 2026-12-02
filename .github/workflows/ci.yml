@@ -134,6 +134,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The Postgres store is behind a feature that is off by default: lint it too.
       - run: cargo clippy -p attenuo-audit --features postgres --all-targets --locked -- -D warnings
+      # The server's code for a cluster on Postgres (the lease thread, the takeover) and its tests.
+      - run: cargo clippy -p attenuo-server --features postgres --all-targets --locked -- -D warnings
 
   # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
@@ -211,6 +213,8 @@ jobs:
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a
       # node replaced before it noticed (plan PR 7b).
       - run: cargo test -p attenuo-server --features postgres --test cluster_postgres --locked
+      # The server's unit tests with the feature (the lease thread's step down, the store seam).
+      - run: cargo test -p attenuo-server --features postgres --lib --locked
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or
