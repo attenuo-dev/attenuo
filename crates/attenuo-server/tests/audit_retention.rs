@@ -550,6 +550,9 @@ async fn a_sink_that_delivered_nothing_refuses_with_sink_behind() {
     let h = start(dir, cfg).await;
     for i in 0..25 {
         h.state.audit.append(record(i, old())).unwrap();
+        // The signer signs one boundary a pass (the newest it sees): settled after each
+        // append, every boundary has its own checkpoint.
+        h.state.audit.settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(20, None).await;
     assert_eq!(
