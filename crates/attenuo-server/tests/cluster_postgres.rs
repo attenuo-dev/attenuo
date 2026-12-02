@@ -691,6 +691,10 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
         ),
         ("GET /admin/whoami", "the operators in memory"),
     ];
+    // `a`'s own store threads (its checkpoint signer looks once a second) act too while the
+    // fence is pinned: the database refuses them and `a` learns again that it was deposed. A
+    // local read in flight then ends `not_leader` at the gate, as it should. So a local read
+    // is asked again while that is its answer; every other route is asked once.
     let mut succeeded = Vec::new();
     for (route, why) in LEADER_ONLY_ROUTES {
         let path = route
@@ -699,8 +703,18 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
             .replace("{id}", "00000000-0000-0000-0000-000000000001")
             .replace("{seq}", "1");
         for method in ["GET", "POST"] {
-            a.fence().pin_for_tests(1);
-            let (status, _) = a.send(method, &path, ADMIN, &[], &json!({})).await;
+            let local = local_reads
+                .iter()
+                .any(|(r, _)| *r == format!("{method} {route}"));
+            let mut status = StatusCode::SERVICE_UNAVAILABLE;
+            for _ in 0..if local { 20 } else { 1 } {
+                a.fence().pin_for_tests(1);
+                let (s, v) = a.send(method, &path, ADMIN, &[], &json!({})).await;
+                status = s;
+                if code_of(&v) != Some("not_leader") {
+                    break;
+                }
+            }
             if status.is_success() {
                 eprintln!("{method} {path} ({why}): {status}");
                 succeeded.push(format!("{method} {route}"));
@@ -733,10 +747,18 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
     );
     dry_run["session"] = json!({});
     dry_run["budget"] = json!({});
-    a.fence().pin_for_tests(1);
-    let (status, v) = a
-        .send("POST", "/admin/policies/evaluate", ADMIN, &[], &dry_run)
-        .await;
+    // Asked again while it answers `not_leader` (`a`'s own store threads, as above).
+    let mut answer = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    for _ in 0..20 {
+        a.fence().pin_for_tests(1);
+        answer = a
+            .send("POST", "/admin/policies/evaluate", ADMIN, &[], &dry_run)
+            .await;
+        if code_of(&answer.1) != Some("not_leader") {
+            break;
+        }
+    }
+    let (status, v) = answer;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["lease_check"], "skipped", "{v}");
     // `b` serves the same token and session's lease.
