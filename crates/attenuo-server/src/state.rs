@@ -1287,9 +1287,12 @@ fn open_postgres(
     ship_anchor: impl Fn(&attenuo_audit::Anchor) + Send + Sync + 'static,
     checkpoint_keys: &attenuo_audit::CheckpointKeys,
 ) -> anyhow::Result<OpenedStores> {
-    use attenuo_audit::{LeaderLease, PostgresAudit, PostgresLeaseStore};
+    use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
     let lease = LeaderLease::new(pg, leader).context("the leader lease")?;
     let fence = lease.fence();
+    // The cluster tables: each node's report, the digests in force, the key ceilings.
+    let cluster = ClusterStore::open(pg, &fence, lease.node_id())
+        .context("opening the Postgres cluster tables")?;
     // Opened before the first tick: a node that cannot open its stores never takes the lease.
     let leases =
         PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
@@ -1304,6 +1307,7 @@ fn open_postgres(
     audit.start();
     let leadership =
         crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
+    leadership.set_cluster_store(cluster);
     tracing::info!(
         schema = %pg.schema,
         node = leadership.node_id().unwrap_or(""),

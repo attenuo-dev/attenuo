@@ -380,12 +380,13 @@ pub async fn reload_keys(
                     tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                     None
                 });
-            // A takeover trusts what the file lists and nothing more, as a node that starts
-            // does: a key the file dropped is not trusted at all. Only the node that led when
-            // the key was dropped, and trusted it then, keeps it under a ceiling (from its own
-            // trust, checked against the rows it reads now). A ceiling read from the log at a
-            // takeover would count rows the key's holder inserted after another node dropped
-            // it.
+            // A takeover trusts what the file lists, and a key the file dropped only up to
+            // the ceiling a leader stored when it dropped it (Postgres: a row signed by a key
+            // the file lists, the lowest of them): never a ceiling read from the log, which
+            // would count rows the key's holder inserted after another node dropped it. With
+            // no such row the key is not trusted at all. The leader that drops a key keeps
+            // it under a ceiling from its own trust, checked against the rows it reads now
+            // and never above a stored one.
             let trust = if matches!(
                 crate::cluster::Scope::current(),
                 Some(crate::cluster::Scope::Takeover { .. })
@@ -394,6 +395,23 @@ pub async fn reload_keys(
             } else {
                 state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
             };
+            // On a leader on Postgres: the digests in force with these keys, then the
+            // ceiling of every key the file dropped, both signed with the new signing key
+            // (a standby with the new file checks them with it), before the swap and the
+            // record. Either failing refuses the reload.
+            let new_signer = new.issuer.detached_signer();
+            let in_force = crate::cluster_status::record_change(
+                state,
+                "keys",
+                crate::cluster_status::keys_digest(&new),
+                Some(&new_signer),
+            )?;
+            crate::cluster_status::record_key_ceilings(
+                state,
+                &trust,
+                &new.checkpoint_keys,
+                &new_signer,
+            )?;
             // Only while the request's term is the one served (a takeover's reload: while it
             // runs), checked under the reload lock, right before the swaps.
             state.leadership.change_memory(|c| {
@@ -418,6 +436,9 @@ pub async fn reload_keys(
                 // do not.
                 state.audit.apply_checkpoint_trust(trust);
             })?;
+            if let Some(w) = in_force {
+                w.done();
+            }
             // In a takeover, the stores' checkpoint signer may run from here: it signs with
             // the key the file names.
             state.leadership.keys_in_force();

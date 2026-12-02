@@ -1817,6 +1817,10 @@ pub async fn reload_policies(
                     // No record for work whose term is not the one served (see
                     // `Leadership::may_change`); checked again at the swap.
                     state.leadership.may_change()?;
+                    // On a leader on Postgres, the digests in force first (see
+                    // `crate::cluster_status::record_change`).
+                    let in_force =
+                        crate::cluster_status::record_change(state, "policies", d.clone(), None)?;
                     let audit_id = audit_admin(
                         state,
                         &by,
@@ -1840,6 +1844,9 @@ pub async fn reload_policies(
                             });
                         });
                     })?;
+                    if let Some(w) = in_force {
+                        w.done();
+                    }
                     Ok::<_, ApiError>(audit_id)
                 })
                 .await?;
@@ -2025,6 +2032,7 @@ pub async fn reload_operators(
     let narrows = current.only_narrows(&new)
         && !(changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty());
     let new = Arc::new(new);
+    let digest = new.fingerprint();
     // The record and the swap are one task on the blocking pool that owns the reload lock:
     // once started it runs to its end even when this handler is dropped (the client went
     // away), so a recorded reload is always applied. Under the lock the operators in force
@@ -2035,6 +2043,8 @@ pub async fn reload_operators(
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
+            // On a leader on Postgres, the digests in force first.
+            let in_force = crate::cluster_status::record_change(state, "operators", digest, None)?;
             let audit_id = if narrows {
                 audit_taken_action(
                     state,
@@ -2065,6 +2075,9 @@ pub async fn reload_operators(
                 new.warn_expired(now, "by the reload");
                 state.admin_credentials.swap(new, c);
             })?;
+            if let Some(w) = in_force {
+                w.done();
+            }
             Ok::<_, ApiError>(audit_id)
         })
         .await?;
@@ -2326,12 +2339,15 @@ pub async fn reload_agents(
     let removes_only =
         current.only_removes(&new) && !(agents_c.removed.is_empty() && peps_c.removed.is_empty());
     let swapped = Arc::clone(&new);
+    let digest = crate::cluster_status::agents_digest(&new);
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
+            // On a leader on Postgres, the digests in force first.
+            let in_force = crate::cluster_status::record_change(state, "agents", digest, None)?;
             let audit_id = if removes_only {
                 audit_taken_action(state, &who, TOOL, Vec::new(), args, now, Slack::Use)
             } else {
@@ -2353,6 +2369,9 @@ pub async fn reload_agents(
             state
                 .leadership
                 .change_memory(|c| state.clients.swap(swapped, c))?;
+            if let Some(w) = in_force {
+                w.done();
+            }
             Ok::<_, ApiError>(audit_id)
         })
         .await?;

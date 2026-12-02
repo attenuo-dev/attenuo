@@ -424,6 +424,25 @@ async fn eventually_serving(node: &Node) -> Option<u64> {
     None
 }
 
+/// `GET /admin/cluster` on `node`, as the admin.
+async fn cluster(node: &Node) -> Value {
+    let (status, v) = node.get("/admin/cluster").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v
+}
+
+/// Accept the files on `node`'s disk now for its next takeover, by their combined digest as
+/// `GET /admin/cluster` shows it (an operator's deliberate change while no leader ran).
+async fn accept_files(node: &Node) -> String {
+    let v = cluster(node).await;
+    let combined = v["files"]["combined"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_owned();
+    node.state().leadership.accept_cluster_digests(&combined);
+    combined
+}
+
 /// Poll `ready` until it holds, at most 30 s; false when it never did.
 async fn eventually(mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1786,6 +1805,11 @@ async fn a_standby_takes_over_after_a_key_rotation() {
         let (_, v) = a.get("/admin/audit?order=desc&limit=1").await;
         let a_head = v["entries"][0]["seq"].as_u64().unwrap();
         let _stalled = a.stall();
+        if rotations == 3 {
+            // The file names a key the leader never put in force: its digests differ from
+            // the ones in force, so an operator accepts these files for the takeover.
+            accept_files(&b).await;
+        }
         db.run_out();
         assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{label}");
         assert_eq!(
@@ -2030,6 +2054,9 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         Arc::ptr_eq(&a.state().admin_credentials.snapshot(), &operators_in_force),
         "operators swapped"
     );
+    // The files changed while nobody reloaded them: an operator accepts them for the
+    // takeover (their digests differ from the ones in force).
+    accept_files(&a).await;
     assert_eq!(eventually_serving(&a).await, Some(5));
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
 }
@@ -2759,12 +2786,17 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
         .filter(|(_, t)| *t == "admin.keys.reload")
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(keys_at.len(), 3, "{tools:#?}");
-    // a's takeover, b's failed one (keys only: its policies step was cut off), b's good one.
+    // a's takeover and b's good one. b's failed attempt wrote none: a takeover holds its
+    // reloads' records back until its promotion record, and an attempt cut off at its time
+    // limit (whose changes were put back) never writes them.
+    assert_eq!(keys_at.len(), 2, "{tools:#?}");
     assert_eq!(
-        &tools[keys_at[1]..keys_at[2]],
-        ["admin.keys.reload"],
-        "a record of the step cut off: {tools:#?}"
+        tools[keys_at[0]..keys_at[1]]
+            .iter()
+            .filter(|t| t.ends_with(".reload"))
+            .count(),
+        4,
+        "a record of the attempt cut off: {tools:#?}"
     );
 }
 

@@ -100,6 +100,7 @@ pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
 // Used by the integration tests (the route lists, a manual leadership).
 pub mod cluster;
+pub mod cluster_status;
 pub mod config;
 // Used by the fuzz targets.
 pub mod dpop;
@@ -722,6 +723,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/agents/reload", post(admin::reload_agents))
         .route("/admin/keys/reload", post(keys::reload_keys))
         .route("/admin/tls/reload", post(tls_reload::reload_tls))
+        .route("/admin/cluster", get(cluster_status::cluster_status))
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",
@@ -1226,6 +1228,16 @@ pub async fn run(
         let ticks = checkpoint_ticks(state.clone(), state.checkpoint_interval, stopped());
         tasks.push((
             "checkpoint timer",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if cluster_status::reports(&state) {
+        let ticks = cluster_status::report_ticks(state.clone(), stopped());
+        tasks.push((
+            "cluster report",
             tokio::spawn(async move {
                 ticks.await;
                 Ok(())

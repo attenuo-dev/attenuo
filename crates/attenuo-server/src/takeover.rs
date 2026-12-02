@@ -15,14 +15,15 @@
 //! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
 //! (`reload_unavailable`) is skipped.
 //!
-//! **What the takeover trusts.** It enforces the files on this node's own disk. Nothing
-//! checks yet that they are the files the old leader enforced: a node whose disk is behind
-//! (a policy file not yet copied to it) enforces the older file once it leads. Keeping the
-//! nodes' files the same is the operator's job until the cluster compares their digests
-//! (`cluster_nodes`, plan PR 7b-2, which PR 11 waits for). So the checks of a reload that
-//! guard against a file that lowers trust by mistake (a dropped signing key, a dropped audit
-//! key, an empty agent list) are waived here, as less trust is the safe side; the check that
-//! the file is this server's at all (`config_file_mismatch`) is not waived.
+//! **What the takeover trusts.** It enforces the files on this node's own disk, and on
+//! Postgres only when their digests are the ones the last leader recorded as in force
+//! (`crate::cluster_status`, plan PR 7b-2a): a node whose disk is behind does not serve.
+//! The records of the reloads are held back; once the digests of what the reload put in
+//! force are checked, the promotion record (`cluster.promote`) is written first, then the
+//! held records, then those digests as the ones in force at the new epoch. The checks of a reload that guard against a file
+//! that lowers trust by mistake (a dropped signing key, a dropped audit key, an empty agent
+//! list) are waived here, as less trust is the safe side; the check that the file is this
+//! server's at all (`config_file_mismatch`) is not waived.
 //!
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
 //! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
@@ -61,7 +62,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
     let before: Arc<std::sync::Mutex<Option<InForce>>> = Arc::default();
     let weak = Arc::downgrade(state);
     let kept = Arc::clone(&before);
-    state.leadership.install_takeover(Box::new(move |_pair| {
+    state.leadership.install_takeover(Box::new(move |pair| {
         let weak = weak.clone();
         let kept = Arc::clone(&kept);
         Box::pin(async move {
@@ -71,7 +72,15 @@ pub(crate) fn install(state: &Arc<AppState>) {
             *kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
-            reload_files(&state).await
+            // The reload's records are held back, so the promotion record comes first: after
+            // the reload, the digest check, the promotion record, the held records, and the
+            // record of the digests in force (`crate::cluster_status`).
+            crate::cluster_status::begin_holding(&state);
+            if let Err(e) = reload_files(&state).await {
+                crate::cluster_status::reload_failed(&state).await;
+                return Err(e);
+            }
+            crate::cluster_status::promote(&state, pair).await
         })
     }));
     let weak = Arc::downgrade(state);
@@ -88,7 +97,8 @@ pub(crate) fn install(state: &Arc<AppState>) {
         }));
 }
 
-fn who() -> AdminIdentity {
+/// The identity the takeover's records carry (operator [`TAKEOVER_OPERATOR`]).
+pub(crate) fn who() -> AdminIdentity {
     AdminIdentity {
         name: TAKEOVER_OPERATOR.to_owned(),
         role: AdminRole::Admin,
