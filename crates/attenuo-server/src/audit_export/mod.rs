@@ -738,6 +738,11 @@ impl Worker {
         };
         let scope = gate.scope().ok_or(None)?;
         let term = crate::cluster::term_of(Some(scope));
+        // Registering again at each new term does not keep delivery right: every batch reads
+        // its cursor from the database (`step`), and no cursor row is ever deleted. It
+        // refreshes what this sink keeps in memory from its row, the drop count last reported
+        // and the possible duplicates note, so drops another leader reported in between are
+        // not counted again here. A sink that skipped it would only miscount those.
         if self.gated.registered != term {
             crate::cluster::Scope::run(Some(scope), || self.register())?;
             self.gated.registered = term;

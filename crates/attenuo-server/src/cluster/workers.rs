@@ -159,6 +159,29 @@ mod tests {
                 assert!(code.contains(".still("), "{file}: sends with no term check");
             }
         }
+        // The wiring: on a node with a lease the DPoP heartbeat gets the gate. The only
+        // heartbeat started without one is the SQLite restart fence's (one node, one term).
+        let state = include_str!("../state.rs");
+        let leader = state
+            .split("\nfn leader_liveness(")
+            .nth(1)
+            .and_then(|r| r.split("\n}\n").next())
+            .expect("state.rs: no leader_liveness");
+        let spawn = leader
+            .split("LivenessHeartbeat::spawn(")
+            .nth(1)
+            .and_then(|r| r.split(".context(").next())
+            .expect("leader_liveness starts no heartbeat");
+        assert!(
+            spawn.contains("Some(gate"),
+            "the leader's DPoP heartbeat is not gated: {spawn}"
+        );
+        let ungated: Vec<&str> = state
+            .split("\nfn ")
+            .filter(|f| f.contains("LivenessHeartbeat::spawn(") && !f.contains("Some(gate"))
+            .map(|f| f.split('(').next().unwrap_or(f))
+            .collect();
+        assert_eq!(ungated, ["restart_fence"], "ungated DPoP heartbeats");
         let scope = include_str!("scope.rs");
         let variants = scope
             .split("pub enum Scope {")
