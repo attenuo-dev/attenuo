@@ -1334,6 +1334,29 @@ async fn two_paused(db: &Db) -> (Node, Node) {
     (a, b)
 }
 
+/// The node serves only the (term, epoch) its stores admit: when the stores' admission is
+/// gone (as after a failed takeover or a step down), the gate lets nothing in, though the
+/// node still holds the lease and its reload is marked done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_serves_only_what_its_stores_admit() {
+    let Some(db) = Db::new("a_node_serves_only_what_its_stores_admit").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let (status, _) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK);
+    a.fence().withdraw();
+    assert_eq!(a.serving(), None);
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+        "{v}"
+    );
+}
+
 /// A request admitted in one term never acts in another (the round-two finding: a call
 /// whose body came after the node lost the lead and took it back was forwarded on the
 /// policy of before). Its body comes once the node leads again in term 3, before the
@@ -1649,6 +1672,7 @@ fn kid_of(db: &Db, file: &str) -> String {
 async fn a_standby_takes_over_after_a_key_rotation() {
     for (every, keep_previous, rotations) in [
         (1, true, 2),
+        (1, true, 3),
         (1, true, 1),
         (1, false, 1),
         (2, true, 1),
@@ -1672,20 +1696,26 @@ async fn a_standby_takes_over_after_a_key_rotation() {
         assert_eq!(b.tick().await, Role::Standby);
         assert_eq!(a.ready().await, Some(1));
         a.mint_root().await;
-        let chain: &[(&str, &[&str])] = if rotations == 2 {
+        // Rotations 3: the file names a key the leader never reloaded (k3), and lists the one
+        // it signed with last (k2), which the standby never signed with: the standby must
+        // learn k2 from the file at its reload.
+        let chain: &[(&str, &[&str])] = if rotations >= 2 {
             &[("k2.pem", &["k1.pem"]), ("k3.pem", &["k2.pem", "k1.pem"])]
         } else if keep_previous {
             &[("k2.pem", &["k1.pem"])]
         } else {
             &[("k2.pem", &[])]
         };
-        for (signing, previous) in chain {
+        for (step, (signing, previous)) in chain.iter().enumerate() {
             db.write_config(&Files {
                 signing,
                 previous,
                 ..Files::default()
             });
             checkpoint_every(&db, every);
+            if rotations == 3 && step + 1 == chain.len() {
+                break;
+            }
             let (status, v) = a
                 .send(
                     "POST",
@@ -1740,7 +1770,7 @@ async fn a_standby_takes_over_after_a_key_rotation() {
         }
         let (status, v) = b.get("/admin/audit/verify").await;
         assert_eq!(status, StatusCode::OK, "{v}");
-        if keep_previous || rotations == 2 {
+        if keep_previous || rotations >= 2 {
             assert_eq!(v["ok"], json!(true), "{label}: {v}");
         }
     }

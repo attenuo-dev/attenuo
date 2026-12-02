@@ -194,3 +194,36 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     tracing::info!("takeover reload: every file set is the one on disk");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// No reload of the takeover waives `config_file_mismatch`: a file that is another
+    /// server's fails the takeover, whichever step reads it first (the keys step does today,
+    /// and the agents step checks the same sections). The cluster test
+    /// `a_config_file_of_another_server_fails_the_takeover` shows the refusal; this pins that
+    /// no later step waives it either.
+    #[test]
+    fn no_takeover_reload_waives_the_mismatch_check() {
+        let src = include_str!("takeover.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        assert!(
+            !code.contains("allow_mismatch"),
+            "a takeover reload waives the check"
+        );
+        // Every body the takeover sends is one of these.
+        let bodies: Vec<&str> = code
+            .match_indices("body(br#\"")
+            .map(|(at, _)| {
+                let rest = &code[at + 9..];
+                &rest[..rest.find("\"#)").expect("a body ends")]
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                r#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
+                r#"{"allow_empty": true}"#,
+            ]
+        );
+    }
+}

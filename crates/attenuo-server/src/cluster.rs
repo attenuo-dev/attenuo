@@ -1404,10 +1404,14 @@ mod tests {
         tokio::time::advance(period / 2).await;
         let at = tokio::time::Instant::now();
         l.set_serving(Some(1));
-        tokio::time::timeout(Duration::from_secs(1), timer.next(&l))
+        let scope = tokio::time::timeout(Duration::from_secs(1), timer.next(&l))
             .await
             .expect("the job runs at the takeover");
         assert_eq!(tokio::time::Instant::now(), at, "it waited for a tick");
+        // The run acts in the term it was started in, and no other (not as the server's own
+        // threads, which act in whatever term is served).
+        let term = l.state().term;
+        assert_eq!(scope, Some(Scope::Term { term, epoch: 1 }));
         // While serving, it runs once a period.
         let before = tokio::time::Instant::now();
         timer.next(&l).await;
