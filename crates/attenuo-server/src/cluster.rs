@@ -668,6 +668,8 @@ impl Leadership {
             return;
         }
         let (term, epoch) = pair;
+        // A number of its own: defence in depth behind the rule that no takeover starts while
+        // a step down waits (`owed`), which today keeps two attempts of one pair apart.
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if !self.begin_takeover(pair, attempt) {
             // The epoch went meanwhile: nothing to take over.
@@ -2148,6 +2150,39 @@ mod tests {
         assert!(!change(3).await);
         *l.taking_over.lock().unwrap() = None;
         assert!(!change(2).await, "the attempt ended");
+    }
+
+    /// Every takeover attempt runs under a number of its own, never reused (round five of
+    /// the PR 7b-1 review, mutant S8). Two attempts of one (term, epoch) cannot both start
+    /// today (no takeover starts while a step down waits), so the number is a second line
+    /// behind that rule; this pins that it differs between attempts.
+    #[tokio::test]
+    async fn each_takeover_attempt_has_a_number_of_its_own() {
+        let l = Arc::new(Leadership::manual(None));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sh = seen.clone();
+        l.install_takeover(Box::new(move |_| {
+            let seen = sh.clone();
+            Box::pin(async move {
+                if let Some(Scope::Takeover { attempt, .. }) = Scope::current() {
+                    seen.lock().unwrap().push(attempt);
+                }
+                Ok(())
+            })
+        }));
+        for _ in 0..3 {
+            l.set_serving(Some(1));
+            l.ensure_ready().await;
+            l.set_serving(None);
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            3,
+            "an attempt number was used again: {seen:?}"
+        );
     }
 
     /// A step down sent for a term the node already left (it lost that term during the
