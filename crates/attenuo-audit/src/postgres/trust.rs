@@ -869,11 +869,13 @@ pub(super) fn rows_for_verify(
 /// are for a warning only).
 const OTHER_KIDS_MAX: i64 = 64;
 
-fn too_many_named(kid: &str, table: &str) -> AuditError {
+fn too_many_named(kid: &str, table: &str, max: usize) -> AuditError {
     AuditError::Storage(format!(
-        "more than {SCAN_MAX} {table} rows name the trusted kid `{kid}` above the newest one that \
-         verifies under it; the keys in force are not changed until the schema owner removes \
-         them (ADR-0037, repairs)"
+        "more than {max} {table} rows name the trusted kid `{kid}` above the newest one that \
+         verifies under it, and none of them verifies: the keys in force are not changed. Check \
+         first whether a node whose keys file is stale signs with that key (its rows are \
+         honest); only rows that are forged may be removed, by the schema owner (ADR-0037, \
+         repairs)"
     ))
 }
 
@@ -884,9 +886,12 @@ fn too_many_named(kid: &str, table: &str) -> AuditError {
 /// start, or to drop a key, while a row that verifies names it, and a key the file drops keeps
 /// the seq found here as its ceiling ([`AuditLog::plan_checkpoint_trust`]).
 ///
-/// The scan is bounded: for each trusted key it reads its rows newest first, up to
-/// [`SCAN_MAX`] checkpoints and [`ANCHOR_SCAN_MAX`] anchors past which none verified, and then
-/// fails (fail closed, as no cap the runtime role can fill may hide a key's real rows).
+/// The scan is bounded: for each trusted key it reads its rows newest first, and fails at the
+/// first row past [`SCAN_MAX`] checkpoints (or [`ANCHOR_SCAN_MAX`] anchors) that do not verify
+/// (fail closed, as no cap the runtime role can fill may hide a key's real rows): 256 rows that
+/// do not verify above a real one still find it. There is no index on `kid`: on a key with few
+/// rows, the checkpoint query walks the rows at or past `floor` (the retained ones), which the
+/// log's bound and its prunes bound, not this cap.
 ///
 /// # Errors
 ///
@@ -921,12 +926,16 @@ pub(super) fn named_kids(
                     break 'checkpoints;
                 }
                 read += 1;
+                if read > SCAN_MAX {
+                    return Err(too_many_named(
+                        &kid,
+                        "checkpoint",
+                        usize::try_from(SCAN_MAX).unwrap_or(usize::MAX),
+                    ));
+                }
             }
             if !full {
                 break;
-            }
-            if read >= SCAN_MAX {
-                return Err(too_many_named(&kid, "checkpoint"));
             }
         }
         let mut below = i64::MAX;
@@ -951,12 +960,12 @@ pub(super) fn named_kids(
                     break 'anchors;
                 }
                 read += 1;
+                if read > ANCHOR_SCAN_MAX {
+                    return Err(too_many_named(&kid, "anchor", ANCHOR_SCAN_MAX));
+                }
             }
             if !full {
                 break;
-            }
-            if read >= ANCHOR_SCAN_MAX {
-                return Err(too_many_named(&kid, "anchor"));
             }
         }
     }

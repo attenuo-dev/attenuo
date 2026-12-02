@@ -358,6 +358,9 @@ fn more_planted_anchors_than_a_read_passes_over_fail_the_reads() {
         a.newest_anchor().unwrap().map(|x| x.anchor.through_seq),
         Some(2)
     );
+    // And by the keys reload's count: 256 rows that do not verify are not more than 256.
+    let plan = a.plan_checkpoint_trust(&keys_of(&[&issuer])).unwrap();
+    assert!(plan.kids().any(|k| k == issuer.key_id()));
 }
 
 /// A planted anchor with a time that does not parse, or a time far ahead: the signer takes

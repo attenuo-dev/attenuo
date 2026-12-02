@@ -460,8 +460,12 @@ impl Leadership {
     /// check just before the node left its term is reloaded over by the next takeover.
     /// Every such change in the server goes through here: `change` gets the [`Changing`]
     /// proof that each write of a set in force takes ([`crate::in_force`]), and a test reads
-    /// the sources too. `change` reads no store and waits for nothing: what it puts in force
-    /// is made before (the lock is held by every change, and by the end of a takeover).
+    /// the sources too. `change` reads no store: what it puts in force is made before (the
+    /// lock is held by every change, and by the end of a takeover). On Postgres it waits for
+    /// nothing either. On SQLite the audit signer swap, which the log does in one step at its
+    /// commit ([`attenuo_audit::AuditLog::prepare_checkpoint_signer`]'s default), waits there
+    /// for a transaction that stores a checkpoint (a short one): SQLite has one node, so no
+    /// takeover waits behind it.
     ///
     /// # Errors
     ///
@@ -503,8 +507,8 @@ impl Leadership {
     /// [`Changing`] proof their writes take: only from the undo of that takeover
     /// ([`install_takeover_undo`](Self::install_takeover_undo)), after the stores' admission
     /// was withdrawn and the takeover's own work ended, so that no other change passes its
-    /// check meanwhile. `None`, and nothing runs, while a takeover runs (a test reads the
-    /// sources for its callers).
+    /// check meanwhile. `None`, and nothing runs, while a takeover runs or while the node
+    /// serves (a test reads the sources for its callers).
     pub(crate) fn put_back_memory<R>(
         &self,
         put_back: impl FnOnce(&Changing<'_>) -> R,
@@ -520,6 +524,10 @@ impl Leadership {
             .is_some()
         {
             tracing::error!("a put back was asked while a takeover runs: nothing is put back");
+            return None;
+        }
+        if self.is_serving() {
+            tracing::error!("a put back was asked while the node serves: nothing is put back");
             return None;
         }
         Some(put_back(&Changing::new()))
@@ -2027,7 +2035,10 @@ mod tests {
             [true, true],
             "the takeover's own work, and no put back meanwhile"
         );
-        assert!(l.put_back_memory(|_| ()).is_some(), "once it is over");
+        assert!(
+            l.put_back_memory(|_| ()).is_none(),
+            "nor while the node serves"
+        );
         let this = Some(Scope::Term { term, epoch });
         assert!(change(this).await);
         assert!(change(Some(Scope::Serving)).await);
@@ -2043,6 +2054,10 @@ mod tests {
         );
         // Lost and taken back at the same epoch: another term.
         l.set_serving(None);
+        assert!(
+            l.put_back_memory(|_| ()).is_some(),
+            "once it no longer serves"
+        );
         assert!(!change(this).await);
         assert!(
             !change(Some(Scope::Serving)).await,

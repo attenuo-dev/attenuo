@@ -2170,6 +2170,79 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
     assert_eq!(first(&v), Some(1), "the planted anchor hides records: {v}");
 }
 
+/// A keys reload on the leader that cannot read which keys signed the log's rows fails and
+/// changes nothing: no key, no signer, no trusted checkpoint key swapped, and no
+/// `admin.keys.reload` record (round five of the PR 7b-1 review, mutant S6). A takeover does
+/// not read those rows: it trusts the keys its file lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
+    let Some(db) = Db::new("a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing").await
+    else {
+        return;
+    };
+    checkpoint_every(&db, 1000);
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let (_, v) = a.get("/admin/audit?order=desc&limit=1").await;
+    let head = v["entries"][0]["seq"].as_u64().unwrap();
+    db.write_config(&Files {
+        signing: "k2.pem",
+        previous: &["k1.pem"],
+        ..Files::default()
+    });
+    checkpoint_every(&db, 1000);
+    let (keys, signer, trust) = (
+        a.state().keys.snapshot(),
+        a.state().audit.checkpoint_signer_kid(),
+        a.state().audit.checkpoint_trust(),
+    );
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .with_raw_tx(|tx| tx.batch(&format!("ALTER TABLE {from} RENAME TO {to}")))
+            .unwrap();
+    };
+    rename("checkpoints", "checkpoints_away");
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/keys/reload",
+            ADMIN,
+            &[],
+            &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+        )
+        .await;
+    rename("checkpoints_away", "checkpoints");
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("server_error")),
+        "{v}"
+    );
+    assert!(
+        Arc::ptr_eq(&a.state().keys.snapshot(), &keys),
+        "keys swapped"
+    );
+    assert_eq!(a.state().audit.checkpoint_signer_kid(), signer);
+    assert_eq!(a.state().audit.checkpoint_trust(), trust);
+    assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
+    // Readable again: the same reload goes through.
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/keys/reload",
+            ADMIN,
+            &[],
+            &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        a.state().audit.checkpoint_signer_kid(),
+        Some(kid_of(&db, "k2.pem"))
+    );
+}
+
 /// A file of the deployment replaced by a FIFO: a reload that reads it waits until the guard
 /// is dropped, which puts `content` in its place and lets a reader that waits read it.
 struct Fifo<'a> {
