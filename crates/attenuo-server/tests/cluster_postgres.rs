@@ -3904,9 +3904,17 @@ async fn a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build() {
             None,
         ),
     ];
-    let (a, b) = two_paused(&db).await;
+    // `a` holds a long lease, so a slow start of `b` and `c` (a loaded machine) does not let
+    // it lapse before both are standbys; `run_out` ends it for each case.
+    let a = db.node_with("a", Duration::from_secs(60), MARGIN).await;
+    let b = db.node("b").await;
     let c = db.node("c").await;
-    c.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    for n in [&a, &b, &c] {
+        n.state().leadership.pause_ticks(true);
+    }
+    assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(c.tick().await, Role::Standby);
     drop(a);
     // Each case on a standby of its own: `b`, then `c` (a node that took the lease back
