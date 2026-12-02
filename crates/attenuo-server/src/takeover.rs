@@ -114,13 +114,16 @@ pub(crate) fn install(state: &Arc<AppState>) {
 /// ahead of the clock before the node serves. Every proof the old leader accepted had its
 /// `iat` at or before a marker it had committed, so none of them is accepted here again,
 /// whatever the replay caches of the two nodes held. Without a marker kept (no liveness on
-/// this node), nothing.
+/// this node), nothing. Nothing either on a SQLite file (a test leadership there): the file's
+/// single-writer lock lets no other process write in, and the restart fence taken at start
+/// already covers the process before this one, while the marker in the file is this
+/// process's own, which would only fence this node against itself.
 ///
 /// # Errors
 ///
 /// The marker cannot be read or written: the takeover fails, and the node does not serve.
 async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
-    if state.dpop.liveness().is_none() {
+    if state.dpop.liveness().is_none() || state.store_fence().is_some() {
         return Ok(());
     }
     state
