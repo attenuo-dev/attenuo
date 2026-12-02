@@ -1840,6 +1840,79 @@ mod tests {
         assert!(b.failed(t + MAX_RELOAD_BACKOFF, "a").1, "a new wait");
     }
 
+    /// A takeover reload that runs past its time limit holds the node off (the lease's
+    /// thread gives the lease up), from its limit on, with no wait after failures running.
+    #[test]
+    fn a_reload_past_its_limit_holds_the_node_off() {
+        let t = tokio::time::Instant::now();
+        let mut b = Backoff::default();
+        assert!(!b.held_off(t));
+        b.reload_deadline = Some(t + Duration::from_secs(60));
+        assert!(!b.held_off(t + Duration::from_secs(59)));
+        assert!(b.held_off(t + Duration::from_secs(60)));
+        assert!(!b.holding(t + Duration::from_secs(60)), "no wait runs");
+        b.reload_deadline = None;
+        assert!(!b.held_off(t + Duration::from_secs(60)));
+    }
+
+    /// Only work of the term served changes what the node enforces from memory: a request
+    /// of another term is refused, at another epoch or at the same one; the takeover's own
+    /// work only while that takeover runs; work with no scope never.
+    #[tokio::test]
+    async fn only_work_of_the_term_served_changes_memory() {
+        let l = Arc::new(Leadership::manual(None));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (lh, sh) = (Arc::downgrade(&l), seen.clone());
+        l.install_takeover(Box::new(move |_| {
+            let (l, seen) = (lh.upgrade().unwrap(), sh.clone());
+            Box::pin(async move {
+                seen.lock().unwrap().push(l.change_memory(|| ()).is_ok());
+                Ok(())
+            })
+        }));
+        let change = |scope: Option<Scope>| {
+            let l = l.clone();
+            async move { scoped(scope, async move { l.change_memory(|| ()).is_ok() }).await }
+        };
+        l.set_serving(Some(1));
+        l.ensure_ready().await;
+        let (term, epoch) = l.serving().unwrap();
+        assert_eq!(*seen.lock().unwrap(), [true], "the takeover's own work");
+        let this = Some(Scope::Term { term, epoch });
+        assert!(change(this).await);
+        assert!(change(Some(Scope::Serving)).await);
+        assert!(!change(None).await);
+        // The takeover is over: its scope changes nothing more.
+        assert!(!change(Some(Scope::Takeover { term, epoch })).await);
+        // Lost and taken back at the same epoch: another term.
+        l.set_serving(None);
+        assert!(!change(this).await);
+        l.set_serving(Some(epoch));
+        l.ensure_ready().await;
+        assert_eq!(l.serving(), Some((term + 1, epoch)));
+        assert!(
+            !change(this).await,
+            "a request of the term before, same epoch"
+        );
+        assert!(
+            change(Some(Scope::Term {
+                term: term + 1,
+                epoch
+            }))
+            .await
+        );
+        // Another epoch.
+        l.set_serving(Some(epoch + 1));
+        l.ensure_ready().await;
+        assert!(
+            !change(Some(Scope::Term {
+                term: term + 1,
+                epoch
+            }))
+            .await
+        );
+    }
+
     /// A step down sent for a term the node already left (it lost that term during the
     /// reload and entered another) is ignored: the new term is not given up.
     #[tokio::test]
@@ -2101,6 +2174,19 @@ mod tests {
 
     /// The sources of the server, without tests, comments, and (with `squeeze`) blanks.
     fn sources(squeeze: bool) -> Vec<(String, String)> {
+        sources_of("src", "", squeeze)
+    }
+
+    /// The sources of the proxy crate, which the server mounts (its MCP sessions and the
+    /// answers it awaits), named `proxy/<path>`.
+    fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
+        sources_of("../attenuo-proxy/src", "proxy/", squeeze)
+    }
+
+    /// The non-test sources under `dir` (from this crate's manifest), named `prefix` and
+    /// their path under it, without the test modules and comment lines, and with no blanks
+    /// when `squeeze`.
+    fn sources_of(dir: &str, prefix: &str, squeeze: bool) -> Vec<(String, String)> {
         fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap() {
                 let path = e.unwrap().path();
@@ -2111,16 +2197,18 @@ mod tests {
                 }
             }
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
         let mut files = Vec::new();
         rs_files(&root, &mut files);
         let mut out = Vec::new();
         for file in &files {
-            let name = file
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let name = format!(
+                "{prefix}{}",
+                file.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
             if name.ends_with("_tests.rs") || name.ends_with("/tests.rs") {
                 continue;
             }
@@ -2214,9 +2302,14 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
+            ("proxy/label.rs", 2, "calls allowed and list requests whose answers may still arrive: they pass on the answer of a call decided in its own term, and decide nothing new"),
+            ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),
+            ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),
+            ("proxy/session.rs", 1, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term"),
+            ("proxy/testing.rs", 22, "the test upstream's own records (tests only)"),
         ];
         let mut calls = std::collections::BTreeMap::new();
-        for (name, code) in sources(true) {
+        for (name, code) in sources(true).into_iter().chain(proxy_sources(true)) {
             for m in MUTATORS {
                 let at: Vec<usize> = code.match_indices(m).map(|(i, _)| i).collect();
                 if at.is_empty() {
@@ -2231,14 +2324,25 @@ mod tests {
                     continue;
                 }
                 for i in at {
-                    // Inside the argument list of the nearest `change_memory(` before it.
+                    // Inside the argument list of the nearest `change_memory(` before it: the
+                    // parenthesis it opens closes after the call.
                     let open = code[..i]
                         .rfind("change_memory(")
-                        .unwrap_or_else(|| panic!("{name}: {m} with no change_memory before it"));
-                    let between = &code[open..i];
-                    let depth = i64::try_from(between.matches('(').count()).unwrap()
-                        - i64::try_from(between.matches(')').count()).unwrap();
-                    assert!(depth > 0, "{name}: {m} outside change_memory");
+                        .unwrap_or_else(|| panic!("{name}: {m} with no change_memory before it"))
+                        + "change_memory".len();
+                    let mut depth = 0i64;
+                    let close = code[open..]
+                        .char_indices()
+                        .find_map(|(k, c)| {
+                            depth += match c {
+                                '(' => 1,
+                                ')' => -1,
+                                _ => 0,
+                            };
+                            (depth == 0).then_some(open + k)
+                        })
+                        .unwrap_or_else(|| panic!("{name}: change_memory( never closes"));
+                    assert!(i < close, "{name}: {m} outside change_memory");
                 }
             }
         }
@@ -2282,7 +2386,7 @@ mod tests {
                 .any(|t| ty.contains(t))
         };
         let mut fields = std::collections::BTreeMap::new();
-        for (name, code) in sources(false) {
+        for (name, code) in sources(false).into_iter().chain(proxy_sources(false)) {
             let n = code.lines().filter(|l| field(l)).count();
             if n > 0 {
                 fields.insert(name, n);

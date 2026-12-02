@@ -1908,8 +1908,7 @@ async fn reload_records_after(node: &Node, head: u64) -> Vec<String> {
 /// `not_leader` too, and no record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
-    let Some(db) = Db::new("a_reload_admitted_in_one_term_changes_nothing_in_another").await
-    else {
+    let Some(db) = Db::new("a_reload_admitted_in_one_term_changes_nothing_in_another").await else {
         return;
     };
     write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
@@ -1951,8 +1950,15 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
             "{what}: {v}"
         );
     }
-    assert!(Arc::ptr_eq(&a.state().keys.snapshot(), &in_force), "keys swapped");
-    assert_eq!(a.state().audit.checkpoint_signer_kid(), signer, "signer swapped");
+    assert!(
+        Arc::ptr_eq(&a.state().keys.snapshot(), &in_force),
+        "keys swapped"
+    );
+    assert_eq!(
+        a.state().audit.checkpoint_signer_kid(),
+        signer,
+        "signer swapped"
+    );
     assert!(
         Arc::ptr_eq(&a.state().clients.snapshot(), &clients),
         "agents swapped"
@@ -1966,8 +1972,15 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     let policy_lock = Arc::clone(&a.state().policy_reload).lock_owned().await;
     let operators_lock = Arc::clone(&a.state().operators_reload).lock_owned().await;
     let policies = Held::start(&a, "POST", "/admin/policies/reload", ADMIN, &[], &json!({})).await;
-    let operators =
-        Held::start(&a, "POST", "/admin/operators/reload", ADMIN, &[], &json!({})).await;
+    let operators = Held::start(
+        &a,
+        "POST",
+        "/admin/operators/reload",
+        ADMIN,
+        &[],
+        &json!({}),
+    )
+    .await;
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 4 });
     db.run_out();
@@ -1982,6 +1995,10 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         },
         &["agent-a"],
     );
+    let (policy, operators_in_force) = (
+        a.state().pipeline.policy().snapshot(),
+        a.state().admin_credentials.snapshot(),
+    );
     drop(policy_lock);
     drop(operators_lock);
     for (what, held) in [("policies", policies), ("operators", operators)] {
@@ -1992,6 +2009,15 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
             "{what}: {v}"
         );
     }
+    // Nothing swapped (term 5's takeover reload has not run: no request asked for it).
+    assert!(
+        Arc::ptr_eq(&a.state().pipeline.policy().snapshot(), &policy),
+        "policies swapped"
+    );
+    assert!(
+        Arc::ptr_eq(&a.state().admin_credentials.snapshot(), &operators_in_force),
+        "operators swapped"
+    );
     assert_eq!(eventually_serving(&a).await, Some(5));
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
 }
@@ -2061,7 +2087,11 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
         previous: &["k1.pem"],
         ..Files::default()
     });
-    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let held = Fifo::new(
+        &db,
+        "policies.cedar",
+        b"permit(principal, action, resource);",
+    );
     let (keys, signer) = (
         b.state().keys.snapshot(),
         b.state().audit.checkpoint_signer_kid(),
@@ -2165,7 +2195,11 @@ async fn a_takeover_reload_longer_than_the_ttl_succeeds() {
         return;
     };
     let (a, b) = two_paused(&db).await;
-    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let held = Fifo::new(
+        &db,
+        "policies.cedar",
+        b"permit(principal, action, resource);",
+    );
     let stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
@@ -2192,12 +2226,15 @@ async fn a_takeover_reload_longer_than_the_ttl_succeeds() {
 /// TTL here), and the node steps down: the other node then takes over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
-    let Some(db) = Db::new("a_takeover_reload_that_never_ends_lets_another_node_lead").await
-    else {
+    let Some(db) = Db::new("a_takeover_reload_that_never_ends_lets_another_node_lead").await else {
         return;
     };
     let (a, b) = two_paused(&db).await;
-    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let held = Fifo::new(
+        &db,
+        "policies.cedar",
+        b"permit(principal, action, resource);",
+    );
     let stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
@@ -2223,8 +2260,7 @@ async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
 /// config file, held open), and the checkpoint is signed once it is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_signed_before_the_takeover_reloads_the_keys() {
-    let Some(db) = Db::new("nothing_is_signed_before_the_takeover_reloads_the_keys").await
-    else {
+    let Some(db) = Db::new("nothing_is_signed_before_the_takeover_reloads_the_keys").await else {
         return;
     };
     // `a` checkpoints at the default interval (it signs none of the few rows here); `b`
@@ -2277,7 +2313,69 @@ async fn a_node_with_a_lease_starts_the_maintenance_timer() {
     let Some(db) = Db::new("a_node_with_a_lease_starts_the_maintenance_timer").await else {
         return;
     };
+    // No retention and no prune: only the lease asks for the timer.
+    let text = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    std::fs::write(
+        db.path("attenuo.toml"),
+        format!(
+            "{text}\n[leases]\nsession_retention_seconds = 0\nretention_seconds = 0\n\
+             run_state_retention_seconds = 0\nuser_window_retention_seconds = 0\n"
+        ),
+    )
+    .unwrap();
     let (_a, b) = two_paused(&db).await;
-    assert!(b.state().audit.newest_anchor().is_err(), "a standby read it");
+    let state = b.state();
+    assert!(state.session_retention.is_none() && state.lease_retention.is_none());
+    assert!(state.run_state_retention.is_none() && state.user_window_retention.is_none());
+    assert_eq!(
+        state.retention.prune,
+        attenuo_server::config::PruneMode::Off
+    );
+    assert!(
+        b.state().audit.newest_anchor().is_err(),
+        "a standby read it"
+    );
     assert!(attenuo_server::maintenance_timer_wanted(b.state()));
+}
+
+/// A takeover reload that fails after the node's self-fence came (its renewals stopped: the
+/// database did not answer) still gives the lease up: the node still holds its epoch in the
+/// lease row (the round-three finding: the step down was judged too late and ignored, and the
+/// node took the lease again at its next tick, holding it while it did not serve).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
+    let Some(db) = Db::new("a_takeover_that_fails_past_the_self_fence_gives_the_lease_up").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let held = Fifo::new(
+        &db,
+        "policies.cedar",
+        b"permit(principal, action, resource);",
+    );
+    let _stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    // Past the self-fence (TTL less the margin after the tick), before the lease runs out.
+    b.state()
+        .leadership
+        .set_reload_timeout(TTL - MARGIN + (MARGIN / 2));
+    assert_eq!(b.ready().await, None);
+    assert_eq!(
+        b.fence().epoch(),
+        None,
+        "the reload ended before the self-fence"
+    );
+    // Given up (a release, not the lease running out), with no tick.
+    let released = || {
+        db.admin
+            .with_raw_tx(|tx| {
+                tx.value_i64("SELECT (lease_until = '-infinity')::int::bigint FROM cluster_lease")
+            })
+            .unwrap()
+            == 1
+    };
+    assert!(eventually(released).await, "the lease was not given up");
+    drop(held);
 }
