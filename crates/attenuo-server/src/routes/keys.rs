@@ -380,7 +380,20 @@ pub async fn reload_keys(
                     tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                     None
                 });
-            let trust = state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?;
+            // A takeover trusts what the file lists and nothing more, as a node that starts
+            // does: a key the file dropped is not trusted at all. Only the node that led when
+            // the key was dropped, and trusted it then, keeps it under a ceiling (from its own
+            // trust, checked against the rows it reads now). A ceiling read from the log at a
+            // takeover would count rows the key's holder inserted after another node dropped
+            // it.
+            let trust = if matches!(
+                crate::cluster::Scope::current(),
+                Some(crate::cluster::Scope::Takeover { .. })
+            ) {
+                state.audit.listed_checkpoint_trust(&new.checkpoint_keys)
+            } else {
+                state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
+            };
             // Only while the request's term is the one served (a takeover's reload: while it
             // runs), checked under the reload lock, right before the swaps.
             state.leadership.change_memory(|c| {

@@ -1555,6 +1555,14 @@ impl AuditLog for PostgresAudit {
         Ok(plan)
     }
 
+    fn listed_checkpoint_trust(&self, keys: &CheckpointKeys) -> crate::CheckpointTrust {
+        let mut plan = crate::CheckpointTrust::default();
+        for (kid, key) in keys.entries() {
+            plan.keys.insert(kid.to_owned(), key.to_vec());
+        }
+        plan
+    }
+
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
         // The handle's own signer stays trusted: it signs from here on.
         let own = self

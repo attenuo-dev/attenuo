@@ -1397,6 +1397,23 @@ impl TestTx<'_, '_> {
         )
     }
 
+    /// The one `text` value `sql` answers.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn value_text(&mut self, sql: &str) -> Result<String, AuditError> {
+        self.0.batch(&format!(
+            "SELECT set_config('attenuo.test_value', ({sql})::text, true)"
+        ))?;
+        get(
+            &self
+                .0
+                .query_one("SELECT current_setting('attenuo.test_value')", &[])?,
+            0,
+        )
+    }
+
     /// Take the subject lock of `subject` in the transaction, as an issue of a run's root
     /// and a revocation by user do.
     ///

@@ -143,8 +143,12 @@ pub trait AuditLog: AuditSink {
     /// - the handle's own checkpoint signer is added when the plan is put in force.
     ///
     /// So whoever holds a dropped key cannot keep it trusted by inserting new rows signed
-    /// with it. A handle opened later from the same keys does not know the dropped key at all,
-    /// and counts its old rows as unsigned too (stricter than a running handle).
+    /// with it, on this handle. The ceiling lives in this handle only: it is for a reload on
+    /// the node that leads and trusted the key until then. A handle opened later from the same
+    /// keys does not know the dropped key at all, and counts its old rows as unsigned too; a
+    /// node that takes over plans with
+    /// [`listed_checkpoint_trust`](Self::listed_checkpoint_trust), the same as a handle opened
+    /// then, since rows inserted after another node dropped the key would set its ceiling here.
     ///
     /// Where a checkpoint that does not verify counts as unsigned (Postgres,
     /// `with_trusted_keys`), a node that never learned a key another node signed with takes
@@ -162,6 +166,21 @@ pub trait AuditLog: AuditSink {
     ) -> Result<crate::CheckpointTrust, AuditError> {
         let _ = keys;
         Ok(crate::CheckpointTrust::default())
+    }
+
+    /// What a handle opened now from `keys` would trust, reading nothing: every key of `keys`,
+    /// for every seq, and no other (the handle's own checkpoint signer is added when it is put
+    /// in force with [`apply_checkpoint_trust`](Self::apply_checkpoint_trust)). A key trusted
+    /// now that `keys` leaves out is not trusted at all, whatever rows it signed: no ceiling
+    /// is derived from the log. For a node that takes over: a ceiling may come only from the
+    /// node's own trust of the key while it led ([`plan_checkpoint_trust`]), never from rows
+    /// read when another node may have dropped the key long before. The default plans
+    /// nothing, as [`plan_checkpoint_trust`] does.
+    ///
+    /// [`plan_checkpoint_trust`]: Self::plan_checkpoint_trust
+    fn listed_checkpoint_trust(&self, keys: &crate::CheckpointKeys) -> crate::CheckpointTrust {
+        let _ = keys;
+        crate::CheckpointTrust::default()
     }
 
     /// Put `plan` in force, reading nothing. A plan from

@@ -2034,6 +2034,142 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
 }
 
+/// A node that takes over trusts the checkpoint keys its file lists and no other, as a node
+/// that starts does (round five of the PR 7b-1 review, probe P2). The leader drops k1 with
+/// a keys reload; whoever holds k1 and a database credential then plants checkpoints and an
+/// anchor signed with it. The standby, which ran since before the drop and so trusted k1,
+/// takes over: it does not trust k1, lists neither planted checkpoint as signed, and the
+/// anchor hides no record. A ceiling read from the log at the takeover would trust them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
+    let Some(db) = Db::new("a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped").await
+    else {
+        return;
+    };
+    checkpoint_every(&db, 1000);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let (k1, k2) = (kid_of(&db, "k1.pem"), kid_of(&db, "k2.pem"));
+    db.write_config(&Files {
+        signing: "k2.pem",
+        previous: &[],
+        ..Files::default()
+    });
+    checkpoint_every(&db, 1000);
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/keys/reload",
+            ADMIN,
+            &[],
+            &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    a.mint_root().await;
+    assert!(
+        !a.state().audit.checkpoint_trust().kids().any(|k| k == k1),
+        "k1 signed nothing the log holds"
+    );
+    // Planted with k1: copies of the head row at h + 1 and h + 2, the head at h + 2,
+    // checkpoints at both, and an anchor through h + 1 whose prune record is h + 2.
+    let (_, v) = a.get("/admin/audit?order=desc&limit=1").await;
+    let h = v["entries"][0]["seq"].as_u64().unwrap();
+    let k1_signer = {
+        let pem = std::fs::read_to_string(db.path("k1.pem")).unwrap();
+        attenuo_token::Issuer::from_pem(
+            attenuo_token::IssuerConfig {
+                issuer: "https://attenuo.example".into(),
+                audience: "attenuo-test".into(),
+                max_depth: 4,
+                default_ttl: time::Duration::minutes(5),
+            },
+            &pem,
+        )
+        .unwrap()
+        .detached_signer()
+    };
+    let copy = |to: u64| {
+        format!(
+            "INSERT INTO audit (seq, prev_hash, entry_hash, record_id, at, decision, reason, \
+             originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+             arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+             SELECT {to}, p.entry_hash, audit_entry_hash({to}, p.entry_hash, a.record_json), \
+             a.record_id, a.at, a.decision, a.reason, a.originating_subject, a.agents, \
+             a.chain_depth, a.chain_digest, a.leases, a.server, a.tool, a.arguments_digest, \
+             a.session_id, a.policy_ids, a.record_json, a.kind, a.chain_id, a.epoch \
+             FROM audit a, audit p WHERE a.seq = {h} AND p.seq = {}",
+            to - 1
+        )
+    };
+    let now = time::OffsetDateTime::now_utc();
+    db.admin
+        .with_raw_tx(|tx| {
+            let hash = |tx: &mut attenuo_audit::postgres::TestTx<'_, '_>, seq: u64, prev: &str| {
+                tx.value_text(&format!(
+                    "SELECT audit_entry_hash({seq}, '{prev}', \
+                     (SELECT record_json FROM audit WHERE seq = {h}))"
+                ))
+            };
+            let head = tx.value_text(&format!("SELECT entry_hash FROM audit WHERE seq = {h}"))?;
+            let h1 = hash(tx, h + 1, &head)?;
+            let h2 = hash(tx, h + 2, &h1)?;
+            let checkpoint = |seq: u64, hash: &str| {
+                let cp = attenuo_audit::Checkpoint::sign(&k1_signer, seq, hash, now).unwrap();
+                format!(
+                    "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES \
+                     ({seq}, '{}', '{}', '{}', '{}')",
+                    cp.head_hash, cp.at, cp.kid, cp.signature
+                )
+            };
+            let anchor =
+                attenuo_audit::Anchor::sign(&k1_signer, h + 1, &h1, h + 2, &h2, None, None, now)
+                    .unwrap();
+            tx.batch(&format!(
+                "{}; {}; UPDATE audit_head SET seq = {}, entry_hash = '{h2}' WHERE id = 1; {}; \
+                 INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, \
+                 prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, \
+                 state, shipped_at) VALUES ({}, '{h1}', {}, '{h2}', NULL, NULL, '{}', '{}', \
+                 '{}', 'deleting', NULL); {}",
+                copy(h + 1),
+                copy(h + 2),
+                h + 2,
+                checkpoint(h + 1, &h1),
+                h + 1,
+                h + 2,
+                anchor.at,
+                anchor.kid,
+                anchor.signature,
+                checkpoint(h + 2, &h2),
+            ))
+        })
+        .unwrap();
+    let by_k1 = |cps: &[(u64, String)]| cps.iter().any(|(_, k)| *k == k1);
+    let first = |v: &Value| v["entries"][0]["seq"].as_u64();
+    assert!(!by_k1(&checkpoint_kids(&a).await), "the leader");
+    let (_, v) = a.get("/admin/audit?order=asc&limit=1").await;
+    assert_eq!(first(&v), Some(1), "the leader: {v}");
+    // Failover to the standby, which trusted k1 until its takeover.
+    assert!(b.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    let _stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(eventually_serving(&b).await, Some(2));
+    let trust = b.state().audit.checkpoint_trust();
+    assert_eq!(trust.kids().collect::<Vec<_>>(), [k2.as_str()]);
+    assert_eq!(trust.ceiling(&k1), None);
+    assert!(
+        !by_k1(&checkpoint_kids(&b).await),
+        "the new leader lists a checkpoint the dropped key signed after the drop"
+    );
+    let (_, v) = b.get("/admin/audit?order=asc&limit=1").await;
+    assert_eq!(first(&v), Some(1), "the planted anchor hides records: {v}");
+}
+
 /// A file of the deployment replaced by a FIFO: a reload that reads it waits until the guard
 /// is dropped, which puts `content` in its place and lets a reader that waits read it.
 struct Fifo<'a> {

@@ -1177,3 +1177,109 @@ fn an_anchor_a_dropped_key_signs_later_moves_no_read() {
         .unwrap();
     assert_eq!(a.first_retained_seq().unwrap(), 9);
 }
+
+/// A node that takes over trusts the keys its file lists and no other, as a node that starts
+/// does (round five of the PR 7b-1 review, probe P1). The leader drops a key and keeps it
+/// under a ceiling; whoever holds that key and the runtime credential then plants a
+/// checkpoint and an anchor signed with it. A standby that ran since before the drop, and so
+/// still trusted the key, takes over: it does not trust the key at all, takes neither row as
+/// signed, and the anchor moves no read. A ceiling read from the log at the takeover would
+/// have counted both rows.
+#[test]
+fn a_node_that_takes_over_does_not_trust_a_key_another_node_dropped() {
+    let Some(schema) =
+        with_roles("a_node_that_takes_over_does_not_trust_a_key_another_node_dropped")
+    else {
+        return;
+    };
+    let (dropped, current) = (issuer(), issuer());
+    let leader = pruned_through_2(&schema, &dropped);
+    // The standby: running since before the drop, with the same keys.
+    let standby = signed(&schema, &dropped, 100);
+    let newest = |log: &PostgresAudit| log.last_checkpoint().unwrap().map(|c| c.seq);
+    let before = newest(&leader);
+    // The leader's keys reload drops the key: it keeps it under a ceiling.
+    leader
+        .set_checkpoint_signer(current.detached_signer())
+        .unwrap();
+    leader.trust_checkpoint_keys(&keys(&current)).unwrap();
+    assert_eq!(
+        leader.checkpoint_trust().ceiling(&dropped.key_id()),
+        Some(7)
+    );
+    // Planted after the drop, signed with the dropped key: checkpoints at 8 and 9, and an
+    // anchor through 8 with its prune record at 9.
+    let seven = leader.range(7, 1).unwrap().remove(0);
+    let h8 = attenuo_audit::compute_entry_hash(8, &seven.entry_hash, &seven.record);
+    let h9 = attenuo_audit::compute_entry_hash(9, &h8, &seven.record);
+    let anchor = Anchor::sign(
+        &dropped.detached_signer(),
+        8,
+        &h8,
+        9,
+        &h9,
+        Some(2),
+        None,
+        now(),
+    )
+    .unwrap();
+    let checkpoint = |seq: u64, hash: &str| {
+        let cp =
+            attenuo_audit::Checkpoint::sign(&dropped.detached_signer(), seq, hash, now()).unwrap();
+        format!(
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ({seq}, '{}', \
+             '{}', '{}', '{}')",
+            cp.head_hash, cp.at, cp.kid, cp.signature
+        )
+    };
+    as_role(
+        &schema,
+        "attenuo_runtime",
+        &format!(
+            "{}; {}; {}; {}; {ANCHOR_COLUMNS} VALUES (8, '{h8}', 9, '{h9}', 2, NULL, '{}', \
+             '{}', '{}', 'deleting', NULL); {}",
+            copy_row(7, 8),
+            copy_row(7, 9),
+            head_to(9),
+            checkpoint(8, &h8),
+            anchor.at,
+            anchor.kid,
+            anchor.signature,
+            checkpoint(9, &h9),
+        ),
+    )
+    .unwrap();
+    // The leader: neither row counts.
+    assert_eq!(newest(&leader), before);
+    assert_eq!(leader.first_retained_seq().unwrap(), 3);
+    // Failover: the standby's takeover signs with the file's key and trusts what it lists.
+    standby
+        .prepare_checkpoint_signer(current.detached_signer())
+        .unwrap()
+        .commit()
+        .unwrap();
+    standby.apply_checkpoint_trust(standby.listed_checkpoint_trust(&keys(&current)));
+    let trust = standby.checkpoint_trust();
+    assert_eq!(trust.kids().collect::<Vec<_>>(), [current.key_id()]);
+    assert_eq!(trust.ceiling(&dropped.key_id()), None);
+    assert_eq!(
+        newest(&standby),
+        None,
+        "the planted checkpoint is not signed"
+    );
+    assert_ne!(
+        standby
+            .newest_anchor()
+            .unwrap()
+            .map(|x| x.anchor.through_seq),
+        Some(8),
+        "the planted anchor verifies"
+    );
+    assert_ne!(standby.first_retained_seq().unwrap(), 9);
+    // A ceiling read from the log at the takeover (what this test guards against) would have
+    // trusted both rows.
+    let derived = signed(&schema, &dropped, 100)
+        .plan_checkpoint_trust(&keys(&current))
+        .unwrap();
+    assert_eq!(derived.ceiling(&dropped.key_id()), Some(9));
+}
