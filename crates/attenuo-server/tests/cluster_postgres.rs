@@ -2172,8 +2172,10 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
 
 /// A keys reload on the leader that cannot read which keys signed the log's rows fails and
 /// changes nothing: no key, no signer, no trusted checkpoint key swapped, and no
-/// `admin.keys.reload` record (round five of the PR 7b-1 review, mutant S6). A takeover does
-/// not read those rows: it trusts the keys its file lists.
+/// `admin.keys.reload` record (round five of the PR 7b-1 review). The route reads them twice,
+/// for the drop check and for the trust plan; this fails at the first, and the audit tests
+/// show the plan fails the same way. A takeover does not read those rows: it trusts the keys
+/// its file lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
     let Some(db) = Db::new("a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing").await
