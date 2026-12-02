@@ -407,6 +407,49 @@ fn a_stored_ceiling_counts_only_when_a_listed_key_signed_it() {
     assert!(rows.iter().any(|r| r.kid == kid && r.ceiling == 3));
 }
 
+/// The leader's own plan for a keys reload that drops a key takes the lower of the ceiling it
+/// finds in the log and a stored ceiling of that key that verifies: a ceiling only goes down.
+#[test]
+fn a_leader_drops_a_key_at_the_lower_of_its_own_and_a_stored_ceiling() {
+    let Some(config) = base("a_leader_drops_a_key_at_the_lower_of_its_own_and_a_stored_ceiling")
+    else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let dropped = issuer();
+    let next = issuer();
+    let log = signed(&schema, &dropped, 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let d = dropped.detached_signer();
+    let kid = d.kid();
+    // With nothing stored, the ceiling is the highest seq the key signed.
+    let own = log
+        .plan_checkpoint_trust(&keys(&next))
+        .unwrap()
+        .ceiling(&kid)
+        .expect("a ceiling of the dropped key");
+    assert!(own >= 2, "{own}");
+    // A lower ceiling stored (by an earlier leader, signed by a key the new file lists).
+    let store = ClusterStore::open(&schema.config, &schema.fence, "a").unwrap();
+    store
+        .record_key_ceiling(&kid, &d.public_key(), 1, &next.detached_signer())
+        .unwrap();
+    let plan = log.plan_checkpoint_trust(&keys(&next)).unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(1));
+    // A stored ceiling above its own changes nothing.
+    let other = issuer();
+    store
+        .record_key_ceiling(&kid, &d.public_key(), own, &other.detached_signer())
+        .unwrap();
+    let plan = log
+        .plan_checkpoint_trust(&keys_of(&[&next, &other]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(1));
+}
+
 /// A stored ceiling row's own checks, without a database: the kid must be the digest of the
 /// key, the key not weak, and the signer another key the file lists.
 #[test]
