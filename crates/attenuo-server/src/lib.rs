@@ -1018,6 +1018,33 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
     total
 }
 
+/// Whether [`run`] starts the lease maintenance timer: a retention or a prune is set, a
+/// prune is deleting, or the node has a lease.
+///
+/// A prune's deletes resume after a restart even if `prune` was turned off since. A node with
+/// a lease cannot read that on a standby (its stores are fenced), and may take over a prune
+/// another node left deleting: it always starts the timer, which is quiet until the node
+/// leads and runs at once at each takeover (running the takeover reload with no request
+/// needed).
+#[doc(hidden)]
+pub fn maintenance_timer_wanted(state: &AppState) -> bool {
+    let prune_deleting = || {
+        state
+            .audit
+            .newest_anchor()
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.state == attenuo_audit::AnchorState::Deleting)
+    };
+    state.session_retention.is_some()
+        || state.lease_retention.is_some()
+        || state.run_state_retention.is_some()
+        || state.user_window_retention.is_some()
+        || state.retention.prune != config::PruneMode::Off
+        || state.leadership.has_lease()
+        || prune_deleting()
+}
+
 /// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
 /// [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
 /// [`prune_user_windows`], then [`prune_audit_log`] (each
@@ -1203,20 +1230,7 @@ pub async fn run(
             }),
         ));
     }
-    // A prune's deletes resume after a restart even if `prune` was turned off since.
-    let prune_deleting = state
-        .audit
-        .newest_anchor()
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.state == attenuo_audit::AnchorState::Deleting);
-    if state.session_retention.is_some()
-        || state.lease_retention.is_some()
-        || state.run_state_retention.is_some()
-        || state.user_window_retention.is_some()
-        || state.retention.prune != config::PruneMode::Off
-        || prune_deleting
-    {
+    if maintenance_timer_wanted(&state) {
         let ticks = maintenance_ticks(state.clone(), stopped());
         tasks.push((
             "lease maintenance",

@@ -1023,4 +1023,40 @@ mod tests {
         f.deposed(5);
         assert_eq!(f.acting(), Err(None));
     }
+
+    /// Admission moves forward only from a takeover begun for the same (epoch, term): with
+    /// none begun, or after a withdrawal, neither the stores' own threads nor the term are
+    /// admitted; and it never moves back.
+    #[test]
+    fn admission_needs_a_takeover_begun() {
+        let f = Fence::new();
+        f.require_admission();
+        f.set(3, Instant::now() + Duration::from_secs(60));
+        // None begun.
+        assert!(!f.open_background(3, 1));
+        assert!(!f.admit(3, 1));
+        assert!(!f.background_allowed());
+        assert_eq!(f.admitted(), None);
+        // Begun, then withdrawn (a failed takeover): refused again.
+        assert!(f.begin_takeover(3, 1));
+        f.withdraw();
+        assert!(!f.open_background(3, 1));
+        assert!(!f.admit(3, 1));
+        assert!(!f.background_allowed());
+        assert_eq!(f.admitted(), None);
+        // Begun: forward only, for its own pair only.
+        assert!(f.begin_takeover(3, 1));
+        assert!(!f.open_background(3, 2));
+        assert!(!f.background_allowed());
+        assert!(f.open_background(3, 1));
+        assert!(f.background_allowed());
+        assert!(!f.open_background(3, 1), "no step back or in place");
+        assert!(f.admit(3, 1));
+        assert_eq!(f.admitted(), Some((3, 1)));
+        assert!(!f.admit(3, 1));
+        f.withdraw();
+        assert_eq!(f.admitted(), None);
+        assert!(!f.background_allowed());
+        assert!(!f.admit(3, 1));
+    }
 }

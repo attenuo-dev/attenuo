@@ -204,10 +204,28 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        let _ = self.admin.execute_batch(&format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            self.config.schema
-        ));
+        drop_schema(&self.config);
+    }
+}
+
+/// Drop the schema of `config`, on a connection of its own outside any fence (a test may
+/// have deposed the fence its handles act on, and a fenced statement is then refused). A
+/// failure (a lock a node's connection still holds, a connection a test killed) is tried
+/// again for up to 30 s; a schema left over is named on stderr, never silently.
+fn drop_schema(config: &PostgresConfig) {
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", config.schema);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let result = PostgresLeaseStore::open(config, &Fence::new())
+            .and_then(|admin| admin.execute_batch(&sql));
+        match result {
+            Ok(()) => return,
+            Err(e) if Instant::now() >= deadline => {
+                eprintln!("could not drop the test schema {}: {e}", config.schema);
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
     }
 }
 
@@ -1971,4 +1989,290 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     }
     assert_eq!(eventually_serving(&a).await, Some(5));
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
+}
+
+/// A file of the deployment replaced by a FIFO: a reload that reads it waits until the guard
+/// is dropped, which puts `content` in its place and lets a reader that waits read it.
+struct Fifo<'a> {
+    db: &'a Db,
+    name: &'static str,
+    content: Vec<u8>,
+}
+
+impl<'a> Fifo<'a> {
+    fn new(db: &'a Db, name: &'static str, content: &[u8]) -> Self {
+        let path = db.path(name);
+        let _ = std::fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo");
+        Self {
+            db,
+            name,
+            content: content.to_vec(),
+        }
+    }
+}
+
+impl Drop for Fifo<'_> {
+    fn drop(&mut self) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.db.path(self.name);
+        // Opened without waiting (O_NONBLOCK): it fails when no reader waits on the FIFO.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0o4000)
+            .open(&path);
+        let tmp = self.db.path(&format!("{}.tmp", self.name));
+        std::fs::write(&tmp, &self.content).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        if let Ok(mut writer) = writer {
+            let _ = writer.write_all(&self.content);
+        }
+    }
+}
+
+fn takeover_count(node: &Node, ok: bool) -> u64 {
+    node.counters().takeover_reloads[usize::from(!ok)].load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A takeover reload whose caller goes away (a client that hung up after 300 ms) runs on to
+/// its end with no one waiting (the round-three finding: the reload was dropped with its
+/// caller, the keys it had swapped were put back, and nothing else happened: the node held
+/// the lease and did not serve, and its stores' own threads went on). Here it runs into its
+/// time limit (the policy file is held open): the node withdraws the stores' admission, puts
+/// the keys back, waits and steps down, and the other node takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_whose_caller_goes_away_still_ends() {
+    let Some(db) = Db::new("a_takeover_whose_caller_goes_away_still_ends").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    db.write_config(&Files {
+        signing: "k2.pem",
+        previous: &["k1.pem"],
+        ..Files::default()
+    });
+    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let (keys, signer) = (
+        b.state().keys.snapshot(),
+        b.state().audit.checkpoint_signer_kid(),
+    );
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state()
+        .leadership
+        .set_reload_timeout(Duration::from_millis(1_500));
+    // The lease is renewed while the reload runs.
+    b.state().leadership.pause_ticks(false);
+    let gone = tokio::time::timeout(
+        Duration::from_millis(300),
+        b.state().leadership.ensure_ready(),
+    )
+    .await;
+    assert!(gone.is_err(), "the caller waited for the reload to end");
+    // The keys step ran: the file's key is in force while the reload waits.
+    assert_eq!(
+        b.state().audit.checkpoint_signer_kid(),
+        Some(kid_of(&db, "k2.pem"))
+    );
+    assert!(eventually(|| takeover_count(&b, false) == 1).await);
+    assert_eq!(
+        b.counters()
+            .takeover_timeouts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(b.fence().admitted(), None);
+    assert!(!b.fence().background_allowed());
+    assert!(
+        Arc::ptr_eq(&b.state().keys.snapshot(), &keys),
+        "the keys were not put back"
+    );
+    assert_eq!(b.state().audit.checkpoint_signer_kid(), signer);
+    assert_eq!(b.serving(), None);
+    // The lease was given up: the other node takes it at once.
+    drop(stalled);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 3 });
+    drop(held);
+}
+
+/// A node that leads while it waits after a failed takeover reload gives the lease up at its
+/// next tick, with no request or job to run anything (the round-three finding: a step down
+/// judged too late left the node holding the lease, not serving, until some request came).
+/// Here the failed reload's step down names a term the node already left (it stepped down
+/// and took the lease again during the reload), so only the lease's thread can give it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_held_off_gives_the_lease_up_with_no_caller() {
+    let Some(db) = Db::new("a_node_held_off_gives_the_lease_up_with_no_caller").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let held = Fifo::new(&db, "policies.cedar", b"this is not a policy");
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let term = b.state().leadership.state().term;
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move { l.ensure_ready().await });
+    // The keys step is done (the stores' own threads may act), the policies step waits.
+    assert!(eventually(|| b.fence().background_allowed()).await);
+    // Stepped down and back during the reload: a new term, at a new epoch.
+    let state = b.state.clone().unwrap();
+    tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|lease| lease.step_down().unwrap())
+    })
+    .await
+    .unwrap();
+    // Its own released lease: taken again at the same epoch.
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.state().leadership.state().term, term + 1);
+    // The reload of the term left fails.
+    drop(held);
+    caller.await.unwrap();
+    assert_eq!(takeover_count(&b, false), 1);
+    assert!(b.state().leadership.backing_off());
+    assert_eq!(
+        (b.state().leadership.state().term, b.fence().held_epoch()),
+        (term + 1, Some(2)),
+        "the step down of the term left was not ignored"
+    );
+    // One tick, and the lease is free.
+    assert!(matches!(b.tick().await, Role::Standby), "it kept the lease");
+    drop(stalled);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 3 });
+}
+
+/// A takeover reload that takes longer than the lease's TTL succeeds: the node renews its
+/// lease meanwhile, and no other node takes over (the round-three finding: the limit was half
+/// of the TTL less the margin, so a reload of more than about a second failed every time, and
+/// no node could ever lead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_reload_longer_than_the_ttl_succeeds() {
+    let Some(db) = Db::new("a_takeover_reload_longer_than_the_ttl_succeeds").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move {
+        l.ensure_ready().await;
+        l.serving_epoch()
+    });
+    drop(stalled);
+    let until = Instant::now() + TTL + TTL / 2;
+    while Instant::now() < until {
+        assert_eq!(a.tick().await, Role::Standby, "the other node took over");
+        tokio::time::sleep(RENEW_EVERY).await;
+    }
+    assert!(!caller.is_finished());
+    drop(held);
+    assert_eq!(caller.await.unwrap(), Some(2));
+    assert_eq!(takeover_count(&b, true), 1);
+    assert_eq!(takeover_count(&b, false), 0);
+}
+
+/// A takeover reload that never ends fails at its limit (a bound of its own, longer than the
+/// TTL here), and the node steps down: the other node then takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_reload_that_never_ends_lets_another_node_lead() {
+    let Some(db) = Db::new("a_takeover_reload_that_never_ends_lets_another_node_lead").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let held = Fifo::new(&db, "policies.cedar", b"permit(principal, action, resource);");
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.set_reload_timeout(TTL + TTL / 2);
+    b.state().leadership.pause_ticks(false);
+    drop(stalled);
+    let started = Instant::now();
+    assert_eq!(b.ready().await, None);
+    assert!(started.elapsed() >= TTL, "{:?}", started.elapsed());
+    assert_eq!(
+        b.counters()
+            .takeover_timeouts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 3 });
+    drop(held);
+}
+
+/// The stores' own threads do not act while the takeover reload has not put the file's keys
+/// in force: with a checkpoint owed, nothing is signed while the keys step waits (on the
+/// config file, held open), and the checkpoint is signed once it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_signed_before_the_takeover_reloads_the_keys() {
+    let Some(db) = Db::new("nothing_is_signed_before_the_takeover_reloads_the_keys").await
+    else {
+        return;
+    };
+    // `a` checkpoints at the default interval (it signs none of the few rows here); `b`
+    // after every row: rows are owed to it as soon as it may sign. The file changes after
+    // `a`'s takeover reload (which checks it is `a`'s own).
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.pause_ticks(true);
+    a.mint_root().await;
+    checkpoint_every(&db, 1);
+    let b = db.node("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    let checkpoints = || {
+        db.admin
+            .with_raw_tx(|tx| tx.value_i64("SELECT count(*) FROM checkpoints"))
+            .unwrap()
+    };
+    assert_eq!(checkpoints(), 0);
+    // The keys step reads the config file first (a key file must be a regular file).
+    let text = std::fs::read(db.path("attenuo.toml")).unwrap();
+    let held = Fifo::new(&db, "attenuo.toml", &text);
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let caller = tokio::spawn(async move {
+        l.ensure_ready().await;
+        l.serving_epoch()
+    });
+    // Longer than two looks of an idle signer (one a second).
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!caller.is_finished());
+    assert!(!b.fence().background_allowed());
+    assert_eq!(checkpoints(), 0, "signed before the keys were reloaded");
+    drop(held);
+    assert_eq!(caller.await.unwrap(), Some(2));
+    assert!(eventually(|| checkpoints() > 0).await, "never signed");
+    drop(stalled);
+}
+
+/// A node with a lease always starts the maintenance timer, even with no retention and no
+/// prune set: on a standby it cannot read whether a prune is deleting (the round-three
+/// finding: the deletes of a prune another node left never resumed after a takeover), and the
+/// timer runs the takeover reload with no request needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_a_lease_starts_the_maintenance_timer() {
+    let Some(db) = Db::new("a_node_with_a_lease_starts_the_maintenance_timer").await else {
+        return;
+    };
+    let (_a, b) = two_paused(&db).await;
+    assert!(b.state().audit.newest_anchor().is_err(), "a standby read it");
+    assert!(attenuo_server::maintenance_timer_wanted(b.state()));
 }

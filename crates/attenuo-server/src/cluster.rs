@@ -144,12 +144,21 @@ pub(crate) struct Backoff {
     until: Option<tokio::time::Instant>,
     /// The failure reasons logged in this wait: each is logged once per wait.
     logged: Vec<String>,
+    /// When the takeover reload running now reaches its time limit: past it the node is held
+    /// off too (the lease's thread steps down even if the reload's own task cannot).
+    reload_deadline: Option<tokio::time::Instant>,
 }
 
 impl Backoff {
     /// Whether the wait runs at `now`.
     pub(crate) fn holding(&self, now: tokio::time::Instant) -> bool {
         self.until.is_some_and(|u| now < u)
+    }
+
+    /// Whether the node must not lead at `now`: the wait runs, or a takeover reload runs past
+    /// its time limit.
+    pub(crate) fn held_off(&self, now: tokio::time::Instant) -> bool {
+        self.holding(now) || self.reload_deadline.is_some_and(|d| now >= d)
     }
 
     /// A reload failed for `reason` at `now`: the wait, and whether to log this reason
@@ -185,6 +194,8 @@ pub struct ClusterCounters {
     pub takeover_timeouts: AtomicU64,
     /// Takeovers not tried because the node waits after failed reloads.
     pub takeover_backoffs: AtomicU64,
+    /// Withdrawals of the stores' admission after a failed takeover reload (tests read it).
+    pub withdrawals: AtomicU64,
     /// Requests of leader-only routes the gate let in (tests read it).
     pub admitted: AtomicU64,
     /// Runs of the background jobs, by [`Job`] (tests read them).
@@ -566,6 +577,10 @@ impl Leadership {
             .reload_timeout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_deadline = Some(tokio::time::Instant::now() + limit);
         let outcome = match self.takeover.get() {
             Some(hook) => {
                 use futures_util::FutureExt as _;
@@ -667,6 +682,10 @@ impl Leadership {
             .taking_over
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_deadline = None;
     }
 
     /// The stores admit the takeover of `pair` (with a lease): false when the fence no
@@ -696,6 +715,7 @@ impl Leadership {
 
     /// The stores admit nothing at the epoch held (with a lease).
     fn withdraw(&self) {
+        self.counters.withdrawals.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "postgres")]
         if let Kind::Lease(node) = &self.kind {
             node.fence.withdraw();
@@ -1216,7 +1236,10 @@ pub(crate) mod lease {
                         let _ = reply.send(self.guarded_tick(&mut lease));
                     }
                     Ok(Command::StepDown(pair)) => {
-                        if stale_step_down(pair, self.role.borrow().term, self.fence.epoch()) {
+                        // The epoch held, past the self-fence too: a reload that failed after
+                        // it still gives the lease up (the step down names that epoch).
+                        let held = self.fence.held_epoch();
+                        if stale_step_down(pair, self.role.borrow().term, held) {
                             tracing::info!(
                                 term = pair.0,
                                 epoch = pair.1,
@@ -1298,15 +1321,15 @@ pub(crate) mod lease {
             if std::mem::take(&mut self.panic_next) {
                 panic!("a tick made to panic by a test");
             }
-            // While the node waits after failed takeover reloads it does not lead: it does not
-            // take the lease, and one it still holds (a step down judged too late, as after a
-            // reload cut off past its self-fence) it gives up at once, so a healthy standby
-            // takes over at its next tick instead of after this node's wait.
+            // While the node waits after failed takeover reloads, or its takeover reload runs
+            // past its time limit, it does not lead: it does not take the lease, and one it
+            // still holds it gives up at once, with no request or job needed, so a healthy
+            // standby takes over at its next tick instead of after this node's wait.
             let held_off = self
                 .backoff
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .holding(tokio::time::Instant::now());
+                .held_off(tokio::time::Instant::now());
             let out = if held_off {
                 match lease.observe() {
                     Ok(LeaderRole::Leader { epoch }) => {
@@ -1358,7 +1381,9 @@ pub(crate) mod lease {
     }
 
     /// Whether a step down of `pair` comes too late: the node is in another term now, or no
-    /// longer holds that epoch.
+    /// longer holds that epoch. `held` is the epoch the fence holds, acting or not: a node
+    /// past its self-fence still holds its epoch in the lease row until another node takes it,
+    /// so its step down is not too late.
     pub(super) fn stale_step_down(pair: (u64, u64), term: u64, held: Option<u64>) -> bool {
         pair.0 != term || held != Some(pair.1)
     }
@@ -1678,6 +1703,63 @@ mod tests {
         assert_eq!(l.serving(), Some((1, 1)));
     }
 
+    /// A caller that goes away while the takeover reload runs (a client that hung up) changes
+    /// nothing: the reload runs on in its own task, and every outcome happens with no one
+    /// waiting. A success serves the term; a failure is counted, withdraws the stores'
+    /// admission before it puts the sets back, and steps down.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_changes_nothing() {
+        for fails in [false, true] {
+            let l = Arc::new(Leadership::manual(None));
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let g = gate.clone();
+            let runs = counting_hook(&l, move |_| {
+                let g = g.clone();
+                Box::pin(async move {
+                    g.notified().await;
+                    if fails {
+                        Err("a broken file".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                })
+            });
+            // What the undo saw: (succeeded, withdrawals before it).
+            let undone = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (u, c) = (undone.clone(), l.counters());
+            l.install_takeover_undo(Box::new(move |ok| {
+                u.lock()
+                    .unwrap()
+                    .push((ok, c.withdrawals.load(Ordering::SeqCst)));
+            }));
+            l.set_serving(Some(1));
+            let term = l.state().term;
+            let gone = tokio::time::timeout(Duration::from_millis(50), l.ensure_ready()).await;
+            assert!(gone.is_err(), "the caller waited for the reload");
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            gate.notify_one();
+            // The reload's own task holds this until its end; no caller runs it again.
+            drop(
+                tokio::time::timeout(Duration::from_secs(10), l.reloading.lock())
+                    .await
+                    .expect("the reload ends"),
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            let c = l.counters();
+            if fails {
+                assert_eq!(c.takeover_reloads[1].load(Ordering::SeqCst), 1);
+                assert_eq!(*undone.lock().unwrap(), [(false, 1)]);
+                assert_eq!(l.state().role, Role::Standby);
+                assert!(l.backing_off());
+                assert!(!l.is_serving());
+            } else {
+                assert_eq!(c.takeover_reloads[0].load(Ordering::SeqCst), 1);
+                assert_eq!(*undone.lock().unwrap(), [(true, 0)]);
+                assert_eq!(l.serving(), Some((term, 1)));
+            }
+        }
+    }
+
     /// After a failed reload the node waits before it tries again, twice as long after each
     /// failure in a row, at most `MAX_RELOAD_BACKOFF`: a term it holds meanwhile is stepped
     /// down at once, with no reload, however many requests come. A success ends the wait.
@@ -1786,7 +1868,9 @@ mod tests {
         {
             assert!(lease::stale_step_down((1, 4), 2, Some(4)));
             assert!(lease::stale_step_down((2, 4), 2, Some(5)));
+            // `None`: the fence was cleared (stepped down, or found deposed).
             assert!(lease::stale_step_down((2, 4), 2, None));
+            // The epoch held, whether or not the self-fence came: not too late.
             assert!(!lease::stale_step_down((2, 4), 2, Some(4)));
         }
     }
@@ -2115,7 +2199,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 22, "the leadership's own state"),
+            ("cluster.rs", 23, "the leadership's own state"),
             ("dpop.rs", 8, "proof jtis seen (only refuses more) and the liveness beat"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
@@ -2227,7 +2311,7 @@ mod tests {
         use tower::ServiceExt;
         let l = Arc::new(Leadership::manual(Some(1)));
         let ran = Arc::new(AtomicU64::new(0));
-        let (lc, rc, lm) = (l.clone(), ran.clone(), l.clone());
+        let (lc, rc, lm, lt) = (l.clone(), ran.clone(), l.clone(), l.clone());
         let app = axum::Router::new()
             .route(
                 "/token",
@@ -2254,6 +2338,22 @@ mod tests {
                         l.set_serving(Some(next));
                         l.ensure_ready().await;
                         assert_eq!(l.serving_epoch(), Some(next));
+                        "ok"
+                    }
+                }),
+            )
+            .route(
+                "/admin/audit",
+                get(move || {
+                    let l = lt.clone();
+                    async move {
+                        // Lost and taken back at the same epoch, served (its reload done)
+                        // before the handler answers: another term, the same epoch.
+                        let (term, epoch) = l.serving().unwrap();
+                        l.set_serving(None);
+                        l.set_serving(Some(epoch));
+                        l.ensure_ready().await;
+                        assert_eq!(l.serving(), Some((term + 1, epoch)));
                         "ok"
                     }
                 }),
@@ -2294,6 +2394,10 @@ mod tests {
         assert_eq!(call("/token/renew").await.0, 200);
         // A request that ends at another epoch the node serves at: refused too.
         let (status, body) = call("/access/v1/evaluation").await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(call("/token/renew").await.0, 200);
+        // A request that ends in another term at the same epoch: refused too.
+        let (status, body) = call("/admin/audit").await;
         assert_eq!(status, 503, "{body}");
         assert_eq!(call("/token/renew").await.0, 200);
         // An any-node route of another router is leader-only here.

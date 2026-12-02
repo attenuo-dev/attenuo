@@ -111,10 +111,7 @@ impl Bare {
 
 impl Drop for Bare {
     fn drop(&mut self) {
-        let _ = self.admin.execute_batch(&format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            self.config.schema
-        ));
+        crate::drop_schema(&self.config);
     }
 }
 
