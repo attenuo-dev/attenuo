@@ -1983,6 +1983,46 @@ mod tests {
         sink.shutdown(Duration::from_secs(1));
     }
 
+    /// A gated sink (plan PR 7b-2b): it delivers only while the node serves, an item queued
+    /// in one term is never delivered in another, and at each new term what the rebuild says
+    /// is owed goes first.
+    #[test]
+    fn a_gated_sink_delivers_only_in_the_term_its_items_were_queued_in() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        rt.block_on(l.ensure_ready());
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        // What the log says is owed at a new term: here, checkpoint 100.
+        sink.on_new_term(|| vec![Shipped::Checkpoint(ShippedCheckpoint::new(&cp(100), None))]);
+        sink.gate(crate::cluster::Workers::of(&l));
+        let h = sink.handle();
+        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
+        h.push(&cp(1));
+        // The node loses the lead, the receiver comes back: nothing of term 1 goes out.
+        l.set_serving(None);
+        fake.fail.store(false, Ordering::SeqCst);
+        assert_eq!(h.status().queued, 1, "checkpoint 1 waits, undelivered");
+        // A new term: checkpoint 1 is dropped from memory, the rebuild ships 100 first.
+        l.set_serving(Some(1));
+        rt.block_on(l.ensure_ready());
+        wait_until(|| h.delivered() == 1);
+        h.push(&cp(2));
+        wait_until(|| h.delivered() == 2);
+        assert_eq!(*fake.got.lock().unwrap(), vec![100, 2]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
     fn anchor(through: u64) -> Anchor {
         Anchor {
             through_seq: through,

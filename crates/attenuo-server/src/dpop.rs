@@ -1506,6 +1506,40 @@ mod tests {
             .is_some());
     }
 
+    /// A node on Postgres (plan PR 7b-2b): it starts with no marker of its own and accepts no
+    /// proof; each takeover raises the fence to the marker the last leader left (never lowers
+    /// it) and writes its own marker, after which a proof past the fence is accepted.
+    #[test]
+    fn a_takeover_raises_the_fence_and_accepts_only_after_its_own_write() {
+        let marker = Marker::new(None);
+        let d = Dpop::new(DpopMode::Optional, 300, 100, None).with_future_skew(10);
+        let live = Arc::new(Liveness::unwritten(marker.write(), d.future_skew_seconds()));
+        let d = d.with_restart_fence(None, live.clone());
+        let key = DpopKey::generate().unwrap();
+        let url = d.expected_url(None, "/token");
+        let bind = |iat: i64, now: i64| {
+            d.bind_new(
+                Some(&key.proof("POST", &url, None, t(iat))),
+                "POST",
+                &url,
+                t(now),
+            )
+        };
+        // Not written yet: no proof (503 dpop_liveness_stale), and no marker on disk.
+        assert_eq!(bind(1_000_000, 1_000_000), Err(DpopFailure::LivenessStale));
+        assert_eq!((d.fence(), marker.stored()), (None, None));
+        // The takeover: the last leader's marker, then this node's write.
+        d.raise_fence(1_000_020);
+        live.extend(1_000_012).unwrap();
+        let before = DpopFailure::Invalid(DpopError::BeforeRestart.to_string());
+        assert_eq!(bind(1_000_020, 1_000_015), Err(before.clone()));
+        assert!(bind(1_000_021, 1_000_015).unwrap().is_some());
+        // A later takeover with an older marker (it cannot be, but) never lowers the fence.
+        d.raise_fence(1_000_000);
+        assert_eq!(d.fence(), Some(1_000_020));
+        assert_eq!(bind(1_000_019, 1_000_015), Err(before));
+    }
+
     /// No marker (a new database): nothing is fenced, even a proof made before the start.
     #[test]
     fn no_previous_marker_no_fence() {
