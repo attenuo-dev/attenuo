@@ -811,6 +811,18 @@ fn a_dropped_key_is_not_kept_alive_by_rows_its_holder_inserts() {
     node.trust_checkpoint_keys(&keys(&current)).unwrap();
     assert_eq!(node.checkpoint_trust().ceiling(&dropped.key_id()), Some(4));
     assert_eq!(newest(&node), Some(4));
+    // A plan that kept the key under its ceiling, applied after the key stopped being trusted
+    // at all (a put back in between): it does not bring the key back.
+    let plan = node.plan_checkpoint_trust(&keys(&current)).unwrap();
+    assert_eq!(plan.ceiling(&dropped.key_id()), Some(4));
+    node.apply_checkpoint_trust(restarted.checkpoint_trust());
+    node.apply_checkpoint_trust(plan);
+    assert_eq!(
+        node.checkpoint_trust().kids().collect::<Vec<_>>(),
+        [current.key_id()],
+        "a key no longer trusted came back with a plan made before"
+    );
+    assert_eq!(newest(&node), None);
 }
 
 /// A key the file dropped that signed nothing the log holds is no longer trusted at all, and

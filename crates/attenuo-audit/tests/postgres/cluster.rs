@@ -1417,3 +1417,63 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
     let r = admitted.run(|| log.append(record(200)).map(|_| ()));
     assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
 }
+
+/// A store write whose admission is withdrawn while its transaction waits for a lock (its
+/// term lost, a takeover attempt cut off) commits nothing: the admission is asked again just
+/// before the commit (round four of the PR 7b-1 review).
+#[test]
+fn a_write_whose_admission_goes_while_it_waits_commits_nothing() {
+    use attenuo_audit::FenceScope;
+    let Some(config) = base("a_write_whose_admission_goes_while_it_waits_commits_nothing") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let (s, gate, w) = (
+        schema.open(|_| {}),
+        schema.open(|_| {}),
+        schema.open(|_| {}),
+    );
+    let fence = &schema.fence;
+    std::thread::scope(|scope| {
+        // An insert of the same id, not committed (begun before admission is required): the
+        // register waits for it.
+        let insert = hold(
+            scope,
+            &gate,
+            "INSERT INTO leases (id, parent, expires_at) \
+             VALUES ('C', NULL, '2099-01-01T00:00:00Z')"
+                .into(),
+            false,
+        );
+        fence.require_admission();
+        assert!(fence.begin_takeover(1, 7, 1));
+        assert!(fence.open_background(1, 7, 1));
+        assert!(fence.admit(1, 7, 1));
+        let s = &s;
+        let register = scope.spawn(move || {
+            FenceScope::Term { term: 7, epoch: 1 }
+                .run(|| s.register(&LeaseId::new("C"), None, now() + time::Duration::hours(1)))
+        });
+        assert!(wait_blocked(&w, insert.pid, 1, || register.is_finished()));
+        fence.withdraw();
+        insert.finish();
+        let r = register.join().unwrap();
+        assert_eq!(fenced(&r), Some((true, Some(1))), "{r:?}");
+    });
+    // Nothing went in.
+    assert!(fence.begin_takeover(1, 8, 1));
+    FenceScope::Takeover {
+        term: 8,
+        epoch: 1,
+        attempt: 1,
+    }
+    .run(|| {
+        schema.admin.with_write_tx(|_, tx| {
+            tx.batch(
+                "DO $c$ BEGIN IF EXISTS (SELECT 1 FROM leases WHERE id = 'C') THEN \
+                 RAISE EXCEPTION 'committed'; END IF; END $c$",
+            )
+        })
+    })
+    .unwrap();
+}

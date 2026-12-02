@@ -2008,6 +2008,10 @@ mod tests {
             let (l, seen) = (lh.upgrade().unwrap(), sh.clone());
             Box::pin(async move {
                 seen.lock().unwrap().push(l.change_memory(|_| ()).is_ok());
+                // No put back while a takeover runs.
+                seen.lock()
+                    .unwrap()
+                    .push(l.put_back_memory(|_| ()).is_none());
                 Ok(())
             })
         }));
@@ -2018,7 +2022,12 @@ mod tests {
         l.set_serving(Some(1));
         l.ensure_ready().await;
         let (term, epoch) = l.serving().unwrap();
-        assert_eq!(*seen.lock().unwrap(), [true], "the takeover's own work");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [true, true],
+            "the takeover's own work, and no put back meanwhile"
+        );
+        assert!(l.put_back_memory(|_| ()).is_some(), "once it is over");
         let this = Some(Scope::Term { term, epoch });
         assert!(change(this).await);
         assert!(change(Some(Scope::Serving)).await);

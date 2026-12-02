@@ -287,6 +287,36 @@ fn planted_anchors_move_no_read() {
     holds(&schema, "(SELECT count(*) FROM audit_anchors) = 21");
 }
 
+/// More forged checkpoints naming a trusted key above its newest real one than a keys reload
+/// looks at: the reload's count of what that key signed fails, rather than read them all.
+#[test]
+fn more_forged_checkpoints_than_a_keys_reload_reads_fail_it() {
+    let Some(schema) = with_roles("more_forged_checkpoints_than_a_keys_reload_reads_fail_it")
+    else {
+        return;
+    };
+    let issuer = issuer();
+    let a = signed(&schema, &issuer, 2);
+    for i in 0..2 {
+        a.append(record(i)).unwrap();
+    }
+    a.settle_checkpoints().unwrap();
+    drop(a);
+    // A handle that signs no more boundaries in this test.
+    let b = signed(&schema, &issuer, 1_000_000);
+    for i in 2..302 {
+        b.append(record(i)).unwrap();
+    }
+    let plan = || b.plan_checkpoint_trust(&keys_of(&[&issuer]));
+    // Some 300 forged: past the cap.
+    as_role(&schema, "attenuo_runtime", &forged_checkpoints("> 3", 2)).unwrap();
+    let e = plan().unwrap_err();
+    assert!(
+        matches!(&e, AuditError::Storage(m) if m.contains("more than 256 checkpoint")),
+        "{e:?}"
+    );
+}
+
 /// More planted anchors above the trusted one than a read looks at: every read fails, none
 /// starts from the beginning of the log.
 #[test]
