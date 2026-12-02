@@ -12,7 +12,7 @@ use attenuo_audit::{
 };
 
 use crate::audit::{
-    as_role, copy_row, forged_row, head_to, issuer, keys, limits, log, now, prune_record,
+    as_role, copy_row, forged_row, head_to, issuer, keys, keys_of, limits, log, now, prune_record,
     refused_with, roles_ready, setup, signed, sql, switched_issuer,
 };
 use crate::common::record;
@@ -312,6 +312,10 @@ fn more_planted_anchors_than_a_read_passes_over_fail_the_reads() {
     let e = a.len().unwrap_err();
     assert!(too_many(&e), "{e:?}");
     let e = a.range(1, 10).unwrap_err();
+    assert!(too_many(&e), "{e:?}");
+    // A keys reload's count of what the trusted key signed stops there too: the reload
+    // fails, no unbounded scan.
+    let e = a.plan_checkpoint_trust(&keys_of(&[&issuer])).unwrap_err();
     assert!(too_many(&e), "{e:?}");
     // One fewer: the trusted anchor is found.
     let Some(schema) = with_roles("more_planted_anchors_than_a_read_passes_over_fail_the_reads")
@@ -1080,4 +1084,66 @@ fn only_the_prune_role_marks_an_anchor_shipped() {
         "P0001",
         "changes only its state and shipped_at, once",
     );
+}
+
+/// An anchor signed with a key the file dropped, above that key's ceiling, moves no read
+/// (round four of the PR 7b-1 review): the key signed the log's checkpoints and its anchor
+/// through 2 before the drop, so it stays trusted for those rows only. Whoever holds it and
+/// the runtime credential plants a well signed anchor through 8 with its own prune record:
+/// the reads still start after 2. Before the drop, the same anchor would have moved them.
+#[test]
+fn an_anchor_a_dropped_key_signs_later_moves_no_read() {
+    let Some(schema) = with_roles("an_anchor_a_dropped_key_signs_later_moves_no_read") else {
+        return;
+    };
+    let (dropped, current) = (issuer(), issuer());
+    let a = pruned_through_2(&schema, &dropped);
+    assert_eq!(a.checkpoint().unwrap().0, 7);
+    a.set_checkpoint_signer(current.detached_signer()).unwrap();
+    a.trust_checkpoint_keys(&keys(&current)).unwrap();
+    let ceiling = a.checkpoint_trust().ceiling(&dropped.key_id());
+    assert_eq!(ceiling, Some(7), "the prune record of the anchor through 2");
+    // The planted rows: copies of the prune record at 7 as the rows at 8 and 9, the head at
+    // 9, a checkpoint at 8, and an anchor through 8 whose prune record is 9, signed with the
+    // dropped key.
+    let seven = a.range(7, 1).unwrap().remove(0);
+    let h8 = attenuo_audit::compute_entry_hash(8, &seven.entry_hash, &seven.record);
+    let h9 = attenuo_audit::compute_entry_hash(9, &h8, &seven.record);
+    let anchor = Anchor::sign(
+        &dropped.detached_signer(),
+        8,
+        &h8,
+        9,
+        &h9,
+        Some(2),
+        None,
+        now(),
+    )
+    .unwrap();
+    as_role(
+        &schema,
+        "attenuo_runtime",
+        &format!(
+            "{}; {}; {}; {}; {ANCHOR_COLUMNS} VALUES (8, '{h8}', 9, '{h9}', 2, NULL, '{}', '{}', \
+             '{}', 'deleting', NULL)",
+            copy_row(7, 8),
+            copy_row(7, 9),
+            head_to(9),
+            forged_checkpoints("= 8", 4),
+            anchor.at,
+            anchor.kid,
+            anchor.signature,
+        ),
+    )
+    .unwrap();
+    assert_eq!(a.first_retained_seq().unwrap(), 3);
+    assert_eq!(seqs(&a).first(), Some(&3));
+    assert_eq!(
+        a.newest_anchor().unwrap().map(|x| x.anchor.through_seq),
+        Some(2)
+    );
+    // Listed again, the key vouches for every seq: the same anchor moves the reads.
+    a.trust_checkpoint_keys(&keys_of(&[&dropped, &current]))
+        .unwrap();
+    assert_eq!(a.first_retained_seq().unwrap(), 9);
 }

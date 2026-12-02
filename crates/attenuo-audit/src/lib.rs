@@ -52,11 +52,13 @@ pub use approval::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
     LeaseCnf, MAX_PENDING_APPROVALS_PER_RUN,
 };
-pub use audit_store::{AuditExportCursors, AuditLog, AuditRetention, AuditStore, StorageFlush};
+pub use audit_store::{
+    AuditExportCursors, AuditLog, AuditRetention, AuditStore, SignerSwap, StorageFlush,
+};
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
-    SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
+    CheckpointTrust, SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{

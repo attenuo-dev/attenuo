@@ -67,6 +67,7 @@ struct Db {
 
 impl Db {
     async fn new(test: &str) -> Option<Self> {
+        hang_watchdog();
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -165,13 +166,18 @@ impl Db {
 
     /// Start a node named `name` from the shared files, as they are now.
     async fn node(&self, name: &str) -> Node {
+        self.node_with(name, TTL, MARGIN).await
+    }
+
+    /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
+    async fn node_with(&self, name: &str, ttl: Duration, margin: Duration) -> Node {
         let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
         // Refused on Postgres until a new leader takes the DPoP fence at takeover (PR 7b-2).
         assert_eq!(cfg.token.dpop, attenuo_server::config::DpopMode::Off);
         let mut leader = LeaderConfig::new(name);
-        leader.ttl = TTL;
+        leader.ttl = ttl;
         leader.renew_every = RENEW_EVERY;
-        leader.margin = MARGIN;
+        leader.margin = margin;
         let pg = self.config.clone();
         let build = cfg.clone();
         let state = tokio::task::spawn_blocking(move || {
@@ -1937,10 +1943,11 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         },
         &["agent-a"],
     );
-    let (in_force, signer, clients) = (
+    let (in_force, signer, clients, trust) = (
         a.state().keys.snapshot(),
         a.state().audit.checkpoint_signer_kid(),
         a.state().clients.snapshot(),
+        a.state().audit.checkpoint_trust(),
     );
     for (what, held) in [("keys", keys), ("agents", agents)] {
         let (status, v) = held.finish().await;
@@ -1958,6 +1965,11 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         a.state().audit.checkpoint_signer_kid(),
         signer,
         "signer swapped"
+    );
+    assert_eq!(
+        a.state().audit.checkpoint_trust(),
+        trust,
+        "the trusted checkpoint keys changed"
     );
     assert!(
         Arc::ptr_eq(&a.state().clients.snapshot(), &clients),
@@ -2378,4 +2390,190 @@ async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
     };
     assert!(eventually(released).await, "the lease was not given up");
     drop(held);
+}
+
+/// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named
+/// signed a checkpoint during the reload (at `checkpoint_every` 1 the next record waits for
+/// it), and is not trusted after the put back (round four of the PR 7b-1 review, L5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_trusts_no_key_its_file_added() {
+    let Some(db) = Db::new("a_refused_takeover_trusts_no_key_its_file_added").await else {
+        return;
+    };
+    checkpoint_every(&db, 1);
+    let (a, b) = two_paused(&db).await;
+    let before = b.state().audit.checkpoint_trust();
+    let k2 = kid_of(&db, "k2.pem");
+    assert!(!before.kids().any(|k| k == k2));
+    // b's file: signs with k2, then agents that fail the takeover after the keys, policies
+    // and operators.
+    db.write_config(&Files {
+        signing: "k2.pem",
+        previous: &["k1.pem"],
+        ..Files::default()
+    });
+    checkpoint_every(&db, 1);
+    let text = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    std::fs::write(
+        db.path("attenuo.toml"),
+        format!(
+            "{text}\n[[agents]]\nid = \"attenuo\"\nsecret_sha256 = \"{}\"\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served after a refused reload");
+    assert_eq!(takeover_count(&b, false), 1);
+    let signed = db
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_i64(&format!(
+                "SELECT count(*) FROM checkpoints WHERE kid = '{k2}'"
+            ))
+        })
+        .unwrap();
+    assert!(signed > 0, "the refused reload's key signed nothing");
+    assert_eq!(
+        b.state().audit.checkpoint_trust(),
+        before,
+        "the trusted checkpoint keys were not put back as they were"
+    );
+}
+
+/// A failed takeover's step down waits behind a busy lease thread (a tick that waits for a
+/// slow database): the node is still in the same (term, epoch), and no second takeover of
+/// that pair starts until the step down is carried out (round four of the PR 7b-1 review,
+/// probe P1: a second one started, and a step of the first, cut off at its limit and
+/// waiting for a lock, then wrote its record and swapped the policies during it). The step
+/// cut off writes nothing once it gets the lock (its takeover attempt was withdrawn), and the
+/// next takeover is a new term that runs to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_takeover_starts_before_the_last_one_stepped_down() {
+    let Some(db) = Db::new("no_takeover_starts_before_the_last_one_stepped_down").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.pause_ticks(true);
+    let b = db
+        .node_with("b", Duration::from_secs(20), Duration::from_secs(2))
+        .await;
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    let _stalled_a = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    let term = b.state().leadership.state().term;
+    b.state()
+        .leadership
+        .set_reload_timeout(Duration::from_millis(1_500));
+    let held = Fifo::new(
+        &db,
+        "policies.cedar",
+        b"permit(principal, action, resource);",
+    );
+    // b's lease thread is busy from here on: the step down waits.
+    let stalled_b = b.stall();
+    let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
+    let first = tokio::spawn(async move { l.ensure_ready().await });
+    assert!(eventually(|| b.fence().background_allowed()).await);
+    // The database is slow: appends wait for the head.
+    let (unlock, wait) = std::sync::mpsc::channel::<()>();
+    let (locked, has) = std::sync::mpsc::channel::<()>();
+    let config = db.config.clone();
+    let locker = std::thread::spawn(move || {
+        let admin = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+        let _ = admin.with_raw_tx(|tx| {
+            tx.value_i64("SELECT 1 FROM (SELECT seq FROM audit_head WHERE id = 1 FOR UPDATE) h")?;
+            let _ = locked.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+            Ok(())
+        });
+    });
+    has.recv_timeout(Duration::from_secs(30)).unwrap();
+    // The policies step reads its file, then waits for the head on the blocking pool.
+    let policy = b.state().pipeline.policy().snapshot();
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("the first takeover ends at its limit")
+        .unwrap();
+    assert_eq!(
+        takeover_count(&b, false),
+        1,
+        "the first takeover did not fail"
+    );
+    assert_eq!(b.state().leadership.state().role, Role::Leader { epoch: 2 });
+    assert_eq!(b.state().leadership.state().term, term);
+    // Past the back-off, the step down still not carried out: no second takeover.
+    assert!(eventually(|| !b.state().leadership.backing_off()).await);
+    assert_eq!(b.ready().await, None);
+    assert_eq!(
+        (takeover_count(&b, true), takeover_count(&b, false)),
+        (0, 1),
+        "a second takeover of the same pair started"
+    );
+    assert!(!b.fence().background_allowed());
+    // The step cut off gets the lock: it writes no record and swaps nothing.
+    let _ = unlock.send(());
+    locker.join().unwrap();
+    assert!(
+        Arc::ptr_eq(&b.state().pipeline.policy().snapshot(), &policy),
+        "the step cut off swapped the policies"
+    );
+    // The step down is carried out; the next takeover is a new term.
+    drop(stalled_b);
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert!(eventually(|| !b.state().leadership.backing_off()).await);
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.state().leadership.state().term, term + 1);
+    assert_eq!(b.ready().await, Some(2));
+    // Every reload record after the failed takeover's is the new term's, the keys first: no
+    // record of the step cut off.
+    let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
+    let tools: Vec<String> = v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(|e| e["record"]["tool"].as_str().unwrap_or_default().to_owned())
+        .filter(|t| t.ends_with(".reload") || t.contains("takeover"))
+        .collect();
+    let keys_at: Vec<usize> = tools
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| *t == "admin.keys.reload")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(keys_at.len(), 3, "{tools:#?}");
+    // a's takeover, b's failed one (keys only: its policies step was cut off), b's good one.
+    assert_eq!(
+        &tools[keys_at[1]..keys_at[2]],
+        ["admin.keys.reload"],
+        "a record of the step cut off: {tools:#?}"
+    );
+}
+
+/// No run of this test binary hangs forever: the first test that starts a node (or a
+/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
+/// code under test included (a lock that never comes back cannot be timed out from inside
+/// the test). A run on a loaded machine takes about a minute.
+fn hang_watchdog() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("hang-watchdog".into())
+            .spawn(|| {
+                let (_never, wait) = std::sync::mpsc::channel::<()>();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
+                eprintln!(
+                    "{}: still running after 15 minutes: aborting",
+                    module_path!()
+                );
+                std::process::abort();
+            });
+    });
 }

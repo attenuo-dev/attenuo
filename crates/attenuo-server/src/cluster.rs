@@ -147,6 +147,10 @@ pub(crate) struct Backoff {
     /// When the takeover reload running now reaches its time limit: past it the node is held
     /// off too (the lease's thread steps down even if the reload's own task cannot).
     reload_deadline: Option<tokio::time::Instant>,
+    /// The (term, epoch) whose step down was sent to the lease's thread and not carried out
+    /// yet: no takeover is tried until it is (another attempt of that pair would run while
+    /// a step of the failed one may still be under way).
+    stepping_down: Option<(u64, u64)>,
 }
 
 impl Backoff {
@@ -226,6 +230,28 @@ impl ClusterCounters {
     }
 }
 
+/// Proof that the work on this thread may change what the node enforces from memory now:
+/// made only by [`Leadership::change_memory`], after its check and under its lock, and by
+/// [`Leadership::put_back_memory`]. Every write of a set in force takes one
+/// ([`crate::in_force`]), so the compiler holds each such write to the check.
+pub(crate) struct Changing<'a> {
+    _held: std::marker::PhantomData<&'a ()>,
+}
+
+impl Changing<'_> {
+    fn new() -> Self {
+        Self {
+            _held: std::marker::PhantomData,
+        }
+    }
+
+    /// Tests: a proof made outside `change_memory`, for unit tests that swap a set directly.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Changing<'static> {
+        Changing::new()
+    }
+}
+
 /// This node's place in the cluster (see the module docs). One per [`crate::AppState`].
 pub struct Leadership {
     kind: Kind,
@@ -236,9 +262,11 @@ pub struct Leadership {
     reloading: tokio::sync::Mutex<()>,
     takeover: std::sync::OnceLock<TakeoverHook>,
     undo: std::sync::OnceLock<TakeoverUndo>,
-    /// The (term, epoch) whose takeover reload runs now: its own work may change what the
-    /// node enforces from memory ([`change_memory`](Self::change_memory)).
-    taking_over: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The (term, epoch, attempt) of the takeover reload that runs now: its own work may
+    /// change what the node enforces from memory ([`change_memory`](Self::change_memory)).
+    taking_over: std::sync::Mutex<Option<(u64, u64, u64)>>,
+    /// Takeover attempts begun: each has its own number ([`Scope::Takeover`]).
+    attempts: AtomicU64,
     /// Held by every in-memory change of enforcement state, from its check to its end, and
     /// by the end of a takeover: a change either ends before the takeover's end, or is
     /// checked after it.
@@ -289,6 +317,7 @@ impl Leadership {
             takeover: std::sync::OnceLock::new(),
             undo: std::sync::OnceLock::new(),
             taking_over: std::sync::Mutex::new(None),
+            attempts: AtomicU64::new(0),
             changing: std::sync::Mutex::new(()),
             counters,
             backoff,
@@ -301,6 +330,8 @@ impl Leadership {
     /// the stream re-check, the probes); a store keeps its own fence.
     #[doc(hidden)]
     pub fn manual(serving: Option<u64>) -> Self {
+        #[cfg(test)]
+        tests::hang_watchdog();
         let l = Self::of(
             Kind::Manual(AtomicU64::new(u64::MAX)),
             Arc::new(watch::Sender::new(RoleState {
@@ -401,12 +432,16 @@ impl Leadership {
         }
         match Scope::current() {
             Some(Scope::Term { term, epoch }) => self.serving() == Some((term, epoch)),
-            Some(Scope::Takeover { term, epoch }) => {
+            Some(Scope::Takeover {
+                term,
+                epoch,
+                attempt,
+            }) => {
                 *self
                     .taking_over
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    == Some((term, epoch))
+                    == Some((term, epoch, attempt))
                     && self.held_epoch() == Some(epoch)
                     && self.state().term == term
             }
@@ -423,28 +458,71 @@ impl Leadership {
     /// Otherwise `503 not_leader`, and nothing changes. The caller holds the set's reload
     /// lock: a takeover reloads every set under the same locks, so a change that passed the
     /// check just before the node left its term is reloaded over by the next takeover.
-    /// Every such change in the server goes through here (a test reads the sources).
+    /// Every such change in the server goes through here: `change` gets the [`Changing`]
+    /// proof that each write of a set in force takes ([`crate::in_force`]), and a test reads
+    /// the sources too. `change` reads no store and waits for nothing: what it puts in force
+    /// is made before (the lock is held by every change, and by the end of a takeover).
     ///
     /// # Errors
     ///
     /// `503 not_leader` when the work may not act now.
     pub(crate) fn change_memory<R>(
         &self,
-        change: impl FnOnce() -> R,
+        change: impl FnOnce(&Changing<'_>) -> R,
     ) -> Result<R, crate::error::ApiError> {
         let _one = self
             .changing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.may_change_memory() {
-            tracing::warn!(
-                scope = ?Scope::current(),
-                "a change of what this node enforces was refused: its request's term is not \
-                 the one served"
-            );
-            return Err(attenuo_audit::AuditError::NotLeader { epoch: None }.into());
+        self.may_change()?;
+        Ok(change(&Changing::new()))
+    }
+
+    /// `Ok` when the work on this thread may change what this node enforces from memory now
+    /// (the check of [`change_memory`](Self::change_memory), made again there). A reload asks
+    /// it before it writes its record, so that work admitted in another term writes none; a
+    /// term lost between the record and the swap still leaves the record with nothing
+    /// swapped (the swap is refused).
+    ///
+    /// # Errors
+    ///
+    /// `503 not_leader` when the work may not act now.
+    pub(crate) fn may_change(&self) -> Result<(), crate::error::ApiError> {
+        if self.may_change_memory() {
+            return Ok(());
         }
-        Ok(change())
+        tracing::warn!(
+            scope = ?Scope::current(),
+            "a change of what this node enforces was refused: its request's term is not the \
+             one served"
+        );
+        Err(attenuo_audit::AuditError::NotLeader { epoch: None }.into())
+    }
+
+    /// Run `put_back`, which puts back the sets a failed takeover reload changed, with the
+    /// [`Changing`] proof their writes take: only from the undo of that takeover
+    /// ([`install_takeover_undo`](Self::install_takeover_undo)), after the stores' admission
+    /// was withdrawn and the takeover's own work ended, so that no other change passes its
+    /// check meanwhile. `None`, and nothing runs, while a takeover runs (a test reads the
+    /// sources for its callers).
+    pub(crate) fn put_back_memory<R>(
+        &self,
+        put_back: impl FnOnce(&Changing<'_>) -> R,
+    ) -> Option<R> {
+        let _one = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .taking_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            tracing::error!("a put back was asked while a takeover runs: nothing is put back");
+            return None;
+        }
+        Some(put_back(&Changing::new()))
     }
 
     /// The takeover reload on this thread ([`Scope::Takeover`]) has put the file's keys in
@@ -452,12 +530,18 @@ impl Leadership {
     /// stores' own threads (the checkpoint signer, the drain) may act from now on. Nothing
     /// outside a takeover.
     pub fn keys_in_force(&self) {
-        let Some(Scope::Takeover { term, epoch }) = Scope::current() else {
+        let Some(Scope::Takeover {
+            term,
+            epoch,
+            attempt,
+        }) = Scope::current()
+        else {
             return;
         };
         #[cfg(feature = "postgres")]
         if let Kind::Lease(node) = &self.kind {
-            if !node.fence.background_allowed() && !node.fence.open_background(epoch, term) {
+            if !node.fence.background_allowed() && !node.fence.open_background(epoch, term, attempt)
+            {
                 tracing::warn!(
                     term,
                     epoch,
@@ -465,7 +549,7 @@ impl Leadership {
                 );
             }
         }
-        let _ = (term, epoch);
+        let _ = (term, epoch, attempt);
     }
 
     /// Tests: the longest a takeover reload may run from now on.
@@ -491,9 +575,19 @@ impl Leadership {
     }
 
     /// The leader pair whose takeover reload is owed: the fence holds `epoch`, the published
-    /// role is `Leader { epoch }` at `term`, and that pair is not ready.
+    /// role is `Leader { epoch }` at `term`, that pair is not ready, and no step down sent
+    /// after a failed reload waits to be carried out.
     fn owed(&self) -> Option<(u64, u64)> {
         if self.is_single() {
+            return None;
+        }
+        if self
+            .backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stepping_down
+            .is_some()
+        {
             return None;
         }
         let epoch = self.held_epoch()?;
@@ -566,14 +660,15 @@ impl Leadership {
             return;
         }
         let (term, epoch) = pair;
-        if !self.begin_takeover(pair) {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.begin_takeover(pair, attempt) {
             // The epoch went meanwhile: nothing to take over.
             return;
         }
         *self
             .taking_over
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pair);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((term, epoch, attempt));
         let limit = *self
             .reload_timeout
             .lock()
@@ -586,7 +681,11 @@ impl Leadership {
             Some(hook) => {
                 use futures_util::FutureExt as _;
                 let run = std::panic::AssertUnwindSafe(scoped(
-                    Some(Scope::Takeover { term, epoch }),
+                    Some(Scope::Takeover {
+                        term,
+                        epoch,
+                        attempt,
+                    }),
                     hook(pair),
                 ))
                 .catch_unwind();
@@ -612,10 +711,17 @@ impl Leadership {
             None => Ok(()),
         };
         // The takeover's own work ends here: a reload step still running on the blocking
-        // pool (cut off at the time limit) changes nothing from now on.
-        self.end_takeover();
+        // pool (cut off at the time limit) changes nothing from now on. The end waits for a
+        // change that passed its check: on the blocking pool, not on this worker.
+        let me = Arc::clone(&self);
+        if tokio::task::spawn_blocking(move || me.end_takeover())
+            .await
+            .is_err()
+        {
+            self.end_takeover();
+        }
         let outcome = outcome.and_then(|()| {
-            if self.admit(pair) {
+            if self.admit(pair, attempt) {
                 Ok(())
             } else {
                 Err("the node lost its epoch during the takeover reload".to_owned())
@@ -691,24 +797,24 @@ impl Leadership {
 
     /// The stores admit the takeover of `pair` (with a lease): false when the fence no
     /// longer holds its epoch.
-    fn begin_takeover(&self, (term, epoch): (u64, u64)) -> bool {
+    fn begin_takeover(&self, (term, epoch): (u64, u64), attempt: u64) -> bool {
         match &self.kind {
             #[cfg(feature = "postgres")]
-            Kind::Lease(node) => node.fence.begin_takeover(epoch, term),
+            Kind::Lease(node) => node.fence.begin_takeover(epoch, term, attempt),
             _ => {
-                let _ = (term, epoch);
+                let _ = (term, epoch, attempt);
                 true
             }
         }
     }
 
     /// The stores admit the term `pair` (with a lease), and the takeover's own work no more.
-    fn admit(&self, (term, epoch): (u64, u64)) -> bool {
+    fn admit(&self, (term, epoch): (u64, u64), attempt: u64) -> bool {
         match &self.kind {
             #[cfg(feature = "postgres")]
-            Kind::Lease(node) => node.fence.admit(epoch, term),
+            Kind::Lease(node) => node.fence.admit(epoch, term, attempt),
             _ => {
-                let _ = (term, epoch);
+                let _ = (term, epoch, attempt);
                 true
             }
         }
@@ -738,6 +844,11 @@ impl Leadership {
             }
             #[cfg(feature = "postgres")]
             Kind::Lease(node) => {
+                // No takeover is tried until the lease's thread carried it out.
+                self.backoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stepping_down = Some(pair);
                 node.send(lease::Command::StepDown(pair));
             }
         }
@@ -1246,12 +1357,20 @@ pub(crate) mod lease {
                                 epoch = pair.1,
                                 "a step down of a term this node already left: ignored"
                             );
-                            continue;
+                        } else {
+                            if let Err(e) = lease.step_down() {
+                                tracing::warn!(error = %e, "stepping down failed: the lease runs out at its TTL");
+                            }
+                            publish(&self.role, Role::Standby);
                         }
-                        if let Err(e) = lease.step_down() {
-                            tracing::warn!(error = %e, "stepping down failed: the lease runs out at its TTL");
+                        // Carried out (or not owed): a takeover may be tried again.
+                        let mut b = self
+                            .backoff
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if b.stepping_down == Some(pair) {
+                            b.stepping_down = None;
                         }
-                        publish(&self.role, Role::Standby);
                     }
                     Ok(Command::PanicNextTick) => self.panic_next = true,
                     Ok(Command::Exit) => return,
@@ -1651,6 +1770,27 @@ mod tests {
     }
 
     /// A hook for tests: counts its runs, and answers what `answer` says when they run.
+    /// No run of this test binary hangs forever: the first test that starts a node (or a
+    /// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
+    /// code under test included (a lock that never comes back cannot be timed out from inside
+    /// the test). A run on a loaded machine takes about a minute.
+    pub(super) fn hang_watchdog() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("hang-watchdog".into())
+                .spawn(|| {
+                    let (_never, wait) = std::sync::mpsc::channel::<()>();
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
+                    eprintln!(
+                        "{}: still running after 15 minutes: aborting",
+                        module_path!()
+                    );
+                    std::process::abort();
+                });
+        });
+    }
+
     fn counting_hook(
         l: &Leadership,
         answer: impl Fn(
@@ -1867,13 +2007,13 @@ mod tests {
         l.install_takeover(Box::new(move |_| {
             let (l, seen) = (lh.upgrade().unwrap(), sh.clone());
             Box::pin(async move {
-                seen.lock().unwrap().push(l.change_memory(|| ()).is_ok());
+                seen.lock().unwrap().push(l.change_memory(|_| ()).is_ok());
                 Ok(())
             })
         }));
         let change = |scope: Option<Scope>| {
             let l = l.clone();
-            async move { scoped(scope, async move { l.change_memory(|| ()).is_ok() }).await }
+            async move { scoped(scope, async move { l.change_memory(|_| ()).is_ok() }).await }
         };
         l.set_serving(Some(1));
         l.ensure_ready().await;
@@ -1884,10 +2024,21 @@ mod tests {
         assert!(change(Some(Scope::Serving)).await);
         assert!(!change(None).await);
         // The takeover is over: its scope changes nothing more.
-        assert!(!change(Some(Scope::Takeover { term, epoch })).await);
+        assert!(
+            !change(Some(Scope::Takeover {
+                term,
+                epoch,
+                attempt: 1
+            }))
+            .await
+        );
         // Lost and taken back at the same epoch: another term.
         l.set_serving(None);
         assert!(!change(this).await);
+        assert!(
+            !change(Some(Scope::Serving)).await,
+            "work of whoever serves, while no one here serves (mutant M5)"
+        );
         l.set_serving(Some(epoch));
         l.ensure_ready().await;
         assert_eq!(l.serving(), Some((term + 1, epoch)));
@@ -1912,6 +2063,67 @@ mod tests {
             }))
             .await
         );
+    }
+
+    /// A takeover's own work changes nothing once the node lost the pair it takes over
+    /// while the reload runs: the epoch went (the term stays the same), or the node took the
+    /// same epoch back in a new term. Each check is needed on its own (round four of the
+    /// PR 7b-1 review: mutants M3b and M3).
+    #[tokio::test]
+    async fn a_takeover_that_lost_its_pair_changes_nothing() {
+        let l = Arc::new(Leadership::manual(None));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (weak, sh) = (Arc::downgrade(&l), seen.clone());
+        counting_hook(&l, move |n| {
+            let (l, seen) = (weak.upgrade().unwrap(), sh.clone());
+            Box::pin(async move {
+                if n == 1 {
+                    let mut s = seen.lock().unwrap();
+                    s.push(l.change_memory(|_| ()).is_ok());
+                    // The epoch went: the term is the same.
+                    let term = l.state().term;
+                    l.set_serving(None);
+                    assert_eq!(l.state().term, term);
+                    s.push(l.change_memory(|_| ()).is_ok());
+                    // The same epoch, taken back in a new term.
+                    l.set_serving(Some(1));
+                    assert_eq!(l.state().term, term + 1);
+                    s.push(l.change_memory(|_| ()).is_ok());
+                }
+                Ok(())
+            })
+        });
+        l.set_serving(Some(1));
+        l.ensure_ready().await;
+        assert_eq!(*seen.lock().unwrap(), [true, false, false]);
+    }
+
+    /// Each takeover attempt has its own number: the work of one attempt changes nothing
+    /// while another of the same (term, epoch) runs (round four of the PR 7b-1 review, P1).
+    #[tokio::test]
+    async fn only_the_running_takeover_attempt_changes_memory() {
+        let l = Arc::new(Leadership::manual(Some(1)));
+        let (term, epoch) = (l.state().term, 1);
+        *l.taking_over.lock().unwrap() = Some((term, epoch, 2));
+        let change = |attempt| {
+            let l = l.clone();
+            async move {
+                scoped(
+                    Some(Scope::Takeover {
+                        term,
+                        epoch,
+                        attempt,
+                    }),
+                    async move { l.change_memory(|_| ()).is_ok() },
+                )
+                .await
+            }
+        };
+        assert!(!change(1).await, "an earlier attempt");
+        assert!(change(2).await);
+        assert!(!change(3).await);
+        *l.taking_over.lock().unwrap() = None;
+        assert!(!change(2).await, "the attempt ended");
     }
 
     /// A step down sent for a term the node already left (it lost that term during the
@@ -2069,7 +2281,11 @@ mod tests {
         assert_eq!(r.status(), 200);
         assert_eq!(
             *in_reload.lock().unwrap(),
-            Some(Some(Scope::Takeover { term: 1, epoch: 1 }))
+            Some(Some(Scope::Takeover {
+                term: 1,
+                epoch: 1,
+                attempt: 1
+            }))
         );
         let h = |k: &str| r.headers()[k].to_str().unwrap().to_owned();
         assert_eq!(h("x-first"), "Some((1, 1))");
@@ -2109,7 +2325,7 @@ mod tests {
         const PLACES: &[(&str, usize, &str)] = &[
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
-            ("cluster.rs", 3, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the put back of a failed takeover (no store)"),
+            ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
             ("lib.rs", 16, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: Scope::Serving"),
@@ -2238,32 +2454,44 @@ mod tests {
     #[test]
     fn every_change_of_what_the_node_enforces_checks_the_term() {
         const GUARDED: &str = "inside Leadership::change_memory";
-        // The mutators of the sets in force, as they read with no blanks.
+        const PUT_BACK: &str = "inside Leadership::put_back_memory, the put back of a failed \
+                                takeover, after the stores' admission was withdrawn";
+        // The mutators of the sets in force, as they read with no blanks. The sets in an
+        // `InForce` cell take the `Changing` proof that only `change_memory` and
+        // `put_back_memory` make, so the compiler checks them first; the audit log's signer
+        // and trust (another crate) only here.
         const MUTATORS: &[&str] = &[
             ".swap(",
             ".put_back(",
             "set_checkpoint_signer(",
+            "SignerSwap::commit",
             "trust_checkpoint_keys(",
-            ".loaded_policies.write()",
+            "apply_checkpoint_trust(",
+            ".loaded_policies.update(",
+            ".loaded_policies.replace(",
+            "put_back_memory(",
+            "Changing::for_tests(",
         ];
         // (file, mutator, how many, why it may run)
         const CALLS: &[(&str, &str, usize, &str)] = &[
             ("routes/keys.rs", ".swap(", 2, GUARDED),
-            ("routes/keys.rs", "set_checkpoint_signer(", 1, GUARDED),
-            ("routes/keys.rs", "trust_checkpoint_keys(", 1, GUARDED),
+            ("routes/keys.rs", "SignerSwap::commit", 1, GUARDED),
+            ("routes/keys.rs", "apply_checkpoint_trust(", 1, GUARDED),
             ("routes/admin.rs", ".swap(", 3, GUARDED),
-            ("routes/admin.rs", ".loaded_policies.write()", 1, GUARDED),
+            ("routes/admin.rs", ".loaded_policies.update(", 1, GUARDED),
             ("routes/tls_reload.rs", ".swap(", 1, GUARDED),
+            ("takeover.rs", ".swap(", 3, PUT_BACK),
+            ("takeover.rs", ".put_back(", 1, PUT_BACK),
+            ("takeover.rs", "SignerSwap::commit", 1, PUT_BACK),
+            ("takeover.rs", "apply_checkpoint_trust(", 1, PUT_BACK),
+            ("takeover.rs", ".loaded_policies.replace(", 1, PUT_BACK),
             (
                 "takeover.rs",
-                ".swap(",
-                3,
-                "the put back of a failed takeover, after the stores' admission was withdrawn",
+                "put_back_memory(",
+                1,
+                "the undo of a failed takeover, which the leadership runs after it withdrew \
+                 the stores' admission and ended the takeover's own work",
             ),
-            ("takeover.rs", ".put_back(", 2, "as above"),
-            ("takeover.rs", "set_checkpoint_signer(", 1, "as above"),
-            ("takeover.rs", "trust_checkpoint_keys(", 1, "as above"),
-            ("takeover.rs", ".loaded_policies.write()", 1, "as above"),
             (
                 "client_spiffe_endpoint.rs",
                 ".swap(",
@@ -2288,11 +2516,12 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 23, "the leadership's own state"),
+            ("cluster.rs", 25, "the leadership's own state"),
             ("dpop.rs", 8, "proof jtis seen (only refuses more) and the liveness beat"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
+            ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
             ("metrics.rs", 109, "metrics, read by no decision"),
@@ -2321,16 +2550,20 @@ mod tests {
                 else {
                     continue;
                 };
-                if *why != GUARDED {
-                    continue;
-                }
+                let within = match *why {
+                    GUARDED => "change_memory(",
+                    PUT_BACK => "put_back_memory(",
+                    _ => continue,
+                };
                 for i in at {
-                    // Inside the argument list of the nearest `change_memory(` before it: the
-                    // parenthesis it opens closes after the call.
+                    // Inside the argument list of the nearest `change_memory(` (or
+                    // `put_back_memory(`) before it: the parenthesis it opens closes after
+                    // the call.
                     let open = code[..i]
-                        .rfind("change_memory(")
-                        .unwrap_or_else(|| panic!("{name}: {m} with no change_memory before it"))
-                        + "change_memory".len();
+                        .rfind(within)
+                        .unwrap_or_else(|| panic!("{name}: {m} with no {within} before it"))
+                        + within.len()
+                        - 1;
                     let mut depth = 0i64;
                     let close = code[open..]
                         .char_indices()
@@ -2342,8 +2575,8 @@ mod tests {
                             };
                             (depth == 0).then_some(open + k)
                         })
-                        .unwrap_or_else(|| panic!("{name}: change_memory( never closes"));
-                    assert!(i < close, "{name}: {m} outside change_memory");
+                        .unwrap_or_else(|| panic!("{name}: {within} never closes"));
+                    assert!(i < close, "{name}: {m} outside {within}");
                 }
             }
         }
@@ -2382,6 +2615,7 @@ mod tests {
                     "OnceLock<",
                     "Cell<",
                     "Condvar",
+                    "InForce<",
                 ]
                 .iter()
                 .any(|t| ty.contains(t))

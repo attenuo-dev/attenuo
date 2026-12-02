@@ -25,7 +25,7 @@
 //! and traces by digest.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
 use attenuo_audit::CheckpointKeys;
 use attenuo_token::{Issuer, IssuerConfig, Verifier};
@@ -137,7 +137,8 @@ impl IssuerKeys {
 /// the same keys.
 #[derive(Clone)]
 pub struct SharedKeys {
-    current: Arc<RwLock<Arc<IssuerKeys>>>,
+    /// Only a change checked by the node's term may swap them.
+    current: Arc<crate::in_force::InForce<IssuerKeys>>,
     /// The highest generation ever put in force: a swap after [`put_back`](Self::put_back)
     /// never reuses the generation of the keys put back from.
     highest: Arc<std::sync::atomic::AtomicU64>,
@@ -154,31 +155,36 @@ impl SharedKeys {
     pub fn new(keys: IssuerKeys) -> Self {
         Self {
             highest: Arc::new(std::sync::atomic::AtomicU64::new(keys.generation)),
-            current: Arc::new(RwLock::new(Arc::new(keys))),
+            current: Arc::new(crate::in_force::InForce::new(Arc::new(keys))),
         }
     }
 
     /// The keys in force now. They stay usable, unchanged, after a later swap.
     pub fn snapshot(&self) -> Arc<IssuerKeys> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.current.snapshot()
     }
 
     /// Put `keys` in force, one generation after the keys they replace, and return those.
-    pub fn swap(&self, mut keys: IssuerKeys) -> Arc<IssuerKeys> {
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        let highest = self.highest.load(std::sync::atomic::Ordering::SeqCst);
-        keys.generation = highest.max(current.generation) + 1;
-        self.highest
-            .store(keys.generation, std::sync::atomic::Ordering::SeqCst);
-        std::mem::replace(&mut *current, Arc::new(keys))
+    pub(crate) fn swap(
+        &self,
+        mut keys: IssuerKeys,
+        changing: &crate::in_force::Changing<'_>,
+    ) -> Arc<IssuerKeys> {
+        self.current.update(changing, |current| {
+            let highest = self.highest.load(std::sync::atomic::Ordering::SeqCst);
+            keys.generation = highest.max(current.generation) + 1;
+            self.highest
+                .store(keys.generation, std::sync::atomic::Ordering::SeqCst);
+            std::mem::replace(current, Arc::new(keys))
+        })
     }
 
     /// Put back `keys`, taken by [`snapshot`](Self::snapshot) before a swap that is undone (a
     /// refused takeover reload), with their own generation: what was verified with them stays
     /// valid, and what was verified with the keys undone never is again, since no later swap
     /// reuses their generation.
-    pub(crate) fn put_back(&self, keys: Arc<IssuerKeys>) {
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = keys;
+    pub(crate) fn put_back(&self, keys: Arc<IssuerKeys>, changing: &crate::in_force::Changing<'_>) {
+        self.current.replace(changing, keys);
     }
 }
 
@@ -671,7 +677,10 @@ mod tests {
         let (ka, kb) = (a.key_id(), b.key_id());
         let shared = SharedKeys::new(IssuerKeys::new(a).unwrap());
         let before = shared.snapshot();
-        let old = shared.swap(IssuerKeys::new(b).unwrap());
+        let old = shared.swap(
+            IssuerKeys::new(b).unwrap(),
+            &crate::cluster::Changing::for_tests(),
+        );
         assert_eq!(old.issuer.key_id(), ka);
         assert_eq!(before.issuer.key_id(), ka);
         assert_eq!(shared.snapshot().issuer.key_id(), kb);

@@ -9,8 +9,8 @@
 //! `[[agents]]` and `[[peps]]` (with their CRLs), and the `[server.tls]` certificate. The
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
 //! after, are signed with the key the file names, and so that the node trusts the keys the
-//! file lists (current and previous), and no others but the keys of checkpoints still in the
-//! log, before it checks a checkpoint another node signed; the stores' checkpoint signer
+//! file lists (current and previous), and no others (a key the file dropped vouches only for
+//! the rows it signed before the drop), before it checks a checkpoint another node signed; the stores' checkpoint signer
 //! does not run at the new epoch before that
 //! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
 //! (`reload_unavailable`) is skipped.
@@ -27,7 +27,7 @@
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
 //! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
 //! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
-//! too), so the node holds what it held before; it does not serve, steps down, and tries
+//! too, exactly), so the node holds what it held before; it does not serve, steps down, and tries
 //! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
 //! blocking pool (setting the audit signer waits for a checkpoint transaction). The records
 //! of the sets reloaded before the refusal stay in the log, followed by the refusal. A
@@ -83,7 +83,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let (false, Some(before), Some(state)) = (succeeded, taken, weak.upgrade()) {
-                before.put_back(&state);
+                before.restore(&state);
             }
         }));
 }
@@ -108,51 +108,66 @@ fn outcome<T>(set: &str, r: Result<T, ApiError>) -> Result<(), String> {
 /// What the reloads of a takeover may change in memory, as it was before them.
 struct InForce {
     policy: Arc<attenuo_policy::PolicyEngine>,
-    loaded: crate::state::LoadedPolicies,
+    loaded: Arc<crate::state::LoadedPolicies>,
     operators: Arc<crate::operators::AdminCredentials>,
     clients: Arc<crate::clientauth::ClientSets>,
     keys: Arc<crate::issuer_keys::IssuerKeys>,
+    /// What the audit log trusted for checkpoints and anchors, ceilings included.
+    trust: attenuo_audit::CheckpointTrust,
 }
 
 impl InForce {
     fn take(state: &AppState) -> Self {
         Self {
             policy: state.pipeline.policy().snapshot(),
-            loaded: state
-                .loaded_policies
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            loaded: state.loaded_policies.snapshot(),
             operators: state.admin_credentials.snapshot(),
             clients: state.clients.snapshot(),
             keys: state.keys.snapshot(),
+            trust: state.audit.checkpoint_trust(),
         }
     }
 
     /// Put every set back as it was (the TLS certificate is reloaded last, so a refused
-    /// takeover never changed it).
-    fn put_back(self, state: &AppState) {
-        state.pipeline.policy().swap(self.policy);
-        *state
-            .loaded_policies
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.loaded;
-        state.admin_credentials.swap(self.operators);
-        state.clients.swap(self.clients);
+    /// takeover never changed it), the trusted checkpoint keys exactly as they were: a key
+    /// the failed reload's file added is not trusted after, even if it signed a row
+    /// meanwhile.
+    fn restore(self, state: &AppState) {
         let kid = self.keys.issuer.key_id();
-        let signer = self.keys.issuer.detached_signer();
-        let trusted = self.keys.checkpoint_keys.clone();
-        state.keys.put_back(self.keys);
-        if state.audit.checkpoint_signer_kid().as_deref() != Some(kid.as_str()) {
-            // Blocking (it waits for a checkpoint transaction that holds the key): the undo
-            // runs on the blocking pool.
-            if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+        // Blocking (it waits for a checkpoint transaction that holds the key): made before
+        // the leadership's lock, and committed under it. The undo runs on the blocking pool.
+        let signer = if state.audit.checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
+            None
+        } else {
+            match state
+                .audit
+                .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
+            {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+                    None
+                }
+            }
+        };
+        let put_back = state.leadership.put_back_memory(|c| {
+            state.pipeline.policy().swap(self.policy, c);
+            state.loaded_policies.replace(c, self.loaded);
+            state.admin_credentials.swap(self.operators, c);
+            state.clients.swap(self.clients, c);
+            state.keys.put_back(self.keys, c);
+            if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
                 tracing::error!(error = %e, "the audit checkpoint signer was not put back");
             }
+            // The checkpoint keys trusted before, as they were, and no key the failed
+            // reload's file added.
+            state.audit.apply_checkpoint_trust(self.trust);
+        });
+        if put_back.is_some() {
+            tracing::warn!(
+                "takeover reload refused: every file set in memory is as it was before it"
+            );
         }
-        // The checkpoint keys trusted before, and no key the failed reload's file added.
-        state.audit.trust_checkpoint_keys(&trusted);
-        tracing::warn!("takeover reload refused: every file set in memory is as it was before it");
     }
 }
 

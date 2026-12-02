@@ -390,7 +390,7 @@ async fn a_renewal_whose_record_may_be_in_the_log_is_undone() {
 #[tokio::test]
 async fn a_policy_reload_whose_record_may_be_in_the_log_is_not_applied() {
     let h = Harness::start().await;
-    let loaded = || h.state.loaded_policies.read().unwrap().sha256.clone();
+    let loaded = || h.state.loaded_policies.snapshot().sha256.clone();
     let before = loaded();
     std::fs::write(h.dir.path().join("policies.cedar"), POLICY_V2).unwrap();
     for fault in [CommitFault::ErrorAfterCommit, CommitFault::AutoRolledBack] {

@@ -528,7 +528,54 @@ pub fn a_second_handle_signs_on_with_the_keys_it_is_given(f: &dyn Factory) {
     fill_signed(a, 2, 6);
     assert_eq!(checkpoint_seqs(a), [2, 4, 6], "{name}");
     // The second handle keeps its own signer and learns every listed key.
-    b.trust_checkpoint_keys(&keys_of(&[&first, &rotated]));
+    b.trust_checkpoint_keys(&keys_of(&[&first, &rotated]))
+        .unwrap();
+    fill_signed(b, 6, 8);
+    assert_eq!(checkpoint_seqs(b), [2, 4, 6, 8], "{name}");
+    assert!(
+        b.verify_chain_signed(&keys_of(&[&first, &rotated]))
+            .unwrap()
+            .ok,
+        "{name}"
+    );
+}
+
+/// The signer swap in two steps, and the trust plan put in force and put back: a swap that
+/// is dropped changes nothing and holds nothing up; a committed one answers the key it
+/// replaced; what a handle trusts, taken before a plan was put in force, comes back as it
+/// was; and the handle signs on with the file's keys after each step.
+pub fn the_signer_swap_and_the_trust_plan_go_in_steps(f: &dyn Factory) {
+    let name = f.name();
+    let (_, first, db) = signed(f, 2);
+    let second = f.open_second(&db);
+    let (a, b) = (db.audit(), second.audit());
+    fill_signed(a, 0, 2);
+    let (_, rotated) = switched_issuer();
+    // Prepared and dropped: nothing changes, and signing goes on.
+    drop(
+        a.prepare_checkpoint_signer(rotated.detached_signer())
+            .unwrap(),
+    );
+    assert_eq!(a.checkpoint_signer_kid(), Some(first.key_id()), "{name}");
+    fill_signed(a, 2, 4);
+    // Prepared and committed.
+    let swap = a
+        .prepare_checkpoint_signer(rotated.detached_signer())
+        .unwrap();
+    assert_eq!(swap.commit().unwrap(), first.key_id(), "{name}");
+    assert_eq!(a.checkpoint_signer_kid(), Some(rotated.key_id()), "{name}");
+    fill_signed(a, 4, 6);
+    assert_eq!(checkpoint_seqs(a), [2, 4, 6], "{name}");
+    // The second handle: a plan for both keys, put in force, then put back.
+    let before = b.checkpoint_trust();
+    let plan = b
+        .plan_checkpoint_trust(&keys_of(&[&first, &rotated]))
+        .unwrap();
+    b.apply_checkpoint_trust(plan);
+    let both = b.checkpoint_trust();
+    b.apply_checkpoint_trust(before.clone());
+    assert_eq!(b.checkpoint_trust(), before, "{name}: put back as it was");
+    b.apply_checkpoint_trust(both);
     fill_signed(b, 6, 8);
     assert_eq!(checkpoint_seqs(b), [2, 4, 6, 8], "{name}");
     assert!(

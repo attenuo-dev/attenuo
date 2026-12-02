@@ -29,12 +29,15 @@ pub enum Scope {
         /// The epoch of that term.
         epoch: u64,
     },
-    /// The takeover reload of `epoch` in `term`, before the node serves it.
+    /// Attempt `attempt` of the takeover reload of `epoch` in `term`, before the node serves
+    /// it: the work of an attempt that failed acts in no later one.
     Takeover {
         /// The node's term.
         term: u64,
         /// The epoch taken over.
         epoch: u64,
+        /// The attempt (each takeover reload has its own number).
+        attempt: u64,
     },
     /// The server's own threads: they act while the node serves a term whose reload is done.
     Serving,
@@ -64,9 +67,15 @@ impl Scope {
         {
             let fence = scope.map(|s| match s {
                 Scope::Term { term, epoch } => attenuo_audit::FenceScope::Term { term, epoch },
-                Scope::Takeover { term, epoch } => {
-                    attenuo_audit::FenceScope::Takeover { term, epoch }
-                }
+                Scope::Takeover {
+                    term,
+                    epoch,
+                    attempt,
+                } => attenuo_audit::FenceScope::Takeover {
+                    term,
+                    epoch,
+                    attempt,
+                },
                 Scope::Serving => attenuo_audit::FenceScope::Serving,
             });
             match fence {

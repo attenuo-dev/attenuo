@@ -52,6 +52,7 @@ const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
 /// The test database's config with the password from `PGPASSWORD`, or `None` after saying
 /// why the test does not run.
 pub(crate) fn base(test: &str) -> Option<PostgresConfig> {
+    hang_watchdog();
     let Ok(url) = std::env::var(URL_ENV) else {
         let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
         assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -889,4 +890,25 @@ fn a_server_without_tls_is_refused() {
     let sent = server.join().unwrap();
     assert!(sent.is_empty(), "the client went on in the clear: {sent:?}");
     assert!(!format!("{err:?}").contains(HANDSHAKE_OK), "{err:?}");
+}
+
+/// No run of this test binary hangs forever: the first test that starts a node (or a
+/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
+/// code under test included (a lock that never comes back cannot be timed out from inside
+/// the test). A run on a loaded machine takes about a minute.
+fn hang_watchdog() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("hang-watchdog".into())
+            .spawn(|| {
+                let (_never, wait) = std::sync::mpsc::channel::<()>();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
+                eprintln!(
+                    "{}: still running after 15 minutes: aborting",
+                    module_path!()
+                );
+                std::process::abort();
+            });
+    });
 }

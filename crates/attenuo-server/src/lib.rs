@@ -110,6 +110,8 @@ pub(crate) mod early_close;
 pub mod error;
 pub(crate) mod forwarded;
 pub(crate) mod idp;
+/// The cells that hold what a node enforces from memory, written only after the term check.
+pub mod in_force;
 pub mod issuer_keys;
 pub(crate) mod limits;
 pub(crate) mod listen;

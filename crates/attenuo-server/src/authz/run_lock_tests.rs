@@ -861,7 +861,10 @@ fn the_block_applies_only_to_a_call_the_policy_gates_adr0029() {
     );
 
     // The policy is reloaded to permit the call: allowed, though the block has not ended.
-    policy.swap(Arc::new(declining_engine(false)));
+    policy.swap(
+        Arc::new(declining_engine(false)),
+        &crate::cluster::Changing::for_tests(),
+    );
     let d = p.decide_with(&chain, &call, &k1, at);
     assert!(d.is_allow(), "{d:#?}");
     assert_eq!(d.reason, attenuo_policy::REASON_POLICY_ALLOW);
@@ -871,7 +874,10 @@ fn the_block_applies_only_to_a_call_the_policy_gates_adr0029() {
 
     // Gated again, the call is blocked again; once the lease is revoked it is refused for
     // the lease, and the declined approval is not named.
-    policy.swap(Arc::new(declining_engine(true)));
+    policy.swap(
+        Arc::new(declining_engine(true)),
+        &crate::cluster::Changing::for_tests(),
+    );
     assert_eq!(
         p.decide_with(&chain, &call, &k1, at).reason,
         REASON_APPROVAL_DECLINED

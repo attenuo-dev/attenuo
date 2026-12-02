@@ -176,6 +176,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "checkpoint_signer_swap_and_trust_plan_in_steps",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "boundary_batch_only_slack_records_get_through",
         reason: NO_SIGNED_LOG,
     },
@@ -241,6 +246,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "sqlite-memory",
+        case: "checkpoint_signer_swap_and_trust_plan_in_steps",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
         case: "node_marker_a_second_handle_sees_it",
         reason: NO_SECOND_HANDLE_IN_MEMORY,
     },
@@ -300,15 +310,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 32),
+            ("memory", 33),
             ("sqlite", 1),
-            ("sqlite-memory", 9),
+            ("sqlite-memory", 10),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 42);
+    assert_eq!(SKIPS.len(), 44);
 }
 
 /// The list is exact for every backend, Postgres included in every build (by its

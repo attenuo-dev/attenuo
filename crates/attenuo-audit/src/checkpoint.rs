@@ -258,6 +258,37 @@ pub struct BadAnchor {
     pub reason: String,
 }
 
+/// What an audit handle trusts for the checkpoints and anchors it reads: keys by `kid`, and
+/// for a key the keys file no longer lists, the highest seq it may still vouch for (its
+/// ceiling). Made by [`AuditLog::plan_checkpoint_trust`](crate::AuditLog::plan_checkpoint_trust)
+/// (which reads the log) or [`AuditLog::checkpoint_trust`](crate::AuditLog::checkpoint_trust)
+/// (what is trusted now), and put in force by
+/// [`AuditLog::apply_checkpoint_trust`](crate::AuditLog::apply_checkpoint_trust), which reads
+/// nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointTrust {
+    /// Every key trusted, `kid` to raw public key.
+    pub(crate) keys: BTreeMap<String, Vec<u8>>,
+    /// For a key the file dropped: the highest seq of a checkpoint, or of an anchor's prune
+    /// record, it may still vouch for. A row it signed above that counts as unsigned.
+    pub(crate) ceilings: BTreeMap<String, u64>,
+    /// Put in force as it is (what was trusted before, put back), not merged with what is
+    /// trusted at the time.
+    pub(crate) exact: bool,
+}
+
+impl CheckpointTrust {
+    /// The `kid`s trusted.
+    pub fn kids(&self) -> impl Iterator<Item = &str> {
+        self.keys.keys().map(String::as_str)
+    }
+
+    /// The ceiling of `kid`: `None` when the key is trusted for every seq, or not at all.
+    pub fn ceiling(&self, kid: &str) -> Option<u64> {
+        self.ceilings.get(kid).copied()
+    }
+}
+
 /// Public keys that may have signed checkpoints, by `kid`: the JWKS the server publishes, so
 /// keys retired in a rotation keep verifying old checkpoints for as long as they are listed.
 #[derive(Debug, Clone, Default)]

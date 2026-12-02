@@ -40,7 +40,7 @@
 //! the file and the kind of problem, never a parser's or rustls's detail.
 
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -186,8 +186,8 @@ impl Material {
 pub(crate) struct ServerTls {
     /// The paths and `client_certificates`, as read at startup; never changed.
     section: ServerTlsSection,
-    /// The material in force.
-    current: RwLock<Arc<Material>>,
+    /// The material in force: only a change checked by the node's term may swap it.
+    current: crate::in_force::InForce<Material>,
     /// Held by `POST /admin/tls/reload` from reading the files to the swap and its audit
     /// record, so two reloads cannot cross (the one that read the older files swapping last).
     /// Waited on in async code, so a waiting reload holds no thread and is dropped with its
@@ -228,7 +228,7 @@ impl ServerTls {
         }
         Ok(Self {
             section: tls.clone(),
-            current: RwLock::new(Arc::new(material)),
+            current: crate::in_force::InForce::new(Arc::new(material)),
             reloading: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -240,7 +240,7 @@ impl ServerTls {
 
     /// The material in force now. It stays usable, unchanged, after a later swap.
     pub(crate) fn current(&self) -> Arc<Material> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.current.snapshot()
     }
 
     /// Read the files again, from the paths read at startup, with the startup checks and also
@@ -318,9 +318,12 @@ impl ServerTls {
 
     /// Put `new` in force for every connection accepted from now on, and return the material it
     /// replaces.
-    pub(crate) fn swap(&self, new: Material) -> Arc<Material> {
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *current, Arc::new(new))
+    pub(crate) fn swap(
+        &self,
+        new: Material,
+        changing: &crate::in_force::Changing<'_>,
+    ) -> Arc<Material> {
+        self.current.replace(changing, Arc::new(new))
     }
 }
 
@@ -1229,7 +1232,7 @@ mod tests {
         write(dir.path(), "server.key", &key2, 0o600);
         let new = tls.read_new(now()).unwrap();
         assert_ne!(new.leaf_sha256, first.leaf_sha256);
-        let old = tls.swap(new);
+        let old = tls.swap(new, &crate::cluster::Changing::for_tests());
         assert_eq!(old.leaf_sha256, first.leaf_sha256);
         let second = tls.current();
         assert_ne!(second.leaf_sha256, first.leaf_sha256);

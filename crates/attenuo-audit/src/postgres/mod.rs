@@ -979,6 +979,14 @@ impl PostgresLeaseStore {
             let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
             match out {
                 Ok(End::Commit(r)) => {
+                    // Work whose admission was withdrawn meanwhile (another term, another
+                    // takeover attempt) commits nothing.
+                    if !self.fence.admitted_here() {
+                        let _ = Self::finish(&mut tx, "ROLLBACK");
+                        return Err(AuditError::LeaderFenced {
+                            epoch: self.fence.held_epoch(),
+                        });
+                    }
                     // A failed COMMIT is not retried: it may have committed.
                     Self::finish(&mut tx, "COMMIT")?;
                     return Ok(r);

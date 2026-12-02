@@ -42,6 +42,7 @@ impl Harness {
     /// A server with every optional route mounted (discovery, `[[ext_authz]]`, the root mint,
     /// the console), whose leadership serves at `serving`.
     async fn start(serving: Option<u64>, recheck_seconds: u64) -> Self {
+        hang_watchdog();
         let dir = tempfile::tempdir().unwrap();
         let policy = dir.path().join("policies.cedar");
         std::fs::write(&policy, "permit(principal, action, resource);").unwrap();
@@ -539,4 +540,25 @@ async fn a_slow_body_times_out_on_the_admin_and_console_listeners() {
         let text = String::from_utf8_lossy(&buf);
         assert!(text.starts_with("HTTP/1.1 408"), "{name}: {text}");
     }
+}
+
+/// No run of this test binary hangs forever: the first test that starts a node (or a
+/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
+/// code under test included (a lock that never comes back cannot be timed out from inside
+/// the test). A run on a loaded machine takes about a minute.
+fn hang_watchdog() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("hang-watchdog".into())
+            .spawn(|| {
+                let (_never, wait) = std::sync::mpsc::channel::<()>();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
+                eprintln!(
+                    "{}: still running after 15 minutes: aborting",
+                    module_path!()
+                );
+                std::process::abort();
+            });
+    });
 }

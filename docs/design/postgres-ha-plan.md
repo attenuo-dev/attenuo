@@ -56,6 +56,7 @@ Columns:
 | Policy set, operators, agents, IdPs, actor trust | `AppState` fields, reload routes in `routes/admin.rs`, `routes/keys.rs` | files | A reload reaches one node | Reload on the leader; standbys show digests and load at promotion (PR 7) |
 | Annotation narrowing | `PolicyEngine::narrowed` (`attenuo-policy/src/lib.rs`) | active | Differs per node | Unchanged; rebuilt by `tools/list` after takeover |
 | Policy and token caches | `RequestCache`, `ScreenMemo`, `VerifiedTokens` | active | None | Unchanged |
+| Quarantine holds (a failed undo, a renewal or grant still being recorded) | `authz/quarantine.rs` | node-local | A hold on one node is not seen on another | Unchanged; a hold only refuses, and a standby that takes over does not have it. The operator revokes such a lease with `POST /admin/leases/revoke`; an approval expires on its own |
 | Rate limits, in-flight cap | `limits.rs` | active | N times the limit | Unchanged |
 | Proxy session table and what hangs off it | `session.rs`, `label.rs::AwaitedResults`, `records.rs`, `listed.rs` (proxy) | active | `404`, extra records | Unchanged; sessions re-open after takeover |
 | JWKS caches | `idp/jwks.rs::JwksCache` | active | None | Unchanged |

@@ -1,7 +1,7 @@
 //! Building the shared state from a [`Config`].
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use anyhow::Context;
 use attenuo_audit::{AuditLog, AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
@@ -63,7 +63,7 @@ pub struct AppState {
     /// (the engine is swapped while this lock is held for writing, and `GET /admin/policies`
     /// takes its snapshot while holding it for reading, so the two never disagree), and left
     /// alone by a failed one.
-    pub loaded_policies: RwLock<LoadedPolicies>,
+    pub loaded_policies: crate::in_force::InForce<LoadedPolicies>,
     /// Held by `POST /admin/policies/reload` from reading the file to the swap, so two
     /// reloads cannot cross (the one that read the older text swapping last). Taken owned and
     /// handed to the blocking task that records and swaps, so a reload whose client went away
@@ -360,10 +360,10 @@ impl AppState {
         {
             tracing::warn!("{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
         }
-        let loaded_policies = RwLock::new(LoadedPolicies {
+        let loaded_policies = crate::in_force::InForce::new(Arc::new(LoadedPolicies {
             sha256: policies_sha256,
             loaded_at: OffsetDateTime::now_utc(),
-        });
+        }));
         let policy = Arc::new(crate::authz::SharedPolicy::new(engine));
 
         if let Some(tls) = &main_tls {

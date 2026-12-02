@@ -788,7 +788,19 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("AuditLog", "append_with_slack", Write),
         ("AuditLog", "set_checkpoint_signer", Plain(NO_DATABASE)),
         ("AuditLog", "checkpoint_signer_kid", Plain(NO_DATABASE)),
-        ("AuditLog", "trust_checkpoint_keys", Plain(NO_DATABASE)),
+        ("AuditLog", "prepare_checkpoint_signer", Plain(NO_DATABASE)),
+        (
+            "AuditLog",
+            "plan_checkpoint_trust",
+            Plain("reads the keys of the log's rows as signing_kids does"),
+        ),
+        ("AuditLog", "apply_checkpoint_trust", Plain(NO_DATABASE)),
+        ("AuditLog", "checkpoint_trust", Plain(NO_DATABASE)),
+        (
+            "AuditLog",
+            "trust_checkpoint_keys",
+            Plain("plan_checkpoint_trust, then apply_checkpoint_trust"),
+        ),
         (
             "AuditLog",
             "signing_kids",
@@ -1134,10 +1146,17 @@ fn call(
             unit(log.set_checkpoint_signer(issuer().detached_signer()))
         }
         ("AuditLog", "checkpoint_signer_kid") => unit(Ok(log.checkpoint_signer_kid())),
-        ("AuditLog", "trust_checkpoint_keys") => {
-            log.trust_checkpoint_keys(keys);
+        ("AuditLog", "prepare_checkpoint_signer") => unit(
+            log.prepare_checkpoint_signer(issuer().detached_signer())
+                .map(drop),
+        ),
+        ("AuditLog", "plan_checkpoint_trust") => unit(log.plan_checkpoint_trust(keys)),
+        ("AuditLog", "apply_checkpoint_trust") => {
+            log.apply_checkpoint_trust(log.checkpoint_trust());
             unit(Ok(()))
         }
+        ("AuditLog", "checkpoint_trust") => unit(Ok(log.checkpoint_trust())),
+        ("AuditLog", "trust_checkpoint_keys") => unit(log.trust_checkpoint_keys(keys)),
         ("AuditLog", "signing_kids") => unit(log.signing_kids()),
         ("AuditLog", "checkpoint_signed") => unit(log.checkpoint_signed(t)),
         ("AuditLog", "checkpoint_if_new") => unit(log.checkpoint_if_new(t)),
@@ -1338,18 +1357,18 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
     fence.require_admission();
     // Nothing admitted yet: not even the store's own threads act.
     assert!(!fence.background_allowed());
-    assert!(fence.begin_takeover(1, 7));
+    assert!(fence.begin_takeover(1, 7, 1));
     assert!(!fence.background_allowed());
-    assert!(fence.open_background(1, 7));
+    assert!(fence.open_background(1, 7, 1));
     assert!(fence.background_allowed());
-    assert!(!fence.admit(2, 7), "an epoch the fence does not hold");
-    assert!(!fence.admit(1, 8), "another term than the takeover's");
+    assert!(!fence.admit(2, 7, 1), "an epoch the fence does not hold");
+    assert!(!fence.admit(1, 8, 1), "another term than the takeover's");
     let serving_scope = || FenceScope::Serving.run(|| log.append(record(300)).map(|_| ()));
     assert!(
         fenced(&serving_scope()).is_some(),
         "the server's threads wait for the term"
     );
-    assert!(fence.admit(1, 7));
+    assert!(fence.admit(1, 7, 1));
     assert_eq!(fence.admitted(), Some((1, 7)));
     let r = serving_scope();
     assert!(fenced(&r).is_none(), "{r:?}");
@@ -1358,7 +1377,11 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
         None,
         Some(FenceScope::Term { term: 6, epoch: 1 }),
         Some(FenceScope::Term { term: 7, epoch: 2 }),
-        Some(FenceScope::Takeover { term: 7, epoch: 1 }),
+        Some(FenceScope::Takeover {
+            term: 7,
+            epoch: 1,
+            attempt: 1,
+        }),
     ];
     let mut wrong = Vec::new();
     let mut checked = 0;

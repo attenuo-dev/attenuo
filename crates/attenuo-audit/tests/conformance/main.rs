@@ -182,6 +182,7 @@ macro_rules! with_cases {
             checkpoint_conflict_same_seq_returns_the_stored_row => cases::signed_log::a_second_checkpoint_at_a_seq_is_the_stored_one, [SignedLog, RawEdit];
             checkpoint_conflict_across_handles_is_one_row => cases::signed_log::a_checkpoint_at_a_seq_is_one_row_across_handles, [SignedLog, SecondHandle];
             checkpoint_second_handle_trusts_given_keys => cases::signed_log::a_second_handle_signs_on_with_the_keys_it_is_given, [SignedLog, SecondHandle];
+            checkpoint_signer_swap_and_trust_plan_in_steps => cases::signed_log::the_signer_swap_and_the_trust_plan_go_in_steps, [SignedLog, SecondHandle];
             // Item 11. A batch at a boundary the signer cannot sign.
             boundary_batch_only_slack_records_get_through => cases::signed_log::a_batch_at_an_unsignable_boundary, [SignedLog];
             // Item 12. Pending records (Postgres only, PR 6).
