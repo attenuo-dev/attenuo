@@ -116,6 +116,20 @@
 //! unless an operator deletes the row while the server is stopped, which gives up the fence
 //! for that one start. Server nonces do not replace the fence: they are derived from the
 //! issuer key and the time, so they stay valid across a restart.
+//!
+//! **On Postgres** (ADR-0037 section 2, step 5; plan PR 7b-2b) the marker is the same row of
+//! `audit_meta`, shared by every node, and a failover is the restart. A node starts with no
+//! marker of its own and accepts no proof. Each time it takes over it reads the marker at the
+//! new epoch (the old leader's writes are refused from then on, so it can raise it no more),
+//! refuses every proof with `iat` at or before it, and writes its own before it serves
+//! (`crate::takeover`). Its heartbeat writes only while it serves, each write admitted in its
+//! term. So a proof any earlier leader accepted is refused by the next, whatever their replay
+//! caches held, and the cost is the one above: up to about `F + 10` seconds of refused proofs
+//! after a failover, during which `/leaderz` answers 503 when DPoP is on. Nonces need nothing
+//! more: each node derives them from the issuer key it started with, so nodes started from
+//! the same keys file accept each other's nonces; when the keys differ (a rotation between
+//! the two starts) the next leader answers `use_dpop_nonce` with its own nonce once, and the
+//! client retries with it, as after a restart.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

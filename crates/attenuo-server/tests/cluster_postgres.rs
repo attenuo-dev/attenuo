@@ -38,6 +38,10 @@ struct Files<'a> {
     /// `[[admin.operators]]` with role `admin`; the credential of `name` is
     /// [`operator_credential`] of it.
     operators: &'a [&'a str],
+    /// The `[token]` section's body.
+    token: &'a str,
+    /// More TOML at the end of the file (`[audit.sink]`, `[leases.notify]`, ...).
+    extra: &'a str,
 }
 
 impl Default for Files<'_> {
@@ -46,6 +50,8 @@ impl Default for Files<'_> {
             signing: "k1.pem",
             previous: &[],
             operators: &[],
+            token: "dpop = \"off\"",
+            extra: "",
         }
     }
 }
@@ -145,19 +151,21 @@ impl Db {
             "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {signing:?}\nprevious_key_paths = [{previous}]\n\n\
              [audit]\nsqlite_path = {sqlite:?}\n\n\
-             [token]\ndpop = \"off\"\n\n\
+             [token]\n{token}\n\n\
              [proxy]\nstream_recheck_seconds = 1\n\n\
              [dev]\nallow_root_mint = true\n\n\
              [policy]\npolicies_path = {policy:?}\n\n\
              [policy.catalog.github.read_file]\n\n\
              [[upstreams]]\nname = \"github\"\nurl = {upstream:?}\n\n\
              [[ext_authz]]\nserver = \"github\"\nsecret_sha256 = \"{gateway}\"\n\n\
-             [admin]\ntoken = \"{ADMIN}\"\n\n{operators}",
+             [admin]\ntoken = \"{ADMIN}\"\n\n{operators}{extra}",
             signing = self.path(files.signing).display().to_string(),
             previous = previous.join(", "),
             sqlite = self.path("unused.sqlite").display().to_string(),
             policy = self.path("policies.cedar").display().to_string(),
             upstream = self.upstream.url("/mcp"),
+            token = files.token,
+            extra = files.extra,
         );
         let tmp = self.path("attenuo.toml.tmp");
         std::fs::write(&tmp, text).unwrap();
@@ -172,8 +180,6 @@ impl Db {
     /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
     async fn node_with(&self, name: &str, ttl: Duration, margin: Duration) -> Node {
         let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
-        // Refused on Postgres until a new leader takes the DPoP fence at takeover (PR 7b-2b).
-        assert_eq!(cfg.token.dpop, attenuo_server::config::DpopMode::Off);
         let mut leader = LeaderConfig::new(name);
         leader.ttl = ttl;
         leader.renew_every = RENEW_EVERY;
@@ -2028,6 +2034,7 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
             signing: "k2.pem",
             previous: &["k1.pem"],
             operators: &["carol"],
+            ..Files::default()
         },
         &["agent-a"],
     );
@@ -3412,4 +3419,510 @@ async fn a_node_whose_clock_is_off_does_not_take_over() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(eventually_serving(&b).await, Some(2));
     assert_eq!(cluster(&b).await["clock"]["over_bound"], json!(false));
+}
+
+/// A receiver of the server's own deliveries (notices, checkpoints, export batches): it
+/// answers 503 while `failing`, 200 after, and keeps the bodies it accepted, in order.
+#[derive(Default)]
+struct Hook {
+    failing: std::sync::atomic::AtomicBool,
+    seen: std::sync::atomic::AtomicUsize,
+    got: std::sync::Mutex<Vec<axum::body::Bytes>>,
+}
+
+impl Hook {
+    /// A receiver that refuses everything until [`accept`](Self::accept), and its URL.
+    async fn start() -> (Arc<Self>, Spawned, String) {
+        use std::sync::atomic::Ordering;
+        async fn receive(
+            axum::extract::State(h): axum::extract::State<Arc<Hook>>,
+            body: axum::body::Bytes,
+        ) -> axum::http::StatusCode {
+            h.seen.fetch_add(1, Ordering::SeqCst);
+            if h.failing.load(Ordering::SeqCst) {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            h.got.lock().unwrap().push(body);
+            axum::http::StatusCode::OK
+        }
+        let hook = Arc::new(Self::default());
+        hook.failing.store(true, Ordering::SeqCst);
+        let app = axum::Router::new()
+            .route("/hook", axum::routing::post(receive))
+            .with_state(hook.clone());
+        let spawned = spawn_router(app).await.unwrap();
+        let url = spawned.url("/hook");
+        (hook, spawned, url)
+    }
+
+    fn accept(&self) {
+        self.failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Requests that arrived, accepted or not.
+    fn seen(&self) -> usize {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The accepted bodies, as JSON (one value per line of each body).
+    fn accepted(&self) -> Vec<Vec<Value>> {
+        self.got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                std::str::from_utf8(b)
+                    .unwrap()
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The sum of every sample of the counter or gauge `name` (labels or not) on `node`.
+fn metric(node: &Node, name: &str) -> u64 {
+    node.state()
+        .metrics
+        .render()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let (series, value) = l.rsplit_once(' ')?;
+            let base = series.split('{').next()?;
+            base.ends_with(&format!("_{name}"))
+                .then(|| value.parse::<f64>().ok())
+                .flatten()
+        })
+        .map(|v| v as u64)
+        .sum()
+}
+
+/// `from` stops ticking, as a process that stopped would; once its self-fence has run out (it
+/// serves no more) its lease runs out on the database's clock, and `to`, ticking on its own
+/// timer, takes over and serves `epoch`.
+async fn fail_over(from: &Node, to: &Node, epoch: u64) {
+    to.state().leadership.pause_ticks(false);
+    from.state().leadership.pause_ticks(true);
+    assert!(
+        eventually(|| from.serving().is_none()).await,
+        "the old leader still serves"
+    );
+    assert_eq!(eventually_serving(to).await, Some(epoch), "no takeover");
+}
+
+/// A root token minted on `node` and its lease.
+async fn lease_on(node: &Node) -> String {
+    let token = node.mint_root().await;
+    let (status, v) = node
+        .send("POST", "/token/renew", &token, &[], &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v["lease"].as_str().unwrap().to_owned()
+}
+
+/// `[leases.notify]` across failovers (plan PR 7b-2b): a notice stored and queued while `a`
+/// led (the receiver refusing it) is not sent by `a` once it no longer serves; the next leader
+/// reads the outbox when its term begins and delivers it, once. When `a` leads again, what it
+/// had queued in its first term is gone from its memory: it sends only what the outbox still
+/// owes, then its new notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_notice_queued_before_a_failover_is_delivered_once_by_the_next_leader() {
+    let Some(db) =
+        Db::new("a_lease_notice_queued_before_a_failover_is_delivered_once_by_the_next_leader")
+            .await
+    else {
+        return;
+    };
+    let (hook, _receiver, url) = Hook::start().await;
+    let env = "ATTENUO_TEST_CLUSTER_LEASE_NOTIFY_SECRET";
+    std::env::set_var(env, "cluster-notify-".repeat(3));
+    let extra = format!(
+        "[leases.notify]\nurl = {url:?}\nsecret_env = {env:?}\ninitial_backoff_ms = 20\n\
+         max_backoff_seconds = 1\nmax_attempts = 1000\n"
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+
+    // Term 1 on `a`: a revocation stores and queues a notice; the receiver refuses it.
+    let first = lease_on(&a).await;
+    let (status, v) = a
+        .send(
+            "POST",
+            &format!("/admin/leases/{first}/revoke"),
+            ADMIN,
+            &[],
+            &json!({"reason": "before the failover"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(eventually(|| hook.seen() >= 1).await, "a never tried");
+
+    // `b` takes over; the receiver accepts from now on.
+    fail_over(&a, &b, 2).await;
+    hook.accept();
+    assert!(eventually(|| hook.accepted().len() == 1).await);
+    let got = hook.accepted();
+    assert_eq!(got[0][0]["type"], "lease.revoked");
+    assert_eq!(got[0][0]["lease_ids"], json!([first]));
+    // Counted once the answer is back, which may be a moment after the receiver has it.
+    assert!(eventually(|| metric(&b, "lease_notify_delivered_total") == 1).await);
+    assert_eq!(
+        metric(&a, "lease_notify_delivered_total"),
+        0,
+        "the deposed leader delivered"
+    );
+
+    // `a` leads again (term 3): its first term's queue is gone; a new notice is the next one
+    // the receiver gets.
+    fail_over(&b, &a, 3).await;
+    let second = lease_on(&a).await;
+    let (status, v) = a
+        .send(
+            "POST",
+            &format!("/admin/leases/{second}/revoke"),
+            ADMIN,
+            &[],
+            &json!({"reason": "after the failover"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(eventually(|| hook.accepted().len() >= 2).await);
+    let got = hook.accepted();
+    assert_eq!(
+        got[1][0]["lease_ids"],
+        json!([second]),
+        "a notice of the first term was sent again: {got:?}"
+    );
+    assert!(eventually(|| metric(&a, "lease_notify_delivered_total") == 1).await);
+}
+
+/// `[audit.sink]` across failovers (plan PR 7b-2b): the checkpoints `a` queued while the
+/// receiver refused them are not shipped by `a` once it no longer serves; the next leader
+/// ships the newest checkpoint when its term begins (it covers every earlier one). When `a`
+/// leads again it ships nothing it had queued in its first term: every checkpoint it ships
+/// is at least as new as the ones `b` shipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoints_queued_before_a_failover_are_shipped_by_the_next_leader() {
+    let Some(db) =
+        Db::new("checkpoints_queued_before_a_failover_are_shipped_by_the_next_leader").await
+    else {
+        return;
+    };
+    let (hook, _receiver, url) = Hook::start().await;
+    let extra = format!(
+        "[audit.sink]\nkind = \"webhook\"\nurl = {url:?}\ninitial_backoff_ms = 20\n\
+         max_backoff_seconds = 1\n"
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    checkpoint_every(&db, 1);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    // Records, so checkpoints, in term 1; the receiver refuses them.
+    a.mint_root().await;
+    assert!(eventually(|| hook.seen() >= 1).await, "a never tried");
+    let newest_of_a = checkpoint_kids(&a).await.last().unwrap().0;
+
+    fail_over(&a, &b, 2).await;
+    hook.accept();
+    let shipped = |from: usize| -> Vec<u64> {
+        hook.accepted()[from..]
+            .iter()
+            .filter_map(|b| b[0]["checkpoint"]["seq"].as_u64())
+            .collect()
+    };
+    assert!(
+        eventually(|| shipped(0).iter().any(|&s| s >= newest_of_a)).await,
+        "the next leader did not ship what the old one owed"
+    );
+    assert_eq!(
+        metric(&a, "audit_sink_delivered_total"),
+        0,
+        "the deposed leader shipped"
+    );
+    // Everything `b` has made so far is shipped before `a` takes back the lead.
+    let newest_of_b = checkpoint_kids(&b).await.last().unwrap().0;
+    assert!(eventually(|| shipped(0).iter().any(|&s| s >= newest_of_b)).await);
+    let before = hook.accepted().len();
+    let highest = shipped(0).into_iter().max().unwrap();
+
+    fail_over(&b, &a, 3).await;
+    a.mint_root().await;
+    let newest = checkpoint_kids(&a).await.last().unwrap().0;
+    assert!(eventually(|| shipped(before).iter().any(|&s| s >= newest)).await);
+    let later = shipped(before);
+    assert!(
+        later.iter().all(|&s| s >= highest),
+        "a checkpoint of the first term was shipped again in the third: {later:?} after {highest}"
+    );
+}
+
+/// `[[audit.export]]` across failovers (plan PR 7b-2b): `a` registers its cursor in term 1 and
+/// its batch is refused; the next leader registers the cursor again when its term begins and
+/// delivers every record from it; when `a` leads again it starts from the cursor `b`
+/// committed, not from what it held in memory. Every record arrives exactly once (no batch
+/// was in flight at a failover here; in general a batch delivered and not committed is sent
+/// again, at least once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_export_resumes_from_the_committed_cursor_after_a_failover() {
+    let Some(db) =
+        Db::new("the_audit_export_resumes_from_the_committed_cursor_after_a_failover").await
+    else {
+        return;
+    };
+    let (hook, _receiver, url) = Hook::start().await;
+    let extra = format!(
+        "[[audit.export]]\nname = \"siem\"\nformat = \"webhook\"\nurl = {url:?}\n\
+         poll_interval_ms = 50\ninitial_backoff_ms = 20\nmax_backoff_seconds = 1\n"
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    assert!(eventually(|| hook.seen() >= 1).await, "a never tried");
+
+    fail_over(&a, &b, 2).await;
+    hook.accept();
+    let seqs = || -> Vec<u64> {
+        hook.accepted()
+            .iter()
+            .flatten()
+            .filter_map(|l| l["seq"].as_u64())
+            .collect()
+    };
+    let head = head_of(&b).await;
+    assert!(
+        eventually(|| seqs().contains(&head)).await,
+        "b did not export"
+    );
+    // Committed: the cursor metric of `b` is at the head before `a` takes back the lead.
+    assert!(eventually(|| metric(&b, "audit_export_delivered_seq") >= head).await);
+    assert_eq!(
+        metric(&a, "audit_export_records_delivered_total"),
+        0,
+        "the deposed leader exported"
+    );
+
+    fail_over(&b, &a, 3).await;
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    assert!(
+        eventually(|| seqs().contains(&head)).await,
+        "a did not export"
+    );
+    let got = seqs();
+    let mut sorted = got.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        got.len(),
+        "a record was exported twice: {got:?}"
+    );
+    assert_eq!(sorted, (1..=head).collect::<Vec<_>>(), "{got:?}");
+}
+
+/// The DPoP fence across a failover (ADR-0037 section 2, step 5; plan PR 7b-2b): a proof the
+/// old leader accepted is refused by the new one, whose replay cache never saw it, and so is
+/// any proof made before the old leader's last liveness marker. Meanwhile the new leader is
+/// ready and `/leaderz` is 503, then 200 once its clock passes the marker; a fresh proof is
+/// accepted then, with the nonce the old leader gave out (the same keys file), and the captured
+/// proof is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_refuses_the_dpop_proofs_the_old_one_accepted() {
+    use attenuo_token::DpopKey;
+    let Some(db) = Db::new("a_new_leader_refuses_the_dpop_proofs_the_old_one_accepted").await
+    else {
+        return;
+    };
+    // One public URL, so a proof names the same `htu` on either node.
+    db.write_config(&Files {
+        token: "dpop = \"optional\"\ndpop_nonce = \"required\"\ndpop_future_skew_seconds = 1",
+        extra: "[server]\npublic_url = \"http://127.0.0.1\"\n",
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let now = time::OffsetDateTime::now_utc;
+    let key = DpopKey::generate().unwrap();
+    let root_htu = "http://127.0.0.1/admin/root-token";
+    let mint = |node: &Node, proof: String| {
+        node.client
+            .post(node.main.url("/admin/root-token"))
+            .bearer_auth(ADMIN)
+            .header("DPoP", proof)
+            .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                          "agent": "planner", "capabilities": ["github:*"]}))
+            .send()
+    };
+    // The nonce flow on `a`: no nonce, then the one it gives.
+    let resp = mint(&a, key.proof("POST", root_htu, None, now()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let nonce = resp.headers()["dpop-nonce"].to_str().unwrap().to_owned();
+    let resp = mint(
+        &a,
+        key.proof_with_nonce("POST", root_htu, None, Some(&nonce), now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["token_type"], "DPoP", "{v}");
+    let token = v["access_token"].as_str().unwrap().to_owned();
+    let renew = |node: &Node, proof: String| {
+        node.client
+            .post(node.main.url("/token/renew"))
+            .header("authorization", format!("DPoP {token}"))
+            .header("DPoP", proof)
+            .send()
+    };
+    let renew_htu = "http://127.0.0.1/token/renew";
+    let captured = key.proof_with_nonce("POST", renew_htu, Some(&token), Some(&nonce), now());
+    let resp = renew(&a, captured.clone()).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "{}",
+        resp.text().await.unwrap()
+    );
+
+    fail_over(&a, &b, 2).await;
+    // The marker the last leader left, as `b` read it at takeover.
+    let marker = b.state().dpop.fence().expect("b took the DPoP fence");
+    // Ready all along: on Postgres the fence holds `/leaderz`, not `/readyz`.
+    let (status, ready) = b.get("/readyz").await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    // Replayed to the new leader: refused by the fence, though its replay cache never saw it.
+    let resp = renew(&b, captured.clone()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"], "invalid_dpop_proof", "{v}");
+    // A proof made now, with the old leader's nonce: refused too while the clock is at or
+    // before the marker, and `/leaderz` keeps the load balancer away meanwhile. (Checked
+    // only when the clock is still there after the answer, so the test does not depend on
+    // how fast the takeover ran.)
+    let fresh = key.proof_with_nonce("POST", renew_htu, Some(&token), Some(&nonce), now());
+    let resp = renew(&b, fresh).await.unwrap();
+    let leaderz = b.get("/leaderz").await;
+    if now().unix_timestamp() <= marker {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            leaderz,
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"leader": false}))
+        );
+        let (_, ready) = b.get("/readyz").await;
+        assert_eq!(ready["checks"]["dpop_restart_fence"], "fenced", "{ready}");
+    }
+    // Once the clock is past the marker: `/leaderz` is 200, a fresh proof with the nonce
+    // goes through, and the captured one is still refused.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if b.get("/leaderz").await.0 == StatusCode::OK {
+            break;
+        }
+        assert!(Instant::now() < deadline, "/leaderz never 200");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(now().unix_timestamp() > marker);
+    let fresh = key.proof_with_nonce("POST", renew_htu, Some(&token), Some(&nonce), now());
+    let resp = renew(&b, fresh).await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    // The nonce `a` gave is accepted by `b`: both started from the same keys file.
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let resp = renew(&b, captured).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The takeover's schema and record-format gates (ADR-0037 section 9; plan PR 7b-2b): a
+/// standby that started on a database this build runs on does not lead once the database
+/// says it needs a newer reader (`attenuo store activate-format` ran meanwhile), nor once a
+/// migration this build does not run on was applied. Its takeover fails before it writes
+/// anything (the audit head does not move), and it serves once the database is one it can
+/// lead on again (the migration taken back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build() {
+    let Some(db) =
+        Db::new("a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build").await
+    else {
+        return;
+    };
+    let head = |db: &Db| -> i64 {
+        db.admin
+            .with_raw_tx(|tx| tx.value_i64("SELECT seq FROM audit_head WHERE id = 1"))
+            .unwrap()
+    };
+    let newer = attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION + 1;
+    let reader = attenuo_audit::postgres::READER_VERSION + 1;
+    // The reader version only grows (a trigger keeps it so): that case comes last, undone
+    // by nothing.
+    let cases = [
+        (
+            format!(
+                "INSERT INTO schema_migrations (version, compatible_from, description) \
+                 VALUES ({newer}, {newer}, 'from a newer build')"
+            ),
+            Some(format!(
+                "DELETE FROM schema_migrations WHERE version = {newer}"
+            )),
+        ),
+        (
+            format!("UPDATE audit_meta SET value = '{reader}' WHERE key = 'min_reader_version'"),
+            None,
+        ),
+    ];
+    let (a, b) = two_paused(&db).await;
+    let c = db.node("c").await;
+    c.state().leadership.pause_ticks(true);
+    assert_eq!(c.tick().await, Role::Standby);
+    drop(a);
+    // Each case on a standby of its own: `b`, then `c` (a node that took the lease back
+    // itself, in the same term, runs no takeover).
+    let mut epoch = 1;
+    for (node, (change, undo)) in [&b, &c].into_iter().zip(cases) {
+        let failed_before = takeover_count(node, false);
+        db.admin.execute_batch(&change).unwrap();
+        let at = head(&db);
+        db.run_out();
+        epoch += 1;
+        assert_eq!(node.tick().await, Role::Leader { epoch });
+        assert_eq!(node.ready().await, None, "led after: {change}");
+        assert_eq!(takeover_count(node, false), failed_before + 1);
+        assert_eq!(head(&db), at, "the refused takeover wrote a record");
+        let Some(undo) = undo else { break };
+        // Fixed: it leads after its back-off.
+        db.admin.execute_batch(&undo).unwrap();
+        assert!(eventually(|| node.state().leadership.state().role == Role::Standby).await);
+        node.state().leadership.pause_ticks(false);
+        epoch = eventually_serving(node).await.expect("serves once fixed");
+        node.state().leadership.pause_ticks(true);
+        assert!(head(&db) > at, "no promotion record");
+    }
 }
