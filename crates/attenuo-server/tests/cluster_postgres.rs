@@ -204,20 +204,23 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        drop_schema(&self.config);
+        drop_schema(&self.admin, &self.config);
     }
 }
 
-/// Drop the schema of `config`, on a connection of its own outside any fence (a test may
-/// have deposed the fence its handles act on, and a fenced statement is then refused). A
-/// failure (a lock a node's connection still holds, a connection a test killed) is tried
-/// again for up to 30 s; a schema left over is named on stderr, never silently.
-fn drop_schema(config: &PostgresConfig) {
+/// Drop the schema of `config` with `admin`, a handle opened outside any fence when the schema
+/// was made (a test may have deposed the fence its other handles act on, and a fenced
+/// statement is then refused; it may have broken the schema, and a new handle is then
+/// refused). A failure (a lock a node's connection still holds, a connection a test killed)
+/// is tried again for up to 30 s, on a new handle too; a schema left over is named on
+/// stderr, never silently.
+fn drop_schema(admin: &PostgresLeaseStore, config: &PostgresConfig) {
     let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", config.schema);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let result = PostgresLeaseStore::open(config, &Fence::new())
-            .and_then(|admin| admin.execute_batch(&sql));
+        let result = admin.execute_batch(&sql).or_else(|_| {
+            PostgresLeaseStore::open(config, &Fence::new()).and_then(|a| a.execute_batch(&sql))
+        });
         match result {
             Ok(()) => return,
             Err(e) if Instant::now() >= deadline => {
@@ -1307,16 +1310,18 @@ impl Held {
     /// Send the rest of the body and read the answer: the status and the JSON body.
     async fn finish(mut self) -> (u16, Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        self.conn.write_all(&self.rest).await.unwrap();
-        self.conn.flush().await.unwrap();
+        // A route that reads no body may have answered and closed already: the write then
+        // fails, and the answer is read all the same.
+        let _ = self.conn.write_all(&self.rest).await;
+        let _ = self.conn.flush().await;
         let mut answer = String::new();
-        tokio::time::timeout(
+        let read = tokio::time::timeout(
             Duration::from_secs(30),
             self.conn.read_to_string(&mut answer),
         )
         .await
-        .expect("an answer")
-        .unwrap();
+        .expect("an answer");
+        assert!(read.is_ok() || !answer.is_empty(), "{read:?}");
         let status = answer
             .split(' ')
             .nth(1)

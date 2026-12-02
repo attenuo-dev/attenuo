@@ -77,6 +77,8 @@ pub(crate) struct Schema {
     /// The leader fence of the test's node: the schema's lease is taken at once and the
     /// fence pinned (`lead_for_tests`), so every handle of the test leads.
     pub(crate) fence: Fence,
+    /// A handle outside the fence, opened before the test runs, that drops the schema.
+    dropper: PostgresLeaseStore,
 }
 
 impl Schema {
@@ -85,10 +87,12 @@ impl Schema {
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
         let fence = lead_for_tests(&config).expect("lead the fresh schema");
         let admin = PostgresLeaseStore::open(&config, &fence).expect("open it");
+        let dropper = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
         Self {
             config,
             admin,
             fence,
+            dropper,
         }
     }
 
@@ -101,20 +105,23 @@ impl Schema {
 
 impl Drop for Schema {
     fn drop(&mut self) {
-        drop_schema(&self.config);
+        drop_schema(&self.dropper, &self.config);
     }
 }
 
-/// Drop the schema of `config`, on a connection of its own outside any fence (a test may
-/// have deposed the fence its handles act on, and a fenced statement is then refused). A
-/// failure (a lock a node's connection still holds, a connection a test killed) is tried
-/// again for up to 30 s; a schema left over is named on stderr, never silently.
-pub(crate) fn drop_schema(config: &PostgresConfig) {
+/// Drop the schema of `config` with `admin`, a handle opened outside any fence when the schema
+/// was made (a test may have deposed the fence its other handles act on, and a fenced
+/// statement is then refused; it may have broken the schema, and a new handle is then
+/// refused). A failure (a lock a node's connection still holds, a connection a test killed)
+/// is tried again for up to 30 s, on a new handle too; a schema left over is named on
+/// stderr, never silently.
+pub(crate) fn drop_schema(admin: &PostgresLeaseStore, config: &PostgresConfig) {
     let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", config.schema);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let result = PostgresLeaseStore::open(config, &Fence::new())
-            .and_then(|admin| admin.execute_batch(&sql));
+        let result = admin.execute_batch(&sql).or_else(|_| {
+            PostgresLeaseStore::open(config, &Fence::new()).and_then(|a| a.execute_batch(&sql))
+        });
         match result {
             Ok(()) => return,
             Err(e) if Instant::now() >= deadline => {

@@ -111,7 +111,7 @@ impl Bare {
 
 impl Drop for Bare {
     fn drop(&mut self) {
-        crate::drop_schema(&self.config);
+        crate::drop_schema(&self.admin, &self.config);
     }
 }
 
