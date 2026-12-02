@@ -1825,16 +1825,19 @@ pub async fn reload_policies(
                         now,
                     )
                     .map_err(|e| not_audited("admin.policies.reload", &e))?;
-                    // Poisoned only by a panic while the two plain fields were written.
-                    let mut loaded = state
-                        .loaded_policies
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.pipeline.policy().swap(e);
-                    *loaded = crate::state::LoadedPolicies {
-                        sha256: Some(d),
-                        loaded_at: now,
-                    };
+                    // Only while the request's term is the one served (see `change_memory`).
+                    state.leadership.change_memory(|| {
+                        // Poisoned only by a panic while the two plain fields were written.
+                        let mut loaded = state
+                            .loaded_policies
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.pipeline.policy().swap(e);
+                        *loaded = crate::state::LoadedPolicies {
+                            sha256: Some(d),
+                            loaded_at: now,
+                        };
+                    })?;
                     Ok::<_, ApiError>(audit_id)
                 })
                 .await?;
@@ -2052,8 +2055,11 @@ pub async fn reload_operators(
                     .map_err(|e| not_audited("admin.operators.reload", &e))?,
                 )
             };
-            new.warn_expired(now, "by the reload");
-            state.admin_credentials.swap(new);
+            // Only while the request's term is the one served (see `change_memory`).
+            state.leadership.change_memory(|| {
+                new.warn_expired(now, "by the reload");
+                state.admin_credentials.swap(new);
+            })?;
             Ok::<_, ApiError>(audit_id)
         })
         .await?;
@@ -2335,7 +2341,10 @@ pub async fn reload_agents(
                     .map_err(|e| not_audited(TOOL, &e))?,
                 )
             };
-            state.clients.swap(swapped);
+            // Only while the request's term is the one served (see `change_memory`).
+            state
+                .leadership
+                .change_memory(|| state.clients.swap(swapped))?;
             Ok::<_, ApiError>(audit_id)
         })
         .await?;

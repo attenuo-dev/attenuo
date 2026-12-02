@@ -150,7 +150,8 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
         not_audited(TOOL, &e)
     })?;
     let not_after_unix = new.not_after_unix();
-    tls.swap(new);
+    // Only while the request's term is the one served (see `change_memory`).
+    state.leadership.change_memory(|| tls.swap(new))?;
     state.metrics.tls_certificate_not_after(not_after_unix);
     state.metrics.tls_reload(true);
     tracing::info!(

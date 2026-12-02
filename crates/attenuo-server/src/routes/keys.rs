@@ -363,24 +363,31 @@ pub async fn reload_keys(
     let (audit_signing_kid, audit_id) = state
         .blocking(move |state| {
             let _reloading = reloading;
-            // The audit log trusts every key the file lists, the previous ones too, before
-            // anything is swapped: checkpoints another node signed with them (a leader that
-            // rotated its key while this node stood by) verify here from now on.
-            state.audit.trust_checkpoint_keys(&new.checkpoint_keys);
-            if !changed && !reconnected && other_paths {
-                // The same keys from other files: only what an agents reload compares changes.
-                state.keys.swap(new);
-            } else if changed || reconnected {
-                // The verifying set first, then the audit signer: a checkpoint signed with the
-                // new key is never checked against a set without it. A request in flight
-                // finishes with the snapshot it took.
-                let signer = new.issuer.detached_signer();
-                state.keys.swap(new);
-                if let Err(e) = state.audit.set_checkpoint_signer(signer) {
-                    // Not expected: the server always signs checkpoints.
-                    tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
+            // Only while the request's term is the one served (a takeover's reload: while it
+            // runs), checked under the reload lock, right before the swaps.
+            let trusted = new.checkpoint_keys.clone();
+            state.leadership.change_memory(|| {
+                if !changed && !reconnected && other_paths {
+                    // The same keys from other files: only what an agents reload compares
+                    // changes.
+                    state.keys.swap(new);
+                } else if changed || reconnected {
+                    // The verifying set first, then the audit signer: a checkpoint signed with
+                    // the new key is never checked against a set without it. A request in
+                    // flight finishes with the snapshot it took.
+                    let signer = new.issuer.detached_signer();
+                    state.keys.swap(new);
+                    if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+                        // Not expected: the server always signs checkpoints.
+                        tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
+                    }
                 }
-            }
+                // The audit log trusts the keys the file lists, the previous ones too, and no
+                // other (its own signer stays trusted): checkpoints another node signed with
+                // them (a leader that rotated its key while this node stood by) verify here
+                // from now on, and those of a key the file dropped no longer do.
+                state.audit.trust_checkpoint_keys(&trusted);
+            })?;
             // In a takeover, the stores' checkpoint signer may run from here: it signs with
             // the key the file names.
             state.leadership.keys_in_force();
@@ -396,9 +403,9 @@ pub async fn reload_keys(
             );
             let kid = state.audit.checkpoint_signer_kid();
             let id = audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack);
-            (kid, id)
+            Ok::<_, ApiError>((kid, id))
         })
-        .await;
+        .await?;
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,

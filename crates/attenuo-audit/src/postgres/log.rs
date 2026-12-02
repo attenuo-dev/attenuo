@@ -1495,9 +1495,33 @@ impl AuditLog for PostgresAudit {
     }
 
     fn trust_checkpoint_keys(&self, keys: &CheckpointKeys) {
-        for (kid, key) in keys.entries() {
-            self.inner.trust.add(kid.to_owned(), key.to_vec());
-        }
+        // A key that signed a checkpoint the log still holds stays trusted until that
+        // checkpoint is pruned: dropped, its rows would count as unsigned, and the signer could
+        // sign no boundary they hold (the server keeps such a key in its verifying set too,
+        // unless told to drop it). When they cannot be read, no key is dropped.
+        let retained = self.signing_kids().ok();
+        let kept: Vec<(String, Vec<u8>)> = self
+            .inner
+            .trust
+            .keys()
+            .into_iter()
+            .filter(|(kid, _)| retained.as_ref().is_none_or(|r| r.contains(kid)))
+            .collect();
+        // The handle's own signer stays trusted: it signs from here on.
+        let own = self
+            .inner
+            .checkpointing
+            .as_ref()
+            .map(|c| c.signer())
+            .map(|s| (s.kid(), s.public_key()));
+        self.inner.trust.replace(
+            kept.into_iter()
+                .chain(
+                    keys.entries()
+                        .map(|(kid, key)| (kid.to_owned(), key.to_vec())),
+                )
+                .chain(own),
+        );
     }
 
     /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`):

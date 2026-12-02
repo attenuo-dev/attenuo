@@ -431,10 +431,12 @@ fn a_committed_prune_is_answered_as_done_when_deposed_after() {
     let schema = Schema::new(config);
     let issuer = issuer();
     let log = Arc::new(signed(&schema, &issuer, 2));
+    // Settled after each append: the signer signs one boundary a pass (the newest it sees),
+    // so appends it did not watch one by one may leave no checkpoint at 4.
     for i in 1..=6 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
-    log.settle_checkpoints().unwrap();
     let cfg = schema.config.clone();
     let admin = PostgresLeaseStore::open(&schema.config, &Fence::new()).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -500,10 +502,12 @@ fn a_committed_prune_answers_another_read_error() {
     let schema = Schema::new(config);
     let issuer = issuer();
     let log = Arc::new(signed(&schema, &issuer, 2));
+    // Settled after each append: the signer signs one boundary a pass (the newest it sees),
+    // so appends it did not watch one by one may leave no checkpoint at 4.
     for i in 1..=6 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
-    log.settle_checkpoints().unwrap();
     let admin = PostgresLeaseStore::open(&schema.config, &Fence::new()).unwrap();
     let same = Arc::clone(&log);
     // After the commit, the next fenced read finds the checkpoints gone (a broken schema).

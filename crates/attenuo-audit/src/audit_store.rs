@@ -81,14 +81,20 @@ pub trait AuditLog: AuditSink {
     /// [`SqliteAudit::with_checkpointing`].
     fn checkpoint_signer_kid(&self) -> Option<String>;
 
-    /// Trust the checkpoints and anchors signed by `keys` too, from now on (the server's
-    /// verifying set after a keys reload, the keys a rotation retired among them). A key
-    /// trusted once stays trusted for the life of the handle. Where a checkpoint that does
-    /// not verify counts as unsigned (Postgres, `with_trusted_keys`), a node that never
-    /// learned a key another node signed with takes that node's checkpoints for unsigned
-    /// rows, and its signer then refuses the seqs they hold. The default does nothing: the
-    /// SQLite and memory logs keep every checkpoint row as signed and check signatures only
-    /// in `verify`.
+    /// Trust the checkpoints and anchors signed by `keys`, and by the handle's own
+    /// checkpoint signer, from now on, and no other key (the server's verifying set after a
+    /// keys reload: the current key and the previous ones the file lists), except a key that
+    /// signed a checkpoint the log still holds, which stays trusted until that checkpoint is
+    /// pruned. So a key the file no longer lists that signed nothing still held is no longer
+    /// trusted: a checkpoint it signs later counts as an unsigned row. One that signed a
+    /// checkpoint still held stays, so the signer can go on past it; as on SQLite, where
+    /// such rows stay counted and `verify` with the server's verifying set fails on them once
+    /// the key left that set (the keys reload refuses dropping such a key unless told to).
+    /// Where a checkpoint that does not verify counts as unsigned (Postgres,
+    /// `with_trusted_keys`), a node that never learned a key another node signed with takes
+    /// that node's checkpoints for unsigned rows, and its signer then refuses the seqs they
+    /// hold. The default does nothing: the SQLite and memory logs keep every checkpoint row
+    /// as signed and check signatures only in `verify`.
     fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) {
         let _ = keys;
     }

@@ -705,3 +705,36 @@ fn a_standby_signs_on_after_it_trusts_a_rotated_key() {
     let report = standby.verify_chain_signed(&both).unwrap();
     assert!(report.ok, "{report:?}");
 }
+
+/// The keys reload's trust is the file's: a key the file no longer lists is no longer
+/// trusted, so a checkpoint it signs from then on counts as an unsigned row; listed again it
+/// is trusted again. A key that signed a checkpoint the log still holds stays trusted, so the
+/// signer can go on past that checkpoint (as on SQLite, where such rows stay counted and only
+/// `verify` with the server's verifying set fails on them). The handle's own signer stays
+/// trusted throughout.
+#[test]
+fn a_key_the_file_no_longer_lists_is_no_longer_trusted() {
+    let Some(schema) = setup("a_key_the_file_no_longer_lists_is_no_longer_trusted") else {
+        return;
+    };
+    let (first, rotated) = (issuer(), issuer());
+    let newest = |log: &PostgresAudit| log.last_checkpoint().unwrap().map(|c| c.seq);
+    let standby = signed(&schema, &rotated, 100).with_trusted_keys(&keys(&first));
+    standby.trust_checkpoint_keys(&keys(&rotated));
+    // A checkpoint the removed key signs after the reload is not accepted.
+    let other = signed(&schema, &first, 1);
+    other.append(record(0)).unwrap();
+    other.settle_checkpoints().unwrap();
+    assert_eq!(newest(&other), Some(1));
+    assert_eq!(newest(&standby), None, "a removed key is still trusted");
+    standby.trust_checkpoint_keys(&keys_of(&[&first, &rotated]));
+    assert_eq!(newest(&standby), Some(1));
+    // Now it signed a checkpoint the log holds: it stays trusted, listed or not.
+    standby.trust_checkpoint_keys(&keys(&rotated));
+    assert_eq!(newest(&standby), Some(1));
+    // Its own signer is trusted whatever the file lists.
+    standby.trust_checkpoint_keys(&keys(&first));
+    standby.append(record(1)).unwrap();
+    assert_eq!(standby.checkpoint_signed(now()).unwrap().seq, 2);
+    assert_eq!(newest(&standby), Some(2));
+}

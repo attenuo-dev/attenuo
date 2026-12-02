@@ -46,31 +46,43 @@ use crate::state::AppState;
 /// (`urn:attenuo:admin:cluster.takeover`).
 pub const TAKEOVER_OPERATOR: &str = "cluster.takeover";
 
-/// Make `state`'s leadership run [`reload_files`] at each new term. Nothing on a single node.
+/// Make `state`'s leadership run [`reload_files`] at each new term, and put back what a
+/// failed one changed. Nothing on a single node.
 pub(crate) fn install(state: &Arc<AppState>) {
     if state.leadership.is_single() {
         return;
     }
+    // What was in force before the reload that runs now: taken when it starts, put back when
+    // it failed (a refusal, a panic, or the time limit: the leadership calls the undo after
+    // it withdrew the stores' admission), dropped when it succeeded.
+    let before: Arc<std::sync::Mutex<Option<InForce>>> = Arc::default();
     let weak = Arc::downgrade(state);
+    let kept = Arc::clone(&before);
     state.leadership.install_takeover(Box::new(move |_pair| {
         let weak = weak.clone();
+        let kept = Arc::clone(&kept);
         Box::pin(async move {
             let Some(state) = weak.upgrade() else {
                 return Err("the server is stopping".to_owned());
             };
-            // Put back on a refusal, and also when the reload panics or is cut off at its
-            // time limit (the future is dropped): the guard runs on drop.
-            let mut guard = PutBack {
-                state: state.clone(),
-                before: Some(InForce::take(&state)),
-            };
-            let out = reload_files(&state).await;
-            if out.is_ok() {
-                guard.before = None;
-            }
-            out
+            *kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
+            reload_files(&state).await
         })
     }));
+    let weak = Arc::downgrade(state);
+    state
+        .leadership
+        .install_takeover_undo(Box::new(move |succeeded| {
+            let taken = before
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let (false, Some(before), Some(state)) = (succeeded, taken, weak.upgrade()) {
+                before.put_back(&state);
+            }
+        }));
 }
 
 fn who() -> AdminIdentity {
@@ -87,20 +99,6 @@ fn outcome<T>(set: &str, r: Result<T, ApiError>) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) if e.stable_code() == "reload_unavailable" => Ok(()),
         Err(e) => Err(format!("{set}: {} ({})", e.stable_code(), e.detail)),
-    }
-}
-
-/// Puts `before` back when dropped with it still set.
-struct PutBack {
-    state: Arc<AppState>,
-    before: Option<InForce>,
-}
-
-impl Drop for PutBack {
-    fn drop(&mut self) {
-        if let Some(before) = self.before.take() {
-            before.put_back(&self.state);
-        }
     }
 }
 
@@ -140,12 +138,17 @@ impl InForce {
         state.clients.swap(self.clients);
         let kid = self.keys.issuer.key_id();
         let signer = self.keys.issuer.detached_signer();
+        let trusted = self.keys.checkpoint_keys.clone();
         state.keys.put_back(self.keys);
         if state.audit.checkpoint_signer_kid().as_deref() != Some(kid.as_str()) {
+            // Blocking (it waits for a checkpoint transaction that holds the key): the undo
+            // runs on the blocking pool.
             if let Err(e) = state.audit.set_checkpoint_signer(signer) {
                 tracing::error!(error = %e, "the audit checkpoint signer was not put back");
             }
         }
+        // The checkpoint keys trusted before, and no key the failed reload's file added.
+        state.audit.trust_checkpoint_keys(&trusted);
         tracing::warn!("takeover reload refused: every file set in memory is as it was before it");
     }
 }

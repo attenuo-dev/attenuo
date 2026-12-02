@@ -103,6 +103,31 @@ impl Trust {
             .clear();
     }
 
+    /// The keys trusted now.
+    pub(super) fn keys(&self) -> Vec<(String, Vec<u8>)> {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Trust exactly `keys` from now on: a key not among them is no longer trusted, and the
+    /// signatures remembered as checked (verified or not) are forgotten, so each row is
+    /// checked again under the new set.
+    pub(super) fn replace(&self, keys: impl IntoIterator<Item = (String, Vec<u8>)>) {
+        *self.keys.lock().unwrap_or_else(PoisonError::into_inner) = keys.into_iter().collect();
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Whether `cp` carries a valid signature by a trusted key.
     fn checkpoint(&self, cp: &Checkpoint) -> bool {
         self.verifies(

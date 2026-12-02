@@ -117,6 +117,11 @@ pub type TakeoverHook = Box<
         + Sync,
 >;
 
+/// What puts back the file sets a takeover reload changed, when it failed (`false`), or
+/// drops what it kept to do so, when it succeeded (`true`); set by [`crate::takeover`]. It
+/// runs on the blocking pool, after the stores' admission was withdrawn.
+pub type TakeoverUndo = Box<dyn Fn(bool) + Send + Sync>;
+
 /// The longest wait between two takeover reloads after failed ones.
 pub const MAX_RELOAD_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -124,9 +129,10 @@ pub const MAX_RELOAD_BACKOFF: Duration = Duration::from_secs(30);
 /// up to [`MAX_RELOAD_BACKOFF`].
 pub const FIRST_RELOAD_BACKOFF: Duration = Duration::from_secs(1);
 
-/// The longest a takeover reload may run on a node without a lease (with one, it is half the
-/// time the lease lets the node act after a renewal: the TTL less the margin).
-const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a takeover reload may run. The lease is renewed meanwhile (the node does not
+/// serve, and the stores admit only the reload's own work), so a reload may take longer than
+/// the lease's TTL; past this bound it fails, the node steps down and another node may lead.
+pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The node's wait after failed takeover reloads, across terms: while it runs, the node does
 /// not try to take the lease (with one) and no request starts a reload.
@@ -217,6 +223,14 @@ pub struct Leadership {
     /// One takeover reload at a time.
     reloading: tokio::sync::Mutex<()>,
     takeover: std::sync::OnceLock<TakeoverHook>,
+    undo: std::sync::OnceLock<TakeoverUndo>,
+    /// The (term, epoch) whose takeover reload runs now: its own work may change what the
+    /// node enforces from memory ([`change_memory`](Self::change_memory)).
+    taking_over: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Held by every in-memory change of enforcement state, from its check to its end, and
+    /// by the end of a takeover: a change either ends before the takeover's end, or is
+    /// checked after it.
+    changing: std::sync::Mutex<()>,
     counters: Arc<ClusterCounters>,
     /// The wait after failed takeover reloads, shared with the lease's thread.
     backoff: Arc<std::sync::Mutex<Backoff>>,
@@ -261,6 +275,9 @@ impl Leadership {
             ready: std::sync::Mutex::new(None),
             reloading: tokio::sync::Mutex::new(()),
             takeover: std::sync::OnceLock::new(),
+            undo: std::sync::OnceLock::new(),
+            taking_over: std::sync::Mutex::new(None),
+            changing: std::sync::Mutex::new(()),
             counters,
             backoff,
             reload_timeout: std::sync::Mutex::new(reload_timeout),
@@ -364,6 +381,60 @@ impl Leadership {
         }
     }
 
+    /// Whether the work on this thread may change what this node enforces from memory now
+    /// (see [`change_memory`](Self::change_memory)).
+    fn may_change_memory(&self) -> bool {
+        if self.is_single() {
+            return true;
+        }
+        match Scope::current() {
+            Some(Scope::Term { term, epoch }) => self.serving() == Some((term, epoch)),
+            Some(Scope::Takeover { term, epoch }) => {
+                *self
+                    .taking_over
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == Some((term, epoch))
+                    && self.held_epoch() == Some(epoch)
+                    && self.state().term == term
+            }
+            Some(Scope::Serving) => self.is_serving(),
+            None => false,
+        }
+    }
+
+    /// Run `change`, a change of what this node enforces from memory (a reload's swap of
+    /// policies, operators, agents and peps, keys and the audit signer, the TLS
+    /// certificate), only when the work on this thread may still act: a request in the
+    /// (term, epoch) it was admitted in, while the node serves that very pair; the takeover
+    /// reload of its own pair while it runs; the server's own threads while the node serves.
+    /// Otherwise `503 not_leader`, and nothing changes. The caller holds the set's reload
+    /// lock: a takeover reloads every set under the same locks, so a change that passed the
+    /// check just before the node left its term is reloaded over by the next takeover.
+    /// Every such change in the server goes through here (a test reads the sources).
+    ///
+    /// # Errors
+    ///
+    /// `503 not_leader` when the work may not act now.
+    pub(crate) fn change_memory<R>(
+        &self,
+        change: impl FnOnce() -> R,
+    ) -> Result<R, crate::error::ApiError> {
+        let _one = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.may_change_memory() {
+            tracing::warn!(
+                scope = ?Scope::current(),
+                "a change of what this node enforces was refused: its request's term is not \
+                 the one served"
+            );
+            return Err(attenuo_audit::AuditError::NotLeader { epoch: None }.into());
+        }
+        Ok(change())
+    }
+
     /// The takeover reload on this thread ([`Scope::Takeover`]) has put the file's keys in
     /// force (the verifying set, the trusted checkpoint keys and the audit signer): the
     /// stores' own threads (the checkpoint signer, the drain) may act from now on. Nothing
@@ -430,6 +501,11 @@ impl Leadership {
         let _ = self.takeover.set(hook);
     }
 
+    /// Set what puts back the sets a failed takeover reload changed. The first call wins.
+    pub fn install_takeover_undo(&self, undo: TakeoverUndo) {
+        let _ = self.undo.set(undo);
+    }
+
     /// The counters the metrics read.
     pub fn counters(&self) -> Arc<ClusterCounters> {
         Arc::clone(&self.counters)
@@ -451,10 +527,21 @@ impl Leadership {
     /// long after each failure in a row, at most [`MAX_RELOAD_BACKOFF`]; while it waits it
     /// does not take the lease, and no request starts a reload. A node that holds a new term
     /// during the wait steps down at once.
-    pub async fn ensure_ready(&self) {
+    ///
+    /// The reload runs in a task of its own: a caller that goes away (a client that hung up)
+    /// changes nothing, and every outcome (done, failed, put back, stepped down) happens
+    /// whether or not anyone still waits.
+    pub async fn ensure_ready(self: &Arc<Self>) {
         let Some(pair) = self.owed() else {
             return;
         };
+        let me = Arc::clone(self);
+        // A panic in the task is a bug: the caller finds the node not serving.
+        let _ = tokio::spawn(async move { me.take_over(pair).await }).await;
+    }
+
+    /// The body of [`ensure_ready`](Self::ensure_ready), in its own task.
+    async fn take_over(self: Arc<Self>, pair: (u64, u64)) {
         let _one = self.reloading.lock().await;
         if self.owed() != Some(pair) {
             return;
@@ -471,6 +558,10 @@ impl Leadership {
             // The epoch went meanwhile: nothing to take over.
             return;
         }
+        *self
+            .taking_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pair);
         let limit = *self
             .reload_timeout
             .lock()
@@ -504,6 +595,9 @@ impl Leadership {
             }
             None => Ok(()),
         };
+        // The takeover's own work ends here: a reload step still running on the blocking
+        // pool (cut off at the time limit) changes nothing from now on.
+        self.end_takeover();
         let outcome = outcome.and_then(|()| {
             if self.admit(pair) {
                 Ok(())
@@ -513,6 +607,9 @@ impl Leadership {
         });
         match outcome {
             Ok(()) => {
+                if let Some(undo) = self.undo.get() {
+                    undo(true);
+                }
                 self.counters.takeover_reloads[0].fetch_add(1, Ordering::Relaxed);
                 *self
                     .backoff
@@ -526,7 +623,19 @@ impl Leadership {
             }
             Err(e) => {
                 self.counters.takeover_reloads[1].fetch_add(1, Ordering::Relaxed);
+                // Nothing is admitted any more, then the sets are put back: no store work
+                // runs at the epoch with the sets of the failed reload, or half put back.
                 self.withdraw();
+                let me = Arc::clone(&self);
+                let put_back = tokio::task::spawn_blocking(move || {
+                    if let Some(undo) = me.undo.get() {
+                        undo(false);
+                    }
+                })
+                .await;
+                if put_back.is_err() {
+                    tracing::error!("putting back the sets of a failed takeover reload panicked");
+                }
                 let (wait, log) = self
                     .backoff
                     .lock()
@@ -545,6 +654,19 @@ impl Leadership {
                 self.step_down(pair);
             }
         }
+    }
+
+    /// The takeover's own work may change nothing more in memory; a change that passed its
+    /// check before has ended.
+    fn end_takeover(&self) {
+        let _one = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self
+            .taking_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The stores admit the takeover of `pair` (with a lease): false when the fence no
@@ -706,7 +828,7 @@ impl JobTimer {
     /// Resolves when the job should run: at a tick, or a takeover, while `leadership` serves;
     /// with the scope the run goes under ([`Scope::Term`] of the pair served), so a run that
     /// outlives the term acts no more.
-    pub(crate) async fn next(&mut self, leadership: &Leadership) -> Option<Scope> {
+    pub(crate) async fn next(&mut self, leadership: &Arc<Leadership>) -> Option<Scope> {
         loop {
             tokio::select! {
                 _ = self.tick.tick() => {}
@@ -1176,15 +1298,30 @@ pub(crate) mod lease {
             if std::mem::take(&mut self.panic_next) {
                 panic!("a tick made to panic by a test");
             }
-            // While the node waits after failed takeover reloads it does not take the lease:
-            // it renews one it holds and otherwise only looks.
+            // While the node waits after failed takeover reloads it does not lead: it does not
+            // take the lease, and one it still holds (a step down judged too late, as after a
+            // reload cut off past its self-fence) it gives up at once, so a healthy standby
+            // takes over at its next tick instead of after this node's wait.
             let held_off = self
                 .backoff
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .holding(tokio::time::Instant::now());
             let out = if held_off {
-                lease.observe()
+                match lease.observe() {
+                    Ok(LeaderRole::Leader { epoch }) => {
+                        tracing::warn!(
+                            epoch,
+                            "this node holds the lease while it waits after a failed takeover \
+                             reload: it steps down"
+                        );
+                        lease.step_down().map(|()| LeaderRole::Standby {
+                            leader: None,
+                            epoch,
+                        })
+                    }
+                    other => other,
+                }
             } else {
                 lease.tick()
             };
@@ -1245,12 +1382,8 @@ impl Leadership {
         let backoff = Arc::new(std::sync::Mutex::new(Backoff::default()));
         // Before the first tick: from it on, the stores act only as admitted (`ensure_ready`).
         lease.fence().require_admission();
-        // Half the time a renewal lets the node act: a reload never outlives the self-fence
-        // of the renewal before it began, and the node steps down while it still leads.
-        let timeout = {
-            let config = lease.config();
-            config.ttl.saturating_sub(config.margin) / 2
-        };
+        // The lease is renewed while the reload runs (see `RELOAD_TIMEOUT`).
+        let timeout = RELOAD_TIMEOUT;
         let node = lease::LeaseNode::start(
             lease,
             role.clone(),
@@ -1394,7 +1527,7 @@ mod tests {
     async fn a_job_timer_is_quiet_on_a_standby_and_runs_at_once_on_takeover() {
         use std::time::Duration;
         let period = Duration::from_secs(60);
-        let l = Leadership::manual(None);
+        let l = Arc::new(Leadership::manual(None));
         let mut timer = JobTimer::new(period, &l);
         let start = tokio::time::Instant::now();
         // Ten periods on a standby: no run. With paused time the runtime jumps over the ticks.
@@ -1443,7 +1576,7 @@ mod tests {
     /// standby in between.
     #[tokio::test(start_paused = true)]
     async fn a_new_term_is_served_only_after_its_takeover_reload() {
-        let l = Leadership::manual(None);
+        let l = Arc::new(Leadership::manual(None));
         let runs = Arc::new(AtomicU64::new(0));
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (r, f) = (runs.clone(), fail.clone());
@@ -1550,7 +1683,7 @@ mod tests {
     /// down at once, with no reload, however many requests come. A success ends the wait.
     #[tokio::test(start_paused = true)]
     async fn failed_reloads_back_off_across_terms() {
-        let l = Leadership::manual(None);
+        let l = Arc::new(Leadership::manual(None));
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let f = fail.clone();
         let runs = counting_hook(&l, move |_| {
@@ -1818,7 +1951,7 @@ mod tests {
         const PLACES: &[(&str, usize, &str)] = &[
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
-            ("cluster.rs", 1, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced"),
+            ("cluster.rs", 3, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the put back of a failed takeover (no store)"),
             ("lib.rs", 16, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: Scope::Serving"),
@@ -1879,6 +2012,209 @@ mod tests {
             found, listed,
             "a place that starts work apart from its request changed: say in PLACES how its \
              work gets its scope (crate::cluster::Scope)"
+        );
+    }
+
+    /// The sources of the server, without tests, comments, and (with `squeeze`) blanks.
+    fn sources(squeeze: bool) -> Vec<(String, String)> {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rs_files(&root, &mut files);
+        let mut out = Vec::new();
+        for file in &files {
+            let name = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if name.ends_with("_tests.rs") || name.ends_with("/tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(file).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let lines = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+            let code = if squeeze {
+                lines
+                    .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+                    .collect()
+            } else {
+                lines.collect::<Vec<_>>().join("\n")
+            };
+            out.push((name, code));
+        }
+        out.sort();
+        out
+    }
+
+    /// Every change of what the node enforces from memory goes through
+    /// [`Leadership::change_memory`], which refuses work whose term is not the one served
+    /// (round three of the PR 7b-1 review: a reload admitted in term 1 swapped the keys in term
+    /// 3). A call of a mutator of the sets in force outside it fails this test, unless listed
+    /// with its reason; so does a new field of interior mutability anywhere in the server,
+    /// until it says what it holds and why a request of another term cannot loosen it.
+    #[test]
+    fn every_change_of_what_the_node_enforces_checks_the_term() {
+        const GUARDED: &str = "inside Leadership::change_memory";
+        // The mutators of the sets in force, as they read with no blanks.
+        const MUTATORS: &[&str] = &[
+            ".swap(",
+            ".put_back(",
+            "set_checkpoint_signer(",
+            "trust_checkpoint_keys(",
+            ".loaded_policies.write()",
+        ];
+        // (file, mutator, how many, why it may run)
+        const CALLS: &[(&str, &str, usize, &str)] = &[
+            ("routes/keys.rs", ".swap(", 2, GUARDED),
+            ("routes/keys.rs", "set_checkpoint_signer(", 1, GUARDED),
+            ("routes/keys.rs", "trust_checkpoint_keys(", 1, GUARDED),
+            ("routes/admin.rs", ".swap(", 3, GUARDED),
+            ("routes/admin.rs", ".loaded_policies.write()", 1, GUARDED),
+            ("routes/tls_reload.rs", ".swap(", 1, GUARDED),
+            (
+                "takeover.rs",
+                ".swap(",
+                3,
+                "the put back of a failed takeover, after the stores' admission was withdrawn",
+            ),
+            ("takeover.rs", ".put_back(", 2, "as above"),
+            ("takeover.rs", "set_checkpoint_signer(", 1, "as above"),
+            ("takeover.rs", "trust_checkpoint_keys(", 1, "as above"),
+            ("takeover.rs", ".loaded_policies.write()", 1, "as above"),
+            (
+                "client_spiffe_endpoint.rs",
+                ".swap(",
+                1,
+                "an atomic flag, not a set in force",
+            ),
+            ("forwarded.rs", ".swap(", 1, "a log counter"),
+            ("listen.rs", ".swap(", 1, "a log flag"),
+            ("metrics.rs", ".swap(", 1, "a metric"),
+            ("telemetry.rs", ".swap(", 1, "the exporter's state"),
+        ];
+        // (file, interior-mutable fields, what they hold)
+        const FIELDS: &[(&str, usize, &str)] = &[
+            ("routes/authzen.rs", 1, "one request's own state"),
+            ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
+            ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
+            ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
+            ("authz/shared_policy.rs", 1, "the policy set in force: changed through change_memory"),
+            ("audit_export/mod.rs", 5, "the export thread's state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
+            ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
+            ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
+            ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
+            ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
+            ("cluster.rs", 22, "the leadership's own state"),
+            ("dpop.rs", 8, "proof jtis seen (only refuses more) and the liveness beat"),
+            ("early_close.rs", 1, "one response's own state"),
+            ("forwarded.rs", 4, "log counters"),
+            ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
+            ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
+            ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
+            ("metrics.rs", 109, "metrics, read by no decision"),
+            ("notify.rs", 8, "the notifier threads' state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("operators.rs", 1, "the operators in force: changed through change_memory"),
+            ("sink.rs", 11, "the delivery thread's state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("state.rs", 5, "the loaded policies' digest (changed through change_memory) and the reload locks"),
+            ("telemetry.rs", 6, "the tracing exporter's state"),
+            ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
+            ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
+        ];
+        let mut calls = std::collections::BTreeMap::new();
+        for (name, code) in sources(true) {
+            for m in MUTATORS {
+                let at: Vec<usize> = code.match_indices(m).map(|(i, _)| i).collect();
+                if at.is_empty() {
+                    continue;
+                }
+                calls.insert((name.clone(), (*m).to_owned()), at.len());
+                let Some((_, _, _, why)) = CALLS.iter().find(|(f, mm, _, _)| *f == name && mm == m)
+                else {
+                    continue;
+                };
+                if *why != GUARDED {
+                    continue;
+                }
+                for i in at {
+                    // Inside the argument list of the nearest `change_memory(` before it.
+                    let open = code[..i]
+                        .rfind("change_memory(")
+                        .unwrap_or_else(|| panic!("{name}: {m} with no change_memory before it"));
+                    let between = &code[open..i];
+                    let depth = i64::try_from(between.matches('(').count()).unwrap()
+                        - i64::try_from(between.matches(')').count()).unwrap();
+                    assert!(depth > 0, "{name}: {m} outside change_memory");
+                }
+            }
+        }
+        let listed: std::collections::BTreeMap<(String, String), usize> = CALLS
+            .iter()
+            .map(|(f, m, n, why)| {
+                assert!(!why.is_empty());
+                (((*f).to_owned(), (*m).to_owned()), *n)
+            })
+            .collect();
+        assert_eq!(
+            calls, listed,
+            "a change of a set in force changed: make it go through Leadership::change_memory, \
+             or say in CALLS why it may run in any term"
+        );
+        let field = |l: &str| {
+            let l = l.trim_start();
+            let Some((name, ty)) = l.split_once(':') else {
+                return false;
+            };
+            let name = name
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub(super) ")
+                .trim_start_matches("pub ");
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !ty.contains('=')
+                && l.trim_end().ends_with(',')
+                && [
+                    "Mutex<",
+                    "RwLock<",
+                    "Atomic",
+                    "ArcSwap",
+                    "OnceLock<",
+                    "Cell<",
+                    "Condvar",
+                ]
+                .iter()
+                .any(|t| ty.contains(t))
+        };
+        let mut fields = std::collections::BTreeMap::new();
+        for (name, code) in sources(false) {
+            let n = code.lines().filter(|l| field(l)).count();
+            if n > 0 {
+                fields.insert(name, n);
+            }
+        }
+        let listed: std::collections::BTreeMap<String, usize> = FIELDS
+            .iter()
+            .map(|(f, n, why)| {
+                assert!(!why.is_empty());
+                ((*f).to_owned(), *n)
+            })
+            .collect();
+        assert_eq!(
+            fields, listed,
+            "interior-mutable state changed: say in FIELDS what it holds, and route a change of \
+             what the node enforces through Leadership::change_memory"
         );
     }
 

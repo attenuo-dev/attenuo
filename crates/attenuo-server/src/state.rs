@@ -228,7 +228,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         leadership: crate::cluster::Leadership,
     ) -> anyhow::Result<Self> {
-        Self::from_config_with(config, clock, Storage::Sqlite(Some(leadership)))
+        Self::from_config_with(config, clock, Storage::Sqlite(Some(Box::new(leadership))))
     }
 
     /// [`AppState::from_config`] on the experimental Postgres store (ADR-0037), with a leader
@@ -1097,7 +1097,7 @@ type OpenedStores = (
 /// The store [`AppState`] opens.
 pub(crate) enum Storage {
     /// `[audit] sqlite_path`; with a leadership of the test's (`None`: the only node).
-    Sqlite(Option<crate::cluster::Leadership>),
+    Sqlite(Option<Box<crate::cluster::Leadership>>),
     /// Postgres, with a leader lease.
     #[cfg(feature = "postgres")]
     Postgres {
@@ -1170,7 +1170,7 @@ fn open_storage(
     };
     let leadership = match storage {
         Storage::Sqlite(leadership) => {
-            leadership.unwrap_or_else(crate::cluster::Leadership::single)
+            leadership.map_or_else(crate::cluster::Leadership::single, |l| *l)
         }
         #[cfg(feature = "postgres")]
         Storage::Postgres { config, leader } => {
