@@ -390,7 +390,7 @@ pub async fn reload_keys(
                 crate::cluster::Scope::current(),
                 Some(crate::cluster::Scope::Takeover { .. })
             ) {
-                state.audit.listed_checkpoint_trust(&new.checkpoint_keys)
+                state.audit.listed_checkpoint_trust(&new.checkpoint_keys)?
             } else {
                 state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
             };

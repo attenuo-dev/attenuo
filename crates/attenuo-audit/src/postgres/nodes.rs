@@ -1,0 +1,561 @@
+//! What the cluster records about itself (plan PR 7b-2a, ADR-0037 sections 2 and 13): each
+//! node's report of itself (`cluster_nodes`), the digests of the file sets the leader enforces
+//! (`cluster_in_force`), and the ceilings of the checkpoint keys a keys reload dropped
+//! (`audit_key_ceilings`).
+//!
+//! **Who may write what.** The database cannot tell one login of the runtime role from
+//! another, so the rows that matter are signed:
+//!
+//! - A node's row is written only through `cluster_node_report`, a `SECURITY DEFINER`
+//!   function (the runtime role may only read the table). The first report of a node stores
+//!   the SHA-256 of a random nonce that only this process knows ([`ClusterStore`]); every later
+//!   report must give the nonce. So no other login can change the row of a running node. The
+//!   rows are advisory: nothing decides on them.
+//! - A record of the digests in force ([`InForceRecord`]) is inserted only at the leader epoch
+//!   now, in the name of the node that holds it (a trigger), and never changed. It is signed
+//!   with the leader's issuer key under [`IN_FORCE_CONTEXT`], and a node trusts it only when
+//!   the signature verifies under a key its own keys file lists. Whoever holds the runtime
+//!   credential can insert a row that does not verify, which stops takeovers (fail closed),
+//!   but cannot make one that verifies.
+//! - A key ceiling ([`KeyCeiling`]) is inserted once per key and signer, never changed, and
+//!   capped at the audit head by a trigger. It counts only when it is signed under
+//!   [`KEY_CEILING_CONTEXT`] by another key the reader's keys file lists, and names a key the
+//!   file does not list whose `kid` is the digest of the public key in the row.
+
+use std::collections::BTreeMap;
+
+use attenuo_token::DetachedSigner;
+
+use super::{big, get, Fence, PostgresConfig, PostgresLeaseStore, Tx};
+use crate::checkpoint::CheckpointKeys;
+use crate::error::AuditError;
+
+/// Domain separation of the signature of a record of the digests in force.
+pub const IN_FORCE_CONTEXT: &str = "attenuo-cluster-in-force-v1";
+
+/// Domain separation of the signature of a stored key ceiling.
+pub const KEY_CEILING_CONTEXT: &str = "attenuo-audit-key-ceiling-v1";
+
+/// Key ceiling rows a reader looks at, at most (a runtime login could insert many).
+const CEILING_ROWS_MAX: i64 = 4096;
+
+/// Node rows a listing returns, newest report first.
+const NODE_ROWS_MAX: i64 = 64;
+
+/// A time column as RFC 3339 text in UTC, with milliseconds.
+macro_rules! utc {
+    ($col:literal) => {
+        concat!(
+            "to_char(",
+            $col,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+        )
+    };
+}
+
+/// One node's row, as it reported itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeRow {
+    /// The node's id (its lease id).
+    pub node_id: String,
+    /// Its first report, by the database's clock.
+    pub first_seen: String,
+    /// Its last report, by the database's clock.
+    pub last_seen: String,
+    /// How long ago that was, in milliseconds, by the database's clock.
+    pub seen_ms_ago: i64,
+    /// The role it said it had: `leader`, `standby` or `unknown`.
+    pub role: String,
+    /// The epoch it last saw.
+    pub epoch: u64,
+    /// What it reported (its digests, drift and clock skew), as it wrote it.
+    pub report: serde_json::Value,
+}
+
+/// The leader lease as a plain read finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseView {
+    /// The node the lease names, if any.
+    pub holder: Option<String>,
+    /// The epoch it names.
+    pub epoch: u64,
+    /// When it runs out, by the database's clock; `None` once released.
+    pub until: Option<String>,
+    /// Whether it has run out.
+    pub expired: bool,
+}
+
+/// A record of the digests of the file sets the leader of `epoch` enforces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InForceRecord {
+    /// The leader epoch it was recorded at.
+    pub epoch: u64,
+    /// Its order among the records of that epoch, from 1.
+    pub seq: u64,
+    /// The node that held the epoch.
+    pub node_id: String,
+    /// The digests, in the canonical text the server makes of them.
+    pub digests: String,
+    /// The key that signed it.
+    pub kid: String,
+    /// The signature, base64url.
+    pub signature: String,
+    /// When it was recorded, by the database's clock (none before it is stored).
+    pub recorded_at: Option<String>,
+}
+
+impl InForceRecord {
+    /// The bytes the signature covers: every field but the signature and the time.
+    pub fn signing_payload(&self) -> Vec<u8> {
+        format!(
+            "attenuo cluster in force\nepoch {}\nseq {}\nnode {}\nkid {}\ndigests {}",
+            self.epoch, self.seq, self.node_id, self.kid, self.digests
+        )
+        .into_bytes()
+    }
+
+    /// `Ok` when the signature verifies under the key of `keys` the record names.
+    ///
+    /// # Errors
+    ///
+    /// Why not, as text.
+    pub fn verify(&self, keys: &CheckpointKeys) -> Result<(), String> {
+        keys.verify_by(
+            &self.kid,
+            IN_FORCE_CONTEXT,
+            &self.signing_payload(),
+            &self.signature,
+        )
+    }
+}
+
+/// A stored ceiling of a dropped checkpoint key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCeiling {
+    /// The dropped key.
+    pub kid: String,
+    /// The key that signed the row (the leader's signing key when it was written).
+    pub signer_kid: String,
+    /// The dropped key's raw Ed25519 public key.
+    pub public_key: Vec<u8>,
+    /// The highest seq it may vouch for.
+    pub ceiling: u64,
+    /// The signature, base64url.
+    pub signature: String,
+    /// When it was stored, by the database's clock.
+    pub recorded_at: Option<String>,
+}
+
+impl KeyCeiling {
+    /// The bytes the signature of a ceiling covers.
+    pub fn signing_payload(kid: &str, public_key: &[u8], ceiling: u64) -> Vec<u8> {
+        format!(
+            "attenuo audit key ceiling\nkid {kid}\nkey {}\nceiling {ceiling}",
+            hex::encode(public_key)
+        )
+        .into_bytes()
+    }
+
+    /// `Ok` when the row counts for a reader whose keys file lists `keys`: it names a key
+    /// `keys` does not list, its public key is the one its `kid` is the digest of (and not a
+    /// weak one), it is signed by another key, one `keys` lists, and the signature verifies.
+    ///
+    /// # Errors
+    ///
+    /// Why not, as text.
+    pub fn verify(&self, keys: &CheckpointKeys) -> Result<(), String> {
+        if keys.contains(&self.kid) {
+            return Err("the keys file lists the key: it is trusted for every seq".into());
+        }
+        if self.signer_kid == self.kid {
+            return Err("signed by the key it bounds".into());
+        }
+        let Ok(raw) = <[u8; 32]>::try_from(self.public_key.as_slice()) else {
+            return Err("the public key is not 32 bytes".into());
+        };
+        if attenuo_token::is_weak_ed25519_key(&raw) {
+            return Err("a weak public key".into());
+        }
+        if attenuo_token::Issuer::public_key_id(raw) != self.kid {
+            return Err("the kid is not the digest of the public key".into());
+        }
+        keys.verify_by(
+            &self.signer_kid,
+            KEY_CEILING_CONTEXT,
+            &Self::signing_payload(&self.kid, &self.public_key, self.ceiling),
+            &self.signature,
+        )
+    }
+}
+
+/// What [`ClusterStore::record_key_ceiling`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CeilingWrite {
+    /// The row was inserted, with this ceiling (lower than the one asked when the head was
+    /// lower: the row then does not verify).
+    Inserted(u64),
+    /// A row of that key and signer was there already, as given.
+    Present(KeyCeiling),
+}
+
+/// The cluster tables of one node (see the module docs), on a pool of its own, fenced by the
+/// node's [`Fence`] for the writes only the leader makes.
+pub struct ClusterStore {
+    store: PostgresLeaseStore,
+    node_id: String,
+    /// The secret that binds this process to its row of `cluster_nodes`.
+    nonce: [u8; 32],
+}
+
+impl std::fmt::Debug for ClusterStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterStore")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The columns of a key ceiling, in the order [`ceiling_of`] reads them.
+macro_rules! ceiling_columns {
+    () => {
+        concat!(
+            "kid, signer_kid, public_key, ceiling, signature, ",
+            utc!("recorded_at")
+        )
+    };
+}
+
+fn ceiling_of(row: &tokio_postgres::Row) -> Result<KeyCeiling, AuditError> {
+    Ok(KeyCeiling {
+        kid: get(row, 0)?,
+        signer_kid: get(row, 1)?,
+        public_key: get(row, 2)?,
+        ceiling: u64::try_from(get::<i64>(row, 3)?).unwrap_or(0),
+        signature: get(row, 4)?,
+        recorded_at: get(row, 5)?,
+    })
+}
+
+/// Every stored key ceiling that counts for a reader whose keys file lists `keys`
+/// ([`KeyCeiling::verify`]), as `kid` to (public key, ceiling): the lowest ceiling of the rows
+/// of one key that verify. Rows that do not verify are passed over (a key with none is not
+/// trusted at all).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn verified_ceilings(
+    tx: &mut Tx<'_>,
+    keys: &CheckpointKeys,
+) -> Result<BTreeMap<String, (Vec<u8>, u64)>, AuditError> {
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            " FROM audit_key_ceilings ORDER BY kid, signer_kid LIMIT $1"
+        ),
+        &[&CEILING_ROWS_MAX],
+    )?;
+    let mut out: BTreeMap<String, (Vec<u8>, u64)> = BTreeMap::new();
+    for row in &rows {
+        let c = ceiling_of(row)?;
+        if c.verify(keys).is_err() {
+            continue;
+        }
+        match out.get_mut(&c.kid) {
+            // Rows of one kid all carry the key the kid is the digest of.
+            Some((_, ceiling)) => *ceiling = (*ceiling).min(c.ceiling),
+            None => {
+                out.insert(c.kid, (c.public_key, c.ceiling));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl ClusterStore {
+    /// The cluster tables of `config`, for the node `node_id` (its lease's id), with the
+    /// node's `fence`. A new random nonce binds this process to its row.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresLeaseStore::open`]; no randomness.
+    pub fn open(config: &PostgresConfig, fence: &Fence, node_id: &str) -> Result<Self, AuditError> {
+        use ring::rand::SecureRandom;
+        let mut nonce = [0u8; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
+        let mut config = config.clone();
+        config.pool_size = config.pool_size.clamp(1, 2);
+        Ok(Self {
+            store: PostgresLeaseStore::open(&config, fence)?,
+            node_id: node_id.to_owned(),
+            nonce,
+        })
+    }
+
+    /// This node's id.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Write this node's row: its `role` (`leader`, `standby` or `unknown`), the `epoch` it
+    /// last saw and its `report`. Not fenced: every node reports.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or a refusal of the function (a report too long, another process's
+    /// row).
+    pub fn report(
+        &self,
+        role: &str,
+        epoch: u64,
+        report: &serde_json::Value,
+    ) -> Result<(), AuditError> {
+        let epoch = big(epoch, "epoch")?;
+        let text = report.to_string();
+        let nonce = self.nonce.to_vec();
+        self.store.unfenced_write(|tx| {
+            tx.query_one(
+                "SELECT cluster_node_report($1, $2, $3, $4, $5)",
+                &[&self.node_id, &nonce, &role, &epoch, &text],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The nodes' rows, the newest report first, at most 64. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn nodes(&self) -> Result<Vec<NodeRow>, AuditError> {
+        self.store.snapshot(|tx| {
+            let rows = tx.query(
+                concat!(
+                    "SELECT node_id, ",
+                    utc!("first_seen"),
+                    ", ",
+                    utc!("last_seen"),
+                    ", (extract(epoch FROM clock_timestamp() - last_seen) * 1000)::bigint, \
+                     role, epoch, report FROM cluster_nodes ORDER BY last_seen DESC LIMIT $1"
+                ),
+                &[&NODE_ROWS_MAX],
+            )?;
+            rows.iter()
+                .map(|r| {
+                    let report: String = get(r, 6)?;
+                    Ok(NodeRow {
+                        node_id: get(r, 0)?,
+                        first_seen: get(r, 1)?,
+                        last_seen: get(r, 2)?,
+                        seen_ms_ago: get(r, 3)?,
+                        role: get(r, 4)?,
+                        epoch: u64::try_from(get::<i64>(r, 5)?).unwrap_or(0),
+                        report: serde_json::from_str(&report).unwrap_or(serde_json::Value::Null),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The leader lease, read without a lock or the fence.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn lease(&self) -> Result<LeaseView, AuditError> {
+        self.store.snapshot(|tx| {
+            let r = tx.query_one(
+                concat!(
+                    "SELECT node_id, epoch, CASE WHEN isfinite(lease_until) THEN ",
+                    utc!("lease_until"),
+                    " END, lease_until < now() FROM cluster_lease WHERE id = 1"
+                ),
+                &[],
+            )?;
+            Ok(LeaseView {
+                holder: get(&r, 0)?,
+                epoch: u64::try_from(get::<i64>(&r, 1)?).unwrap_or(0),
+                until: get(&r, 2)?,
+                expired: get(&r, 3)?,
+            })
+        })
+    }
+
+    /// The newest record of the digests in force (the highest epoch, then seq), whether or
+    /// not it verifies; `None` when none was ever recorded. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn newest_in_force(&self) -> Result<Option<InForceRecord>, AuditError> {
+        self.store.snapshot(|tx| {
+            tx.query_opt(
+                concat!(
+                    "SELECT epoch, seq, node_id, digests, kid, signature, ",
+                    utc!("recorded_at"),
+                    " FROM cluster_in_force ORDER BY epoch DESC, seq DESC LIMIT 1"
+                ),
+                &[],
+            )?
+            .map(|r| {
+                Ok(InForceRecord {
+                    epoch: u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
+                    seq: u64::try_from(get::<i64>(&r, 1)?).unwrap_or(0),
+                    node_id: get(&r, 2)?,
+                    digests: get(&r, 3)?,
+                    kid: get(&r, 4)?,
+                    signature: get(&r, 5)?,
+                    recorded_at: get(&r, 6)?,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    /// Record `digests` as the digests in force at `epoch`, signed by `signer`: a fenced
+    /// write, made only while this node acts at `epoch` (and, with admission, in a scope
+    /// admitted there). The seq is the next one of the epoch; a seq taken meanwhile is tried
+    /// again, up to five times. The signature is made outside the transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; a signer that gave
+    /// no signature; a store fault.
+    pub fn record_in_force(
+        &self,
+        epoch: u64,
+        digests: &str,
+        signer: &DetachedSigner,
+    ) -> Result<InForceRecord, AuditError> {
+        let e = big(epoch, "epoch")?;
+        for _ in 0..5 {
+            let seq: i64 = self.store.snapshot(|tx| {
+                get(
+                    &tx.query_one(
+                        "SELECT COALESCE(max(seq), 0) + 1 FROM cluster_in_force WHERE epoch = $1",
+                        &[&e],
+                    )?,
+                    0,
+                )
+            })?;
+            let mut record = InForceRecord {
+                epoch,
+                seq: u64::try_from(seq).unwrap_or(0),
+                node_id: self.node_id.clone(),
+                digests: digests.to_owned(),
+                kid: signer.kid(),
+                signature: String::new(),
+                recorded_at: None,
+            };
+            record.signature = signer
+                .sign(IN_FORCE_CONTEXT, &record.signing_payload())
+                .map_err(|e| AuditError::Storage(format!("signing the digests in force: {e}")))?;
+            let at: Option<String> = self.store.write(|tx| {
+                if tx.epoch != Some(e) {
+                    return Err(AuditError::LeaderFenced {
+                        epoch: tx.epoch.and_then(|x| u64::try_from(x).ok()),
+                    });
+                }
+                tx.query_opt(
+                    concat!(
+                        "INSERT INTO cluster_in_force \
+                         (epoch, seq, node_id, digests, kid, signature, recorded_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, now()) \
+                         ON CONFLICT (epoch, seq) DO NOTHING RETURNING ",
+                        utc!("recorded_at")
+                    ),
+                    &[
+                        &e,
+                        &seq,
+                        &record.node_id,
+                        &record.digests,
+                        &record.kid,
+                        &record.signature,
+                    ],
+                )?
+                .map(|r| get(&r, 0))
+                .transpose()
+            })?;
+            if let Some(at) = at {
+                record.recorded_at = Some(at);
+                return Ok(record);
+            }
+        }
+        Err(AuditError::Storage(
+            "the digests in force were not recorded: another row took their seq five times".into(),
+        ))
+    }
+
+    /// Every stored key ceiling, whether or not it verifies, at most 4096. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn key_ceilings(&self) -> Result<Vec<KeyCeiling>, AuditError> {
+        self.store.snapshot(|tx| {
+            tx.query(
+                concat!(
+                    "SELECT ",
+                    ceiling_columns!(),
+                    " FROM audit_key_ceilings ORDER BY kid, signer_kid LIMIT $1"
+                ),
+                &[&CEILING_ROWS_MAX],
+            )?
+            .iter()
+            .map(ceiling_of)
+            .collect()
+        })
+    }
+
+    /// Store `ceiling` for the dropped key `kid` (raw public key `public_key`), signed by
+    /// `signer`, unless a row of that key and signer is there already. A fenced write: only
+    /// the leader stores a ceiling.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::LeaderFenced`] when the node does not lead; a signer that gave no
+    /// signature; a store fault.
+    pub fn record_key_ceiling(
+        &self,
+        kid: &str,
+        public_key: &[u8],
+        ceiling: u64,
+        signer: &DetachedSigner,
+    ) -> Result<CeilingWrite, AuditError> {
+        let c = big(ceiling, "ceiling")?;
+        let signer_kid = signer.kid();
+        let signature = signer
+            .sign(
+                KEY_CEILING_CONTEXT,
+                &KeyCeiling::signing_payload(kid, public_key, ceiling),
+            )
+            .map_err(|e| AuditError::Storage(format!("signing a key ceiling: {e}")))?;
+        let key = public_key.to_vec();
+        self.store.write(|tx| {
+            let inserted = tx.query_opt(
+                "INSERT INTO audit_key_ceilings \
+                 (kid, signer_kid, public_key, ceiling, signature, recorded_at) \
+                 VALUES ($1, $2, $3, $4, $5, now()) \
+                 ON CONFLICT (kid, signer_kid) DO NOTHING RETURNING ceiling",
+                &[&kid, &signer_kid, &key, &c, &signature],
+            )?;
+            if let Some(r) = inserted {
+                return Ok(CeilingWrite::Inserted(
+                    u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
+                ));
+            }
+            let row = tx.query_one(
+                concat!(
+                    "SELECT ",
+                    ceiling_columns!(),
+                    " FROM audit_key_ceilings WHERE kid = $1 AND signer_kid = $2"
+                ),
+                &[&kid, &signer_kid],
+            )?;
+            Ok(CeilingWrite::Present(ceiling_of(&row)?))
+        })
+    }
+}

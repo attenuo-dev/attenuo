@@ -7,7 +7,8 @@
 //! broken connections (`connection.rs`); and the audit log: its triggers, the runtime role,
 //! outcome-unknown commits, pending records and the races of the chain (`audit.rs`); and the
 //! leader fence: the lease, takeovers, and every write and fenced read refused on a node that
-//! does not lead (`cluster.rs`).
+//! does not lead (`cluster.rs`); the cluster tables of plan PR 7b-2a and the clock check
+//! (`cluster_tables.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -27,6 +28,7 @@ mod audit_trust;
 mod cluster;
 mod cluster_lease;
 mod cluster_rules;
+mod cluster_tables;
 mod connection;
 mod locks;
 

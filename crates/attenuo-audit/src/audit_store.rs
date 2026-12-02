@@ -168,19 +168,26 @@ pub trait AuditLog: AuditSink {
         Ok(crate::CheckpointTrust::default())
     }
 
-    /// What a handle opened now from `keys` would trust, reading nothing: every key of `keys`,
-    /// for every seq, and no other (the handle's own checkpoint signer is added when it is put
-    /// in force with [`apply_checkpoint_trust`](Self::apply_checkpoint_trust)). A key trusted
-    /// now that `keys` leaves out is not trusted at all, whatever rows it signed: no ceiling
-    /// is derived from the log. For a node that takes over: a ceiling may come only from the
-    /// node's own trust of the key while it led ([`plan_checkpoint_trust`]), never from rows
-    /// read when another node may have dropped the key long before. The default plans
-    /// nothing, as [`plan_checkpoint_trust`] does.
+    /// What a handle opened now from `keys` would trust: every key of `keys`, for every seq
+    /// (the handle's own checkpoint signer is added when it is put in force with
+    /// [`apply_checkpoint_trust`](Self::apply_checkpoint_trust)), and a key `keys` leaves out
+    /// only up to a ceiling a leader stored when it dropped the key, in a row signed by a key
+    /// `keys` lists (Postgres). No ceiling is derived from the audit rows: for a node that
+    /// takes over, rows read when another node may have dropped the key long before would
+    /// set it too high. A key with no such stored row is not trusted at all. The default
+    /// plans nothing, as [`plan_checkpoint_trust`] does.
+    ///
+    /// # Errors
+    ///
+    /// A store fault reading the stored ceilings: nothing is planned.
     ///
     /// [`plan_checkpoint_trust`]: Self::plan_checkpoint_trust
-    fn listed_checkpoint_trust(&self, keys: &crate::CheckpointKeys) -> crate::CheckpointTrust {
+    fn listed_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
         let _ = keys;
-        crate::CheckpointTrust::default()
+        Ok(crate::CheckpointTrust::default())
     }
 
     /// Put `plan` in force, reading nothing. A plan from

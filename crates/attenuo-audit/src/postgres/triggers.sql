@@ -576,3 +576,126 @@ CREATE TRIGGER cluster_lease_renew_or_take BEFORE UPDATE ON cluster_lease
 CREATE CONSTRAINT TRIGGER cluster_lease_agrees AFTER UPDATE ON cluster_lease
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION cluster_agrees();
+
+-- What each node says of itself (plan PR 7b-2a): `cluster_nodes` is written only through
+-- this function, which runs as the schema's owner (the runtime role may only read the table).
+-- A row is bound to the process that made it: its first report stores the SHA-256 of a
+-- random nonce that only that process knows, and every later report must give the nonce. So
+-- the holder of the runtime credential can add rows of its own but cannot change another
+-- node's. `last_seen` is the database's clock. Rows not seen for a day are removed, and no
+-- more than 1024 rows are kept. The rows are advisory: nothing decides on them.
+CREATE FUNCTION cluster_node_report(p_node TEXT, p_nonce BYTEA, p_role TEXT, p_epoch BIGINT,
+                                    p_report TEXT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    stored BYTEA;
+BEGIN
+    IF p_node IS NULL OR length(p_node) NOT BETWEEN 1 AND 128 OR p_node !~ '^[!-~]+$'
+       OR p_nonce IS NULL OR length(p_nonce) <> 32
+       OR p_role IS NULL OR p_role NOT IN ('leader', 'standby', 'unknown')
+       OR p_epoch IS NULL OR p_epoch < 0
+       OR p_report IS NULL OR length(p_report) > 16384 THEN
+        RAISE EXCEPTION 'attenuo: a node report names its node, nonce, role and epoch, and is '
+            'at most 16 KiB';
+    END IF;
+    PERFORM p_report::jsonb;
+    DELETE FROM {schema}.cluster_nodes n
+        WHERE n.last_seen < pg_catalog.clock_timestamp() - interval '1 day';
+    SELECT n.nonce_sha256 INTO stored FROM {schema}.cluster_nodes n
+        WHERE n.node_id = p_node FOR UPDATE;
+    IF NOT FOUND THEN
+        IF (SELECT count(*) FROM {schema}.cluster_nodes) >= 1024 THEN
+            RAISE EXCEPTION 'attenuo: 1024 nodes reported within a day; no new node is listed';
+        END IF;
+        INSERT INTO {schema}.cluster_nodes
+            (node_id, nonce_sha256, first_seen, last_seen, role, epoch, report)
+            VALUES (p_node, pg_catalog.sha256(p_nonce), pg_catalog.clock_timestamp(),
+                    pg_catalog.clock_timestamp(), p_role, p_epoch, p_report);
+        RETURN true;
+    END IF;
+    IF stored IS DISTINCT FROM pg_catalog.sha256(p_nonce) THEN
+        RAISE EXCEPTION 'attenuo: the row of node % is written only by the process that made it',
+            p_node;
+    END IF;
+    UPDATE {schema}.cluster_nodes n SET last_seen = pg_catalog.clock_timestamp(), role = p_role,
+        epoch = p_epoch, report = p_report WHERE n.node_id = p_node;
+    RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION cluster_node_report(TEXT, BYTEA, TEXT, BIGINT, TEXT) FROM PUBLIC;
+
+-- The digests in force (plan PR 7b-2a) are recorded only at the leader epoch now (its row
+-- locked `FOR SHARE` until the commit, so no takeover commits in between), in the name of the
+-- node that holds that epoch, and are never changed or removed. The time is the database's.
+-- Who wrote a row is not something the database can tell (any login of the runtime role can
+-- pass this check): a node trusts a row only when its signature verifies under a key its own
+-- keys file lists (`crates/attenuo-audit/src/postgres/nodes.rs`).
+CREATE FUNCTION cluster_in_force_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    leader BIGINT;
+    holder TEXT;
+BEGIN
+    leader := {schema}.cluster_epoch_locked();
+    SELECT e.node_id INTO holder FROM {schema}.cluster_epoch e WHERE e.id = 1;
+    IF NEW.epoch IS DISTINCT FROM leader OR NEW.node_id IS DISTINCT FROM holder THEN
+        RAISE EXCEPTION 'attenuo: digests in force are recorded only at the leader epoch now, '
+            'in the name of the node that holds it';
+    END IF;
+    IF length(NEW.digests) > 4096 OR length(NEW.kid) > 64 OR length(NEW.signature) > 256 THEN
+        RAISE EXCEPTION 'attenuo: a record of the digests in force is too long';
+    END IF;
+    NEW.recorded_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END $$;
+
+-- A key ceiling (plan PR 7b-2a) is inserted once per key and signer and never changed or
+-- removed; its ceiling is capped at the audit head when it is inserted, so a row inserted
+-- before the key was dropped can only name a lower seq than the one the drop would. The time
+-- is the database's. The signature is checked by every reader.
+CREATE FUNCTION audit_key_ceiling_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    h RECORD;
+BEGIN
+    SELECT * INTO h FROM {schema}.audit_head_row();
+    IF NEW.ceiling > h.head_seq THEN
+        NEW.ceiling := h.head_seq;
+    END IF;
+    IF length(NEW.kid) > 64 OR length(NEW.signer_kid) > 64 OR length(NEW.signature) > 256 THEN
+        RAISE EXCEPTION 'attenuo: a key ceiling row is too long';
+    END IF;
+    NEW.recorded_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER cluster_in_force_insert BEFORE INSERT ON cluster_in_force
+    FOR EACH ROW EXECUTE FUNCTION cluster_in_force_guard();
+CREATE TRIGGER cluster_in_force_no_change BEFORE UPDATE OR DELETE ON cluster_in_force
+    FOR EACH ROW EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER cluster_in_force_no_truncate BEFORE TRUNCATE ON cluster_in_force
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER audit_key_ceilings_insert BEFORE INSERT ON audit_key_ceilings
+    FOR EACH ROW EXECUTE FUNCTION audit_key_ceiling_guard();
+CREATE TRIGGER audit_key_ceilings_no_change BEFORE UPDATE OR DELETE ON audit_key_ceilings
+    FOR EACH ROW EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER audit_key_ceilings_no_truncate BEFORE TRUNCATE ON audit_key_ceilings
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+
+-- `cluster_nodes` changes only through `cluster_node_report`, which runs as the schema's
+-- owner: a role that is not the owner is refused even if it was granted more than `SELECT`.
+CREATE FUNCTION cluster_nodes_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: cluster_nodes changes only through cluster_node_report';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER cluster_nodes_changes BEFORE INSERT OR UPDATE OR DELETE ON cluster_nodes
+    FOR EACH ROW EXECUTE FUNCTION cluster_nodes_guard();
+CREATE TRIGGER cluster_nodes_no_truncate BEFORE TRUNCATE ON cluster_nodes
+    FOR EACH STATEMENT EXECUTE FUNCTION cluster_refuse();

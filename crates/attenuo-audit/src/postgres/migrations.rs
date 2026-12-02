@@ -286,6 +286,47 @@ CREATE TABLE cluster_lease (
     lease_until TIMESTAMPTZ NOT NULL
 );
 INSERT INTO cluster_lease (id, node_id, epoch, lease_until) VALUES (1, NULL, 0, '-infinity');
+-- What each node says of itself (plan PR 7b-2a): its role, the epoch it last saw, and the
+-- digests of its files (`report`, JSON), as `cluster_node_report` writes it. A row is bound to
+-- the process that made it: only a caller that knows the nonce whose SHA-256 is
+-- `nonce_sha256` may change it. `last_seen` is the database's clock. Advisory: nothing
+-- decides on these rows.
+CREATE TABLE cluster_nodes (
+    node_id      TEXT        PRIMARY KEY,
+    nonce_sha256 BYTEA       NOT NULL CHECK (length(nonce_sha256) = 32),
+    first_seen   TIMESTAMPTZ NOT NULL,
+    last_seen    TIMESTAMPTZ NOT NULL,
+    role         TEXT        NOT NULL CHECK (role IN ('leader', 'standby', 'unknown')),
+    epoch        BIGINT      NOT NULL CHECK (epoch >= 0),
+    report       TEXT        NOT NULL
+);
+-- The digests of the file sets the leader enforces (plan PR 7b-2a), one row per record:
+-- written by the leader of `epoch` when it serves a new term and after each reload, signed
+-- with its issuer key. Rows are only inserted, at the leader epoch now. A node that takes
+-- over compares its own digests with the newest row (the highest epoch, then seq).
+CREATE TABLE cluster_in_force (
+    epoch       BIGINT      NOT NULL CHECK (epoch > 0),
+    seq         BIGINT      NOT NULL CHECK (seq > 0),
+    node_id     TEXT        NOT NULL,
+    digests     TEXT        NOT NULL,
+    kid         TEXT        NOT NULL,
+    signature   TEXT        NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (epoch, seq)
+);
+-- The ceiling of each checkpoint key a keys reload dropped (plan PR 7b-2a): the highest seq
+-- of a row that key signed, as the leader that dropped it found it, signed by the leader's
+-- signing key (`signer_kid`). Rows are only inserted, one per key and signer, with the ceiling
+-- capped at the audit head.
+CREATE TABLE audit_key_ceilings (
+    kid         TEXT        NOT NULL,
+    signer_kid  TEXT        NOT NULL,
+    public_key  BYTEA       NOT NULL CHECK (length(public_key) = 32),
+    ceiling     BIGINT      NOT NULL CHECK (ceiling >= 0),
+    signature   TEXT        NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (kid, signer_kid)
+);
 -- Pending records (ADR-0037 section 5): a revocation, refund or grant writes its record here in
 -- its own transaction; the next append moves it into the chain, in id order.
 CREATE TABLE audit_pending (
@@ -656,6 +697,14 @@ const AUDIT_TRIGGERS: &[&str] = &[
     "cluster_lease_no_truncate",
     "cluster_lease_renew_or_take",
     "cluster_lease_agrees",
+    "cluster_in_force_insert",
+    "cluster_in_force_no_change",
+    "cluster_in_force_no_truncate",
+    "audit_key_ceilings_insert",
+    "audit_key_ceilings_no_change",
+    "audit_key_ceilings_no_truncate",
+    "cluster_nodes_changes",
+    "cluster_nodes_no_truncate",
 ];
 
 /// Refuse a schema at the current version that is not one this build made: one a build of
@@ -688,26 +737,34 @@ fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
                 .into(),
         ));
     }
-    // The fence's function: there, `SECURITY DEFINER` with its `search_path` fixed, and not
-    // callable by every role (a write's share lock goes through it).
-    let fence_fn: Option<bool> = tx
-        .query_opt(
-            "SELECT p.prosecdef \
-             AND p.proconfig IS NOT DISTINCT FROM ARRAY['search_path=pg_catalog, ' \
-                 || pg_catalog.current_schema() || ', pg_temp'] \
-             AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') \
-             FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('cluster_fence(bigint)')",
-            &[],
-        )?
-        .map(|r| get(&r, 0))
-        .transpose()?;
-    if fence_fn != Some(true) {
-        return Err(AuditError::Storage(
-            "the Postgres schema's function cluster_fence is missing or changed (it must be \
-             SECURITY DEFINER, with its search_path fixed, and not executable by PUBLIC): \
-             restore the schema from a migration and run `attenuo store migrate`"
-                .into(),
-        ));
+    // The functions that run as the schema's owner: there, `SECURITY DEFINER` with their
+    // `search_path` fixed, and not callable by every role (a write's share lock goes through
+    // the fence's; a node's row is written only through the report's).
+    for (name, signature) in [
+        ("cluster_fence", "cluster_fence(bigint)"),
+        (
+            "cluster_node_report",
+            "cluster_node_report(text, bytea, text, bigint, text)",
+        ),
+    ] {
+        let definer: Option<bool> = tx
+            .query_opt(
+                "SELECT p.prosecdef \
+                 AND p.proconfig IS NOT DISTINCT FROM ARRAY['search_path=pg_catalog, ' \
+                     || pg_catalog.current_schema() || ', pg_temp'] \
+                 AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') \
+                 FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure($1)",
+                &[&signature],
+            )?
+            .map(|r| get(&r, 0))
+            .transpose()?;
+        if definer != Some(true) {
+            return Err(AuditError::Storage(format!(
+                "the Postgres schema's function {name} is missing or changed (it must be \
+                 SECURITY DEFINER, with its search_path fixed, and not executable by PUBLIC): \
+                 restore the schema from a migration and run `attenuo store migrate`"
+            )));
+        }
     }
     let rows = tx.query(
         "SELECT t.tgname::text FROM pg_catalog.pg_trigger t \
@@ -773,7 +830,14 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
              GRANT SELECT, INSERT, UPDATE ON audit_meta, audit_export_cursors \
                  TO attenuo_runtime;
              GRANT SELECT, UPDATE ON cluster_epoch, cluster_lease TO attenuo_runtime;
-             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_runtime;"
+             GRANT EXECUTE ON FUNCTION cluster_fence(BIGINT) TO attenuo_runtime;
+             GRANT SELECT ON cluster_nodes TO attenuo_runtime;
+             REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON cluster_nodes FROM attenuo_runtime;
+             GRANT EXECUTE ON FUNCTION cluster_node_report(TEXT, BYTEA, TEXT, BIGINT, TEXT) \
+                 TO attenuo_runtime;
+             GRANT SELECT, INSERT ON cluster_in_force, audit_key_ceilings TO attenuo_runtime;
+             REVOKE UPDATE, DELETE, TRUNCATE ON cluster_in_force, audit_key_ceilings \
+                 FROM attenuo_runtime;"
         ))?;
     }
     if role_exists(tx, "attenuo_prune")? {

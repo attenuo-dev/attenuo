@@ -1261,7 +1261,7 @@ fn a_node_that_takes_over_does_not_trust_a_key_another_node_dropped() {
         .unwrap()
         .commit()
         .unwrap();
-    standby.apply_checkpoint_trust(standby.listed_checkpoint_trust(&keys(&current)));
+    standby.apply_checkpoint_trust(standby.listed_checkpoint_trust(&keys(&current)).unwrap());
     let trust = standby.checkpoint_trust();
     assert_eq!(trust.kids().collect::<Vec<_>>(), [current.key_id()]);
     assert_eq!(trust.ceiling(&dropped.key_id()), None);

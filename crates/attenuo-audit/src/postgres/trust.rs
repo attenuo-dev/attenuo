@@ -148,6 +148,17 @@ impl Trust {
                         None => {
                             next.keys.insert(kid, key);
                         }
+                        // A ceiling stored in the database, signed by a key the file lists:
+                        // trusted up to it, and never higher than this handle had it.
+                        Some(&ceiling) if plan.stored.contains(&kid) => {
+                            let ceiling = match (t.keys.get(&kid), t.ceilings.get(&kid)) {
+                                (Some(k), Some(&c)) if *k == key => c.min(ceiling),
+                                _ => ceiling,
+                            };
+                            next.ceilings.insert(kid.clone(), ceiling);
+                            next.stored.insert(kid.clone());
+                            next.keys.insert(kid, key);
+                        }
                         // Kept under a ceiling: only while it is still trusted, the same key,
                         // and never higher than it was.
                         Some(&ceiling) => {
