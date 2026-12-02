@@ -157,6 +157,7 @@ impl Backoff {
 
     /// Whether the node must not lead at `now`: the wait runs, or a takeover reload runs past
     /// its time limit.
+    #[cfg(any(feature = "postgres", test))]
     pub(crate) fn held_off(&self, now: tokio::time::Instant) -> bool {
         self.holding(now) || self.reload_deadline.is_some_and(|d| now >= d)
     }

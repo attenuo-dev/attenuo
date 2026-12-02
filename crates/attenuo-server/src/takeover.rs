@@ -32,7 +32,7 @@
 //! blocking pool (setting the audit signer waits for a checkpoint transaction). The records
 //! of the sets reloaded before the refusal stay in the log, followed by the refusal. A
 //! reload cut off while its last step runs on the blocking pool cannot swap that set after
-//! the put back: each swap is checked by [`crate::cluster::Leadership::change_memory`],
+//! the put back: each swap is checked by `Leadership::change_memory`,
 //! which refuses the takeover's own work once the takeover ended.
 
 use std::sync::Arc;
