@@ -1663,6 +1663,42 @@ mod tests {
         eventually("a periodic write", || live.alive_until() >= first + 30);
     }
 
+    /// A gated heartbeat (a node on Postgres, plan PR 7b-2b) writes only while the node
+    /// serves, and each write runs under the term served, so a store that fences by term
+    /// refuses a write of a node that no longer leads.
+    #[test]
+    fn a_gated_heartbeat_writes_only_under_the_term_served() {
+        let clock = attenuo_core::ManualClock::new();
+        let scopes: Arc<Mutex<Vec<Option<crate::cluster::Scope>>>> = Arc::default();
+        let seen = scopes.clone();
+        let write: MarkerWrite = Box::new(move |until| {
+            seen.lock().unwrap().push(crate::cluster::Scope::current());
+            Ok(until)
+        });
+        let live = Arc::new(Liveness::unwritten(write, 10));
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(2)));
+        let gate = crate::cluster::Workers::of(&l);
+        let _beat = LivenessHeartbeat::spawn(
+            live.clone(),
+            clock.clone(),
+            std::time::Duration::from_millis(1),
+            Some(gate.clone()),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(l.ensure_ready());
+        let served = gate.scope().expect("serves");
+        eventually("writes in the term", || scopes.lock().unwrap().len() >= 3);
+        let got = scopes.lock().unwrap().clone();
+        assert!(
+            got.iter().all(|s| *s == Some(served)),
+            "every write under the term served: {got:?}"
+        );
+    }
+
     /// A failing write is retried soon (not after a whole period) and the marker is written
     /// again once the write works.
     #[test]

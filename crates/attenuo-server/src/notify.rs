@@ -2212,6 +2212,71 @@ mod tests {
             .contains("attenuo_approval_notify_dropped_total 0\n"));
     }
 
+    /// A gated notifier (plan PR 7b-2b): it reads and sends nothing before the node serves;
+    /// each term it serves begins by reading every open outbox row again, so a row stored
+    /// while it did not serve (by another leader, say) is delivered by the next term, and a
+    /// row delivered before is not sent again.
+    #[test]
+    fn a_gated_notifier_reads_the_outbox_again_at_each_term() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (store, mut events) = store_with_open_rows(3);
+        let recorder = Arc::new(Recorder::default());
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        let limits = SinkLimits {
+            capacity: 4,
+            max_lag: Duration::from_secs(3600),
+            backoff: Backoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(5),
+            },
+        };
+        let n = ApprovalNotifier::with_deliver(
+            Box::new(RecorderRef(recorder.clone())),
+            limits,
+            3,
+            Duration::from_secs(3600),
+            Metrics::new(),
+            store.clone(),
+            attenuo_core::clock::system_clock(),
+            Some(crate::cluster::Workers::of(&l)),
+        )
+        .unwrap();
+        // The takeover has not run: the node does not serve, nothing is read or sent. The
+        // first term then delivers every open row.
+        assert!(recorder.got.lock().unwrap().is_empty());
+        rt.block_on(l.ensure_ready());
+        wait_until(|| recorder.got.lock().unwrap().len() >= events.len());
+        assert_eq!(*recorder.got.lock().unwrap(), events);
+        // The node loses the lead; meanwhile a row is stored by another path.
+        l.set_serving(None);
+        let mut a = approval(ApprovalState::Pending);
+        a.id = "00000000-0000-4000-8000-999999999999".into();
+        let notice = Notice::new(NoticeKind::Pending, &a);
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: &notice.event_id,
+                    kind: notice.kind.as_str(),
+                    approval_id: &notice.about,
+                    body: &notice.body,
+                },
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+            .unwrap();
+        events.push(notice.event_id);
+        // The next term reads the outbox again: the new row only.
+        l.set_serving(Some(1));
+        rt.block_on(l.ensure_ready());
+        wait_until(|| recorder.got.lock().unwrap().len() >= events.len());
+        n.shutdown(Duration::from_secs(5));
+        assert_eq!(*recorder.got.lock().unwrap(), events);
+        assert_eq!(store.outbox_open_count().unwrap(), 0);
+    }
+
     #[test]
     fn watch_returns_ids_in_expiry_order_and_forgets_removed_ones() {
         let clock = attenuo_core::ManualClock::new();
