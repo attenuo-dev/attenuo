@@ -51,6 +51,8 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `tests/store.rs` reads the Postgres schema it imported into with the store's test access.
+attenuo-audit = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }

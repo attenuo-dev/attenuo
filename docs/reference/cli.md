@@ -780,7 +780,7 @@ Creates the schema when it is missing and brings it to this build's schema versi
 
 #### `store import`
 
-Copies a stopped server's SQLite file into an empty schema that `store migrate` just made ([ADR-0037 section 12](../decisions/0037-postgres-and-high-availability.md#12-migration-path-for-existing-users)). The file is opened read-only and never written to.
+Copies a stopped server's SQLite file into an empty schema that `store migrate` just made ([ADR-0037 section 12](../decisions/0037-postgres-and-high-availability.md#12-migration-path-for-existing-users)). The file is opened read-only: its bytes and those of its `-wal` never change. The lock file `<PATH>.lock` may be created, as the server does, and SQLite makes an empty `-wal` and `-shm` next to the file when they are missing.
 
 | Flag | Meaning |
 |---|---|
