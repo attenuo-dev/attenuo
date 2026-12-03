@@ -758,7 +758,7 @@ impl AppState {
 
     /// Whether the store refuses a record that holds the character U+0000: Postgres (whose
     /// nodes hold a leader lease). Requests that would put one in a record are refused, or
-    /// their deny record gets the text without it ([`crate::routes::check_subject_text`],
+    /// their deny record gets the text without it (`routes::check_subject_text`,
     /// the pipeline's rejection records).
     pub fn records_refuse_nul(&self) -> bool {
         self.leadership.has_lease()
