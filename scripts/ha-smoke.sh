@@ -6,6 +6,10 @@
 #   scripts/ha-smoke.sh                  the scenario, then 10 failovers by SIGTERM and 10 by
 #                                        SIGKILL, with min / median / max
 #   RUNS=3 scripts/ha-smoke.sh           fewer failovers of each kind
+#   scripts/ha-smoke.sh --compose        the demo of deploy/compose-ha in containers instead:
+#                                        the scenario, one failover by SIGTERM and one by
+#                                        SIGKILL (needs the images attenuo:dev and attenuo:demo
+#                                        and docker compose; the host's `attenuo` CLI in $BIN)
 #
 # What it does:
 #   1. Makes the roles (the repository's roles.sql) and a fresh schema, sets passwords on the
@@ -15,10 +19,12 @@
 #      /token/renew), an allowed and a denied call through the proxy, a revocation that
 #      cuts the exchanged token off.
 #   4. RUNS failovers by SIGTERM, then RUNS by SIGKILL: each time a root token is minted on
-#      the leader, the leader gets the signal, and the time until the standby answers GET
-#      /leaderz 200 is measured. The new leader then renews the token minted before (the
-#      lease is in the database), and the old node, started again, answers 503 not_leader on
-#      the same route.
+#      the leader, the leader gets the signal, and two times are measured: until the standby
+#      serves (GET /admin/whoami, a leader-only route, answers 200) and until its GET
+#      /leaderz answers 200 (later while the DPoP fence of a new leader holds, with [token]
+#      dpop on, its default). The new leader then renews the token minted before (the lease
+#      is in the database), and the old node, started again, answers 503 not_leader on the
+#      same route.
 #   5. `attenuo audit verify` on the leader, and GET /admin/cluster on both nodes: the roles,
 #      the serving flag and the lease holder.
 #
@@ -32,9 +38,9 @@
 #     --features attenuo-server/postgres,attenuo-cli/postgres
 #   cargo build --release -p attenuo-proxy --features testing --example fake_mcp
 #
-# The timings are wall-clock times on the machine that runs it, from the signal to the first
-# GET /leaderz 200 of the other node, polled every 20 ms. They depend on [store]
-# leader_ttl_seconds and leader_renew_ms (the defaults here) and on the machine.
+# The timings are wall-clock times on the machine that runs it, from the signal, polled every
+# 20 ms. They depend on [store] leader_ttl_seconds and leader_renew_ms, on [token] dpop and
+# dpop_future_skew_seconds (all at their defaults here), and on the machine.
 #
 # Environment: RUNS (default 10), BIN, KEEP=1 (keep the work directory and the schema),
 # HA_SMOKE_OUT (a file to write the timings to, as TSV).
@@ -50,6 +56,111 @@ fail() {
     echo "FAIL: $*" >&2
     exit 1
 }
+
+# ---------------------------------------------------------------- --compose
+
+# The demo of deploy/compose-ha: the release image, two nodes and Postgres in containers. One
+# pass of the scenario, one failover by SIGTERM (`docker compose stop`) and one by SIGKILL.
+compose_smoke() {
+    command -v docker >/dev/null || fail "no docker"
+    local dir="$ROOT/deploy/compose-ha" a=http://127.0.0.1:8081 b=http://127.0.0.1:8082
+    dc() { docker compose -f "$dir/docker-compose.yml" "$@"; }
+    for t in dev demo; do
+        docker image inspect "attenuo:$t" >/dev/null 2>&1 ||
+            fail "no image attenuo:$t (docker build -t attenuo:dev . ; docker build --target demo -t attenuo:demo .)"
+    done
+    export POSTGRES_PASSWORD ATTENUO_PG_MIGRATE_PASSWORD ATTENUO_PG_RUNTIME_A_PASSWORD \
+        ATTENUO_PG_RUNTIME_B_PASSWORD ATTENUO_ADMIN_TOKEN
+    POSTGRES_PASSWORD=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    ATTENUO_PG_MIGRATE_PASSWORD=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    ATTENUO_PG_RUNTIME_A_PASSWORD=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    ATTENUO_PG_RUNTIME_B_PASSWORD=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    ATTENUO_ADMIN_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    [ -e "$dir/issuer.pem" ] && fail "$dir/issuer.pem exists: remove it first"
+    openssl genpkey -algorithm ed25519 -out "$dir/issuer.pem" 2>/dev/null
+    chmod 644 "$dir/issuer.pem"
+    compose_cleanup() {
+        local rc=$?
+        [ "$rc" -ne 0 ] && dc logs --no-color --tail 30 >&2 2>/dev/null
+        dc down --volumes --remove-orphans >/dev/null 2>&1 || true
+        rm -f "$dir/issuer.pem"
+        exit "$rc"
+    }
+    trap compose_cleanup EXIT INT TERM
+    say "Start Postgres, the migration and both nodes"
+    dc up --detach --wait --wait-timeout 180
+    local st leader standby
+    leads() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$1/leaderz" || true)" = 200 ]; }
+    wait_leader() { # <url> <seconds>
+        local deadline=$((SECONDS + $2))
+        until leads "$1"; do
+            [ "$SECONDS" -lt "$deadline" ] || return 1
+            sleep 0.05
+        done
+    }
+    wait_leader "$a" 60 || wait_leader "$b" 5 || fail "no node leads"
+    if leads "$a"; then leader=a; standby=b; else leader=b; standby=a; fi
+    echo "attenuo-$leader leads, attenuo-$standby is a standby"
+    url() { [ "$1" = a ] && echo "$a" || echo "$b"; }
+    admin() { dc exec -T "attenuo-$1" attenuo --server http://127.0.0.1:9102 "${@:2}"; }
+
+    say "Scenario on the leader"
+    local out token lease coder
+    out=$(admin "$leader" token root --subject alice --agent assistant --cap 'github:*')
+    token=$(sed -n -E 's/^token +([^ ]+).*/\1/p' <<<"$out" | head -n1)
+    lease=$(sed -n -E 's/^lease +([^ ]+).*/\1/p' <<<"$out" | head -n1)
+    [ -n "$token" ] && [ -n "$lease" ] || fail "no root token: $out"
+    out=$(printf '%s\n' demo-coder-secret | ATTENUO_TOKEN="$token" "$BIN/attenuo" --server "$(url "$leader")" \
+        token exchange --actor coder --client-secret-stdin --cap github:read_file)
+    coder=$(sed -n -E 's/^token +([^ ]+).*/\1/p' <<<"$out" | head -n1)
+    [ -n "$coder" ] || fail "no exchanged token"
+    st=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $coder" "$(url "$leader")/token/renew")
+    [ "$st" = 200 ] || fail "renewal answered $st"
+    printf '%s\n' "$coder" | "$BIN/attenuo" --server "$(url "$leader")" call --token - --upstream github \
+        --tool read_file --arg repo=alice/public-docs --arg path=README.md >/dev/null || fail "the allowed call failed"
+    echo "issued, exchanged, renewed, called through the proxy"
+
+    for sig in SIGTERM SIGKILL; do
+        say "Failover by $sig"
+        local t0 t1
+        t0=$(date +%s%N)
+        if [ "$sig" = SIGTERM ]; then dc stop "attenuo-$leader" >/dev/null 2>&1 & else dc kill -s SIGKILL "attenuo-$leader" >/dev/null; fi
+        wait_leader "$(url "$standby")" 90 || fail "attenuo-$standby never took over"
+        t1=$(date +%s%N)
+        wait
+        echo "attenuo-$standby leads $(((t1 - t0) / 1000000)) ms after the $sig (GET /leaderz 200; one run, in containers)"
+        st=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $coder" "$(url "$standby")/token/renew")
+        [ "$st" = 200 ] || fail "the new leader answered $st to the renewal"
+        dc start "attenuo-$leader" >/dev/null
+        local deadline=$((SECONDS + 60))
+        until [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$(url "$leader")/healthz" || true)" = 200 ]; do
+            [ "$SECONDS" -lt "$deadline" ] || fail "attenuo-$leader did not come back"
+            sleep 0.1
+        done
+        out=$(curl -s -w '\n%{http_code}' -X POST -H "authorization: Bearer $coder" "$(url "$leader")/token/renew")
+        [ "$(tail -n1 <<<"$out")" = 503 ] && grep -q '"not_leader"' <<<"$out" ||
+            fail "the old node did not answer 503 not_leader: $out"
+        echo "renewal: 200 on the new leader, 503 not_leader on the old node"
+        local t=$leader
+        leader=$standby
+        standby=$t
+    done
+
+    say "Audit chain and cluster state"
+    out=$(admin "$leader" audit verify)
+    printf '%s\n' "$out"
+    grep -q "audit chain OK" <<<"$out" || fail "audit verify: $out"
+    out=$(dc exec -T "attenuo-$leader" attenuo --server http://127.0.0.1:8080 health --ready 2>&1) ||
+        fail "the leader is not ready: $out"
+    say "compose ha smoke test passed"
+}
+
+if [ "${1:-}" = "--compose" ]; then
+    BIN=${BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release}
+    [ -x "$BIN/attenuo" ] || fail "missing $BIN/attenuo (the CLI, run from the host)"
+    compose_smoke
+    exit 0
+fi
 
 for b in attenuo-server attenuo examples/fake_mcp; do
     [ -x "$BIN/$b" ] || fail "missing $BIN/$b (see the build commands at the top of this script)"
@@ -228,9 +339,11 @@ mint_root() { # <node url> -> "token lease"
     echo "$(field token "$out") $(field lease "$out")"
 }
 
-renew() { # <node url> <token> -> status, body in $RENEWED
-    RENEWED=$(curl -s -w '\n%{http_code}' --max-time 5 -X POST -H "authorization: Bearer $2" "$1/token/renew")
-    tail -n1 <<<"$RENEWED"
+renew() { # <node url> <token>: sets RENEW_CODE and RENEWED (the body)
+    local out
+    out=$(curl -s -w '\n%{http_code}' --max-time 5 -X POST -H "authorization: Bearer $2" "$1/token/renew") || true
+    RENEW_CODE=$(tail -n1 <<<"$out")
+    RENEWED=$(sed '$d' <<<"$out")
 }
 
 # ---------------------------------------------------------------- start
@@ -254,7 +367,8 @@ out=$(printf '%s\n' "$CODER_SECRET" | ATTENUO_TOKEN="$ROOT_TOKEN" cli "$L" token
     --actor coder --client-secret-stdin --cap github:read_file)
 CODER=$(field token "$out")
 [ -n "$CODER" ] || fail "no exchanged token"
-[ "$(renew "$L" "$CODER")" = 200 ] || fail "renewal refused: $RENEWED"
+renew "$L" "$CODER"
+[ "$RENEW_CODE" = 200 ] || fail "renewal refused: $RENEW_CODE $RENEWED"
 echo "renewed the exchanged token's lease"
 printf '%s\n' "$CODER" | cli "$L" call --token - --upstream github --tool read_file \
     --arg repo=alice/public-docs --arg path=README.md >/dev/null || fail "the allowed call failed"
@@ -275,33 +389,44 @@ echo "revoked: the exchanged token is cut off"
 
 leader=a
 standby=b
-declare -A TIMES
+declare -A SERVE LEADERZ
+whoami() { curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+    -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" "$1/admin/whoami" || true; }
 failover() { # <signal> <run>
-    local sig=$1 run=$2 t0 t1 ms token lease code body
+    local sig=$1 run=$2 t0 t1 t2 serve ms token lease
     read -r token lease < <(mint_root "${URL[$leader]}")
     [ -n "$lease" ] || fail "$sig run $run: no root token from node $leader"
     t0=$(date +%s%N)
     kill "-$sig" "${NODE_PID[$leader]}"
-    local deadline=$((SECONDS + 60))
-    until [ "$(status_of "${URL[$standby]}/leaderz")" = 200 ]; do
-        [ "$SECONDS" -lt "$deadline" ] || fail "$sig run $run: node $standby never took over"
+    local deadline=$((SECONDS + 90))
+    # Serving: a leader-only route answers.
+    until [ "$(whoami "${URL[$standby]}")" = 200 ]; do
+        [ "$SECONDS" -lt "$deadline" ] || fail "$sig run $run: node $standby never served"
         sleep 0.02
     done
     t1=$(date +%s%N)
-    ms=$(((t1 - t0) / 1000000))
-    TIMES[$sig]+="$ms "
+    # Routable: GET /leaderz 200 (later than serving while the DPoP fence holds).
+    until [ "$(status_of "${URL[$standby]}/leaderz")" = 200 ]; do
+        [ "$SECONDS" -lt "$deadline" ] || fail "$sig run $run: node $standby never answered /leaderz 200"
+        sleep 0.02
+    done
+    t2=$(date +%s%N)
+    serve=$(((t1 - t0) / 1000000))
+    ms=$(((t2 - t0) / 1000000))
+    SERVE[$sig]+="$serve "
+    LEADERZ[$sig]+="$ms "
     wait "${NODE_PID[$leader]}" 2>/dev/null || true
     # The new leader renews a lease the old one issued: it is in the database.
-    [ "$(renew "${URL[$standby]}" "$token")" = 200 ] || fail "$sig run $run: the new leader refused the renewal: $RENEWED"
+    renew "${URL[$standby]}" "$token"
+    [ "$RENEW_CODE" = 200 ] || fail "$sig run $run: the new leader refused the renewal: $RENEW_CODE $RENEWED"
     # The old node comes back as a standby and answers 503 not_leader on the same route.
     start_node "$leader"
     wait_for "${URL[$leader]}/healthz" 200 60 || fail "$sig run $run: node $leader did not start again"
-    code=$(renew "${URL[$leader]}" "$token")
-    body=$(head -n1 <<<"$RENEWED")
-    [ "$code" = 503 ] || fail "$sig run $run: the old node answered $code: $body"
-    grep -q '"not_leader"' <<<"$body" || fail "$sig run $run: no not_leader from the old node: $body"
-    printf '%-4s run %2d: node %s -> node %s in %5d ms; renewal 200 on the new leader, 503 not_leader on the old\n' \
-        "$sig" "$run" "$leader" "$standby" "$ms"
+    renew "${URL[$leader]}" "$token"
+    [ "$RENEW_CODE" = 503 ] || fail "$sig run $run: the old node answered $RENEW_CODE: $RENEWED"
+    grep -q '"not_leader"' <<<"$RENEWED" || fail "$sig run $run: no not_leader from the old node: $RENEWED"
+    printf '%-4s run %2d: node %s -> node %s serving after %5d ms, /leaderz 200 after %5d ms; renewal 200 on the new leader, 503 not_leader on the old\n' \
+        "$sig" "$run" "$leader" "$standby" "$serve" "$ms"
     local t=$leader
     leader=$standby
     standby=$t
@@ -323,14 +448,18 @@ stats() {
         }'
 }
 
-say "Failover times on this machine (signal to the first GET /leaderz 200 of the other node)"
-echo "SIGTERM: $(stats "${TIMES[TERM]}")"
-echo "SIGKILL: $(stats "${TIMES[KILL]}")"
+say "Failover times on this machine, from the signal"
+echo "SIGTERM, until the new leader serves:      $(stats "${SERVE[TERM]}")"
+echo "SIGTERM, until its GET /leaderz is 200:    $(stats "${LEADERZ[TERM]}")"
+echo "SIGKILL, until the new leader serves:      $(stats "${SERVE[KILL]}")"
+echo "SIGKILL, until its GET /leaderz is 200:    $(stats "${LEADERZ[KILL]}")"
 if [ -n "${HA_SMOKE_OUT:-}" ]; then
     {
-        printf 'signal\tms\n'
+        printf 'signal\tserving_ms\tleaderz_ms\n'
         for sig in TERM KILL; do
-            for v in ${TIMES[$sig]}; do printf 'SIG%s\t%s\n' "$sig" "$v"; done
+            read -r -a a <<<"${SERVE[$sig]}"
+            read -r -a b <<<"${LEADERZ[$sig]}"
+            for i in "${!a[@]}"; do printf 'SIG%s\t%s\t%s\n' "$sig" "${a[$i]}" "${b[$i]}"; done
         done
     } >"$HA_SMOKE_OUT"
 fi

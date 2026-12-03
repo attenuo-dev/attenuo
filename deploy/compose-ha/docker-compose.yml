@@ -1,0 +1,138 @@
+# Two attenuo nodes on one Postgres database: the high-availability demo (EXPERIMENTAL,
+# docs/guides/high-availability.md). Node a and node b run the release image with the same
+# config; one leads, the other waits as a standby and takes over when the leader stops.
+# scripts/ha-smoke.sh --compose runs it end to end.
+#
+# From the repository root:
+#
+#   docker build -t attenuo:dev .                      # the release image
+#   docker build --target demo -t attenuo:demo .       # the fake MCP server
+#   openssl genpkey -algorithm ed25519 -out deploy/compose-ha/issuer.pem
+#   chmod 644 deploy/compose-ha/issuer.pem              # the container's user must read it
+#   export ATTENUO_ADMIN_TOKEN=$(openssl rand -hex 32)
+#   export POSTGRES_PASSWORD=$(openssl rand -hex 16)
+#   export ATTENUO_PG_MIGRATE_PASSWORD=$(openssl rand -hex 16)
+#   export ATTENUO_PG_RUNTIME_A_PASSWORD=$(openssl rand -hex 16)
+#   export ATTENUO_PG_RUNTIME_B_PASSWORD=$(openssl rand -hex 16)
+#   docker compose -f deploy/compose-ha/docker-compose.yml up --wait
+#
+# Then node a is on 127.0.0.1:8081 and node b on 127.0.0.1:8082 (the main listener only);
+# GET /leaderz says which leads. Stop the leader (`docker compose ... stop attenuo-a`, a
+# SIGTERM) or kill it (`kill -s SIGKILL attenuo-a`) and the other takes over. The issuer key
+# file is readable by everyone on the host here: a demo only.
+#
+# The database is reached over its Unix socket, in a volume both nodes mount, so the demo
+# needs no certificates; the socket asks for a SCRAM password like a network connection.
+# `migrate` runs `attenuo store migrate` as the schema's owner before either node starts.
+
+name: attenuo-ha
+
+x-attenuo: &attenuo
+  image: attenuo:dev
+  command: ["--config", "/etc/attenuo/config.toml"]
+  volumes:
+    - ./attenuo.toml:/etc/attenuo/config.toml:ro
+    - ../../examples/github-leak-demo/policy.cedar:/etc/attenuo/policy.cedar:ro
+    - ./issuer.pem:/etc/attenuo/issuer.pem:ro
+    - pgsocket:/var/run/postgresql:ro
+  healthcheck:
+    test: ["CMD", "attenuo", "--server", "http://127.0.0.1:8080", "health", "--timeout", "3"]
+    interval: 10s
+    timeout: 5s
+    start_period: 10s
+    start_interval: 1s
+    retries: 3
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    fake-mcp:
+      condition: service_started
+  # Above the server's worst case at shutdown; the leader gives its lease up at the end.
+  stop_grace_period: 35s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    # Pinned by digest (17-alpine), as in CI.
+    image: postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: attenuo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      # A password on the socket too, not trust.
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+      ATTENUO_PG_MIGRATE_PASSWORD: ${ATTENUO_PG_MIGRATE_PASSWORD:?set ATTENUO_PG_MIGRATE_PASSWORD}
+      ATTENUO_PG_RUNTIME_A_PASSWORD: ${ATTENUO_PG_RUNTIME_A_PASSWORD:?set ATTENUO_PG_RUNTIME_A_PASSWORD}
+      ATTENUO_PG_RUNTIME_B_PASSWORD: ${ATTENUO_PG_RUNTIME_B_PASSWORD:?set ATTENUO_PG_RUNTIME_B_PASSWORD}
+    volumes:
+      - ../../crates/attenuo-audit/src/postgres/roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+      - ./initdb/20-logins.sh:/docker-entrypoint-initdb.d/20-logins.sh:ro
+      - pgsocket:/var/run/postgresql
+      - pgdata:/var/lib/postgresql/data
+    # Not on the host's network: the nodes reach it over the socket only.
+    network_mode: none
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "attenuo"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    image: attenuo:dev
+    entrypoint: ["attenuo"]
+    command:
+      - store
+      - migrate
+      - --url
+      - postgres://attenuo_migrate@%2Fvar%2Frun%2Fpostgresql/attenuo
+      - --password-env
+      - ATTENUO_PG_MIGRATE_PASSWORD
+    environment:
+      ATTENUO_PG_MIGRATE_PASSWORD: ${ATTENUO_PG_MIGRATE_PASSWORD}
+    volumes:
+      - pgsocket:/var/run/postgresql:ro
+    network_mode: none
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  attenuo-a:
+    <<: *attenuo
+    hostname: attenuo-a
+    environment:
+      ATTENUO_ADMIN_TOKEN: ${ATTENUO_ADMIN_TOKEN:?set ATTENUO_ADMIN_TOKEN}
+      ATTENUO__STORE__URL: postgres://attenuo_runtime_a@%2Fvar%2Frun%2Fpostgresql/attenuo
+      ATTENUO_STORE_PASSWORD: ${ATTENUO_PG_RUNTIME_A_PASSWORD}
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  attenuo-b:
+    <<: *attenuo
+    hostname: attenuo-b
+    environment:
+      ATTENUO_ADMIN_TOKEN: ${ATTENUO_ADMIN_TOKEN:?set ATTENUO_ADMIN_TOKEN}
+      ATTENUO__STORE__URL: postgres://attenuo_runtime_b@%2Fvar%2Frun%2Fpostgresql/attenuo
+      ATTENUO_STORE_PASSWORD: ${ATTENUO_PG_RUNTIME_B_PASSWORD}
+    ports:
+      - "127.0.0.1:8082:8080"
+
+  fake-mcp:
+    image: attenuo:demo
+    command: ["--host", "0.0.0.0", "--port", "3001"]
+    expose:
+      - "3001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pgsocket:
+  pgdata:

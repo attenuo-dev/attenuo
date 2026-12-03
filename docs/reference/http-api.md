@@ -884,7 +884,7 @@ Refusals (on every one, the keys in force are unchanged):
 - `in_memory`: `{digests, combined, tls_certificate}`, the same for what the node enforces now.
 - `accepted_digests`: the combined digest accepted for the next takeover, or null.
 - `lease`: `{holder, epoch, until, expired}`, read from the database without a lock (null on SQLite).
-- `clock`: `{skew_seconds, uncertainty_seconds, max_seconds, over_bound}`, the last gap measured between this node's clock and the database's (the database's less the node's), how far off the measure may be, the bound (2 seconds) and whether the gap is surely past it (null on SQLite).
+- `clock`: `{skew_seconds, uncertainty_seconds, max_seconds, over_bound}`, the last gap measured between this node's clock and the database's (the database's less the node's), how far off the measure may be, the bound (`[store] max_clock_skew_ms`, 2 seconds by default) and whether the gap is surely past it (null on SQLite).
 - `in_force`: the newest record of the digests in force, `{epoch, seq, node_id, kid, recorded_at, digests, verified}`; `verified` is whether its signature verifies under a key this node's keys file lists (null when there is none, and on SQLite).
 - `drift`: the sets whose files on this node differ from `in_force` (every set when it does not verify); empty when none does. A node with drift does not take over.
 - `nodes`: each node's own row, newest first, at most 64: `{node_id, role, epoch, first_seen, last_seen, seen_seconds_ago, files, in_memory, drift, clock_skew_seconds}`. Each node writes its row every 5 seconds (`last_seen` is the database's clock); a row not seen for a day is removed. The rows are what each node says of itself: nothing decides on them.

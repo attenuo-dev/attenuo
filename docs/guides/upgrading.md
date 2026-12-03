@@ -66,6 +66,8 @@ So every upgrade has a gap in service:
 
 In `scripts/upgrade-smoke.sh`, the new server was ready about 21 seconds after it started on a small file (step 3 dominates). attenuo fails closed during the gap: agents get errors, not unchecked calls. In Kubernetes the chart uses `strategy: Recreate` for this reason.
 
+On the experimental Postgres store (`[store] backend = "postgres"`) with two or more servers, an upgrade is rolling: migrate the schema with the new CLI, upgrade the standby, stop the leader so the standby takes over, then upgrade the old leader ([High availability](high-availability.md#upgrades-and-rollback-with-two-nodes)).
+
 ## Compatibility across versions
 
 | What | Across an upgrade |
@@ -106,7 +108,7 @@ For operators, in the order of an upgrade:
 - **Audit log readers, `budget.refused`**: a `budget_exhausted` record has a `budget` member with `refused` only, which 0.1.0 to 0.2.1 report as corrupt. Upgrade the readers with the server, and do not run an older server or `audit verify` on the newer log. Test `budget.charged`, not the presence of `budget`, to see whether a call charged run limits.
 - **Audit log readers, `single_writer`**: when an operator acknowledges a single-writer latch (`attenuo audit single-writer --acknowledge-head-seq`), the next server writes an admin record that carries it, and an older `audit verify` reports the chain broken there. Upgrade the readers with the server. An older server ignores the latch marker and the acknowledgement row in `audit_meta`: started on a latched file, it is not latched and signs the other writer's rows, so do not downgrade to get around a latch.
 - **Audit log readers, `approval.blocked_until`**: with `[approvals] decline_blocks_retry_seconds` on, refused re-asks carry it, and an older `audit verify` reports the chain broken there. Upgrade the readers with the server.
-- **Audit log on the experimental Postgres store** (not reachable from the config yet): a revocation whose record could not be committed with it gets a pending record, chained later, so it can come after records written after it; a refund, an approval decision or a tool result's labels whose record cannot be written are not kept, nor a keys reload on the leader that drops an audit key. Nothing to do on SQLite.
+- **Audit log on the experimental Postgres store** (`[store] backend = "postgres"`): a revocation whose record could not be committed with it gets a pending record, chained later, so it can come after records written after it; a refund, an approval decision or a tool result's labels whose record cannot be written are not kept, nor a keys reload on the leader that drops an audit key. Nothing to do on SQLite.
 - **Audit log readers, calls stopped after their allow**: an allowed call whose lease was revoked between its check and its record is now refused, and a second `decision` record (`deny`, the lease reason, `decision_id` naming the allow) follows its allow. If you count or list forwarded calls from the log, leave out every allow that a later `decision` record names in `decision_id`; `decisions_total` counts both records. Alert on `lease_recheck_unrecorded_total` above 0: those allows have no such record.
 
 For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entry of the CHANGELOG, which names every field and type:
@@ -132,6 +134,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditError::LeaderFenced` and `AuditError::NotLeader`: new variants, returned only by the experimental Postgres store on a node that does not lead; add the arms to a `match` without a wildcard. With the `postgres` feature, `PostgresLeaseStore::open` and `PostgresAudit::open` take a `&Fence` (from `LeaderLease::fence`) as a second argument.
 
 - `AuditError::RollbackDetected` and `AuditError::ReplicationRefused`: new variants, returned only by the experimental Postgres store (a node that found the database rolled back, or whose leader lease refuses the replication settings); add the arms to a `match` without a wildcard. `SinkSection` has a new field, `reference_url` (`SinkSection::new` sets it unset). With the `postgres` feature, `PostgresConfig` has two new fields, `replication` and `rollback_reference`, and `AppState::from_config_on_postgres` refuses a config without `replication` (see [Postgres durability](postgres-durability.md)).
+- `Config::store` (`StoreSection`) and `AppState::append_timeout`: new fields; `StoreSection::default()` is SQLite.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

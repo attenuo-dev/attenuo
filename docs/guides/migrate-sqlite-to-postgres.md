@@ -10,7 +10,7 @@ cargo install attenuo-cli --features postgres
 
 A build without it prints that `attenuo store` is not available and exits 1.
 
-The Postgres store is not reachable from the server's config file yet (PR 11 of the [Postgres and HA plan](../design/postgres-ha-plan.md)). Until then this guide is for trying the import and for preparing a move; a server runs on the result only through the Rust API.
+A server runs on the result with [`[store] backend = "postgres"`](../reference/config.md#store), which is experimental ([High availability](high-availability.md)).
 
 ## What you need
 
@@ -96,7 +96,7 @@ Exit 0 means the copy is committed and checked. The file was not changed.
 
 ### 6. Start on Postgres
 
-The first node to start leads (no node led the schema before). It ships the newest checkpoint to `[audit.sink]` again, since the delivery record starts empty, and a prune waits for that delivery. Check the log on the new store with `attenuo audit verify` against the server.
+Replace `[audit] sqlite_path` (and `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem`) in the config with a `[store]` section ([High availability](high-availability.md#set-it-up-step-by-step), step 4). The first node to start leads (no node led the schema before). It ships the newest checkpoint to `[audit.sink]` again, since the delivery record starts empty, and a prune waits for that delivery. Check the log on the new store with `attenuo audit verify` against the server.
 
 ## If the import stops halfway
 

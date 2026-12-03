@@ -1,0 +1,233 @@
+# High availability on Postgres
+
+> **Experimental.** The Postgres store and running more than one server are new in the Unreleased version and are experimental for one release ([ADR-0037](../decisions/0037-postgres-and-high-availability.md)). SQLite with one server stays the default and does not change. Try this on a test system first, and read [Limits](#limits) before you rely on it.
+
+With `[store] backend = "postgres"`, two or more attenuo servers share one Postgres database. One of them leads: it holds a lease in the database and serves every request. The others are standbys: they answer `503 not_leader` and wait. When the leader stops, a standby takes the lease over and serves. This guide covers what that gives you, what it needs, how to set it up, how long a failover takes, and what to do when something goes wrong.
+
+## What it gives, and what it does not
+
+It gives:
+
+- **attenuo keeps serving when one server stops.** A planned stop (`SIGTERM`, a rolling update, a drained node) hands over in about a second. A crash hands over once the lease runs out (`[store] leader_ttl_seconds`, 5 seconds by default). See [Failover times](#failover-times).
+- **One leader at a time.** Every write checks the leader's epoch in the database, so a server that lost the lead (a pause, a network cut) cannot write after another took over. It stops serving on its own before its lease runs out (the self-fence), and answers `503 not_leader` ([leader fencing](../reference/http-api.md#leader-fencing)).
+- **Nothing is lost between nodes.** Leases, revocations, approvals, run limits, single-use markers and the audit log are in the database. A token issued by one node is renewed or revoked on the next.
+- **The new leader enforces its own files.** At each takeover it reads its keys, policies, operators and agents again, and refuses to lead if they differ from what the last leader enforced, unless you accept the change ([digest check](../reference/http-api.md#leader-fencing)).
+
+It does not give:
+
+- **High availability of Postgres itself.** attenuo has one database. Its availability, its replication and its failover are yours to run (a managed database, Patroni, or replicated storage). What a database failover may lose depends on `[store] replication` ([Postgres durability](postgres-durability.md)).
+- **More throughput.** Only the leader serves. Standbys add no capacity.
+- **Exactly-once across a failover.** A `503 not_leader` does not prove that nothing happened: a call may have been allowed, recorded and forwarded just before the takeover. A client that retries on the new leader can make the same upstream call twice ([what a 503 can hide](../reference/http-api.md#leader-fencing)).
+- **Several regions, or several active nodes.** Out of scope.
+
+## What you need
+
+- **Postgres 15 or newer**, with a database for attenuo alone. 17 or newer is better: `transaction_timeout` is used there.
+- **A build with the Postgres store.** The release binaries and the image have it. A build from source needs `--features attenuo-server/postgres,attenuo-cli/postgres`; any other build refuses `[store] backend = "postgres"` at start.
+- **Three logins, made by `roles.sql`** (below): `attenuo_migrate` owns the schema and is used only by `attenuo store migrate`; `attenuo_runtime_a` and `attenuo_runtime_b` are the servers' logins (two, so a password can be rotated without a stop); a prune login, a member of `attenuo_prune` only, if you prune the log or ship checkpoints.
+- **TLS to the database** with `tls = "verify-full"` and the CA, unless the database is on a Unix socket or on the same host.
+- **Direct connections, or a pooler in session mode.** A pooler in transaction mode (PgBouncer's default) is refused at start.
+- **The same files on every node:** the issuer key, the policies, the operators and the agents. Different files stop a standby from taking over.
+- **Clocks in step** with the database's, within `[store] max_clock_skew_ms` (2 seconds by default).
+- **A replication mode you can stand behind** (`synchronous`, `storage` or `async_accepted`) and, unless you attest you run without one, an `[audit.sink]` that can be read back, so a database that lost commits is found ([Postgres durability](postgres-durability.md)).
+
+## Set it up, step by step
+
+These steps use `psql` and the `attenuo` CLI. Replace `db.internal` with your database's host.
+
+1. **Make the roles and the schema.** As a superuser (or a role with `CREATEROLE` that owns the database), run the role script from the repository, `crates/attenuo-audit/src/postgres/roles.sql`. It makes the group roles, the three logins with no password, and the schema `attenuo` owned by `attenuo_migrate`. For another schema name, change its `schema_name` line first.
+
+   ```sh
+   psql -v ON_ERROR_STOP=1 -h db.internal -d attenuo -f roles.sql
+   ```
+
+2. **Set the passwords**, and make the prune login if you need one:
+
+   ```sql
+   \password attenuo_migrate
+   \password attenuo_runtime_a
+   \password attenuo_runtime_b
+   CREATE ROLE attenuo_prune_a LOGIN IN ROLE attenuo_prune;
+   \password attenuo_prune_a
+   ```
+
+3. **Migrate the schema** as the schema's owner, with the CLI of the version you will run:
+
+   ```sh
+   attenuo store migrate --url postgres://attenuo_migrate@db.internal/attenuo \
+     --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem
+   ```
+
+   The servers never change the schema. Run this again before each upgrade. To move an existing SQLite server's data, follow [Moving from SQLite to Postgres](migrate-sqlite-to-postgres.md) here instead of starting empty.
+
+4. **Write the `[store]` section** of every node's config ([reference](../reference/config.md#store)). Each node may use its own runtime login:
+
+   ```toml
+   [store]
+   backend = "postgres"
+   url = "postgres://attenuo_runtime_a@db.internal:5432/attenuo"
+   password_file = "/etc/attenuo/pg-runtime.pw"   # owner-only; or password_env
+   tls = "verify-full"
+   tls_ca_file = "/etc/attenuo/pg-ca.pem"
+   replication = "synchronous"
+   # With [audit.sink] or [audit.retention] prune = "auto":
+   prune_url = "postgres://attenuo_prune_a@db.internal:5432/attenuo"
+   prune_password_file = "/etc/attenuo/pg-prune.pw"
+   ```
+
+   Leave out `[audit] sqlite_path`, `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem` and `[audit.retention] archive_dir`: they are SQLite settings, refused with Postgres. Give every node the same `[issuer]` key file (`private_key_pem_path`, or `[issuer.vault]`): a key made by a node at its first start would differ on each node.
+
+5. **Start the first node.** It logs that the store is experimental, checks its login, the pooler, its clock, the schema and the replication settings (any of these can refuse the start: see [Refusals at start](#refusals-at-start)), takes the lease and serves. `GET /leaderz` answers 200.
+
+6. **Start the other nodes.** Each one waits as a standby: `GET /healthz` and `GET /readyz` answer 200, `GET /leaderz` and every leader-only route answer 503.
+
+7. **Route traffic to the leader.** Point the load balancer's health check for routing at `GET /leaderz` (200 on the leader only), and keep `GET /readyz` for health. On Kubernetes, the Helm chart does this with a label ([below](#on-kubernetes)).
+
+8. **Check the cluster** on any node, with an admin credential:
+
+   ```sh
+   curl -s -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" https://attenuo-a.internal/admin/cluster
+   ```
+
+   `node.role` is `leader` or `standby`, `lease.holder` names the leader, `drift` is empty, `replication.ok` is true. `nodes` lists every node's own report, with its files' digests and its clock gap.
+
+`scripts/ha-smoke.sh` does all of this on one machine with two nodes, and `deploy/compose-ha/` has a demo with two containers and Postgres.
+
+### On Kubernetes
+
+The Helm chart (`deploy/helm/attenuo`) runs the Postgres store with `store.backend=postgres`:
+
+```sh
+helm install attenuo deploy/helm/attenuo -n attenuo --create-namespace \
+  --set publicUrl=https://attenuo.example.com \
+  --set-file config=attenuo.toml --set-file policy=policy.cedar \
+  --set adminToken.existingSecret=attenuo-admin \
+  --set issuerKey.existingSecret=attenuo-issuer \
+  --set store.backend=postgres \
+  --set store.postgres.url=postgres://attenuo_runtime_a@db.internal:5432/attenuo \
+  --set store.postgres.passwordSecret.name=attenuo-pg \
+  --set store.postgres.caSecret.name=attenuo-pg-ca \
+  --set store.postgres.replication=synchronous \
+  --set store.postgres.migrate.url=postgres://attenuo_migrate@db.internal:5432/attenuo \
+  --set store.postgres.migrate.passwordSecret.name=attenuo-pg-migrate \
+  --set store.podLabel.enabled=true
+```
+
+What it sets up:
+
+- `store.replicas` pods (2 by default), with a preferred anti-affinity so they land on different nodes, and a rolling update that starts a new pod before it stops an old one.
+- The `[store]` settings as environment overrides, the passwords from your Secrets, the database's CA mounted from a Secret. No data volume.
+- A pre-install and pre-upgrade Job that runs `attenuo store migrate` with the migration login, so the schema is migrated before any pod of the new version starts.
+- A PodDisruptionBudget of `maxUnavailable: 1`.
+- With `store.podLabel.enabled`: the leader labels its own pod `attenuo.dev/role=leader` (the others `standby`), and the main Service selects that label, so traffic goes to the leader only. This adds a Role that may patch pods in the namespace and mounts the service account token in the pod. Kubernetes cannot limit that Role to the chart's own pods, so install the chart in a namespace of its own. Without it, the Service sends traffic to every ready pod and a standby answers `503 not_leader`; route on `GET /leaderz` instead.
+- With `networkPolicy.egress` set, a rule to the database (`networkPolicy.postgresTo`, `postgresPort`). With `store.podLabel` on, also allow the Kubernetes API server in `egress`.
+
+The chart's Postgres settings were checked by the chart's template tests in CI (`scripts/helm-smoke.sh`), not by an install on a cluster. The cluster test installs the SQLite default only.
+
+## Failover times
+
+Measured with `scripts/ha-smoke.sh` on one machine (a 4-vCPU Linux VM, Postgres 16 on the same machine, both nodes on loopback), with the default settings: `leader_ttl_seconds = 5`, `leader_renew_ms = 1000`, `[token] dpop = "optional"`. Times are from the signal to the leader until the standby serves (a leader-only route answers 200), and until its `GET /leaderz` answers 200. RUNS_PLACEHOLDER
+
+| How the leader stopped | Until the new leader serves | Until `GET /leaderz` is 200 |
+| --- | --- | --- |
+| `SIGTERM` (planned: it gives the lease up) | TERM_SERVE | TERM_LEADERZ |
+| `SIGKILL` (a crash: the lease runs out) | KILL_SERVE | KILL_LEADERZ |
+
+What sets these times:
+
+- **`SIGTERM`.** The leader stops taking requests, drains, and gives the lease up at the end of its shutdown. A standby looks at the lease every `leader_renew_ms`, takes it, runs its takeover (reload, digest check, rollback check, promotion record) and serves.
+- **A crash, `SIGKILL`, a lost network.** Nobody gives the lease up. A standby takes it once it runs out, `leader_ttl_seconds` after the last renewal, so expect about the TTL plus a renewal period.
+- **`GET /leaderz` comes later than serving** while `[token] dpop` is on (its default, `"optional"`): a new leader refuses every DPoP proof made before its takeover (the [DPoP fence](../reference/http-api.md#leader-fencing)), and answers `/leaderz` 503 until the clock has passed the last leader's marker, about `dpop_future_skew_seconds` (10) plus 10 seconds. Requests without DPoP are served meanwhile, but a load balancer that routes on `/leaderz`, and the Kubernetes leader label, send no traffic to the new leader until then. With `[token] dpop = "off"`, `/leaderz` turns 200 as soon as the node serves.
+- **A cut-off leader** (paused, or partitioned while it held a transaction) can hold a takeover up to `[store] idle_in_transaction_timeout_ms` (5 seconds), when the database ends its transaction.
+
+These numbers are from one machine. A database across a network, a managed database, or a busy machine adds to them. No failover drill was run on a managed database.
+
+## Refusals at start
+
+Each refusal stops the server with a message that names the key to fix.
+
+| Message says | What to do |
+| --- | --- |
+| `is a superuser`, `has BYPASSRLS`, `has CREATEDB`, `has CREATEROLE` | Use a login made by `roles.sql` (`attenuo_runtime_a` or `_b`) in `url`, not the owner or a superuser. |
+| `may CREATE in`, `TEMP`, `owns a table`, `owns the schema`, `session_replication_role` | Something gave the runtime login more than `roles.sql` does. Take it away (`REVOKE`, `ALTER ... OWNER TO attenuo_migrate`), or run `roles.sql` again. |
+| `not a member of attenuo_prune` (`[store] prune_url`) | The prune login must be a member of `attenuo_prune`: `GRANT attenuo_prune TO <login>`. |
+| `pooler in transaction mode`, `different backends` | Connect directly, or set the pooler to session mode for attenuo's database. |
+| the clock gap is past 5 times `max_clock_skew_ms` | Fix the node's time sync (NTP or chrony). |
+| `not migrated`, `newer than this build` | Run `attenuo store migrate` with the CLI of the version you start, or start the version the schema was migrated for. |
+| `import` did not finish | Run `attenuo store import` again, or drop the schema and migrate it again ([guide](migrate-sqlite-to-postgres.md#if-the-import-stops-halfway)). |
+| replication settings refused | The database does not give what `[store] replication` says ([Postgres durability](postgres-durability.md#postgres-settings-for-synchronous)). |
+| rollback detected, or the reference cannot be read | The database is behind what the sink holds. See [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected). |
+| `needs a server built with the postgres feature` | Use the release binary or image, or build with the feature. |
+| `[store] ...` with SQLite, or `[audit] sqlite_path ...` with Postgres | Remove the keys of the other backend. |
+
+A runtime login that is also a member of `attenuo_prune` starts with a warning: the role split then protects nothing.
+
+## Runbook
+
+| Alarm or sign | What it means | What to do |
+| --- | --- | --- |
+| `GET /leaderz` is 503 on every node for longer than a failover | No node leads. | Look at each node's log and `GET /admin/cluster`: a refused takeover says why (files, clock, replication, rollback, schema). Fix that; the node tries again on its own (1 second, doubling to 30). |
+| `cluster_takeover_digest_mismatches_total{set}` rises, `drift` not empty | A standby's files differ from what the last leader enforced. | Copy the leader's files to the node. If the change is on purpose and no node leads, start the node with `--accept-cluster-digests <files.combined>` from its `GET /admin/cluster`. |
+| `cluster_digest_drift{set}` is 1 on a standby | Its files differ from the leader's; it will not take over. | Same as above, before you need it. |
+| `cluster_takeover_skew_refusals_total` rises, `clock.over_bound` true | The node's clock is too far from the database's. | Fix time sync. A leader past the bound keeps leading and logs an error. |
+| `cluster_takeover_reloads_total{result="failed"}` rises | A takeover's reload was refused (a file that does not load, a time-out). | Read the log line; fix the file. |
+| `cluster_replication_refused` is 1 | The settings do not give what `replication` attests. The leader stepped down. | Fix `synchronous_commit` or `synchronous_standby_names`, or change `replication` and restart. |
+| `cluster_replication_warning` is 1 | No synchronous standby is in `sync` or `quorum`, or the mode is `async_accepted`. | Bring the standby back. |
+| `cluster_rollback_detected` is 1, `503 audit_rollback_detected` | The database lost audit entries the node had seen or shipped (a database failover that lost commits, or a restore). The node never leads again until it restarts. | [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected). There is no fork acknowledgement yet: restore the database, or set the newer checkpoints aside on purpose. |
+| `cluster_lease_tick_panics_total` rises, `/healthz` 503 | The lease thread panicked or stopped. | Restart the node and report the log. |
+| `cluster_key_ceiling_conflicts_total` rises | A row for a dropped key's ceiling was planted, or written twice. | Someone with a database credential wrote to `audit_key_ceilings`: treat it as a leaked credential (below). |
+| `cluster_pod_label_patches_total{result="failed"}` rises | The leader cannot set its pod label. | Check the Role, the token mount and egress to the API server. Traffic may still go to the old pod, which answers `503 not_leader`. |
+| An admin revocation answers `"audit_pending": true` | The revocation stands; its record is in the database and not yet in the chain. | Nothing; it is chained when the log takes it. If it stays pending, the audit log is failing: see `audit_append_errors_total`. |
+| The log shows a `cluster.promote` record with no reload records after it | A takeover wrote its promotion record and then could not write its held reload records; it did not serve. | Nothing to repair: the next takeover writes its own promotion and reload records. See [Limits](#limits). |
+
+## Upgrades and rollback with two nodes
+
+To upgrade:
+
+1. Back up the database ([Backup and restore](backup-restore.md#postgres)).
+2. Run `attenuo store migrate` with the **new** version's CLI (the chart's Job does it). The old version keeps running if the new schema is compatible with it (its `compatible_from`); the release notes say when it is not.
+3. Upgrade and restart the **standby** first. It comes back as a standby.
+4. Stop the leader with `SIGTERM`. The upgraded standby takes over.
+5. Upgrade and start the old leader. It comes back as a standby.
+6. Only when every node runs the new version, and only if the release notes say so, run `attenuo store activate-format`. It is a one-way door: older versions refuse to lead after it.
+
+To roll back before step 6: stop the new nodes and start the old version, if the schema is still compatible with it; otherwise restore the backup of step 1. After step 6 there is no rollback but a restore, and a restore rolls back leases, revocations and the audit log to the backup.
+
+## Rotating the database password
+
+Postgres keeps one password per role, so each node has two logins to switch between:
+
+1. Point the node's `url` at the idle login (`attenuo_runtime_b`) and its password, and restart it (one node at a time, standby first).
+2. Wait `max_connection_lifetime_seconds` (1800) for old connections to close.
+3. Change the password of the login no longer used.
+
+On a leak, `ALTER ROLE ... NOLOGIN` and `pg_terminate_backend` for its sessions stop it at once.
+
+## What a leaked runtime database credential can do
+
+The runtime login is the one the servers use. Someone who has it, and can reach the database, **can**:
+
+- read every table: the leases, approvals, run-limit counters, and the audit records (who called which tool, the decisions and their reasons; arguments only as digests);
+- change enforcement state: revive a revoked lease or extend one, reset a run-limit counter, clear a single-use marker so a used credential works again, change an approval;
+- append audit records at the head that link correctly. They are signed by the next checkpoint like any other record. Records added this way cannot be told apart from real ones by the chain alone;
+- release the leader lease and take it in a node's name, which makes nodes fail over again and again (a denial of service);
+- plant rows that the servers check and refuse (unsigned deliveries, digests in force or key ceilings). Some of these make the servers fail closed: no prune, no takeover.
+
+It **cannot**:
+
+- change or delete an audit row, a checkpoint or a prune anchor (the triggers refuse it), or prune (that needs the prune login);
+- sign a checkpoint, an anchor, a record of the digests in force, or a token: the issuer key is not in the database;
+- change the schema, turn the triggers off (`session_replication_role` is refused at start), create objects, or use temporary tables;
+- change what a checkpoint that reached the sink covers without being found by the rollback check.
+
+So the database, its owner and its superusers, and every holder of the runtime login are inside attenuo's trust boundary ([threat model](../spec/threat-model.md)). Keep the credential in a Secret or a file only the server reads, use TLS, limit who can reach the database on the network, and keep statement logging with parameters off for attenuo's roles (it would copy records into the Postgres log). The prune login can additionally delete what any anchor covers; holding both is holding the pod.
+
+## Limits
+
+- **Experimental for one release.** Settings and behaviour may change.
+- **The takeover's held records are not in the promotion's transaction.** A takeover writes its promotion record, then the records of its reloads, each in its own transaction. If one of these fails, the node does not serve that term, but the log keeps that attempt's promotion record with only some (or none) of its reload records after it. The next attempt writes a promotion record of its own and all of its reload records before it serves, and the chain verifies. The log then shows a `cluster.promote` record for a term that never served.
+- **No fork acknowledgement** (`audit.fork_ack`). After a database failover that lost commits, a node refuses to lead until the database holds what the sink shipped. Recovery is a restore, or setting the newer checkpoints aside on purpose ([runbook](postgres-durability.md#when-a-rollback-is-detected)).
+- **Not run on a managed database or a real S3.** The failover times above are from one machine; the rollback reference was tested against a fake S3 bucket and a webhook.
+- **The pod label is a hint.** A leader cut off from the Kubernetes API keeps its last label; a node that does not lead answers `503 not_leader` whatever its label says.
+- **A `SIGKILL`ed or crashed leader's lease runs out by itself**: a restarted node gets a new id and waits like any standby, up to one TTL.
+- **Only the leader serves**, so a standby adds no capacity, and the bench numbers in [Capacity](capacity.md) are for SQLite.

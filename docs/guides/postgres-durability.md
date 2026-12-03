@@ -1,6 +1,6 @@
 # Postgres durability and rollback detection
 
-This guide is for operators of the experimental Postgres store ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), section 7). The store is not reachable from the config file yet: it is built with the `postgres` cargo feature, and the settings below are fields of `attenuo_audit::PostgresConfig` (`replication`, `rollback_reference`) until the server's config takes them as `[store] replication` and `[store] rollback_reference` (PR 11 of the [Postgres and HA plan](../design/postgres-ha-plan.md)). On SQLite nothing here applies.
+This guide is for operators of the experimental Postgres store ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), section 7), selected with [`[store] backend = "postgres"`](../reference/config.md#store); the settings below are `[store] replication` and `[store] rollback_reference`. [High availability](high-availability.md) has the setup. On SQLite nothing here applies.
 
 ## Why this matters
 

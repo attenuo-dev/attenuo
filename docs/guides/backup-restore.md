@@ -161,6 +161,18 @@ Pick one of these, strongest first:
 
 Either way, record the restore as an incident: when, which backup, its head, and what was lost.
 
+## Postgres
+
+On the experimental Postgres store ([high availability](high-availability.md)) the database holds everything the SQLite file holds, in the schema `[store] schema`, and `attenuo audit backup` does not apply (it copies a SQLite file). What to keep:
+
+- **The database**, with your Postgres tools: the provider's snapshots and point-in-time recovery, `pg_basebackup` with WAL archiving, or `pg_dump --schema=<schema>` of a consistent snapshot. A dump must be restored by the schema's owner (`attenuo_migrate`), and the roles of `roles.sql` must exist first: roles belong to the whole cluster and are not in a dump of one database.
+- **The issuer key, the config and the other files** of the table above, as for SQLite. Every node needs the same ones.
+- **The shipped checkpoints.** With `[store] rollback_reference = "required"` they are also what the servers check a restored database against.
+
+What a restore of an older backup means is the same as above: revocations, counters, labels, approvals and single-use markers go back to the backup. On Postgres the servers also notice it: a database whose audit head is behind the newest checkpoint the sink holds, or behind what a node saw, is a rollback. No node starts or leads on it (`503 audit_rollback_detected`, `cluster_rollback_detected` 1), so a restore of an older backup needs the steps in [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected) before attenuo serves again. Then do what [What to do about it](#what-to-do-about-it) says. Stop every node before you restore, and run `attenuo store migrate` with the version you start if the backup is from an older one. After the restore, check it as above with `attenuo audit verify` against the leader, and read `replication` in `GET /admin/cluster`.
+
+The Postgres steps on this page were not run by `scripts/backup-restore-smoke.sh`, which uses SQLite.
+
 ## What was checked, and how
 
 - `scripts/backup-restore-smoke.sh` (run for this page on 2026-11-30, on the final tree, with debug builds): a server under a loop of calls, `attenuo audit backup` of its file, a second backup to the same path refused, a revocation and a new token after the backup, the server stopped, the backup and the key restored into a new directory, a new server started there. Then: `audit verify` exit 0, the same `kid`, the backup's head at its seq, the old token allowed, the revoked one allowed again until revoked again, the newer token refused with `lease_unknown`, the export against the old shipped checkpoints exit 2 (`RE-SIGNED after shipping`), and against the split file exit 0. Last, a file with a newer schema version refused by the backup.

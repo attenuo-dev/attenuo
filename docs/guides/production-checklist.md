@@ -12,6 +12,17 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 - [ ] `[audit.sink]` ships signed checkpoints off the host, with credentials that can add but not overwrite. ([Deploying](deploying.md#sqlite-file-placement-and-backup))
 - [ ] In Kubernetes: the namespace enforces the `restricted` Pod Security Standard, the image is pinned by digest, the NetworkPolicy is on, the issuer key comes from Vault (token file mounted from memory, mode `0600`, same user as the server) or from a Secret. ([Kubernetes hardening](kubernetes-hardening.md))
 
+### On the experimental Postgres store
+
+Only if you chose `[store] backend = "postgres"` ([High availability](high-availability.md)); it is experimental and unreleased.
+
+- [ ] The runtime logins come from `roles.sql`, with passwords in files or Secrets; the server starts without a privilege warning. ([Refusals at start](high-availability.md#refusals-at-start))
+- [ ] `[store] replication` says what your database really gives, and an `[audit.sink]` that can be read back is the rollback reference. ([Postgres durability](postgres-durability.md))
+- [ ] TLS to the database with `verify-full`, no pooler in transaction mode, statement logging with parameters off for attenuo's roles, and the network to the database limited to the servers.
+- [ ] Every node has the same issuer key, policies, operators and agents (`drift` empty in `GET /admin/cluster`), and its clock in step.
+- [ ] The load balancer routes on `GET /leaderz` (or the Helm chart's leader label), and health stays on `/readyz`.
+- [ ] Alerts on the `cluster_*` metrics of the [runbook](high-availability.md#runbook), and a failover practised.
+
 ## Capacity
 
 - [ ] You measured your own load on your own hardware. The numbers in [Capacity](capacity.md) are from one machine and are not a guarantee.
@@ -30,7 +41,7 @@ attenuo is pre-alpha and has not been used in production ([Status](../status.md)
 
 - [ ] You read the CHANGELOG `BREAKING` lines and the release notes before each upgrade. ([Upgrading](upgrading.md))
 - [ ] A backup is taken right before each upgrade. It is the only way back: there is no downgrade. ([Upgrading](upgrading.md#downgrade))
-- [ ] Your users accept a short gap at every restart and upgrade (one replica, stop-start). ([Upgrading](upgrading.md#rolling-or-stop-start))
+- [ ] Your users accept a short gap at every restart and upgrade (one replica, stop-start), or, on the Postgres store, a failover. ([Upgrading](upgrading.md#rolling-or-stop-start))
 - [ ] The CLI and SDKs that verify the audit log are upgraded with the server.
 
 ## Regularly

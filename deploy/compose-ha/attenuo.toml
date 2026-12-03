@@ -1,0 +1,67 @@
+# attenuo-server config for the two-node high-availability demo (docker-compose.yml in this
+# directory). Both nodes read this file; each gets its own runtime login through the
+# environment (ATTENUO__STORE__URL). EXPERIMENTAL: see docs/guides/high-availability.md.
+
+[server]
+listen = "0.0.0.0:8080"
+# The demo publishes node a on 127.0.0.1:8081 and node b on 127.0.0.1:8082; both use the same
+# issuer, so a token from one is valid on the other.
+public_url = "http://127.0.0.1:8081"
+
+[issuer]
+issuer = "http://attenuo-ha.demo"
+audience = "attenuo"
+default_ttl_seconds = 900
+# The same key on both nodes (the demo's script makes it).
+private_key_pem_path = "/etc/attenuo/issuer.pem"
+
+[policy]
+policies_path = "/etc/attenuo/policy.cedar"
+
+[policy.catalog.github.read_file]
+readonly = true
+inputs = { repo = "string", path = "string" }
+
+[policy.catalog.github.create_issue]
+inputs = { repo = "string", title = "string" }
+
+[policy.catalog.github.delete_repo]
+sensitive = true
+inputs = { repo = "string" }
+
+[approvals]
+client_id = "demo-approval-page"
+
+[[upstreams]]
+name = "github"
+url = "http://fake-mcp:3001/mcp"
+
+# The admin API on a listener of its own, not published to the host.
+[admin]
+listen = "0.0.0.0:9102"
+
+[[root_grants]]
+subject = "alice"
+issuer = "https://idp.example"
+agent = "assistant"
+capabilities = ["github:*"]
+
+# secret_sha256 = printf %s demo-coder-secret | sha256sum
+[[agents]]
+id = "coder"
+secret_sha256 = "f0f962bada9d92c8a30f5c55a388ce47d1074ddff4bfdb099ef67ad43003baeb"
+
+[dev]
+allow_root_mint = true
+allow_root_mint_off_loopback = true
+
+# The Postgres store, over the database's Unix socket (a volume both containers mount), so the
+# demo needs no TLS certificates. Over a network use tls = "verify-full" with tls_ca_file.
+[store]
+backend = "postgres"
+schema = "attenuo"
+tls = "disable"
+password_env = "ATTENUO_STORE_PASSWORD"
+# One database server, no standby: the demo shows attenuo's failover, not Postgres's.
+replication = "storage"
+rollback_reference = "none_attested"
