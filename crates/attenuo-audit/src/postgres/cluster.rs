@@ -19,7 +19,9 @@
 //! 2. *Take over.* Once `lease_until < now()` (the database's clock), in one transaction: the
 //!    lease is read without a lock (a live lease: nothing more, so a standby's tick never
 //!    holds up a renewal), locked and read again, given to this node with the epoch one more,
-//!    then `cluster_epoch` is raised to it. The second statement waits for every write that holds the share lock, so a write
+//!    then `cluster_epoch` is raised to it, after an `EXCLUSIVE` lock on that table. The lock
+//!    waits for every write that holds the share lock, and a write that comes after it queues
+//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a write
 //!    of the old epoch commits before the takeover or is refused after it.
 //! 3. *Fence every write.* The first statement of every write transaction of the stores is
 //!    `SELECT cluster_fence($mine)`, which reads `cluster_epoch` at that epoch `FOR SHARE` as
