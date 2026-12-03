@@ -215,6 +215,18 @@ jobs:
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a
       # node replaced before it noticed (plan PR 7b).
       - run: cargo test -p attenuo-server --features postgres --test cluster_postgres --locked
+      # A real streaming standby and a real promotion (plan PR 10): a throwaway primary and
+      # standby of the runner's own PostgreSQL, made by the script and gone after the step.
+      # The fault matrix and the proxy faults run in the `--test postgres` step above, the
+      # random failovers in `cluster_postgres`.
+      - name: standby and promotion tests
+        run: |
+          scripts/pg-test-cluster.sh up "$RUNNER_TEMP/pgc"
+          . "$RUNNER_TEMP/pgc/env"
+          status=0
+          cargo test -p attenuo-audit --features postgres --test postgres_standby --locked || status=$?
+          scripts/pg-test-cluster.sh down "$RUNNER_TEMP/pgc"
+          exit $status
       # The server's unit tests with the feature (the lease thread's step down, the store seam).
       - run: cargo test -p attenuo-server --features postgres --lib --locked
       # `attenuo store migrate`, `import` and `activate-format` on a store a real server wrote

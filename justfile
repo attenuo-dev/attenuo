@@ -30,6 +30,12 @@ test-postgres:
     ATTENUO_REQUIRE_POSTGRES=1 cargo test -p attenuo-audit --features postgres --test postgres --locked
     cargo test -p attenuo-audit --features postgres --lib --locked
 
+# the fault suite's tests that need a real streaming standby (docs/design/postgres-fault-suite.md):
+# makes a throwaway primary and standby in DIR, runs them, and removes DIR
+test-postgres-standby dir="/tmp/attenuo-pg-test-cluster":
+    scripts/pg-test-cluster.sh up {{dir}} >/dev/null
+    . {{dir}}/env && cargo test -p attenuo-audit --features postgres --test postgres_standby --locked; status=$?; scripts/pg-test-cluster.sh down {{dir}}; exit $status
+
 # the GitHub MCP leak demo, the multi-hop delegation demo, the spend limit demo and the IdP exchange demo, end to end
 demo:
     bash examples/github-leak-demo/run.sh
