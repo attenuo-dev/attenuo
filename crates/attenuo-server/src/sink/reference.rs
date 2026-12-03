@@ -602,14 +602,13 @@ mod tests {
     /// parsed; and a webhook without `reference_url` is not read back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_webhook_reader_reads_reference_url() {
+        type Answer = std::sync::Arc<std::sync::Mutex<(u16, Vec<u8>)>>;
         let answer = std::sync::Arc::new(std::sync::Mutex::new((404u16, Vec::<u8>::new())));
         let app = axum::Router::new()
             .route(
                 "/newest",
                 axum::routing::get(
-                    |axum::extract::State(a): axum::extract::State<
-                        std::sync::Arc<std::sync::Mutex<(u16, Vec<u8>)>>,
-                    >| async move {
+                    |axum::extract::State(a): axum::extract::State<Answer>| async move {
                         let (status, body) = a.lock().unwrap().clone();
                         (axum::http::StatusCode::from_u16(status).unwrap(), body)
                     },

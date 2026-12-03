@@ -182,9 +182,8 @@ fn a_standby_is_never_used() {
     let schema = Schema::new(&c.primary, ReplicationMode::Storage);
     let mut on_standby = config(&c.standby);
     on_standby.schema = schema.config.schema.clone();
-    let err = PostgresLeaseStore::open(&on_standby, &Fence::new())
-        .err()
-        .expect("a store on the standby");
+    let err =
+        PostgresLeaseStore::open(&on_standby, &Fence::new()).expect_err("a store on the standby");
     assert!(err.to_string().contains("standby"), "{err}");
     let (user, phost, pport, db) = parts(&c.primary);
     let (_, shost, sport, _) = parts(&c.standby);
@@ -192,8 +191,7 @@ fn a_standby_is_never_used() {
     let mut first_standby = config(&hosts);
     first_standby.schema = schema.config.schema.clone();
     let err = PostgresLeaseStore::open(&first_standby, &Fence::new())
-        .err()
-        .expect("the standby is the first host");
+        .expect_err("the standby is the first host");
     assert!(err.to_string().contains("standby"), "{err}");
 }
 
