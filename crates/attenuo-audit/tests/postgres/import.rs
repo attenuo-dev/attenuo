@@ -659,6 +659,12 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("UPDATE run_labels SET seq = 2.5"),
         "bad_value",
     );
+    let why = try_copy(
+        "cursor.db",
+        Some("UPDATE audit_export_cursors SET delivered_seq = 999999"),
+        "bad_value",
+    );
+    assert!(why.contains("audit_export_cursors") && why.contains("siem"), "{why}");
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
