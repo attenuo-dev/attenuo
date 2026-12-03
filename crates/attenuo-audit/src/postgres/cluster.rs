@@ -1282,7 +1282,13 @@ impl LeaderLease {
                 )?,
                 0,
             )?;
-            // Waits for every write that holds the epoch `FOR SHARE`.
+            // Waits for every write that holds the epoch `FOR SHARE`. The table lock first:
+            // a `FOR SHARE` request on a row that only share lockers hold is granted at once,
+            // ahead of a waiting `UPDATE`, so writes that kept overlapping would hold the
+            // takeover off. `EXCLUSIVE` conflicts with the `ROW SHARE` lock that every write's
+            // `cluster_fence` takes, and a write that comes after it queues behind it (then
+            // finds the epoch moved). Plain reads of the table (`ACCESS SHARE`) go on.
+            tx.batch("LOCK TABLE cluster_epoch IN EXCLUSIVE MODE")?;
             let n = tx.execute(
                 "UPDATE cluster_epoch SET epoch = $1::bigint, node_id = $2 \
                  WHERE id = 1 AND epoch = $1::bigint - 1",
