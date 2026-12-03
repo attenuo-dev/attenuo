@@ -1,4 +1,15 @@
+{{- if include "attenuo.postgres" . }}
+attenuo {{ .Values.image.tag | default .Chart.AppVersion }} is starting as {{ .Values.store.replicas }} pods on Postgres (EXPERIMENTAL; Deployment {{ include "attenuo.fullname" . }}).
+One pod leads; the others wait as standbys and answer 503 not_leader.
+{{- if .Values.store.podLabel.enabled }}
+The Service sends traffic to the pod labelled attenuo.dev/role=leader.
+{{- else }}
+store.podLabel is off: the Service sends traffic to every ready pod. Route on GET /leaderz,
+or turn store.podLabel on.
+{{- end }}
+{{- else }}
 attenuo {{ .Values.image.tag | default .Chart.AppVersion }} is starting as one pod (Deployment {{ include "attenuo.fullname" . }}).
+{{- end }}
 
 Agents and MCP clients use:   {{ .Values.publicUrl }}
 Inside the cluster:           http://{{ include "attenuo.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
@@ -12,6 +23,15 @@ The admin API listens on loopback inside the pod only. Reach it from your machin
 
   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "attenuo.fullname" . }} 9102:9102
   attenuo --server http://127.0.0.1:9102 lease show <ID>     # with ATTENUO_ADMIN_TOKEN set
+{{- if include "attenuo.postgres" . }}
+
+On Postgres the admin routes answer on the leader only: port-forward to the leader's pod
+{{- if .Values.store.podLabel.enabled }}
+(kubectl -n {{ .Release.Namespace }} get pods -l attenuo.dev/role=leader).
+{{- else }}
+(the one whose GET /leaderz answers 200).
+{{- end }}
+{{- end }}
 
 Check that it is ready:
 
@@ -21,7 +41,7 @@ Check that it is ready:
 NOTE: no issuerKey.existingSecret is set, so the server created its signing key on the
 data volume. Manage the key yourself before relying on this deployment.
 {{- end }}
-{{- if not .Values.persistence.enabled }}
+{{- if and (not .Values.persistence.enabled) (not (include "attenuo.postgres" .)) }}
 
 WARNING: persistence is off. The audit log, every lease{{ if not .Values.issuerKey.existingSecret }} and the signing key{{ end }} are lost
 when the pod restarts.

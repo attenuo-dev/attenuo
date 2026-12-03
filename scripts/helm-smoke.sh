@@ -14,7 +14,12 @@
 # read-only root filesystem, no privilege, every capability dropped, the runtime's seccomp
 # profile, no service account token and no Service environment variables, resource requests
 # and a memory limit, and no admin port on the Service or the Ingress. The optional
-# NetworkPolicy, PodDisruptionBudget and image digest render as asked.
+# NetworkPolicy, PodDisruptionBudget and image digest render as asked. With store.backend
+# "postgres" (experimental): two replicas, a rolling update, no PVC, the [store] overrides
+# with the passwords from Secrets, the migrate Job as a pre-install and pre-upgrade hook, a
+# PodDisruptionBudget of one, anti-affinity, and with store.podLabel the Role (patch on pods
+# only), the token mount and the Service on the leader label; and each Postgres value the
+# chart must refuse. The cluster test runs the SQLite default only.
 #
 # Cluster test (needs `helm`, `kubectl` and a cluster; CI uses kind): a fake GitHub MCP server
 # (examples/github-leak-demo/fake_github_mcp.py, in the stock Python image) and the chart
@@ -85,6 +90,14 @@ has "value: /var/lib/attenuo/data/issuer.pem"
 lacks "kind: Ingress"
 lacks "$release-attenuo-admin"
 lacks "name: metrics"
+# SQLite, the default: none of the Postgres parts.
+lacks "kind: Role"
+lacks "attenuo.dev/role"
+lacks "ATTENUO__STORE__"
+lacks "kind: Job"
+lacks "podAntiAffinity"
+has "kind: PersistentVolumeClaim"
+has "ATTENUO__AUDIT__SQLITE_PATH"
 # The Service carries the main port only.
 svc=$(awk '/^kind: Service$/,/^---$/' <<<"$out")
 [ -n "$svc" ] || fail "no Service in the render"
@@ -150,6 +163,70 @@ for bad in "port: metrics" "port: admin" "- Egress" "from:"; do
     if grep -qF -- "$bad" <<<"$np"; then fail "the NetworkPolicy has: $bad"; fi
 done
 
+say "render on Postgres (experimental)"
+pg_values=(
+    "${base_values[@]}"
+    --set store.backend=postgres
+    --set store.postgres.url=postgres://attenuo_rt_a@db.internal:5432/attenuo
+    --set store.postgres.replication=synchronous
+    --set store.postgres.passwordSecret.name=attenuo-pg
+    --set store.postgres.caSecret.name=attenuo-pg-ca
+    --set store.postgres.migrate.url=postgres://attenuo_migrate@db.internal:5432/attenuo
+    --set store.postgres.migrate.passwordSecret.name=attenuo-pg-migrate
+    --set issuerKey.existingSecret=attenuo-issuer
+)
+out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${pg_values[@]}" \
+    --set store.postgres.pruneUrl=postgres://attenuo_prune_a@db.internal:5432/attenuo \
+    --set store.postgres.prunePasswordSecret.name=attenuo-pg-prune \
+    --set store.podLabel.enabled=true \
+    --set networkPolicy.enabled=true \
+    --set 'networkPolicy.egress[0].ports[0].port=53' --set 'networkPolicy.egress[0].ports[0].protocol=UDP' \
+    --set 'networkPolicy.postgresTo[0].ipBlock.cidr=10.0.0.5/32')
+has "replicas: 2"
+has "type: RollingUpdate"
+has "maxUnavailable: 0"
+lacks "type: Recreate"
+lacks "kind: PersistentVolumeClaim"
+lacks "ATTENUO__AUDIT__SQLITE_PATH"
+has "value: postgres"
+has "ATTENUO__STORE__PASSWORD_ENV"
+has 'name: "attenuo-pg"'
+has "value: /etc/attenuo/postgres/ca.crt"
+has "secretName: \"attenuo-pg-ca\""
+has "ATTENUO__STORE__PRUNE_URL"
+has "ATTENUO__STORE__POD_LABEL"
+has "fieldPath: metadata.namespace"
+has "automountServiceAccountToken: true"
+has "podAntiAffinity"
+# The migrate Job: a pre-install and pre-upgrade hook with the migration login.
+job=$(awk '/^kind: Job$/,/^---$/' <<<"$out")
+[ -n "$job" ] || fail "no migrate Job in the render"
+for want in "pre-install,pre-upgrade" "- migrate" "attenuo_migrate@" "name: \"attenuo-pg-migrate\"" \
+    "automountServiceAccountToken: false" "readOnlyRootFilesystem: true"; do
+    grep -qF -- "$want" <<<"$job" || fail "the migrate Job lacks: $want"
+done
+# The Role allows patch on pods and nothing else.
+role=$(awk '/^kind: Role$/,/^---$/' <<<"$out")
+[ -n "$role" ] || fail "no Role in the render"
+grep -qF 'verbs: ["patch"]' <<<"$role" || fail "the Role does not allow exactly patch"
+grep -qF 'resources: ["pods"]' <<<"$role" || fail "the Role is not on pods"
+has "kind: RoleBinding"
+# The main Service selects the leader label; the PDB lets one pod go at a time.
+svc=$(awk '/^kind: Service$/,/^---$/' <<<"$out")
+grep -qF "attenuo.dev/role: leader" <<<"$svc" || fail "the Service does not select the leader label"
+pdb=$(awk '/^kind: PodDisruptionBudget$/,/^---$/' <<<"$out")
+grep -qF "maxUnavailable: 1" <<<"$pdb" || fail "the PodDisruptionBudget is not maxUnavailable 1"
+np=$(awk '/^kind: NetworkPolicy$/,/^---$/' <<<"$out")
+for want in "port: 5432" "cidr: 10.0.0.5/32" "port: 53"; do
+    grep -qF -- "$want" <<<"$np" || fail "the NetworkPolicy lacks: $want"
+done
+# Without the label: every pod behind the Service, no Role, no token.
+out=$(helm template "$release" "$chart" --kube-version 1.30.0 "${pg_values[@]}")
+lacks "kind: Role"
+lacks "attenuo.dev/role: leader"
+lacks "automountServiceAccountToken: true"
+has "kind: PodDisruptionBudget"
+
 say "values the chart refuses"
 refuses() { # <what the message must contain> <helm arguments...>
     local want=$1 err
@@ -172,6 +249,20 @@ refuses "image.digest must be sha256:" --set publicUrl=https://a.example --set c
     --set image.digest=latest
 refuses "image.digest must be sha256:" --set publicUrl=https://a.example --set config=x --set policy=x \
     --set "image.digest=sha256:$(printf 'AB%.0s' $(seq 32))"
+refuses 'store.backend must be' "${base_values[@]}" --set store.backend=mysql
+refuses "store.podLabel is for store.backend" "${base_values[@]}" --set store.podLabel.enabled=true
+refuses "store.replicas must be 2 or more" "${pg_values[@]}" --set store.replicas=1
+refuses "store.postgres.url is required" "${pg_values[@]}" --set store.postgres.url=
+refuses "must not hold a password" "${pg_values[@]}" \
+    --set store.postgres.url=postgres://u:pw@db.internal/attenuo
+refuses "passwordSecret.name is required" "${pg_values[@]}" --set store.postgres.passwordSecret.name=
+refuses "store.postgres.replication is required" "${pg_values[@]}" --set store.postgres.replication=
+refuses "caSecret.name is required" "${pg_values[@]}" --set store.postgres.caSecret.name=
+refuses "prunePasswordSecret.name is required" "${pg_values[@]}" \
+    --set store.postgres.pruneUrl=postgres://p@db.internal/attenuo
+refuses "migrate.url is required" "${pg_values[@]}" --set store.postgres.migrate.url=
+refuses "issuerKey.existingSecret is required" "${pg_values[@]}" --set issuerKey.existingSecret=
+refuses "no data volume" "${pg_values[@]}" --set persistence.existingClaim=c
 echo "template checks passed"
 
 if [ "${1:-}" = "--template" ]; then

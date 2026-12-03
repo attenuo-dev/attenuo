@@ -42,5 +42,13 @@ spec:
   {{- with .Values.networkPolicy.egress }}
   egress:
     {{- toYaml . | nindent 4 }}
+    {{- if and (include "attenuo.postgres" $) $.Values.networkPolicy.postgresTo }}
+    # The Postgres database (store.backend "postgres").
+    - ports:
+        - port: {{ $.Values.networkPolicy.postgresPort }}
+          protocol: TCP
+      to:
+        {{- toYaml $.Values.networkPolicy.postgresTo | nindent 8 }}
+    {{- end }}
   {{- end }}
 {{- end }}

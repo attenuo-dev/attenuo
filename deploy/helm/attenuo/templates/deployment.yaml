@@ -5,11 +5,23 @@ metadata:
   labels:
     {{- include "attenuo.labels" . | nindent 4 }}
 spec:
+  {{- if include "attenuo.postgres" . }}
+  # Postgres (experimental): one pod leads, the others wait as standbys. A rolling update
+  # replaces one pod at a time and starts the new one first, so a standby is always there;
+  # the schema was migrated by the pre-upgrade Job before any new pod starts.
+  replicas: {{ include "attenuo.replicas" . }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else }}
   # One process per database file: never more than one replica, and the old pod must be
   # gone before the new one starts (a second server on the file refuses to start).
   replicas: 1
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "attenuo.selectorLabels" . | nindent 6 }}
@@ -31,7 +43,13 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "attenuo.serviceAccountName" . }}
+      {{- if .Values.store.podLabel.enabled }}
+      # store.podLabel: the server patches its own pod's label with this token (the Role
+      # allows patch on pods, nothing else).
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       # No Service environment variables. The server reads none, and a Service named
       # `attenuo--<x>` in the namespace would add ATTENUO__<X>_... variables, which the
       # server reads as config overrides and refuses at start.
@@ -82,8 +100,69 @@ spec:
               value: {{ if .Values.admin.service.enabled }}"0.0.0.0:9102"{{ else }}"127.0.0.1:9102"{{ end }}
             - name: ATTENUO__POLICY__POLICIES_PATH
               value: /etc/attenuo/policy/policy.cedar
+            {{- if include "attenuo.postgres" . }}
+            {{- $pg := .Values.store.postgres }}
+            # The Postgres store (experimental). The passwords come from Secrets, by name
+            # of the variable: the file and the logs never hold them.
+            - name: ATTENUO__STORE__BACKEND
+              value: postgres
+            - name: ATTENUO__STORE__URL
+              value: {{ $pg.url | quote }}
+            - name: ATTENUO__STORE__SCHEMA
+              value: {{ $pg.schema | quote }}
+            - name: ATTENUO__STORE__PASSWORD_ENV
+              value: ATTENUO_STORE_PASSWORD
+            - name: ATTENUO_STORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.passwordSecret.name | quote }}
+                  key: {{ $pg.passwordSecret.key | quote }}
+            - name: ATTENUO__STORE__TLS
+              value: {{ $pg.tls | quote }}
+            {{- if eq $pg.tls "verify-full" }}
+            - name: ATTENUO__STORE__TLS_CA_FILE
+              value: /etc/attenuo/postgres/ca.crt
+            {{- end }}
+            - name: ATTENUO__STORE__REPLICATION
+              value: {{ $pg.replication | quote }}
+            - name: ATTENUO__STORE__ROLLBACK_REFERENCE
+              value: {{ $pg.rollbackReference | quote }}
+            {{- if $pg.pruneUrl }}
+            - name: ATTENUO__STORE__PRUNE_URL
+              value: {{ $pg.pruneUrl | quote }}
+            - name: ATTENUO__STORE__PRUNE_PASSWORD_ENV
+              value: ATTENUO_STORE_PRUNE_PASSWORD
+            - name: ATTENUO_STORE_PRUNE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.prunePasswordSecret.name | quote }}
+                  key: {{ $pg.prunePasswordSecret.key | quote }}
+            {{- end }}
+            # The node's name in the cluster status and the lease: the pod's name.
+            - name: ATTENUO__STORE__NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.store.podLabel.enabled }}
+            - name: ATTENUO__STORE__POD_LABEL
+              value: "true"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- end }}
+            {{- range $k, $v := $pg.settings }}
+            - name: {{ printf "ATTENUO__STORE__%s" (upper $k) }}
+              value: {{ $v | toString | quote }}
+            {{- end }}
+            {{- else }}
             - name: ATTENUO__AUDIT__SQLITE_PATH
               value: /var/lib/attenuo/data/attenuo.sqlite
+            {{- end }}
             - name: ATTENUO__ISSUER__PRIVATE_KEY_PEM_PATH
               value: {{ if .Values.issuerKey.existingSecret }}/etc/attenuo/issuer/issuer.pem{{ else }}/var/lib/attenuo/data/issuer.pem{{ end }}
             {{- if .Values.metrics.enabled }}
@@ -117,7 +196,9 @@ spec:
               protocol: TCP
             {{- end }}
           # /healthz: the process answers. /readyz: the audit log and the lease store
-          # answer and the last audit append succeeded (a full disk fails it).
+          # answer and the last audit append succeeded (a full disk fails it). On Postgres a
+          # standby is ready too: healthy, not routable. Routing is the leader label
+          # (store.podLabel) or GET /leaderz, never readiness.
           startupProbe:
             httpGet:
               path: /healthz
@@ -162,6 +243,11 @@ spec:
             {{- end }}
             - name: data
               mountPath: /var/lib/attenuo
+            {{- if and (include "attenuo.postgres" .) (eq .Values.store.postgres.tls "verify-full") }}
+            - name: postgres-ca
+              mountPath: /etc/attenuo/postgres
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -182,8 +268,20 @@ spec:
               - key: {{ .Values.issuerKey.key | quote }}
                 path: issuer.pem
         {{- end }}
+        {{- if and (include "attenuo.postgres" .) (eq .Values.store.postgres.tls "verify-full") }}
+        - name: postgres-ca
+          secret:
+            secretName: {{ .Values.store.postgres.caSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.store.postgres.caSecret.key | quote }}
+                path: ca.crt
+        {{- end }}
         - name: data
-          {{- if .Values.persistence.enabled }}
+          {{- if include "attenuo.postgres" . }}
+          # Postgres: everything durable is in the database. The home directory only.
+          emptyDir: {}
+          {{- else if .Values.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "attenuo.claimName" . }}
           {{- else }}
@@ -197,9 +295,21 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if include "attenuo.postgres" . }}
+      # Pods on different nodes when the scheduler can: one node's loss then takes at most
+      # one of them.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "attenuo.selectorLabels" . | nindent 20 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
