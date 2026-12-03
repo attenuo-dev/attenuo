@@ -3344,6 +3344,9 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         .checkpoint_trust()
         .ceiling(&k1)
         .expect("the leader keeps k1 under a ceiling");
+    // Read again now that k1 signs nothing more: the signer runs behind the appends, so k1
+    // may have signed a checkpoint after the first read and before the reload.
+    let by_k1 = signed_by(&a, &k1).await;
     let conflicts = a
         .counters()
         .key_ceiling_conflicts
