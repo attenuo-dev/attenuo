@@ -636,6 +636,11 @@ pub struct LeaderLease {
 /// lease to run before it uses a connection opened again ([`LeaderLease::set_reconnect_check`]).
 pub type ReconnectCheck = Box<dyn FnMut() -> Result<(), super::RollbackVerdict> + Send>;
 
+/// The timeline of the WAL being written now: the first 8 hex digits of the current WAL
+/// file's name.
+const TIMELINE_NOW_SQL: &str =
+    "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint";
+
 /// What a tick's probe read before its own `SET LOCAL`s.
 struct Probe {
     synchronous_commit: String,
@@ -886,18 +891,25 @@ impl LeaderLease {
         if self.conn.is_none() {
             let mut conn = self.connector.connect()?;
             self.opened += 1;
-            // The timeline, where this login may read it (a superuser, or `pg_monitor` on
-            // some servers): a promoted standby is on a new one. An error here (no right)
+            // The timeline: a promoted standby is on a new one. It is read from the name of
+            // the WAL file being written now, which moves to the new timeline at the
+            // promotion; `pg_control_checkpoint()` names it only after the first checkpoint
+            // past the promotion, which Postgres does not wait for, so right after a failover
+            // it still names the old one. That is the fallback where the first read is not
+            // allowed (a managed service may restrict either). An error here (no right)
             // leaves the connection usable.
             let deadline = Deadline::after(self.config.budget());
-            let timeline: Option<i64> = conn
-                .query(
+            let read = |conn: &mut PgConn, sql: &'static str| -> Option<i64> {
+                conn.query(sql, &[], deadline)
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r.try_get(0).ok()))
+            };
+            let timeline: Option<i64> = read(&mut conn, TIMELINE_NOW_SQL).or_else(|| {
+                read(
+                    &mut conn,
                     "SELECT timeline_id::bigint FROM pg_control_checkpoint()",
-                    &[],
-                    deadline,
                 )
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get(0).ok()));
+            });
             if let (Some(old), Some(new)) = (self.timeline, timeline) {
                 if old != new {
                     tracing::warn!(
