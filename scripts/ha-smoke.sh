@@ -63,8 +63,10 @@ fail() {
 # pass of the scenario, one failover by SIGTERM (`docker compose stop`) and one by SIGKILL.
 compose_smoke() {
     command -v docker >/dev/null || fail "no docker"
-    local dir="$ROOT/deploy/compose-ha" a=http://127.0.0.1:8081 b=http://127.0.0.1:8082
-    dc() { docker compose -f "$dir/docker-compose.yml" "$@"; }
+    # Not local: the EXIT trap below runs after this function's scope may be gone.
+    COMPOSE_DIR="$ROOT/deploy/compose-ha"
+    local dir="$COMPOSE_DIR" a=http://127.0.0.1:8081 b=http://127.0.0.1:8082
+    dc() { docker compose -f "$COMPOSE_DIR/docker-compose.yml" "$@"; }
     for t in dev demo; do
         docker image inspect "attenuo:$t" >/dev/null 2>&1 ||
             fail "no image attenuo:$t (docker build -t attenuo:dev . ; docker build --target demo -t attenuo:demo .)"
@@ -83,7 +85,7 @@ compose_smoke() {
         local rc=$?
         [ "$rc" -ne 0 ] && dc logs --no-color --tail 30 >&2 2>/dev/null
         dc down --volumes --remove-orphans >/dev/null 2>&1 || true
-        rm -f "$dir/issuer.pem"
+        rm -f "$COMPOSE_DIR/issuer.pem"
         exit "$rc"
     }
     trap compose_cleanup EXIT INT TERM
