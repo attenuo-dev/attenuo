@@ -15,7 +15,7 @@
 #   ATTENUO_TEST_POSTGRES_THROWAWAY=1   the cluster is made for the tests
 #
 # Postgres refuses to run as root: when run as root, the servers run as $PG_TEST_OS_USER
-# (default `claude`, or `postgres`). Needs initdb, pg_ctl and pg_basebackup on PATH or in
+# (default `postgres`). Needs initdb, pg_ctl and pg_basebackup on PATH or in
 # $PG_BIN (default: the newest /usr/lib/postgresql/*/bin), and openssl.
 set -euo pipefail
 
@@ -35,7 +35,7 @@ pgbin() {
 
 as_owner() {
   if [[ $(id -u) -eq 0 ]]; then
-    runuser -u "${PG_TEST_OS_USER:-claude}" -- "$@"
+    runuser -u "${PG_TEST_OS_USER:-postgres}" -- "$@"
   else
     "$@"
   fi
@@ -66,7 +66,7 @@ fi
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
 if [[ $(id -u) -eq 0 ]]; then
-  chown "${PG_TEST_OS_USER:-claude}" "$dir"
+  chown "${PG_TEST_OS_USER:-postgres}" "$dir"
 fi
 password=$(openssl rand -hex 24)
 p1=$(free_port)
@@ -97,7 +97,7 @@ set -euo pipefail
 dir='$dir'
 pgctl='$(pgbin pg_ctl)'
 run() {
-  if [[ \$(id -u) -eq 0 ]]; then runuser -u '${PG_TEST_OS_USER:-claude}' -- "\$@"; else "\$@"; fi
+  if [[ \$(id -u) -eq 0 ]]; then runuser -u '${PG_TEST_OS_USER:-postgres}' -- "\$@"; else "\$@"; fi
 }
 data() { case "\$1" in primary) echo "\$dir/primary";; standby) echo "\$dir/standby";; *) echo "unknown server \$1" >&2; exit 2;; esac; }
 case "\$1" in
@@ -117,7 +117,7 @@ cat > "$dir/build.sh" <<BUILD
 set -euo pipefail
 dir='$dir'
 run() {
-  if [[ \$(id -u) -eq 0 ]]; then runuser -u '${PG_TEST_OS_USER:-claude}' -- "\$@"; else "\$@"; fi
+  if [[ \$(id -u) -eq 0 ]]; then runuser -u '${PG_TEST_OS_USER:-postgres}' -- "\$@"; else "\$@"; fi
 }
 for s in primary standby; do
   if [[ -f "\$dir/\$s/postmaster.pid" ]]; then
@@ -127,7 +127,7 @@ done
 rm -rf "\$dir/primary" "\$dir/standby"
 printf '%s\n' '$password' > "\$dir/pw"
 chmod 600 "\$dir/pw"
-if [[ \$(id -u) -eq 0 ]]; then chown '${PG_TEST_OS_USER:-claude}' "\$dir/pw"; fi
+if [[ \$(id -u) -eq 0 ]]; then chown '${PG_TEST_OS_USER:-postgres}' "\$dir/pw"; fi
 run '$(pgbin initdb)' -D "\$dir/primary" -U attenuo --auth=scram-sha-256 --pwfile="\$dir/pw" \
   -E UTF8 --locale=C.UTF-8 >/dev/null
 cat >> "\$dir/primary/postgresql.conf" <<CONF
