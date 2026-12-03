@@ -412,6 +412,37 @@ fn a_terminated_backend_is_replaced() {
     assert_ne!(after, before);
 }
 
+/// An idle connection whose backend ended while it sat in the pool (a database restart, a
+/// failover, an administrator's `pg_terminate_backend`) is not handed out: the next call
+/// gets a new connection and succeeds, instead of failing once per pooled connection.
+#[test]
+fn an_idle_connection_whose_backend_ended_is_not_handed_out() {
+    let Some(base) = base("an_idle_connection_whose_backend_ended_is_not_handed_out") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let store = schema.open(|c| c.pool_size = 1);
+    let before = store.backend_pid().unwrap();
+    schema
+        .admin
+        .execute_batch(&format!("SELECT pg_terminate_backend({before})"))
+        .unwrap();
+    // The backend is gone once the server no longer lists it.
+    assert!(eventually(|| {
+        schema
+            .admin
+            .execute_batch(&format!(
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = {before}) \
+                 THEN RAISE EXCEPTION 'not yet'; END IF; END $$"
+            ))
+            .is_ok()
+    }));
+    let after = store
+        .backend_pid()
+        .expect("a call after the idle backend ended");
+    assert_ne!(after, before);
+}
+
 /// A connection older than its lifetime is closed instead of reused.
 #[test]
 fn a_connection_past_its_lifetime_is_replaced() {

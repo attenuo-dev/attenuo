@@ -399,7 +399,21 @@ impl PgConn {
     /// Whether the connection may be used again: not broken, not closed, younger than
     /// `lifetime`.
     pub(crate) fn usable(&self, lifetime: Duration) -> bool {
-        !self.broken && !self.client().is_closed() && self.born.elapsed() < lifetime
+        if self.broken || self.born.elapsed() >= lifetime {
+            return false;
+        }
+        // The connection task runs only while a call waits on this connection's runtime, so
+        // a backend that ended while the connection sat idle (a database restart, a
+        // failover, `pg_terminate_backend`: the server sends `FATAL` and closes the socket)
+        // is not seen until the next call fails on it. Let the task read what came first:
+        // each `yield_now` lets the runtime poll its I/O driver, without a round trip.
+        if let Some(rt) = self.rt.as_ref() {
+            run(rt, async {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            });
+        }
+        !self.client().is_closed()
     }
 
     /// Mark the connection as not to be used again.
