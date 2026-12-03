@@ -288,13 +288,7 @@ pub fn judge_reference(
     reference: Result<Option<&Reference>, &str>,
     required: bool,
 ) -> Result<(), RollbackVerdict> {
-    if let Some(c) = view.export_cursor_seq.filter(|&c| c > view.head_seq) {
-        return Err(RollbackVerdict::Rollback(format!(
-            "an audit export cursor says seq {c} was exported, but the audit head is at seq {}: \
-             the database lost commits",
-            view.head_seq
-        )));
-    }
+    judge_within(view)?;
     let reference = match reference {
         Err(why) => {
             if let Some(d) = view.delivered_seq {
@@ -370,6 +364,33 @@ pub fn judge_reference(
                 reference.seq
             )));
         }
+    }
+    Ok(())
+}
+
+/// The part of the full check that needs no reference outside the database (a node with no
+/// sink that can be read back, and `none_attested`): no audit export cursor and no recorded
+/// delivery of a checkpoint is above the audit head. Each was written at or below the head
+/// of its time, and neither is ever moved back, so one above the head is a database that lost
+/// commits.
+///
+/// # Errors
+///
+/// [`RollbackVerdict::Rollback`] when one is above the head.
+pub fn judge_within(view: &RollbackView) -> Result<(), RollbackVerdict> {
+    if let Some(c) = view.export_cursor_seq.filter(|&c| c > view.head_seq) {
+        return Err(RollbackVerdict::Rollback(format!(
+            "an audit export cursor says seq {c} was exported, but the audit head is at seq {}: \
+             the database lost commits",
+            view.head_seq
+        )));
+    }
+    if let Some(d) = view.delivered_seq.filter(|&d| d > view.head_seq) {
+        return Err(RollbackVerdict::Rollback(format!(
+            "the database records a delivery of the checkpoint at seq {d}, but the audit head is \
+             at seq {}: the database lost commits",
+            view.head_seq
+        )));
     }
     Ok(())
 }
@@ -566,6 +587,12 @@ mod tests {
     fn an_unreadable_reference_refuses_when_something_was_delivered_or_one_is_required() {
         let mut v = view(25);
         assert!(unavailable(judge_reference(&v, Err("down"), false)));
+        // A delivery recorded above the head: lost commits, with or without a reference.
+        let mut above = v.clone();
+        above.delivered_seq = Some(above.head_seq + 1);
+        assert!(rollback(judge_within(&above)));
+        assert!(rollback(judge_reference(&above, Err("down"), false)));
+        assert!(judge_within(&v).is_ok());
         assert!(unavailable(judge_reference(&v, Ok(None), false)));
         v.delivered_seq = None;
         assert!(unavailable(judge_reference(&v, Err("down"), true)));

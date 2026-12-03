@@ -23,7 +23,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use attenuo_audit::postgres::{judge_reference, Reference};
+use attenuo_audit::postgres::{judge_reference, judge_within, Reference};
 use attenuo_audit::{
     CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
     RollbackVerdict,
@@ -270,6 +270,14 @@ impl FullCheck {
             RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
         })?;
         let read: Result<Option<Reference>, String> = match &self.reference {
+            // None attested: only what the database holds is checked.
+            None if !self.required => {
+                let view = self.audit.rollback_view(None).map_err(|e| {
+                    RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
+                })?;
+                judge_within(&view)?;
+                return Ok(None);
+            }
             None => {
                 Err("no [audit.sink] can be read back (S3, or a webhook with reference_url)".into())
             }

@@ -97,8 +97,9 @@ use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;
 pub use replication::{
-    judge as judge_replication, judge_head, judge_reference, Head, Reference, ReplicationMode,
-    ReplicationReport, RollbackReference, RollbackVerdict, RollbackView, StandbyState,
+    judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,
+    ReplicationMode, ReplicationReport, RollbackReference, RollbackVerdict, RollbackView,
+    StandbyState,
 };
 
 /// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
