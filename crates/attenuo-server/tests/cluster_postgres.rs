@@ -4242,3 +4242,185 @@ async fn a_change_whose_node_loses_the_lead_before_its_record_leaves_neither() {
         );
     }
 }
+
+/// A count the database's owner reads.
+fn count(db: &Db, sql: &str) -> i64 {
+    db.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap()
+}
+
+/// Make the owner refuse every insert into `table` that `when` matches (a signer or a
+/// database that fails at just that moment); [`unrefuse`] takes it away.
+fn refuse(db: &Db, table: &str, when: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: refused'; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON {table} FOR EACH ROW \
+             WHEN ({when}) EXECUTE FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+fn unrefuse(db: &Db, table: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "DROP TRIGGER test_refuse ON {table}; DROP FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+/// The promotion record and the record of the digests in force commit in one transaction
+/// (plan PR 7b-2c): when the digests in force cannot be recorded, the promotion record is
+/// not in the log either, and the node does not serve. Once they can, it takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_whose_digests_in_force_fail_leaves_no_promotion_record() {
+    let Some(db) =
+        Db::new("a_promotion_whose_digests_in_force_fail_leaves_no_promotion_record").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let head = head_of(&a).await;
+    refuse(&db, "cluster_in_force", "NEW.epoch > 1");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with no digests in force");
+    assert_eq!(takeover_count(&b, false), 1);
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(newest_in_force(&db).await.map(|r| r.epoch), Some(1));
+    assert_eq!(
+        count(
+            &db,
+            &format!("SELECT count(*) FROM audit WHERE seq > {head} AND tool = '{PROMOTE}'")
+        ),
+        0,
+        "a promotion record without its digests in force"
+    );
+    unrefuse(&db, "cluster_in_force");
+    b.state().leadership.pause_ticks(false);
+    let epoch = eventually_serving(&b)
+        .await
+        .expect("b serves after the wait");
+    let records = records_after(&b, head).await;
+    assert_eq!(
+        records[0],
+        (PROMOTE.into(), NO_DRIFT.into(), "allow".into()),
+        "{records:#?}"
+    );
+    assert_eq!(newest_in_force(&db).await.map(|r| r.epoch), Some(epoch));
+}
+
+/// A reload's record and the digests in force it records (and, for a keys reload that drops
+/// a key, that key's ceiling) commit in one transaction on a leader on Postgres (plan PR
+/// 7b-2c): a reload applied only with its record leaves none of them when the record cannot
+/// be written, and changes nothing. A defensive reload (one that only removes agents) is
+/// applied without its record, as everywhere, with its digests in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceiling() {
+    let Some(db) =
+        Db::new("a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceiling").await
+    else {
+        return;
+    };
+    write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
+    checkpoint_every(&db, 2);
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    for _ in 0..3 {
+        a.mint_root().await;
+    }
+    let seq = || async { newest_in_force(&db).await.map(|r| r.seq) };
+    let before = seq().await;
+    let ceilings = || count(&db, "SELECT count(*) FROM audit_key_ceilings");
+
+    // A policies reload whose record is refused: no digests in force, the policy unchanged.
+    let (_, old) = a.get("/admin/policies").await;
+    db.write_policy("permit(principal, action, resource) when { context has nothing };");
+    refuse(&db, "audit", "NEW.tool = 'admin.policies.reload'");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    // 500: the database refused the record (503 for a store that is unavailable).
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("admin_action_not_audited")
+        ),
+        "{v}"
+    );
+    assert_eq!(
+        seq().await,
+        before,
+        "digests in force without their reload's record"
+    );
+    assert_eq!(a.get("/admin/policies").await.1["sha256"], old["sha256"]);
+    unrefuse(&db, "audit");
+
+    // A keys reload that drops k1 (which signed checkpoints), its record refused: no ceiling,
+    // no digests in force, k1 still trusted with no ceiling.
+    let k1 = kid_of(&db, "k1.pem");
+    assert!(
+        !signed_by(&a, &k1).await.is_empty(),
+        "k1 signed checkpoints"
+    );
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            ..Files::default()
+        },
+        &["agent-a", "agent-b"],
+    );
+    checkpoint_every(&db, 2);
+    let drop_k1 = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    refuse(&db, "audit", "NEW.tool = 'admin.keys.reload'");
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+    // 500: the database refused the record (503 for a store that is unavailable).
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("admin_action_not_audited")
+        ),
+        "{v}"
+    );
+    assert_eq!(ceilings(), 0, "a key ceiling without its reload's record");
+    assert_eq!(
+        seq().await,
+        before,
+        "digests in force without their reload's record"
+    );
+    assert_eq!(a.state().audit.checkpoint_trust().ceiling(&k1), None);
+    assert!(a.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    unrefuse(&db, "audit");
+
+    // The same reload once its record can be written: all three.
+    let head = head_of(&a).await;
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(ceilings(), 1);
+    assert_eq!(seq().await, before.map(|s| s + 1));
+    assert!(records_after(&a, head)
+        .await
+        .iter()
+        .any(|r| r.0 == "admin.keys.reload"));
+
+    // An agents reload that only removes an agent is applied without its record, and the
+    // digests in force are recorded alone.
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            ..Files::default()
+        },
+        &["agent-a"],
+    );
+    checkpoint_every(&db, 2);
+    refuse(&db, "audit", "NEW.tool = 'admin.agents.reload'");
+    let (status, v) = reload(&a, "/admin/agents/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_id"], Value::Null, "{v}");
+    assert_eq!(seq().await, before.map(|s| s + 2));
+    unrefuse(&db, "audit");
+}

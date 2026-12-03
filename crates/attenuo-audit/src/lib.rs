@@ -84,10 +84,10 @@ pub use pending::{
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterStore, Fence, FenceScope, InForceRecord, KeyCeiling,
-    LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource, PostgresAudit,
-    PostgresConfig, PostgresLeaseStore, TlsSetting, DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT,
-    KEY_CEILING_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
+    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
+    PostgresAudit, PostgresConfig, PostgresLeaseStore, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
+    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

@@ -1410,9 +1410,12 @@ fn open_postgres(
         .with_anchor_hook(ship_anchor);
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     audit.start();
+    let audit = Arc::new(audit);
     let leadership =
         crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
-    leadership.set_cluster_store(cluster);
+    // The rows of the digests in force and of the key ceilings commit with the records of the
+    // reload or promotion that writes them (plan PR 7b-2c).
+    leadership.set_cluster_store(cluster.with_records(Arc::clone(&audit)));
     tracing::info!(
         schema = %pg.schema,
         node = leadership.node_id().unwrap_or(""),
@@ -1420,7 +1423,6 @@ fn open_postgres(
         "Postgres store opened (experimental); this node holds the leader lease or waits for it"
     );
     // Each change and its records commit in one transaction (plan PR 7b-2c).
-    let audit = Arc::new(audit);
     let recorded: Arc<dyn attenuo_audit::RecordedChanges> = audit.clone();
     let audit: Arc<dyn AuditStore> = audit;
     let leases: Arc<dyn ServerStore> = Arc::new(leases);

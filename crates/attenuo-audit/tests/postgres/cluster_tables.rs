@@ -543,3 +543,64 @@ fn a_node_whose_clock_is_off_does_not_take_over() {
     c.set_clock_offset_for_tests(Duration::from_secs(10), true);
     assert_eq!(c.tick().unwrap(), leader(2));
 }
+
+/// A change unit of the cluster tables ([`ClusterStore::begin_change`], plan PR 7b-2c): the
+/// digests in force, a key ceiling and the unit's record commit in one transaction. A commit
+/// the server refuses, or one whose connection is lost before it, leaves none of the three;
+/// one that goes through leaves all three. A unit at an epoch the node does not act at writes
+/// nothing.
+#[test]
+fn a_cluster_change_commits_its_rows_with_its_record_or_none() {
+    use attenuo_audit::postgres::CommitFault;
+    use attenuo_audit::{ChainOptions, PostgresAudit};
+    let Some(db) = Bare::new("a_cluster_change_commits_its_rows_with_its_record_or_none") else {
+        return;
+    };
+    let (lease, store) = led(&db, "a");
+    let audit = std::sync::Arc::new(PostgresAudit::open(&db.config, &lease.fence()).unwrap());
+    audit.append(record(0)).unwrap();
+    let store = store.with_records(std::sync::Arc::clone(&audit));
+    let signer = issuer().detached_signer();
+    let dropped = issuer().detached_signer();
+    let opts = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    let rows = || {
+        (
+            db.value("SELECT count(*) FROM cluster_in_force"),
+            db.value("SELECT count(*) FROM audit_key_ceilings"),
+            db.value("SELECT count(*) FROM audit"),
+        )
+    };
+    let change = |fault: Option<CommitFault>| {
+        let change = store.begin_change().unwrap();
+        change.record_in_force(1, "{}", &signer).unwrap();
+        change
+            .record_key_ceiling(&dropped.kid(), &dropped.public_key(), 1, &signer)
+            .unwrap();
+        change.chain(vec![record(1)], opts).unwrap();
+        if let Some(fault) = fault {
+            audit.fail_next_commit(fault, true);
+        }
+        change.commit()
+    };
+    for fault in [CommitFault::ServerRefused, CommitFault::LostBeforeCommit] {
+        // A lost commit's outcome is open to the caller; the rows say which.
+        change(Some(fault)).expect_err("the commit fails");
+        assert_eq!(rows(), (0, 0, 1), "{fault:?}: a row without the others");
+    }
+    change(None).unwrap();
+    assert_eq!(rows(), (1, 1, 2));
+    let newest = store.newest_in_force().unwrap().unwrap();
+    assert_eq!((newest.epoch, newest.seq), (1, 1));
+
+    // Another epoch than the one the node acts at: fenced, and the unit writes nothing.
+    let change = store.begin_change().unwrap();
+    assert!(matches!(
+        change.record_in_force(2, "{}", &signer),
+        Err(attenuo_audit::AuditError::LeaderFenced { .. })
+    ));
+    drop(change.abandon(attenuo_audit::AuditError::Storage("given up".into())));
+    assert_eq!(rows(), (1, 1, 2));
+}

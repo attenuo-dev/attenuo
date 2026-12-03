@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
 use super::extract::Body;
-use super::{audit_taken_action, Slack};
+use super::Slack;
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
@@ -395,22 +395,26 @@ pub async fn reload_keys(
             } else {
                 state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
             };
-            // On a leader on Postgres: the digests in force with these keys, then the
-            // ceiling of every key the file dropped, both signed with the new signing key
-            // (a standby with the new file checks them with it), before the swap and the
-            // record. Either failing refuses the reload.
+            // The record, before the swap. On a leader on Postgres the digests in force with
+            // these keys and the ceiling of every key the file dropped, both signed with the
+            // new signing key (a standby with the new file checks them with it), commit with
+            // it in one transaction; a failure refuses the reload. A reload that drops no key
+            // is applied even when its record cannot be written (how the signer is fixed);
+            // one that drops a key is applied only with its record and its ceilings.
             let new_signer = new.issuer.detached_signer();
-            let in_force = crate::cluster_status::record_change(
+            let (in_force, audit_id) = crate::cluster_status::record_reload(
                 state,
                 "keys",
                 crate::cluster_status::keys_digest(&new),
                 Some(&new_signer),
-            )?;
-            crate::cluster_status::record_key_ceilings(
-                state,
-                &trust,
-                &new.checkpoint_keys,
-                &new_signer,
+                Some((&trust, &new.checkpoint_keys)),
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: TOOL,
+                    arguments: args,
+                    now,
+                    taken: Some(slack),
+                },
             )?;
             // Only while the request's term is the one served (a takeover's reload: while it
             // runs), checked under the reload lock, right before the swaps.
@@ -453,8 +457,7 @@ pub async fn reload_keys(
                 "issuer keys reloaded"
             );
             let kid = state.audit.checkpoint_signer_kid();
-            let id = audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack);
-            Ok::<_, ApiError>((kid, id))
+            Ok::<_, ApiError>((kid, audit_id))
         })
         .await?;
     Ok(Json(json!({

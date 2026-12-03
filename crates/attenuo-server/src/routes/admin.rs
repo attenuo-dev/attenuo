@@ -25,10 +25,7 @@ use time::OffsetDateTime;
 
 use super::extract::{Body, Path, Query};
 use super::page;
-use super::{
-    audit_admin, audit_taken_action, bearer_of, not_audited, record_revocation, Slack,
-    REASON_ADMIN_ACTION,
-};
+use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
@@ -1882,21 +1879,22 @@ pub async fn reload_policies(
                     // No record for work whose term is not the one served (see
                     // `Leadership::may_change`); checked again at the swap.
                     state.leadership.may_change()?;
-                    // On a leader on Postgres, the digests in force first (see
-                    // `crate::cluster_status::record_change`).
-                    let in_force =
-                        crate::cluster_status::record_change(state, "policies", d.clone(), None)?;
-                    let audit_id = audit_admin(
+                    // The record; on a leader on Postgres the digests in force with it, in
+                    // one transaction (see `crate::cluster_status::record_reload`).
+                    let (in_force, audit_id) = crate::cluster_status::record_reload(
                         state,
-                        &by,
-                        "admin.policies.reload",
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        json!({ "path": p, "sha256": d, "policy_ids": pids }),
-                        now,
-                    )
-                    .map_err(|e| not_audited("admin.policies.reload", &e))?;
+                        "policies",
+                        d.clone(),
+                        None,
+                        None,
+                        crate::cluster_status::ReloadRecord {
+                            actor: by,
+                            tool: "admin.policies.reload",
+                            arguments: json!({ "path": p, "sha256": d, "policy_ids": pids }),
+                            now,
+                            taken: None,
+                        },
+                    )?;
                     // Only while the request's term is the one served (see `change_memory`).
                     state.leadership.change_memory(|c| {
                         // The engine is swapped while the loaded-policy info is held, so
@@ -2108,33 +2106,21 @@ pub async fn reload_operators(
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
-            // On a leader on Postgres, the digests in force first.
-            let in_force = crate::cluster_status::record_change(state, "operators", digest, None)?;
-            let audit_id = if narrows {
-                audit_taken_action(
-                    state,
-                    &who,
-                    "admin.operators.reload",
-                    Vec::new(),
-                    args,
+            // The record; on a leader on Postgres the digests in force with it.
+            let (in_force, audit_id) = crate::cluster_status::record_reload(
+                state,
+                "operators",
+                digest,
+                None,
+                None,
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: "admin.operators.reload",
+                    arguments: args,
                     now,
-                    Slack::Use,
-                )
-            } else {
-                Some(
-                    audit_admin(
-                        state,
-                        &who,
-                        "admin.operators.reload",
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        args,
-                        now,
-                    )
-                    .map_err(|e| not_audited("admin.operators.reload", &e))?,
-                )
-            };
+                    taken: narrows.then_some(Slack::Use),
+                },
+            )?;
             // Only while the request's term is the one served (see `change_memory`).
             state.leadership.change_memory(|c| {
                 new.warn_expired(now, "by the reload");
@@ -2411,25 +2397,21 @@ pub async fn reload_agents(
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
-            // On a leader on Postgres, the digests in force first.
-            let in_force = crate::cluster_status::record_change(state, "agents", digest, None)?;
-            let audit_id = if removes_only {
-                audit_taken_action(state, &who, TOOL, Vec::new(), args, now, Slack::Use)
-            } else {
-                Some(
-                    audit_admin(
-                        state,
-                        &who,
-                        TOOL,
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        args,
-                        now,
-                    )
-                    .map_err(|e| not_audited(TOOL, &e))?,
-                )
-            };
+            // The record; on a leader on Postgres the digests in force with it.
+            let (in_force, audit_id) = crate::cluster_status::record_reload(
+                state,
+                "agents",
+                digest,
+                None,
+                None,
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: TOOL,
+                    arguments: args,
+                    now,
+                    taken: removes_only.then_some(Slack::Use),
+                },
+            )?;
             // Only while the request's term is the one served (see `change_memory`).
             state
                 .leadership

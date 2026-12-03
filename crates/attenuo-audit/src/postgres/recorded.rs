@@ -88,6 +88,114 @@ struct UnitState<'a> {
     done: bool,
 }
 
+/// A change unit of the audit log that also writes the cluster's rows of the digests in force
+/// and of the key ceilings ([`ClusterStore::begin_change`](super::ClusterStore::begin_change)):
+/// those rows and the unit's records commit in one transaction, or none of them does. The
+/// rows are written first, then the records are chained, then the unit commits, as any unit.
+pub struct ClusterChange<'a> {
+    unit: PgUnit<'a>,
+    node_id: &'a str,
+}
+
+impl std::fmt::Debug for ClusterChange<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterChange")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ClusterChange<'a> {
+    pub(super) fn new(audit: &'a PostgresAudit, node_id: &'a str) -> Self {
+        audit.ensure_threads();
+        Self {
+            unit: PgUnit {
+                audit,
+                st: RefCell::new(UnitState::default()),
+            },
+            node_id,
+        }
+    }
+
+    /// Write the digests in force at `epoch` (the next seq of that epoch), signed by `signer`
+    /// in the unit's transaction, as [`ClusterStore::record_in_force`](super::ClusterStore::record_in_force)
+    /// does in one of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::LeaderFenced`] when the unit's transaction is not at `epoch`; a signer
+    /// that gave no signature; a seq taken five times; a store fault.
+    pub fn record_in_force(
+        &self,
+        epoch: u64,
+        digests: &str,
+        signer: &attenuo_token::DetachedSigner,
+    ) -> Result<super::InForceRecord, AuditError> {
+        let e = super::big(epoch, "epoch")?;
+        self.unit.step(|tx| {
+            for _ in 0..5 {
+                let seq = super::nodes::next_in_force_seq(tx, e)?;
+                let mut record =
+                    super::nodes::signed_in_force(epoch, seq, self.node_id, digests, signer)?;
+                if let Some(at) = super::nodes::insert_in_force(tx, e, &record)? {
+                    record.recorded_at = Some(at);
+                    return Ok(End::Commit(record));
+                }
+            }
+            Err(AuditError::Storage(
+                "the digests in force were not recorded: another row took their seq five times"
+                    .into(),
+            ))
+        })
+    }
+
+    /// Store the ceiling of the dropped key `kid` in the unit's transaction, as
+    /// [`ClusterStore::record_key_ceiling`](super::ClusterStore::record_key_ceiling) does in
+    /// one of its own.
+    ///
+    /// # Errors
+    ///
+    /// A signer that gave no signature; the fence's refusals; a store fault.
+    pub fn record_key_ceiling(
+        &self,
+        kid: &str,
+        public_key: &[u8],
+        ceiling: u64,
+        signer: &attenuo_token::DetachedSigner,
+    ) -> Result<super::CeilingWrite, AuditError> {
+        let row = super::nodes::signed_ceiling(kid, public_key, ceiling, signer)?;
+        self.unit
+            .step(|tx| super::nodes::insert_ceiling(tx, &row).map(End::Commit))
+    }
+
+    /// Chain `records` after the rows, as [`ChangeUnit::chain`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ChangeUnit::chain`].
+    pub fn chain(
+        &self,
+        records: Vec<DecisionRecord>,
+        opts: ChainOptions,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        self.unit.chain(records, opts)
+    }
+
+    /// Commit the rows and the records together, as [`ChangeUnit::commit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ChangeUnit::commit`].
+    pub fn commit(self) -> Result<(), ChangeFailed> {
+        Box::new(self.unit).commit()
+    }
+
+    /// Give the unit up: nothing of it is written.
+    pub fn abandon(self, error: AuditError) -> ChangeFailed {
+        Box::new(self.unit).abandon(error)
+    }
+}
+
 /// The records a unit chained.
 struct Chained {
     drained: Vec<AuditEntry>,

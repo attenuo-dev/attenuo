@@ -92,6 +92,7 @@ pub use nodes::{
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
+pub use recorded::ClusterChange;
 
 /// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
 /// migration role and the two runtime login roles, the schema they share, and what `PUBLIC`
