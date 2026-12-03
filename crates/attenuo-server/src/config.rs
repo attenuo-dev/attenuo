@@ -19,8 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod overrides;
+mod store;
 
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
+pub use store::{
+    StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
+    MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
+};
 
 /// Environment variable that names the config file when `--config` is not given.
 pub const CONFIG_ENV: &str = "ATTENUO_CONFIG";
@@ -61,6 +66,10 @@ pub struct Config {
     /// `[audit]`: the audit log database, checkpoints, durability and the optional external sink.
     #[serde(default)]
     pub audit: AuditSection,
+    /// `[store]`: SQLite (the default) or the experimental Postgres store with a leader
+    /// lease. See [`StoreSection`].
+    #[serde(default)]
+    pub store: StoreSection,
     /// MCP servers mounted at `/mcp/{name}`.
     #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,

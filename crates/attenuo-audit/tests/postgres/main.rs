@@ -35,6 +35,7 @@ mod fault_matrix;
 mod import;
 mod lock_facts;
 mod locks;
+mod privileges;
 mod proxy_faults;
 mod recorded;
 mod replication;

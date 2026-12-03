@@ -1,0 +1,245 @@
+//! The start-up checks of plan PR 11 against a real server: the privilege check of ADR-0037
+//! section 8 on real logins (`privileges::check_login`), and a pooler in transaction mode
+//! refused by both pooler checks (section 9) while a session-mode pooler passes.
+//!
+//! The privilege tests make login roles of their own (unique names, dropped at the end) and
+//! need the roles of `roles.sql`, so they run only with `ATTENUO_TEST_POSTGRES_THROWAWAY=1`.
+//! The pooler test needs PgBouncer: `ATTENUO_TEST_PGBOUNCER_URL` (a database in transaction
+//! mode) and `ATTENUO_TEST_PGBOUNCER_SESSION_URL` (session mode), both in front of the test
+//! database, with the same login and password as `ATTENUO_TEST_POSTGRES_URL`; without them it
+//! says why and passes, unless `ATTENUO_REQUIRE_PGBOUNCER=1`.
+
+use attenuo_audit::postgres::privileges::{check_backend_pid, check_login, Login};
+use attenuo_audit::{PasswordSource, PostgresConfig, PostgresLeaseStore};
+
+use crate::audit::roles_ready;
+use crate::{base, fresh, replace_user, write_secret, Schema};
+
+const PGBOUNCER_ENV: &str = "ATTENUO_TEST_PGBOUNCER_URL";
+const PGBOUNCER_SESSION_ENV: &str = "ATTENUO_TEST_PGBOUNCER_SESSION_URL";
+const REQUIRE_PGBOUNCER_ENV: &str = "ATTENUO_REQUIRE_PGBOUNCER";
+
+/// A login role made for one test, with a password in a private file; dropped with the
+/// test.
+struct TestLogin<'a> {
+    schema: &'a Schema,
+    name: String,
+    config: PostgresConfig,
+    _dir: tempfile::TempDir,
+}
+
+impl<'a> TestLogin<'a> {
+    /// `CREATE ROLE <fresh> LOGIN ... <extra>`, then each statement of `grants` with `{r}`
+    /// for the role's name and `{s}` for the schema's.
+    fn new(schema: &'a Schema, extra: &str, grants: &[&str]) -> Self {
+        let name = fresh("privtest");
+        let password = fresh("pw");
+        schema
+            .admin
+            .execute_batch(&format!(
+                "CREATE ROLE {name} LOGIN {extra} PASSWORD '{password}'"
+            ))
+            .unwrap();
+        let login = Self::adopt(schema, name, &password);
+        for g in grants {
+            login.sql(g);
+        }
+        login
+    }
+
+    fn adopt(schema: &'a Schema, name: String, password: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pw");
+        write_secret(&file, password);
+        let mut config = PostgresConfig::new(replace_user(&schema.config.url, &name));
+        config.password = PasswordSource::File(file);
+        config.schema.clone_from(&schema.config.schema);
+        config.tls = schema.config.tls.clone();
+        Self {
+            schema,
+            name,
+            config,
+            _dir: dir,
+        }
+    }
+
+    fn sql(&self, stmt: &str) {
+        let stmt = stmt
+            .replace("{r}", &self.name)
+            .replace("{s}", &self.schema.config.schema);
+        self.schema.admin.execute_batch(&stmt).unwrap();
+    }
+
+    fn check(&self, login: Login) -> Result<Vec<String>, String> {
+        check_login(&self.config, login)
+            .map(|r| r.warnings)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for TestLogin<'_> {
+    fn drop(&mut self) {
+        let schema = &self.schema.config.schema;
+        let _ = self.schema.admin.execute_batch(&format!(
+            "REVOKE ALL ON SCHEMA {schema} FROM {r}; \
+             REVOKE ALL ON SCHEMA public FROM {r}; \
+             REVOKE ALL ON DATABASE {db} FROM {r}; \
+             REASSIGN OWNED BY {r} TO CURRENT_USER; DROP OWNED BY {r}; DROP ROLE {r}",
+            r = self.name,
+            db = "attenuo_test",
+        ));
+    }
+}
+
+/// The schema and the roles of `roles.sql`, or `None` after saying why `test` is skipped.
+fn ready(test: &str) -> Option<Schema> {
+    let base = base(test)?;
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!(
+            "{test}: skipped, it makes login roles; set ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a \
+             cluster made for the tests"
+        );
+        return None;
+    }
+    if !roles_ready(test, &base) {
+        return None;
+    }
+    let schema = Schema::new(base);
+    // The test's grants name the database it runs on.
+    schema
+        .admin
+        .execute_batch(
+            "DO $$ BEGIN IF current_database() <> 'attenuo_test' THEN \
+             RAISE EXCEPTION 'the privilege tests expect the database attenuo_test'; END IF; END $$",
+        )
+        .unwrap();
+    // As the migration role's schema would be: the group roles may use it, nothing more.
+    let s = &schema.config.schema;
+    schema
+        .admin
+        .execute_batch(&format!(
+            "REVOKE ALL ON SCHEMA {s} FROM PUBLIC; \
+             GRANT USAGE ON SCHEMA {s} TO attenuo_runtime, attenuo_prune"
+        ))
+        .unwrap();
+    Some(schema)
+}
+
+/// A login made as `roles.sql` makes the runtime logins passes; a superuser does not.
+#[test]
+fn a_runtime_login_passes_and_a_superuser_is_refused() {
+    let Some(schema) = ready("a_runtime_login_passes_and_a_superuser_is_refused") else {
+        return;
+    };
+    let runtime = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    assert_eq!(runtime.check(Login::Runtime), Ok(vec![]));
+    // The tests' own login is a superuser.
+    let e = check_login(&schema.config, Login::Runtime)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("is a superuser"), "{e}");
+    assert!(e.contains("[store] url"), "{e}");
+}
+
+/// Each privilege that steps around the triggers or the role split refuses the start, on its
+/// own, for a login that is otherwise a plain runtime login.
+#[test]
+fn each_privilege_refuses_a_runtime_login() {
+    let Some(schema) = ready("each_privilege_refuses_a_runtime_login") else {
+        return;
+    };
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("BYPASSRLS", &[], "has BYPASSRLS"),
+        ("CREATEDB", &[], "has CREATEDB"),
+        ("CREATEROLE", &[], "has CREATEROLE"),
+        ("", &["GRANT CREATE ON SCHEMA {s} TO {r}"], "may CREATE in"),
+        ("", &["GRANT CREATE ON SCHEMA public TO {r}"], "may CREATE in public"),
+        ("", &["GRANT TEMP ON DATABASE attenuo_test TO {r}"], "TEMP"),
+        ("", &["ALTER TABLE {s}.leases OWNER TO {r}"], "owns a table"),
+        ("", &["ALTER SCHEMA {s} OWNER TO {r}"], "owns the schema"),
+        (
+            "",
+            &["GRANT SET ON PARAMETER session_replication_role TO {r}"],
+            "session_replication_role",
+        ),
+    ];
+    for (attr, grants, needle) in cases {
+        // Grants that need the role to exist first run after it is made.
+        let login = TestLogin::new(&schema, &format!("{attr} IN ROLE attenuo_runtime"), grants);
+        let e = login.check(Login::Runtime).expect_err(needle);
+        assert!(e.contains(needle), "{needle}: {e}");
+        // Ownership is given back before the role is dropped.
+        login.sql("ALTER TABLE {s}.leases OWNER TO CURRENT_USER");
+        login.sql("ALTER SCHEMA {s} OWNER TO CURRENT_USER");
+    }
+    // A member of the owner of a table is refused as the owner is.
+    let owner = TestLogin::new(&schema, "", &[]);
+    owner.sql("ALTER TABLE {s}.leases OWNER TO {r}");
+    let member = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    member.sql(&format!("GRANT {} TO {}", owner.name, member.name));
+    let e = member.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("owns a table"), "{e}");
+    owner.sql("ALTER TABLE {s}.leases OWNER TO CURRENT_USER");
+}
+
+/// The prune login must be a member of `attenuo_prune`; a runtime login that is one gets a
+/// warning, not a refusal.
+#[test]
+fn the_prune_login_needs_the_prune_role() {
+    let Some(schema) = ready("the_prune_login_needs_the_prune_role") else {
+        return;
+    };
+    let prune = TestLogin::new(&schema, "IN ROLE attenuo_prune", &[]);
+    assert_eq!(prune.check(Login::Prune), Ok(vec![]));
+    let runtime = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    let e = runtime.check(Login::Prune).unwrap_err();
+    assert!(e.contains("not a member of attenuo_prune"), "{e}");
+    assert!(e.contains("[store] prune_url"), "{e}");
+    let both = TestLogin::new(&schema, "IN ROLE attenuo_runtime, attenuo_prune", &[]);
+    let w = both.check(Login::Runtime).unwrap();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("role split protects nothing"), "{w:?}");
+}
+
+/// A pooler in transaction mode is refused by the store's open (the marker check) and by the
+/// backend id check; the same pooler in session mode passes both.
+#[test]
+fn a_transaction_pooler_is_refused_and_a_session_pooler_passes() {
+    let Some(base) = base("a_transaction_pooler_is_refused_and_a_session_pooler_passes") else {
+        return;
+    };
+    let (Ok(tx_url), Ok(session_url)) = (
+        std::env::var(PGBOUNCER_ENV),
+        std::env::var(PGBOUNCER_SESSION_ENV),
+    ) else {
+        let required = std::env::var(REQUIRE_PGBOUNCER_ENV).is_ok_and(|v| v == "1");
+        assert!(
+            !required,
+            "{REQUIRE_PGBOUNCER_ENV}=1 but {PGBOUNCER_ENV} or {PGBOUNCER_SESSION_ENV} is not set"
+        );
+        eprintln!(
+            "a_transaction_pooler_is_refused_and_a_session_pooler_passes: skipped, \
+             {PGBOUNCER_ENV} and {PGBOUNCER_SESSION_ENV} are not set"
+        );
+        return;
+    };
+    let schema = Schema::new(base);
+    let through = |url: &str| {
+        let mut c = schema.config.clone();
+        c.url = url.to_owned();
+        // PgBouncer listens on loopback without TLS here.
+        c.tls = attenuo_audit::TlsSetting::Disable;
+        c
+    };
+    let tx = through(&tx_url);
+    let e = match PostgresLeaseStore::open(&tx, &schema.fence) {
+        Ok(_) => panic!("a transaction pooler was not refused at open"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("pooler in transaction mode"), "{e}");
+    let e = check_backend_pid(&tx).unwrap_err().to_string();
+    assert!(e.contains("different backends"), "{e}");
+    let session = through(&session_url);
+    PostgresLeaseStore::open(&session, &schema.fence).expect("a session-mode pooler is kept");
+    check_backend_pid(&session).expect("a session-mode pooler keeps its backend");
+}

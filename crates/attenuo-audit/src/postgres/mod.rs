@@ -57,6 +57,7 @@ mod outbox;
 mod pending;
 mod plain;
 pub(crate) mod pool;
+pub mod privileges;
 mod recorded;
 mod replay;
 mod replication;
@@ -576,6 +577,19 @@ impl Connector {
         drop(pg);
         let mut conn = conn?;
         let deadline = Deadline::after(budget);
+        // The same session settings as the startup options above, set again by statement: a
+        // pooler in session mode drops the startup options (PgBouncer accepts them only when
+        // told to ignore them) but keeps what a statement sets for the client's session.
+        let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
+        conn.batch(
+            &format!(
+                "SET search_path TO {}; SET statement_timeout = {}; SET lock_timeout = {}",
+                self.config.schema,
+                ms(self.config.statement_timeout),
+                ms(self.config.lock_timeout),
+            ),
+            deadline,
+        )?;
         let rows = conn.query(
             "SELECT current_setting('server_version_num'), pg_is_in_recovery()",
             &[],
