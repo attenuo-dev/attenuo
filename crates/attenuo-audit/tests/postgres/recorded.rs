@@ -387,3 +387,63 @@ fn a_change_and_its_records_commit_together_or_not_at_all() {
         scope(term).run(|| log.verify_chain()).unwrap();
     }
 }
+
+/// A decision's unit begins its transaction at its first write, not at the approval read
+/// before the policy runs: a call with no granted approval reads in a snapshot of its own,
+/// so while its policy runs the unit holds no lock (not the epoch's share lock a takeover
+/// waits for, nor a row lock) and no connection. A call that takes an approval holds its
+/// transaction from the take to its commit or end.
+#[test]
+fn a_unit_that_takes_no_approval_holds_no_lock_before_its_first_write() {
+    let Some(schema) = setup("a_unit_that_takes_no_approval_holds_no_lock_before_its_first_write")
+    else {
+        return;
+    };
+    let log = log(&schema);
+    approvals_and_leases(&schema.admin);
+    // The backends, other than the reader's own, that hold a lock in the test's schema.
+    let holders = || {
+        schema
+            .admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(&format!(
+                    "SELECT count(DISTINCT l.pid)::bigint FROM pg_locks l \
+                     JOIN pg_class c ON c.oid = l.relation \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = '{}' AND l.pid <> pg_backend_pid()",
+                    schema.config.schema
+                ))
+            })
+            .unwrap()
+    };
+    let take = |unit: &dyn ChangeUnit| {
+        let a = approval(1);
+        unit.take_approval(
+            &a.chain_id,
+            &a.lease,
+            &a.call_hash,
+            Holder::NONE,
+            "d-take",
+            t0(),
+        )
+        .unwrap()
+    };
+    // Pending, not granted: nothing to take, and nothing held after the read.
+    let unit = log.begin_change();
+    assert!(matches!(take(&*unit), attenuo_audit::ApprovalTake::Nothing));
+    assert_eq!(holders(), 0, "a unit with no write holds a lock");
+    drop(unit.abandon(AuditError::Storage("given up".into())));
+    // Granted: the take opens the transaction, which holds its locks until the unit ends.
+    schema
+        .admin
+        .decide_approval(&approval(1).id, true, &approver(), t0())
+        .unwrap();
+    let unit = log.begin_change();
+    assert!(!matches!(
+        take(&*unit),
+        attenuo_audit::ApprovalTake::Nothing
+    ));
+    assert_eq!(holders(), 1);
+    drop(unit.abandon(AuditError::Storage("given up".into())));
+    assert_eq!(holders(), 0);
+}

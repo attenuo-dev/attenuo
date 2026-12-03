@@ -452,8 +452,14 @@ impl Writer for PgUnit<'_> {
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
-        // A read changes nothing: it needs no savepoint of its own beyond the write's, and is
-        // not run again (a read is not a deadlock victim).
+        // Before the unit's first write, in a fenced snapshot of its own, as the store's read
+        // first: the unit's transaction (and the epoch's share lock with it) begins only at
+        // a write, so a decision that takes no approval holds none while its policy runs.
+        if self.st.borrow().conn.is_none() {
+            return self.store().fenced_snapshot(f);
+        }
+        // In the open transaction a read changes nothing: it needs no savepoint of its own
+        // beyond the write's, and is not run again (a read is not a deadlock victim).
         let mut f = Some(f);
         self.step(|tx| match f.take() {
             Some(f) => f(tx).map(End::Commit),

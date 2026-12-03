@@ -796,7 +796,11 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ChangeUnit", "add_spans", Write),
         ("ChangeUnit", "create_approval", Write),
         ("ChangeUnit", "decide_approval", Write),
-        ("ChangeUnit", "take_approval", Write),
+        (
+            "ChangeUnit",
+            "take_approval",
+            Either("before the unit's first write, looks in a fenced snapshot of its own"),
+        ),
         ("ChangeUnit", "take_approval_by_id", Write),
         ("ChangeUnit", "restore_approval", Write),
         ("ChangeUnit", "charge_windowed", Write),
