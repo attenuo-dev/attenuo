@@ -477,9 +477,41 @@ pub enum ImportError {
     /// schema and migrate it again.
     #[error("the import did not finish, and the target is marked so: {0}")]
     Unfinished(Box<ImportError>),
+    /// The copy's `COMMIT` did not answer clearly: its answer was lost, or it came back with
+    /// Postgres's warning that the wait for a synchronous standby was cancelled. `committed`
+    /// is what the marker read afterwards on a new connection says: `Some(true)` when the
+    /// copy is in the target (it may not have reached a standby), `None` when the marker
+    /// could not be read. (When the marker says the copy did not commit, the answer is
+    /// [`ImportError::Unfinished`].)
+    #[error("{}", not_confirmed(*.committed, .detail))]
+    NotConfirmed {
+        /// Whether the copy is in the target, if that could be read.
+        committed: Option<bool>,
+        /// What the commit answered.
+        detail: String,
+    },
     /// A store or file fault, before anything was written to the target.
     #[error(transparent)]
     Failed(#[from] AuditError),
+}
+
+fn not_confirmed(committed: Option<bool>, detail: &str) -> String {
+    match committed {
+        Some(true) => format!(
+            "the copy committed, but its commit was not confirmed ({detail}): the target holds \
+             the whole copy and the marker `{IMPORT_MARKER_KEY}` in state `done`, and with \
+             synchronous replication it may not have reached the standby, so a failover now \
+             could lose it. Check that the standby holds the marker in state `done` before a \
+             server starts; if it does not, drop the schema, migrate it again and run the \
+             import again"
+        ),
+        _ => format!(
+            "the copy's commit did not answer ({detail}), and the marker could not be read \
+             afterwards: the copy may or may not be in the target. Read the marker \
+             `{IMPORT_MARKER_KEY}` in the schema's `audit_meta`: `done` means the copy \
+             committed, `pending` that it did not (run the import again)"
+        ),
+    }
 }
 
 impl ImportError {
@@ -488,7 +520,7 @@ impl ImportError {
         match self {
             Self::Refused { code, .. } => Some(code),
             Self::Unfinished(inner) => inner.code(),
-            Self::Failed(_) => None,
+            Self::NotConfirmed { .. } | Self::Failed(_) => None,
         }
     }
 }
@@ -529,6 +561,9 @@ pub struct ImportOptions {
     batch_rows: usize,
     #[cfg(any(test, feature = "testing"))]
     hook: Option<StepHook>,
+    /// Tests: the fault the copy's `COMMIT` meets.
+    #[cfg(any(test, feature = "testing"))]
+    commit_fault: Option<super::CommitFault>,
 }
 
 impl Default for ImportOptions {
@@ -538,6 +573,8 @@ impl Default for ImportOptions {
             batch_rows: DEFAULT_BATCH_ROWS,
             #[cfg(any(test, feature = "testing"))]
             hook: None,
+            #[cfg(any(test, feature = "testing"))]
+            commit_fault: None,
         }
     }
 }
@@ -574,6 +611,14 @@ impl ImportOptions {
         hook: impl FnMut(ImportStep, i32) -> Result<(), String> + Send + 'static,
     ) -> Self {
         self.hook = Some(Box::new(hook));
+        self
+    }
+
+    /// Tests: make the copy's `COMMIT` meet `fault`.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_commit(mut self, fault: super::CommitFault) -> Self {
+        self.commit_fault = Some(fault);
         self
     }
 
@@ -1017,8 +1062,17 @@ pub fn import_sqlite(
             )?;
             Ok(())
         })();
-        end(&mut tx, marked.is_ok())?;
+        let ended = end(&mut tx, marked.is_ok());
         marked?;
+        // A marker's commit that did not answer clearly (its answer lost, the not-replicated
+        // warning) may have left the `pending` marker and nothing else: an unfinished import.
+        if let Err(e) = ended {
+            return Err(if server_rolled_back(&e) {
+                ImportError::Failed(e)
+            } else {
+                ImportError::Unfinished(Box::new(ImportError::Failed(e)))
+            });
+        }
         options
             .step(ImportStep::Marked, pid)
             .map_err(|e| ImportError::Unfinished(Box::new(e)))?;
@@ -1037,11 +1091,52 @@ pub fn import_sqlite(
     let (mut out, elapsed) = match copied {
         Ok(v) => v,
         Err(e) if options.dry_run => return Err(e),
+        Err(ImportError::NotConfirmed { detail, .. }) => {
+            // Settle it from the marker, read on a new connection: `done` is set in the
+            // copy's own transaction.
+            return Err(match marker_state(&connector, target, budget) {
+                Some(state) if state == "done" => ImportError::NotConfirmed {
+                    committed: Some(true),
+                    detail,
+                },
+                Some(_) => ImportError::Unfinished(Box::new(ImportError::Failed(
+                    AuditError::Storage(detail),
+                ))),
+                None => ImportError::NotConfirmed {
+                    committed: None,
+                    detail,
+                },
+            });
+        }
         Err(e) => return Err(ImportError::Unfinished(Box::new(e))),
     };
     out.copy_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     out.leases = lapse(&source, elapsed)?;
     Ok(out)
+}
+
+/// The `state` of the import marker of `target`, read on a new connection; `None` when it
+/// could not be read.
+fn marker_state(
+    connector: &Connector,
+    target: &PostgresConfig,
+    budget: Duration,
+) -> Option<String> {
+    let mut conn = connector.connect().ok()?;
+    let mut tx = begin(&mut conn, &target.schema, budget).ok()?;
+    let state = tx
+        .query_opt(
+            "SELECT value::json ->> 'state' FROM audit_meta WHERE key = $1",
+            &[&IMPORT_MARKER_KEY],
+        )
+        .ok()?
+        .map(|r| get::<Option<String>>(&r, 0))
+        .transpose()
+        .ok()?
+        .flatten()
+        .unwrap_or_else(|| "none".into());
+    let _ = end(&mut tx, false);
+    Some(state)
 }
 
 /// `BEGIN` with the import's timeouts: the client's deadline per statement is `budget`, and
@@ -1079,8 +1174,21 @@ fn begin<'c>(
 /// `COMMIT` when `commit`, else `ROLLBACK`. A `WARNING` with the commit (Postgres stopped
 /// waiting for a synchronous standby) is an error: the copy is on the primary only.
 fn end(tx: &mut Tx<'_>, commit: bool) -> Result<(), AuditError> {
+    if commit {
+        let before = tx.conn.warnings();
+        return end_counted(tx, before);
+    }
+    end_with(tx, false, tx.conn.warnings())
+}
+
+/// `COMMIT`, an error when the server sent a warning after `before` warnings (counted from
+/// before the statement that ends the transaction, or before a test's warning).
+fn end_counted(tx: &mut Tx<'_>, before: u64) -> Result<(), AuditError> {
+    end_with(tx, true, before)
+}
+
+fn end_with(tx: &mut Tx<'_>, commit: bool, before: u64) -> Result<(), AuditError> {
     tx.deadline = Deadline::after(tx.deadline.budget);
-    let before = tx.conn.warnings();
     let out = tx.batch(if commit { "COMMIT" } else { "ROLLBACK" });
     tx.open = false;
     if out.is_err() {
@@ -1456,10 +1564,85 @@ fn copy(
         })
     })();
     let commit = out.is_ok() && !options.dry_run;
-    let ended = end(&mut tx, commit);
+    #[cfg(any(test, feature = "testing"))]
+    let fault = options.commit_fault.take().filter(|_| commit);
+    #[cfg(not(any(test, feature = "testing")))]
+    let fault = None;
+    let ended = if commit {
+        end_copy(&mut tx, fault)
+    } else {
+        end(&mut tx, false).map_err(ImportError::from)
+    };
     let report = out?;
     ended?;
     Ok((report, started.elapsed()))
+}
+
+/// The copy's `COMMIT`. An error the server sent of a class that rolls back proves the copy
+/// absent ([`ImportError::Failed`]); anything else (the answer lost, a deadline, the
+/// not-replicated warning) leaves it open ([`ImportError::NotConfirmed`], settled by the
+/// caller from the marker). `fault` is the tests' (always `None` in a release build).
+fn end_copy(tx: &mut Tx<'_>, fault: Option<CommitFaultHook>) -> Result<(), ImportError> {
+    let doubt = |e: AuditError| ImportError::NotConfirmed {
+        committed: None,
+        detail: e.to_string(),
+    };
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let lost = |what: &str| {
+            super::pool::db_error(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                format!("the connection was lost {what} (test hook)"),
+            ))
+        };
+        match fault {
+            Some(super::CommitFault::LostBeforeCommit) => {
+                tx.conn.poison();
+                tx.open = false;
+                return Err(doubt(lost("before its commit")));
+            }
+            Some(super::CommitFault::ErrorAfterCommit) => {
+                end(tx, true)?;
+                tx.conn.poison();
+                return Err(doubt(lost("after its commit")));
+            }
+            Some(super::CommitFault::NotReplicated) => {
+                // Raised just before the `COMMIT` and counted with it.
+                let before = tx.conn.warnings();
+                tx.batch(
+                    "DO $w$ BEGIN RAISE WARNING 'attenuo test: committed locally, but might \
+                     not have been replicated'; END $w$",
+                )?;
+                return end_counted(tx, before).map_err(doubt);
+            }
+            Some(super::CommitFault::ServerRefused) | None => {}
+        }
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    let _: Option<CommitFaultHook> = fault;
+    end(tx, true).map_err(|e| {
+        if server_rolled_back(&e) {
+            ImportError::Failed(e)
+        } else {
+            doubt(e)
+        }
+    })
+}
+
+/// The tests' commit fault, or nothing in a release build.
+#[cfg(any(test, feature = "testing"))]
+type CommitFaultHook = super::CommitFault;
+#[cfg(not(any(test, feature = "testing")))]
+type CommitFaultHook = std::convert::Infallible;
+
+/// Whether `e` is an error the server sent that rolled the transaction back.
+fn server_rolled_back(e: &AuditError) -> bool {
+    match e {
+        AuditError::Database(db) => db
+            .downcast_ref::<super::ServerError>()
+            .is_some_and(|s| s.severity() == "ERROR" && super::log::rolled_back(s.code())),
+        _ => false,
+    }
 }
 
 /// The one place that turns a trigger off (module docs): `audit_anchors_insert`, for `f`

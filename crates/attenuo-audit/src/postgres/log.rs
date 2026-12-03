@@ -1210,7 +1210,7 @@ impl CheckpointTx for PgChainTx<'_, '_> {
 /// an operator intervention (`57P0x`), a system or internal error (`58`, `XX`),
 /// `statement_completion_unknown` (`40003`, which says just that: Postgres does not raise it,
 /// some servers and proxies that speak its protocol do at `COMMIT`), anything new.
-fn rolled_back(code: &str) -> bool {
+pub(super) fn rolled_back(code: &str) -> bool {
     code == "57014"
         || (code != "40003"
             && matches!(
