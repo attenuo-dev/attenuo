@@ -1095,7 +1095,7 @@ fn the_version_gates() {
     assert!(err.to_string().contains("min_reader_version"), "{err}");
     let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
     assert!(err.to_string().contains("min_reader_version"), "{err}");
-    assert_eq!(target.marker(), "none");
+    assert_eq!(target.marker(), "done", "the import did not touch it");
     // A node that takes over checks again before it writes anything.
     let fence = lead_for_tests(&target.config).unwrap();
     let err = ClusterStore::open(&target.config, &fence, "node-b")
