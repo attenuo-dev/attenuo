@@ -798,3 +798,140 @@ fn a_database_restart_inside_a_change_leaves_neither() {
     );
     assert!(verified(&log).ok);
 }
+
+/// An import whose copy commits while a synchronous standby does not confirm it: the wait is
+/// cancelled, Postgres commits the copy on the primary with its warning, and the import says
+/// the copy is in but not confirmed (exit 4 of `attenuo store import`), not that it did not
+/// finish. Against a real primary and standby.
+#[test]
+fn an_import_whose_commit_the_standby_did_not_confirm_says_the_copy_is_in() {
+    use attenuo_audit::postgres::{import_sqlite, ImportError, ImportOptions};
+    use attenuo_audit::SqliteAudit;
+    const TEST: &str = "an_import_whose_commit_the_standby_did_not_confirm_says_the_copy_is_in";
+    let Some(c) = cluster(TEST) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    standby_names(&c.primary, "");
+    let schema = Schema::new(&c.primary, ReplicationMode::Storage);
+    let _reset = Reset(&c.primary);
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.db");
+    {
+        let log = SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 10);
+        for i in 0..25 {
+            log.append(common::record(i)).unwrap();
+        }
+    }
+    let keys = {
+        use base64::Engine as _;
+        let keys: Vec<serde_json::Value> = issuer
+            .trusted_public_keys()
+            .into_iter()
+            .map(|(kid, pem)| {
+                let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .unwrap();
+                serde_json::json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+                    "kid": kid,
+                    "x": base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(&der[der.len() - 32..])})
+            })
+            .collect();
+        attenuo_audit::CheckpointKeys::from_jwks(&serde_json::json!({ "keys": keys })).unwrap()
+    };
+    // The marker's commit, cut short the same way: the import did not finish (exit 3), and
+    // the target holds the `pending` marker at most.
+    let canceller = |primary: String| {
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if let Some(pid) = value(
+                    &primary,
+                    "SELECT pid::text FROM pg_stat_activity WHERE wait_event = 'SyncRep' \
+                     LIMIT 1",
+                ) {
+                    superuser(&primary, &format!("SELECT pg_cancel_backend({pid})"));
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
+    standby_names(&c.primary, "nobody_has_this_name");
+    let cancelled = canceller(c.primary.clone());
+    let err = import_sqlite(&path, &schema.config, &keys, ImportOptions::default())
+        .expect_err("the marker's commit was not confirmed");
+    assert!(
+        cancelled.join().unwrap(),
+        "no commit waited for the standby"
+    );
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    // No standby has this name once the marker is in: the copy's commit waits until the
+    // canceller ends the wait.
+    standby_names(&c.primary, "");
+    let names_url = c.primary.clone();
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == attenuo_audit::postgres::ImportStep::Marked {
+            standby_names(&names_url, "nobody_has_this_name");
+        }
+        Ok(())
+    });
+    let primary = c.primary.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(pid) = value(
+                &primary,
+                "SELECT pid::text FROM pg_stat_activity WHERE wait_event = 'SyncRep' LIMIT 1",
+            ) {
+                superuser(&primary, &format!("SELECT pg_cancel_backend({pid})"));
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    });
+    let err = import_sqlite(&path, &schema.config, &keys, options)
+        .expect_err("the commit was not confirmed");
+    assert!(
+        canceller.join().unwrap(),
+        "no commit waited for the standby"
+    );
+    assert!(
+        matches!(
+            err,
+            ImportError::NotConfirmed {
+                committed: Some(true),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    standby_names(&c.primary, "");
+    assert_eq!(
+        value(
+            &c.primary,
+            &format!(
+                "SELECT value::json ->> 'state' FROM {}.audit_meta WHERE key = 'import_from_sqlite'",
+                schema.config.schema
+            )
+        )
+        .as_deref(),
+        Some("done")
+    );
+}
