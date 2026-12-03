@@ -545,6 +545,35 @@ fn the_runtime_role_cannot_bend_the_markers_or_the_cursors() {
         "P0001",
         "changed by a migration",
     );
+    // The marker of `attenuo store import` is the owner's: the runtime role can neither
+    // write one nor mark an unfinished import done.
+    refused_with(
+        runtime(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('import_from_sqlite', '{\"state\":\"done\"}')",
+        ),
+        "P0001",
+        "is written by a migration",
+    );
+    sql(
+        &schema,
+        "INSERT INTO audit_meta (key, value) \
+         VALUES ('import_from_sqlite', '{\"state\":\"pending\"}')",
+    )
+    .unwrap();
+    refused_with(
+        runtime(
+            "UPDATE audit_meta SET value = '{\"state\":\"done\"}' \
+             WHERE key = 'import_from_sqlite'",
+        ),
+        "P0001",
+        "is written by an import",
+    );
+    sql(
+        &schema,
+        "UPDATE audit_meta SET value = '{\"state\":\"done\"}' WHERE key = 'import_from_sqlite'",
+    )
+    .unwrap();
     for bad in [" 1", "-5"] {
         refused_with(
             runtime(&format!(

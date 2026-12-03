@@ -645,8 +645,10 @@ const NOT_COPIED: &[&str] = &[
 ];
 
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
-fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str) {
-    static SQL: OnceLock<Vec<(&'static str, String, String)>> = OnceLock::new();
+/// Each table's statements are its own text: the connection caches a prepared statement by
+/// its text, and a `FETCH` prepared for one table's columns does not read another's.
+fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str, &'static str) {
+    static SQL: OnceLock<Vec<(&'static str, String, String, String)>> = OnceLock::new();
     let all = SQL.get_or_init(|| {
         TABLES
             .iter()
@@ -674,21 +676,23 @@ fn table_sql(spec: &'static TableSpec) -> (&'static str, &'static str) {
                     arrays.join(", "),
                     cols.join(", ")
                 );
-                let select = format!(
-                    "SELECT {} FROM {} ORDER BY {}",
+                let declare = format!(
+                    "DECLARE import_digest_{} NO SCROLL CURSOR FOR SELECT {} FROM {} ORDER BY {}",
+                    t.name,
                     cols.join(", "),
                     t.name,
                     t.pg_order
                 );
-                (t.name, insert, select)
+                let fetch = format!("FETCH {FETCH_ROWS} FROM import_digest_{}", t.name);
+                (t.name, insert, declare, fetch)
             })
             .collect()
     });
-    let (_, insert, select) = all
+    let (_, insert, declare, fetch) = all
         .iter()
-        .find(|(n, _, _)| *n == spec.name)
+        .find(|(n, _, _, _)| *n == spec.name)
         .expect("every table of TABLES and AUDIT has its SQL");
-    (insert.as_str(), select.as_str())
+    (insert.as_str(), declare.as_str(), fetch.as_str())
 }
 
 /// The insert of the audit rows: the record id from the record, the epoch given (0).
@@ -897,6 +901,54 @@ fn holds_nul_escape(record_json: &str) -> bool {
     })
 }
 
+/// The checks of a row beyond its types (which [`Source::rows`] checks), for what the Postgres
+/// store refuses and SQLite let through: a record holding U+0000, an export cursor past the
+/// head (`head_seq`, the newest retained entry, or the prune boundary).
+fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+    match spec.name {
+        "audit" => {
+            if let (Value::Int(seq), Value::Text(json)) = (&values[0], &values[16]) {
+                if holds_nul_escape(json) {
+                    return Err(refuse(
+                        "bad_value",
+                        format!(
+                            "audit row {seq}: its record holds the character U+0000, which the \
+                             Postgres store cannot hold (its triggers read the record as JSON \
+                             text); this log cannot be imported"
+                        ),
+                    ));
+                }
+            }
+        }
+        "audit_export_cursors" => {
+            if let (Value::Text(name), Value::Int(delivered)) = (&values[0], &values[1]) {
+                if u64::try_from(*delivered).map_or(true, |d| d > head_seq) {
+                    return Err(refuse(
+                        "bad_value",
+                        format!(
+                            "audit_export_cursors {:?}: delivered_seq {delivered} is past the \
+                             head (seq {head_seq}), which the Postgres store refuses",
+                            name.chars().take(64).collect::<String>()
+                        ),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Every row the copy will read, read once before anything is written: a value the Postgres
+/// store cannot hold is refused here, with its table and key, and not halfway through the
+/// copy.
+fn prescan(source: &Source, head_seq: u64) -> Result<(), ImportError> {
+    for spec in TABLES.iter().chain([&AUDIT]) {
+        source.rows(spec, |values| row_check(spec, &values, head_seq))?;
+    }
+    Ok(())
+}
+
 /// Copy the SQLite store at `source` into the empty Postgres schema of `target` (see the
 /// module docs), verifying the checkpoints and anchors with `keys`: the server's JWKS, with
 /// the keys a rotation retired.
@@ -937,6 +989,7 @@ pub fn import_sqlite(
         ));
     }
     let head = source.head()?;
+    prescan(&source, head.as_ref().map_or(source.floor, |h| h.0))?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));
@@ -1185,7 +1238,16 @@ fn copy(
 
         // The budget keys: the source's, in place of the ones the migration generated.
         tx.execute("DELETE FROM budget_meta", &[])?;
-        digests.push(copy_table(source, &BUDGET_META, &mut tx, rows, &mut bytes, budget)?);
+        let head_seq = head.as_ref().map_or(source.floor, |h| h.0);
+        digests.push(copy_table(
+            source,
+            &BUDGET_META,
+            &mut tx,
+            rows,
+            &mut bytes,
+            budget,
+            head_seq,
+        )?);
         options.step(ImportStep::BudgetKeys, pid)?;
 
         // The head at the newest anchor's boundary, and the checkpoint there.
@@ -1243,21 +1305,10 @@ fn copy(
             Ok(())
         };
         let mut audit_rows = |values: Vec<Value>| -> Result<(), ImportError> {
-            let (Value::Int(seq), Value::Text(hash), Value::Text(json)) =
-                (&values[0], &values[2], &values[16])
-            else {
+            row_check(&AUDIT, &values, head_seq)?;
+            let (Value::Int(seq), Value::Text(hash)) = (&values[0], &values[2]) else {
                 unreachable!("typed by the spec");
             };
-            if holds_nul_escape(json) {
-                return Err(refuse(
-                    "bad_value",
-                    format!(
-                        "audit row {seq}: its record holds the character U+0000, which the \
-                         Postgres store cannot hold (its triggers read the record as JSON \
-                         text); this log cannot be imported"
-                    ),
-                ));
-            }
             last = Some((*seq, hash.clone()));
             digest.row(&values);
             batch.push(values);
@@ -1326,28 +1377,7 @@ fn copy(
 
         // The lease-store tables, then the identity sequences past the values copied.
         for spec in TABLES.iter().skip(1) {
-            if spec.name == "audit_export_cursors" {
-                let head_seq = head.as_ref().map_or(source.floor, |h| h.0);
-                source.rows(spec, |v| {
-                    if let Value::Int(d) = v[1] {
-                        if u64::try_from(d).map_or(true, |d| d > head_seq) {
-                            return Err(refuse(
-                                "bad_value",
-                                format!(
-                                    "export cursor {}: it is past the head (seq {head_seq}); \
-                                     the Postgres store refuses that",
-                                    match &v[0] {
-                                        Value::Text(t) => t.chars().take(64).collect::<String>(),
-                                        _ => String::new(),
-                                    }
-                                ),
-                            ));
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            digests.push(copy_table(source, spec, &mut tx, rows, &mut bytes, budget)?);
+            digests.push(copy_table(source, spec, &mut tx, rows, &mut bytes, budget, head_seq)?);
         }
         let positions: Option<i64> = tx
             .query_one("SELECT max(position) FROM approvals", &[])
@@ -1391,7 +1421,7 @@ fn copy(
         .to_string();
         tx.execute(
             "INSERT INTO audit_meta (key, value) VALUES ('import_from_sqlite', \
-             (($1::jsonb) || jsonb_build_object('by', current_user::text, \
+             (($1::text::jsonb) || jsonb_build_object('by', current_user::text, \
              'at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')))::text) \
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             &[&marker],
@@ -1487,8 +1517,9 @@ fn copy_table(
     max_rows: usize,
     bytes: &mut u64,
     budget: Duration,
+    head_seq: u64,
 ) -> Result<TableDigest, ImportError> {
-    let (insert, _) = table_sql(spec);
+    let (insert, _, _) = table_sql(spec);
     let mut digest = Digester::new(spec.name);
     let mut batch = Batch::new(spec);
     let mut flush = |tx: &mut Tx<'_>, batch: &mut Batch| -> Result<(), ImportError> {
@@ -1504,6 +1535,7 @@ fn copy_table(
         Ok(())
     };
     source.rows(spec, |values| {
+        row_check(spec, &values, head_seq)?;
         digest.row(&values);
         batch.push(values);
         if batch.full(max_rows) {
@@ -1568,13 +1600,13 @@ fn tables_digest(digests: &[TableDigest]) -> String {
 /// The digest of `spec`'s rows as Postgres holds them, read through a cursor in the spec's
 /// order.
 fn pg_digest(tx: &mut Tx<'_>, spec: &'static TableSpec, budget: Duration) -> Result<TableDigest, AuditError> {
-    let (_, select) = table_sql(spec);
+    let (_, declare, fetch) = table_sql(spec);
     let mut digest = Digester::new(spec.name);
     tx.deadline = Deadline::after(budget);
-    tx.batch(&format!("DECLARE import_digest NO SCROLL CURSOR FOR {select}"))?;
+    tx.batch(declare)?;
     loop {
         tx.deadline = Deadline::after(budget);
-        let rows = tx.query("FETCH 1000 FROM import_digest", &[])?;
+        let rows = tx.query(fetch, &[])?;
         for r in &rows {
             digest.row(&values_of(r, spec)?);
         }
@@ -1582,7 +1614,7 @@ fn pg_digest(tx: &mut Tx<'_>, spec: &'static TableSpec, budget: Duration) -> Res
             break;
         }
     }
-    tx.batch("CLOSE import_digest")?;
+    tx.batch(&format!("CLOSE import_digest_{}", spec.name))?;
     Ok(digest.finish())
 }
 

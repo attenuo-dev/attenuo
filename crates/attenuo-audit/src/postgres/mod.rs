@@ -94,7 +94,7 @@ pub use import::{
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
-pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
+pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
     CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
     KEY_CEILING_CONTEXT,
@@ -859,6 +859,31 @@ impl PostgresLeaseStore {
             &mut conn,
             &config.schema,
             config.io_timeout.max(Duration::from_secs(60)),
+        )
+    }
+
+    /// Raise the schema's `min_reader_version` to `version`, for `attenuo store
+    /// activate-format`: every node of the cluster must run a build that reads records of
+    /// that version first, since a node whose [`READER_VERSION`] is lower refuses the schema
+    /// from then on. Run with the schema owner's login.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a `version` of 0 or above [`READER_VERSION`], one below the
+    /// stored version, a schema this build does not run on or whose format gates refuse it;
+    /// [`AuditError::Database`] for a statement that fails, as for a login that does not own
+    /// the schema.
+    pub fn activate_format(
+        config: &PostgresConfig,
+        version: u32,
+    ) -> Result<FormatActivation, AuditError> {
+        let connector = Connector::new(config)?;
+        let mut conn = connector.connect()?;
+        migrations::activate_format(
+            &mut conn,
+            &config.schema,
+            config.io_timeout.max(Duration::from_secs(60)),
+            version,
         )
     }
 
