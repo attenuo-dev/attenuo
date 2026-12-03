@@ -638,6 +638,16 @@ fn record_refund(
     let logged = serde_json::to_string(&record).unwrap_or_default();
     match super::commit_recorded(state, unit, vec![record], ChainOptions::default()) {
         Ok(_) => Ok(Some(id)),
+        // A node that no longer leads answers as such (`503 not_leader`): the refund is for
+        // the leader to make.
+        Err(failed)
+            if matches!(
+                failed.error,
+                AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. }
+            ) =>
+        {
+            Err(ApiError::from(failed.error))
+        }
         Err(failed) if state.recorded.atomic() => {
             Err(super::not_audited(TOOL, &ApiError::from(failed.error)))
         }

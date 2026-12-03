@@ -210,6 +210,12 @@ pub(super) struct TestHooks {
     pub(super) gate_waits: std::sync::atomic::AtomicU64,
     /// Run once in the next change unit's `chain`, after its writes, before its records.
     pub(super) before_unit_chain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How many unit chains go by before `before_unit_chain` runs.
+    pub(super) unit_chains_to_skip: std::sync::atomic::AtomicUsize,
+    /// Run once in a change unit's `commit`, before its admission check.
+    pub(super) before_unit_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How many unit commits go by before `before_unit_commit` runs.
+    pub(super) unit_commits_to_skip: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -228,6 +234,20 @@ pub(super) fn take_hook(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Count one skip down: true when a skip was left (the hook does not run this time).
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn skip_one(left: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut n = left.load(SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
 }
 
 /// What the handle's threads and calls share.
@@ -823,7 +843,30 @@ impl PostgresAudit {
     /// between a change and its record.
     #[doc(hidden)]
     pub fn before_next_unit_chain(&self, f: impl FnOnce() + Send + 'static) {
+        self.before_unit_chain_number(1, f);
+    }
+
+    /// Tests: [`before_next_unit_chain`](Self::before_next_unit_chain), for the `n`-th
+    /// change unit to chain from now (1 is the next one).
+    #[doc(hidden)]
+    pub fn before_unit_chain_number(&self, n: usize, f: impl FnOnce() + Send + 'static) {
+        self.inner
+            .hooks
+            .unit_chains_to_skip
+            .store(n.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
         set_hook(&self.inner.hooks.before_unit_chain, f);
+    }
+
+    /// Tests: run `f` once in the `n`-th change unit to commit from now (1 is the next one),
+    /// before its admission check and its `COMMIT`: after every write of the unit, the
+    /// writes it makes after its records (a result's labels) included.
+    #[doc(hidden)]
+    pub fn before_unit_commit_number(&self, n: usize, f: impl FnOnce() + Send + 'static) {
+        self.inner
+            .hooks
+            .unit_commits_to_skip
+            .store(n.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+        set_hook(&self.inner.hooks.before_unit_commit, f);
     }
 
     /// Tests: run `f` once, in the next pending record's transaction, after its row is

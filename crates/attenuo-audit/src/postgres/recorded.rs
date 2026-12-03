@@ -491,7 +491,13 @@ impl ChangeUnit for PgUnit<'_> {
         opts: ChainOptions,
     ) -> Result<Vec<AuditEntry>, AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        super::log::take_hook(&self.audit.inner.hooks.before_unit_chain);
+        {
+            let hooks = &self.audit.inner.hooks;
+            let skipped = super::log::skip_one(&hooks.unit_chains_to_skip);
+            if !skipped {
+                super::log::take_hook(&hooks.before_unit_chain);
+            }
+        }
         let mut guard = self.st.borrow_mut();
         let st = &mut *guard;
         if st.chained.is_some() {
@@ -507,6 +513,14 @@ impl ChangeUnit for PgUnit<'_> {
     }
 
     fn commit(self: Box<Self>) -> Result<(), ChangeFailed> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let hooks = &self.audit.inner.hooks;
+            let skipped = super::log::skip_one(&hooks.unit_commits_to_skip);
+            if !skipped {
+                super::log::take_hook(&hooks.before_unit_commit);
+            }
+        }
         let mut guard = self.st.borrow_mut();
         let st = &mut *guard;
         st.done = true;
