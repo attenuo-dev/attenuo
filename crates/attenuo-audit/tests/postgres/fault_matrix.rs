@@ -1079,3 +1079,82 @@ matrix! {
     a_delivery_record_under_every_fault: Path::Delivery,
     a_node_report_under_every_fault: Path::NodeReport,
 }
+
+/// The hooks this suite arms exist only in test builds: each one is declared under
+/// `cfg(any(test, feature = "testing"))` (on itself or on the `impl` that holds it) and is
+/// `doc(hidden)`. The `testing` feature is only ever turned on by dev-dependencies, so no
+/// release build has them. This reads the source, so it needs no database.
+#[test]
+fn the_fault_hooks_are_only_in_test_builds() {
+    const GATE: &str = "cfg(any(test, feature = \"testing\"))";
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/postgres");
+    let hooks = [
+        ("mod.rs", "fail_next_write_commit"),
+        ("mod.rs", "before_next_write_commit"),
+        ("log.rs", "before_next_append_commit"),
+        ("log.rs", "before_unit_commit_number"),
+        ("log.rs", "fail_next_commit"),
+        ("nodes.rs", "store_for_tests"),
+        ("import.rs", "fail_commit"),
+    ];
+    for (file, name) in hooks {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with(&format!("pub fn {name}(")))
+            .unwrap_or_else(|| panic!("{file}: no `pub fn {name}`"));
+        // The item's own attributes and doc lines.
+        let own: Vec<&str> = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|l| {
+                let t = l.trim_start();
+                t.starts_with("#[") || t.starts_with("///")
+            })
+            .copied()
+            .collect();
+        assert!(
+            own.iter().any(|l| l.contains("doc(hidden)")),
+            "{file}: `{name}` is not doc(hidden)"
+        );
+        if own.iter().any(|l| l.contains(GATE)) {
+            continue;
+        }
+        // Otherwise the `impl` that holds it carries the gate.
+        let imp = lines[..at]
+            .iter()
+            .rposition(|l| l.starts_with("impl"))
+            .unwrap_or_else(|| panic!("{file}: `{name}` is in no impl"));
+        assert!(
+            lines[..imp]
+                .iter()
+                .rev()
+                .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+                .any(|l| l.contains(GATE)),
+            "{file}: `{name}` is not behind the testing feature"
+        );
+    }
+    // And no crate turns the feature on outside its dev-dependencies.
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let manifest = entry.unwrap().path().join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
+        let mut section = String::new();
+        for line in text.lines() {
+            if line.starts_with('[') {
+                section = line.to_string();
+            }
+            if line.contains("attenuo-audit") && line.contains("\"testing\"") {
+                assert_eq!(
+                    section,
+                    "[dev-dependencies]",
+                    "{} turns the testing feature on outside dev-dependencies",
+                    manifest.display()
+                );
+            }
+        }
+    }
+}
