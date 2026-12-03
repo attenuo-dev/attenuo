@@ -18,9 +18,9 @@ use attenuo_audit::postgres::{
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditExportCursors, AuditLog, AuditRetention,
     AuditSink, ClusterStore, Durability, ExportSinkSpec, ExportStart, Fence, HopLimit,
-    LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox, PasswordSource, PostgresAudit,
-    PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore, RunLabel, RunLimits, RunState,
-    SqliteAudit, SqliteLeaseStore, WriterFence,
+    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
+    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -894,6 +894,78 @@ fn an_interrupted_import_is_marked_and_a_run_again_finishes_it() {
                 .ok
         );
     }
+}
+
+/// What the copy's check catches, each from a step's hook: a row another connection commits
+/// into a table the copy filled (the copy runs at read committed, so its read-back sees it)
+/// is `copy_differs`; a write to the SQLite file during the copy is `source_changed`. Either
+/// way nothing of the copy is kept and the schema keeps the marker `pending`.
+#[test]
+fn a_copy_that_differs_or_a_source_that_changed_is_not_kept() {
+    const TEST: &str = "a_copy_that_differs_or_a_source_that_changed_is_not_kept";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+
+    let target = Arc::new(Target::new(&config));
+    let t = Arc::clone(&target);
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            t.batch("INSERT INTO hop_limits (lease, limits) VALUES ('planted', '[]')")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(err.code(), Some("copy_differs"), "{err}");
+    assert!(err.to_string().contains("hop_limits"), "{err}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+
+    let target = Target::new(&config);
+    let file = path.clone();
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            let c = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
+            c.execute_batch("UPDATE lease_bindings SET binding = 'changed' WHERE id = 'r0'")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(err.code(), Some("source_changed"), "{err}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+}
+
+/// A node that opened its stores before an import marked the schema (a standby waiting on
+/// the empty schema) does not take it over while the import is unfinished: the takeover's
+/// version check refuses it.
+#[test]
+fn a_waiting_node_does_not_take_over_an_unfinished_import() {
+    const TEST: &str = "a_waiting_node_does_not_take_over_an_unfinished_import";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    target
+        .batch(&format!(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('{IMPORT_MARKER_KEY}', '{{\"state\":\"pending\"}}')"
+        ))
+        .unwrap();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("did not finish"), "{err}");
 }
 
 /// Which step a case stops at.
