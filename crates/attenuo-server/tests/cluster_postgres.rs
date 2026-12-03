@@ -5291,6 +5291,7 @@ async fn run_schedule(test: &str, n: usize, steps: usize) {
     // MCP sessions are per node: (node, lease index) -> session id.
     let mut sessions: std::collections::HashMap<(usize, usize), String> = Default::default();
     let mut history = Vec::new();
+    let mut drawn = std::collections::BTreeSet::new();
     for i in 0..steps {
         // The leader renews, as its lease thread would (the threads are paused so the test
         // moves the lease).
@@ -5300,7 +5301,18 @@ async fn run_schedule(test: &str, n: usize, steps: usize) {
             "seed {seed}, step {i}: the leader's renewal"
         );
         let others: Vec<usize> = (0..n).filter(|&j| j != leader).collect();
-        let step = match rng.below(10) {
+        // Every kind of step runs at least once: the last steps of a schedule take the kinds
+        // it has not drawn yet.
+        let unseen: Vec<usize> = [2, 5, 6, 7, 9]
+            .into_iter()
+            .filter(|k| !drawn.contains(k))
+            .collect();
+        let draw = if steps >= 8 && steps - i <= unseen.len() {
+            unseen[0]
+        } else {
+            rng.below(10)
+        };
+        let step = match draw {
             _ if model.leases.is_empty() => Step::Issue,
             0 | 1 => Step::Issue,
             2..=4 => Step::Call(rng.below(model.leases.len())),
@@ -5309,6 +5321,14 @@ async fn run_schedule(test: &str, n: usize, steps: usize) {
             7 | 8 => Step::Failover(others[rng.below(others.len())]),
             _ => Step::KillAndFailover(others[rng.below(others.len())]),
         };
+        drawn.insert(match step {
+            Step::Issue => 0,
+            Step::Call(_) => 2,
+            Step::Revoke(_) => 5,
+            Step::Deposed(_) => 6,
+            Step::Failover(_) => 7,
+            Step::KillAndFailover(_) => 9,
+        });
         let name = format!("seed {seed}, step {i}: {step:?} (leader n{leader})");
         history.push(name.clone());
         match step {
