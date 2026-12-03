@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditError, AuditSink, Fence, LeaderConfig, LeaderLease, LeaderRole, PasswordSource,
+    AuditError, AuditLog, AuditSink, Fence, LeaderConfig, LeaderLease, LeaderRole, PasswordSource,
     PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
 };
 
@@ -326,4 +326,475 @@ fn a_commit_the_standby_never_confirmed_is_outcome_unknown() {
         assert!(Instant::now() < deadline, "the waiting commit never ended");
         std::thread::yield_now();
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Real failovers (plan PR 10): the primary is killed and the standby promoted with
+// `pg_ctl promote`, so the node meets a new timeline, a host that was a standby and is now
+// the primary, and, when the standby missed the last commits, a database rolled back. These
+// need `ATTENUO_TEST_POSTGRES_CTL`, the control script `scripts/pg-test-cluster.sh` makes
+// (stop, kill, start and promote a server, and make the pair again); without it they print
+// why and pass. Each test that promotes makes the pair again at its end.
+// ---------------------------------------------------------------------------------------
+
+const CTL_ENV: &str = "ATTENUO_TEST_POSTGRES_CTL";
+
+/// The control script, or `None` after saying why the test does not run.
+fn ctl_script(test: &str) -> Option<String> {
+    let ctl = std::env::var(CTL_ENV).ok();
+    if ctl.is_none() {
+        eprintln!("{test}: skipped, {CTL_ENV} is not set (scripts/pg-test-cluster.sh)");
+    }
+    ctl
+}
+
+/// Run the control script: `kill primary`, `promote standby`, `rebuild`, ...
+fn ctl(script: &str, args: &[&str]) {
+    let out = std::process::Command::new(script)
+        .args(args)
+        .output()
+        .expect("run the control script");
+    assert!(
+        out.status.success(),
+        "{script} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Makes the primary and standby again when dropped (after a promotion left the old primary
+/// behind), whatever the test did. Declared first in a test, so it drops last.
+struct Rebuild(String);
+
+impl Drop for Rebuild {
+    fn drop(&mut self) {
+        ctl(&self.0, &["rebuild"]);
+    }
+}
+
+/// A config with both hosts, the standby first or last, as an HA manager's service list
+/// gives them.
+fn both_hosts(c: &Cluster, standby_first: bool, extra: &str) -> PostgresConfig {
+    let (user, phost, pport, db) = parts(&c.primary);
+    let (_, shost, sport, _) = parts(&c.standby);
+    let (h, p) = if standby_first {
+        (format!("{shost},{phost}"), format!("{sport},{pport}"))
+    } else {
+        (format!("{phost},{shost}"), format!("{pport},{sport}"))
+    };
+    config(&format!("host={h} port={p} user={user} dbname={db}{extra}"))
+}
+
+/// Wait until the standby has replayed everything the primary wrote so far.
+fn caught_up(c: &Cluster) {
+    let lsn = value(&c.primary, "SELECT pg_current_wal_lsn()::text").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let done = value(
+            &c.standby,
+            &format!("SELECT (pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn)::text"),
+        );
+        if done.as_deref() == Some("true") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the standby did not catch up");
+        std::thread::yield_now();
+    }
+}
+
+/// Stop the standby's stream: it keeps what it has and receives nothing more, as a standby
+/// cut off from the primary does.
+fn stop_streaming(c: &Cluster) {
+    superuser(
+        &c.standby,
+        "ALTER SYSTEM SET primary_conninfo = ''; SELECT pg_reload_conf()",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while value(
+        &c.standby,
+        "SELECT count(*)::text FROM pg_stat_wal_receiver",
+    )
+    .as_deref()
+        != Some("0")
+    {
+        assert!(Instant::now() < deadline, "the standby kept streaming");
+        std::thread::yield_now();
+    }
+}
+
+/// Kill the primary (no shutdown, as a crashed machine) and promote the standby.
+fn fail_over(script: &str) {
+    ctl(script, &["kill", "primary"]);
+    ctl(script, &["promote", "standby"]);
+}
+
+/// A lease of node `name` on `config`, its reconnect check counting its runs and passing.
+fn lease_on(
+    config: &PostgresConfig,
+    name: &str,
+) -> (LeaderLease, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let mut c = LeaderConfig::new(name);
+    c.ttl = Duration::from_secs(30);
+    c.renew_every = Duration::from_secs(1);
+    c.margin = Duration::from_secs(1);
+    let mut lease = LeaderLease::new(config, c).expect("a lease holder");
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = std::sync::Arc::clone(&checks);
+    lease.set_reconnect_check(Box::new(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }));
+    (lease, checks)
+}
+
+/// Tick `lease` until `done` holds for the answer, at most 60 s (a tick whose connection
+/// broke under it answers an error and opens a new one at the next).
+fn tick_until(
+    lease: &mut LeaderLease,
+    done: impl Fn(&Result<LeaderRole, AuditError>) -> bool,
+) -> Result<LeaderRole, AuditError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = lease.tick();
+        if done(&r) {
+            return r;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tick never answered as wanted: {r:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn verified(log: &PostgresAudit) -> attenuo_audit::VerifyReport {
+    log.verify_chain().expect("verify the chain")
+}
+
+/// A standby promoted with every commit: the node's connections move to it (the standby is
+/// listed first, skipped by `target_session_attrs=read-write` while it is one, over TLS with
+/// the chain and name verified), the lease sees the new timeline and runs the reconnect
+/// check before it uses the new connection, and goes on leading at its epoch; the chain
+/// verifies and takes the next entry.
+#[test]
+fn a_standby_promoted_with_every_commit_takes_over_the_writes() {
+    const TEST: &str = "a_standby_promoted_with_every_commit_takes_over_the_writes";
+    let (Some(c), Some(script)) = (cluster(TEST), ctl_script(TEST)) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _rebuild = Rebuild(script.clone());
+    let schema = Schema::new(&c.primary, ReplicationMode::Storage);
+    let mut cfg = both_hosts(&c, true, " target_session_attrs=read-write");
+    let Ok(ca) = std::env::var("ATTENUO_TEST_POSTGRES_TLS_CA") else {
+        eprintln!("{TEST}: skipped, ATTENUO_TEST_POSTGRES_TLS_CA is not set");
+        return;
+    };
+    cfg.tls = attenuo_audit::TlsSetting::VerifyFull {
+        ca_file: ca.into(),
+        client: None,
+    };
+    cfg.schema = schema.config.schema.clone();
+    cfg.replication = Some(ReplicationMode::Storage);
+    let (mut lease, checks) = lease_on(&cfg, "a");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let before = lease.timeline().expect("the timeline");
+    let log = PostgresAudit::open(&cfg, &lease.fence()).expect("open the log on the primary");
+    for i in 0..5 {
+        log.append(common::record(i)).unwrap();
+    }
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    caught_up(&c);
+    fail_over(&script);
+    let role = tick_until(&mut lease, |r| r.is_ok()).unwrap();
+    assert_eq!(
+        role,
+        LeaderRole::Leader { epoch: 1 },
+        "the node still leads"
+    );
+    assert!(
+        lease.timeline().is_some_and(|t| t > before),
+        "the lease did not see the new timeline: {:?}",
+        lease.timeline()
+    );
+    assert!(
+        checks.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the reconnect check did not run"
+    );
+    // The pool reaches the promoted standby too: the log takes the next entry there.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.append(common::record(5)).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the log never reached the new primary"
+        );
+    }
+    let report = verified(&log);
+    assert!(report.ok, "{report:?}");
+    assert!(report.entries >= 6, "{report:?}");
+}
+
+/// A standby promoted without the last commits (its stream was stopped, as a standby cut
+/// off from the primary, with asynchronous replication): the node that saw the newer head
+/// finds the rollback with its cheap check and stops leading for good; a node that never saw
+/// it finds it only against a reference kept outside the database (the sink's newest
+/// checkpoint): the database alone looks whole (ADR-0037 section 7, rule 6).
+#[test]
+fn a_standby_promoted_without_the_last_commits_is_found_rolled_back() {
+    const TEST: &str = "a_standby_promoted_without_the_last_commits_is_found_rolled_back";
+    let (Some(c), Some(script)) = (cluster(TEST), ctl_script(TEST)) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _rebuild = Rebuild(script.clone());
+    let schema = Schema::new(&c.primary, ReplicationMode::AsyncAccepted);
+    let mut cfg = both_hosts(&c, false, "");
+    cfg.schema = schema.config.schema.clone();
+    cfg.replication = Some(ReplicationMode::AsyncAccepted);
+    let (mut lease, _) = lease_on(&cfg, "a");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    let log = PostgresAudit::open(&cfg, &lease.fence())
+        .expect("open the log")
+        .with_checkpointing(issuer.detached_signer(), 1_000);
+    for i in 0..3 {
+        log.append(common::record(i)).unwrap();
+    }
+    caught_up(&c);
+    stop_streaming(&c);
+    for i in 3..6 {
+        log.append(common::record(i)).unwrap();
+    }
+    // The sink's reference: the newest checkpoint, shipped out of the database.
+    let cp = log
+        .checkpoint_if_new(time::OffsetDateTime::now_utc())
+        .unwrap()
+        .expect("a checkpoint of the head");
+    assert_eq!(cp.seq, 6);
+    let reference = attenuo_audit::postgres::Reference {
+        seq: cp.seq,
+        head_hash: cp.head_hash.clone(),
+        signature: cp.signature.clone(),
+    };
+    // The lease sees the head at 6 (its cheap check keeps it).
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    assert_eq!(lease.head_seen().map(|h| h.0), Some(6));
+    fail_over(&script);
+    let r = tick_until(&mut lease, |r| {
+        matches!(r, Err(AuditError::RollbackDetected(_)))
+    });
+    assert!(matches!(r, Err(AuditError::RollbackDetected(_))), "{r:?}");
+    assert!(lease.rollback().is_some());
+    assert!(lease.fence().epoch().is_none(), "the node still leads");
+    // For good: it never leads again, and its writes are refused before the database.
+    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
+    assert!(log.append(common::record(9)).is_err());
+    // A node that never saw seq 6: the database alone holds no sign of the loss ...
+    let mut other = both_hosts(&c, false, "");
+    other.schema = schema.config.schema.clone();
+    let reader = PostgresAudit::open(&other, &Fence::new()).expect("open the promoted log");
+    let view = reader.rollback_view(Some(reference.seq)).unwrap();
+    assert_eq!(view.head_seq, 3, "the promoted standby has the first three");
+    assert!(attenuo_audit::postgres::judge_within(&view).is_ok());
+    // ... the reference from outside shows it.
+    assert!(matches!(
+        attenuo_audit::postgres::judge_reference(&view, Ok(Some(&reference)), true),
+        Err(attenuo_audit::postgres::RollbackVerdict::Rollback(_))
+    ));
+}
+
+/// `synchronous` replication with the standby in sync: every commit the node was told of is
+/// on the standby, so a failover right after the last one (no wait for replay) loses
+/// nothing; the node's cheap check passes and it goes on leading.
+#[test]
+fn with_synchronous_replication_a_confirmed_commit_survives_the_failover() {
+    const TEST: &str = "with_synchronous_replication_a_confirmed_commit_survives_the_failover";
+    let (Some(c), Some(script)) = (cluster(TEST), ctl_script(TEST)) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _rebuild = Rebuild(script.clone());
+    let schema = Schema::new(&c.primary, ReplicationMode::Synchronous);
+    standby_names(&c.primary, &c.name);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while value(
+        &c.primary,
+        "SELECT count(*)::text FROM pg_stat_replication WHERE sync_state = 'sync'",
+    )
+    .as_deref()
+        != Some("1")
+    {
+        assert!(Instant::now() < deadline, "the standby never got in sync");
+        std::thread::yield_now();
+    }
+    let mut cfg = both_hosts(&c, false, "");
+    cfg.schema = schema.config.schema.clone();
+    cfg.replication = Some(ReplicationMode::Synchronous);
+    let (mut lease, _) = lease_on(&cfg, "a");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let log = PostgresAudit::open(&cfg, &lease.fence()).expect("open the log");
+    for i in 0..20 {
+        log.append(common::record(i)).unwrap();
+    }
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    // No wait for replay: the failover follows the last confirmed commit at once.
+    fail_over(&script);
+    // The promoted standby names no synchronous standby of its own: the node is told to
+    // stop (`synchronous` refused), which is the point of the mode. What it holds is whole.
+    let r = tick_until(&mut lease, |r| {
+        !matches!(r, Err(AuditError::Storage(_) | AuditError::Database(_)))
+    });
+    assert!(
+        matches!(r, Err(AuditError::ReplicationRefused(_))),
+        "a promoted standby with no standby of its own: {r:?}"
+    );
+    assert!(lease.rollback().is_none(), "nothing was lost");
+    let mut other = both_hosts(&c, false, "");
+    other.schema = schema.config.schema.clone();
+    let reader = PostgresAudit::open(&other, &Fence::new()).expect("open the promoted log");
+    let view = reader.rollback_view(None).unwrap();
+    assert_eq!(view.head_seq, 20, "a confirmed commit was lost");
+    assert_eq!(
+        value(
+            &c.standby,
+            &format!("SELECT count(*)::text FROM {}.audit", schema.config.schema)
+        )
+        .as_deref(),
+        Some("20")
+    );
+}
+
+/// A commit whose wait for the standby was cancelled (the standby cut off): the caller is
+/// told the outcome is unknown, and the record is on the primary only. The primary is then
+/// lost and the standby promoted: the record is gone, and the node that saw it in the head
+/// finds the rollback.
+#[test]
+fn a_commit_cancelled_in_its_wait_and_then_lost_is_found() {
+    const TEST: &str = "a_commit_cancelled_in_its_wait_and_then_lost_is_found";
+    let (Some(c), Some(script)) = (cluster(TEST), ctl_script(TEST)) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _rebuild = Rebuild(script.clone());
+    let schema = Schema::new(&c.primary, ReplicationMode::Storage);
+    let mut cfg = both_hosts(&c, false, "");
+    cfg.schema = schema.config.schema.clone();
+    cfg.replication = Some(ReplicationMode::Storage);
+    let (mut lease, _) = lease_on(&cfg, "a");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let log = PostgresAudit::open(&cfg, &lease.fence()).expect("open the log");
+    log.append(common::record(0)).unwrap();
+    caught_up(&c);
+    stop_streaming(&c);
+    standby_names(&c.primary, &c.name);
+    let primary = c.primary.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(pid) = value(
+                &primary,
+                "SELECT pid::text FROM pg_stat_activity WHERE wait_event = 'SyncRep' LIMIT 1",
+            ) {
+                superuser(&primary, &format!("SELECT pg_cancel_backend({pid})"));
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    });
+    let record = common::record(1);
+    let id = record.id.to_string();
+    match log.append(record) {
+        Err(AuditError::OutcomeUnknown { found }) => assert!(found, "on the primary"),
+        other => panic!("a cancelled wait must be outcome-unknown: {other:?}"),
+    }
+    assert!(canceller.join().unwrap());
+    standby_names(&c.primary, "");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    assert_eq!(lease.head_seen().map(|h| h.0), Some(2));
+    fail_over(&script);
+    let r = tick_until(&mut lease, |r| {
+        matches!(r, Err(AuditError::RollbackDetected(_)))
+    });
+    assert!(matches!(r, Err(AuditError::RollbackDetected(_))), "{r:?}");
+    assert_eq!(
+        value(
+            &c.standby,
+            &format!(
+                "SELECT count(*)::text FROM {}.audit WHERE record_id = '{id}'",
+                schema.config.schema
+            )
+        )
+        .as_deref(),
+        Some("0"),
+        "the record reached the standby after all"
+    );
+}
+
+/// The database restarts while a change unit holds its transaction: the unit fails and
+/// leaves neither its change nor its record, the lease opens a new connection and runs the
+/// reconnect check before it renews, and the node writes again. No promotion: the pair is
+/// kept.
+#[test]
+fn a_database_restart_inside_a_change_leaves_neither() {
+    use attenuo_audit::{ChainOptions, LeaseRegistry, LeaseTree, RecordedChanges};
+    const TEST: &str = "a_database_restart_inside_a_change_leaves_neither";
+    let (Some(c), Some(script)) = (cluster(TEST), ctl_script(TEST)) else {
+        return;
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let schema = Schema::new(&c.primary, ReplicationMode::Storage);
+    let (mut lease, checks) = lease_on(&schema.config, "a");
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let log = PostgresAudit::open(&schema.config, &lease.fence()).expect("open the log");
+    let store = PostgresLeaseStore::open(&schema.config, &lease.fence()).unwrap();
+    let l = attenuo_core::LeaseId::new("l1");
+    store
+        .register(&l, None, common::t0() + time::Duration::hours(1))
+        .unwrap();
+    log.append(common::record(0)).unwrap();
+    let before = format!("{:?}", LeaseTree::get(&store, &l).unwrap());
+    let restart = script.clone();
+    log.before_next_unit_chain(move || {
+        ctl(&restart, &["stop", "primary"]);
+        ctl(&restart, &["start", "primary"]);
+    });
+    let unit = log.begin_change();
+    unit.revoke(&l, "test", common::t0()).unwrap();
+    let rec = common::record(1);
+    let id = rec.id.to_string();
+    let chained = unit.chain(vec![rec], ChainOptions::default());
+    let failed = match chained {
+        Ok(_) => unit
+            .commit()
+            .expect_err("the restart ended the transaction"),
+        Err(e) => unit.abandon(e),
+    };
+    assert!(!failed.applied, "{}", failed.error);
+    let r = tick_until(&mut lease, |r| r.is_ok());
+    assert_eq!(r.unwrap(), LeaderRole::Leader { epoch: 1 });
+    assert!(checks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.append(common::record(2)).is_err() {
+        assert!(Instant::now() < deadline, "the log never wrote again");
+    }
+    assert_eq!(format!("{:?}", LeaseTree::get(&store, &l).unwrap()), before);
+    assert_eq!(
+        value(
+            &c.primary,
+            &format!(
+                "SELECT count(*)::text FROM {}.audit WHERE record_id = '{id}'",
+                schema.config.schema
+            )
+        )
+        .as_deref(),
+        Some("0")
+    );
+    assert!(verified(&log).ok);
 }
