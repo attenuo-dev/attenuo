@@ -136,6 +136,8 @@ A small reference model tracks what the acknowledged operations make true. After
 - the leader's `GET /admin/audit/verify` answers `ok`;
 - a request to a deposed node answers `503 not_leader`.
 
+The last steps of a schedule take any kind of step it has not drawn yet, so every run has every kind of step.
+
 The seed comes from the clock unless `ATTENUO_FAULT_SEED` is set. Each run prints its seed, and a failure message includes the step and the seed. `ATTENUO_FAULT_STEPS` sets the number of steps.
 
 ## Running it
