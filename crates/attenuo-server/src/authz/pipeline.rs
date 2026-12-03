@@ -2166,7 +2166,8 @@ pub(super) async fn on_blocking_pool<R: Send + 'static>(
     // Carry the caller's span and trace context, so the decision's spans and log lines are
     // inside the request that asked for it (otel-export design, section 3.2).
     let carry = crate::telemetry::Carry::capture();
-    match tokio::task::spawn_blocking(move || carry.run(|| f(&pipeline))).await {
+    let run = move || crate::state::on_blocking_thread(|| carry.run(|| f(&pipeline)));
+    match tokio::task::spawn_blocking(run).await {
         Ok(r) => r,
         Err(e) => std::panic::resume_unwind(e.into_panic()),
     }

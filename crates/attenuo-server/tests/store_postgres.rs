@@ -250,7 +250,10 @@ async fn a_superuser_login_does_not_start() {
         "url = {:?}\npassword_env = \"PGPASSWORD\"",
         site.superuser.url
     ));
-    let e = start(config).await.err().expect("a superuser was let start");
+    let e = start(config)
+        .await
+        .err()
+        .expect("a superuser was let start");
     assert!(e.contains("is a superuser"), "{e}");
     assert!(e.contains("[store] url"), "{e}");
 }
@@ -280,7 +283,11 @@ async fn a_runtime_login_starts_a_node_that_leads() {
     let node = start(config).await.expect("a node from [store]");
     let (status, cluster) = node.get("/admin/cluster").await;
     assert_eq!(status, StatusCode::OK, "{cluster}");
-    assert_eq!(cluster["accepted_digests"], Value::String(accepted), "{cluster}");
+    assert_eq!(
+        cluster["accepted_digests"],
+        Value::String(accepted),
+        "{cluster}"
+    );
     assert!(node.leads().await, "the only node never led");
     let (status, ready) = node.get("/readyz").await;
     assert_eq!(status, StatusCode::OK, "{ready}");
@@ -311,7 +318,10 @@ async fn an_unfinished_import_refuses_the_start() {
         "url = {runtime:?}\npassword_file = {:?}",
         runtime_pw.display().to_string()
     ));
-    let e = start(config).await.err().expect("an unfinished import started");
+    let e = start(config)
+        .await
+        .err()
+        .expect("an unfinished import started");
     assert!(e.contains("import"), "{e}");
 }
 
@@ -325,12 +335,18 @@ async fn a_transaction_pooler_refuses_the_start() {
     };
     let Ok(pooler) = std::env::var("ATTENUO_TEST_PGBOUNCER_URL") else {
         let required = std::env::var("ATTENUO_REQUIRE_PGBOUNCER").is_ok_and(|v| v == "1");
-        assert!(!required, "ATTENUO_REQUIRE_PGBOUNCER=1 but no ATTENUO_TEST_PGBOUNCER_URL");
+        assert!(
+            !required,
+            "ATTENUO_REQUIRE_PGBOUNCER=1 but no ATTENUO_TEST_PGBOUNCER_URL"
+        );
         eprintln!("{test}: skipped, ATTENUO_TEST_PGBOUNCER_URL is not set");
         return;
     };
     let site = Site::new(base, false);
     let config = site.config(&format!("url = {pooler:?}\npassword_env = \"PGPASSWORD\""));
-    let e = start(config).await.err().expect("a transaction pooler started");
+    let e = start(config)
+        .await
+        .err()
+        .expect("a transaction pooler started");
     assert!(e.contains("pooler in transaction mode"), "{e}");
 }

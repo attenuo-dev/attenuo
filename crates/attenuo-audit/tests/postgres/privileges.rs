@@ -153,7 +153,11 @@ fn each_privilege_refuses_a_runtime_login() {
         ("CREATEDB", &[], "has CREATEDB"),
         ("CREATEROLE", &[], "has CREATEROLE"),
         ("", &["GRANT CREATE ON SCHEMA {s} TO {r}"], "may CREATE in"),
-        ("", &["GRANT CREATE ON SCHEMA public TO {r}"], "may CREATE in public"),
+        (
+            "",
+            &["GRANT CREATE ON SCHEMA public TO {r}"],
+            "may CREATE in public",
+        ),
         ("", &["GRANT TEMP ON DATABASE attenuo_test TO {r}"], "TEMP"),
         ("", &["ALTER TABLE {s}.leases OWNER TO {r}"], "owns a table"),
         ("", &["ALTER SCHEMA {s} OWNER TO {r}"], "owns the schema"),

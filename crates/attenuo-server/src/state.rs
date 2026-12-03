@@ -782,7 +782,9 @@ impl AppState {
         let state = Arc::clone(self);
         // Carry the caller's span and trace context onto the blocking thread.
         let carry = crate::telemetry::Carry::capture();
-        match tokio::task::spawn_blocking(move || carry.run(|| f(&state))).await {
+        match tokio::task::spawn_blocking(move || on_blocking_thread(|| carry.run(|| f(&state))))
+            .await
+        {
             Ok(r) => r,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         }
@@ -795,6 +797,20 @@ impl AppState {
         token_exp: OffsetDateTime,
     ) -> OffsetDateTime {
         (now + self.lease_interval).min(token_exp)
+    }
+}
+
+/// Run `f`, which `tokio::task::spawn_blocking` runs, telling the Postgres store that this
+/// thread may block on its calls directly instead of on a helper thread per statement (plan
+/// PR 5's note to the server wiring). Only for the body of a `spawn_blocking` closure.
+pub(crate) fn on_blocking_thread<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "postgres")]
+    {
+        attenuo_audit::postgres::on_blocking_thread(f)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        f()
     }
 }
 

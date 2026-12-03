@@ -19,7 +19,10 @@
 //! (`block_on` panics there). On such a thread, which includes a `spawn_blocking` thread, each
 //! call is run on a short-lived helper thread instead, so the store never panics. It still
 //! blocks the calling thread for the call: the server must call the store from blocking
-//! threads (`spawn_blocking`), never directly from an async task (PR 11).
+//! threads (`spawn_blocking`), never directly from an async task. A `spawn_blocking` thread
+//! looks like an async one from inside (`Handle::try_current` succeeds on both), so a caller
+//! that knows it runs on one says so with [`on_blocking_thread`], and its calls skip the
+//! helper thread.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,16 +34,53 @@ use tokio_postgres::{Row, Statement};
 
 use crate::error::{AuditError, DatabaseError};
 
+std::thread_local! {
+    /// How deep this thread is inside [`on_blocking_thread`].
+    static BLOCKING_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls run on a helper thread, counted for the tests.
+static HELPER_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many store calls ran on a helper thread since the process started (for the tests).
+#[cfg(any(test, feature = "testing"))]
+pub fn helper_thread_runs() -> u64 {
+    HELPER_RUNS.load(Ordering::Relaxed)
+}
+
+/// Run `f`, telling the store that this thread may block on a call directly: the store's
+/// calls inside `f` skip the helper thread a thread inside a Tokio runtime otherwise needs.
+///
+/// Only for a thread where a runtime's `block_on` works: a plain thread or a closure that
+/// `tokio::task::spawn_blocking` runs. Never call it from an async task or inside another
+/// `block_on`, where a store call inside `f` would panic. The mark ends with `f`, also on a
+/// panic, so a pool thread that later runs async work does not keep it.
+pub fn on_blocking_thread<R>(f: impl FnOnce() -> R) -> R {
+    struct Mark;
+    impl Drop for Mark {
+        fn drop(&mut self) {
+            BLOCKING_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+    BLOCKING_DEPTH.with(|d| d.set(d.get() + 1));
+    let _mark = Mark;
+    f()
+}
+
 /// Run `fut` to completion on `rt`. On a thread inside a Tokio runtime, where `block_on` would
-/// panic, it runs on a helper thread (see the module docs).
+/// panic, it runs on a helper thread (see the module docs), unless [`on_blocking_thread`]
+/// marks the thread.
 fn run<F>(rt: &tokio::runtime::Runtime, fut: F) -> F::Output
 where
     F: std::future::Future + Send,
     F::Output: Send,
 {
-    if tokio::runtime::Handle::try_current().is_err() {
+    if BLOCKING_DEPTH.with(std::cell::Cell::get) > 0
+        || tokio::runtime::Handle::try_current().is_err()
+    {
         return rt.block_on(fut);
     }
+    HELPER_RUNS.fetch_add(1, Ordering::Relaxed);
     std::thread::scope(|s| match s.spawn(|| rt.block_on(fut)).join() {
         Ok(out) => out,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -777,5 +817,54 @@ mod tests {
             gate.seen.load(Ordering::SeqCst),
             "a connection could not be given back while the drop ran"
         );
+    }
+
+    /// On a `spawn_blocking` thread marked by `on_blocking_thread` a call runs on the caller's
+    /// thread; unmarked, and on an async task, it runs on a helper thread and never panics.
+    #[test]
+    fn a_marked_blocking_thread_skips_the_helper_thread() {
+        let conn_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn_rt = std::sync::Arc::new(conn_rt);
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let here = || async { std::thread::current().id() };
+        let (marked, unmarked) = server.block_on({
+            let conn_rt = std::sync::Arc::clone(&conn_rt);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let me = std::thread::current().id();
+                    let marked = on_blocking_thread(|| run(&conn_rt, here())) == me;
+                    let unmarked = run(&conn_rt, here()) == me;
+                    // The mark ends with the closure.
+                    assert_eq!(BLOCKING_DEPTH.with(std::cell::Cell::get), 0);
+                    (marked, unmarked)
+                })
+                .await
+                .unwrap()
+            }
+        });
+        assert!(marked, "a marked thread ran its call on a helper thread");
+        assert!(
+            !unmarked,
+            "an unmarked thread in a runtime blocked on its own"
+        );
+        // From an async task: a helper thread, no panic.
+        // The task holds a clone: the last one is dropped here, outside the runtime.
+        let task_rt = std::sync::Arc::clone(&conn_rt);
+        let on_task = server.block_on(async move {
+            tokio::spawn(async move {
+                let me = std::thread::current().id();
+                run(&task_rt, here()) != me
+            })
+            .await
+            .unwrap()
+        });
+        assert!(on_task);
     }
 }

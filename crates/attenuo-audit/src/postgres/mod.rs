@@ -101,8 +101,10 @@ pub use nodes::{
     KEY_CEILING_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
+#[cfg(any(test, feature = "testing"))]
+pub use pool::helper_thread_runs;
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
-pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
+pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;
 pub use replication::{
     judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,

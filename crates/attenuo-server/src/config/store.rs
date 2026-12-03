@@ -308,7 +308,10 @@ impl StoreSection {
             self.leader_ttl_seconds != d.leader_ttl_seconds,
         );
         note("leader_renew_ms", self.leader_renew_ms != d.leader_renew_ms);
-        note("leader_margin_ms", self.leader_margin_ms != d.leader_margin_ms);
+        note(
+            "leader_margin_ms",
+            self.leader_margin_ms != d.leader_margin_ms,
+        );
         note(
             "max_clock_skew_ms",
             self.max_clock_skew_ms != d.max_clock_skew_ms,
@@ -634,10 +637,7 @@ mod postgres {
         }
     }
 
-    fn password(
-        file: Option<&PathBuf>,
-        env: Option<&String>,
-    ) -> attenuo_audit::PasswordSource {
+    fn password(file: Option<&PathBuf>, env: Option<&String>) -> attenuo_audit::PasswordSource {
         match (file, env) {
             (Some(f), _) => attenuo_audit::PasswordSource::File(f.clone()),
             (None, Some(v)) => attenuo_audit::PasswordSource::Env(v.clone()),
@@ -766,7 +766,10 @@ mod tests {
             (|s| s.pool_size = 0, "pool_size"),
             (|s| s.pool_size = MAX_POOL_SIZE + 1, "pool_size"),
             (|s| s.io_timeout_ms = 0, "io_timeout_ms"),
-            (|s| s.lock_timeout_ms = MAX_TIMEOUT_MS + 1, "lock_timeout_ms"),
+            (
+                |s| s.lock_timeout_ms = MAX_TIMEOUT_MS + 1,
+                "lock_timeout_ms",
+            ),
             (|s| s.checkout_timeout_ms = 0, "checkout_timeout_ms"),
             (|s| s.statement_timeout_ms = 0, "statement_timeout_ms"),
             (

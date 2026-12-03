@@ -109,7 +109,10 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
     );
     refuse(facts.create_in_schema, &format!("may CREATE in {schema}"));
     refuse(facts.create_in_public, "may CREATE in public");
-    refuse(facts.temp, "may make temporary tables (TEMP on the database)");
+    refuse(
+        facts.temp,
+        "may make temporary tables (TEMP on the database)",
+    );
     refuse(
         facts.set_replication_role,
         "may SET session_replication_role",

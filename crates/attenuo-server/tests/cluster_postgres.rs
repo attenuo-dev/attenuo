@@ -5873,8 +5873,8 @@ where
 /// without the character, so the refusal is in the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_whose_record_would_hold_nul_is_denied_before_its_record() {
-    let Some(db) = Db::new("a_request_whose_record_would_hold_nul_is_denied_before_its_record")
-        .await
+    let Some(db) =
+        Db::new("a_request_whose_record_would_hold_nul_is_denied_before_its_record").await
     else {
         return;
     };
@@ -5920,7 +5920,10 @@ async fn a_request_whose_record_would_hold_nul_is_denied_before_its_record() {
         .unwrap_or_else(|| panic!("{v}"))
         .to_owned();
     let (status, log) = a
-        .get(&format!("/admin/audit?from={}&limit=50&order=asc", head + 1))
+        .get(&format!(
+            "/admin/audit?from={}&limit=50&order=asc",
+            head + 1
+        ))
         .await;
     assert_eq!(status, StatusCode::OK, "{log}");
     let record = log["entries"]
