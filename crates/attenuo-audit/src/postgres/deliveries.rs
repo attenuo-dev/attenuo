@@ -152,7 +152,7 @@ pub(super) fn rows(
     let sql = concat!(
         "SELECT kind, seq, digest, sink, kid, signature, epoch, node_id, ",
         "to_char(delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') ",
-        "FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND ($3 < 0 OR seq = $3) ",
+        "FROM checkpoint_deliveries WHERE sink = $1 AND kind = $2 AND ($3::bigint < 0 OR seq = $3::bigint) ",
         "ORDER BY seq DESC, id DESC LIMIT $4"
     );
     tx.query(sql, &[&sink, &kind.as_str(), &at, &DELIVERY_SCAN_MAX])?
