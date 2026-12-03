@@ -70,7 +70,10 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// fenced), so there `checks.audit` and `checks.leases` say `"standby"` and the database's health is
 /// whether a tick of the leader lease got an answer within the TTL (`checks.database`, `"ok"`
 /// or `"error"`). `checks.leader` says `"leader"` or `"standby"`. Neither member is present on
-/// SQLite. Whether the node serves is [`leaderz`]. A leader that has just taken over shows
+/// SQLite. Whether the node serves is [`leaderz`]. A node that found the database rolled back
+/// (`audit_rollback_detected`) is not ready, with `checks.rollback` = `"detected"`; one whose
+/// lease refuses the replication settings shows `checks.replication` = `"refused"` (and does
+/// not lead). A leader that has just taken over shows
 /// `checks.dpop_restart_fence` = `"fenced"` while its DPoP fence refuses every proof made now,
 /// and is still ready: there the fence holds [`leaderz`] instead.
 pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
@@ -259,8 +262,18 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
             "readiness check failed: the leader lease got no answer from the database within its TTL"
         );
     }
-    let body = json!({
-        "ready": database,
+    // A node that found the database rolled back never leads again in this process
+    // (`audit_rollback_detected`, plan PR 8): not ready, so it is seen.
+    #[cfg(feature = "postgres")]
+    let (rollback, refused) = {
+        let facts = state.leadership.replication_facts().unwrap_or_default();
+        (facts.rollback.is_some(), facts.refused.is_some())
+    };
+    #[cfg(not(feature = "postgres"))]
+    let (rollback, refused) = (false, false);
+    let ready = database && !rollback;
+    let mut body = json!({
+        "ready": ready,
         "checks": {
             "audit": "standby",
             "leases": "standby",
@@ -268,7 +281,13 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
             "leader": "standby",
         },
     });
-    let code = if database {
+    if rollback {
+        body["checks"]["rollback"] = json!("detected");
+    }
+    if refused {
+        body["checks"]["replication"] = json!("refused");
+    }
+    let code = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE

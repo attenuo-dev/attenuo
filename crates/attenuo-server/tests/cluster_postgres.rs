@@ -4802,6 +4802,9 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
         "{v}"
     );
     assert_eq!(metric(&b, "cluster_rollback_detected"), 1);
+    let (status, v) = b.get("/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["checks"]["rollback"], "detected", "{v}");
     let v = cluster(&b).await;
     assert_eq!(v["replication"]["rollback_detected"], true, "{v}");
     assert_eq!(
@@ -4898,6 +4901,8 @@ async fn the_leader_steps_down_when_the_replication_settings_change() {
     assert!(a.try_tick().await.is_err());
     assert_eq!(a.serving(), None);
     assert_eq!(metric(&a, "cluster_replication_refused"), 1);
+    let (_, v) = a.get("/readyz").await;
+    assert_eq!(v["checks"]["replication"], "refused", "{v}");
     let v = cluster(&a).await;
     assert_eq!(v["replication"]["mode"], "synchronous", "{v}");
     assert_eq!(v["replication"]["ok"], false, "{v}");
