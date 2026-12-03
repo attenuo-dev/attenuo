@@ -402,9 +402,16 @@ impl Drop for Stall {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        // The lease thread steps down and is joined: blocking, so not on a runtime thread.
+        // The lease thread ends its tick in flight, steps down and is joined before this
+        // returns, as at a server's stop, though the router's task (aborted only when `main`
+        // drops, and then later, on the runtime) still holds the state: blocking, so not on a
+        // runtime thread.
         if let Some(state) = self.state.take() {
-            let _ = std::thread::spawn(move || drop(state)).join();
+            let _ = std::thread::spawn(move || {
+                state.leadership.shutdown();
+                drop(state);
+            })
+            .join();
         }
     }
 }
@@ -4464,4 +4471,90 @@ async fn a_root_mint_whose_admin_record_fails_revokes_its_lease() {
     unrefuse(&db, "audit");
     a.mint_root().await;
     assert_eq!(live(), before + 1);
+}
+
+/// Arm a renewal of `node` to wait at a gate: the next renewal its lease thread starts says so
+/// on the first channel, then waits until the second one is sent to (or dropped).
+fn renewal_gate(node: &Node) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    node.state().leadership.with_lease_for_tests(move |l| {
+        l.before_next_renewal(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv();
+        });
+    });
+    (entered, release)
+}
+
+/// A node stopped while a renewal of its lease is in flight renews no more once its stop
+/// returns, though something else still holds its state (here the test, as the router's
+/// task does until its abort is carried out on the runtime): the stop waits for the tick in
+/// flight, then the lease thread steps down and ends. So the standby takes over at its next
+/// tick with no help (no `run_out`). Before the fix the stop returned at once, the renewal
+/// landed after it (after a `run_out` too), and the lease thread went on while the state was
+/// held: the standby's tick found the lease live (`a_failing_takeover_backs_off` failed so,
+/// once in 15 runs, with a timer tick in flight when its ticks were paused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_stopped_during_a_renewal_renews_no_more_and_gives_the_lease_up() {
+    let Some(db) =
+        Db::new("a_node_stopped_during_a_renewal_renews_no_more_and_gives_the_lease_up").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let (entered, release) = renewal_gate(&a);
+    // A tick of a's lease thread, as its timer makes one: its renewal waits at the gate.
+    let held = a.state.clone().unwrap();
+    let st = Arc::clone(&held);
+    let ticking = tokio::task::spawn_blocking(move || st.leadership.tick_now());
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    let stopping = tokio::task::spawn_blocking(move || drop(a));
+    release.send(()).unwrap();
+    stopping.await.unwrap();
+    assert_eq!(ticking.await.unwrap(), Ok(Role::Leader { epoch: 1 }));
+    assert!(!held.leadership.ticking(), "the lease thread runs on");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM cluster_lease WHERE lease_until < now()"
+        ),
+        1,
+        "the lease is live after the node's stop"
+    );
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    drop(held);
+}
+
+/// `attenuo_server::run` stops the leader lease at its end: once it returns the node renews
+/// no more and has given the lease up, though a request (here the test) still holds the
+/// state, so the standby takes over at its next tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stops_gives_its_lease_up() {
+    let Some(db) = Db::new("a_server_that_stops_gives_its_lease_up").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let state = a.state.clone().unwrap();
+    let cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+    let app = attenuo_server::router(state.clone(), cfg.upstreams.clone(), &cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn({
+        let state = state.clone();
+        async move {
+            attenuo_server::run(&cfg, state, app, listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(!state.leadership.ticking(), "the lease thread runs on");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    drop(a);
+    drop(state);
 }

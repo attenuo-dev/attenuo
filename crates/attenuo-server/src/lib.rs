@@ -1368,6 +1368,13 @@ pub async fn run(
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "final WAL checkpoint failed"),
     }
+    // A node on Postgres stops renewing the leader lease and gives it up now, so a standby
+    // takes over at its next tick, even while a request abandoned at the drain still holds
+    // the state (nothing on a single node).
+    let s = state.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || s.leadership.shutdown()).await {
+        tracing::warn!(error = %e, "stopping the leader lease panicked");
+    }
     res
 }
 

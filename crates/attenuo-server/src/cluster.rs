@@ -939,6 +939,19 @@ impl Leadership {
         }
     }
 
+    /// Stop the lease thread and give the lease up, at a server's stop: a tick in flight ends
+    /// first, then the thread steps down and ends, and this returns once it has. From then on
+    /// the node never renews the lease, even while a request or a task still holds the state
+    /// (the lease thread otherwise stops only when the state is dropped). It blocks: call it
+    /// off the async runtime. Nothing without a lease; again, nothing.
+    pub fn shutdown(&self) {
+        match &self.kind {
+            Kind::Single | Kind::Manual(_) => {}
+            #[cfg(feature = "postgres")]
+            Kind::Lease(node) => node.stop(),
+        }
+    }
+
     /// Whether the thread that ticks the lease runs (always true without a lease). `/healthz`
     /// answers 503 when it stopped: the node could never lead again.
     pub fn ticking(&self) -> bool {
@@ -1303,8 +1316,9 @@ pub(crate) mod lease {
     pub(super) enum Command {
         /// Tick now and answer with the role.
         Tick(mpsc::Sender<Result<Role, String>>),
-        /// Stop or start the timer's ticks (a node whose ticks stopped, as a paused process).
-        Pause(bool),
+        /// Stop or start the timer's ticks (a node whose ticks stopped, as a paused process),
+        /// then answer: no tick is in flight once the answer came.
+        Pause(bool, mpsc::Sender<()>),
         /// Run this on the lease, then answer.
         With(Box<dyn FnOnce(&mut LeaderLease) + Send>, mpsc::Sender<()>),
         /// Give up the lease of this (term, epoch) (its takeover reload failed): another
@@ -1401,8 +1415,8 @@ pub(crate) mod lease {
                 .is_some_and(|at| at.elapsed() < self.ttl)
         }
 
-        /// Whether the thread runs: it ends only when the node is dropped, so a thread that
-        /// ended otherwise has died.
+        /// Whether the thread runs: it ends only when the node is stopped or dropped, so a
+        /// thread that ended otherwise has died.
         pub(super) fn alive(&self) -> bool {
             self.thread
                 .lock()
@@ -1420,10 +1434,12 @@ pub(crate) mod lease {
         }
     }
 
-    impl Drop for LeaseNode {
-        /// Stop the thread: it steps down first, so a standby takes over at its next tick
-        /// rather than after the TTL.
-        fn drop(&mut self) {
+    impl LeaseNode {
+        /// Stop the thread and wait for it: a tick in flight ends first, then the thread
+        /// steps down (so a standby takes over at its next tick rather than after the TTL)
+        /// and ends. Once this returns the node renews no more, whoever still holds it.
+        /// Again, nothing.
+        pub(super) fn stop(&self) {
             self.commands
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1436,6 +1452,12 @@ pub(crate) mod lease {
             {
                 let _ = t.join();
             }
+        }
+    }
+
+    impl Drop for LeaseNode {
+        fn drop(&mut self) {
+            self.stop();
         }
     }
 
@@ -1496,7 +1518,10 @@ pub(crate) mod lease {
                     }
                     Ok(Command::PanicNextTick) => self.panic_next = true,
                     Ok(Command::Exit) => return,
-                    Ok(Command::Pause(p)) => paused = p,
+                    Ok(Command::Pause(p, done)) => {
+                        paused = p;
+                        let _ = done.send(());
+                    }
                     Ok(Command::With(f, done)) => {
                         f(&mut lease);
                         self.publish_fence();
@@ -1782,8 +1807,13 @@ impl Leadership {
     /// Tests: stop (`true`) or start again the timer's ticks, as a process paused would.
     #[doc(hidden)]
     pub fn pause_ticks(&self, paused: bool) {
-        if let Some(n) = self.node() {
-            n.send(lease::Command::Pause(paused));
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self
+            .node()
+            .is_some_and(|n| n.send(lease::Command::Pause(paused, tx)))
+        {
+            // Carried out: a tick that was in flight has ended.
+            let _ = rx.recv();
         }
     }
 
@@ -2571,7 +2601,7 @@ mod tests {
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
-            ("lib.rs", 17, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node)"),
+            ("lib.rs", 18, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits, the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node)"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: with a gate (Workers), each step under Scope::Term of the term it began in, nothing while the node does not serve"),
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
