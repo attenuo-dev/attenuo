@@ -820,7 +820,7 @@ fn an_interrupted_import_is_marked_and_a_run_again_finishes_it() {
     let path = populated(dir.path(), &issuer, 80, 40);
     // A handle on another schema, to kill the import's connection from the hook.
     let killer = Arc::new(Mutex::new(Target::new(&config)));
-    let steps: Vec<(fn(ImportStep) -> bool, bool)> = vec![
+    let steps: Vec<(StepMatch, bool)> = vec![
         (|s| s == ImportStep::Marked, false),
         (|s| s == ImportStep::BudgetKeys, false),
         (|s| matches!(s, ImportStep::AuditBatch(n) if n >= 10), false),
@@ -895,6 +895,9 @@ fn an_interrupted_import_is_marked_and_a_run_again_finishes_it() {
         );
     }
 }
+
+/// Which step a case stops at.
+type StepMatch = fn(ImportStep) -> bool;
 
 /// A login that is not a member of the schema's owner (the runtime login) is refused before
 /// the marker is written.
