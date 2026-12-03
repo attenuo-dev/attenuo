@@ -375,6 +375,13 @@ impl ClusterStore {
         versions_verdict(version, &meta)
     }
 
+    /// Tests: the store handle this cluster store writes through (its hooks).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn store_for_tests(&self) -> &PostgresLeaseStore {
+        &self.store
+    }
+
     /// This node's id.
     pub fn node_id(&self) -> &str {
         &self.node_id

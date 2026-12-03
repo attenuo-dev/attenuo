@@ -31,6 +31,7 @@ mod cluster_lease;
 mod cluster_rules;
 mod cluster_tables;
 mod connection;
+mod fault_matrix;
 mod import;
 mod locks;
 mod recorded;

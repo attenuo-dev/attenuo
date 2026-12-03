@@ -220,6 +220,9 @@ pub(super) struct TestHooks {
     pub(super) before_unit_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// How many unit commits go by before `before_unit_commit` runs.
     pub(super) unit_commits_to_skip: std::sync::atomic::AtomicUsize,
+    /// Run once in the next append's transaction, after its rows, before its admission
+    /// check and its `COMMIT`.
+    pub(super) before_append_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -909,6 +912,14 @@ impl PostgresAudit {
         set_hook(&self.inner.hooks.before_unit_commit, f);
     }
 
+    /// Tests: run `f` once in the next append's transaction (a drain of pending records
+    /// too), after its rows are written and before its admission check and its `COMMIT`: it
+    /// holds the fence's share lock and the audit head then.
+    #[doc(hidden)]
+    pub fn before_next_append_commit(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.before_append_commit, f);
+    }
+
     /// Tests: run `f` once, in the next pending record's transaction, after its row is
     /// inserted and before its commit.
     #[doc(hidden)]
@@ -1300,6 +1311,8 @@ impl Inner {
             if let Err(e) = super::pending::delete_drained(ctx.tx, &drained.ids) {
                 return Err(CommitFailure::NotCommitted(e, back(appended)));
             }
+            #[cfg(any(test, feature = "testing"))]
+            take_hook(&self.hooks.before_append_commit);
             // Work whose admission was withdrawn while it waited (another term, another
             // takeover attempt) commits nothing (as `PostgresLeaseStore::write_with`).
             if !store.leader_fence().admitted_here() {
