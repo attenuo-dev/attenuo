@@ -945,6 +945,24 @@ impl PostgresLeaseStore {
         fence: &Fence,
         budget_keys: bool,
     ) -> Result<Self, AuditError> {
+        Self::open_inner(config, fence, budget_keys).map_err(|e| {
+            if pooler_sign(&e) {
+                AuditError::Storage(format!(
+                    "Postgres: a statement on one connection reached another backend ({e}); a \
+                     pooler in transaction mode is refused, use direct connections or session \
+                     mode"
+                ))
+            } else {
+                e
+            }
+        })
+    }
+
+    fn open_inner(
+        config: &PostgresConfig,
+        fence: &Fence,
+        budget_keys: bool,
+    ) -> Result<Self, AuditError> {
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
         let keys = {
@@ -1782,6 +1800,16 @@ pub(crate) fn big(n: u64, what: &str) -> Result<i64, AuditError> {
 /// A count or limit as a Postgres `bigint`, capped.
 pub(crate) fn limit(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Whether `e` is what a pooler in transaction mode answers when the statements of one
+/// connection reach more than one backend: a statement the connection prepared is missing
+/// (`26000`, `invalid_sql_statement_name`), or the backend already holds another client's
+/// statement of the same name (`42P05`, `duplicate_prepared_statement`). A direct connection
+/// or a session-mode pooler answers neither, as each connection has a backend of its own.
+pub(crate) fn pooler_sign(e: &AuditError) -> bool {
+    matches!(e, AuditError::Database(d)
+        if d.downcast_ref::<ServerError>().is_some_and(|s| matches!(s.code(), "26000" | "42P05")))
 }
 
 #[cfg(test)]

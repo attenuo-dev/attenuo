@@ -269,6 +269,15 @@ pub const PID_PROBES: usize = 4;
 ///
 /// [`AuditError::Storage`] when two ids differ; the database cannot be reached.
 pub fn check_backend_pid(config: &PostgresConfig) -> Result<(), AuditError> {
+    match backend_pids(config) {
+        // Any statement of the check, not only the probe: the connect's own statements and
+        // the second connection's go through the pooler too.
+        Err(e) if super::pooler_sign(&e) => pid_verdict(&[0, 1]),
+        other => other,
+    }
+}
+
+fn backend_pids(config: &PostgresConfig) -> Result<(), AuditError> {
     let connector = Connector::new(config)?;
     let mut first = connector.connect()?;
     let mut second = connector.connect()?;
@@ -292,21 +301,14 @@ pub fn check_backend_pid(config: &PostgresConfig) -> Result<(), AuditError> {
         }
         match pid {
             Ok(pid) => seen.push(pid),
-            // A statement prepared in one transaction and gone in the next: the next one
-            // reached another backend (a transaction-mode pooler without prepared statement
-            // support).
-            Err(e) if prepared_statement_lost(&e) => return pid_verdict(&[0, 1]),
+            // A statement prepared in one transaction and gone in the next, or another
+            // client's of the same name already there: the transaction reached another
+            // backend (a transaction-mode pooler without prepared statement support).
+            Err(e) if super::pooler_sign(&e) => return pid_verdict(&[0, 1]),
             Err(e) => return Err(e),
         }
     }
     pid_verdict(&seen)
-}
-
-/// Whether `e` is Postgres's `26000` (`invalid_sql_statement_name`): a prepared statement
-/// the connection made is not on the backend that answered.
-fn prepared_statement_lost(e: &AuditError) -> bool {
-    matches!(e, AuditError::Database(d)
-        if d.downcast_ref::<super::ServerError>().is_some_and(|s| s.code() == "26000"))
 }
 
 /// Whether every transaction reached the same backend.
