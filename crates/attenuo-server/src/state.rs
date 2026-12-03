@@ -41,6 +41,9 @@ pub struct AppState {
     pub audit: Arc<dyn AuditStore>,
     /// `[audit] checkpoint_interval_seconds`; zero means no timer.
     pub checkpoint_interval: std::time::Duration,
+    /// `[audit] append_timeout_seconds`: how long an append waits in the writer's queue, and
+    /// how long an admin revocation whose record is pending waits for it to be chained.
+    pub append_timeout: std::time::Duration,
     /// The lease registry. It shares the audit log's SQLite file unless that is `:memory:`.
     pub leases: Arc<dyn ServerStore>,
     /// Change units over [`leases`](Self::leases) and [`audit`](Self::audit): a change and
@@ -638,6 +641,7 @@ impl AppState {
             checkpoint_interval: std::time::Duration::from_secs(
                 config.audit.checkpoint_interval_seconds,
             ),
+            append_timeout: config.audit.append_limits()?.1,
             leases,
             recorded,
             session_retention: config.leases.session_retention(),

@@ -193,7 +193,7 @@ pub async fn revoke_lease(
                     *revoked,
                 )
             };
-            let (revoked, audit_id) = record_revocation(
+            let (revoked, audit_id, audit_pending) = record_revocation(
                 state,
                 &who,
                 unit,
@@ -222,6 +222,7 @@ pub async fn revoke_lease(
                 "revoked": revoked,
                 "reason": reason,
                 "audit_id": audit_id,
+                "audit_pending": audit_pending,
             })))
         })
         .await
@@ -378,6 +379,7 @@ fn selector_response(
     out: &SelectorRevocation,
     reason: Option<&str>,
     audit_id: Option<uuid::Uuid>,
+    audit_pending: bool,
 ) -> Json<Value> {
     let list = |ids: &[LeaseId]| -> Vec<LeaseId> {
         ids.iter()
@@ -396,6 +398,7 @@ fn selector_response(
             || out.revoked.len() > MAX_SELECTOR_RESPONSE_IDS,
         "reason": reason,
         "audit_id": audit_id,
+        "audit_pending": audit_pending,
     }))
 }
 
@@ -457,7 +460,7 @@ pub async fn revoke_by_selector(
             resolve_shown(state, &selector, &mut shown)?;
             if q.preview {
                 let out = state.leases.preview_selected(&selector)?;
-                return Ok(selector_response(shown, &out, None, None));
+                return Ok(selector_response(shown, &out, None, None, false));
             }
             // The revocation and its record commit together (one transaction on Postgres).
             // It stands even if it cannot be recorded (see `revoke_lease`).
@@ -481,7 +484,7 @@ pub async fn revoke_by_selector(
                 });
                 (audited, arguments, revoked)
             };
-            let (out, audit_id) = record_revocation(
+            let (out, audit_id, audit_pending) = record_revocation(
                 state,
                 &who,
                 unit,
@@ -513,7 +516,13 @@ pub async fn revoke_by_selector(
                 now,
                 audit_id,
             );
-            Ok(selector_response(shown, &out, Some(&reason), audit_id))
+            Ok(selector_response(
+                shown,
+                &out,
+                Some(&reason),
+                audit_id,
+                audit_pending,
+            ))
         })
         .await
 }

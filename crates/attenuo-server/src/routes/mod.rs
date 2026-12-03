@@ -439,6 +439,13 @@ pub(crate) type RevokeAgain<'a, T> =
 ///   of that is the route's error.
 ///
 /// The record uses the checkpoint slack when the revocation revoked a lease ([`Slack`]).
+///
+/// The answer's third part says the record is pending: durable (in `audit_pending`, with the
+/// revocation) but not in the chain yet. After a revocation made again with its record
+/// pending, the route waits for the drain up to the append timeout
+/// ([`AppState::append_timeout`]); a record still pending then (or whose wait failed) is
+/// answered `"audit_pending": true`, with the `audit_id` it will have in the chain
+/// (ADR-0037 section 5).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation<T>(
     state: &AppState,
@@ -449,7 +456,7 @@ pub(crate) fn record_revocation<T>(
     again: RevokeAgain<'_, T>,
     plain: &dyn Fn() -> Result<T, attenuo_audit::AuditError>,
     now: OffsetDateTime,
-) -> Result<(T, Option<uuid::Uuid>), attenuo_audit::AuditError> {
+) -> Result<(T, Option<uuid::Uuid>, bool), attenuo_audit::AuditError> {
     const TOOL: &str = "admin.lease.revoke";
     let record_of = |v: &T| {
         let (leases, arguments, _) = shown(v);
@@ -472,12 +479,12 @@ pub(crate) fn record_revocation<T>(
         ..attenuo_audit::ChainOptions::default()
     };
     let Err(failed) = commit_recorded(state, unit, vec![record], opts) else {
-        return Ok((value, Some(id)));
+        return Ok((value, Some(id), false));
     };
     let Some(pending) = state.recorded.as_pending() else {
         // The revocation is in the store; its record is not.
         log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
-        return Ok((value, None));
+        return Ok((value, None, false));
     };
     tracing::warn!(
         error = %failed.error,
@@ -487,9 +494,23 @@ pub(crate) fn record_revocation<T>(
     match again(pending, &record_of) {
         Ok(r) => {
             let id = uuid::Uuid::parse_str(&r.record_id).ok();
+            let chained = match pending.wait_recorded(&r.record_id, state.append_timeout) {
+                Ok(entry) => entry.is_some(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not wait for the pending revocation record");
+                    false
+                }
+            };
+            if !chained {
+                tracing::warn!(
+                    audit_id = %r.record_id,
+                    "the revocation stands and its record is durable but not yet in the audit \
+                     chain (audit_pending); it is chained once the log takes it"
+                );
+            }
             // A unit whose outcome is unknown may have revoked them already: what it saw
             // is the answer then.
-            Ok((if failed.applied { value } else { r.value }, id))
+            Ok((if failed.applied { value } else { r.value }, id, !chained))
         }
         Err(e) => {
             tracing::error!(error = %e, "the revocation with a pending record failed too");
@@ -497,7 +518,7 @@ pub(crate) fn record_revocation<T>(
             let (_, arguments, _) = shown(&value);
             let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
             log_unaudited(state, actor, TOOL, &arguments, &logged, &e);
-            Ok((value, None))
+            Ok((value, None, false))
         }
     }
 }

@@ -5757,3 +5757,111 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], json!(true), "{v}");
 }
+
+/// The audit record ids after `head`.
+async fn record_ids_after(node: &Node, head: u64) -> Vec<String> {
+    let (status, v) = node
+        .get(&format!(
+            "/admin/audit?from={}&limit=500&order=asc",
+            head + 1
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .filter_map(|e| e["record"]["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An admin revocation whose unit cannot commit is made again with its record pending (plan
+/// PR 7b-2c), and waits for that record to be chained up to the append timeout (ADR-0037
+/// section 5, plan PR 11). Chained in time, the answer names it with `audit_pending` false.
+/// Still pending then (the chain refuses it), the revocation stands, the answer names the
+/// record it will have with `"audit_pending": true`, and the record is chained once the log
+/// takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained() {
+    let Some(db) =
+        Db::new("an_admin_revocation_answers_audit_pending_until_its_record_is_chained").await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let revoke = || async {
+        a.send(
+            "POST",
+            "/admin/leases/revoke",
+            ADMIN,
+            &[],
+            &json!({"user": "alice", "reason": "test"}),
+        )
+        .await
+    };
+
+    // The unit's record is refused once; the pending record's drain passes.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    db.admin
+        .execute_batch(
+            "CREATE SEQUENCE test_once; \
+             CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF nextval('test_once') = 1 THEN RAISE EXCEPTION 'test: refused once'; \
+             END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
+        )
+        .unwrap();
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(false), "{v}");
+    let id = v["audit_id"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
+    unrefuse(&db, "audit");
+
+    // Refused for as long as the trigger is there: pending past the wait.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    refuse(&db, "audit", "NEW.tool = 'admin.lease.revoke'");
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(true), "{v}");
+    let id = v["audit_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_owned();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM audit_pending"),
+        1,
+        "the record is durable"
+    );
+    unrefuse(&db, "audit");
+    let chained = eventually_async(|| {
+        let id = id.clone();
+        let a = &a;
+        async move { record_ids_after(a, head).await.contains(&id) }
+    })
+    .await;
+    assert!(chained, "the pending record was never chained");
+}
+
+/// Poll the async `check` until it holds, at most 30 s.
+async fn eventually_async<F, Fut>(mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
