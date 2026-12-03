@@ -664,7 +664,10 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("UPDATE audit_export_cursors SET delivered_seq = 999999"),
         "bad_value",
     );
-    assert!(why.contains("audit_export_cursors") && why.contains("siem"), "{why}");
+    assert!(
+        why.contains("audit_export_cursors") && why.contains("siem"),
+        "{why}"
+    );
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
@@ -1043,6 +1046,21 @@ fn the_version_gates() {
     }
     let same = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap();
     assert_eq!((same.before, same.after), (READER_VERSION, READER_VERSION));
+    // Not on a schema whose import did not finish.
+    target
+        .batch(&format!(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('{IMPORT_MARKER_KEY}', '{{\"state\":\"pending\"}}')"
+        ))
+        .unwrap();
+    let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
+    assert!(err.to_string().contains("did not finish"), "{err}");
+    target
+        .batch(&format!(
+            "UPDATE audit_meta SET value = '{{\"state\":\"done\"}}' \
+             WHERE key = '{IMPORT_MARKER_KEY}'"
+        ))
+        .unwrap();
 
     // A later schema step this build cannot run on.
     target
