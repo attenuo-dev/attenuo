@@ -319,13 +319,13 @@ impl PostgresAudit {
                     .query_opt("SELECT entry_hash FROM audit WHERE seq = $1", &[&s])?
                     .map(|r| get(&r, 0))
                     .transpose()?;
-                view.checkpoint_at_reference = tx
-                    .query_opt(
-                        "SELECT head_hash, signature FROM checkpoints WHERE seq = $1",
-                        &[&s],
-                    )?
-                    .map(|r| Ok::<_, AuditError>((get(&r, 0)?, get(&r, 1)?)))
-                    .transpose()?;
+                // Through `trust.rs`, as every read of the table: a row that does not verify
+                // is not the sink's (which verified), so it stands as a row that differs.
+                view.checkpoint_at_reference = match super::trust::checkpoint_at(tx, trust, seq)? {
+                    super::trust::Stored::Empty => None,
+                    super::trust::Stored::Signed(cp) => Some((cp.head_hash, cp.signature)),
+                    super::trust::Stored::Unsigned => Some((String::new(), String::new())),
+                };
             }
             view.anchor = super::trust::signed_anchor(tx, trust)?
                 .map(|a| (a.anchor.through_seq, a.anchor.through_hash));

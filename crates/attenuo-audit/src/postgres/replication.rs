@@ -20,7 +20,7 @@
 //!
 //! **The cheap rollback check** ([`judge_head`]): each node keeps the last audit head it saw
 //! and checks, at every tick, that the head did not move back and that the row at that seq
-//! still has that hash. A head that moved back is a database that lost commits (a failover
+//! still has that hash (or was pruned with every row below it). A head that moved back is a database that lost commits (a failover
 //! to a standby that was behind, a restore): the node does not lead again until it restarts.
 //!
 //! **The full check** ([`judge_reference`]) compares the database with the reference kept
@@ -198,18 +198,18 @@ pub type Head = (i64, String);
 
 /// The cheap rollback check (ADR-0037 section 7, rule 4): the head seen now, `head`, against
 /// the last one this node saw, `last`. `row_at_last` is the `entry_hash` of the row at
-/// `last`'s seq now (`None` when there is no such row) and `pruned_through` the highest
-/// `through_seq` of any prune anchor. `Err` names the rollback.
+/// `last`'s seq now (`None` when there is no such row) and `first_retained` the lowest seq
+/// still in `audit` (a prune deletes a prefix). `Err` names the rollback.
 ///
 /// # Errors
 ///
-/// The head moved back, or the row at the last seq seen has another hash, or is gone without
-/// an anchor over it.
+/// The head moved back, or the row at the last seq seen has another hash, or is gone while
+/// rows below it are not.
 pub fn judge_head(
     last: Option<&Head>,
     head: &Head,
     row_at_last: Option<&str>,
-    pruned_through: Option<i64>,
+    first_retained: Option<i64>,
 ) -> Result<(), String> {
     let Some((seq, hash)) = last else {
         return Ok(());
@@ -234,10 +234,10 @@ pub fn judge_head(
         )),
         Some(_) => Ok(()),
         None if *seq == 0 => Ok(()),
-        None if pruned_through.is_some_and(|t| t >= *seq) => Ok(()),
+        None if first_retained.is_some_and(|f| f > *seq) => Ok(()),
         None => Err(format!(
-            "the audit row at seq {seq}, which this node saw as the head, is gone and no prune \
-             anchor covers it"
+            "the audit row at seq {seq}, which this node saw as the head, is gone while rows \
+             below it are not pruned"
         )),
     }
 }
@@ -484,8 +484,8 @@ mod tests {
         assert!(judge_head(Some(&last), &(10, "b".into()), Some("b"), None).is_err());
         assert!(judge_head(Some(&last), &(12, "c".into()), Some("b"), None).is_err());
         assert!(judge_head(Some(&last), &(12, "c".into()), None, None).is_err());
-        assert!(judge_head(Some(&last), &(12, "c".into()), None, Some(9)).is_err());
-        assert!(judge_head(Some(&last), &(12, "c".into()), None, Some(10)).is_ok());
+        assert!(judge_head(Some(&last), &(12, "c".into()), None, Some(10)).is_err());
+        assert!(judge_head(Some(&last), &(12, "c".into()), None, Some(11)).is_ok());
         assert!(judge_head(Some(&(0, "g".into())), &(0, "g".into()), None, None).is_ok());
     }
 

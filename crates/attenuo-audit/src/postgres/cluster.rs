@@ -642,7 +642,7 @@ struct Probe {
     synchronous_standby_names: String,
     head: super::replication::Head,
     row_at_last: Option<String>,
-    pruned_through: Option<i64>,
+    first_retained: Option<i64>,
     standbys: Vec<super::StandbyState>,
 }
 
@@ -674,7 +674,7 @@ fn warnings_reach_the_client(level: &str) -> bool {
 
 /// The probe of a tick (plan PR 8), on `tx` before its own `SET LOCAL`s: the replication
 /// settings the session has, the audit head, the hash of the row at the seq of `last` (the
-/// head the last tick saw), the highest prune anchor, and, with `standbys`, the standbys
+/// head the last tick saw), the lowest seq still in `audit`, and, with `standbys`, the standbys
 /// `pg_stat_replication` shows (16 at most). `fake` stands in for the two settings (tests).
 fn read_probe(
     tx: &mut Tx<'_>,
@@ -687,7 +687,7 @@ fn read_probe(
         "SELECT current_setting('synchronous_commit'), \
          current_setting('synchronous_standby_names'), h.seq, h.entry_hash, \
          (SELECT a.entry_hash FROM audit a WHERE a.seq = $1), \
-         (SELECT max(n.through_seq) FROM audit_anchors n) \
+         (SELECT min(r.seq) FROM audit r) \
          FROM audit_head h WHERE h.id = 1",
         &[&at],
     )?;
@@ -718,7 +718,7 @@ fn read_probe(
         synchronous_standby_names,
         head: (get(&row, 2)?, get(&row, 3)?),
         row_at_last: get(&row, 4)?,
-        pruned_through: get(&row, 5)?,
+        first_retained: get(&row, 5)?,
         standbys,
     })
 }
@@ -978,7 +978,7 @@ impl LeaderLease {
                     last.as_ref(),
                     &p.head,
                     p.row_at_last.as_deref(),
-                    p.pruned_through,
+                    p.first_retained,
                 );
                 if let Err(why) = verdict {
                     refusal = Some(AuditError::RollbackDetected(why));
