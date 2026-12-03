@@ -54,6 +54,7 @@ mod outbox;
 mod pending;
 mod plain;
 pub(crate) mod pool;
+mod recorded;
 mod replay;
 mod retention;
 mod signer;

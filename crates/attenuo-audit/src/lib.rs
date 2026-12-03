@@ -79,7 +79,9 @@ pub use log::{
     AuditSink, VerifyReport, ENTRY_HASH_VERSION, GENESIS_HASH,
 };
 pub use memory::MemoryAudit;
-pub use pending::{PendingRecords, Recorded};
+pub use pending::{
+    ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, Recorded, RecordedChanges, TwoStep,
+};
 #[cfg(feature = "postgres")]
 pub use postgres::{
     CeilingWrite, ClockSkew, ClusterStore, Fence, FenceScope, InForceRecord, KeyCeiling,

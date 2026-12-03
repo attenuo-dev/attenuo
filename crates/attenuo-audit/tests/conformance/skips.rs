@@ -30,6 +30,10 @@ const NO_SECOND_HANDLE: &str = "the memory stores live in one value: there is no
 const NO_PENDING_RECORDS: &str = "pending records exist only on Postgres (ADR-0037 section \
                                   5): SQLite writes the effect, then appends its record";
 
+const NOT_ATOMIC: &str = "the lease store and the audit log write through separate connections \
+                          (SQLite) or separate locks (memory): a unit applies each write and \
+                          appends its records after it (TwoStep), so it is not all or nothing";
+
 const NO_LEASE_TREE: &str = "MemoryLeaseStore implements no LeaseTree (the console's tree \
                              reads are the server's, on its SQLite store)";
 const NO_NODE_MARKER: &str = "MemoryLeaseStore implements no NodeMarker (the DPoP restart \
@@ -259,6 +263,36 @@ pub const SKIPS: &[Skip] = &[
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
+    Skip {
+        backend: "memory",
+        case: "recorded_changes_all_or_nothing",
+        reason: NOT_ATOMIC,
+    },
+    Skip {
+        backend: "memory",
+        case: "recorded_changes_nothing_at_the_bound",
+        reason: NOT_ATOMIC,
+    },
+    Skip {
+        backend: "sqlite",
+        case: "recorded_changes_all_or_nothing",
+        reason: NOT_ATOMIC,
+    },
+    Skip {
+        backend: "sqlite",
+        case: "recorded_changes_nothing_at_the_bound",
+        reason: NOT_ATOMIC,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "recorded_changes_all_or_nothing",
+        reason: NOT_ATOMIC,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "recorded_changes_nothing_at_the_bound",
+        reason: NOT_ATOMIC,
+    },
 ];
 
 /// A case a backend runs in a narrower form.
@@ -310,15 +344,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 33),
-            ("sqlite", 1),
-            ("sqlite-memory", 10),
+            ("memory", 35),
+            ("sqlite", 3),
+            ("sqlite-memory", 12),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 44);
+    assert_eq!(SKIPS.len(), 50);
 }
 
 /// The list is exact for every backend, Postgres included in every build (by its

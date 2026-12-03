@@ -208,6 +208,8 @@ pub(super) struct TestHooks {
     pub(super) after_bound_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Appends that found the prune gate held and waited for it.
     pub(super) gate_waits: std::sync::atomic::AtomicU64,
+    /// Run once in the next change unit's `chain`, after its writes, before its records.
+    pub(super) before_unit_chain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -816,6 +818,14 @@ impl PostgresAudit {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
+    /// Tests: run `f` once in the next change unit's `chain` (`RecordedChanges`), after the
+    /// unit's writes and before its records are chained: the moment a node can be deposed
+    /// between a change and its record.
+    #[doc(hidden)]
+    pub fn before_next_unit_chain(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.before_unit_chain, f);
+    }
+
     /// Tests: run `f` once, in the next pending record's transaction, after its row is
     /// inserted and before its commit.
     #[doc(hidden)]
@@ -1124,7 +1134,7 @@ impl Inner {
     }
 
     /// The automatic checkpoint interval, when checkpoints are kept.
-    fn every(&self) -> Option<u64> {
+    pub(super) fn every(&self) -> Option<u64> {
         self.checkpointing.as_ref().map(|c| c.every)
     }
 
@@ -1277,7 +1287,7 @@ impl Inner {
     /// Send `COMMIT`; on failure, whether the server ended the transaction itself with an
     /// error (`true`: it rolled back) and the error.
     #[cfg(any(test, feature = "testing"))]
-    fn send_commit(
+    pub(super) fn send_commit(
         &self,
         tx: &mut Tx<'_>,
         fault: Option<(CommitFault, bool)>,
@@ -1307,7 +1317,7 @@ impl Inner {
     }
 
     #[cfg(not(any(test, feature = "testing")))]
-    fn send_commit(
+    pub(super) fn send_commit(
         &self,
         tx: &mut Tx<'_>,
         _fault: Option<((), bool)>,
@@ -1344,7 +1354,10 @@ impl Inner {
     /// `(seq, entry_hash)` of the row that holds the record id of the first of `entries`
     /// (the caller passes one entry) at its seq, or else the first such row, read on another
     /// connection.
-    fn lookup(&self, entries: &[AuditEntry]) -> Result<Option<(u64, String)>, AuditError> {
+    pub(super) fn lookup(
+        &self,
+        entries: &[AuditEntry],
+    ) -> Result<Option<(u64, String)>, AuditError> {
         let Some(first) = entries.first() else {
             return Ok(None);
         };
@@ -1363,7 +1376,7 @@ impl Inner {
 
     /// After a commit: the head and the newest boundary handed to the signer, which is woken
     /// when a checkpoint is owed; the waits of `wait_recorded` woken.
-    fn after_commit(&self, drained: &[AuditEntry], appended: &chain_engine::Appended) {
+    pub(super) fn after_commit(&self, drained: &[AuditEntry], appended: &chain_engine::Appended) {
         let head = appended
             .entries
             .last()

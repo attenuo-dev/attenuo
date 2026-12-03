@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditSink, AuditStore, LeaseStore, LeaseTree, MemoryAudit, MemoryLeaseStore, NodeMarker,
-    NoticeOutbox, PendingRecords, ReplayStore, SqliteAudit, SqliteLeaseStore,
+    AuditLog, AuditSink, AuditStore, LeaseStore, LeaseTree, MemoryAudit, MemoryLeaseStore,
+    NodeMarker, NoticeOutbox, PendingRecords, RecordedChanges, ReplayStore, SqliteAudit,
+    SqliteLeaseStore, TwoStep,
 };
 use attenuo_token::DetachedSigner;
 
@@ -41,12 +42,16 @@ pub enum Cap {
     NodeMarker,
     /// The lease tree reads ([`LeaseTree`]) of the admin console.
     LeaseTree,
+    /// Recorded changes that are atomic ([`RecordedChanges::atomic`]): a change and its
+    /// records commit together, or neither does. Postgres only; the others apply each write
+    /// and append the records after it.
+    AtomicRecords,
 }
 
 impl Cap {
     /// Every capability, so that a check over all of them cannot miss a new one (the match
     /// below fails to compile when one is added and not listed).
-    pub const ALL: [Cap; 7] = [
+    pub const ALL: [Cap; 8] = [
         Cap::SecondHandle,
         Cap::Outbox,
         Cap::SignedLog,
@@ -54,6 +59,7 @@ impl Cap {
         Cap::PendingRecords,
         Cap::NodeMarker,
         Cap::LeaseTree,
+        Cap::AtomicRecords,
     ];
 
     #[allow(dead_code)]
@@ -65,7 +71,8 @@ impl Cap {
             | Cap::RawEdit
             | Cap::PendingRecords
             | Cap::NodeMarker
-            | Cap::LeaseTree => {}
+            | Cap::LeaseTree
+            | Cap::AtomicRecords => {}
         }
     }
 }
@@ -96,6 +103,9 @@ pub struct Db {
     pub pending: Option<Arc<dyn PendingRecords>>,
     /// `Some` exactly when the factory has [`Cap::LeaseTree`].
     pub tree: Option<Arc<dyn LeaseTree>>,
+    /// Changes written with their records: atomic exactly when the factory has
+    /// [`Cap::AtomicRecords`].
+    pub recorded: Arc<dyn RecordedChanges>,
     /// The database file, kept alive as long as a handle on it is, and the options it was
     /// opened with, for [`Factory::open_second`].
     file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
@@ -115,6 +125,7 @@ impl Db {
             marker: self.marker.clone(),
             pending: self.pending.clone(),
             tree: self.tree.clone(),
+            recorded: self.recorded.clone(),
             file: self.file.clone(),
             #[cfg(feature = "postgres")]
             pg: self.pg.clone(),
@@ -217,14 +228,17 @@ impl Factory for Memory {
             opts.checkpoints.is_none(),
             "the memory log signs no checkpoints (no Cap::SignedLog)"
         );
+        let leases = Arc::new(MemoryLeaseStore::new());
+        let log = Arc::new(MemoryAudit::new());
         Db {
-            leases: Arc::new(MemoryLeaseStore::new()),
+            leases: leases.clone(),
             outbox: None,
-            log: Arc::new(MemoryAudit::new()),
+            log: log.clone(),
             audit: None,
             marker: None,
             pending: None,
             tree: None,
+            recorded: Arc::new(TwoStep::locked(leases, log)),
             file: None,
             #[cfg(feature = "postgres")]
             pg: None,
@@ -256,6 +270,7 @@ fn sqlite_db(
     }
     let log = Arc::new(log);
     let leases = Arc::new(leases);
+    let as_log: Arc<dyn AuditLog> = log.clone();
     Db {
         leases: leases.clone(),
         outbox: Some(leases.clone()),
@@ -263,7 +278,8 @@ fn sqlite_db(
         audit: Some(log),
         marker: Some(leases.clone()),
         pending: None,
-        tree: Some(leases),
+        tree: Some(leases.clone()),
+        recorded: Arc::new(TwoStep::new(leases, as_log)),
         file,
         #[cfg(feature = "postgres")]
         pg: None,
@@ -405,6 +421,7 @@ pub const POSTGRES_CAPS: &[Cap] = &[
     Cap::PendingRecords,
     Cap::NodeMarker,
     Cap::LeaseTree,
+    Cap::AtomicRecords,
 ];
 
 #[cfg(feature = "postgres")]
@@ -494,8 +511,9 @@ mod pg {
                 log: log.clone(),
                 audit: Some(log.clone()),
                 marker: Some(leases.clone()),
-                pending: Some(log),
+                pending: Some(log.clone()),
                 tree: Some(leases),
+                recorded: log,
                 file: None,
                 pg: Some(schema),
             }

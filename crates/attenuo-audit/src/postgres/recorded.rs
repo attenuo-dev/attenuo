@@ -1,0 +1,629 @@
+//! Recorded changes on Postgres ([`RecordedChanges`], ADR-0037 section 5): the writes of a
+//! change and its records in one transaction.
+//!
+//! **The transaction.** A unit begins at its first write, or at its records when it has no
+//! write: `BEGIN` (`READ COMMITTED`) and the fence, as every write of the store
+//! ([`PostgresLeaseStore::write_with`]), on one pooled connection the unit keeps to its end.
+//! Each write runs the lease store's own code (`Writer`), in a savepoint, so a write that
+//! fails or answers a refusal it rolls back (a charge over its limit) changes nothing and the
+//! unit goes on, as with writes of their own; a deadlock or a serialization failure runs that
+//! write again, at most [`MAX_RETRIES`](super::MAX_RETRIES) times. The first write needs no
+//! savepoint: undoing it is rolling the whole transaction back, and the next write begins
+//! again.
+//!
+//! **The records** are chained as an append chains them ([`Inner::commit`](super::log)),
+//! in the unit's transaction: the head locked `FOR UPDATE` after the writes (every unit locks
+//! the rows it writes first and the head last; a write after the records, a run label, locks
+//! its run before them, [`ChangeUnit::hold_run`]), the pending records drained first, the
+//! records past the head, the prune gate held from the head to the commit. A unit's records
+//! go in whole or not at all: at the bound of unsigned entries the records are rolled back to
+//! a savepoint taken before the head was locked, the signer is asked for a pass and waited
+//! for (within [`SIGNING_BUDGET`](crate::SIGNING_BUDGET), the unit's locks held, the head
+//! not), and the records are tried again; when the signer gives nothing the unit fails and
+//! nothing of it is applied.
+//!
+//! **The commit** is the append's: the admission of the node's work checked first, `COMMIT`,
+//! and on a failed commit whose outcome is open the last record looked up on another
+//! connection ([`chain_engine::settle_commit`]): found, the change and its records are in
+//! the store together (`OutcomeUnknown { found: true }`); proved absent, neither is; else the
+//! outcome is unknown. Then the head goes to the signer. A unit with no records (a takeover
+//! holds an admin record back for its promotion record) commits its writes alone.
+
+use std::cell::RefCell;
+use std::sync::RwLockReadGuard;
+use std::time::Instant;
+
+use attenuo_core::fingerprint::Fingerprint;
+use attenuo_core::{Charge, DecisionRecord, LeaseId, WindowCharge};
+use time::OffsetDateTime;
+
+use super::log::{PgChainTx, PostgresAudit};
+use super::pool::{Deadline, Pooled};
+use super::{retryable, Connector, End, PostgresLeaseStore, Tx, Writer, MAX_RETRIES};
+use crate::approval::{Approval, ApprovalTake, Approver, Holder};
+use crate::budget::{ChargeOutcome, HopLimit};
+use crate::chain_engine::{self, ChainTx};
+use crate::error::AuditError;
+use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
+use crate::log::AuditEntry;
+use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, RecordedChanges};
+
+impl RecordedChanges for PostgresAudit {
+    fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
+        self.ensure_threads();
+        Box::new(PgUnit {
+            audit: self,
+            st: RefCell::new(UnitState::default()),
+        })
+    }
+
+    fn atomic(&self) -> bool {
+        true
+    }
+
+    fn as_pending(&self) -> Option<&dyn PendingRecords> {
+        Some(self)
+    }
+}
+
+/// What a unit holds (see the module docs).
+#[derive(Default)]
+struct UnitState<'a> {
+    /// The connection of the open transaction; `None` before the first write and after a
+    /// first write that was rolled back.
+    conn: Option<Pooled<'a, Connector>>,
+    deadline: Option<Deadline>,
+    /// The epoch the fence checked.
+    epoch: Option<i64>,
+    /// Writes and reads that ran in the transaction: past the first, a write takes a savepoint.
+    steps: u32,
+    /// The transaction cannot go on (a statement failed with no savepoint to go back to, a
+    /// lost connection, an error while chaining): the unit can only be given up.
+    broken: Option<String>,
+    /// The records chained, for the signer after the commit.
+    chained: Option<Chained>,
+    /// The prune gate, held from the head's lock to the commit.
+    gate: Option<RwLockReadGuard<'a, ()>>,
+    /// Committed or given up.
+    done: bool,
+}
+
+/// The records a unit chained.
+struct Chained {
+    drained: Vec<AuditEntry>,
+    appended: chain_engine::Appended,
+}
+
+/// A unit of [`PostgresAudit`] (see the module docs).
+struct PgUnit<'a> {
+    audit: &'a PostgresAudit,
+    st: RefCell<UnitState<'a>>,
+}
+
+/// The savepoint of a write past the first.
+const STEP: &str = "attenuo_step";
+/// The savepoint taken before the records' head lock.
+const CHAIN: &str = "attenuo_chain";
+
+impl<'a> PgUnit<'a> {
+    fn store(&self) -> &'a PostgresLeaseStore {
+        &self.audit.inner.store
+    }
+
+    /// Begin the transaction when it is not open: `BEGIN` and the fence.
+    fn ensure_begun(&self, st: &mut UnitState<'a>) -> Result<(), AuditError> {
+        if let Some(why) = &st.broken {
+            return Err(unusable(why));
+        }
+        if st.conn.is_some() {
+            return Ok(());
+        }
+        let store = self.store();
+        let mut conn = store.pool.get()?;
+        let deadline = Deadline::after(store.io_timeout());
+        let mut tx = store.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+        if let Err(e) = store.fence(&mut tx, true) {
+            let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
+            return Err(e);
+        }
+        let epoch = tx.epoch;
+        // The transaction stays open on the connection the unit keeps.
+        tx.open = false;
+        drop(tx);
+        st.conn = Some(conn);
+        st.deadline = Some(deadline);
+        st.epoch = epoch;
+        st.steps = 0;
+        Ok(())
+    }
+
+    /// Run `f` on the open transaction. A statement that ended the transaction (a lost
+    /// connection) leaves the unit broken.
+    fn on_tx<R>(
+        &self,
+        st: &mut UnitState<'a>,
+        f: impl FnOnce(&mut Tx<'_>) -> R,
+    ) -> Result<R, AuditError> {
+        let schema = self.store().schema.as_str();
+        let (Some(conn), Some(deadline)) = (st.conn.as_mut(), st.deadline) else {
+            return Err(unusable("the transaction is not open"));
+        };
+        let mut tx = Tx {
+            conn,
+            deadline,
+            schema,
+            open: true,
+            epoch: st.epoch,
+        };
+        let out = f(&mut tx);
+        let still_open = tx.open;
+        // Detach the view: the transaction is the unit's, not this call's.
+        tx.open = false;
+        drop(tx);
+        if !still_open {
+            st.broken = Some("its transaction ended".into());
+        }
+        Ok(out)
+    }
+
+    /// Statements without parameters on the open transaction; a failure breaks the unit.
+    fn batch(&self, st: &mut UnitState<'a>, sql: &str) -> Result<(), AuditError> {
+        match self.on_tx(st, |tx| tx.batch(sql))? {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                st.broken = Some(format!("`{sql}` failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Roll the whole transaction back and give its connection back (or drop a broken one).
+    fn roll_back(&self, st: &mut UnitState<'a>) {
+        st.gate = None;
+        if let Some(mut conn) = st.conn.take() {
+            if st.broken.is_some() {
+                conn.poison();
+            } else {
+                let deadline = st
+                    .deadline
+                    .unwrap_or_else(|| Deadline::after(self.store().io_timeout()));
+                let mut tx = Tx {
+                    conn: &mut conn,
+                    deadline,
+                    schema: self.store().schema.as_str(),
+                    open: true,
+                    epoch: st.epoch,
+                };
+                // A failed rollback poisons the connection; nothing was committed either way.
+                let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
+            }
+        }
+        st.steps = 0;
+    }
+
+    /// Undo a write that failed or answered a refusal: back to its savepoint, or, for the
+    /// first write, the whole transaction (the next write begins again).
+    fn undo_step(&self, st: &mut UnitState<'a>, first: bool) -> Result<(), AuditError> {
+        if first {
+            self.roll_back(st);
+            st.broken = None;
+            Ok(())
+        } else {
+            self.batch(st, &format!("ROLLBACK TO SAVEPOINT {STEP}"))
+        }
+    }
+
+    /// One write (see the module docs).
+    fn step<R>(
+        &self,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut guard = self.st.borrow_mut();
+            let st = &mut *guard;
+            self.ensure_begun(st)?;
+            let first = st.steps == 0 && st.chained.is_none();
+            if !first {
+                self.batch(st, &format!("SAVEPOINT {STEP}"))?;
+            }
+            let out = self.on_tx(st, &mut f)?;
+            if st.broken.is_some() {
+                let e = match out {
+                    Err(e) => e,
+                    Ok(_) => unusable("its transaction ended"),
+                };
+                return Err(e);
+            }
+            match out {
+                Ok(End::Commit(r)) => {
+                    st.steps += 1;
+                    return Ok(r);
+                }
+                Ok(End::Rollback(r)) => {
+                    self.undo_step(st, first)?;
+                    return Ok(r);
+                }
+                Err(e) => {
+                    self.undo_step(st, first)?;
+                    if retryable(&e) && attempt <= MAX_RETRIES {
+                        drop(guard);
+                        std::thread::sleep(super::jitter(attempt));
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Chain `records` in the open transaction (see the module docs).
+    fn chain_records(
+        &self,
+        st: &mut UnitState<'a>,
+        mut records: Vec<DecisionRecord>,
+        opts: ChainOptions,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        let inner: &'a super::log::Inner = &self.audit.inner;
+        let every = inner.every();
+        let deadline = Instant::now() + crate::SIGNING_BUDGET;
+        loop {
+            st.gate = Some(
+                inner
+                    .gate
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            self.batch(
+                st,
+                &format!("SET LOCAL synchronous_commit = on; SAVEPOINT {CHAIN}"),
+            )?;
+            let batch = std::mem::take(&mut records);
+            let out = self.on_tx(st, |tx| {
+                let mut ctx = PgChainTx::new(tx, true, &inner.trust);
+                let head = ctx.head_link()?;
+                inner.signer.check_head(&head)?;
+                let drained = super::pending::drain_in(&mut ctx, every)?;
+                let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
+                    .map_err(|(e, _)| e)?;
+                if !appended.rest.is_empty() {
+                    return Ok(Err(appended));
+                }
+                ctx.flush()?;
+                super::pending::delete_drained(ctx.tx, &drained.ids)?;
+                Ok(Ok((drained, appended)))
+            })?;
+            match out {
+                Ok(Ok((drained, appended))) => {
+                    let entries = appended.entries.clone();
+                    st.chained = Some(Chained {
+                        drained: drained.entries,
+                        appended,
+                    });
+                    return Ok(entries);
+                }
+                Ok(Err(at_bound)) => {
+                    // At the bound: nothing of the records stays; wait for the signer, then
+                    // again.
+                    records = at_bound
+                        .entries
+                        .into_iter()
+                        .map(|e| e.record)
+                        .chain(at_bound.rest)
+                        .collect();
+                    self.batch(st, &format!("ROLLBACK TO SAVEPOINT {CHAIN}"))?;
+                    st.gate = None;
+                    self.audit.request_pass(deadline, None)?;
+                }
+                Err(e) => {
+                    st.broken = Some(format!("its records could not be chained: {e}"));
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// The error of a unit that cannot go on.
+fn unusable(why: &str) -> AuditError {
+    AuditError::Storage(format!(
+        "the change and its records cannot go on: {why}; nothing of it is applied"
+    ))
+}
+
+impl Writer for PgUnit<'_> {
+    fn run_with<R>(
+        &self,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.step(f)
+    }
+
+    fn read_first<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        // A read changes nothing: it needs no savepoint of its own beyond the write's, and is
+        // not run again (a read is not a deadlock victim).
+        let mut f = Some(f);
+        self.step(|tx| match f.take() {
+            Some(f) => f(tx).map(End::Commit),
+            None => Err(AuditError::Storage("a read ran twice".into())),
+        })
+    }
+}
+
+impl ChangeUnit for PgUnit<'_> {
+    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+        super::leases::register_issued_on(self, issued)
+    }
+
+    fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
+        super::budgets::hop_limits_on(self, lease, limits)
+    }
+
+    fn renew(
+        &self,
+        lease: &LeaseId,
+        new_expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        super::leases::renew_on(self, lease, new_expires_at, now)
+    }
+
+    fn revoke(
+        &self,
+        lease: &LeaseId,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, AuditError> {
+        super::leases::revoke_on(self, lease, reason, now)
+    }
+
+    fn revoke_selected(
+        &self,
+        selector: &LeaseSelector,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<SelectorRevocation, AuditError> {
+        super::leases::revoke_selected_on(self, selector, reason, now)
+    }
+
+    fn hold_run(&self, chain_id: &LeaseId) -> Result<(), AuditError> {
+        self.step(|tx| {
+            match tx.query_opt(
+                "SELECT 1 FROM leases WHERE id = $1 FOR UPDATE",
+                &[&chain_id.0],
+            )? {
+                Some(_) => Ok(End::Commit(())),
+                None => Err(AuditError::UnknownLease(chain_id.0.clone())),
+            }
+        })
+    }
+
+    fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
+        super::leases::add_label_on(self, chain_id, label)
+    }
+
+    fn add_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<(), AuditError> {
+        self.store().add_spans_on(self, chain_id, seq, spans)
+    }
+
+    fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
+        super::approvals::create_on(self, approval)
+    }
+
+    fn decide_approval(
+        &self,
+        id: &str,
+        grant: bool,
+        approver: &Approver,
+        now: OffsetDateTime,
+    ) -> Result<Approval, AuditError> {
+        super::approvals::decide_on(self, id, grant, approver, now)
+    }
+
+    fn take_approval(
+        &self,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        super::approvals::take_on(self, chain_id, lease, call_hash, holder, decision_id, now)
+    }
+
+    fn take_approval_by_id(
+        &self,
+        id: &str,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        super::approvals::take_by_id_on(
+            self,
+            id,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
+    }
+
+    fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
+        super::approvals::restore_on(self, id, decision_id)
+    }
+
+    fn charge_windowed(
+        &self,
+        decision_id: &str,
+        charges: &[Charge],
+        windows: &[WindowCharge],
+        at: OffsetDateTime,
+        _defer: bool,
+    ) -> Result<(ChargeOutcome, bool), AuditError> {
+        // Never deferred: the records commit with the charge, synced.
+        self.store()
+            .charge_on(self, decision_id, charges, windows, at)
+            .map(|o| (o, false))
+    }
+
+    fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
+        super::budgets::refund_on(self, decision_id, at)
+    }
+
+    fn chain(
+        &self,
+        records: Vec<DecisionRecord>,
+        opts: ChainOptions,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        super::log::take_hook(&self.audit.inner.hooks.before_unit_chain);
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        if st.chained.is_some() {
+            return Err(AuditError::Storage(
+                "a change unit chains its records once".into(),
+            ));
+        }
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_begun(st)?;
+        self.chain_records(st, records, opts)
+    }
+
+    fn commit(self: Box<Self>) -> Result<(), ChangeFailed> {
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        st.done = true;
+        if let Some(why) = st.broken.clone() {
+            self.roll_back(st);
+            return Err(ChangeFailed {
+                error: unusable(&why),
+                applied: false,
+            });
+        }
+        if st.conn.is_none() {
+            // Nothing was written.
+            return Ok(());
+        }
+        let store = self.store();
+        // Work whose admission was withdrawn meanwhile (another term, another takeover
+        // attempt) commits nothing (as `PostgresLeaseStore::write_with`).
+        if !store.leader_fence().admitted_here() {
+            self.roll_back(st);
+            return Err(ChangeFailed {
+                error: AuditError::LeaderFenced {
+                    epoch: store.leader_fence().held_epoch(),
+                },
+                applied: false,
+            });
+        }
+        let inner = &self.audit.inner;
+        #[cfg(any(test, feature = "testing"))]
+        let fault = inner
+            .hooks
+            .commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        #[cfg(not(any(test, feature = "testing")))]
+        let fault: Option<((), bool)> = None;
+        // The transaction ends either way: `COMMIT` sent, or the connection dropped.
+        let sent = self.on_tx(st, |tx| inner.send_commit(tx, fault));
+        st.gate = None;
+        let conn = st.conn.take();
+        let chained = st.chained.take();
+        let error = match sent {
+            Ok(Ok(())) => {
+                drop(conn);
+                if let Some(c) = &chained {
+                    inner.after_commit(&c.drained, &c.appended);
+                }
+                return Ok(());
+            }
+            Ok(Err(e)) => e,
+            Err(e) => (false, e),
+        };
+        drop(conn);
+        let (server_rolled_back, error) = error;
+        let Some(c) = chained else {
+            // Writes alone: nothing to look up.
+            return Err(if server_rolled_back {
+                ChangeFailed {
+                    error,
+                    applied: false,
+                }
+            } else {
+                ChangeFailed {
+                    error: AuditError::OutcomeUnknown { found: false },
+                    applied: true,
+                }
+            });
+        };
+        // The last record is looked up: its hash commits to every entry before it, and the
+        // writes committed with it or not at all.
+        let last: Vec<AuditEntry> = c
+            .appended
+            .entries
+            .last()
+            .or(c.drained.last())
+            .cloned()
+            .into_iter()
+            .collect();
+        #[cfg(any(test, feature = "testing"))]
+        super::log::take_hook(&inner.hooks.before_lookup);
+        #[cfg(any(test, feature = "testing"))]
+        let found = match fault {
+            Some((_, false)) => Err(AuditError::Storage("the lookup failed (test hook)".into())),
+            _ => inner.lookup(&last),
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let found = inner.lookup(&last);
+        let outcome = chain_engine::settle_commit(&last, server_rolled_back, found);
+        if matches!(outcome, chain_engine::Outcome::Committed { ours: true }) {
+            inner.after_commit(&c.drained, &c.appended);
+        }
+        let applied = !matches!(outcome, chain_engine::Outcome::Absent);
+        Err(ChangeFailed {
+            error: chain_engine::uncertain_error(outcome, &error),
+            applied,
+        })
+    }
+
+    fn abandon(self: Box<Self>, error: AuditError) -> ChangeFailed {
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        st.done = true;
+        self.roll_back(st);
+        ChangeFailed {
+            error,
+            applied: false,
+        }
+    }
+}
+
+impl Drop for PgUnit<'_> {
+    fn drop(&mut self) {
+        let st = self.st.get_mut();
+        if !st.done {
+            // Neither committed nor given up (an early return, a panic): nothing is applied.
+            let mut st = std::mem::take(st);
+            self.roll_back(&mut st);
+        }
+    }
+}
