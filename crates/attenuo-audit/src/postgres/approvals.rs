@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::leases::{get_row, lock_roots};
-use super::{fmt_time, get, limit, parse_time, PostgresLeaseStore, Tx};
+use super::{fmt_time, get, limit, parse_time, PostgresLeaseStore, Tx, Writer};
 use crate::approval::{
     rules, Approval, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
 };
@@ -176,65 +176,7 @@ impl ApprovalStore for PostgresLeaseStore {
     }
 
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
-        let now = approval.created_at;
-        self.write(|tx| {
-            lock_roots(tx, &[&approval.lease])?;
-            let lease_expiry =
-                rules::live_lease(&approval.lease, get_row(tx, &approval.lease)?.as_ref(), now)?;
-            if let Some(existing) = approvals_for_call(
-                tx,
-                &approval.chain_id,
-                &approval.call_hash,
-                ApprovalState::Pending,
-                false,
-            )?
-            .into_iter()
-            .find(|a| rules::reusable(a, approval, now))
-            {
-                return Ok((existing, false));
-            }
-            let pending = pending_of_run(tx, &approval.chain_id, now)?;
-            rules::below_pending_cap(&approval.chain_id, pending)?;
-            let mut stored = approval.clone();
-            stored.state = ApprovalState::Pending;
-            stored.approver = None;
-            stored.decided_at = None;
-            stored.consumed_by = None;
-            stored.expires_at = stored.expires_at.min(lease_expiry);
-            let arguments = serde_json::to_string(&stored.arguments)?;
-            let labels = serde_json::to_string(&stored.labels)?;
-            let chain = serde_json::to_string(&stored.chain)?;
-            let created = fmt_time(stored.created_at)?;
-            let expires = fmt_time(stored.expires_at)?;
-            let untrusted = (!stored.untrusted_args.is_empty())
-                .then(|| serde_json::to_string(&stored.untrusted_args))
-                .transpose()?;
-            tx.execute(
-                "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
-                 labels, decision_id, chain, created_at, expires_at, state, jkt, \
-                 untrusted_args, x5t_s256) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
-                &[
-                    &stored.id,
-                    &stored.chain_id.0,
-                    &stored.lease.0,
-                    &stored.call_hash,
-                    &stored.server,
-                    &stored.tool,
-                    &arguments,
-                    &labels,
-                    &stored.decision_id,
-                    &chain,
-                    &created,
-                    &expires,
-                    &stored.state.as_str(),
-                    &stored.jkt,
-                    &untrusted,
-                    &stored.x5t_s256,
-                ],
-            )?;
-            Ok((stored, true))
-        })
+        create_on(self, approval)
     }
 
     fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
@@ -290,7 +232,7 @@ impl ApprovalStore for PostgresLeaseStore {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        self.write(|tx| decide_in(tx, id, grant, approver, now))
+        decide_on(self, id, grant, approver, now)
     }
 
     fn take_approval(
@@ -302,36 +244,7 @@ impl ApprovalStore for PostgresLeaseStore {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        // Read first, in a fenced snapshot rather than a write transaction: almost every call
-        // has no granted approval. A row found here is taken, or not, by the write transaction
-        // below, which reads the lease and the rows again under their locks.
-        let any = self.fenced_snapshot(|tx| {
-            Ok(
-                approvals_for_call(tx, chain_id, call_hash, ApprovalState::Granted, false)?
-                    .iter()
-                    .any(|a| rules::usable(a, chain_id, lease, call_hash, now)),
-            )
-        })?;
-        if !any {
-            return Ok(ApprovalTake::Nothing);
-        }
-        self.write(|tx| {
-            lock_roots(tx, &[lease])?;
-            if rules::live_lease(lease, get_row(tx, lease)?.as_ref(), now).is_err() {
-                return Ok(ApprovalTake::Nothing);
-            }
-            let mut usable: Vec<Approval> =
-                approvals_for_call(tx, chain_id, call_hash, ApprovalState::Granted, true)?
-                    .into_iter()
-                    .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-                    .collect();
-            // A request without the binding an approval was asked for with consumes nothing.
-            let a = match rules::pick(usable.iter().enumerate(), holder) {
-                Ok(i) => usable.swap_remove(i),
-                Err(other) => return Ok(other),
-            };
-            consume(tx, a, decision_id)
-        })
+        take_on(self, chain_id, lease, call_hash, holder, decision_id, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,38 +258,186 @@ impl ApprovalStore for PostgresLeaseStore {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        self.write(|tx| {
-            lock_roots(tx, &[lease])?;
-            if rules::live_lease(lease, get_row(tx, lease)?.as_ref(), now).is_err() {
-                return Ok(ApprovalTake::Nothing);
-            }
-            let Some(a) = approval_in(tx, id, true)?
-                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-            else {
-                return Ok(ApprovalTake::Nothing);
-            };
-            if !holder.satisfies(&a) {
-                return Ok(ApprovalTake::OtherHolder(a.id));
-            }
-            consume(tx, a, decision_id)
-        })
+        take_by_id_on(
+            self,
+            id,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
-        self.write(|tx| {
-            tx.execute(
-                "UPDATE approvals SET state = 'granted', consumed_by = NULL \
-                 WHERE id = $1 AND state = 'consumed' AND consumed_by = $2",
-                &[&id, &decision_id],
-            )
-        })?;
-        Ok(())
+        restore_on(self, id, decision_id)
     }
 
     fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
         self.write(|tx| tx.execute("DELETE FROM approvals WHERE id = $1", &[&id]))?;
         Ok(())
     }
+}
+
+/// [`ApprovalStore::create_approval`] through `w`.
+pub(super) fn create_on(
+    w: &impl Writer,
+    approval: &Approval,
+) -> Result<(Approval, bool), AuditError> {
+    let now = approval.created_at;
+    w.run(|tx| {
+        lock_roots(tx, &[&approval.lease])?;
+        let lease_expiry =
+            rules::live_lease(&approval.lease, get_row(tx, &approval.lease)?.as_ref(), now)?;
+        if let Some(existing) = approvals_for_call(
+            tx,
+            &approval.chain_id,
+            &approval.call_hash,
+            ApprovalState::Pending,
+            false,
+        )?
+        .into_iter()
+        .find(|a| rules::reusable(a, approval, now))
+        {
+            return Ok((existing, false));
+        }
+        let pending = pending_of_run(tx, &approval.chain_id, now)?;
+        rules::below_pending_cap(&approval.chain_id, pending)?;
+        let mut stored = approval.clone();
+        stored.state = ApprovalState::Pending;
+        stored.approver = None;
+        stored.decided_at = None;
+        stored.consumed_by = None;
+        stored.expires_at = stored.expires_at.min(lease_expiry);
+        let arguments = serde_json::to_string(&stored.arguments)?;
+        let labels = serde_json::to_string(&stored.labels)?;
+        let chain = serde_json::to_string(&stored.chain)?;
+        let created = fmt_time(stored.created_at)?;
+        let expires = fmt_time(stored.expires_at)?;
+        let untrusted = (!stored.untrusted_args.is_empty())
+            .then(|| serde_json::to_string(&stored.untrusted_args))
+            .transpose()?;
+        tx.execute(
+            "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
+             labels, decision_id, chain, created_at, expires_at, state, jkt, \
+             untrusted_args, x5t_s256) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            &[
+                &stored.id,
+                &stored.chain_id.0,
+                &stored.lease.0,
+                &stored.call_hash,
+                &stored.server,
+                &stored.tool,
+                &arguments,
+                &labels,
+                &stored.decision_id,
+                &chain,
+                &created,
+                &expires,
+                &stored.state.as_str(),
+                &stored.jkt,
+                &untrusted,
+                &stored.x5t_s256,
+            ],
+        )?;
+        Ok((stored, true))
+    })
+}
+
+/// [`ApprovalStore::decide_approval`] through `w`.
+pub(super) fn decide_on(
+    w: &impl Writer,
+    id: &str,
+    grant: bool,
+    approver: &Approver,
+    now: OffsetDateTime,
+) -> Result<Approval, AuditError> {
+    w.run(|tx| decide_in(tx, id, grant, approver, now))
+}
+
+/// [`ApprovalStore::take_approval`] through `w`.
+pub(super) fn take_on(
+    w: &impl Writer,
+    chain_id: &LeaseId,
+    lease: &LeaseId,
+    call_hash: &str,
+    holder: Holder<'_>,
+    decision_id: &str,
+    now: OffsetDateTime,
+) -> Result<ApprovalTake, AuditError> {
+    // Read first, in a fenced snapshot rather than a write transaction: almost every call
+    // has no granted approval. A row found here is taken, or not, by the write transaction
+    // below, which reads the lease and the rows again under their locks.
+    let any = w.read_first(|tx| {
+        Ok(
+            approvals_for_call(tx, chain_id, call_hash, ApprovalState::Granted, false)?
+                .iter()
+                .any(|a| rules::usable(a, chain_id, lease, call_hash, now)),
+        )
+    })?;
+    if !any {
+        return Ok(ApprovalTake::Nothing);
+    }
+    w.run(|tx| {
+        lock_roots(tx, &[lease])?;
+        if rules::live_lease(lease, get_row(tx, lease)?.as_ref(), now).is_err() {
+            return Ok(ApprovalTake::Nothing);
+        }
+        let mut usable: Vec<Approval> =
+            approvals_for_call(tx, chain_id, call_hash, ApprovalState::Granted, true)?
+                .into_iter()
+                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+                .collect();
+        // A request without the binding an approval was asked for with consumes nothing.
+        let a = match rules::pick(usable.iter().enumerate(), holder) {
+            Ok(i) => usable.swap_remove(i),
+            Err(other) => return Ok(other),
+        };
+        consume(tx, a, decision_id)
+    })
+}
+
+/// [`ApprovalStore::take_approval_by_id`] through `w`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn take_by_id_on(
+    w: &impl Writer,
+    id: &str,
+    chain_id: &LeaseId,
+    lease: &LeaseId,
+    call_hash: &str,
+    holder: Holder<'_>,
+    decision_id: &str,
+    now: OffsetDateTime,
+) -> Result<ApprovalTake, AuditError> {
+    w.run(|tx| {
+        lock_roots(tx, &[lease])?;
+        if rules::live_lease(lease, get_row(tx, lease)?.as_ref(), now).is_err() {
+            return Ok(ApprovalTake::Nothing);
+        }
+        let Some(a) = approval_in(tx, id, true)?
+            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+        else {
+            return Ok(ApprovalTake::Nothing);
+        };
+        if !holder.satisfies(&a) {
+            return Ok(ApprovalTake::OtherHolder(a.id));
+        }
+        consume(tx, a, decision_id)
+    })
+}
+
+/// [`ApprovalStore::restore_approval`] through `w`.
+pub(super) fn restore_on(w: &impl Writer, id: &str, decision_id: &str) -> Result<(), AuditError> {
+    w.run(|tx| {
+        tx.execute(
+            "UPDATE approvals SET state = 'granted', consumed_by = NULL \
+             WHERE id = $1 AND state = 'consumed' AND consumed_by = $2",
+            &[&id, &decision_id],
+        )
+    })?;
+    Ok(())
 }
 
 /// [`ApprovalStore::decide_approval`] in the caller's write transaction (the store's, or a

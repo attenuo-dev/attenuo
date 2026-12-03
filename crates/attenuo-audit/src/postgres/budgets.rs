@@ -15,7 +15,7 @@ use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind, WindowCharge};
 use time::OffsetDateTime;
 
-use super::{big, fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx};
+use super::{big, fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Writer};
 use crate::budget::{
     kind_static, plan, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit,
     DISTINCT_VALUE_KIND, USAGE_KINDS,
@@ -305,6 +305,41 @@ fn refund_locks(decision_id: &str, rows: &[Logged], windows: &[LoggedWindow]) ->
     locks
 }
 
+/// [`RunLimits::refund`] through `w`.
+pub(super) fn refund_on(
+    w: &impl Writer,
+    decision_id: &str,
+    at: OffsetDateTime,
+) -> Result<u64, AuditError> {
+    let at = fmt_time(at)?;
+    for _ in 0..2 {
+        if let Some(n) = w.run_with(|tx| refund_in(tx, decision_id, &at))? {
+            return Ok(n);
+        }
+    }
+    Err(AuditError::Storage(format!(
+        "the charges of decision `{decision_id}` kept changing while it was refunded"
+    )))
+}
+
+/// [`RunLimits::record_hop_limits`] through `w`.
+pub(super) fn hop_limits_on(
+    w: &impl Writer,
+    lease: &LeaseId,
+    limits: &[HopLimit],
+) -> Result<(), AuditError> {
+    let json = serde_json::to_string(limits)
+        .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
+    w.run(|tx| {
+        tx.execute(
+            "INSERT INTO hop_limits (lease, limits) VALUES ($1, $2) \
+             ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits",
+            &[&lease.0, &json],
+        )
+    })?;
+    Ok(())
+}
+
 /// The refund, in the method's transaction: the counters the decision logged are locked
 /// (found by a first read, then read again under the locks), then as SQLite's refund. `None`
 /// (and a rollback) when the read under the locks names counters the first read did not (the
@@ -472,6 +507,18 @@ impl PostgresLeaseStore {
         windows: &[WindowCharge],
         at: OffsetDateTime,
     ) -> Result<ChargeOutcome, AuditError> {
+        self.charge_on(self, decision_id, charges, windows, at)
+    }
+
+    /// [`RunLimits::charge_windowed`] through `w`.
+    pub(super) fn charge_on(
+        &self,
+        w: &impl Writer,
+        decision_id: &str,
+        charges: &[Charge],
+        windows: &[WindowCharge],
+        at: OffsetDateTime,
+    ) -> Result<ChargeOutcome, AuditError> {
         if charges.is_empty() && windows.is_empty() {
             return Ok(ChargeOutcome::Charged {
                 used_after: Vec::new(),
@@ -486,7 +533,7 @@ impl PostgresLeaseStore {
             .map(|w| self.user_key.key(w))
             .collect::<Result<Vec<_>, _>>()?;
         let at = fmt_time(at)?;
-        self.write_with(|tx| charge_in(tx, &keys, decision_id, charges, &window_keys, windows, &at))
+        w.run_with(|tx| charge_in(tx, &keys, decision_id, charges, &window_keys, windows, &at))
     }
 }
 
@@ -522,15 +569,7 @@ impl RunLimits for PostgresLeaseStore {
     }
 
     fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
-        let at = fmt_time(at)?;
-        for _ in 0..2 {
-            if let Some(n) = self.write_with(|tx| refund_in(tx, decision_id, &at))? {
-                return Ok(n);
-            }
-        }
-        Err(AuditError::Storage(format!(
-            "the charges of decision `{decision_id}` kept changing while it was refunded"
-        )))
+        refund_on(self, decision_id, at)
     }
 
     fn window_used(&self, windows: &[WindowCharge]) -> Result<Vec<u64>, AuditError> {
@@ -554,16 +593,7 @@ impl RunLimits for PostgresLeaseStore {
     }
 
     fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
-        let json = serde_json::to_string(limits)
-            .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
-        self.write(|tx| {
-            tx.execute(
-                "INSERT INTO hop_limits (lease, limits) VALUES ($1, $2) \
-                 ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits",
-                &[&lease.0, &json],
-            )
-        })?;
-        Ok(())
+        hop_limits_on(self, lease, limits)
     }
 
     fn hop_limits(&self, lease: &LeaseId) -> Result<Option<Vec<HopLimit>>, AuditError> {
