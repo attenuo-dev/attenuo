@@ -17,6 +17,7 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [agentgateway](agentgateway.md) | Let agentgateway ask attenuo before it forwards each MCP request (its HTTP `extAuthz` mode), and know what attenuo does not see that way. Run once against agentgateway v1.7.0, on loopback |
 | [Production checklist](production-checklist.md) | Go through what a production deployment needs, with links to the four pages below |
 | [Backup and restore](backup-restore.md) | Back up a running server (`attenuo audit backup`, not in 0.2.1), restore it, check the restore, and know what restoring an older backup brings back (revoked leases, spent budgets) |
+| [Postgres durability](postgres-durability.md) | The experimental Postgres store: the replication mode, the Postgres settings, what each replication warning means, the rollback reference and checks, and what to do when a rollback is detected |
 | [Upgrading](upgrading.md) | Know what versions promise before 1.0, how the database is migrated, why there is no downgrade and no rolling upgrade, and what to check before and after |
 | [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), and why it runs one replica |
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |

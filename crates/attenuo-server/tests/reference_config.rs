@@ -100,6 +100,7 @@ outbound = ["url#host"]
 kind = "webhook"
 url = "https://sink.example/checkpoints"
 bearer_token = "t"
+reference_url = "https://sink.example/checkpoints/newest"
 path = "checkpoints.jsonl"
 endpoint = "https://s3.example"
 bucket = "b"
