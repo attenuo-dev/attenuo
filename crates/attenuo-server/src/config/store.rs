@@ -762,7 +762,8 @@ mod tests {
     #[test]
     fn postgres_checks_its_numbers() {
         let a = AuditSection::default();
-        let cases: Vec<(fn(&mut StoreSection), &str)> = vec![
+        type Case = (fn(&mut StoreSection), &'static str);
+        let cases: Vec<Case> = vec![
             (|s| s.pool_size = 0, "pool_size"),
             (|s| s.pool_size = MAX_POOL_SIZE + 1, "pool_size"),
             (|s| s.io_timeout_ms = 0, "io_timeout_ms"),
@@ -808,8 +809,10 @@ mod tests {
         audit.retention.prune = super::super::PruneMode::Auto;
         refused(&pg(), &audit, "[store] prune_url is required");
         // A sink alone needs it too: only the prune login records an anchor as shipped.
-        let mut sink = AuditSection::default();
-        sink.sink = Some(super::super::SinkSection::new(super::super::SinkKind::File));
+        let sink = AuditSection {
+            sink: Some(super::super::SinkSection::new(super::super::SinkKind::File)),
+            ..AuditSection::default()
+        };
         refused(
             &pg(),
             &sink,

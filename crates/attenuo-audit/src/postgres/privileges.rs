@@ -349,7 +349,8 @@ mod tests {
     /// Every privilege of the list is refused on its own.
     #[test]
     fn each_privilege_is_refused_alone() {
-        let cases: Vec<(fn(&mut Facts), &str)> = vec![
+        type Case = (fn(&mut Facts), &'static str);
+        let cases: Vec<Case> = vec![
             (|f| f.superuser = true, "superuser"),
             (|f| f.bypass_rls = true, "BYPASSRLS"),
             (|f| f.create_role = true, "CREATEROLE"),
