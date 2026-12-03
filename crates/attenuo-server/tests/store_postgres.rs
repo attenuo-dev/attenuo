@@ -294,6 +294,36 @@ async fn a_runtime_login_starts_a_node_that_leads() {
     node.stop().await;
 }
 
+/// A prune login that is not a member of `attenuo_prune` is refused at start, though the
+/// runtime login passes: it could not delete pruned rows or mark an anchor as shipped, and
+/// a login that is not in that role is not what `roles.sql` made for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prune_login_outside_the_prune_role_does_not_start() {
+    let test = "a_prune_login_outside_the_prune_role_does_not_start";
+    let Some(base) = base(test) else {
+        return;
+    };
+    if !throwaway(test) {
+        return;
+    }
+    let mut site = Site::new(base, true);
+    let (runtime, runtime_pw) = site.login("attenuo_runtime");
+    // A second runtime login, given as the prune login.
+    let (prune, prune_pw) = site.login("attenuo_runtime");
+    let config = site.config(&format!(
+        "url = {runtime:?}\npassword_file = {:?}\nprune_url = {prune:?}\n\
+         prune_password_file = {:?}\nnode_name = \"node-a\"",
+        runtime_pw.display().to_string(),
+        prune_pw.display().to_string(),
+    ));
+    let e = start(config)
+        .await
+        .err()
+        .expect("a prune login outside attenuo_prune was let start");
+    assert!(e.contains("is not a member of attenuo_prune"), "{e}");
+    assert!(e.contains("[store] prune_url"), "{e}");
+}
+
 /// A schema an import began to fill and did not finish is refused at start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unfinished_import_refuses_the_start() {
