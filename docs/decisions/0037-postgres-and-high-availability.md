@@ -541,6 +541,32 @@ PR 9 adds `attenuo store migrate`, `store import` and `store activate-format` (`
 - **The lapse report** counts the source's leases against the clock at the end of the copy: active, expired, revoked, and the active ones that expire within the copy's time from then.
 - **Not done: the denial of a request whose record would hold U+0000** (the PR 6 note above). It changes request handling in the proxy and at root-token intake, which this PR does not touch. Until the server wiring does it, such a request on Postgres fails with an audit error (nothing written, fail closed).
 
+### Update 2026-12-03: PR 10 as built
+
+PR 10 adds the fault suite ([the suite](../design/postgres-fault-suite.md) has the full matrix and how to run it). It found four defects. Each one was fixed, and none needed a design decision. Where the suite settles a point the plan left open, or differs from it:
+
+- **What is built.** The suite has these parts:
+  - a fault matrix: 17 write paths, each crossed with 14 faults, all passing (11 cells do not apply);
+  - seeded random failovers on two and three nodes, checked against a reference model;
+  - a real streaming standby, promoted with and without the last commits;
+  - a TCP proxy that cuts off a leader holding the share lock;
+  - the two lock facts below;
+  - the gaps earlier PRs left untested: the approval expiry watch across a failover, the re-ship rule when a delivery could not be recorded, an import whose commit was not confirmed, and several hosts with `target_session_attrs=read-write` over TLS.
+- **Fact 3 is false.** The list below says a waiting `UPDATE` is not starved by share lockers that arrive after it. On Postgres 16 it is: a `FOR SHARE` lock on a row that only share lockers hold is granted at once, ahead of the waiting `UPDATE`. Safety did not rest on it, because a write still checks the epoch it holds. But a deposed node whose writes kept overlapping could hold a takeover off for as long as they did. This can happen when a node does not see its own self-fence, for example a VM paused and resumed (fact 25). The takeover now runs `LOCK TABLE cluster_epoch IN EXCLUSIVE MODE` before it raises the epoch. That mode conflicts with the `ROW SHARE` lock that every `cluster_fence` takes, and Postgres queues a later conflicting request behind a waiting one. Plain reads take `ACCESS SHARE`, which this mode does not block. A renewal does not touch the table. Fact 1 holds.
+- **A cut-off leader.** When a leader is cut off while it holds the share lock, the takeover waits until the database ends that transaction at `idle_in_transaction_timeout`. TCP keepalive does not help when the peer still acknowledges packets but never answers. So `idle_in_transaction_timeout` (default 5 s) is a bound on how long a takeover can wait, and it should stay below the TTL.
+- **The timeline.** `pg_control_checkpoint()` names the old timeline until the first checkpoint after a promotion, so the reconnect check missed a new timeline. The timeline is now read from the name of the WAL file being written. `pg_control_checkpoint()` is kept as a fallback (fact 14 needs this note).
+- **The pool.** A pooled connection whose backend ended while it sat idle was handed out. After a failover or a database restart, the first call on each such connection failed. The lease's own connection is checked the same way. A tick now opens a new connection at once, and still runs the full check on it.
+- **The import.** When the copy's `COMMIT` did not answer clearly, the import reported that only the marker was in. It now reads the marker on a new connection. If the marker says `done`, it reports exit 4 (`not_confirmed`, the copy is in). Otherwise it reports the import as unfinished.
+- **Held records (PR 7b-2c, still owed).** A test shows the limit. When the held records of a takeover fail, that attempt's promotion record stays in the log with no reload record after it. The node does not serve in that attempt, and the next attempt writes its own promotion record.
+- **Test hooks.** The new hooks are `doc(hidden)` and behind `cfg(any(test, feature = "testing"))`. A test reads the sources to check this, and checks that only dev-dependencies turn the feature on.
+- **Not built.** These parts of the plan are not built:
+  - the bench against Postgres;
+  - the failover drill in containers, with its measured failover time;
+  - a synthetic old reader;
+  - a transaction pooler, pool exhaustion under a takeover, a slow signer, and a restore of an older snapshot (only its detection is covered);
+  - the proxy's delay and a cut in the middle of `COMMIT` (the matrix covers the same outcomes with hooks);
+  - the DPoP and forwarding rules of the history checker, which rely on the PR 7b tests.
+
 ## Pros and Cons of the Options
 
 - **T1** no idle capacity; the seven problems of section 16. **T2** every in-process structure keeps its single-node meaning; idle standbys and a TTL wait. **T3** familiar to operators; cannot fence in-flight transactions.
