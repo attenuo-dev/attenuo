@@ -275,6 +275,9 @@ pub(super) struct Inner {
     pub(super) committed: Condvar,
     /// How a prune's age check walks its rows, and how many one prune covers.
     pub(super) walk: super::retention::AgeWalk,
+    /// The id of the checkpoint sink whose deliveries are kept in `checkpoint_deliveries`
+    /// (`deliveries.rs`), when there is one.
+    pub(super) delivery_sink: Option<String>,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -364,6 +367,7 @@ impl PostgresAudit {
                 commits: Mutex::new(0),
                 committed: Condvar::new(),
                 walk: super::retention::AgeWalk::default(),
+                delivery_sink: None,
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),
@@ -942,6 +946,8 @@ pub(super) struct PgChainTx<'a, 'c> {
     pub(super) trust: &'a super::trust::Trust,
     /// How a prune's age check walks its rows (`retention.rs`).
     pub(super) walk: super::retention::AgeWalk,
+    /// The sink whose verified delivery rows count an anchor as shipped (`deliveries.rs`).
+    pub(super) deliveries: Option<&'a str>,
     /// Tests: the step at which a prune fails on purpose.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fail_at: u8,
@@ -957,6 +963,7 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
             rows: Vec::new(),
             trust,
             walk: super::retention::AgeWalk::default(),
+            deliveries: None,
             #[cfg(any(test, feature = "testing"))]
             fail_at: 0,
         }
@@ -1140,9 +1147,15 @@ impl CheckpointTx for PgChainTx<'_, '_> {
 
     /// The newest anchor whose signature verifies (`trust::signed_anchor`): the signer
     /// signs the time of its prune record, and a prune names it as the previous one.
+    /// With a delivery sink (a prune's transaction), an anchor whose delivery a verified
+    /// row records counts as shipped, whichever node shipped it (plan PR 8).
     fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         self.flush()?;
-        super::trust::signed_anchor(self.tx, self.trust)
+        let mut a = super::trust::signed_anchor(self.tx, self.trust)?;
+        if let (Some(sink), Some(found)) = (self.deliveries, a.as_mut()) {
+            super::deliveries::mark_shipped(self.tx, self.trust, sink, found)?;
+        }
+        Ok(a)
     }
 }
 

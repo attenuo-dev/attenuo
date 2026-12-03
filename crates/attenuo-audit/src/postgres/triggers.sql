@@ -681,6 +681,62 @@ CREATE TRIGGER audit_key_ceilings_no_change BEFORE UPDATE OR DELETE ON audit_key
 CREATE TRIGGER audit_key_ceilings_no_truncate BEFORE TRUNCATE ON audit_key_ceilings
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
 
+-- What the checkpoint sink delivered (plan PR 8): one row per delivery a leader recorded after
+-- the sink answered, naming the sink by an id the server makes of its destination. A row is
+-- inserted only at the leader epoch now, in the name of the node that holds it, and only for a
+-- checkpoint (or prune anchor) stored with that seq and hash; it is never changed or removed.
+-- Each row is signed with the leader's issuer key over its kind, seq, hash and sink, and a
+-- reader counts only the rows that verify (`crates/attenuo-audit/src/postgres/deliveries.rs`):
+-- a runtime login can insert rows, not ones that verify.
+CREATE TABLE checkpoint_deliveries (
+    id           BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind         TEXT        NOT NULL CHECK (kind IN ('checkpoint', 'anchor')),
+    seq          BIGINT      NOT NULL CHECK (seq >= 0),
+    digest       TEXT        NOT NULL,
+    sink         TEXT        NOT NULL,
+    epoch        BIGINT      NOT NULL CHECK (epoch > 0),
+    node_id      TEXT        NOT NULL,
+    kid          TEXT        NOT NULL,
+    signature    TEXT        NOT NULL,
+    delivered_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (kind, seq, sink, signature)
+);
+CREATE INDEX checkpoint_deliveries_newest_idx ON checkpoint_deliveries (sink, kind, seq DESC);
+
+CREATE FUNCTION checkpoint_delivery_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    leader BIGINT;
+    holder TEXT;
+BEGIN
+    leader := {schema}.cluster_epoch_locked();
+    SELECT e.node_id INTO holder FROM {schema}.cluster_epoch e WHERE e.id = 1;
+    IF NEW.epoch IS DISTINCT FROM leader OR NEW.node_id IS DISTINCT FROM holder THEN
+        RAISE EXCEPTION 'attenuo: a delivery is recorded only at the leader epoch now, in the '
+            'name of the node that holds it';
+    END IF;
+    IF NEW.kind = 'checkpoint' AND NOT EXISTS (SELECT 1 FROM {schema}.checkpoints c
+           WHERE c.seq = NEW.seq AND c.head_hash = NEW.digest) THEN
+        RAISE EXCEPTION 'attenuo: a delivery names no stored checkpoint at seq %', NEW.seq;
+    END IF;
+    IF NEW.kind = 'anchor' AND NOT EXISTS (SELECT 1 FROM {schema}.audit_anchors a
+           WHERE a.through_seq = NEW.seq AND a.through_hash = NEW.digest) THEN
+        RAISE EXCEPTION 'attenuo: a delivery names no stored anchor through seq %', NEW.seq;
+    END IF;
+    IF length(NEW.digest) > 64 OR length(NEW.sink) > 64 OR length(NEW.kid) > 64
+       OR length(NEW.signature) > 256 THEN
+        RAISE EXCEPTION 'attenuo: a delivery row is too long';
+    END IF;
+    NEW.delivered_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END $$;
+CREATE TRIGGER checkpoint_deliveries_insert BEFORE INSERT ON checkpoint_deliveries
+    FOR EACH ROW EXECUTE FUNCTION checkpoint_delivery_guard();
+CREATE TRIGGER checkpoint_deliveries_no_change BEFORE UPDATE OR DELETE ON checkpoint_deliveries
+    FOR EACH ROW EXECUTE FUNCTION audit_refuse();
+CREATE TRIGGER checkpoint_deliveries_no_truncate BEFORE TRUNCATE ON checkpoint_deliveries
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+
 -- `cluster_nodes` changes only through `cluster_node_report`, which runs as the schema's
 -- owner: a role that is not the owner is refused even if it was granted more than `SELECT`.
 CREATE FUNCTION cluster_nodes_guard() RETURNS trigger LANGUAGE plpgsql

@@ -44,6 +44,7 @@
 mod approvals;
 mod budgets;
 mod cluster;
+mod deliveries;
 mod export_cursor;
 mod leases;
 mod liveness;
@@ -84,6 +85,7 @@ pub use cluster::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
+pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
