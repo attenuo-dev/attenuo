@@ -285,7 +285,8 @@ impl IntoResponse for ApiError {
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
-/// | `LeaderFenced`, `NotLeader` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
+/// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
+/// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -416,6 +417,23 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 crate::cluster::NOT_LEADER_DETAIL,
             )
             .with_description(crate::cluster::NOT_LEADER)
+            .with_retry_after(1),
+            // The lease refused the replication settings: this node does not lead.
+            E::ReplicationRefused(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                crate::cluster::NOT_LEADER_DETAIL,
+            )
+            .with_description(crate::cluster::NOT_LEADER)
+            .with_retry_after(1),
+            // The node found the database rolled back (plan PR 8): it never leads again in
+            // this process.
+            E::RollbackDetected(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                crate::cluster::ROLLBACK_DETECTED_DETAIL,
+            )
+            .with_description(crate::cluster::ROLLBACK_DETECTED)
             .with_retry_after(1),
         }
     }
@@ -901,6 +919,8 @@ mod tests {
             },
             E::LeaderFenced { epoch: Some(3) },
             E::NotLeader { epoch: None },
+            E::RollbackDetected("the audit head moved back".into()),
+            E::ReplicationRefused("synchronous_commit is off".into()),
         ]
     }
 
@@ -953,6 +973,10 @@ mod tests {
                 // Neither: a 503 `not_leader`, so the client goes to the leader (below).
                 E::LeaderFenced { .. } => (28, false),
                 E::NotLeader { .. } => (29, false),
+                // Neither: a 503 `audit_rollback_detected` (below).
+                E::RollbackDetected(_) => (30, false),
+                // Neither: a 503 `not_leader` (below).
+                E::ReplicationRefused(_) => (31, false),
             }
         }
         let all = one_of_each_audit_error();
@@ -969,8 +993,27 @@ mod tests {
             let latched = matches!(e, E::SignerLatched { .. });
             let unknown = matches!(e, E::OutcomeUnknown { .. });
             let single = matches!(e, E::SingleWriterLatched { .. });
-            let not_leader = matches!(e, E::LeaderFenced { .. } | E::NotLeader { .. });
+            let not_leader = matches!(
+                e,
+                E::LeaderFenced { .. } | E::NotLeader { .. } | E::ReplicationRefused(_)
+            );
+            let rollback = matches!(e, E::RollbackDetected(_));
             let got = ApiError::from(e);
+            if rollback {
+                // Plan PR 8: no reason in the answer, only the fixed detail.
+                assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                assert_eq!(
+                    got.stable_code(),
+                    crate::cluster::ROLLBACK_DETECTED,
+                    "{name}"
+                );
+                assert_eq!(
+                    got.detail,
+                    crate::cluster::ROLLBACK_DETECTED_DETAIL,
+                    "{name}"
+                );
+                continue;
+            }
             if not_leader {
                 // ADR-0037 section 2: this node does not lead; no epoch in the answer.
                 assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");

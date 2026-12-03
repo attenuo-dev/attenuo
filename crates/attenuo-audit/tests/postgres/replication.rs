@@ -14,9 +14,9 @@ use attenuo_audit::{
 };
 
 use crate::audit::{issuer, keys, now, roles_ready};
+use crate::base;
 use crate::cluster::{leader, refused, Bare};
 use crate::common::record;
-use crate::base;
 
 /// A leader of a fresh schema at epoch 1 (lease of 30 s) and its signed audit log, a
 /// checkpoint every 4 entries, kept for the sink `sink`.
@@ -90,8 +90,16 @@ fn the_runtime_role_cannot_fake_a_delivery() {
         )
     };
     let not_now = "recorded only at the leader epoch now";
-    refused(runtime(&row("checkpoint", seq, &hash, 1, "evil")), "P0001", not_now);
-    refused(runtime(&row("checkpoint", seq, &hash, 2, &me)), "P0001", not_now);
+    refused(
+        runtime(&row("checkpoint", seq, &hash, 1, "evil")),
+        "P0001",
+        not_now,
+    );
+    refused(
+        runtime(&row("checkpoint", seq, &hash, 2, &me)),
+        "P0001",
+        not_now,
+    );
     refused(
         runtime(&row("checkpoint", seq + 100, &hash, 1, &me)),
         "P0001",
@@ -110,7 +118,11 @@ fn the_runtime_role_cannot_fake_a_delivery() {
     // What the runtime role can write: its signature does not verify.
     runtime(&row("checkpoint", seq, &hash, 1, &me)).unwrap();
     assert_eq!(db.value("SELECT count(*) FROM checkpoint_deliveries"), 1);
-    assert_eq!(log.delivered_through().unwrap(), None, "a planted row counts");
+    assert_eq!(
+        log.delivered_through().unwrap(),
+        None,
+        "a planted row counts"
+    );
     for stmt in [
         "UPDATE checkpoint_deliveries SET signature = 'x'",
         "DELETE FROM checkpoint_deliveries",
@@ -134,9 +146,12 @@ fn the_runtime_role_cannot_fake_a_delivery() {
     assert_eq!(plan.guards.limited_by, Some("sink_behind"));
 
     // A delivery the node records: signed, read by every handle of the same sink only.
-    assert!(log.record_delivery(DeliveryKind::Checkpoint, seq, &hash).unwrap());
+    assert!(log
+        .record_delivery(DeliveryKind::Checkpoint, seq, &hash)
+        .unwrap());
     assert!(
-        !log.record_delivery(DeliveryKind::Checkpoint, seq, &hash).unwrap(),
+        !log.record_delivery(DeliveryKind::Checkpoint, seq, &hash)
+            .unwrap(),
         "the same signed row twice"
     );
     assert_eq!(log.delivered_through().unwrap(), Some(seq));
@@ -194,10 +209,17 @@ fn the_lease_does_not_lead_on_refused_replication_settings() {
     let mut lease = lease_of(&config);
     // The test server has no synchronous standby named (the CI service has none): refused.
     lease.override_settings_for_tests(Some(("on".into(), String::new())));
-    assert!(matches!(lease.tick(), Err(AuditError::ReplicationRefused(_))));
+    assert!(matches!(
+        lease.tick(),
+        Err(AuditError::ReplicationRefused(_))
+    ));
     assert!(lease.fence().epoch().is_none());
     let report = lease.replication_report().unwrap().clone();
-    assert!(report.refusal.as_deref().unwrap().contains("synchronous_standby_names"));
+    assert!(report
+        .refusal
+        .as_deref()
+        .unwrap()
+        .contains("synchronous_standby_names"));
     assert_eq!(db.value("SELECT epoch FROM cluster_epoch"), 0);
 
     // Named: it leads (a warning, since none is in sync now).
@@ -209,7 +231,10 @@ fn the_lease_does_not_lead_on_refused_replication_settings() {
     // Emptied at runtime: the next tick refuses, the fence holds nothing and the lease is let
     // go, so a standby takes over at once.
     lease.override_settings_for_tests(Some(("on".into(), String::new())));
-    assert!(matches!(lease.tick(), Err(AuditError::ReplicationRefused(_))));
+    assert!(matches!(
+        lease.tick(),
+        Err(AuditError::ReplicationRefused(_))
+    ));
     assert!(lease.fence().epoch().is_none());
     assert_eq!(
         db.value("SELECT count(*) FROM cluster_lease WHERE lease_until = '-infinity'"),
@@ -226,9 +251,15 @@ fn the_lease_does_not_lead_on_refused_replication_settings() {
         c.replication = Some(mode);
         let mut l = lease_of(&c);
         l.override_settings_for_tests(Some(("off".into(), "s1".into())));
-        assert!(matches!(l.tick(), Err(AuditError::ReplicationRefused(_))), "{mode}");
+        assert!(
+            matches!(l.tick(), Err(AuditError::ReplicationRefused(_))),
+            "{mode}"
+        );
         l.override_settings_for_tests(None);
-        assert!(matches!(l.tick().unwrap(), LeaderRole::Leader { .. }), "{mode}");
+        assert!(
+            matches!(l.tick().unwrap(), LeaderRole::Leader { .. }),
+            "{mode}"
+        );
         let warned = l.replication_report().unwrap().warning.is_some();
         assert_eq!(warned, mode == ReplicationMode::AsyncAccepted, "{mode}");
         l.step_down().unwrap();
@@ -251,7 +282,10 @@ fn a_head_that_moved_back_stops_every_node_that_saw_it() {
         log.append(record(i)).unwrap();
     }
     assert_eq!(lease.tick().unwrap(), leader(1));
-    assert!(matches!(standby.tick().unwrap(), LeaderRole::Standby { .. }));
+    assert!(matches!(
+        standby.tick().unwrap(),
+        LeaderRole::Standby { .. }
+    ));
     assert_eq!(lease.head_seen().map(|h| h.0), Some(6));
     assert_eq!(standby.head_seen().map(|h| h.0), Some(6));
     // The database loses its newest rows.
@@ -270,11 +304,20 @@ fn a_head_that_moved_back_stops_every_node_that_saw_it() {
     assert!(lease.rollback().is_some());
     // For good: the next tick refuses again, before it reads anything.
     assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
-    assert!(log.append(record(99)).is_err(), "a stopped node appends nothing");
+    assert!(
+        log.append(record(99)).is_err(),
+        "a stopped node appends nothing"
+    );
     // The standby that saw the head finds it too and never takes over.
     db.run_out();
-    assert!(matches!(standby.tick(), Err(AuditError::RollbackDetected(_))));
-    assert!(matches!(standby.tick(), Err(AuditError::RollbackDetected(_))));
+    assert!(matches!(
+        standby.tick(),
+        Err(AuditError::RollbackDetected(_))
+    ));
+    assert!(matches!(
+        standby.tick(),
+        Err(AuditError::RollbackDetected(_))
+    ));
     assert_eq!(db.value("SELECT epoch FROM cluster_epoch"), 1);
     // A node that never saw the lost rows takes over: only the full check finds it then.
     let mut fresh = db.lease("c", 30_000, 1_000, 1_000);
@@ -301,7 +344,9 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
             match answer.load(Ordering::SeqCst) {
                 0 => Ok(()),
                 1 => Err(RollbackVerdict::Unavailable("the sink is down".into())),
-                _ => Err(RollbackVerdict::Rollback("the head is behind the sink".into())),
+                _ => Err(RollbackVerdict::Rollback(
+                    "the head is behind the sink".into(),
+                )),
             }
         }));
     }
@@ -310,7 +355,8 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let kill = |lease: &mut attenuo_audit::LeaderLease| {
         let pid = lease.backend_pid().unwrap();
-        db.sql(&format!("SELECT pg_terminate_backend({pid})")).unwrap();
+        db.sql(&format!("SELECT pg_terminate_backend({pid})"))
+            .unwrap();
         // The tick that meets the dead connection fails; the next one opens a new one.
         let _ = lease.tick();
     };
@@ -321,7 +367,11 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     let out = lease.tick();
     assert!(out.is_err(), "{out:?}");
     assert!(calls.load(Ordering::SeqCst) > before);
-    assert_eq!(lease.connections_opened(), opened, "the new connection was used");
+    assert_eq!(
+        lease.connections_opened(),
+        opened,
+        "the new connection was used"
+    );
     answer.store(0, Ordering::SeqCst);
     assert_eq!(lease.tick().unwrap(), leader(1));
     assert!(lease.connections_opened() > opened);

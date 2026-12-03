@@ -53,6 +53,14 @@ pub use workers::{term_of, Workers};
 /// The `error_description` (and code) of the answer of a node that does not lead.
 pub const NOT_LEADER: &str = "not_leader";
 
+/// The error code of a node that found the database rolled back.
+pub const ROLLBACK_DETECTED: &str = "audit_rollback_detected";
+
+/// The detail of [`ROLLBACK_DETECTED`].
+pub const ROLLBACK_DETECTED_DETAIL: &str =
+    "this node found that the database lost audit entries it had seen or shipped; it does not \
+     lead again until it restarts (see the Postgres durability guide)";
+
 /// The `detail` of `503 not_leader`.
 pub const NOT_LEADER_DETAIL: &str =
     "this node does not lead the cluster; retry, and the load balancer sends the request to the leader";
@@ -223,6 +231,15 @@ pub struct ClusterCounters {
     /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
     /// lower ceiling stored before).
     pub key_ceiling_conflicts: AtomicU64,
+    /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
+    pub replication_refused: AtomicU64,
+    /// `1` while the last tick of the lease found a replication warning (no standby in sync,
+    /// or `async_accepted`), `0` otherwise.
+    pub replication_warning: AtomicU64,
+    /// `1` once the node found the database rolled back (for good in this process).
+    pub rollback_detected: AtomicU64,
+    /// Runs of the full rollback check: `[ok, rollback, unavailable]`.
+    pub full_checks: [AtomicU64; 3],
 }
 
 /// The background jobs that run on the leader only.
@@ -308,6 +325,12 @@ pub struct Leadership {
     /// The cluster tables (Postgres).
     #[cfg(feature = "postgres")]
     cluster_store: std::sync::OnceLock<attenuo_audit::ClusterStore>,
+    /// What the node found about replication and rollback (Postgres, plan PR 8).
+    #[cfg(feature = "postgres")]
+    facts: crate::rollback::SharedFacts,
+    /// The full rollback check (Postgres, plan PR 8).
+    #[cfg(feature = "postgres")]
+    full_check: std::sync::OnceLock<Arc<crate::rollback::FullCheck>>,
 }
 
 impl std::fmt::Debug for Leadership {
@@ -359,6 +382,10 @@ impl Leadership {
             held_records: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
             cluster_store: std::sync::OnceLock::new(),
+            #[cfg(feature = "postgres")]
+            facts: crate::rollback::SharedFacts::default(),
+            #[cfg(feature = "postgres")]
+            full_check: std::sync::OnceLock::new(),
         }
     }
 
@@ -482,6 +509,11 @@ impl Leadership {
         #[cfg(feature = "postgres")]
         if let Kind::Lease(node) = &self.kind {
             if node.fence.admitted() != Some((epoch, state.term)) {
+                return None;
+            }
+            // A rollback found: never again in this process, from the moment it is found
+            // (the lease steps down at its next step).
+            if self.facts.rollback_detected().is_some() {
                 return None;
             }
         }
@@ -1246,6 +1278,21 @@ pub(crate) fn not_leader(mcp: bool) -> Response {
     crate::limits::unavailable(mcp, NOT_LEADER, NOT_LEADER_DETAIL)
 }
 
+/// Why `leadership` does not serve, as the gate answers it: `503 audit_rollback_detected`
+/// once the node found the database rolled back (plan PR 8), `503 not_leader` otherwise.
+fn not_serving(leadership: &Leadership, mcp: bool) -> Response {
+    #[cfg(feature = "postgres")]
+    if leadership.rollback_detected().is_some() {
+        return crate::limits::unavailable(
+            mcp,
+            crate::rollback::ROLLBACK_DETECTED,
+            crate::rollback::ROLLBACK_DETECTED_DETAIL,
+        );
+    }
+    let _ = leadership;
+    not_leader(mcp)
+}
+
 /// The self-fence (see the module docs): a leader-only route on a node that does not serve is
 /// `503 not_leader`, before anything else runs; and so is one that began while the node served
 /// at an epoch and ended after it lost it.
@@ -1271,7 +1318,7 @@ pub(crate) async fn gate(
     // A new term is served only once its takeover reload is done (checked by `serving`).
     leadership.ensure_ready().await;
     let Some(serving) = leadership.serving() else {
-        return not_leader(mcp);
+        return not_serving(&leadership, mcp);
     };
     let scope = Some(Scope::Term {
         term: serving.0,
@@ -1287,7 +1334,7 @@ pub(crate) async fn gate(
             epoch = serving.1,
             "a request ended after this node lost its term: answered 503 not_leader"
         );
-        return not_leader(mcp);
+        return not_serving(&leadership, mcp);
     }
     in_scope(scope, answer)
 }
@@ -1311,6 +1358,7 @@ pub(crate) mod lease {
     use tokio::sync::watch;
 
     use super::{publish, Backoff, ClusterCounters, Role, RoleState};
+    use crate::rollback::SharedFacts;
 
     /// What the test hooks ask of the thread.
     pub(super) enum Command {
@@ -1324,6 +1372,9 @@ pub(crate) mod lease {
         /// Give up the lease of this (term, epoch) (its takeover reload failed): another
         /// node may take it. Ignored when the node is no longer in that pair.
         StepDown((u64, u64)),
+        /// The full rollback check found the database rolled back: the lease keeps it (the
+        /// node never leads again in this process) and steps down.
+        Rollback(String),
         /// Tests: the next tick panics.
         PanicNextTick,
         /// Tests: the thread ends at once, without stepping down (a thread that died).
@@ -1355,6 +1406,7 @@ pub(crate) mod lease {
             role: Arc<watch::Sender<RoleState>>,
             counters: Arc<ClusterCounters>,
             backoff: Arc<Mutex<Backoff>>,
+            facts: SharedFacts,
         ) -> std::io::Result<Self> {
             let fence = lease.fence();
             let node_id = lease.node_id().to_owned();
@@ -1376,6 +1428,8 @@ pub(crate) mod lease {
                 panic_next: false,
                 panics_in_a_row: 0,
                 backoff,
+                facts,
+                warned: None,
             };
             let _ = ticker.guarded_tick(&mut lease);
             let (tx, rx) = mpsc::channel();
@@ -1479,6 +1533,10 @@ pub(crate) mod lease {
         skew_logged: bool,
         /// The lease's refusals for the clock counted so far.
         refusals_seen: u64,
+        /// What the node found about replication and rollback ([`SharedFacts`]).
+        facts: SharedFacts,
+        /// The replication refusal or warning last logged, so each is logged once.
+        warned: Option<String>,
     }
 
     impl Ticker {
@@ -1515,6 +1573,14 @@ pub(crate) mod lease {
                         if b.stepping_down == Some(pair) {
                             b.stepping_down = None;
                         }
+                    }
+                    Ok(Command::Rollback(why)) => {
+                        lease.set_rollback(&why);
+                        self.facts.rollback(&why);
+                        if let Err(e) = lease.step_down() {
+                            tracing::warn!(error = %e, "stepping down failed: the lease runs out at its TTL");
+                        }
+                        publish(&self.role, Role::Standby);
                     }
                     Ok(Command::PanicNextTick) => self.panic_next = true,
                     Ok(Command::Exit) => return,
@@ -1616,6 +1682,7 @@ pub(crate) mod lease {
                 lease.tick()
             };
             self.clock(lease, &out);
+            self.replication(lease, &out);
             let role = match &out {
                 Ok(LeaderRole::Leader { epoch }) => Role::Leader { epoch: *epoch },
                 Ok(LeaderRole::Standby { .. }) => Role::Standby,
@@ -1649,6 +1716,67 @@ pub(crate) mod lease {
     }
 
     impl Ticker {
+        /// Keep what the tick found about replication and rollback ([`SharedFacts`]), and
+        /// log a refusal or a warning of the replication settings when it changes.
+        fn replication(
+            &mut self,
+            lease: &LeaderLease,
+            out: &Result<LeaderRole, attenuo_audit::AuditError>,
+        ) {
+            use attenuo_audit::AuditError;
+            let report = lease.replication_report().cloned();
+            {
+                let mut f = self.facts.lock();
+                match out {
+                    Err(AuditError::ReplicationRefused(why)) => f.refused = Some(why.clone()),
+                    Ok(_) => f.refused = None,
+                    // Not read this tick: the last finding stands.
+                    Err(_) => {}
+                }
+                if report.is_some() {
+                    f.report.clone_from(&report);
+                }
+                if lease.timeline().is_some() {
+                    f.timeline = lease.timeline();
+                }
+            }
+            if let Some(why) = lease.rollback() {
+                self.facts.rollback(why);
+            }
+            let refused = matches!(out, Err(AuditError::ReplicationRefused(_)));
+            if refused || out.is_ok() {
+                self.counters
+                    .replication_refused
+                    .store(u64::from(refused), std::sync::atomic::Ordering::Relaxed);
+            }
+            self.counters.replication_warning.store(
+                u64::from(report.as_ref().is_some_and(|r| r.warning.is_some())),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let now = match out {
+                Err(AuditError::ReplicationRefused(why)) => Some(format!("refused: {why}")),
+                _ => report
+                    .as_ref()
+                    .and_then(|r| r.warning.as_ref())
+                    .map(|w| format!("warning: {w}")),
+            };
+            if now != self.warned {
+                match (&now, out) {
+                    (Some(_), Err(AuditError::ReplicationRefused(why))) => tracing::error!(
+                        reason = %why,
+                        "the Postgres replication settings do not give what [store] replication \
+                         attests: this node does not lead (a leader steps down) until they do"
+                    ),
+                    (Some(w), _) => tracing::warn!(reason = %w, "Postgres replication"),
+                    (None, _) if self.warned.is_some() => {
+                        tracing::info!("the Postgres replication settings are as attested again");
+                    }
+                    (None, _) => {}
+                }
+                self.warned = now;
+            }
+        }
+
         /// Keep the clock gap the tick measured, count the takeovers it refused for it, and
         /// log a gap past the bound loudly, once until it is back within. A leader keeps
         /// leading with such a gap: the lease runs on the database's clock and on this
@@ -1739,19 +1867,83 @@ impl Leadership {
         lease.fence().require_admission();
         // The lease is renewed while the reload runs (see `RELOAD_TIMEOUT`).
         let timeout = RELOAD_TIMEOUT;
+        let facts = crate::rollback::SharedFacts::counted(Arc::clone(&counters));
+        {
+            let mut f = facts.lock();
+            f.mode = lease.replication();
+        }
         let node = lease::LeaseNode::start(
             lease,
             role.clone(),
             Arc::clone(&counters),
             Arc::clone(&backoff),
+            facts.clone(),
         )?;
-        Ok(Self::of(
-            Kind::Lease(node),
-            role,
-            counters,
-            backoff,
-            timeout,
-        ))
+        let mut me = Self::of(Kind::Lease(node), role, counters, backoff, timeout);
+        me.facts = facts;
+        Ok(me)
+    }
+
+    /// What the node found about replication and rollback (plan PR 8), with a lease.
+    pub fn replication_facts(&self) -> Option<crate::rollback::Facts> {
+        self.node().map(|_| self.facts.lock().clone())
+    }
+
+    /// The node's [`crate::rollback::SharedFacts`], with a lease.
+    pub fn shared_facts(&self) -> Option<crate::rollback::SharedFacts> {
+        self.node().map(|_| self.facts.clone())
+    }
+
+    /// Why the node found the database rolled back, if it did (plan PR 8): it then never
+    /// leads again in this process, and every leader-only route answers
+    /// `503 audit_rollback_detected`.
+    pub fn rollback_detected(&self) -> Option<String> {
+        self.node().and(self.facts.rollback_detected())
+    }
+
+    /// Give the node its full rollback check (plan PR 8), and have the lease run it before
+    /// it uses a connection it opened again. The first call wins.
+    pub fn set_full_check(&self, check: crate::rollback::FullCheck) {
+        let check = Arc::new(check);
+        if self.full_check.set(Arc::clone(&check)).is_err() {
+            return;
+        }
+        let Some(node) = self.node() else { return };
+        let job = Box::new(move |l: &mut attenuo_audit::LeaderLease| {
+            l.set_reconnect_check(Box::new(move || {
+                check.run(crate::rollback::When::Reconnect).map(|_| ())
+            }));
+        });
+        let (done, wait) = std::sync::mpsc::channel();
+        if node.send(lease::Command::With(job, done)) {
+            let _ = wait.recv();
+        }
+    }
+
+    /// Say what the node's rollback reference is (for the facts): whether one is required,
+    /// and what can be read back (`s3`, `webhook`).
+    pub fn note_reference(
+        &self,
+        reference: attenuo_audit::RollbackReference,
+        kind: Option<&'static str>,
+    ) {
+        let mut f = self.facts.lock();
+        f.reference = reference;
+        f.reference_kind = kind;
+    }
+
+    /// The full rollback check, once set.
+    pub fn full_check(&self) -> Option<&Arc<crate::rollback::FullCheck>> {
+        self.full_check.get()
+    }
+
+    /// The full check found a rollback (`why`): keep it, and have the lease keep it and step
+    /// down. Does not wait for the lease's thread.
+    pub fn found_rollback(&self, why: &str) {
+        self.facts.rollback(why);
+        if let Some(node) = self.node() {
+            node.send(lease::Command::Rollback(why.to_owned()));
+        }
     }
 
     fn node(&self) -> Option<&lease::LeaseNode> {

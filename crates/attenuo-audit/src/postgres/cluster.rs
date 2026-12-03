@@ -860,7 +860,8 @@ impl LeaderLease {
                 Err(AuditError::RollbackDetected(why))
             }
             Err(super::RollbackVerdict::Unavailable(why)) => Err(AuditError::Storage(format!(
-                "the lease's connection was opened again and the rollback check could not be                  made ({why}): this node renews nothing and takes nothing over until it can"
+                "the lease's connection was opened again and the rollback check could not be \
+                 made ({why}): this node renews nothing and takes nothing over until it can"
             ))),
         }
     }
@@ -1113,6 +1114,11 @@ impl LeaderLease {
                 warning,
             });
         }
+    }
+
+    /// The replication mode attested ([`super::PostgresConfig::replication`]).
+    pub fn replication(&self) -> Option<super::ReplicationMode> {
+        self.replication
     }
 
     /// What the last tick found about replication, when a mode is attested.

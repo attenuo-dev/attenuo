@@ -58,6 +58,8 @@ use sha2::{Digest, Sha256};
 use crate::config::{SinkKind, SinkSection, SINK_TOKEN_ENV};
 use crate::metrics::Metrics;
 
+pub mod reference;
+
 /// A (term, epoch) pair the node served (`crate::cluster::Workers`).
 type Term = (u64, u64);
 
@@ -779,6 +781,22 @@ pub struct CheckpointSink {
     delivered_through: Arc<AtomicU64>,
     anchors: Arc<AnchorTracking>,
     term: Arc<SinkTerm>,
+    on_delivered: Arc<DeliveredHook>,
+}
+
+/// Told of each item the sink delivered ([`CheckpointSink::on_delivered`]).
+type ItemDelivered = Box<dyn Fn(&Shipped) + Send + Sync>;
+
+/// The hook [`CheckpointSink::on_delivered`] sets, once.
+#[derive(Default)]
+struct DeliveredHook(std::sync::OnceLock<ItemDelivered>);
+
+impl std::fmt::Debug for DeliveredHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveredHook")
+            .field("set", &self.0.get().is_some())
+            .finish()
+    }
 }
 
 /// What the sink owes at the start of each term ([`CheckpointSink::on_new_term`]).
@@ -829,6 +847,7 @@ struct Tracked {
     inner: Box<dyn Deliver>,
     delivered_through: Arc<AtomicU64>,
     anchors: Arc<AnchorTracking>,
+    on_delivered: Arc<DeliveredHook>,
 }
 
 #[async_trait]
@@ -841,6 +860,9 @@ impl Deliver for Tracked {
                     .fetch_max(c.checkpoint.seq, Ordering::AcqRel);
             }
             Shipped::Anchor(a) => self.anchors.delivered(&a.anchor),
+        }
+        if let Some(f) = self.on_delivered.0.get() {
+            f(item);
         }
         Ok(())
     }
@@ -896,10 +918,12 @@ impl CheckpointSink {
     ) -> anyhow::Result<Self> {
         let delivered_through = Arc::new(AtomicU64::new(0));
         let anchors = Arc::new(AnchorTracking::default());
+        let on_delivered = Arc::new(DeliveredHook::default());
         let deliver = Box::new(Tracked {
             inner: deliver,
             delivered_through: delivered_through.clone(),
             anchors: anchors.clone(),
+            on_delivered: on_delivered.clone(),
         });
         let term = Arc::new(SinkTerm {
             anchors: anchors.clone(),
@@ -918,6 +942,7 @@ impl CheckpointSink {
             delivered_through,
             anchors,
             term,
+            on_delivered,
         })
     }
 
@@ -954,6 +979,13 @@ impl CheckpointSink {
     /// `shipped_at` with it). Set once; a second call is ignored.
     pub fn on_anchor_delivered(&self, f: impl Fn(&Anchor) + Send + Sync + 'static) {
         let _ = self.anchors.on_delivered.set(Box::new(f));
+    }
+
+    /// Run `f` on the delivery thread after each item is delivered, checkpoint or anchor (on
+    /// Postgres the server records the delivery in `checkpoint_deliveries`, ADR-0037 section
+    /// 7). Set once; a second call is ignored. `f` blocks the delivery thread while it runs.
+    pub fn on_delivered(&self, f: impl Fn(&Shipped) + Send + Sync + 'static) {
+        let _ = self.on_delivered.0.set(Box::new(f));
     }
 
     /// The anchor through `through_seq` is queued and not yet delivered.

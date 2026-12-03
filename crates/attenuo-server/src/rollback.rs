@@ -1,0 +1,308 @@
+//! The rollback checks of ADR-0037 section 7 on the server's side (plan PR 8), with the
+//! Postgres store.
+//!
+//! A database that lost commits (a failover to a standby that was behind, a restore from a
+//! backup) can look whole from inside. Two checks find it:
+//!
+//! - **The cheap check** runs in the leader lease at every tick, on every node
+//!   ([`attenuo_audit::LeaderLease`]): the audit head never moves back.
+//! - **The full check** ([`FullCheck`]) compares the database with the reference kept outside
+//!   it: the newest checkpoint the sink acknowledged, read back from the sink
+//!   ([`crate::sink::reference`]), the deliveries the database records, and the export
+//!   cursors. It runs at start (a failure refuses the start), at each takeover (a failure
+//!   refuses it) and after the lease's connection was opened again or the timeline changed
+//!   (a failure stops the node renewing).
+//!
+//! A rollback found by either is kept until the process ends: the node never leads again, and
+//! every leader-only route answers `503 audit_rollback_detected`. The operator follows the
+//! recovery runbook (`docs/guides/postgres-durability.md`) before restarting any node.
+//!
+//! What the node last found is kept in [`Facts`], which `GET /admin/cluster` and the metrics
+//! show.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use attenuo_audit::postgres::{judge_reference, Reference};
+use attenuo_audit::{
+    CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
+    RollbackVerdict,
+};
+use serde_json::{json, Value};
+
+use crate::cluster::ClusterCounters;
+use crate::sink::reference::ReadReference;
+
+pub use crate::cluster::{ROLLBACK_DETECTED, ROLLBACK_DETECTED_DETAIL};
+
+/// When the full check ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// At start: a failure refuses the start.
+    Start,
+    /// At a takeover, before the promotion record: a failure refuses the takeover.
+    Takeover,
+    /// After the lease's connection was opened again, or the timeline changed.
+    Reconnect,
+}
+
+impl When {
+    /// `start`, `takeover` or `reconnect`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Takeover => "takeover",
+            Self::Reconnect => "reconnect",
+        }
+    }
+}
+
+/// One run of the full check.
+#[derive(Debug, Clone)]
+pub struct CheckRun {
+    /// When it ran.
+    pub when: When,
+    /// Unix seconds.
+    pub at: u64,
+    /// The reference's seq (`None`: the sink holds none, or none was read), or the verdict.
+    pub outcome: Result<Option<u64>, RollbackVerdict>,
+}
+
+impl CheckRun {
+    fn json(&self) -> Value {
+        let (result, seq, detail) = match &self.outcome {
+            Ok(seq) => ("ok", *seq, None),
+            Err(RollbackVerdict::Rollback(why)) => ("rollback", None, Some(why.clone())),
+            Err(RollbackVerdict::Unavailable(why)) => ("unavailable", None, Some(why.clone())),
+        };
+        json!({
+            "when": self.when.as_str(),
+            "at": self.at,
+            "result": result,
+            "reference_seq": seq,
+            "detail": detail,
+        })
+    }
+}
+
+/// What the node last found about replication and rollback.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The replication mode attested.
+    pub mode: Option<ReplicationMode>,
+    /// Whether a reference is required.
+    pub reference: RollbackReference,
+    /// What can be read back: `s3`, `webhook`, or none.
+    pub reference_kind: Option<&'static str>,
+    /// What the last tick of the lease found.
+    pub report: Option<ReplicationReport>,
+    /// Why the last tick refused the replication settings, if it did.
+    pub refused: Option<String>,
+    /// Why the node found the database rolled back, if it did. Kept until the process ends.
+    pub rollback: Option<String>,
+    /// The Postgres timeline the lease's connection last read, where the login may read it.
+    pub timeline: Option<i64>,
+    /// The last run of the full check.
+    pub last_check: Option<CheckRun>,
+}
+
+impl Facts {
+    /// The node's view, for `GET /admin/cluster` under `replication`.
+    pub fn json(&self) -> Value {
+        let report = self.report.as_ref().map(|r| {
+            json!({
+                "synchronous_commit": r.synchronous_commit,
+                "synchronous_standby_names": r.synchronous_standby_names,
+                "standbys": r.standbys.iter().map(|s| json!({
+                    "name": s.name,
+                    "state": s.state,
+                    "sync_state": s.sync_state,
+                })).collect::<Vec<_>>(),
+                "warning": r.warning,
+            })
+        });
+        json!({
+            "mode": self.mode.map(ReplicationMode::as_str),
+            "ok": self.refused.is_none() && self.rollback.is_none(),
+            "refused": self.refused,
+            "settings": report,
+            "timeline": self.timeline,
+            "rollback_reference": self.reference.as_str(),
+            "reference": self.reference_kind,
+            "rollback_detected": self.rollback.is_some(),
+            "rollback": self.rollback,
+            "last_full_check": self.last_check.as_ref().map(CheckRun::json),
+        })
+    }
+}
+
+/// [`Facts`], shared by the lease's thread, the full check and the readers, with the
+/// counters the metrics read.
+#[derive(Debug, Clone, Default)]
+pub struct SharedFacts(Arc<Mutex<Facts>>, Arc<ClusterCounters>);
+
+impl SharedFacts {
+    /// Facts that also count on `counters` (the node's).
+    pub fn counted(counters: Arc<ClusterCounters>) -> Self {
+        Self(Arc::default(), counters)
+    }
+
+    /// The facts; a poisoned lock is still read.
+    pub fn lock(&self) -> MutexGuard<'_, Facts> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep a rollback found (the first reason stays), and log it once.
+    pub fn rollback(&self, why: &str) {
+        let mut f = self.lock();
+        if f.rollback.is_none() {
+            tracing::error!(
+                reason = %why,
+                "{ROLLBACK_DETECTED}: the database lost audit entries this node saw or \
+                 shipped; this node does not lead again until it restarts. Follow the recovery \
+                 runbook in the Postgres durability guide before you restart any node"
+            );
+            f.rollback = Some(why.to_owned());
+        }
+        self.1.rollback_detected.store(1, Ordering::Relaxed);
+    }
+
+    /// Count a run of the full check.
+    fn count(&self, out: &Result<Option<u64>, RollbackVerdict>) {
+        let i = match out {
+            Ok(_) => 0,
+            Err(RollbackVerdict::Rollback(_)) => 1,
+            Err(RollbackVerdict::Unavailable(_)) => 2,
+        };
+        self.1.full_checks[i].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Why the node found a rollback, if it did.
+    pub fn rollback_detected(&self) -> Option<String> {
+        self.lock().rollback.clone()
+    }
+}
+
+/// The full rollback check: the sink's newest checkpoint against the database.
+pub struct FullCheck {
+    audit: Arc<PostgresAudit>,
+    reference: Option<Box<dyn ReadReference>>,
+    keys: CheckpointKeys,
+    required: bool,
+    facts: SharedFacts,
+}
+
+impl std::fmt::Debug for FullCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FullCheck")
+            .field("reference", &self.reference.as_ref().map(|r| r.kind()))
+            .field("required", &self.required)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FullCheck {
+    /// The check of `audit` against `reference` (what the sink can read back, if anything),
+    /// whose checkpoint must verify under one of `keys`. `required`: no reference that can be
+    /// read is a failure.
+    pub fn new(
+        audit: Arc<PostgresAudit>,
+        reference: Option<Box<dyn ReadReference>>,
+        keys: CheckpointKeys,
+        required: bool,
+        facts: SharedFacts,
+    ) -> Self {
+        Self {
+            audit,
+            reference,
+            keys,
+            required,
+            facts,
+        }
+    }
+
+    /// The same check, keeping what it finds in `facts` from now on (with the last run so
+    /// far).
+    #[must_use]
+    pub fn with_facts(mut self, facts: SharedFacts) -> Self {
+        let last = self.facts.lock().last_check.clone();
+        if let Some(why) = self.facts.rollback_detected() {
+            facts.rollback(&why);
+        }
+        if let Some(run) = last {
+            facts.count(&run.outcome);
+            facts.lock().last_check = Some(run);
+        }
+        self.facts = facts;
+        self
+    }
+
+    /// Run the check, keep its outcome in the facts (a rollback for good), and answer it.
+    /// Blocks: it reads the sink over the network and the database.
+    ///
+    /// # Errors
+    ///
+    /// [`RollbackVerdict::Rollback`] when the database lost what the reference attests;
+    /// [`RollbackVerdict::Unavailable`] when the check could not be made and the node may not
+    /// go on without it.
+    pub fn run(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
+        let out = self.judge();
+        if let Err(RollbackVerdict::Rollback(why)) = &out {
+            self.facts.rollback(why);
+        }
+        if let Err(RollbackVerdict::Unavailable(why)) = &out {
+            tracing::warn!(when = when.as_str(), reason = %why, "the full rollback check could not be made");
+        }
+        self.facts.count(&out);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.facts.lock().last_check = Some(CheckRun {
+            when,
+            at,
+            outcome: out.clone(),
+        });
+        out
+    }
+
+    fn judge(&self) -> Result<Option<u64>, RollbackVerdict> {
+        let hint = self.audit.delivered_through().map_err(|e| {
+            RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
+        })?;
+        let read: Result<Option<Reference>, String> = match &self.reference {
+            None => {
+                Err("no [audit.sink] can be read back (S3, or a webhook with reference_url)".into())
+            }
+            Some(r) => r.newest(hint.unwrap_or(0)).and_then(|shipped| {
+                shipped
+                    .map(|s| {
+                        // Whoever can write to the sink cannot make a reference: it must
+                        // verify under a key this node trusts.
+                        self.keys.verify(&s.checkpoint).map_err(|why| {
+                            format!(
+                                "the newest checkpoint in the sink (seq {}) does not verify \
+                                 under a key this node trusts: {why}",
+                                s.checkpoint.seq
+                            )
+                        })?;
+                        Ok(Reference {
+                            seq: s.checkpoint.seq,
+                            head_hash: s.checkpoint.head_hash,
+                            signature: s.checkpoint.signature,
+                        })
+                    })
+                    .transpose()
+            }),
+        };
+        let seq = read.as_ref().ok().and_then(|r| r.as_ref().map(|r| r.seq));
+        let view = self.audit.rollback_view(seq).map_err(|e| {
+            RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
+        })?;
+        judge_reference(
+            &view,
+            read.as_ref().map(Option::as_ref).map_err(String::as_str),
+            self.required,
+        )?;
+        Ok(seq)
+    }
+}

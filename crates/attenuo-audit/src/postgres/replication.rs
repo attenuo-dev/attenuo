@@ -167,12 +167,9 @@ pub fn judge(
                     None,
                 );
             }
-            let synced = standbys.iter().any(|s| {
-                matches!(
-                    s.sync_state.as_deref(),
-                    Some("sync") | Some("quorum")
-                )
-            });
+            let synced = standbys
+                .iter()
+                .any(|s| matches!(s.sync_state.as_deref(), Some("sync") | Some("quorum")));
             let hidden = standbys.iter().any(|s| s.sync_state.is_none());
             let warning = (!synced && !hidden).then(|| {
                 "no standby is synchronous now: every commit, the leader lease's renewal \
@@ -429,7 +426,12 @@ mod tests {
 
     #[test]
     fn synchronous_needs_a_named_standby_and_a_waiting_commit() {
-        let ok = judge(ReplicationMode::Synchronous, "on", "s1", &[standby(Some("sync"))]);
+        let ok = judge(
+            ReplicationMode::Synchronous,
+            "on",
+            "s1",
+            &[standby(Some("sync"))],
+        );
         assert_eq!(ok, (None, None));
         let ok = judge(
             ReplicationMode::Synchronous,
@@ -438,13 +440,24 @@ mod tests {
             &[standby(Some("quorum"))],
         );
         assert_eq!(ok, (None, None));
-        assert!(judge(ReplicationMode::Synchronous, "on", "  ", &[]).0.is_some());
+        assert!(judge(ReplicationMode::Synchronous, "on", "  ", &[])
+            .0
+            .is_some());
         for sc in ["local", "remote_write"] {
-            assert!(judge(ReplicationMode::Synchronous, sc, "s1", &[]).0.is_some(), "{sc}");
+            assert!(
+                judge(ReplicationMode::Synchronous, sc, "s1", &[])
+                    .0
+                    .is_some(),
+                "{sc}"
+            );
         }
         // Named but none in sync now: a warning, not a refusal.
-        let (refused, warning) =
-            judge(ReplicationMode::Synchronous, "on", "s1", &[standby(Some("async"))]);
+        let (refused, warning) = judge(
+            ReplicationMode::Synchronous,
+            "on",
+            "s1",
+            &[standby(Some("async"))],
+        );
         assert!(refused.is_none());
         assert!(warning.is_some());
         let (_, warning) = judge(ReplicationMode::Synchronous, "on", "s1", &[]);
@@ -456,7 +469,10 @@ mod tests {
 
     #[test]
     fn storage_and_async_are_not_checked_but_async_warns() {
-        assert_eq!(judge(ReplicationMode::Storage, "local", "", &[]), (None, None));
+        assert_eq!(
+            judge(ReplicationMode::Storage, "local", "", &[]),
+            (None, None)
+        );
         let (refused, warning) = judge(ReplicationMode::AsyncAccepted, "on", "", &[]);
         assert!(refused.is_none());
         assert!(warning.is_some());
@@ -558,6 +574,10 @@ mod tests {
         // A reference behind a recorded delivery is not trusted.
         let mut v = view(25);
         v.delivered_seq = Some(24);
-        assert!(unavailable(judge_reference(&v, Ok(Some(&reference())), true)));
+        assert!(unavailable(judge_reference(
+            &v,
+            Ok(Some(&reference())),
+            true
+        )));
     }
 }

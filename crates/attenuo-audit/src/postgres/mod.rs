@@ -83,9 +83,9 @@ pub use cluster::{
     ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, ReconnectCheck,
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
+pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
-pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
