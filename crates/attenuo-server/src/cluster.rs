@@ -2983,7 +2983,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 36, "the leadership's own state: its role, counters and gauges, the clock gap, the in-force lock, the accepted digests and the records a takeover holds back (none of them a set in force)"),
+            ("cluster.rs", 41, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too), the clock gap, the in-force lock, the accepted digests, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
