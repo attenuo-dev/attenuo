@@ -4424,3 +4424,44 @@ async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceili
     assert_eq!(seq().await, before.map(|s| s + 2));
     unrefuse(&db, "audit");
 }
+
+/// The root mint's own admin record (`admin.root_token`) is not in the unit of the lease and
+/// its issuance record (`token.root`): a unit's records go in whole, and a log whose bound of
+/// unsigned entries is one (`[audit] checkpoint_every = 1`) takes one record per commit. It
+/// is appended right after that unit, and when it cannot be written the mint fails and the
+/// lease is revoked (`audit_error`): no live lease and no token come out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_root_mint_whose_admin_record_fails_revokes_its_lease() {
+    let Some(db) = Db::new("a_root_mint_whose_admin_record_fails_revokes_its_lease").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let live = || count(&db, "SELECT count(*) FROM leases WHERE revoked_at IS NULL");
+    let undone = || {
+        count(
+            &db,
+            "SELECT count(*) FROM leases WHERE revoke_reason = 'audit_error'",
+        )
+    };
+    let before = live();
+    refuse(&db, "audit", "NEW.tool = 'admin.root_token'");
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "alice", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert!(status.is_server_error(), "{status} {v}");
+    assert!(v.get("access_token").is_none(), "{v}");
+    assert_eq!(live(), before, "a live lease without its admin record");
+    assert_eq!(undone(), 1, "the issuance was not undone");
+    unrefuse(&db, "audit");
+    a.mint_root().await;
+    assert_eq!(live(), before + 1);
+}
