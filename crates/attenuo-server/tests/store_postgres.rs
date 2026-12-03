@@ -56,6 +56,15 @@ fn throwaway(test: &str) -> bool {
     false
 }
 
+/// Held while a test changes the cluster's roles (`roles.sql`, a new login), which the tests
+/// of this binary share.
+fn roles_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ROLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ROLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// `url` with its user replaced.
 fn with_user(url: &str, user: &str) -> String {
     let rest = url.strip_prefix("postgres://").expect("a postgres:// URL");
@@ -82,6 +91,9 @@ impl Site {
             // `roles.sql` for this schema, run by the superuser through a handle on a probe
             // schema of its own: the group roles, the schema owned by attenuo_migrate, and
             // what PUBLIC loses.
+            // Cluster-wide: two tests running it at once can meet in the role catalog
+            // ("tuple concurrently updated").
+            let _roles = roles_lock();
             let mut probe = superuser.clone();
             probe.schema = fresh("pgprobe");
             PostgresLeaseStore::migrate(&probe).expect("migrate a probe schema");
@@ -119,6 +131,7 @@ impl Site {
     fn login(&mut self, group: &str) -> (String, std::path::PathBuf) {
         let name = fresh("storetest");
         let password = fresh("pw");
+        let _roles = roles_lock();
         self.admin
             .execute_batch(&format!(
                 "CREATE ROLE {name} LOGIN PASSWORD '{password}' IN ROLE {group}"
@@ -158,6 +171,7 @@ impl Drop for Site {
         while self.admin.execute_batch(&sql).is_err() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
         }
+        let _roles = roles_lock();
         for r in &self.roles {
             let _ = self.admin.execute_batch(&format!(
                 "REVOKE ALL ON DATABASE attenuo_test FROM {r}; DROP OWNED BY {r}; DROP ROLE {r}"
