@@ -3940,3 +3940,207 @@ async fn a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build() {
         assert!(head(&db) > at, "no promotion record");
     }
 }
+
+/// A pair the server commits with its record (plan PR 7b-2c), for
+/// [`a_change_whose_node_loses_the_lead_before_its_record_leaves_neither`].
+#[derive(Debug, Clone, Copy)]
+enum Pair {
+    Issuance,
+    Renewal,
+    ApprovalDecision,
+    Charge,
+    Revocation,
+}
+
+/// The tools of the records `pair` writes.
+fn pair_tools(pair: Pair) -> &'static [&'static str] {
+    match pair {
+        Pair::Issuance => &["token.root", "admin.root_token"],
+        Pair::Renewal => &["lease.renew"],
+        Pair::ApprovalDecision => &["read_file"],
+        Pair::Charge => &["read_file"],
+        Pair::Revocation => &["admin.lease.revoke"],
+    }
+}
+
+/// A digest of the store's state rows a pair changes (leases, approvals, charges and
+/// counters, hop limits, pending records), read outside any node.
+async fn store_rows(db: &Db) -> i64 {
+    let config = db.config.clone();
+    tokio::task::spawn_blocking(move || {
+        let admin = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+        admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(
+                    "SELECT ('x' || substr(md5(coalesce(string_agg(t, '|' ORDER BY t), '')), \
+                     1, 15))::bit(60)::bigint FROM (\
+                     SELECT 'l' || x::text AS t FROM leases x \
+                     UNION ALL SELECT 'a' || x::text FROM approvals x \
+                     UNION ALL SELECT 'c' || x::text FROM budget_charges x \
+                     UNION ALL SELECT 'n' || x::text FROM budget_counters x \
+                     UNION ALL SELECT 'h' || x::text FROM hop_limits x \
+                     UNION ALL SELECT 'p' || x::text FROM audit_pending x) s",
+                )
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// Arm `node` so that its next change unit, between its change and its record, loses the
+/// lead: the node's admission is withdrawn there, as its leadership does when the lease is
+/// lost.
+fn lose_the_lead_before_the_record(node: &Node) {
+    let audit = node
+        .state()
+        .audit
+        .as_any()
+        .downcast_ref::<attenuo_audit::PostgresAudit>()
+        .expect("a Postgres audit log");
+    let fence = node.fence().clone();
+    audit.before_next_unit_chain(move || fence.withdraw());
+}
+
+/// Each pair the server writes (an issuance, a renewal, an approval's decision, a charge, a
+/// revocation) is made on node `a`, which loses the lead between the change and its record.
+/// `a` answers `503 not_leader` (a call is refused), node `b` takes over, and neither the
+/// change nor its record is in the database: the store's rows are as they were and no record
+/// of the pair is in the log. The lead is lost by a hook in the unit, so nothing sleeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_node_loses_the_lead_before_its_record_leaves_neither() {
+    for pair in [
+        Pair::Issuance,
+        Pair::Renewal,
+        Pair::ApprovalDecision,
+        Pair::Charge,
+        Pair::Revocation,
+    ] {
+        let Some(db) =
+            Db::new("a_change_whose_node_loses_the_lead_before_its_record_leaves_neither").await
+        else {
+            return;
+        };
+        if matches!(pair, Pair::ApprovalDecision) {
+            db.write_policy(
+                "@id(\"allow\")\npermit(principal, action, resource);\n\n\
+                 @id(\"ask\")\n@obligation(\"approval\")\nforbid(principal, action, resource)\n\
+                 when { !context.approval.present };",
+            );
+        }
+        let (a, b) = two_paused(&db).await;
+        // A token with a call limit on read_file, so a call charges it.
+        let (status, v) = a
+            .send(
+                "POST",
+                "/admin/root-token",
+                ADMIN,
+                &[],
+                &json!({"subject": "alice", "issuer": "https://idp.example",
+                        "agent": "planner",
+                        "capabilities": [{"server": "github", "tool": "read_file",
+                                          "limits": {"calls": 5}}]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let token = v["access_token"].as_str().unwrap().to_owned();
+        let lease = v["lease"].as_str().unwrap().to_owned();
+        let sid = a.initialize(&token).await;
+        let approval = if matches!(pair, Pair::ApprovalDecision) {
+            let (_, v) = a
+                .send(
+                    "POST",
+                    "/mcp/github",
+                    &token,
+                    &[("mcp-session-id", &sid)],
+                    &read_file_call(),
+                )
+                .await;
+            Some(
+                v["error"]["data"]["approval_id"]
+                    .as_str()
+                    .map(str::to_owned),
+            )
+        } else {
+            None
+        };
+        let head = head_of(&a).await;
+        let rows = store_rows(&db).await;
+        let calls = db.fake.recorded_calls().len();
+        lose_the_lead_before_the_record(&a);
+        let (status, v) = match pair {
+            Pair::Issuance => {
+                a.send(
+                    "POST",
+                    "/admin/root-token",
+                    ADMIN,
+                    &[],
+                    &json!({"subject": "mallory", "issuer": "https://idp.example",
+                            "agent": "planner", "capabilities": ["github:*"]}),
+                )
+                .await
+            }
+            Pair::Renewal => {
+                a.send("POST", "/token/renew", &token, &[], &json!({}))
+                    .await
+            }
+            Pair::ApprovalDecision => {
+                let id = approval
+                    .clone()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("the call was not gated"));
+                a.send(
+                    "POST",
+                    &format!("/admin/approvals/{id}"),
+                    ADMIN,
+                    &[],
+                    &json!({"decision": "grant"}),
+                )
+                .await
+            }
+            Pair::Charge => {
+                a.send(
+                    "POST",
+                    "/mcp/github",
+                    &token,
+                    &[("mcp-session-id", &sid)],
+                    &read_file_call(),
+                )
+                .await
+            }
+            Pair::Revocation => {
+                a.send(
+                    "POST",
+                    &format!("/admin/leases/{lease}/revoke"),
+                    ADMIN,
+                    &[],
+                    &json!({"reason": "lost the lead"}),
+                )
+                .await
+            }
+        };
+        match pair {
+            // A call is refused in the protocol: never forwarded.
+            Pair::Charge => assert!(v["error"].is_object(), "{pair:?}: {status} {v}"),
+            _ => assert_eq!(
+                (status, code_of(&v)),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+                "{pair:?}: {v}"
+            ),
+        }
+        assert_eq!(db.fake.recorded_calls().len(), calls, "{pair:?}: forwarded");
+        // The other node takes over: nothing of the pair is there.
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{pair:?}");
+        assert_eq!(eventually_serving(&b).await, Some(2), "{pair:?}");
+        assert_eq!(store_rows(&db).await, rows, "{pair:?}: the change stayed");
+        let tools = pair_tools(pair);
+        let after = records_after(&b, head).await;
+        assert!(
+            after
+                .iter()
+                .all(|(tool, _, _)| !tools.contains(&tool.as_str())),
+            "{pair:?}: a record stayed: {after:?}"
+        );
+    }
+}
