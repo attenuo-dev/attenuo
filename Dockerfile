@@ -7,7 +7,9 @@
 #   docker compose up --build --wait                  # the leak demo, see docker-compose.yml
 #
 # The release image holds `attenuo-server` and the `attenuo` CLI and nothing else from this
-# repository: no fake MCP server, no curl. Its HEALTHCHECK is `attenuo health`.
+# repository: no fake MCP server, no curl. Its HEALTHCHECK is `attenuo health`. Both are built
+# with the experimental Postgres store (`[store] backend = "postgres"`, `attenuo store`), as the
+# release binaries are; SQLite stays the default.
 #
 # The rust-version in Cargo.toml is 1.89; builds use the release rust-toolchain.toml pins
 # (1.99.1). Keep the base image on that release: with any other, rustup downloads the pinned
@@ -32,6 +34,7 @@ RUN --mount=type=cache,id=attenuo-cargo-registry-${TARGETARCH},sharing=locked,ta
     --mount=type=cache,id=attenuo-target-${TARGETARCH},sharing=locked,target=/src/target \
     export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
  && cargo build --release --locked -p attenuo-server -p attenuo-cli \
+      --features attenuo-server/postgres,attenuo-cli/postgres \
  && mkdir /out \
  && cp target/release/attenuo-server target/release/attenuo /out/
 

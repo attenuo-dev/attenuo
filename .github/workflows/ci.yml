@@ -200,6 +200,8 @@ jobs:
       # ATTENUO_TEST_POSTGRES_SOCKET_URL is not set: the service runs in its own container and
       # only its TCP port is mapped, so its Unix socket cannot be reached from this job, and
       # `a_store_opens_over_a_unix_socket` skips (run it locally against a server's socket).
+      # The pooler tests (plan PR 11) must run: PgBouncer is started below.
+      ATTENUO_REQUIRE_PGBOUNCER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -209,12 +211,53 @@ jobs:
           save-if: false
       - run: cargo test -p attenuo-audit --features postgres --locked --no-run
       - run: cargo test -p attenuo-audit --features postgres --test conformance --locked -- --nocapture
+      # PgBouncer in front of the service, one database in transaction mode and one in session
+      # mode, for the pooler checks (plan PR 11): a transaction pooler is refused at open, by the
+      # backend id check and at the server's start; a session pooler is kept. Run as the
+      # runner's user, on a port of its own, with the package's own service stopped.
+      - name: Start PgBouncer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pgbouncer
+          sudo systemctl stop pgbouncer || true
+          d="$RUNNER_TEMP/pgbouncer"
+          mkdir -p "$d"
+          printf '"attenuo" "%s"\n' "$PGPASSWORD" > "$d/userlist.txt"
+          chmod 600 "$d/userlist.txt"
+          {
+            echo '[databases]'
+            echo 'attenuo_tx = host=127.0.0.1 port=5432 dbname=attenuo_test pool_mode=transaction'
+            echo 'attenuo_session = host=127.0.0.1 port=5432 dbname=attenuo_test pool_mode=session'
+            echo '[pgbouncer]'
+            echo 'listen_addr = 127.0.0.1'
+            echo 'listen_port = 6433'
+            echo 'auth_type = scram-sha-256'
+            echo "auth_file = $d/userlist.txt"
+            echo 'pool_mode = transaction'
+            echo 'default_pool_size = 4'
+            echo 'max_client_conn = 100'
+            echo 'ignore_startup_parameters = extra_float_digits,options'
+            echo 'unix_socket_dir ='
+            echo "logfile = $d/pgbouncer.log"
+            echo "pidfile = $d/pgbouncer.pid"
+          } > "$d/pgbouncer.ini"
+          pgbouncer -d "$d/pgbouncer.ini"
+          for _ in $(seq 1 50); do
+            pg_isready -h 127.0.0.1 -p 6433 -d attenuo_tx -U attenuo && break
+            sleep 0.2
+          done
+          echo "ATTENUO_TEST_PGBOUNCER_URL=postgres://attenuo@127.0.0.1:6433/attenuo_tx" >> "$GITHUB_ENV"
+          echo "ATTENUO_TEST_PGBOUNCER_SESSION_URL=postgres://attenuo@127.0.0.1:6433/attenuo_session" >> "$GITHUB_ENV"
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # The unit tests of the `postgres` module (pool, config checks, the SCRAM filter).
       - run: cargo test -p attenuo-audit --features postgres --lib --locked
       # The server on Postgres: two nodes on one database, a takeover, and the self-fence of a
       # node replaced before it noticed (plan PR 7b).
       - run: cargo test -p attenuo-server --features postgres --test cluster_postgres --locked
+      # The store selected by the config file (plan PR 11): the start-up refusals (a superuser,
+      # an unfinished import, a transaction pooler), a node from `[store]` that leads, and the
+      # prune login recording a shipped anchor.
+      - run: cargo test -p attenuo-server --features postgres --test store_postgres --locked
       # A real streaming standby and a real promotion (plan PR 10): a throwaway primary and
       # standby of the runner's own PostgreSQL, made by the script and gone after the step.
       # The fault matrix and the proxy faults run in the `--test postgres` step above, the

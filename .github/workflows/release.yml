@@ -93,7 +93,8 @@ jobs:
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p attenuo-server -p attenuo-cli
+        # The experimental Postgres store is built in (plan PR 11); SQLite stays the default.
+        run: cargo build --release --locked --target ${{ matrix.target }} -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres
       - name: Package
         shell: bash
         run: |
