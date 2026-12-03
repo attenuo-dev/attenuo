@@ -431,6 +431,227 @@ mod tests {
         ));
     }
 
+    /// A fake S3 bucket: `ListObjectsV2` two keys a page (so the reader follows continuation
+    /// tokens), honouring `prefix` and `start-after`, and `GET` of an object. It records each
+    /// listing's query and whether every request was signed.
+    #[derive(Default)]
+    struct Bucket {
+        objects: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        listings: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
+        unsigned: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn fake_s3(bucket: std::sync::Arc<Bucket>) -> String {
+        use axum::extract::{Path, Query, State};
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        type Q = Query<std::collections::HashMap<String, String>>;
+        fn signed(h: &HeaderMap, b: &Bucket) {
+            let ok = h
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("AWS4-HMAC-SHA256 Credential="));
+            if !ok {
+                b.unsigned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        async fn list(
+            State(b): State<std::sync::Arc<Bucket>>,
+            h: HeaderMap,
+            Query(q): Q,
+        ) -> axum::response::Response {
+            signed(&h, &b);
+            b.listings.lock().unwrap().push(q.clone());
+            let prefix = q.get("prefix").cloned().unwrap_or_default();
+            let after = q
+                .get("continuation-token")
+                .or(q.get("start-after"))
+                .cloned()
+                .unwrap_or_default();
+            let keys: Vec<String> = b
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(&prefix) && **k > after)
+                .cloned()
+                .collect();
+            let page: Vec<&String> = keys.iter().take(2).collect();
+            let more = keys.len() > 2;
+            let mut xml = format!("<ListBucketResult><IsTruncated>{more}</IsTruncated>");
+            for k in &page {
+                xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+            }
+            if more {
+                xml.push_str(&format!(
+                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    page.last().unwrap()
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            xml.into_response()
+        }
+        async fn object(
+            State(b): State<std::sync::Arc<Bucket>>,
+            h: HeaderMap,
+            Path((_bucket, key)): Path<(String, String)>,
+        ) -> axum::response::Response {
+            signed(&h, &b);
+            match b.objects.lock().unwrap().get(&key) {
+                Some(v) => v.clone().into_response(),
+                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        let app = axum::Router::new()
+            .route("/{bucket}", axum::routing::get(list))
+            .route("/{bucket}/{*key}", axum::routing::get(object))
+            .with_state(bucket);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    fn shipped(signer: &attenuo_token::DetachedSigner, seq: u64) -> ShippedCheckpoint {
+        let cp = attenuo_audit::Checkpoint::sign(
+            signer,
+            seq,
+            &format!("{seq:064x}"),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        ShippedCheckpoint::new(&cp, None)
+    }
+
+    fn key_of(prefix: &str, s: &ShippedCheckpoint) -> String {
+        format!(
+            "{prefix}{:020}-{}.json",
+            s.checkpoint.seq,
+            &s.checkpoint_sha256[..16]
+        )
+    }
+
+    /// The S3 reader lists from the hint, follows continuation tokens, skips the anchors and
+    /// other keys, and fetches the highest checkpoint key, signed; an object that does not
+    /// match its key is refused; an empty prefix holds none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_s3_reader_finds_the_newest_checkpoint() {
+        let bucket = std::sync::Arc::new(Bucket::default());
+        let endpoint = fake_s3(bucket.clone()).await;
+        let signer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        let prefix = "attenuo/checkpoints/";
+        let mut cfg = SinkSection::new(SinkKind::S3);
+        cfg.endpoint = Some(endpoint);
+        cfg.bucket = Some("b".into());
+        cfg.access_key_id = Some(["test", "id"].concat());
+        cfg.secret_access_key = Some(["test", "secret"].concat());
+        let reader = from_config(&cfg).unwrap().expect("s3 is read back");
+        assert_eq!(reader.kind(), "s3");
+        let reader = std::sync::Arc::new(reader);
+        let read = |hint: u64| {
+            let r = reader.clone();
+            async move {
+                tokio::task::spawn_blocking(move || r.newest(hint))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(read(0).await.unwrap(), None, "an empty bucket holds none");
+        {
+            let mut o = bucket.objects.lock().unwrap();
+            for seq in [3, 5, 8, 13, 21] {
+                let s = shipped(&signer, seq);
+                o.insert(key_of(prefix, &s), s.to_canonical_json());
+            }
+            o.insert(format!("{prefix}anchor-x.json"), b"{}".to_vec());
+            o.insert(
+                "other/00000000000000000099-0000000000000000.json".into(),
+                b"{}".to_vec(),
+            );
+        }
+        let got = read(5).await.unwrap().expect("a checkpoint");
+        assert_eq!(got.checkpoint.seq, 21);
+        let listings = bucket.listings.lock().unwrap().clone();
+        let last = listings.len();
+        assert!(last >= 3, "pages were not followed: {listings:?}");
+        assert_eq!(
+            listings[1].get("start-after").map(String::as_str),
+            Some(format!("{prefix}{:020}", 4).as_str()),
+            "the listing does not start at the hint"
+        );
+        assert!(listings[2].contains_key("continuation-token"));
+        assert_eq!(bucket.unsigned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // An object whose body is another checkpoint than its key names is refused.
+        {
+            let mut o = bucket.objects.lock().unwrap();
+            let other = shipped(&signer, 7).to_canonical_json();
+            let newest = shipped(&signer, 34);
+            o.insert(key_of(prefix, &newest), other);
+        }
+        let err = read(0).await.expect_err("a mismatched object");
+        assert!(err.contains("does not match its key"), "{err}");
+    }
+
+    /// The webhook reader: 404 and 204 hold none; another status is an error; a body is
+    /// parsed; and a webhook without `reference_url` is not read back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_webhook_reader_reads_reference_url() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new((404u16, Vec::<u8>::new())));
+        let app = axum::Router::new()
+            .route(
+                "/newest",
+                axum::routing::get(
+                    |axum::extract::State(a): axum::extract::State<
+                        std::sync::Arc<std::sync::Mutex<(u16, Vec<u8>)>>,
+                    >| async move {
+                        let (status, body) = a.lock().unwrap().clone();
+                        (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                    },
+                ),
+            )
+            .with_state(answer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut cfg = SinkSection::new(SinkKind::Webhook);
+        cfg.url = Some(format!("http://{addr}/post"));
+        assert!(from_config(&cfg).unwrap().is_none());
+        cfg.reference_url = Some(format!("http://{addr}/newest"));
+        let reader = std::sync::Arc::new(from_config(&cfg).unwrap().unwrap());
+        assert_eq!(reader.kind(), "webhook");
+        let read = || {
+            let r = reader.clone();
+            async move {
+                tokio::task::spawn_blocking(move || r.newest(0))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(read().await.unwrap(), None);
+        *answer.lock().unwrap() = (204, Vec::new());
+        assert_eq!(read().await.unwrap(), None);
+        *answer.lock().unwrap() = (500, Vec::new());
+        assert!(read().await.is_err());
+        let signer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.example".into(),
+            audience: "attenuo-test".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+        .detached_signer();
+        let s = shipped(&signer, 9);
+        *answer.lock().unwrap() = (200, s.to_canonical_json());
+        assert_eq!(read().await.unwrap().map(|s| s.checkpoint.seq), Some(9));
+        *answer.lock().unwrap() = (200, b"not json".to_vec());
+        assert!(read().await.is_err());
+    }
+
     #[test]
     fn the_sink_id_names_the_destination_only() {
         let mut a = SinkSection::new(SinkKind::Webhook);
