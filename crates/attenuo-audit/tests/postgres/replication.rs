@@ -190,6 +190,50 @@ fn the_runtime_role_cannot_fake_a_delivery() {
     ));
 }
 
+/// A delivery row signed with a key the keys file dropped counts only at or below that
+/// key's ceiling: whoever holds the dropped key and the runtime credential can sign a row
+/// for a newer checkpoint, and it moves nothing. Listed again, the key vouches for it.
+#[test]
+fn a_delivery_a_dropped_key_signs_later_counts_for_nothing() {
+    let Some(db) = Bare::new("a_delivery_a_dropped_key_signs_later_counts_for_nothing") else {
+        return;
+    };
+    let (dropped, current) = (issuer(), issuer());
+    let (lease, log) = led_log(&db, "sink-a", &dropped);
+    let me = lease.node_id().to_string();
+    let (first, first_hash) = checkpointed(&log, 4);
+    assert!(log
+        .record_delivery(DeliveryKind::Checkpoint, first, &first_hash)
+        .unwrap());
+    log.set_checkpoint_signer(current.detached_signer())
+        .unwrap();
+    log.trust_checkpoint_keys(&keys(&current)).unwrap();
+    assert_eq!(
+        log.checkpoint_trust().ceiling(&dropped.key_id()),
+        Some(first)
+    );
+    let (newer, newer_hash) = checkpointed(&log, first + 4);
+    let row = attenuo_audit::postgres::Delivery::signed(
+        DeliveryKind::Checkpoint,
+        newer,
+        &newer_hash,
+        "sink-a",
+        &dropped.detached_signer(),
+    )
+    .unwrap();
+    db.sql(&format!(
+        "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+         signature, delivered_at) VALUES ('checkpoint', {newer}, '{newer_hash}', 'sink-a', 1, \
+         '{me}', '{}', '{}', now())",
+        row.kid, row.signature
+    ))
+    .unwrap();
+    assert_eq!(log.delivered_through().unwrap(), Some(first));
+    log.trust_checkpoint_keys(&crate::audit::keys_of(&[&dropped, &current]))
+        .unwrap();
+    assert_eq!(log.delivered_through().unwrap(), Some(newer));
+}
+
 /// The lease judges the replication settings at every tick: `synchronous` without a
 /// standby named is refused (the node does not lead), and a leader whose standby names are
 /// emptied lets its lease go at the next tick; `synchronous_commit = off` is refused in every

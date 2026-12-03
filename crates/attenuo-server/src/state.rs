@@ -1141,7 +1141,7 @@ fn gate_checkpoint_sink(
         match audit.checkpoints_before(u64::MAX, 1) {
             Ok(cps) => owed.extend(
                 cps.iter()
-                    .filter(|cp| delivered.is_none_or(|d| d < cp.seq))
+                    .filter(|cp| not_delivered(cp.seq, delivered))
                     .map(|cp| {
                         crate::sink::Shipped::Checkpoint(ShippedCheckpoint::new(
                             cp,
@@ -1175,6 +1175,12 @@ fn gate_checkpoint_sink(
 /// The highest checkpoint seq whose delivery the database records (Postgres), when it can be
 /// read.
 type DeliveredThrough = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether the checkpoint at `seq` is shipped again at a new term: no delivery of it, or of a
+/// later one, is recorded (`delivered`, the highest recorded seq).
+fn not_delivered(seq: u64, delivered: Option<u64>) -> bool {
+    delivered.is_none_or(|d| d < seq)
+}
 
 /// Record each item the sink delivers in `checkpoint_deliveries` (Postgres, plan PR 8), so
 /// that every node reads it: the prune guard, the anchors shipped, the rollback check, and
@@ -1665,6 +1671,16 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new term ships the newest checkpoint again unless a delivery of it, or of a later
+    /// one, is recorded (plan PR 8).
+    #[test]
+    fn a_new_term_ships_again_only_a_checkpoint_not_delivered() {
+        assert!(not_delivered(7, None));
+        assert!(not_delivered(7, Some(6)));
+        assert!(!not_delivered(7, Some(7)));
+        assert!(!not_delivered(7, Some(8)));
+    }
 
     #[cfg(feature = "postgres")]
     fn pg(

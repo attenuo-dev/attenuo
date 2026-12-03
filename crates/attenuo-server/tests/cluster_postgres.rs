@@ -4630,6 +4630,11 @@ async fn a_server_that_stops_gives_its_lease_up() {
 /// A webhook `[audit.sink]` that is also the rollback reference (`reference_url`), accepting
 /// from the start; `checkpoint_every = 1`, and the reference required.
 async fn with_reference(db: &mut Db) -> (Arc<Hook>, Spawned) {
+    with_reference_every(db, 1).await
+}
+
+/// [`with_reference`] with `checkpoint_every = every`.
+async fn with_reference_every(db: &mut Db, every: u64) -> (Arc<Hook>, Spawned) {
     let (hook, receiver, url) = Hook::start().await;
     hook.accept();
     let extra = format!(
@@ -4640,7 +4645,7 @@ async fn with_reference(db: &mut Db) -> (Arc<Hook>, Spawned) {
         extra: &extra,
         ..Files::default()
     });
-    checkpoint_every(db, 1);
+    checkpoint_every(db, every);
     db.config.rollback_reference = attenuo_audit::RollbackReference::Required;
     (hook, receiver)
 }
@@ -4680,8 +4685,9 @@ fn shipped_ahead_by(db: &Db, file: &str, seq: u64) -> attenuo_audit::ShippedChec
 
 /// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again
 /// only the newest checkpoint no node delivered, not every checkpoint at each term. `a`'s
-/// deliveries are recorded; `b` takes over and ships nothing `a` delivered; `b`'s own
-/// deliveries are recorded under its node id.
+/// deliveries are recorded; `b` takes over (its promotion record signs no checkpoint, at
+/// `checkpoint_every` 1000) and ships nothing `a` delivered; `b`'s own deliveries are
+/// recorded under its node id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
     let Some(mut db) =
@@ -4689,13 +4695,15 @@ async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
     else {
         return;
     };
-    let (hook, _receiver) = with_reference(&mut db).await;
+    let (hook, _receiver) = with_reference_every(&mut db, 1000).await;
     let a = db.node("a").await;
     let b = db.node("b").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
     a.mint_root().await;
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
     let newest_of_a = checkpoint_kids(&a).await.last().unwrap().0;
     assert!(
         eventually(|| delivered_in_db(&db) >= newest_of_a).await,
@@ -4710,8 +4718,12 @@ async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
     let recorded = delivered_in_db(&db);
     let before = hook.accepted().len();
     fail_over(&a, &b, 2).await;
-    // `b`'s first checkpoint (of its promotion record) is shipped; a checkpoint shipped again
-    // at the start of its term would have come first.
+    // `b` signs a checkpoint of its own and it is shipped; the newest checkpoint of `a`,
+    // shipped again at the start of `b`'s term, would have come first. (Whether the sink
+    // starts `b`'s term before or after this checkpoint is up to its thread, so the rule
+    // itself is tested in `state::tests`.)
+    let (status, v) = b.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
     assert!(eventually(|| shipped(before).iter().any(|&s| s > recorded)).await);
     let again: Vec<u64> = shipped(before)
         .into_iter()
@@ -4853,6 +4865,38 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     let err = db.try_node("c").await.err().expect("c must not start");
     assert!(err.contains("audit_rollback_detected"), "{err}");
     assert_eq!(metric(&a, "cluster_rollback_detected"), 0);
+}
+
+/// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread
+/// steps down. Here the lease thread is stalled, so the fence still admits the term; the
+/// node serves nothing all the same and answers `503 audit_rollback_detected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_stops_serving_before_the_lease_steps_down() {
+    let Some(db) = Db::new("a_rollback_stops_serving_before_the_lease_steps_down").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let stall = a.stall();
+    a.state()
+        .leadership
+        .found_rollback("the head is behind the sink");
+    assert!(
+        a.fence().admitted().is_some(),
+        "the lease has not stepped down"
+    );
+    assert_eq!(a.serving(), None);
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("audit_rollback_detected")
+        ),
+        "{v}"
+    );
+    drop(stall);
 }
 
 /// Plan PR 8, the cheap check: the database loses its newest entries (made here by the
