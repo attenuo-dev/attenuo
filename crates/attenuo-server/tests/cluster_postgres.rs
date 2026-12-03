@@ -4663,8 +4663,13 @@ fn delivered_in_db(db: &Db) -> u64 {
 /// A checkpoint signed with the deployment's key at `seq`, over a hash no row has: what the
 /// sink holds when the database lost the entries it covers (the database is behind it).
 fn shipped_ahead(db: &Db, seq: u64) -> attenuo_audit::ShippedCheckpoint {
+    shipped_ahead_by(db, "k1.pem", seq)
+}
+
+/// [`shipped_ahead`], signed with the key in `file`.
+fn shipped_ahead_by(db: &Db, file: &str, seq: u64) -> attenuo_audit::ShippedCheckpoint {
     let cp = attenuo_audit::Checkpoint::sign(
-        &signer_of(db, "k1.pem"),
+        &signer_of(db, file),
         seq,
         &"ab".repeat(32),
         time::OffsetDateTime::now_utc(),
@@ -4773,11 +4778,39 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     assert_eq!(a.ready().await, Some(1));
     a.mint_root().await;
     let head = head_of(&a).await;
-    hook.plant(&shipped_ahead(&db, head + 10));
-    // `a` stops; `b` takes the lease, and its takeover's full check finds the database behind.
+    assert!(
+        eventually(|| delivered_in_db(&db) > 0).await,
+        "no delivery recorded"
+    );
+    // First the sink holds a checkpoint under a key no node trusts: it is no reference, so
+    // the takeover cannot be checked (a delivery is recorded) and is refused, with no
+    // rollback found.
+    hook.plant(&shipped_ahead_by(&db, "k2.pem", head + 10));
     b.state().leadership.pause_ticks(false);
     a.state().leadership.pause_ticks(true);
     assert!(eventually(|| a.serving().is_none()).await);
+    let checks = || metric(&b, "cluster_rollback_checks_total");
+    let before = checks();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while checks() == before && Instant::now() < deadline {
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["replication"]["last_full_check"]["result"], "unavailable",
+        "{v}"
+    );
+    assert!(
+        v["replication"]["last_full_check"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("does not verify")),
+        "{v}"
+    );
+    assert!(b.state().leadership.rollback_detected().is_none());
+    assert_eq!(b.serving(), None);
+    // Then a checkpoint the node's key signed: the database is behind it.
+    hook.plant(&shipped_ahead(&db, head + 10));
     let deadline = Instant::now() + Duration::from_secs(30);
     while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
         // A request would run the owed takeover; so does this.

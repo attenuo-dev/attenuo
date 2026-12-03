@@ -252,7 +252,7 @@ pub struct Reference {
 }
 
 /// What the database holds that the full check compares with the reference, read in one
-/// snapshot ([`super::ClusterStore::rollback_view`]).
+/// snapshot ([`super::PostgresAudit::rollback_view`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RollbackView {
     /// The audit head.
