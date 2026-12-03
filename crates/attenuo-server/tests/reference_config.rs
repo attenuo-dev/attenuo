@@ -262,6 +262,20 @@ spiffe_trust_domain = "example.org"
 spiffe_bundle_url = "https://spiffe.example/bundle"
 ca_pem_path = "spire-ca.pem"
 audience = "attenuo"
+
+[store]
+backend = "postgres"
+url = "postgres://attenuo_runtime_a@db.internal:5432/attenuo"
+password_file = "pg.pw"
+password_env = "ATTENUO_STORE_PASSWORD"
+tls_ca_file = "pg-ca.pem"
+tls_client_cert_file = "pg-client.pem"
+tls_client_key_file = "pg-client.key"
+replication = "synchronous"
+node_name = "node-a"
+prune_url = "postgres://attenuo_prune_a@db.internal:5432/attenuo"
+prune_password_file = "pg-prune.pw"
+prune_password_env = "ATTENUO_STORE_PRUNE_PASSWORD"
 "#;
 
 fn page() -> String {
