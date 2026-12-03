@@ -807,6 +807,14 @@ mod tests {
         let mut audit = AuditSection::default();
         audit.retention.prune = super::super::PruneMode::Auto;
         refused(&pg(), &audit, "[store] prune_url is required");
+        // A sink alone needs it too: only the prune login records an anchor as shipped.
+        let mut sink = AuditSection::default();
+        sink.sink = Some(super::super::SinkSection::new(super::super::SinkKind::File));
+        refused(
+            &pg(),
+            &sink,
+            "[store] prune_url is required with [audit.sink]",
+        );
         let mut s = pg();
         s.prune_url = Some("postgres://attenuo_pruner@db.example/attenuo".into());
         s.prune_password_file = Some("/run/secrets/prune".into());

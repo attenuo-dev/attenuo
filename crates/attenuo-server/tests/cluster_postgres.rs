@@ -5892,6 +5892,30 @@ async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained()
     assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
     unrefuse(&db, "audit");
 
+    // Refused for 1.5 seconds, well inside the append timeout (10 s): the first drain fails,
+    // a later one within the wait chains it, and the answer is not pending.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    db.admin
+        .execute_batch(
+            "DO $do$ BEGIN EXECUTE format( \
+               'CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS %L', \
+               'BEGIN IF clock_timestamp() < ' \
+               || quote_literal((clock_timestamp() + interval '1500 milliseconds')::text) \
+               || '::timestamptz THEN RAISE EXCEPTION ''test: refused for a while''; END IF; \
+                RETURN NEW; END'); END $do$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
+        )
+        .unwrap();
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(false), "{v}");
+    let id = v["audit_id"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
+    unrefuse(&db, "audit");
+
     // Refused for as long as the trigger is there: pending past the wait.
     a.mint_root().await;
     let head = head_of(&a).await;
