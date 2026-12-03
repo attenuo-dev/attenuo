@@ -45,7 +45,9 @@ mod approvals;
 mod budgets;
 mod cluster;
 mod deliveries;
+pub(crate) mod digest;
 mod export_cursor;
+pub(crate) mod import;
 mod leases;
 mod liveness;
 mod log;
@@ -84,6 +86,11 @@ pub use cluster::{
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
 pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
+pub use digest::TableDigest;
+pub use import::{
+    import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
+    DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
@@ -898,6 +905,16 @@ impl PostgresLeaseStore {
             let mut conn = pool.get()?;
             let deadline = Deadline::after(config.io_timeout);
             migrations::check(&mut conn, deadline)?;
+            let marker = conn.query(
+                "SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'",
+                &[],
+                deadline,
+            )?;
+            let marker: Option<String> = match marker.first() {
+                Some(r) => Some(r.try_get(0).map_err(db_error)?),
+                None => None,
+            };
+            log::import_verdict(marker.as_deref())?;
             let mut keys = std::collections::BTreeMap::new();
             if budget_keys {
                 let rows = conn.query(

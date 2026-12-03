@@ -714,7 +714,7 @@ const AUDIT_TRIGGERS: &[&str] = &[
 /// PR 5 migrated (every version, no audit tables), one a build of PR 6 migrated (no leader
 /// fence tables), or one whose audit or fence triggers are missing or disabled (a schema
 /// restored without them, or a trigger an owner turned off).
-fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+pub(super) fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
     let (head, fence): (bool, bool) = {
         let row = tx.query_one(
             "SELECT to_regclass('audit_head') IS NOT NULL, \

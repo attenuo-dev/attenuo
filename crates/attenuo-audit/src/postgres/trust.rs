@@ -1082,6 +1082,37 @@ mod tests {
     /// and messages. A new one fails the test until it is added here, after a look at whether
     /// it reads a row.
     const ALLOWED: &[(&str, &str)] = &[
+        // `attenuo store import`: the table names of its specs, the copy's inserts, the check
+        // that the target is empty, and the one trigger it turns off and on again (and checks
+        // on). It reads the rows back for its verify through `rows_for_verify`.
+        ("postgres/import.rs", "checkpoints"),
+        ("postgres/import.rs", "audit_anchors"),
+        (
+            "postgres/import.rs",
+            "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT * FROM \
+             unnest($1::bigint[], $2::text[], $3::text[], $4::text[], $5::text[])",
+        ),
+        (
+            "postgres/import.rs",
+            "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, prune_entry_hash, \
+             previous_through_seq, archive_sha256, at, kid, signature, state, shipped_at) VALUES \
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        ),
+        ("postgres/import.rs", crate::postgres::import::NON_EMPTY),
+        (
+            "postgres/import.rs",
+            "ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_insert",
+        ),
+        (
+            "postgres/import.rs",
+            "ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_insert",
+        ),
+        (
+            "postgres/import.rs",
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = \
+             to_regclass('audit_anchors') AND t.tgname = 'audit_anchors_insert' AND \
+             t.tgenabled IN ('O', 'A'))",
+        ),
         // The signer stores a checkpoint it signed.
         (
             "postgres/log.rs",
