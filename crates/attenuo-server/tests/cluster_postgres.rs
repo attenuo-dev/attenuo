@@ -5865,3 +5865,72 @@ where
     }
     false
 }
+
+/// A request whose audit record would hold the character U+0000, which the Postgres store
+/// cannot record, is denied before its record is built (plan PR 11, the PR 6 note on U+0000):
+/// a root token for such a subject is refused with `invalid_subject` and writes nothing; a
+/// `tools/call` of such a name is denied `invalid_name`, and its deny record names the tool
+/// without the character, so the refusal is in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_record_would_hold_nul_is_denied_before_its_record() {
+    let Some(db) = Db::new("a_request_whose_record_would_hold_nul_is_denied_before_its_record")
+        .await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let head = head_of(&a).await;
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "al\u{0}ice", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::BAD_REQUEST, Some("invalid_subject")),
+        "{v}"
+    );
+    assert_eq!(head_of(&a).await, head, "a refused mint wrote a record");
+
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    let head = head_of(&a).await;
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                      "params": {"name": "read\u{0}file", "arguments": {}}});
+    let (status, v) = a
+        .send(
+            "POST",
+            "/mcp/github",
+            &token,
+            &[("mcp-session-id", &sid)],
+            &call,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], json!("invalid_name"), "{v}");
+    let id = v["error"]["data"]["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_owned();
+    let (status, log) = a
+        .get(&format!("/admin/audit?from={}&limit=50&order=asc", head + 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let record = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["record"])
+        .find(|r| r["id"] == json!(id))
+        .unwrap_or_else(|| panic!("the deny record is not in the log: {log}"));
+    assert_eq!(record["decision"], json!("deny"), "{record}");
+    assert_eq!(record["reason"], json!("invalid_name"), "{record}");
+    assert_eq!(record["tool"], json!("readfile"), "{record}");
+}

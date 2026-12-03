@@ -250,6 +250,29 @@ pub const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// Audit `reason` of a successful admin action.
 pub const REASON_ADMIN_ACTION: &str = "admin_action";
 
+/// A user subject the store cannot record (ADR-0037, the PR 6 note on U+0000): on Postgres
+/// the triggers turn a record into text, which cannot hold the character U+0000, so a
+/// request whose record would name such a subject is refused before its record is built
+/// (`400 invalid_grant`, code `invalid_subject`) instead of failing at its append. SQLite
+/// stores the character, so nothing is refused there (`records_refuse_nul` false).
+///
+/// # Errors
+///
+/// The refusal above.
+pub(crate) fn check_subject_text(
+    records_refuse_nul: bool,
+    subject: &str,
+) -> Result<(), crate::error::ApiError> {
+    if records_refuse_nul && subject.contains('\0') {
+        return Err(crate::error::ApiError::bad_request(
+            "invalid_grant",
+            "the subject holds the character U+0000, which the audit log cannot record",
+        )
+        .with_code(crate::error::INVALID_SUBJECT));
+    }
+    Ok(())
+}
+
 /// Is `subject` reserved for the server's own records ([`RESERVED_SUBJECT_PREFIX`])?
 pub fn is_reserved_subject(subject: &str) -> bool {
     subject
@@ -719,4 +742,21 @@ pub(crate) fn append_audit(
         return Err(e.into());
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod subject_text_tests {
+    use super::check_subject_text;
+
+    /// A subject with U+0000 is refused `invalid_subject` only where records refuse it.
+    #[test]
+    fn a_nul_subject_is_refused_only_where_records_refuse_it() {
+        let nul = format!("al{}ice", '\0');
+        let e = check_subject_text(true, &nul).unwrap_err();
+        assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(e.code, "invalid_grant");
+        assert_eq!(e.description, Some(crate::error::INVALID_SUBJECT));
+        assert!(check_subject_text(false, &nul).is_ok());
+        assert!(check_subject_text(true, "alice").is_ok());
+    }
 }

@@ -550,6 +550,9 @@ impl AppState {
         };
         let mut pipeline = Pipeline::new(policy, leases.clone(), audit.clone())
             .with_recorded(recorded.clone())
+            // Postgres cannot record U+0000: a rejection record names the caller's text
+            // without it (the request is refused either way).
+            .with_nul_free_rejections(leadership.has_lease())
             .with_metrics(metrics.clone())
             .with_approval_ttl(config.approvals.ttl())
             .with_decline_block(config.approvals.decline_block())
@@ -751,6 +754,14 @@ impl AppState {
     /// a key reload meanwhile does not split it between two sets.
     pub fn keys(&self) -> Arc<IssuerKeys> {
         self.keys.snapshot()
+    }
+
+    /// Whether the store refuses a record that holds the character U+0000: Postgres (whose
+    /// nodes hold a leader lease). Requests that would put one in a record are refused, or
+    /// their deny record gets the text without it ([`crate::routes::check_subject_text`],
+    /// the pipeline's rejection records).
+    pub fn records_refuse_nul(&self) -> bool {
+        self.leadership.has_lease()
     }
 
     /// The current time by [`AppState::clock`].

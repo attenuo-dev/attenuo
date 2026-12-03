@@ -160,13 +160,13 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `invalid_dpop_proof` | 401 | `-32001` (401) |  | The DPoP proof does not verify, is replayed, or is for another key, method or URL. |
 | `invalid_grant` | 400 |  |  | The grant (subject token, lease, credential) is not valid. |
 | `invalid_host` | 400 |  |  | The `Host` header is not a loopback name and `[server] public_url` is unset. |
-| `invalid_name` |  | `-32003` (200) | yes | The call's server or tool name breaks the naming rules. |
+| `invalid_name` |  | `-32003` (200) | yes | The call's server or tool name breaks the naming rules. On the Postgres store the deny record names them without the character U+0000. |
 | `invalid_page` | 400 `invalid_request` |  |  | An AuthZEN search's `page` is not an object, its `token` not a string, or its `limit` not an integer of at least 1. |
 | `invalid_params` |  | `-32602` (200) |  | The JSON-RPC params of a decided method are not valid. |
 | `invalid_request` | 400 | `-32600` (400) |  | The request is malformed: a missing or invalid parameter or body. |
 | `invalid_scope` | 400 |  |  | A subject token whose own chain widens a hop or is deeper than `[issuer] max_depth`; a request that asks for more is `scope_exceeds_parent`, `chain_too_deep` or `scope_exceeds_grant`. |
 | `invalid_search_resource` | 400 `invalid_request` |  |  | An AuthZEN action search's `resource` names no MCP server (`resource.properties.server`, or a `resource.id` without `/`). |
-| `invalid_subject` | 400 `invalid_grant` |  |  | The user subject of the root token to mint is empty. |
+| `invalid_subject` | 400 `invalid_grant` |  |  | The user subject of the root token to mint is empty, or, on the Postgres store, holds the character U+0000 (also at IdP intake). |
 | `invalid_target` | 400 |  |  | The `resource` values (RFC 8707) at `POST /token` cannot go in a token: more than 64, or one over 2,048 bytes. Other refused `resource` values have their own `code` (`resource_unknown`, `resource_unavailable`, `resource_without_capability`, `resource_exceeds_parent`). |
 | `invalid_token` | 401 `unauthorized`, 400 | `-32001` (401) |  | The token is malformed, not issued here, or does not verify. |
 | `jwks_unavailable` | 503 `temporarily_unavailable`, 401 `invalid_token` |  |  | The issuer's keys cannot be fetched; retry later. |

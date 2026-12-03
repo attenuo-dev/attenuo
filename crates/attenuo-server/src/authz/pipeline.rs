@@ -117,6 +117,9 @@ pub struct Pipeline {
     /// an approval's creation, and a result's labels commit with their records
     /// ([`Pipeline::with_recorded`]).
     recorded: Arc<dyn RecordedChanges>,
+    /// The store cannot record U+0000 (Postgres): a rejection record gets the caller's server
+    /// and tool names without it ([`Pipeline::with_nul_free_rejections`]).
+    nul_free_rejections: bool,
     metrics: Arc<Metrics>,
     /// `[approvals] ttl_seconds`.
     approval_ttl: time::Duration,
@@ -246,6 +249,7 @@ impl Pipeline {
             leases,
             audit,
             recorded,
+            nul_free_rejections: false,
             metrics: Metrics::new(),
             approval_ttl: time::Duration::seconds(
                 i64::try_from(crate::config::DEFAULT_APPROVAL_TTL_SECONDS).unwrap_or(i64::MAX),
@@ -430,6 +434,14 @@ impl Pipeline {
     /// then appends its records. `recorded` must be over the same stores as the pipeline.
     pub fn with_recorded(mut self, recorded: Arc<dyn RecordedChanges>) -> Self {
         self.recorded = recorded;
+        self
+    }
+
+    /// With `on`, a rejection record ([`Pipeline::record_rejection`]) names the caller's
+    /// server and tool without the character U+0000, which a Postgres store cannot record
+    /// (the request is refused all the same; on SQLite the names are kept as sent).
+    pub fn with_nul_free_rejections(mut self, on: bool) -> Self {
+        self.nul_free_rejections = on;
         self
     }
 
@@ -1928,6 +1940,20 @@ impl Pipeline {
         now: OffsetDateTime,
     ) -> (Uuid, bool) {
         self.metrics.decision("deny", reason);
+        // The caller chose the server and tool names (an `invalid_name` refusal holds them as
+        // sent); a store that cannot record U+0000 gets them without it.
+        let stripped;
+        let call = if self.nul_free_rejections
+            && (call.server.contains('\0') || call.tool.contains('\0'))
+        {
+            let mut c = call.clone();
+            c.server = call.server.replace('\0', "");
+            c.tool = call.tool.replace('\0', "");
+            stripped = c;
+            &stripped
+        } else {
+            call
+        };
         let record = DecisionRecord::new(now, Decision::Deny, reason, chain, call, Vec::new());
         let id = record.id;
         let written = match self.metrics.time_audit_append(|| self.audit.append(record)) {

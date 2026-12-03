@@ -331,6 +331,7 @@ pub(crate) async fn handle(
         )?;
     }
     let user = claims::originating_user(&verified)?;
+    crate::routes::check_subject_text(state.records_refuse_nul(), &user.subject)?;
     if crate::routes::is_reserved_subject(&user.subject) {
         // Audit records of admin actions use a subject under this prefix (SR-34).
         return Err(ApiError::bad_request(

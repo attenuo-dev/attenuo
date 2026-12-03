@@ -100,6 +100,7 @@ fn mint_root_sync(
         )
         .with_description("reserved_subject"));
     }
+    super::check_subject_text(state.records_refuse_nul(), &req.subject)?;
     if req.agent == super::AUDIT_SERVER {
         return Err(ApiError::bad_request(
             "invalid_request",
