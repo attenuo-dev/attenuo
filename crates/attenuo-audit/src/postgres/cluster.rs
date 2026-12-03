@@ -611,6 +611,39 @@ pub struct LeaderLease {
     /// Tests: added to this node's clock in the measure, in microseconds.
     #[cfg(any(test, feature = "testing"))]
     clock_offset: i64,
+    /// The replication mode attested (plan PR 8): the settings are judged at every tick.
+    replication: Option<super::ReplicationMode>,
+    /// What the last tick found about replication.
+    report: Option<super::ReplicationReport>,
+    /// The audit head the last tick saw (the cheap rollback check).
+    head_seen: Option<super::replication::Head>,
+    /// Why this node found the database rolled back: it never leads again in this process.
+    rollback: Option<String>,
+    /// Connections the lease has opened.
+    opened: u64,
+    /// The Postgres timeline the lease's connection last read, when it may read it.
+    timeline: Option<i64>,
+    /// The full rollback check is owed: the lease's connection is to be opened again.
+    check_owed: bool,
+    /// The server's full rollback check, run before a new connection of the lease is used.
+    reconnect_check: Option<ReconnectCheck>,
+    /// Tests: these `(synchronous_commit, synchronous_standby_names)` in place of the server's.
+    #[cfg(any(test, feature = "testing"))]
+    settings_override: Option<(String, String)>,
+}
+
+/// The full rollback check (the reference outside the database), which the server gives the
+/// lease to run before it uses a connection opened again ([`LeaderLease::set_reconnect_check`]).
+pub type ReconnectCheck = Box<dyn FnMut() -> Result<(), super::RollbackVerdict> + Send>;
+
+/// What a tick's probe read before its own `SET LOCAL`s.
+struct Probe {
+    synchronous_commit: String,
+    synchronous_standby_names: String,
+    head: super::replication::Head,
+    row_at_last: Option<String>,
+    pruned_through: Option<i64>,
+    standbys: Vec<super::StandbyState>,
 }
 
 impl std::fmt::Debug for LeaderLease {
@@ -637,6 +670,57 @@ fn warnings_reach_the_client(level: &str) -> bool {
             | "notice"
             | "warning"
     )
+}
+
+/// The probe of a tick (plan PR 8), on `tx` before its own `SET LOCAL`s: the replication
+/// settings the session has, the audit head, the hash of the row at the seq of `last` (the
+/// head the last tick saw), the highest prune anchor, and, with `standbys`, the standbys
+/// `pg_stat_replication` shows (16 at most). `fake` stands in for the two settings (tests).
+fn read_probe(
+    tx: &mut Tx<'_>,
+    last: Option<&super::replication::Head>,
+    standbys: bool,
+    fake: Option<(String, String)>,
+) -> Result<Probe, AuditError> {
+    let at: i64 = last.map_or(-1, |(seq, _)| *seq);
+    let row = tx.query_one(
+        "SELECT current_setting('synchronous_commit'), \
+         current_setting('synchronous_standby_names'), h.seq, h.entry_hash, \
+         (SELECT a.entry_hash FROM audit a WHERE a.seq = $1), \
+         (SELECT max(n.through_seq) FROM audit_anchors n) \
+         FROM audit_head h WHERE h.id = 1",
+        &[&at],
+    )?;
+    let (synchronous_commit, synchronous_standby_names) = match fake {
+        Some(pair) => pair,
+        None => (get(&row, 0)?, get(&row, 1)?),
+    };
+    let standbys = if standbys {
+        tx.query(
+            "SELECT application_name::text, state::text, sync_state::text \
+             FROM pg_stat_replication ORDER BY 1 LIMIT 16",
+            &[],
+        )?
+        .iter()
+        .map(|r| {
+            Ok(super::StandbyState {
+                name: get::<Option<String>>(r, 0)?.unwrap_or_default(),
+                state: get(r, 1)?,
+                sync_state: get(r, 2)?,
+            })
+        })
+        .collect::<Result<Vec<_>, AuditError>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(Probe {
+        synchronous_commit,
+        synchronous_standby_names,
+        head: (get(&row, 2)?, get(&row, 3)?),
+        row_at_last: get(&row, 4)?,
+        pruned_through: get(&row, 5)?,
+        standbys,
+    })
 }
 
 /// `d` in whole milliseconds, at least 1, as Postgres takes a timeout.
@@ -681,6 +765,16 @@ impl LeaderLease {
             skew_refusals: 0,
             #[cfg(any(test, feature = "testing"))]
             clock_offset: 0,
+            replication: config.replication,
+            report: None,
+            head_seen: None,
+            rollback: None,
+            opened: 0,
+            timeline: None,
+            check_owed: false,
+            reconnect_check: None,
+            #[cfg(any(test, feature = "testing"))]
+            settings_override: None,
         })
     }
 
@@ -725,12 +819,62 @@ impl LeaderLease {
     /// connection, a `WARNING` such as the not-replicated one): nothing is extended, and the
     /// [`Fence`] runs out at its self-fence unless a later tick succeeds.
     pub fn tick(&mut self) -> Result<LeaderRole, AuditError> {
-        if self.epoch.is_some() {
-            if let Some(epoch) = self.renew()? {
-                return Ok(LeaderRole::Leader { epoch });
+        self.gate()?;
+        let out = (|| {
+            if self.epoch.is_some() {
+                if let Some(epoch) = self.renew()? {
+                    return Ok(LeaderRole::Leader { epoch });
+                }
             }
+            self.try_take_over()
+        })();
+        self.refused(out)
+    }
+
+    /// Before a tick: a node that found the database rolled back stays down (it lets its
+    /// lease go); a connection to be opened again first passes the server's full rollback
+    /// check (ADR-0037 section 7, rule 3), and while that check cannot be made the node
+    /// renews nothing and takes nothing over.
+    fn gate(&mut self) -> Result<(), AuditError> {
+        if let Some(why) = self.rollback.clone() {
+            let _ = self.step_down();
+            return Err(AuditError::RollbackDetected(why));
         }
-        self.try_take_over()
+        if self.opened > 0 && self.conn.as_ref().is_none_or(|c| !c.usable(Duration::MAX)) {
+            self.check_owed = true;
+        }
+        if !self.check_owed {
+            return Ok(());
+        }
+        let Some(check) = self.reconnect_check.as_mut() else {
+            return Ok(());
+        };
+        match check() {
+            Ok(()) => {
+                self.check_owed = false;
+                Ok(())
+            }
+            Err(super::RollbackVerdict::Rollback(why)) => {
+                self.rollback = Some(why.clone());
+                let _ = self.step_down();
+                Err(AuditError::RollbackDetected(why))
+            }
+            Err(super::RollbackVerdict::Unavailable(why)) => Err(AuditError::Storage(format!(
+                "the lease's connection was opened again and the rollback check could not be                  made ({why}): this node renews nothing and takes nothing over until it can"
+            ))),
+        }
+    }
+
+    /// After a tick: a refusal of the replication settings, or a rollback the probe found,
+    /// lets the lease go at once (the node does not lead while it holds).
+    fn refused<R>(&mut self, out: Result<R, AuditError>) -> Result<R, AuditError> {
+        if matches!(
+            out,
+            Err(AuditError::ReplicationRefused(_) | AuditError::RollbackDetected(_))
+        ) {
+            let _ = self.step_down();
+        }
+        out
     }
 
     /// The open connection, opened again when it broke.
@@ -739,7 +883,40 @@ impl LeaderLease {
             self.conn = None;
         }
         if self.conn.is_none() {
-            self.conn = Some(self.connector.connect()?);
+            let mut conn = self.connector.connect()?;
+            self.opened += 1;
+            // The timeline, where this login may read it (a superuser, or `pg_monitor` on
+            // some servers): a promoted standby is on a new one. An error here (no right)
+            // leaves the connection usable.
+            let deadline = Deadline::after(self.config.budget());
+            let timeline: Option<i64> = conn
+                .query(
+                    "SELECT timeline_id::bigint FROM pg_control_checkpoint()",
+                    &[],
+                    deadline,
+                )
+                .ok()
+                .and_then(|rows| rows.first().and_then(|r| r.try_get(0).ok()));
+            if let (Some(old), Some(new)) = (self.timeline, timeline) {
+                if old != new {
+                    tracing::warn!(
+                        old,
+                        new,
+                        "the Postgres timeline changed (a standby was promoted): the full \
+                         rollback check runs before this connection is used"
+                    );
+                    self.check_owed = true;
+                }
+            }
+            if timeline.is_some() {
+                self.timeline = timeline;
+            }
+            if !conn.usable(Duration::MAX) {
+                return Err(AuditError::Storage(
+                    "the lease's new connection broke at once".into(),
+                ));
+            }
+            self.conn = Some(conn);
         }
         Ok(self.conn.as_mut().expect("opened above"))
     }
@@ -750,9 +927,19 @@ impl LeaderLease {
     /// during the transaction; on any failure the connection is dropped.
     fn transaction<R>(
         &mut self,
+        probe: bool,
         f: impl FnOnce(&mut Tx<'_>, &str, i64, ClockSkew) -> Result<(bool, R), AuditError>,
     ) -> Result<R, AuditError> {
         let budget = self.config.budget();
+        let mode = self.replication;
+        let last = self.head_seen.clone();
+        #[cfg(any(test, feature = "testing"))]
+        let fake = self.settings_override.clone();
+        #[cfg(not(any(test, feature = "testing")))]
+        let fake: Option<(String, String)> = None;
+        let mut probed: Option<Probe> = None;
+        // A refusal the probe found: the transaction is rolled back cleanly, the connection kept.
+        let mut refusal: Option<AuditError> = None;
         let server = ms(budget * 3 / 4);
         let ttl = ms(self.config.ttl);
         let node_id = self.node_id.clone();
@@ -773,7 +960,7 @@ impl LeaderLease {
             open: true,
             epoch: None,
         };
-        let out: Result<R, AuditError> = (|| {
+        let out: Result<Option<R>, AuditError> = (|| {
             // `client_min_messages` first: a role or database set to `error` would keep the
             // server's warnings (the not-replicated one among them) from this connection, and
             // a renewal would count that should not.
@@ -781,9 +968,39 @@ impl LeaderLease {
                 "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL client_min_messages = warning; \
                  SET LOCAL lock_timeout = {server}; \
                  SET LOCAL statement_timeout = {server}; \
-                 SET LOCAL idle_in_transaction_session_timeout = {server}; \
-                 SET LOCAL synchronous_commit = on"
+                 SET LOCAL idle_in_transaction_session_timeout = {server}"
             ))?;
+            // The probe (plan PR 8) reads `synchronous_commit` before this transaction sets its
+            // own: the value the runtime login gets.
+            if probe {
+                let p = read_probe(&mut tx, last.as_ref(), mode.is_some(), fake)?;
+                let verdict = super::replication::judge_head(
+                    last.as_ref(),
+                    &p.head,
+                    p.row_at_last.as_deref(),
+                    p.pruned_through,
+                );
+                if let Err(why) = verdict {
+                    refusal = Some(AuditError::RollbackDetected(why));
+                } else if let Some(mode) = mode {
+                    let (refused, _) = super::replication::judge(
+                        mode,
+                        &p.synchronous_commit,
+                        &p.synchronous_standby_names,
+                        &p.standbys,
+                    );
+                    if let Some(why) = refused {
+                        refusal = Some(AuditError::ReplicationRefused(why));
+                    }
+                }
+                probed = Some(p);
+                if refusal.is_some() {
+                    tx.batch("ROLLBACK")?;
+                    tx.open = false;
+                    return Ok(None);
+                }
+            }
+            tx.batch("SET LOCAL synchronous_commit = on")?;
             // The clock gap, on the same round trip budget: one short query.
             let local = || -> i64 {
                 let now = std::time::SystemTime::now()
@@ -824,7 +1041,7 @@ impl LeaderLease {
             }
             tx.batch(if commit { "COMMIT" } else { "ROLLBACK" })?;
             tx.open = false;
-            Ok(r)
+            Ok(Some(r))
         })();
         let failed = out.is_err() || tx.open;
         if tx.open {
@@ -842,7 +1059,17 @@ impl LeaderLease {
         if measured.is_some() {
             self.skew = measured;
         }
-        let r = out?;
+        if let Some(p) = probed {
+            self.keep_probe(p, refusal.as_ref());
+        }
+        let r = match out? {
+            Some(r) => r,
+            None => {
+                return Err(refusal.unwrap_or_else(|| {
+                    AuditError::Storage("the lease's probe refused the tick".into())
+                }))
+            }
+        };
         if warned {
             return Err(AuditError::Storage(
                 "the leader lease was not confirmed: the server sent a warning with its commit \
@@ -851,6 +1078,91 @@ impl LeaderLease {
             ));
         }
         Ok(r)
+    }
+
+    /// Keep what a tick's probe read: the replication report, the head seen (unless a
+    /// rollback was found, which is kept for good instead).
+    fn keep_probe(&mut self, p: Probe, refusal: Option<&AuditError>) {
+        if let Some(AuditError::RollbackDetected(why)) = refusal {
+            if self.rollback.is_none() {
+                tracing::error!(
+                    reason = %why,
+                    "audit_rollback_detected: the database lost commits this node saw; this \
+                     node does not lead again until it restarts. Follow the recovery runbook \
+                     (ADR-0037 section 7) before you restart any node"
+                );
+            }
+            self.rollback = Some(why.clone());
+        } else {
+            self.head_seen = Some(p.head);
+        }
+        if let Some(mode) = self.replication {
+            let (refusal, warning) = super::replication::judge(
+                mode,
+                &p.synchronous_commit,
+                &p.synchronous_standby_names,
+                &p.standbys,
+            );
+            self.report = Some(super::ReplicationReport {
+                mode,
+                synchronous_commit: p.synchronous_commit,
+                synchronous_standby_names: p.synchronous_standby_names,
+                standbys: p.standbys,
+                timeline: self.timeline,
+                refusal,
+                warning,
+            });
+        }
+    }
+
+    /// What the last tick found about replication, when a mode is attested.
+    pub fn replication_report(&self) -> Option<&super::ReplicationReport> {
+        self.report.as_ref()
+    }
+
+    /// Why this node found the database rolled back, if it did: it then never leads again in
+    /// this process.
+    pub fn rollback(&self) -> Option<&str> {
+        self.rollback.as_deref()
+    }
+
+    /// The server found the database rolled back (its full check): this node lets its lease
+    /// go and never leads again in this process. The first reason is kept.
+    pub fn set_rollback(&mut self, why: &str) {
+        if self.rollback.is_none() {
+            self.rollback = Some(why.to_owned());
+        }
+        let _ = self.step_down();
+    }
+
+    /// The audit head the last tick saw.
+    pub fn head_seen(&self) -> Option<&super::replication::Head> {
+        self.head_seen.as_ref()
+    }
+
+    /// How many connections the lease has opened.
+    pub fn connections_opened(&self) -> u64 {
+        self.opened
+    }
+
+    /// The Postgres timeline the lease's connection last read, if this login may read it.
+    pub fn timeline(&self) -> Option<i64> {
+        self.timeline
+    }
+
+    /// The server's full rollback check, run before a connection the lease opens again (after
+    /// the first) is used: a rollback there stops the node for good, a check that cannot be
+    /// made keeps it from renewing or taking over until it can.
+    pub fn set_reconnect_check(&mut self, check: ReconnectCheck) {
+        self.reconnect_check = Some(check);
+    }
+
+    /// Tests: judge these `(synchronous_commit, synchronous_standby_names)` in place of what
+    /// the server has (`None`: the server's again). The standbys are still read.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn override_settings_for_tests(&mut self, settings: Option<(String, String)>) {
+        self.settings_override = settings;
     }
 
     /// Renew the lease (rule 1). `Some(epoch)` when renewed: the [`Fence`] may act until the
@@ -870,7 +1182,7 @@ impl LeaderLease {
             hook();
         }
         let sent = Instant::now();
-        let renewed = self.transaction(|tx, me, ttl, _| {
+        let renewed = self.transaction(true, |tx, me, ttl, _| {
             let n = tx.execute(
                 "UPDATE cluster_lease SET lease_until = now() + $3::bigint * interval '1 \
                  millisecond' WHERE id = 1 AND node_id = $1 AND epoch = $2",
@@ -906,7 +1218,7 @@ impl LeaderLease {
         let probed = self.after_probe.take();
         let bound = self.config.max_clock_skew;
         let mut refused = false;
-        let out = self.transaction(|tx, me, ttl, skew| {
+        let out = self.transaction(true, |tx, me, ttl, skew| {
             let read = |tx: &mut Tx<'_>, sql: &'static str| -> Result<LeaseRow, AuditError> {
                 let row = tx.query_one(sql, &[])?;
                 Ok(LeaseRow {
@@ -1020,7 +1332,7 @@ impl LeaderLease {
         }
         self.epoch = None;
         self.fence.clear();
-        let (leader, epoch) = self.transaction(|tx, _, _, _| {
+        let (leader, epoch) = self.transaction(true, |tx, _, _, _| {
             let row = tx.query_one("SELECT node_id, epoch FROM cluster_lease WHERE id = 1", &[])?;
             let leader: Option<String> = get(&row, 0)?;
             let epoch: i64 = get(&row, 1)?;
@@ -1046,7 +1358,7 @@ impl LeaderLease {
         let Some(epoch) = self.epoch.take() else {
             return Ok(());
         };
-        self.transaction(|tx, me, _, _| {
+        self.transaction(false, |tx, me, _, _| {
             tx.execute(
                 "UPDATE cluster_lease SET lease_until = '-infinity' \
                  WHERE id = 1 AND node_id = $1 AND epoch = $2",

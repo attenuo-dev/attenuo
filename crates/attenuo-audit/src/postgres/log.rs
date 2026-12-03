@@ -189,6 +189,10 @@ pub enum CommitFault {
     LostBeforeCommit,
     /// The `COMMIT` goes through, and its answer is lost.
     ErrorAfterCommit,
+    /// The `COMMIT` goes through with a `WARNING`, as one whose wait for a synchronous
+    /// standby was cancelled does ("committed locally, but might not have been replicated").
+    /// The warning is raised just before the `COMMIT`, after the count it is compared with.
+    NotReplicated,
 }
 
 /// Tests: hooks a test arms on the next call.
@@ -1355,6 +1359,16 @@ impl Inner {
                 self.commit_now(tx)?;
                 Err(self.commit_failed(tx, lost("after its commit")))
             }
+            Some(CommitFault::NotReplicated) => {
+                let before = tx.conn.warnings();
+                if let Err(e) = tx.batch(
+                    "DO $w$ BEGIN RAISE WARNING 'attenuo test: committed locally, but might \
+                     not have been replicated'; END $w$",
+                ) {
+                    return Err(self.commit_failed(tx, e));
+                }
+                self.commit_counted(tx, before)
+            }
             None => self.commit_now(tx),
         }
     }
@@ -1369,9 +1383,23 @@ impl Inner {
     }
 
     fn commit_now(&self, tx: &mut Tx<'_>) -> Result<(), (bool, AuditError)> {
+        let before = tx.conn.warnings();
+        self.commit_counted(tx, before)
+    }
+
+    /// `COMMIT`, then the warnings the server sent since `before`: a `COMMIT` that came with
+    /// one (Postgres sends one when the wait for a synchronous standby was cancelled: the
+    /// transaction "has already committed locally, but might not have been replicated") is
+    /// outcome-unknown (ADR-0037 sections 7 and 10), as a commit whose answer was lost. The
+    /// lookup then finds it, and its callers are denied.
+    fn commit_counted(&self, tx: &mut Tx<'_>, before: u64) -> Result<(), (bool, AuditError)> {
         let out = tx.batch("COMMIT");
         tx.open = false;
-        out.map_err(|e| self.commit_failed(tx, e))
+        out.map_err(|e| self.commit_failed(tx, e))?;
+        if tx.conn.warnings() > before {
+            return Err(self.commit_failed(tx, super::not_replicated()));
+        }
+        Ok(())
     }
 
     /// Classify a failed commit: an `ERROR` the server sent, of a class that means it

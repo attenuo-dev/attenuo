@@ -247,6 +247,16 @@ pub enum AuditError {
         /// The epoch this handle read with, or `None` when it held none.
         epoch: Option<u64>,
     },
+    /// The database lost commits that this node saw, or that were attested outside it (a
+    /// checkpoint the sink acknowledged, an export cursor): a failover of Postgres to a
+    /// standby that was behind, or a restore (ADR-0037 section 7). The node refuses to append
+    /// and to lead until it restarts; follow the recovery runbook first.
+    #[error("audit_rollback_detected: {0}")]
+    RollbackDetected(String),
+    /// The replication settings of the Postgres server are refused in the replication mode
+    /// the operator attested (ADR-0037 section 7): the node does not lead while they hold.
+    #[error("the Postgres replication settings are refused: {0}")]
+    ReplicationRefused(String),
 }
 
 impl AuditError {

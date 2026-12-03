@@ -56,6 +56,7 @@ mod plain;
 pub(crate) mod pool;
 mod recorded;
 mod replay;
+mod replication;
 mod retention;
 mod signer;
 mod tls;
@@ -78,8 +79,8 @@ use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
 pub use cluster::{
-    ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, DEFAULT_MAX_CLOCK_SKEW,
-    MAX_LEADER_TTL,
+    ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, ReconnectCheck,
+    DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
@@ -93,6 +94,10 @@ pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;
+pub use replication::{
+    judge as judge_replication, judge_head, judge_reference, Head, Reference, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, RollbackView, StandbyState,
+};
 
 /// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
 /// migration role and the two runtime login roles, the schema they share, and what `PUBLIC`
@@ -122,6 +127,19 @@ pub fn roles_sql(schema: &str) -> Result<String, AuditError> {
         ROLES_SCHEMA_LINE,
         &format!("schema_name text := '{schema}';"),
     ))
+}
+
+/// The error of a `COMMIT` that came with a `WARNING`: Postgres sends one when it stopped
+/// waiting for a synchronous standby ("committed locally, but might not have been
+/// replicated"). Such a commit is in the primary and may be lost at a failover, so it is not
+/// taken as a success (ADR-0037 sections 7 and 10).
+pub(crate) fn not_replicated() -> AuditError {
+    AuditError::Storage(
+        "the commit came with a warning from Postgres (a commit not replicated to a \
+         synchronous standby gets one): it is in the primary, but may be lost at a failover, so \
+         its outcome is not known"
+            .into(),
+    )
 }
 
 /// How many times a method is run again after a deadlock or a serialization failure.
@@ -231,6 +249,14 @@ pub struct PostgresConfig {
     /// A connection older than this is closed instead of reused, so a rotated password
     /// reaches every connection. Default 1800 s.
     pub max_connection_lifetime: Duration,
+    /// How a commit survives the loss of the primary, as the operator attests it
+    /// (`[store] replication`, ADR-0037 section 7). The leader lease checks the settings that
+    /// decide it at every tick ([`ReplicationMode`]); `None` checks nothing, and the server
+    /// refuses to start without one. Default `None`.
+    pub replication: Option<ReplicationMode>,
+    /// Whether the server needs a rollback reference outside the database
+    /// (`[store] rollback_reference`). Default [`RollbackReference::Required`].
+    pub rollback_reference: RollbackReference,
     /// Tests: every connection runs as this group role (`-c role=...` at connect), so a test
     /// can open a store as `attenuo_runtime` or `attenuo_prune` through a login that is a
     /// member. Letters, digits and `_` only.
@@ -265,6 +291,8 @@ impl PostgresConfig {
             keepalive_retries: 3,
             tcp_user_timeout: Duration::from_secs(5),
             max_connection_lifetime: Duration::from_secs(1800),
+            replication: None,
+            rollback_reference: RollbackReference::Required,
             #[cfg(any(test, feature = "testing"))]
             session_role: None,
             #[cfg(any(test, feature = "testing"))]
@@ -421,6 +449,18 @@ impl Connector {
         if pg.get_hosts().is_empty() && pg.get_hostaddrs().is_empty() {
             return refuse("the URL names no host");
         }
+        // Several hosts over TLS (an HA pair behind no proxy): only with read-write
+        // targeting, so a connection never lands on a standby (ADR-0037 section 7). Each
+        // connection checks it again (`connect`). Plain TCP takes no targeting at all.
+        if matches!(config.tls, TlsSetting::VerifyFull { .. })
+            && pg.get_hosts().len().max(pg.get_hostaddrs().len()) > 1
+            && pg.get_target_session_attrs() != TargetSessionAttrs::ReadWrite
+        {
+            return refuse(
+                "a URL with several hosts must say target_session_attrs=read-write, so that \
+                 attenuo never connects to a standby",
+            );
+        }
         let route = match &config.tls {
             TlsSetting::VerifyFull { ca_file, client } => {
                 pg.ssl_mode(tokio_postgres::config::SslMode::Require);
@@ -527,15 +567,24 @@ impl Connector {
         let mut conn = conn?;
         let deadline = Deadline::after(budget);
         let rows = conn.query(
-            "SELECT current_setting('server_version_num')",
+            "SELECT current_setting('server_version_num'), pg_is_in_recovery()",
             &[],
             deadline,
         )?;
-        let version: String = rows
+        let row = rows
             .first()
-            .ok_or_else(|| AuditError::Storage("Postgres: no server version".into()))?
-            .try_get(0)
-            .map_err(db_error)?;
+            .ok_or_else(|| AuditError::Storage("Postgres: no server version".into()))?;
+        let version: String = row.try_get(0).map_err(db_error)?;
+        let standby: bool = row.try_get(1).map_err(db_error)?;
+        // A Postgres standby is never read (ADR-0037 section 7): it may be behind the primary,
+        // and a fenced read there could answer from before a revocation.
+        if standby {
+            return Err(AuditError::Storage(
+                "the Postgres server reached is a standby (in recovery): attenuo connects only \
+                 to the primary; list the hosts with target_session_attrs=read-write"
+                    .into(),
+            ));
+        }
         conn.server_version = version.parse().unwrap_or(0);
         Ok(conn)
     }
@@ -910,8 +959,11 @@ impl PostgresLeaseStore {
     ) -> Result<Tx<'c>, AuditError> {
         let c = &self.pool.manager().config;
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
+        // `client_min_messages` so that a role or database set to `error` cannot hide the
+        // warning of a commit that was not replicated (`finish`).
         let mut sql = format!(
-            "BEGIN {mode}; SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
+            "BEGIN {mode}; SET LOCAL client_min_messages = warning; \
+             SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {};",
             ms(c.lock_timeout),
             ms(c.statement_timeout),
@@ -939,10 +991,18 @@ impl PostgresLeaseStore {
     }
 
     fn finish(tx: &mut Tx<'_>, sql: &str) -> Result<(), AuditError> {
+        let before = tx.conn.warnings();
         let out = tx.batch(sql);
         tx.open = false;
         if out.is_err() {
             tx.conn.poison();
+            return out;
+        }
+        // A `COMMIT` with a warning (the not-replicated one): committed here, maybe lost at a
+        // failover. Not a success: the caller is told it failed (ADR-0037 section 7).
+        if sql == "COMMIT" && tx.conn.warnings() > before {
+            tx.conn.poison();
+            return Err(not_replicated());
         }
         out
     }
@@ -1624,6 +1684,32 @@ mod tests {
         let mut config = PostgresConfig::new("postgres://u@127.0.0.1/db");
         config.password = PasswordSource::Env("SOME_VAR".into());
         assert!(!format!("{config:?}").contains(&secret));
+    }
+
+    /// Several hosts over TLS only with `target_session_attrs=read-write` (plan PR 8): the
+    /// refusal comes before the CA file is read.
+    #[test]
+    fn several_hosts_need_read_write_targeting() {
+        let tls = |url: &str| {
+            let mut c = PostgresConfig::new(url);
+            c.tls = TlsSetting::VerifyFull {
+                ca_file: "/nonexistent/attenuo-test-ca.pem".into(),
+                client: None,
+            };
+            Connector::new(&c).err().unwrap().to_string()
+        };
+        for url in [
+            "postgres://u@db1.example,db2.example/x",
+            "host=db1.example,db2.example user=u target_session_attrs=any",
+        ] {
+            let e = tls(url);
+            assert!(e.contains("target_session_attrs=read-write"), "{url}: {e}");
+        }
+        // With it, the next check (the CA file) is what refuses here.
+        let e = tls("host=db1.example,db2.example user=u target_session_attrs=read-write");
+        assert!(!e.contains("target_session_attrs"), "{e}");
+        let e = tls("host=db1.example user=u");
+        assert!(!e.contains("target_session_attrs"), "{e}");
     }
 
     #[test]
