@@ -84,30 +84,30 @@ pub struct StoreSection {
     pub backend: StoreBackend,
     /// Postgres: a `postgres://` URL or `key=value` string with a `user`, without a password,
     /// `sslmode` or `sslnegotiation`. Required with Postgres.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub url: Option<String>,
     /// Postgres: the schema of every table. Default `attenuo`.
     #[serde(default = "default_schema")]
     pub schema: String,
     /// Postgres: a file holding the runtime login's password, read for each new connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub password_file: Option<PathBuf>,
     /// Postgres: an environment variable holding the runtime login's password, read for each
     /// new connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub password_env: Option<String>,
     /// Postgres: `"verify-full"` (default) or `"disable"` (a Unix socket or loopback only).
     #[serde(default)]
     pub tls: StoreTls,
     /// Postgres: the CA certificates (PEM) the server's certificate must chain to. Required
     /// with `tls = "verify-full"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
     /// Postgres: a client certificate chain (PEM) to present; needs `tls_client_key_file`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tls_client_cert_file: Option<PathBuf>,
     /// Postgres: the key (PEM) of `tls_client_cert_file`; private as a password file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tls_client_key_file: Option<PathBuf>,
     /// Postgres: connections at most. Default 16.
     #[serde(default = "default_pool_size")]
@@ -139,14 +139,14 @@ pub struct StoreSection {
     #[serde(default = "default_connection_lifetime")]
     pub max_connection_lifetime_seconds: u64,
     /// Postgres: `"synchronous"`, `"storage"` or `"async_accepted"`. Required with Postgres.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub replication: Option<StoreReplication>,
     /// Postgres: `"required"` (default) or `"none_attested"`.
     #[serde(default)]
     pub rollback_reference: StoreRollbackReference,
     /// Postgres: this node's name in `GET /admin/cluster` and the lease row (a random suffix
     /// per process is added). Default: the `HOSTNAME` environment variable, else `attenuo`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub node_name: Option<String>,
     /// Postgres: how long a renewal holds the leader lease, by the database's clock. 1 to 60,
     /// default 5.
@@ -168,13 +168,13 @@ pub struct StoreSection {
     /// Postgres: the login that deletes pruned audit rows and marks anchors shipped (a member
     /// of `attenuo_prune` only). Same rules as `url`. Required with `[audit.sink]` or
     /// `[audit.retention] prune = "auto"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub prune_url: Option<String>,
     /// Postgres: a file holding the prune login's password.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub prune_password_file: Option<PathBuf>,
     /// Postgres: an environment variable holding the prune login's password.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub prune_password_env: Option<String>,
     /// Postgres on Kubernetes: the leader sets the label `attenuo.dev/role=leader` on its own
     /// pod, and `standby` when it stops leading, so a Service can select the leader. Needs

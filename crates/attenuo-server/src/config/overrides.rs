@@ -627,6 +627,55 @@ mod tests {
         assert_eq!(applied[0].key, "[admin_ui] enabled");
     }
 
+    /// Each node of a cluster shares one file and gets its own login from the environment
+    /// (the Helm chart and the compose demo do this), so the optional `[store]` keys that the
+    /// file leaves out can be set; the digest override cannot (a flag only).
+    #[test]
+    fn the_store_keys_a_file_leaves_out_can_be_set() {
+        let (cfg, applied) = load(
+            "[store]\nbackend = \"postgres\"\n",
+            &[
+                (
+                    "ATTENUO__STORE__URL",
+                    "postgres://attenuo_runtime_a@db.example/attenuo",
+                ),
+                ("ATTENUO__STORE__PASSWORD_ENV", "ATTENUO_STORE_PASSWORD"),
+                (
+                    "ATTENUO__STORE__TLS_CA_FILE",
+                    "/etc/attenuo/postgres/ca.crt",
+                ),
+                ("ATTENUO__STORE__REPLICATION", "storage"),
+                ("ATTENUO__STORE__NODE_NAME", "node-a"),
+                (
+                    "ATTENUO__STORE__PRUNE_URL",
+                    "postgres://attenuo_pruner@db.example/attenuo",
+                ),
+                (
+                    "ATTENUO__STORE__PRUNE_PASSWORD_ENV",
+                    "ATTENUO_PRUNE_PASSWORD",
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.store.url.as_deref(),
+            Some("postgres://attenuo_runtime_a@db.example/attenuo")
+        );
+        assert_eq!(
+            cfg.store.password_env.as_deref(),
+            Some("ATTENUO_STORE_PASSWORD")
+        );
+        assert_eq!(cfg.store.node_name.as_deref(), Some("node-a"));
+        assert!(cfg.store.replication.is_some());
+        assert!(cfg.store.prune_url.is_some());
+        assert_eq!(applied.len(), 7);
+        let e = refused(
+            "[store]\nbackend = \"postgres\"\n",
+            &[("ATTENUO__STORE__ACCEPT_CLUSTER_DIGESTS", "ab")],
+        );
+        assert!(e.contains("[store] has no key"), "{e}");
+    }
+
     #[test]
     fn a_nested_section_is_created_when_the_file_lacks_it() {
         let (cfg, applied) = load(
