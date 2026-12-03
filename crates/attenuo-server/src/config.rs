@@ -4475,7 +4475,8 @@ impl Config {
                 r.prune
             );
         }
-        if self.audit.sqlite_path == ":memory:" {
+        // On Postgres the log is the database's, whatever `sqlite_path` says.
+        if !self.store.is_postgres() && self.audit.sqlite_path == ":memory:" {
             anyhow::bail!(
                 "[audit.retention] prune = \"{}\" needs a file: [audit] sqlite_path is \
                  \":memory:\", which keeps nothing to prune",
@@ -5117,6 +5118,11 @@ mod tests {
         let mut c = auto("keep_seconds = 7776000\n");
         c.audit.sqlite_path = ":memory:".into();
         refused(c, ":memory:");
+        // On Postgres the log is the database's: the default `:memory:` is no refusal.
+        let mut c = auto("keep_seconds = 7776000\n");
+        c.audit.sqlite_path = ":memory:".into();
+        c.store.backend = StoreBackend::Postgres;
+        c.check_retention().unwrap();
         // The two keys with another mode refuse to start, so a typo in `prune` is not a
         // silent "never pruned".
         for mode in ["off", "manual"] {

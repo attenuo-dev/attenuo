@@ -350,3 +350,99 @@ async fn a_transaction_pooler_refuses_the_start() {
         .expect("a transaction pooler started");
     assert!(e.contains("pooler in transaction mode"), "{e}");
 }
+
+/// A webhook receiver that takes everything: its URL and the number of bodies taken.
+async fn receiver() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let taken = std::sync::Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::post(
+                |axum::extract::State(n): axum::extract::State<std::sync::Arc<AtomicUsize>>| async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(std::sync::Arc::clone(&taken));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, taken)
+}
+
+/// With `prune_url`, a node started from the file records an anchor it shipped
+/// (`shipped_at`), which only the prune login may write: a new term then reads it as shipped
+/// and does not ship it again (the known limit of PR 7b-2b, closed by the prune login).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prune_login_records_a_shipped_anchor() {
+    let test = "the_prune_login_records_a_shipped_anchor";
+    let Some(base) = base(test) else {
+        return;
+    };
+    if !throwaway(test) {
+        return;
+    }
+    let mut site = Site::new(base, true);
+    let (runtime, runtime_pw) = site.login("attenuo_runtime");
+    let (prune, prune_pw) = site.login("attenuo_prune");
+    let (hook, taken) = receiver().await;
+    let config = site.config(&format!(
+        "url = {runtime:?}\npassword_file = {:?}\nprune_url = {prune:?}\n\
+         prune_password_file = {:?}\n\n\
+         [audit]\ncheckpoint_every = 1\n\n\
+         [leases]\nretention_seconds = 0\nrun_state_retention_seconds = 0\n\
+         user_window_retention_seconds = 0\n\n\
+         [audit.retention]\nprune = \"manual\"\nmin_age_seconds = 0\n\n\
+         [audit.sink]\nkind = \"webhook\"\nurl = {hook:?}\n",
+        runtime_pw.display().to_string(),
+        prune_pw.display().to_string(),
+    ));
+    let node = start(config).await.expect("a node from [store]");
+    assert!(node.leads().await, "the only node never led");
+    // The takeover's records are in the log; prune through the first once the sink took
+    // its checkpoint (the prune guard waits for that).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let client = reqwest::Client::new();
+    loop {
+        let resp = client
+            .post(format!("{}/admin/audit/prune", node.url))
+            .bearer_auth(ADMIN)
+            .json(&serde_json::json!({"through": 1}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        if status == StatusCode::OK {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the prune never went: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let shipped = || {
+        let mut n = 0;
+        site.admin
+            .with_raw_tx(|tx| {
+                n = tx
+                    .value_i64("SELECT count(*) FROM audit_anchors WHERE shipped_at IS NOT NULL")?;
+                Ok(())
+            })
+            .unwrap();
+        n
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while shipped() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the anchor was not recorded as shipped ({} bodies taken)",
+            taken.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    node.stop().await;
+}
