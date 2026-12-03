@@ -78,7 +78,7 @@ use crate::error::{
     LIMIT_SPLIT_AT_ROOT,
 };
 use crate::routes::token::take_actor_token;
-use crate::routes::{audit_issuance_with, no_store, register_issued, IssueError};
+use crate::routes::{issuance_record, no_store, register_issued, IssueError};
 use crate::state::AppState;
 
 /// Does this `/token` request carry an IdP credential (rather than an attenuo token)?
@@ -451,8 +451,11 @@ pub(crate) async fn handle(
                 keys.push((key.as_str(), *until));
             }
             state.replay.use_all_once(&keys, now)?;
+            // The lease and its record commit together (one transaction on Postgres).
+            let unit = state.recorded.begin_change();
             register_issued(
                 state,
+                &*unit,
                 &issuer_keys.verifier,
                 &issued.token,
                 &issued.lease,
@@ -496,18 +499,22 @@ pub(crate) async fn handle(
             }
             // The same claims as a readable member of the record, with a digest of their full
             // values (SR-126); absent without the ceiling, so other records are unchanged.
-            if let Err(e) = audit_issuance_with(
-                state,
+            let record = issuance_record(
                 "token.root",
                 &issued.chain,
                 args,
                 binding,
                 ceiling_record,
                 now,
-            ) {
-                crate::routes::undo_issuance(state, &issued.lease, issued.expires_at, now);
-                return Err(e);
-            }
+            );
+            crate::routes::commit_issuance(
+                state,
+                unit,
+                vec![record],
+                &issued.lease,
+                issued.expires_at,
+                now,
+            )?;
             Ok::<_, ApiError>(issued)
         })
         .await?;

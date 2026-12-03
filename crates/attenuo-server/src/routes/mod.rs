@@ -124,6 +124,10 @@ impl From<attenuo_audit::AuditError> for IssueError {
 /// meanwhile cannot make it fail. Every mint path (token exchange, dev root, IdP intake) comes
 /// through here.
 ///
+/// The writes go through `unit`, which the caller commits with the issuance record
+/// ([`commit_issuance`]): on Postgres the lease, everything recorded with it, its hop limits
+/// and the record commit together (plan PR 7b-2c).
+///
 /// The lease expiry is [`AppState::initial_lease_expiry`]. What goes with the lease: the
 /// binding, the digest of the chain exactly as the signed token carries it
 /// (`LeaseRegistry::bind`), so an AuthZEN body chain can later be matched against what was
@@ -135,8 +139,10 @@ impl From<attenuo_audit::AuditError> for IssueError {
 /// windows. Written together, a revocation by user either commits first (and this lease is a
 /// grant made after it) or finds the lease and revokes it: it cannot land between the lease
 /// and its subject and miss a token that is then handed out.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_issued(
     state: &AppState,
+    unit: &dyn attenuo_audit::ChangeUnit,
     verifier: &attenuo_token::Verifier,
     token: &str,
     lease: &LeaseId,
@@ -160,7 +166,7 @@ pub(crate) fn register_issued(
     .with_cnf(verified.claims.cnf.clone());
     // The store refuses a parent revoked since the caller's chain check (or any lease above
     // it): the same answer as that check gives, so the race changes nothing a client sees.
-    state.leases.register_issued(&issued).map_err(|e| match e {
+    unit.register_issued(&issued).map_err(|e| match e {
         attenuo_audit::AuditError::LeaseRevoked(id) => {
             IssueError::AncestorRevoked(cannot_delegate(
                 crate::authz::REASON_LEASE_REVOKED,
@@ -170,7 +176,8 @@ pub(crate) fn register_issued(
         e => e.into(),
     })?;
     // Run limits (ADR-0010): keep the hop's limits as issued (after clamping), for the admin
-    // console. Display only, so a failure is logged and the issuance stands.
+    // console. Display only, so a failure is logged and the issuance stands (in the unit,
+    // a failed write leaves the others as they were).
     if let Some(hop) = chain.hops.last() {
         let limited: Vec<HopLimit> = hop
             .capabilities
@@ -185,7 +192,7 @@ pub(crate) fn register_issued(
             })
             .collect();
         if !limited.is_empty() {
-            if let Err(e) = state.leases.record_hop_limits(lease, &limited) {
+            if let Err(e) = unit.record_hop_limits(lease, &limited) {
                 tracing::warn!(error = %e, lease = %lease.0, "could not keep the hop's limits for the console");
             }
         }
@@ -366,29 +373,131 @@ pub(crate) fn append_taken(
     match appended {
         Ok(_) => Some(id),
         Err(e) => {
-            state.metrics.admin_action_unaudited(tool);
-            // The words the log said before the record was added to the line.
-            let what = match tool {
-                "admin.lease.revoke" => "admin revoke",
-                "admin.keys.reload" => "keys reload",
-                "admin.budget.refund" => "budget refund",
-                "admin.operators.reload" => "operators reload",
-                "admin.agents.reload" => "agents reload",
-                other => other,
-            };
-            tracing::error!(
-                error = %e,
-                // The record may be in the log after all (ADR-0037 section 10).
-                may_be_in_log = e.may_be_in_log(),
-                tool,
-                operator = %actor.name,
-                operator_subject = %actor.subject(),
-                arguments = %arguments,
-                record = %logged,
-                "{what} was not audited: it took effect without its audit record, and the \
-                 record it would have had is in this line"
-            );
+            log_unaudited(state, actor, tool, arguments, &logged, &e);
             None
+        }
+    }
+}
+
+/// An operator's action that took effect without its audit record (`logged`, the record as
+/// JSON): logged at error level with the record, and counted in
+/// `admin_actions_unaudited_total{tool}`.
+pub(crate) fn log_unaudited(
+    state: &AppState,
+    actor: &AdminIdentity,
+    tool: &str,
+    arguments: &Value,
+    logged: &str,
+    e: &attenuo_audit::AuditError,
+) {
+    state.metrics.admin_action_unaudited(tool);
+    // The words the log said before the record was added to the line.
+    let what = match tool {
+        "admin.lease.revoke" => "admin revoke",
+        "admin.keys.reload" => "keys reload",
+        "admin.budget.refund" => "budget refund",
+        "admin.operators.reload" => "operators reload",
+        "admin.agents.reload" => "agents reload",
+        other => other,
+    };
+    tracing::error!(
+        error = %e,
+        // The record may be in the log after all (ADR-0037 section 10).
+        may_be_in_log = e.may_be_in_log(),
+        tool,
+        operator = %actor.name,
+        operator_subject = %actor.subject(),
+        arguments = %arguments,
+        record = %logged,
+        "{what} was not audited: it took effect without its audit record, and the \
+         record it would have had is in this line"
+    );
+}
+
+/// What a revocation changed, for its record: the leases the record names, its arguments,
+/// and how many leases it revoked.
+pub(crate) type RevocationShown<'a, T> = &'a dyn Fn(&T) -> (Vec<LeaseId>, Value, u64);
+
+/// The revocation made again with its record pending, given the record it writes.
+pub(crate) type RevokeAgain<'a, T> =
+    &'a dyn Fn(
+        &dyn attenuo_audit::PendingRecords,
+        &dyn Fn(&T) -> DecisionRecord,
+    ) -> Result<attenuo_audit::Recorded<T>, attenuo_audit::AuditError>;
+
+/// Commit the unit of an operator's revocation (`unit`, whose revocation answered `value`)
+/// with its record (tool `admin.lease.revoke`), and answer what the revocation did and the
+/// record's id. A revocation always applies; only its record may be missing:
+///
+/// - on SQLite the revocation is in the store once the unit's write succeeded, and a record
+///   that cannot be written is logged and counted ([`log_unaudited`]), as before units;
+/// - on Postgres a unit that did not commit wrote nothing (or, when its outcome is unknown,
+///   maybe all of it), so the revocation is made again with its record pending (`again`,
+///   [`attenuo_audit::PendingRecords`]): never refused at the log's bound, it is chained
+///   once the log takes it, and the answer names it. Should that fail too, the revocation
+///   is made alone (`plain`) and its record logged as unaudited, as before units; a failure
+///   of that is the route's error.
+///
+/// The record uses the checkpoint slack when the revocation revoked a lease ([`Slack`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_revocation<T>(
+    state: &AppState,
+    actor: &AdminIdentity,
+    unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
+    value: T,
+    shown: RevocationShown<'_, T>,
+    again: RevokeAgain<'_, T>,
+    plain: &dyn Fn() -> Result<T, attenuo_audit::AuditError>,
+    now: OffsetDateTime,
+) -> Result<(T, Option<uuid::Uuid>), attenuo_audit::AuditError> {
+    const TOOL: &str = "admin.lease.revoke";
+    let record_of = |v: &T| {
+        let (leases, arguments, _) = shown(v);
+        admin_record(
+            actor,
+            TOOL,
+            Decision::Allow,
+            REASON_ADMIN_ACTION,
+            leases,
+            arguments,
+            now,
+        )
+    };
+    let (_, arguments, revoked) = shown(&value);
+    let record = record_of(&value);
+    let id = record.id;
+    let logged = serde_json::to_string(&record).unwrap_or_default();
+    let opts = attenuo_audit::ChainOptions {
+        slack: revoked > 0,
+        ..attenuo_audit::ChainOptions::default()
+    };
+    let Err(failed) = commit_recorded(state, unit, vec![record], opts) else {
+        return Ok((value, Some(id)));
+    };
+    let Some(pending) = state.recorded.as_pending() else {
+        // The revocation is in the store; its record is not.
+        log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
+        return Ok((value, None));
+    };
+    tracing::warn!(
+        error = %failed.error,
+        may_be_in_log = failed.error.may_be_in_log(),
+        "a revocation and its record did not commit; revoking again, its record pending"
+    );
+    match again(pending, &record_of) {
+        Ok(r) => {
+            let id = uuid::Uuid::parse_str(&r.record_id).ok();
+            // A unit whose outcome is unknown may have revoked them already: what it saw
+            // is the answer then.
+            Ok((if failed.applied { value } else { r.value }, id))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the revocation with a pending record failed too");
+            let value = plain()?;
+            let (_, arguments, _) = shown(&value);
+            let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
+            log_unaudited(state, actor, TOOL, &arguments, &logged, &e);
+            Ok((value, None))
         }
     }
 }
@@ -473,37 +582,24 @@ pub(crate) fn admin_record(
     }
 }
 
-/// Record a token issuance in the audit log.
+/// The record of a token issuance.
 ///
 /// The audit log stores decision records only, so an issuance is written as an `allow` with
 /// reason `token_issued`, server `attenuo` and tool `token.exchange` (or `token.root` for a
-/// dev root mint). The chain is the *new* chain, so the record names the new hop's agent and
+/// root token). The chain is the *new* chain, so the record names the new hop's agent and
 /// lease; the arguments (actor, requested capabilities) are stored as a digest like any call.
 /// `binding` records whether the new token is bound to a key (`dpop_bound`, SR-24) or to a
-/// TLS client certificate (`cert_bound`, RFC 8705 §3).
-pub(crate) fn audit_issuance(
-    state: &AppState,
-    tool: &str,
-    chain: &DelegationChain,
-    arguments: Value,
-    binding: Binding,
-    now: OffsetDateTime,
-) -> Result<uuid::Uuid, ApiError> {
-    audit_issuance_with(state, tool, chain, arguments, binding, None, now)
-}
-
-/// [`audit_issuance`], with the record's `id_jag_ceiling` member for a root token minted
-/// under `[idps.id_jag_ceiling]` (SR-126). `None` gives exactly the record of
-/// [`audit_issuance`].
-pub(crate) fn audit_issuance_with(
-    state: &AppState,
+/// TLS client certificate (`cert_bound`, RFC 8705 §3). `ceiling` is the record's
+/// `id_jag_ceiling` member for a root token minted under `[idps.id_jag_ceiling]` (SR-126);
+/// `None` leaves it out.
+pub(crate) fn issuance_record(
     tool: &str,
     chain: &DelegationChain,
     arguments: Value,
     binding: Binding,
     ceiling: Option<attenuo_core::CeilingInfo>,
     now: OffsetDateTime,
-) -> Result<uuid::Uuid, ApiError> {
+) -> DecisionRecord {
     let kind = if tool == "token.root" {
         RecordKind::RootToken
     } else {
@@ -511,35 +607,64 @@ pub(crate) fn audit_issuance_with(
     };
     let mut record = event_record(kind, tool, chain, arguments, binding, now);
     record.id_jag_ceiling = ceiling;
-    let id = append_audit(state, record)?;
-    state.metrics.token_issued(if tool == "token.root" {
+    record
+}
+
+/// Commit the unit of an issuance ([`register_issued`]) with its records, the issuance record
+/// first. When they cannot be written, the issuance must not be usable: the token is dropped
+/// unanswered, and a lease the unit may have left in the store is revoked
+/// ([`undo_issuance`]); on Postgres nothing was written, unless the commit's outcome is
+/// unknown. Counted in `tokens_issued_total` once written.
+pub(crate) fn commit_issuance(
+    state: &AppState,
+    unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
+    records: Vec<DecisionRecord>,
+    lease: &LeaseId,
+    token_exp: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let root = records.first().is_some_and(|r| r.tool == "token.root");
+    if let Err(failed) =
+        commit_recorded(state, unit, records, attenuo_audit::ChainOptions::default())
+    {
+        state.metrics.audit_append_error();
+        if failed.applied {
+            undo_issuance(state, lease, token_exp, now);
+        }
+        return Err(failed.error.into());
+    }
+    state.metrics.token_issued(if root {
         TokenKind::Root
     } else {
         TokenKind::Exchange
     });
-    Ok(id)
+    Ok(())
 }
 
-/// Record a server-performed event (issuance, lease renewal) as an `allow` decision record
-/// (reason `token_issued`, or `lease_renewed` for a renewal), server `attenuo` and `tool` naming the event, and the record's
-/// `dpop_bound` and `cert_bound` flags.
-pub(crate) fn audit_event(
+/// Commit `unit` with `records` ([`attenuo_audit::ChangeUnit::commit_with`]), timed as an
+/// append (`audit_append_seconds`, `audit_append_total`).
+pub(crate) fn commit_recorded(
     state: &AppState,
-    kind: RecordKind,
-    tool: &str,
-    chain: &DelegationChain,
-    arguments: Value,
-    binding: Binding,
-    now: OffsetDateTime,
-) -> Result<uuid::Uuid, ApiError> {
-    append_audit(
-        state,
-        event_record(kind, tool, chain, arguments, binding, now),
-    )
+    unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
+    records: Vec<DecisionRecord>,
+    opts: attenuo_audit::ChainOptions,
+) -> Result<Vec<attenuo_audit::AuditEntry>, attenuo_audit::ChangeFailed> {
+    let mut applied = false;
+    state
+        .metrics
+        .time_audit_append(|| {
+            unit.commit_with(records, opts).map_err(|f| {
+                applied = f.applied;
+                f.error
+            })
+        })
+        .map_err(|error| attenuo_audit::ChangeFailed { error, applied })
 }
 
-/// The record [`audit_event`] appends.
-fn event_record(
+/// The record of a server-performed event (issuance, lease renewal): an `allow` decision
+/// record (reason `token_issued`, or `lease_renewed` for a renewal), server `attenuo` and
+/// `tool` naming the event, and the record's `dpop_bound` and `cert_bound` flags.
+pub(crate) fn event_record(
     kind: RecordKind,
     tool: &str,
     chain: &DelegationChain,

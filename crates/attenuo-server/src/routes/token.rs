@@ -97,7 +97,7 @@ use serde_json::{json, Map, Value};
 use time::OffsetDateTime;
 
 use super::extract::Body;
-use super::{audit_issuance, cannot_delegate, no_store, register_issued, IssueError};
+use super::{cannot_delegate, issuance_record, no_store, register_issued, IssueError};
 use crate::actor::{VerifiedActor, ACTOR_TOKEN_TYPE};
 use crate::client_cert::ClientCertificate;
 use crate::clientauth;
@@ -741,8 +741,11 @@ fn exchange_verified(
     let parent_lease = parent.chain.hops.last().map(|h| &h.lease);
     // A revocation of an ancestor that landed after the chain check above is refused here,
     // as that check refuses it: the token just minted is dropped with its lease unregistered.
+    // The lease and its record commit together (one transaction on Postgres).
+    let unit = state.recorded.begin_change();
     register_issued(
         state,
+        &*unit,
         &issuer_keys.verifier,
         &resp.access_token,
         &resp.lease,
@@ -786,11 +789,9 @@ fn exchange_verified(
     if let Some(c) = client_cert {
         args["client_cert"] = c;
     }
-    if let Err(e) = audit_issuance(state, EXCHANGE_TOOL, &issued.chain, args, binding, now) {
-        // An issuance we cannot record must not be usable.
-        super::undo_issuance(state, &resp.lease, hop.expires_at, now);
-        return Err(e.into());
-    }
+    // An issuance we cannot record must not be usable.
+    let record = issuance_record(EXCHANGE_TOOL, &issued.chain, args, binding, None, now);
+    super::commit_issuance(state, unit, vec![record], &resp.lease, hop.expires_at, now)?;
     tracing::info!(
         // Caller-controlled strings are Debug-formatted (SR-18).
         subject = ?state

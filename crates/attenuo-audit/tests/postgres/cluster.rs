@@ -1190,7 +1190,10 @@ fn call(
         ("PendingRecords", "wait_recorded") => {
             unit(log.wait_recorded("r1", Duration::from_millis(100)))
         }
-        ("RecordedChanges", "begin_change") => unit(Ok(drop(log.begin_change()))),
+        ("RecordedChanges", "begin_change") => {
+            drop(log.begin_change());
+            Ok(())
+        }
         ("RecordedChanges", "atomic") => unit(Ok(log.atomic())),
         ("RecordedChanges", "as_pending") => unit(Ok(log.as_pending().is_some())),
         ("ChangeUnit", "register_issued") => in_unit(log, |u| u.register_issued(&issued)),

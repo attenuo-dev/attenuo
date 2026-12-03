@@ -437,6 +437,18 @@ impl TwoStep {
         }
     }
 
+    /// Units over `leases` and a log reached only as a sink (a pipeline built over its own
+    /// stores, as the tests and benches build one): no lock, and [`ChainOptions::slack`] is a
+    /// plain append.
+    pub fn over_sink(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditSink>) -> Self {
+        Self {
+            leases,
+            log,
+            slack_log: None,
+            one_at_a_time: None,
+        }
+    }
+
     /// Units over `leases` and `log` (the memory stores), one at a time: each holds one lock
     /// from its start to its end, so no other unit's writes or records come between its own.
     /// The log has no bound: [`ChainOptions::slack`] is a plain append.

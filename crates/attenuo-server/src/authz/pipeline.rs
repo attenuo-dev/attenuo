@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use attenuo_audit::{
-    Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChargeOutcome, Holder,
-    LeaseCnf, LeaseStore, RunLabel,
+    Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChainOptions, ChangeUnit,
+    ChargeOutcome, Holder, LeaseCnf, LeaseStore, RecordedChanges, RunLabel, TwoStep,
 };
 use attenuo_core::fingerprint::{fingerprints, pinned_arguments, Fingerprint};
 use attenuo_core::limits::{
@@ -113,6 +113,10 @@ pub struct Pipeline {
     pub(super) policy: Arc<SharedPolicy>,
     leases: Arc<dyn LeaseStore>,
     audit: Arc<dyn AuditSink>,
+    /// Change units over `leases` and `audit`: a decision's charge and the approval it takes,
+    /// an approval's creation, and a result's labels commit with their records
+    /// ([`Pipeline::with_recorded`]).
+    recorded: Arc<dyn RecordedChanges>,
     metrics: Arc<Metrics>,
     /// `[approvals] ttl_seconds`.
     approval_ttl: time::Duration,
@@ -234,11 +238,14 @@ impl Pipeline {
             (leases.sync_file(), audit.sync_file()),
             (Some(a), Some(b)) if a == b
         );
+        let recorded: Arc<dyn RecordedChanges> =
+            Arc::new(TwoStep::over_sink(leases.clone(), audit.clone()));
         Self {
             charge_sync_on_append,
             policy,
             leases,
             audit,
+            recorded,
             metrics: Metrics::new(),
             approval_ttl: time::Duration::seconds(
                 i64::try_from(crate::config::DEFAULT_APPROVAL_TTL_SECONDS).unwrap_or(i64::MAX),
@@ -416,6 +423,14 @@ impl Pipeline {
     /// pipeline's, the routes' and, through the authorizer, the proxy's.
     pub fn subject_log(&self) -> &attenuo_proxy::SubjectLog {
         &self.subject_log
+    }
+
+    /// Write each change and its records through `recorded` (the server's stores' units:
+    /// one transaction on Postgres) instead of the default, which applies each change and
+    /// then appends its records. `recorded` must be over the same stores as the pipeline.
+    pub fn with_recorded(mut self, recorded: Arc<dyn RecordedChanges>) -> Self {
+        self.recorded = recorded;
+        self
     }
 
     /// Report decisions and audit failures to a shared [`Metrics`] instead of a private one.
@@ -605,6 +620,9 @@ impl Pipeline {
         let mut label_sources = Vec::new();
         // The record id is fixed first: a taken approval names the decision that consumed it.
         let decision_id = Uuid::new_v4();
+        // The approval the call takes, its charge and its record commit together (one
+        // transaction on Postgres; on SQLite each write applies at once, as before units).
+        let unit = self.recorded.begin_change();
         let mut taken: Option<Approval> = None;
         // A granted approval of another holder this call was refused (ADR-0027).
         let mut refused_approval: Option<String> = None;
@@ -637,11 +655,17 @@ impl Pipeline {
                 let holder = holder_of(ctx);
                 let took = match ctx.approval_token.as_deref() {
                     Some(token) => self
-                        .take_presented(chain, call, token, holder, decision_id, now)
+                        .take_presented(&*unit, chain, call, token, holder, decision_id, now)
                         .map(Some),
-                    None => {
-                        self.take_approval(chain, call, holder, decision_id, now, &mut diagnostics)
-                    }
+                    None => self.take_approval(
+                        &*unit,
+                        chain,
+                        call,
+                        holder,
+                        decision_id,
+                        now,
+                        &mut diagnostics,
+                    ),
                 };
                 match took {
                     Err(refusal) => {
@@ -703,8 +727,7 @@ impl Pipeline {
             let charging = charge_span.enter();
             // Per-user windows go in the same transaction (run limits phase 3).
             let defer = self.charge_sync_on_append;
-            let outcome = self
-                .leases
+            let outcome = unit
                 .charge_windowed(&id, &budget.charges, &budget.windows, now, defer)
                 .map(|(outcome, owed)| {
                     sync_on_append = owed;
@@ -771,12 +794,18 @@ impl Pipeline {
                 }
             }
         }
-        // The charge is committed: the run's next decision may read the figures.
-        drop(run_guard);
+        // The charge is committed: the run's next decision may read the figures. Where the
+        // charge commits with the record (Postgres), only once the unit commits, below.
+        let run_guard = if self.recorded.atomic() {
+            run_guard
+        } else {
+            drop(run_guard);
+            None
+        };
         // An approval is spent only by a call it let through.
         if !decision.is_allow() {
             if let Some(a) = taken.take() {
-                self.give_back(&a, decision_id);
+                Self::give_back_in(&*unit, &a, decision_id);
             }
         }
         // ADR-0033: the policy gates the call, and the request did not prove the binding of
@@ -842,18 +871,30 @@ impl Pipeline {
         // deferred `sum` charge is durable once this synced append returns, before the call is
         // answered or forwarded; if the append fails, the charge is refunded below.
         let t2 = Instant::now();
+        let mut applied = false;
         let appended = crate::telemetry::stage_span!("attenuo.audit_append").in_scope(|| {
-            let appended = if sync_on_append {
-                self.audit.append_synced(record)
-            } else {
-                self.audit.append(record)
+            let opts = ChainOptions {
+                synced: sync_on_append,
+                ..ChainOptions::default()
             };
+            let appended = unit
+                .commit_with(vec![record], opts)
+                .map_err(|f| {
+                    applied = f.applied;
+                    f.error
+                })
+                .and_then(|mut entries| {
+                    entries.pop().ok_or_else(|| {
+                        attenuo_audit::AuditError::Storage("no entry for the record".into())
+                    })
+                });
             if let Ok(entry) = &appended {
                 tracing::Span::current().record("attenuo.audit.seq", otel_int(entry.seq));
             }
             appended
         });
         let append_time = t2.elapsed();
+        drop(run_guard);
         self.metrics.observe_audit_append(append_time);
         self.metrics.audit_append_result(appended.is_ok());
         let lease_time = t1 - t0;
@@ -936,10 +977,11 @@ impl Pipeline {
                 tracing::error!(error = %e, "audit append failed; denying");
                 self.metrics.audit_append_error();
                 // ADR-0037 section 10: a record that may be in the log keeps its charge and
-                // its approval; only a record confirmed absent gives them back.
-                if e.may_be_in_log() {
+                // its approval; only a record confirmed absent gives them back. A unit that
+                // wrote nothing (Postgres) has nothing to give back.
+                if applied && e.may_be_in_log() {
                     self.keep_unsettled(decision_id, any_charged, taken.is_some());
-                } else {
+                } else if applied {
                     if let Some(a) = &taken {
                         self.give_back(a, decision_id);
                     }
@@ -984,8 +1026,10 @@ impl Pipeline {
     /// `approval_invalid`) when the call has a granted approval that was asked for with a
     /// holder binding this request did not prove: it is left granted for its holder, and the
     /// call is not gated again, so no second approval is asked for.
+    #[allow(clippy::too_many_arguments)]
     fn take_approval(
         &self,
+        unit: &dyn ChangeUnit,
         chain: &DelegationChain,
         call: &ToolCall,
         holder: Holder<'_>,
@@ -996,7 +1040,7 @@ impl Pipeline {
         let (Some(chain_id), Some(hop)) = (chain_id_of(chain), chain.hops.last()) else {
             return Ok(None);
         };
-        match self.leases.take_approval(
+        match unit.take_approval(
             &LeaseId::new(chain_id),
             &hop.lease,
             &call.call_hash(),
@@ -1053,8 +1097,10 @@ impl Pipeline {
     /// Take the approval a presented approval token names, after checking the token (see the
     /// module docs, step 3). `Err` is the reason it was refused, for the diagnostics; the
     /// decision is then `approval_invalid`. A store error refuses too (fail closed).
+    #[allow(clippy::too_many_arguments)]
     fn take_presented(
         &self,
+        unit: &dyn ChangeUnit,
         chain: &DelegationChain,
         call: &ToolCall,
         token: &str,
@@ -1088,7 +1134,7 @@ impl Pipeline {
                     .then(|| claims.jti.clone()),
             })?;
         let chain_id = LeaseId::new(chain_id);
-        match self.leases.take_approval_by_id(
+        match unit.take_approval_by_id(
             &claims.jti,
             &chain_id,
             &hop.lease,
@@ -1342,7 +1388,15 @@ impl Pipeline {
         }
     }
 
-    /// Undo a take for a decision that did not go through.
+    /// Undo a take, in the decision's unit, for a decision that did not go through.
+    fn give_back_in(unit: &dyn ChangeUnit, approval: &Approval, decision_id: Uuid) {
+        if let Err(e) = unit.restore_approval(&approval.id, &decision_id.to_string()) {
+            // The approval stays spent: the user approves again. Fails closed.
+            tracing::error!(error = %e, approval = %approval.id, "could not give an approval back");
+        }
+    }
+
+    /// Undo a take for a decision whose unit did not commit with its record.
     fn give_back(&self, approval: &Approval, decision_id: Uuid) {
         if let Err(e) = self
             .leases
@@ -1498,7 +1552,10 @@ impl Pipeline {
             jkt: holder.jkt.map(str::to_owned),
             x5t_s256: holder.x5t_s256.map(str::to_owned),
         };
-        let (stored, created) = match self.leases.create_approval(&wanted) {
+        // The approval and its request record commit together (one transaction on
+        // Postgres). A call that joins a pending approval writes nothing.
+        let unit = self.recorded.begin_change();
+        let (stored, created) = match unit.create_approval(&wanted) {
             Ok(v) => v,
             // SR-92: the run has as many approvals waiting as an operator is asked to follow.
             Err(e @ attenuo_audit::AuditError::TooManyPendingApprovals { .. }) => {
@@ -1537,11 +1594,22 @@ impl Pipeline {
             info.call_hash = Some(call_hash);
             info.expires_at = Some(stored.expires_at);
             record.approval = Some(info);
-            if let Err(e) = self.metrics.time_audit_append(|| self.audit.append(record)) {
-                // A request that cannot be recorded is not offered for approval.
+            let mut applied = false;
+            let committed = self.metrics.time_audit_append(|| {
+                unit.commit_with(vec![record], ChainOptions::default())
+                    .map_err(|f| {
+                        applied = f.applied;
+                        f.error
+                    })
+            });
+            if let Err(e) = committed {
+                // A request that cannot be recorded is not offered for approval: nothing to
+                // drop when the unit wrote nothing (Postgres).
                 tracing::error!(error = %e, "approval_request append failed; dropping the approval");
                 self.metrics.audit_append_error();
-                self.drop_unrecorded_request(&stored, now);
+                if applied {
+                    self.drop_unrecorded_request(&stored, now);
+                }
                 diagnostics.push(format!("approval request could not be recorded: {e}"));
                 return None;
             }
@@ -1748,34 +1816,55 @@ impl Pipeline {
             fingerprints: spans.len() as u64,
         };
         let record = DecisionRecord::tool_result(now, chain, call, decision_id, info);
-        let entry = self
-            .metrics
-            .time_audit_append(|| self.audit.append(record))
-            .map_err(|e| {
-                tracing::error!(error = %e, "tool_result append failed; withholding the result");
-                self.metrics.audit_append_error();
+        let append_failed = |e: attenuo_audit::AuditError| {
+            tracing::error!(error = %e, "tool_result append failed; withholding the result");
+            self.metrics.audit_append_error();
+            REASON_LABEL_ERROR.to_string()
+        };
+        let entry = if label == OutputLabel::Untrusted {
+            // The record, the run's label naming its seq and the span index commit together
+            // (one transaction on Postgres). The run's root is held first, as the span index
+            // holds it, so that no unit waits for the log's head while holding a run another
+            // waits for.
+            let chain_id = chain_id_of(chain).ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
+            let chain_id = LeaseId::new(chain_id);
+            let unit = self.recorded.begin_change();
+            unit.hold_run(&chain_id).map_err(|e| {
+                tracing::error!(error = %e, "run label write failed; withholding the result");
                 REASON_LABEL_ERROR.to_string()
             })?;
-        if label == OutputLabel::Untrusted {
-            let chain_id = chain_id_of(chain).ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
+            let entry = self
+                .metrics
+                .time_audit_append(|| {
+                    unit.chain(vec![record], ChainOptions::default())
+                        .and_then(|mut entries| {
+                            entries.pop().ok_or_else(|| {
+                                attenuo_audit::AuditError::Storage("no entry for the record".into())
+                            })
+                        })
+                })
+                .map_err(append_failed)?;
             let run_label = RunLabel {
                 source: format!("{}/{}", call.server, call.tool),
                 decision_id: decision_id.to_string(),
                 seq: entry.seq,
                 at: now,
             };
-            let chain_id = LeaseId::new(chain_id);
-            self.leases.add_label(&chain_id, &run_label).map_err(|e| {
+            unit.add_label(&chain_id, &run_label).map_err(|e| {
                 tracing::error!(error = %e, "run label write failed; withholding the result");
                 REASON_LABEL_ERROR.to_string()
             })?;
-            self.leases
-                .add_spans(&chain_id, entry.seq, spans)
-                .map_err(|e| {
-                    tracing::error!(error = %e, "span index write failed; withholding the result");
-                    REASON_LABEL_ERROR.to_string()
-                })?;
-        }
+            unit.add_spans(&chain_id, entry.seq, spans).map_err(|e| {
+                tracing::error!(error = %e, "span index write failed; withholding the result");
+                REASON_LABEL_ERROR.to_string()
+            })?;
+            unit.commit().map_err(|f| append_failed(f.error))?;
+            entry
+        } else {
+            self.metrics
+                .time_audit_append(|| self.audit.append(record))
+                .map_err(append_failed)?
+        };
         self.metrics.result_recorded(label);
         // The proxy's `attenuo.record_result` span, carried onto this thread.
         let span = tracing::Span::current();

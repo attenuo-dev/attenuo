@@ -27,7 +27,7 @@ use time::Duration;
 
 use super::extract::Body;
 use super::{
-    audit_admin, audit_issuance, no_store, parse_json, register_issued, IssueError,
+    audit_admin, issuance_record, no_store, parse_json, register_issued, IssueError,
     REASON_ADMIN_ACTION,
 };
 use crate::config::{capability_set, CapSpec, RootGrant};
@@ -147,8 +147,11 @@ fn mint_root_sync(
             },
         )
         .map_err(crate::error::mint_refusal)?;
+    // The lease and its issuance record commit together (one transaction on Postgres).
+    let unit = state.recorded.begin_change();
     register_issued(
         state,
+        &*unit,
         &keys.verifier,
         &issued.token,
         &issued.lease,
@@ -165,20 +168,27 @@ fn mint_root_sync(
         "agent": req.agent,
         "lease": issued.lease,
     });
-    let recorded =
-        audit_issuance(state, "token.root", &issued.chain, args, binding, now).and_then(|_| {
-            audit_admin(
-                state,
-                who,
-                "admin.root_token",
-                Decision::Allow,
-                REASON_ADMIN_ACTION,
-                vec![issued.lease.clone()],
-                admin_args,
-                now,
-            )
-        });
-    if let Err(e) = recorded {
+    let record = issuance_record("token.root", &issued.chain, args, binding, None, now);
+    super::commit_issuance(
+        state,
+        unit,
+        vec![record],
+        &issued.lease,
+        issued.expires_at,
+        now,
+    )?;
+    // The admin record after, in its own append, as before units: a log whose bound of unsigned
+    // entries is one (`[audit] checkpoint_every = 1`) takes one record per commit.
+    if let Err(e) = audit_admin(
+        state,
+        who,
+        "admin.root_token",
+        Decision::Allow,
+        REASON_ADMIN_ACTION,
+        vec![issued.lease.clone()],
+        admin_args,
+        now,
+    ) {
         super::undo_issuance(state, &issued.lease, issued.expires_at, now);
         return Err(e);
     }

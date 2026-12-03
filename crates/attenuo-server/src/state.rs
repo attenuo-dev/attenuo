@@ -43,6 +43,10 @@ pub struct AppState {
     pub checkpoint_interval: std::time::Duration,
     /// The lease registry. It shares the audit log's SQLite file unless that is `:memory:`.
     pub leases: Arc<dyn ServerStore>,
+    /// Change units over [`leases`](Self::leases) and [`audit`](Self::audit): a change and
+    /// its audit records commit together on Postgres, and one after the other on SQLite
+    /// (plan PR 7b-2c).
+    pub recorded: Arc<dyn attenuo_audit::RecordedChanges>,
     /// `[leases] session_retention_seconds`; `None` when session bindings are never pruned.
     pub session_retention: Option<Duration>,
     /// `[leases] retention_seconds`; `None` when lease trees are never pruned.
@@ -393,7 +397,7 @@ impl AppState {
         let keys = SharedKeys::new(
             IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
         );
-        let (audit, leases, store_fence, leadership) = open_storage(
+        let (audit, leases, recorded, store_fence, leadership) = open_storage(
             &config.audit,
             signer,
             metrics.clone(),
@@ -474,6 +478,7 @@ impl AppState {
             None => None,
         };
         let mut pipeline = Pipeline::new(policy, leases.clone(), audit.clone())
+            .with_recorded(recorded.clone())
             .with_metrics(metrics.clone())
             .with_approval_ttl(config.approvals.ttl())
             .with_decline_block(config.approvals.decline_block())
@@ -566,6 +571,7 @@ impl AppState {
                 config.audit.checkpoint_interval_seconds,
             ),
             leases,
+            recorded,
             session_retention: config.leases.session_retention(),
             lease_retention: config.leases.retention(),
             run_state_retention: config.leases.run_state_retention(),
@@ -1189,9 +1195,21 @@ fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 type OpenedStores = (
     Arc<dyn AuditStore>,
     Arc<dyn ServerStore>,
+    Arc<dyn attenuo_audit::RecordedChanges>,
     Option<attenuo_audit::WriterFence>,
     crate::cluster::Leadership,
 );
+
+/// The change units of the SQLite stores: each change applies at once and its records are
+/// appended after it (`attenuo_audit::TwoStep`), as the routes wrote them before units.
+fn two_step(
+    audit: &Arc<dyn AuditStore>,
+    leases: &Arc<dyn ServerStore>,
+) -> Arc<dyn attenuo_audit::RecordedChanges> {
+    let log: Arc<dyn attenuo_audit::AuditLog> = audit.clone();
+    let leases: Arc<dyn attenuo_audit::LeaseStore> = leases.clone();
+    Arc::new(attenuo_audit::TwoStep::new(leases, log))
+}
 
 /// The store [`AppState`] opens.
 pub(crate) enum Storage {
@@ -1287,7 +1305,9 @@ fn open_storage(
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
         let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
-        return Ok((audit, leases, None, leadership));
+        let audit: Arc<dyn AuditStore> = audit;
+        let recorded = two_step(&audit, &leases);
+        return Ok((audit, leases, recorded, None, leadership));
     }
     let p = Path::new(path);
     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1352,7 +1372,9 @@ fn open_storage(
         "audit store opened (WAL)"
     );
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
-    Ok((audit, leases, Some(fence), leadership))
+    let audit: Arc<dyn AuditStore> = audit;
+    let recorded = two_step(&audit, &leases);
+    Ok((audit, leases, recorded, Some(fence), leadership))
 }
 
 /// The Postgres stores of a node with a leader lease of `leader` (ADR-0037 section 2): the
@@ -1397,9 +1419,12 @@ fn open_postgres(
         leads = leadership.is_serving(),
         "Postgres store opened (experimental); this node holds the leader lease or waits for it"
     );
-    let audit: Arc<dyn AuditStore> = Arc::new(audit);
+    // Each change and its records commit in one transaction (plan PR 7b-2c).
+    let audit = Arc::new(audit);
+    let recorded: Arc<dyn attenuo_audit::RecordedChanges> = audit.clone();
+    let audit: Arc<dyn AuditStore> = audit;
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
-    Ok((audit, leases, None, leadership))
+    Ok((audit, leases, recorded, None, leadership))
 }
 
 /// Refuse a database whose directory is on a network filesystem, unless `allow` (the
