@@ -1831,6 +1831,32 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 mod tests {
     use super::*;
 
+    /// At start a node whose clock is more than five times `[store] max_clock_skew_ms` off
+    /// the database's (beyond the measure's uncertainty) is refused, and so is one whose gap
+    /// could not be measured (ADR-0037 section 11, plan PR 11).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_start_refuses_a_clock_past_five_times_the_bound() {
+        let bound = std::time::Duration::from_secs(10);
+        let gap = |micros, uncertainty_micros| attenuo_audit::ClockSkew {
+            micros,
+            uncertainty_micros,
+        };
+        start_skew_verdict(Some(gap(0, 100)), bound).unwrap();
+        start_skew_verdict(Some(gap(10_000_000, 0)), bound).unwrap();
+        start_skew_verdict(Some(gap(-10_000_000, 0)), bound).unwrap();
+        // Within the bound plus the uncertainty: not surely past it.
+        start_skew_verdict(Some(gap(10_400_000, 500_000)), bound).unwrap();
+        for micros in [10_000_001, -10_000_001, 60_000_000] {
+            let e = start_skew_verdict(Some(gap(micros, 0)), bound)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("does not start"), "{e}");
+        }
+        let e = start_skew_verdict(None, bound).unwrap_err().to_string();
+        assert!(e.contains("could not be measured"), "{e}");
+    }
+
     /// A new term ships the newest checkpoint again unless a delivery of it, or of a later
     /// one, is recorded (plan PR 8).
     #[test]
