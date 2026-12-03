@@ -518,6 +518,9 @@ mod tests {
         assert!(judge_head(Some(&last), &(12, "c".into()), Some("a"), None).is_ok());
         assert!(judge_head(Some(&last), &(10, "a".into()), Some("a"), None).is_ok());
         assert!(judge_head(Some(&last), &(9, "z".into()), None, None).is_err());
+        // Moved back, though the row it saw is still there (and nothing was pruned).
+        assert!(judge_head(Some(&last), &(9, "z".into()), Some("a"), None).is_err());
+        assert!(judge_head(Some(&last), &(9, "z".into()), Some("a"), Some(1)).is_err());
         assert!(judge_head(Some(&last), &(10, "b".into()), Some("b"), None).is_err());
         assert!(judge_head(Some(&last), &(12, "c".into()), Some("b"), None).is_err());
         assert!(judge_head(Some(&last), &(12, "c".into()), None, None).is_err());

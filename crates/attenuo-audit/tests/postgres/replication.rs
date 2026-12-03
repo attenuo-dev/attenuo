@@ -291,6 +291,8 @@ fn a_head_that_moved_back_stops_every_node_that_saw_it() {
     // The database loses its newest rows.
     db.sql(
         "SET session_replication_role = replica; \
+         CREATE TABLE lost_audit AS SELECT * FROM audit WHERE seq > 3; \
+         CREATE TABLE lost_checkpoints AS SELECT * FROM checkpoints WHERE seq > 3; \
          DELETE FROM checkpoints WHERE seq > 3; DELETE FROM audit WHERE seq > 3; \
          UPDATE audit_head SET seq = 3, entry_hash = (SELECT entry_hash FROM audit WHERE seq = 3); \
          SET session_replication_role = origin",
@@ -302,18 +304,27 @@ fn a_head_that_moved_back_stops_every_node_that_saw_it() {
     }
     assert!(lease.fence().epoch().is_none());
     assert!(lease.rollback().is_some());
-    // For good: the next tick refuses again, before it reads anything.
-    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
-    assert!(
-        log.append(record(99)).is_err(),
-        "a stopped node appends nothing"
-    );
     // The standby that saw the head finds it too and never takes over.
     db.run_out();
     assert!(matches!(
         standby.tick(),
         Err(AuditError::RollbackDetected(_))
     ));
+    // For good: the next tick refuses again, before it reads anything, even once the lost
+    // rows are put back (a node does not trust this database again until it restarts).
+    db.sql(
+        "SET session_replication_role = replica; \
+         INSERT INTO audit SELECT * FROM lost_audit; \
+         INSERT INTO checkpoints SELECT * FROM lost_checkpoints; \
+         UPDATE audit_head SET seq = 6, entry_hash = (SELECT entry_hash FROM audit WHERE seq = 6); \
+         SET session_replication_role = origin",
+    )
+    .unwrap();
+    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
+    assert!(
+        log.append(record(99)).is_err(),
+        "a stopped node appends nothing"
+    );
     assert!(matches!(
         standby.tick(),
         Err(AuditError::RollbackDetected(_))
