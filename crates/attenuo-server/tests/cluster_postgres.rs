@@ -5758,6 +5758,75 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     assert_eq!(v["ok"], json!(true), "{v}");
 }
 
+/// The same limit when only a later held record fails (open item (a) of plan PR 11): the
+/// keys reload's record is written after the promotion, the policies reload's is refused, and
+/// the node does not serve that term. It serves only a later term whose held records were all
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_whose_later_held_record_fails_does_not_serve() {
+    let Some(db) = Db::new("a_takeover_whose_later_held_record_fails_does_not_serve").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let head = head_of(&a).await;
+    db.admin
+        .execute_batch(
+            "CREATE FUNCTION test_refuse_held() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: no held record'; END $$; \
+             CREATE TRIGGER test_refuse_held BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'admin.policies.reload') EXECUTE FUNCTION test_refuse_held();",
+        )
+        .unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served without all its held records");
+    assert_eq!(takeover_count(&b, false), 1);
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    // The node does not serve, so the log is read in the database.
+    let mut failed = String::new();
+    db.admin
+        .with_raw_tx(|tx| {
+            failed = tx.value_text(&format!(
+                "SELECT coalesce(string_agg(tool, ' ' ORDER BY seq), '') FROM audit \
+                 WHERE seq > {head}"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    let tools: Vec<&str> = failed.split(' ').collect();
+    assert_eq!(
+        tools.first().copied(),
+        Some(PROMOTE),
+        "the failed attempt's promotion is first: {failed}"
+    );
+    assert!(tools.contains(&"admin.keys.reload"), "{failed}");
+    assert!(!tools.contains(&"admin.policies.reload"), "{failed}");
+    db.admin
+        .execute_batch("DROP TRIGGER test_refuse_held ON audit; DROP FUNCTION test_refuse_held();")
+        .unwrap();
+    b.state().leadership.pause_ticks(false);
+    eventually_serving(&b)
+        .await
+        .expect("b serves after the wait");
+    let records = records_after(&b, head).await;
+    let last_promotion = records
+        .iter()
+        .rposition(|r| r.0 == PROMOTE && r.2 == "allow")
+        .expect("a promotion record");
+    assert!(last_promotion > 0, "{records:#?}");
+    // The term that serves has every reload record after its promotion.
+    for tool in ["admin.keys.reload", "admin.policies.reload"] {
+        assert!(
+            records[last_promotion..].iter().any(|r| r.0 == tool),
+            "{tool}: {records:#?}"
+        );
+    }
+    let (status, v) = b.get("/admin/audit/verify").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], json!(true), "{v}");
+}
+
 /// The audit record ids after `head`.
 async fn record_ids_after(node: &Node, head: u64) -> Vec<String> {
     let (status, v) = node
