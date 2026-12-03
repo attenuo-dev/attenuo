@@ -66,7 +66,9 @@ mod imp {
                     .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX));
                 import(&from, &config(&pg), &keys, options, json)
             }
-            StoreCmd::ActivateFormat { pg, version } => activate(&config(&pg), version, json),
+            StoreCmd::ActivateFormat { pg, reader_version } => {
+                activate(&config(&pg), reader_version, json)
+            }
         }
     }
 

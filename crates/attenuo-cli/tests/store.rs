@@ -399,12 +399,12 @@ async fn a_real_servers_store_is_imported() {
 
     // activate-format: the same version is no change; a higher one is refused.
     let t = assert_exit(
-        &store(&pg, false, "activate-format", &["--version", "1"]).await,
+        &store(&pg, false, "activate-format", &["--reader-version", "1"]).await,
         0,
     );
     assert!(t.contains("nothing changed"), "{t}");
     let t = assert_exit(
-        &store(&pg, false, "activate-format", &["--version", "2"]).await,
+        &store(&pg, false, "activate-format", &["--reader-version", "2"]).await,
         1,
     );
     assert!(t.contains("activates a format"), "{t}");

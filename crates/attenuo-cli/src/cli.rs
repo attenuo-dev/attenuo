@@ -288,7 +288,7 @@ pub(crate) enum StoreCmd {
         pg: PostgresArgs,
         /// The record format version to require.
         #[arg(long, value_name = "N")]
-        version: u32,
+        reader_version: u32,
     },
 }
 

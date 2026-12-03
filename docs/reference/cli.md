@@ -755,10 +755,10 @@ attenuo store import --url postgres://attenuo_migrate@db.internal/attenuo \
   --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem \
   --from /var/lib/attenuo/attenuo.sqlite --jwks /etc/attenuo/jwks.json --dry-run
 attenuo store activate-format --url postgres://attenuo_migrate@db.internal/attenuo \
-  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --version 1
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --reader-version 1
 ```
 
-Unreleased. Set up the Postgres store of [ADR-0037](../decisions/0037-postgres-and-high-availability.md) offline: these commands talk to Postgres, never to an attenuo server, and need no token. They exist only in a build with the `postgres` cargo feature (`cargo install attenuo-cli --features postgres`); in any other build each one prints that the build has no Postgres support and exits 1. Log in as the schema's owner, the migration login of the role script (`attenuo_migrate`), never the runtime login: the runtime login cannot change the schema, and `store import` refuses it. The step-by-step guide is [Moving from SQLite to Postgres](../guides/migrate-sqlite-to-postgres.md).
+Unreleased. Set up the Postgres store of [ADR-0037](../decisions/0037-postgres-and-high-availability.md) offline: these commands talk to Postgres, never to an attenuo server, and need no token. They exist only in a build with the `postgres` cargo feature (install it with that feature turned on); in any other build each one prints that the build has no Postgres support and exits 1. Log in as the schema's owner, the migration login of the role script (`attenuo_migrate`), never the runtime login: the runtime login cannot change the schema, and `store import` refuses it. The step-by-step guide is [Moving from SQLite to Postgres](../guides/migrate-sqlite-to-postgres.md).
 
 The connection flags, the same for all three:
 
@@ -812,7 +812,7 @@ Exit status:
 
 | Flag | Meaning |
 |---|---|
-| `--version <N>` | Required. The record format version every node must read. |
+| `--reader-version <N>` | Required. The record format version every node must read. |
 
 Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
 
