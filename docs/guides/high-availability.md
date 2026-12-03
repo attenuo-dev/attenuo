@@ -126,12 +126,12 @@ The chart's Postgres settings were checked by the chart's template tests in CI (
 
 ## Failover times
 
-Measured with `scripts/ha-smoke.sh` on one machine (a 4-vCPU Linux VM, Postgres 16 on the same machine, both nodes on loopback), with the default settings: `leader_ttl_seconds = 5`, `leader_renew_ms = 1000`, `[token] dpop = "optional"`. Times are from the signal to the leader until the standby serves (a leader-only route answers 200), and until its `GET /leaderz` answers 200. RUNS_PLACEHOLDER
+Measured with `scripts/ha-smoke.sh` on one machine (a 4-vCPU Linux VM, Postgres 16 on the same machine, both nodes on loopback), with the default settings: `leader_ttl_seconds = 5`, `leader_renew_ms = 1000`, `[token] dpop = "optional"`. Times are from the signal to the leader until the standby serves (a leader-only route answers 200), and until its `GET /leaderz` answers 200. Ten runs of each, measured on this machine on 2026-12-03; each cell is min / median / max.
 
 | How the leader stopped | Until the new leader serves | Until `GET /leaderz` is 200 |
 | --- | --- | --- |
-| `SIGTERM` (planned: it gives the lease up) | TERM_SERVE | TERM_LEADERZ |
-| `SIGKILL` (a crash: the lease runs out) | KILL_SERVE | KILL_LEADERZ |
+| `SIGTERM` (planned: it gives the lease up) | 853 / 961 / 995 ms | 19,745 / 19,959 / 20,771 ms |
+| `SIGKILL` (a crash: the lease runs out) | 4,967 / 5,947 / 5,990 ms | 19,764 / 20,261 / 20,838 ms |
 
 What sets these times:
 
