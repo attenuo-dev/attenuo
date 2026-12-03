@@ -607,7 +607,7 @@ fn run(ctx: &Ctx, h: &Handles, path: Path, n: usize) -> (Kind, String, Option<St
                     lease.clone(),
                     None,
                     t0() + Duration::hours(1),
-                    &format!("binding-{n}"),
+                    format!("binding-{n}"),
                     "https://idp.example",
                     "alice",
                 ))?;
