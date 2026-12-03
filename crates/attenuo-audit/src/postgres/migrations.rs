@@ -612,7 +612,9 @@ pub(crate) fn activate_format(
         let before: u32 = meta
             .get("min_reader_version")
             .and_then(|v| v.parse().ok())
-            .ok_or_else(|| AuditError::Storage("audit_meta min_reader_version is not set".into()))?;
+            .ok_or_else(|| {
+                AuditError::Storage("audit_meta min_reader_version is not set".into())
+            })?;
         if version < before {
             return Err(AuditError::Storage(format!(
                 "audit_meta min_reader_version is {before}: it only grows, and {version} is \

@@ -1023,7 +1023,17 @@ pub fn import_sqlite(
             .step(ImportStep::Marked, pid)
             .map_err(|e| ImportError::Unfinished(Box::new(e)))?;
     }
-    let copied = copy(&source, &head, &report, keys, &mut conn, target, budget, pid, &mut options);
+    let copied = copy(
+        &source,
+        &head,
+        &report,
+        keys,
+        &mut conn,
+        target,
+        budget,
+        pid,
+        &mut options,
+    );
     let (mut out, elapsed) = match copied {
         Ok(v) => v,
         Err(e) if options.dry_run => return Err(e),
@@ -1182,7 +1192,9 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
         want_meta.push(IMPORT_MARKER_KEY);
         want_meta.sort_unstable();
         if !pending {
-            held.push(format!("audit_meta {IMPORT_MARKER_KEY} (an import finished)"));
+            held.push(format!(
+                "audit_meta {IMPORT_MARKER_KEY} (an import finished)"
+            ));
         }
     }
     if meta_keys != want_meta {
@@ -1224,14 +1236,8 @@ fn copy(
     let out = (|| -> Result<ImportReport, ImportError> {
         check_target(&mut tx)?;
         // No node takes the schema over while the copy runs: a takeover updates these rows.
-        tx.execute(
-            "SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE",
-            &[],
-        )?;
-        tx.execute(
-            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
-            &[],
-        )?;
+        tx.execute("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE", &[])?;
+        tx.execute("SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE", &[])?;
         let mut digests: Vec<TableDigest> = Vec::new();
         let mut bytes: u64 = 0;
         let rows = options.batch_rows;
@@ -1271,10 +1277,10 @@ fn copy(
         let mut last: Option<(i64, String)> = None;
         let mut copied_rows: u64 = 0;
         let flush = |tx: &mut Tx<'_>,
-                         batch: &mut Batch,
-                         last: &Option<(i64, String)>,
-                         copied_rows: &mut u64,
-                         bytes: &mut u64|
+                     batch: &mut Batch,
+                     last: &Option<(i64, String)>,
+                     copied_rows: &mut u64,
+                     bytes: &mut u64|
          -> Result<(), ImportError> {
             if batch.rows == 0 {
                 return Ok(());
@@ -1323,8 +1329,7 @@ fn copy(
         options.step(ImportStep::AuditBatch(copied_rows), pid)?;
         digests.push(digest.finish());
         match (&last, head) {
-            (Some((s, h)), Some((hs, hh)))
-                if u64::try_from(*s).ok() == Some(*hs) && h == hh => {}
+            (Some((s, h)), Some((hs, hh))) if u64::try_from(*s).ok() == Some(*hs) && h == hh => {}
             (None, None) => {}
             _ => {
                 return Err(refuse(
@@ -1339,7 +1344,10 @@ fn copy(
         let mut d = Digester::new(CHECKPOINTS.name);
         for c in &source.checkpoints {
             d.row(&checkpoint_values(c));
-            bytes += checkpoint_values(c).iter().map(|v| v.size() as u64).sum::<u64>();
+            bytes += checkpoint_values(c)
+                .iter()
+                .map(|v| v.size() as u64)
+                .sum::<u64>();
         }
         digests.push(d.finish());
         options.step(ImportStep::Checkpoints, pid)?;
@@ -1377,7 +1385,9 @@ fn copy(
 
         // The lease-store tables, then the identity sequences past the values copied.
         for spec in TABLES.iter().skip(1) {
-            digests.push(copy_table(source, spec, &mut tx, rows, &mut bytes, budget, head_seq)?);
+            digests.push(copy_table(
+                source, spec, &mut tx, rows, &mut bytes, budget, head_seq,
+            )?);
         }
         let positions: Option<i64> = tx
             .query_one("SELECT max(position) FROM approvals", &[])
@@ -1562,11 +1572,9 @@ fn lapse(source: &Source, window: Duration) -> Result<LeaseLapse, ImportError> {
             return Ok(());
         }
         let expires = match &v[2] {
-            Value::Text(t) => OffsetDateTime::parse(
-                t,
-                &time::format_description::well_known::Rfc3339,
-            )
-            .ok(),
+            Value::Text(t) => {
+                OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            }
             _ => None,
         };
         // A time that does not parse counts as run out: the server refuses such a lease.
@@ -1599,7 +1607,11 @@ fn tables_digest(digests: &[TableDigest]) -> String {
 
 /// The digest of `spec`'s rows as Postgres holds them, read through a cursor in the spec's
 /// order.
-fn pg_digest(tx: &mut Tx<'_>, spec: &'static TableSpec, budget: Duration) -> Result<TableDigest, AuditError> {
+fn pg_digest(
+    tx: &mut Tx<'_>,
+    spec: &'static TableSpec,
+    budget: Duration,
+) -> Result<TableDigest, AuditError> {
     let (_, declare, fetch) = table_sql(spec);
     let mut digest = Digester::new(spec.name);
     tx.deadline = Deadline::after(budget);
@@ -1723,7 +1735,10 @@ fn check_copy(
     for (name, rows) in [
         (
             CHECKPOINTS.name,
-            checkpoints.iter().map(checkpoint_values).collect::<Vec<_>>(),
+            checkpoints
+                .iter()
+                .map(checkpoint_values)
+                .collect::<Vec<_>>(),
         ),
         (
             ANCHORS.name,

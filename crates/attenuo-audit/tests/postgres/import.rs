@@ -30,9 +30,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::Duration;
 
+use crate::audit::roles_ready;
 use crate::audit::{issuer, keys, now, prune_record};
 use crate::common::{chain, record, user};
-use crate::audit::roles_ready;
 use crate::{base, drop_schema, fresh};
 
 /// Entries before the prune, its boundary (a checkpoint every 10), and entries after it.
@@ -417,8 +417,14 @@ fn a_pruned_store_round_trips() {
     let fence = lead_for_tests(&target.config).expect("a node leads the imported schema");
     let pg = PostgresAudit::open(&target.config, &fence).expect("open the log");
     let src = SqliteAudit::open(&path).unwrap();
-    assert_eq!(pg.verify_chain_signed(&keys(&issuer)).unwrap(), source_report);
-    assert_eq!(pg.first_retained_seq().unwrap(), src.first_retained_seq().unwrap());
+    assert_eq!(
+        pg.verify_chain_signed(&keys(&issuer)).unwrap(),
+        source_report
+    );
+    assert_eq!(
+        pg.first_retained_seq().unwrap(),
+        src.first_retained_seq().unwrap()
+    );
     assert_eq!(pg.newest_anchor().unwrap(), src.newest_anchor().unwrap());
     assert_eq!(
         pg.range(0, 1_000_000).unwrap(),
@@ -451,7 +457,10 @@ fn a_pruned_store_round_trips() {
         format!("{:?}", store.approvals(None, None, None, 100).unwrap()),
         format!("{:?}", sstore.approvals(None, None, None, 100).unwrap())
     );
-    assert_eq!(store.dpop_max_iat().unwrap(), sstore.dpop_max_iat().unwrap());
+    assert_eq!(
+        store.dpop_max_iat().unwrap(),
+        sstore.dpop_max_iat().unwrap()
+    );
     // Numbers given out after the import follow the source's, gaps included.
     store.create_approval(&approval(20)).unwrap();
     assert_eq!(
@@ -479,7 +488,12 @@ fn a_pruned_store_round_trips() {
     drop((store, sstore, pg, src));
 
     // An import into a schema that holds an import is refused.
-    let again = import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default());
+    let again = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    );
     refused(again, "not_empty");
 }
 
@@ -491,8 +505,13 @@ fn an_unpruned_store_round_trips() {
     };
     let path = populated(dir.path(), &issuer, 40, 0);
     let target = Target::new(&config);
-    let report = import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default())
-        .expect("import");
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
     assert!(report.verify.ok);
     assert_eq!(report.pruned_through, None);
     assert_eq!(report.verify.entries, 40 + AFTER as u64);
@@ -521,8 +540,13 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(target.rows(), 0);
     assert_eq!(target.marker(), "none");
     assert_eq!(target.triggers_off(), 0);
-    import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default())
-        .expect("the import after a dry run");
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("the import after a dry run");
 }
 
 /// A source that does not verify is refused before anything is written: an entry changed, a
@@ -548,7 +572,12 @@ fn a_tampered_source_is_refused() {
         std::fs::copy(&clean, &copy).unwrap();
         tamper(&copy, change);
         let why = refused(
-            import_sqlite(&copy, &target.config, &keys(&issuer), ImportOptions::default()),
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
             "source_unverified",
         );
         assert!(why.contains("nothing was written"), "{why}");
@@ -557,7 +586,12 @@ fn a_tampered_source_is_refused() {
     }
     // The right file, the wrong keys.
     refused(
-        import_sqlite(&clean, &target.config, &keys(&issuer_other()), ImportOptions::default()),
+        import_sqlite(
+            &clean,
+            &target.config,
+            &keys(&issuer_other()),
+            ImportOptions::default(),
+        ),
         "source_unverified",
     );
     assert_eq!(target.marker(), "none");
@@ -584,13 +618,22 @@ fn a_source_this_build_cannot_read_is_refused() {
             tamper(&copy, sql);
         }
         let why = refused(
-            import_sqlite(&copy, &target.config, &keys(&issuer), ImportOptions::default()),
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
             code,
         );
         assert_eq!(target.marker(), "none");
         why
     };
-    try_copy("extra-table.db", Some("CREATE TABLE extra (x TEXT)"), "unknown_schema");
+    try_copy(
+        "extra-table.db",
+        Some("CREATE TABLE extra (x TEXT)"),
+        "unknown_schema",
+    );
     try_copy(
         "extra-column.db",
         Some("ALTER TABLE leases ADD COLUMN extra TEXT"),
@@ -601,7 +644,11 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("INSERT INTO audit_meta (key, value) VALUES ('something_new', '1')"),
         "unknown_schema",
     );
-    try_copy("version.db", Some("PRAGMA user_version = 99"), "schema_version");
+    try_copy(
+        "version.db",
+        Some("PRAGMA user_version = 99"),
+        "schema_version",
+    );
     try_copy(
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
@@ -615,13 +662,23 @@ fn a_source_this_build_cannot_read_is_refused() {
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
-        import_sqlite(&junk, &target.config, &keys(&issuer), ImportOptions::default()),
+        import_sqlite(
+            &junk,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
         "not_attenuo",
     );
     // A file a server holds (its single-writer fence).
     let held = WriterFence::acquire(&clean).unwrap();
     refused(
-        import_sqlite(&clean, &target.config, &keys(&issuer), ImportOptions::default()),
+        import_sqlite(
+            &clean,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
         "in_use",
     );
     drop(held);
@@ -644,16 +701,27 @@ fn a_nul_is_refused_with_its_table_and_key() {
         "UPDATE lease_bindings SET binding = 'a' || char(0) || 'b' WHERE id = 'r0'",
     );
     let why = refused(
-        import_sqlite(&copy, &target.config, &keys(&issuer), ImportOptions::default()),
+        import_sqlite(
+            &copy,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
         "bad_value",
     );
-    assert!(why.contains("lease_bindings") && why.contains("r0"), "{why}");
+    assert!(
+        why.contains("lease_bindings") && why.contains("r0"),
+        "{why}"
+    );
     assert_eq!(target.marker(), "none");
 
     // A record holding U+0000, in a column (`reason`) or only in the record's text (its
     // `upstream_credential`): SQLite hashed and kept it, Postgres cannot.
     for (column, edit) in [
-        ("reason", (|r| r.reason = "a\u{0}b".into()) as fn(&mut DecisionRecord)),
+        (
+            "reason",
+            (|r| r.reason = "a\u{0}b".into()) as fn(&mut DecisionRecord),
+        ),
         ("U+0000", |r| r.upstream_credential = Some("c\u{0}x".into())),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -674,7 +742,12 @@ fn a_nul_is_refused_with_its_table_and_key() {
             drop(SqliteLeaseStore::open(&path).unwrap());
         }
         let why = refused(
-            import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default()),
+            import_sqlite(
+                &path,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
             "bad_value",
         );
         assert!(why.contains("audit row 6") && why.contains(column), "{why}");
@@ -691,9 +764,8 @@ fn a_target_that_is_not_empty_is_refused() {
         return;
     };
     let path = populated(dir.path(), &issuer, 30, 0);
-    let import = |t: &Target| {
-        import_sqlite(&path, &t.config, &keys(&issuer), ImportOptions::default())
-    };
+    let import =
+        |t: &Target| import_sqlite(&path, &t.config, &keys(&issuer), ImportOptions::default());
 
     let led = Target::new(&config);
     lead_for_tests(&led.config).unwrap();
@@ -779,32 +851,48 @@ fn an_interrupted_import_is_marked_and_a_run_again_finishes_it() {
             });
         let err = import_sqlite(&path, &target.config, &keys(&issuer), options)
             .expect_err("the import was stopped");
-        assert!(matches!(err, ImportError::Unfinished(_)), "case {n}: {err:?}");
+        assert!(
+            matches!(err, ImportError::Unfinished(_)),
+            "case {n}: {err:?}"
+        );
         assert_eq!(target.marker(), "pending", "case {n}");
         assert_eq!(target.rows(), 0, "case {n}");
         target.assert_anchor_rule_holds();
         // No server opens it, no node takes it over.
         let err = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "case {n}: {err}");
+        assert!(
+            err.to_string().contains("did not finish"),
+            "case {n}: {err}"
+        );
         for err in [
             PostgresAudit::open(&target.config, &Fence::new()).map(drop),
             ClusterStore::open(&target.config, &Fence::new(), "node-b").map(drop),
         ] {
             let err = err.unwrap_err();
-            assert!(err.to_string().contains("did not finish"), "case {n}: {err}");
+            assert!(
+                err.to_string().contains("did not finish"),
+                "case {n}: {err}"
+            );
         }
         // A run again starts over and finishes.
-        let report = import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default())
-            .unwrap_or_else(|e| panic!("case {n}: the run again: {e}"));
+        let report = import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("case {n}: the run again: {e}"));
         assert!(report.verify.ok);
         assert_eq!(target.marker(), "done");
         target.assert_anchor_rule_holds();
         let fence = lead_for_tests(&target.config).unwrap();
-        assert!(PostgresAudit::open(&target.config, &fence)
-            .unwrap()
-            .verify_chain_signed(&keys(&issuer))
-            .unwrap()
-            .ok);
+        assert!(
+            PostgresAudit::open(&target.config, &fence)
+                .unwrap()
+                .verify_chain_signed(&keys(&issuer))
+                .unwrap()
+                .ok
+        );
     }
 }
 
@@ -857,7 +945,14 @@ fn the_version_gates() {
     };
     let path = populated(dir.path(), &issuer, 20, 0);
     let target = Target::new(&config);
-    let import = || import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default());
+    let import = || {
+        import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        )
+    };
 
     // activate-format: 0 and above this build's reader version are refused, the same
     // version changes nothing.
@@ -924,8 +1019,13 @@ fn a_large_store_copies_in_bounded_time() {
     let built = built.elapsed();
     let target = Target::new(&config);
     let started = Instant::now();
-    let report = import_sqlite(&path, &target.config, &keys(&issuer), ImportOptions::default())
-        .expect("import");
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
     let took = started.elapsed();
     let rss = peak_rss_kib();
     eprintln!(

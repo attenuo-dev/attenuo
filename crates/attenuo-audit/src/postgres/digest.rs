@@ -81,7 +81,11 @@ impl Digester {
     pub(crate) fn row(&mut self, values: &[Value]) {
         let h = &mut self.hash;
         h.update(b"R");
-        h.update(u32::try_from(values.len()).unwrap_or(u32::MAX).to_be_bytes());
+        h.update(
+            u32::try_from(values.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
         for v in values {
             match v {
                 Value::Null => h.update(b"N"),
@@ -140,8 +144,14 @@ mod tests {
             digest("t", &[vec![Value::Int(1), Value::Text("a".into())]])
         );
         assert_ne!(
-            digest("t", &[vec![Value::Text("a".into()), Value::Text("b".into())]]),
-            digest("t", &[vec![Value::Text("ab".into()), Value::Text(String::new())]])
+            digest(
+                "t",
+                &[vec![Value::Text("a".into()), Value::Text("b".into())]]
+            ),
+            digest(
+                "t",
+                &[vec![Value::Text("ab".into()), Value::Text(String::new())]]
+            )
         );
         assert_ne!(
             digest("t", &[vec![Value::Null]]),

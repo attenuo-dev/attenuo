@@ -15,6 +15,12 @@ categories = ["command-line-utilities", "authentication"]
 name = "attenuo"
 path = "src/main.rs"
 
+[features]
+default = []
+# `attenuo store` (migrate, import, activate-format): the Postgres store of ADR-0037. Off by
+# default; a build without it says so when `attenuo store` is run.
+postgres = ["attenuo-audit/postgres"]
+
 [dependencies]
 attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }

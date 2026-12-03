@@ -31,12 +31,12 @@ use rusqlite::{Connection, OpenFlags};
 use super::filesystem::{self, Filesystem};
 use super::migrations::SCHEMA_VERSION;
 use super::WriterFence;
+use crate::checkpoint::Anchor;
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION};
 use crate::postgres::digest::Value;
 use crate::postgres::import::{ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHECKPOINTS, TABLES};
-use crate::checkpoint::Anchor;
 use crate::prune::{AnchorState, StoredAnchor};
 
 /// The largest single value the import reads: a value past it is refused, so a file cannot
@@ -217,8 +217,9 @@ impl Source {
                 ))
             }
             Err(e) => {
-                return Err(AuditError::Storage(format!("cannot read {}: {e}", path.display()))
-                    .into())
+                return Err(
+                    AuditError::Storage(format!("cannot read {}: {e}", path.display())).into(),
+                )
             }
         }
         if let Ok(Filesystem::Network(kind)) = filesystem::probe(&path) {
@@ -260,8 +261,7 @@ impl Source {
             true,
         )
         .map_err(sql)?;
-        conn.pragma_update(None, "query_only", "ON")
-            .map_err(sql)?;
+        conn.pragma_update(None, "query_only", "ON").map_err(sql)?;
         let data_version: i64 = conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(sql)?;
@@ -456,7 +456,10 @@ impl Source {
             let (Value::Text(k), Value::Text(v)) = (&row[0], &row[1]) else {
                 unreachable!("typed by the spec");
             };
-            if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            if v.len() != 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
                 return Err(refuse(
                     "bad_value",
@@ -716,9 +719,7 @@ impl Source {
     /// while the import read it: the server (or a tool) ran, and what it wrote is not in the
     /// copy.
     pub(crate) fn finish(&self) -> Result<(), ImportError> {
-        self.conn
-            .execute_batch("COMMIT")
-            .map_err(sql)?;
+        self.conn.execute_batch("COMMIT").map_err(sql)?;
         let now: i64 = self
             .conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))

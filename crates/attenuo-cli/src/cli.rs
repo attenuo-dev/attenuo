@@ -220,6 +220,104 @@ pub(crate) enum Command {
     /// logs goes to stderr. Runs until stdin ends or a stop signal (exit 0); exits 1
     /// before reading stdin when no token can be had.
     Connect(ConnectArgs),
+    /// Set up a Postgres store offline: migrate, import a SQLite file, activate a format.
+    ///
+    /// With every server stopped or not started yet (ADR-0037): make or upgrade its schema, copy a
+    /// stopped server's SQLite file into it, and raise its record format. Talks to no attenuo
+    /// server and needs no token; logs in to Postgres as the schema's owner (the migration login),
+    /// never the runtime login. Available only in a build with the `postgres` feature; any other
+    /// build says so and exits 1.
+    #[command(subcommand)]
+    Store(StoreCmd),
+}
+
+/// `attenuo store`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum StoreCmd {
+    /// Create the Postgres schema, or bring it to this build's version.
+    ///
+    /// One step per transaction under an advisory lock, so two runs never migrate at once. Grants
+    /// the runtime role its tables when the role exists. Refuses a schema a newer attenuo migrated
+    /// past what this build can run on. A server never migrates Postgres itself: run this before
+    /// the first server starts and after every upgrade. Exits 0 when the schema is current, 1 on an
+    /// error.
+    Migrate {
+        #[command(flatten)]
+        pg: PostgresArgs,
+    },
+    /// Copy a stopped server's SQLite file into an empty Postgres schema.
+    ///
+    /// The schema must be one `store migrate` just made (ADR-0037 section 12). The steps: open the
+    /// file read-only under the server's lock (refused while a server holds it) and check it
+    /// (schema version, integrity, tables, values); verify its audit log with `--jwks` (the hash
+    /// chain, every checkpoint and prune anchor); check that the schema is current and empty; mark
+    /// it `pending`, so no server opens it until the copy is done; copy every table in one
+    /// transaction, rows as stored, nothing hashed or signed again; read it all back, compare each
+    /// table's digest and verify the copy with the same keys; then commit and mark it `done`. The
+    /// file is never written to. With `--dry-run` it does every step and rolls back: the schema is
+    /// left as it was, and the time it took is an estimate of the downtime. Exits 0 when the copy
+    /// is committed (or the dry run passed), 2 when a check refused and nothing was written, 3 when
+    /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
+    /// again), 1 on an error.
+    Import {
+        #[command(flatten)]
+        pg: PostgresArgs,
+        /// The stopped server's SQLite file: its `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        from: std::path::PathBuf,
+        /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
+        /// `/.well-known/jwks.json`, with the keys a rotation retired).
+        #[arg(long, value_name = "PATH")]
+        jwks: std::path::PathBuf,
+        /// Do every step and every check, then roll the copy back. Changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Rows per insert statement.
+        #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+        batch_rows: u64,
+    },
+    /// Raise the schema's `min_reader_version`.
+    ///
+    /// The oldest record format a node must read to run on it (ADR-0037 section 9). Do this only
+    /// once every node runs a build that reads that version: a node of an older build refuses the
+    /// schema from then on, and the version never goes down. This build reads versions up to its
+    /// own and refuses a higher one. Exits 0 when the version is set (or already was), 1 on an
+    /// error.
+    ActivateFormat {
+        #[command(flatten)]
+        pg: PostgresArgs,
+        /// The record format version to require.
+        #[arg(long, value_name = "N")]
+        version: u32,
+    },
+}
+
+/// Where the Postgres store is, for `attenuo store`. The password never goes in the URL.
+#[derive(Debug, Args)]
+pub(crate) struct PostgresArgs {
+    /// The database URL, without a password: `postgres://USER@HOST:PORT/DATABASE`, or a socket
+    /// directory as host. Log in with the schema owner's login (`attenuo_migrate`).
+    #[arg(long, value_name = "URL")]
+    pub url: String,
+    /// The schema that holds the store.
+    #[arg(long, value_name = "NAME", default_value = "attenuo")]
+    pub schema: String,
+    /// A file holding the password (readable by its owner only).
+    #[arg(long, value_name = "PATH", conflicts_with = "password_env")]
+    pub password_file: Option<std::path::PathBuf>,
+    /// The environment variable that holds the password.
+    #[arg(long, value_name = "NAME")]
+    pub password_env: Option<String>,
+    /// PEM file of the CA certificates to verify the server with (TLS, required for a host that is
+    /// not a socket or loopback address).
+    #[arg(long, value_name = "PATH")]
+    pub ca_file: Option<std::path::PathBuf>,
+    /// PEM file of a client certificate chain to present (with `--client-key`).
+    #[arg(long, value_name = "PATH", requires_all = ["client_key", "ca_file"])]
+    pub client_cert: Option<std::path::PathBuf>,
+    /// PEM file of the client certificate's key (readable by its owner only).
+    #[arg(long, value_name = "PATH", requires = "client_cert")]
+    pub client_key: Option<std::path::PathBuf>,
 }
 
 /// `attenuo connect`. Its `Debug` leaves out the token command, which may hold a secret.
