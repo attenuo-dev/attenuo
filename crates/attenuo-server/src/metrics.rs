@@ -236,6 +236,8 @@ pub struct Metrics {
     /// Allowed calls stopped by the lease re-check after the append whose follow-up `deny`
     /// record could not be written (ADR-0037 section 11).
     lease_recheck_unrecorded: AtomicU64,
+    /// `cluster_pod_label_patches_total{result}`: ok, then failed.
+    pod_label_patches: [AtomicU64; 2],
     /// Undos of an unrecorded change that failed, by [`UNDO_KINDS`] (`undo_failed_total`).
     undo_failed: [AtomicU64; UNDO_KINDS.len()],
     /// When the last audit append failed, as milliseconds since `epoch` plus one; 0 when the
@@ -407,6 +409,7 @@ impl Default for Metrics {
             audit_append_errors: AtomicU64::default(),
             audit_outcome_unknown: AtomicU64::default(),
             lease_recheck_unrecorded: AtomicU64::default(),
+            pod_label_patches: Default::default(),
             undo_failed: Default::default(),
             audit_append_failed_at: AtomicU64::default(),
             epoch: std::time::Instant::now(),
@@ -611,6 +614,12 @@ impl Metrics {
     /// Count one failed audit append (`audit_append_errors_total`).
     pub fn audit_append_error(&self) {
         self.audit_append_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A patch of the pod label (`[store] pod_label`) that succeeded or failed
+    /// (`cluster_pod_label_patches_total{result}`).
+    pub fn pod_label_patch(&self, ok: bool) {
+        self.pod_label_patches[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one allowed call that the lease re-check after the append stopped, whose
@@ -1202,6 +1211,20 @@ impl Metrics {
              record could not be written; each was still refused.",
             &self.lease_recheck_unrecorded,
         );
+        header_lines(
+            &mut out,
+            "cluster_pod_label_patches_total",
+            "Patches of this pod's attenuo.dev/role label ([store] pod_label), by result: ok, \
+             failed. Always zero without the label.",
+            "counter",
+        );
+        for (result, c) in ["ok", "failed"].iter().zip(&self.pod_label_patches) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_cluster_pod_label_patches_total{{result=\"{result}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
         header_lines(
             &mut out,
             "undo_failed_total",

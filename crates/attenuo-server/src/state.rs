@@ -215,7 +215,63 @@ impl AppState {
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
     ) -> anyhow::Result<Self> {
+        config.store.check(&config.audit)?;
+        if config.store.is_postgres() {
+            return Self::from_config_on_configured_postgres(config, clock);
+        }
         Self::from_config_with(config, clock, Storage::Sqlite(None))
+    }
+
+    /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
+    /// every start-up check of plan PR 11 (the login's privileges, a pooler, the clock gap)
+    /// on top of those of [`AppState::from_config_on_postgres`].
+    #[cfg(feature = "postgres")]
+    fn from_config_on_configured_postgres(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> anyhow::Result<Self> {
+        let store = &config.store;
+        tracing::warn!(
+            schema = %store.schema,
+            node = %store.node_name(),
+            "[store] backend = \"postgres\" is experimental (ADR-0037): one leading node with \
+             hot standbys; its reviews are not finished and its limits are listed in the high \
+             availability guide"
+        );
+        let postgres = store.postgres_config()?;
+        check_postgres_seam(config, &postgres)?;
+        let wiring = StartChecks {
+            prune: store.prune_config()?,
+            start_skew_bound: store.start_skew_bound(),
+            accept_cluster_digests: store.accept_cluster_digests.clone(),
+        };
+        if store.pod_label {
+            // Checked here, so a pod without the variables does not start; the labeller
+            // itself runs beside the listeners (`crate::run`).
+            crate::pod_label::Target::from_env(|v| std::env::var(v).ok())?;
+        }
+        Self::from_config_with(
+            config,
+            clock,
+            Storage::Postgres {
+                config: Box::new(postgres),
+                leader: store.leader_config(),
+                checks: Some(Box::new(wiring)),
+            },
+        )
+    }
+
+    /// `[store] backend = "postgres"` in a build without the store: refused.
+    #[cfg(not(feature = "postgres"))]
+    fn from_config_on_configured_postgres(
+        _config: &Config,
+        _clock: Arc<dyn attenuo_core::Clock>,
+    ) -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "[store] backend = \"postgres\" needs a server built with the `postgres` feature \
+             (the release binaries and image have it; `cargo install` and `cargo build` need \
+             `--features postgres`)"
+        )
     }
 
     /// Tests: [`AppState::from_config`] on SQLite (or memory) with `leadership` in place of the
@@ -267,6 +323,7 @@ impl AppState {
             Storage::Postgres {
                 config: Box::new(postgres.clone()),
                 leader,
+                checks: None,
             },
         )
     }
@@ -1291,12 +1348,56 @@ fn two_step(
 pub(crate) enum Storage {
     /// `[audit] sqlite_path`; with a leadership of the test's (`None`: the only node).
     Sqlite(Option<Box<crate::cluster::Leadership>>),
-    /// Postgres, with a leader lease.
+    /// Postgres, with a leader lease; `checks` from `[store]` (the tests' seam has none).
     #[cfg(feature = "postgres")]
     Postgres {
         config: Box<attenuo_audit::PostgresConfig>,
         leader: attenuo_audit::LeaderConfig,
+        checks: Option<Box<StartChecks>>,
     },
+}
+
+/// What a start from `[store]` adds to the store seam (plan PR 11).
+#[cfg(feature = "postgres")]
+pub(crate) struct StartChecks {
+    /// The prune login's settings (`[store] prune_url`), checked and given to the audit log.
+    prune: Option<attenuo_audit::PostgresConfig>,
+    /// The largest clock gap at which the node starts.
+    start_skew_bound: std::time::Duration,
+    /// `--accept-cluster-digests`.
+    accept_cluster_digests: Option<String>,
+}
+
+/// Refuse a start whose clock is off by more than `bound` from the database's (ADR-0037
+/// section 11: five times `[store] max_clock_skew_ms`), or whose gap could not be measured.
+#[cfg(feature = "postgres")]
+pub(crate) fn start_skew_verdict(
+    skew: Option<attenuo_audit::ClockSkew>,
+    bound: std::time::Duration,
+) -> anyhow::Result<()> {
+    let Some(skew) = skew else {
+        anyhow::bail!(
+            "the gap between this node's clock and the database's could not be measured at \
+             start; the server does not start without it"
+        );
+    };
+    if skew.exceeds(bound) {
+        anyhow::bail!(
+            "this node's clock is {:.3} s off the database's (more than {} ms, five times \
+             [store] max_clock_skew_ms): the server does not start; fix the clock (NTP) on this \
+             host or on the database",
+            -skew.seconds(),
+            bound.as_millis()
+        );
+    }
+    if skew.micros.unsigned_abs() > 0 {
+        tracing::info!(
+            seconds = -skew.seconds(),
+            uncertainty_ms = skew.uncertainty_micros / 1000,
+            "clock gap to the database measured at start"
+        );
+    }
+    Ok(())
 }
 
 /// What [`AppState::from_config_on_postgres`] refuses (ADR-0037 section 7, plan PR 8), and
@@ -1403,11 +1504,16 @@ fn open_storage(
             leadership.map_or_else(crate::cluster::Leadership::single, |l| *l)
         }
         #[cfg(feature = "postgres")]
-        Storage::Postgres { config, leader } => {
+        Storage::Postgres {
+            config,
+            leader,
+            checks,
+        } => {
             return open_postgres(
                 cfg,
                 &config,
                 leader,
+                checks.map(|c| *c),
                 signer,
                 count,
                 ship_anchor,
@@ -1512,17 +1618,34 @@ fn open_storage(
 /// database's epoch. The schema must be current (`attenuo store migrate`, plan PR 9); the
 /// server never migrates Postgres.
 #[cfg(feature = "postgres")]
+#[allow(clippy::too_many_arguments)]
 fn open_postgres(
     cfg: &crate::config::AuditSection,
     pg: &attenuo_audit::PostgresConfig,
     leader: attenuo_audit::LeaderConfig,
+    checks: Option<StartChecks>,
     signer: attenuo_token::DetachedSigner,
     count: impl Fn(&attenuo_audit::Checkpoint) + Send + Sync + 'static,
     ship_anchor: impl Fn(&attenuo_audit::Anchor) + Send + Sync + 'static,
     checkpoint_keys: &attenuo_audit::CheckpointKeys,
 ) -> anyhow::Result<OpenedStores> {
+    use attenuo_audit::postgres::privileges::{check_backend_pid, check_login, Login};
     use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
-    let lease = LeaderLease::new(pg, leader).context("the leader lease")?;
+    if checks.is_some() {
+        // Before anything else: a pooler in transaction mode, then a login that could step
+        // around the triggers or the role split (ADR-0037 sections 8 and 9).
+        check_backend_pid(pg).context("[store] url: the pooler check")?;
+        let report = check_login(pg, Login::Runtime).context("[store] url")?;
+        for w in &report.warnings {
+            tracing::warn!("{w}");
+        }
+        tracing::info!(login = %report.login, "the runtime login's privileges were checked");
+    }
+    if let Some(prune) = checks.as_ref().and_then(|c| c.prune.as_ref()) {
+        let report = check_login(prune, Login::Prune).context("[store] prune_url")?;
+        tracing::info!(login = %report.login, "the prune login's privileges were checked");
+    }
+    let mut lease = LeaderLease::new(pg, leader).context("the leader lease")?;
     let fence = lease.fence();
     // The cluster tables: each node's report, the digests in force, the key ceilings.
     let cluster = ClusterStore::open(pg, &fence, lease.node_id())
@@ -1537,6 +1660,13 @@ fn open_postgres(
         .with_checkpointing(signer, cfg.checkpoint_every)
         .with_checkpoint_hook(count)
         .with_anchor_hook(ship_anchor);
+    // The prune login deletes pruned rows and marks anchors shipped: only the prune role may
+    // (plan PR 6, note 14).
+    if let Some(prune) = checks.as_ref().and_then(|c| c.prune.as_ref()) {
+        audit = audit
+            .with_prune_login(prune)
+            .context("opening the Postgres prune login")?;
+    }
     // What the sink delivers is kept in the database, under the sink's id, and the prune
     // guard reads it (plan PR 8).
     if let Some(sink) = &cfg.sink {
@@ -1576,8 +1706,25 @@ fn open_postgres(
              start without it"
         ),
     }
+    if let Some(c) = &checks {
+        // The clock gap, measured by a look at the lease that takes nothing over: a node far
+        // off the database's clock judges expiry wrongly, so it does not start (ADR-0037
+        // section 11). A smaller gap past the bound only keeps it from taking over.
+        let looked = lease.observe();
+        start_skew_verdict(
+            looked.ok().and_then(|_| lease.clock_skew()),
+            c.start_skew_bound,
+        )?;
+    }
     let leadership =
         crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
+    if let Some(c) = &checks {
+        // `--accept-cluster-digests`: set before any takeover can run (the first one runs
+        // when the node first serves, not in the tick above).
+        if let Some(d) = &c.accept_cluster_digests {
+            leadership.accept_cluster_digests(d);
+        }
+    }
     leadership.note_reference(pg.rollback_reference, reference_kind);
     // The same check on the node's facts, with the start's run: at each takeover and when
     // the lease's connection was opened again.
@@ -1592,6 +1739,18 @@ fn open_postgres(
         leads = leadership.is_serving(),
         "Postgres store opened (experimental); this node holds the leader lease or waits for it"
     );
+    // Rows signed by a key this node does not trust count as unsigned; name them (plan PR 6,
+    // note 14). A standby cannot read them (its reads are fenced).
+    match audit.unverified_kids() {
+        Ok(kids) if !kids.is_empty() => tracing::warn!(
+            kids = ?kids,
+            "checkpoint or anchor rows name keys this node's keys file does not list: they \
+             count as unsigned; list the key in the keys file, or remove the rows if they are \
+             forged (see the high availability guide)"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::debug!(error = %e, "unverified key ids not read at start"),
+    }
     // Each change and its records commit in one transaction (plan PR 7b-2c).
     let recorded: Arc<dyn attenuo_audit::RecordedChanges> = audit.clone();
     let audit: Arc<dyn AuditStore> = audit;

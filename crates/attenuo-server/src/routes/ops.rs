@@ -307,11 +307,7 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
 /// proof made now (some seconds, as after a quick restart on SQLite), so a load balancer
 /// sends no DPoP traffic to the new leader that it would only refuse.
 pub async fn leaderz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
-    state.leadership.ensure_ready().await;
-    let fenced = state.leadership.has_lease()
-        && state.dpop.mode() != crate::config::DpopMode::Off
-        && state.dpop_fenced_until().is_some();
-    if state.leadership.is_serving() && !fenced {
+    if crate::pod_label::leads(&state).await {
         (StatusCode::OK, Json(json!({ "leader": true })))
     } else {
         (

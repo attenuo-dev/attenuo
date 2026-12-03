@@ -20,6 +20,12 @@ struct Args {
     /// Path to the TOML config file. Falls back to the ATTENUO_CONFIG environment variable.
     #[arg(long, short)]
     config: Option<PathBuf>,
+    /// Postgres store only: let the next takeover of this node go ahead although its files
+    /// differ from the digests in force, when their combined digest is exactly this one (as
+    /// `GET /admin/cluster` shows it under `files.combined`). For files changed on purpose
+    /// while no leader ran; used once.
+    #[arg(long, value_name = "SHA256_HEX")]
+    accept_cluster_digests: Option<String>,
 }
 
 #[tokio::main]
@@ -34,6 +40,8 @@ async fn main() -> anyhow::Result<()> {
     // `ATTENUO__<SECTION>__<KEY>` variables override the file's keys here, before any check.
     let (mut config, overridden) = Config::load_with_env(&path, std::env::vars_os())?;
     config.apply_env();
+    // A flag, never a key of the file: an acceptance stays one start's.
+    config.store.accept_cluster_digests = args.accept_cluster_digests;
     // The subscriber needs `[logging]` and `[telemetry]`, so it is installed once the file is
     // read. An unknown log format or a bad `[telemetry]` section stops the server here; an
     // unreachable collector does not.

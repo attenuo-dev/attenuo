@@ -125,6 +125,7 @@ pub mod metrics;
 pub mod notify;
 // Used by the integration tests.
 pub mod operators;
+pub mod pod_label;
 pub(crate) mod replay;
 pub(crate) mod resources;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
@@ -1264,6 +1265,18 @@ pub async fn run(
             "automatic audit prune",
             tokio::spawn(async move {
                 ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if config.store.pod_label && state.leadership.has_lease() {
+        let target = pod_label::Target::from_env(|v| std::env::var(v).ok())?;
+        let labeller = pod_label::Labeller::new(target)?;
+        let labels = pod_label::run(state.clone(), labeller, stopped());
+        tasks.push((
+            "pod label",
+            tokio::spawn(async move {
+                labels.await;
                 Ok(())
             }),
         ));
