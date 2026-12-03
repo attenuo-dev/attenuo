@@ -5607,7 +5607,8 @@ async fn the_approval_expiry_watch_carries_over_a_failover() {
 
 /// The re-ship rule of plan PR 8, through a hook: the receiver accepts `a`'s newest
 /// checkpoint but its delivery cannot be recorded (a trigger refuses every row of
-/// `checkpoint_deliveries`, counting each refusal in a sequence, which no rollback undoes).
+/// `checkpoint_deliveries` that `a` writes, counting each refusal in a sequence, which no
+/// rollback undoes).
 /// No node can tell it was delivered, so `b` ships it again at the start of its term and
 /// records the delivery; a second copy at the receiver is harmless.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5632,7 +5633,7 @@ async fn a_checkpoint_delivered_but_not_recorded_is_shipped_again_by_the_next_le
              SECURITY DEFINER AS $$ BEGIN PERFORM nextval('test_refused'); \
              RAISE EXCEPTION 'test: not recorded'; END $$; \
              CREATE TRIGGER test_refuse_delivery BEFORE INSERT ON checkpoint_deliveries \
-             FOR EACH ROW EXECUTE FUNCTION test_refuse_delivery();",
+             FOR EACH ROW WHEN (NEW.node_id LIKE 'a/%') EXECUTE FUNCTION test_refuse_delivery();",
         )
         .unwrap();
     let refused = || -> i64 {
@@ -5660,26 +5661,20 @@ async fn a_checkpoint_delivered_but_not_recorded_is_shipped_again_by_the_next_le
             .filter(|c| c["checkpoint"]["seq"].as_u64() == Some(seq))
             .count()
     };
+    // `a` ships it (once, or twice when its sink's term began after the checkpoint was
+    // signed: delivery is at least once), and every record of it is refused.
     assert!(
-        eventually(|| copies(newest_of_a) == 1).await,
+        eventually(|| copies(newest_of_a) >= 1).await,
         "a did not ship it"
     );
-    // The record of that delivery was tried and refused.
     assert!(
         eventually(|| refused() > before).await,
         "no record was tried"
     );
     assert_eq!(delivered_in_db(&db), recorded);
-    db.admin
-        .execute_batch(
-            "DROP TRIGGER test_refuse_delivery ON checkpoint_deliveries; \
-             DROP FUNCTION test_refuse_delivery(); DROP SEQUENCE test_refused;",
-        )
-        .unwrap();
-
     fail_over(&a, &b, 2).await;
     assert!(
-        eventually(|| copies(newest_of_a) == 2).await,
+        eventually(|| copies(newest_of_a) >= 2).await,
         "b did not ship it again: {:?}",
         hook.accepted()
     );
