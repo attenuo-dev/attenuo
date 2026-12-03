@@ -5086,3 +5086,406 @@ async fn a_node_does_not_start_on_an_unfinished_import() {
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
 }
+
+// ---------------------------------------------------------------------------------------
+// Random failovers under load with a reference model (plan PR 10, the history checker).
+// ---------------------------------------------------------------------------------------
+
+/// A small seeded generator (xorshift64*), so a schedule is replayed from its seed alone.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// The seed of a schedule: `ATTENUO_FAULT_SEED`, else one from the clock, printed so a
+/// failing run can be replayed.
+fn schedule_seed(test: &str) -> u64 {
+    let seed = std::env::var("ATTENUO_FAULT_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        });
+    eprintln!("{test}: seed {seed} (replay with ATTENUO_FAULT_SEED={seed})");
+    seed
+}
+
+/// The number of steps of a schedule: `ATTENUO_FAULT_STEPS`, else `default`.
+fn schedule_steps(default: usize) -> usize {
+    std::env::var("ATTENUO_FAULT_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// What must be true of one lease, by the model.
+#[derive(Debug, Clone)]
+struct ModelLease {
+    token: String,
+    lease: String,
+    /// Calls allowed so far (each charged once).
+    used: i64,
+    /// A revocation was acknowledged (`200`).
+    revoked: bool,
+}
+
+/// The calls a lease may make (`limits.calls`).
+const MODEL_LIMIT: i64 = 3;
+
+/// The reference model: what the operations acknowledged so far make true, compared after
+/// every step with what the database and the leader say.
+#[derive(Default)]
+struct Model {
+    leases: Vec<ModelLease>,
+    /// Revocations acknowledged.
+    revocations: i64,
+    /// The epoch the database is at.
+    epoch: u64,
+}
+
+/// One step of a schedule.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Issue,
+    Call(usize),
+    Revoke(usize),
+    /// A request sent to a node that is not the leader.
+    Deposed(usize),
+    /// The lease runs out and another node takes over (the old leader not told).
+    Failover(usize),
+    /// The leader's lease connection is killed, then the lease runs out and another node
+    /// takes over.
+    KillAndFailover(usize),
+}
+
+/// Check the model against the store (read outside any node) and the leader.
+async fn check_model(db: &Db, nodes: &[Node], leader: usize, model: &Model, step: &str) {
+    // At most one node serves the database's epoch; a node that serves an older one is
+    // deposed and has not noticed (its requests are refused by the database).
+    let serving: Vec<usize> = (0..nodes.len())
+        .filter(|&i| nodes[i].serving() == Some(model.epoch))
+        .collect();
+    assert!(
+        serving.len() <= 1,
+        "{step}: two nodes serve epoch {}",
+        model.epoch
+    );
+    assert_eq!(
+        count(db, "SELECT epoch FROM cluster_epoch") as u64,
+        model.epoch,
+        "{step}: the epoch"
+    );
+    for m in &model.leases {
+        let revoked = count(
+            db,
+            &format!(
+                "SELECT count(*) FROM leases WHERE id = '{}' AND revoked_at IS NOT NULL",
+                m.lease
+            ),
+        );
+        // An acknowledged revocation is never lost (rule 5); no lease is revoked that the
+        // model did not ask for.
+        assert_eq!(revoked == 1, m.revoked, "{step}: lease {} revoked", m.lease);
+        // Spend never above the limit (rule 3), and every charge has its record and the other
+        // way round.
+        let used = count(
+            db,
+            &format!(
+                "SELECT coalesce(sum(used), 0)::bigint FROM budget_counters WHERE lease = '{}'",
+                m.lease
+            ),
+        );
+        let allowed = count(
+            db,
+            &format!(
+                "SELECT count(*) FROM audit WHERE tool = 'read_file' AND decision = 'allow' \
+                 AND kind = 'decision' AND leases LIKE '%{}%'",
+                m.lease
+            ),
+        );
+        assert!(
+            used <= MODEL_LIMIT,
+            "{step}: lease {} spent {used}",
+            m.lease
+        );
+        assert_eq!(used, m.used, "{step}: lease {} counter", m.lease);
+        assert_eq!(allowed, m.used, "{step}: lease {} allow records", m.lease);
+    }
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM audit WHERE tool = 'admin.lease.revoke' AND decision = 'allow'"
+        ),
+        model.revocations,
+        "{step}: revocation records"
+    );
+    // The chain: no gap, the head is the newest row, rows link, epochs never go back.
+    let (n, lo, hi) = (
+        count(db, "SELECT count(*) FROM audit"),
+        count(db, "SELECT coalesce(min(seq), 0) FROM audit"),
+        count(db, "SELECT coalesce(max(seq), 0) FROM audit"),
+    );
+    assert_eq!(n, hi - lo + 1, "{step}: a gap");
+    assert_eq!(
+        count(db, "SELECT seq FROM audit_head"),
+        hi,
+        "{step}: the head"
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM audit a JOIN audit p ON p.seq = a.seq - 1 \
+             WHERE a.prev_hash <> p.entry_hash OR a.epoch < p.epoch"
+        ),
+        0,
+        "{step}: the chain does not link, or an epoch went back"
+    );
+    let (status, v) = nodes[leader].get("/admin/audit/verify").await;
+    assert_eq!(status, StatusCode::OK, "{step}: {v}");
+    assert_eq!(v["ok"], json!(true), "{step}: {v}");
+}
+
+/// Run a schedule of `steps` random steps over `n` nodes from `seed`.
+async fn run_schedule(test: &str, n: usize, steps: usize) {
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let seed = schedule_seed(test);
+    let mut rng = Rng::new(seed);
+    let mut nodes = Vec::new();
+    for i in 0..n {
+        nodes.push(db.node(&format!("n{i}")).await);
+    }
+    assert_eq!(nodes[0].tick().await, Role::Leader { epoch: 1 });
+    for node in &nodes[1..] {
+        assert_eq!(node.tick().await, Role::Standby);
+    }
+    assert_eq!(nodes[0].ready().await, Some(1));
+    for node in &nodes {
+        node.state().leadership.pause_ticks(true);
+    }
+    let mut leader = 0;
+    let mut model = Model {
+        epoch: 1,
+        ..Model::default()
+    };
+    // MCP sessions are per node: (node, lease index) -> session id.
+    let mut sessions: std::collections::HashMap<(usize, usize), String> = Default::default();
+    let mut history = Vec::new();
+    for i in 0..steps {
+        // The leader renews, as its lease thread would (the threads are paused so the test
+        // moves the lease).
+        assert_eq!(
+            nodes[leader].tick().await,
+            Role::Leader { epoch: model.epoch },
+            "seed {seed}, step {i}: the leader's renewal"
+        );
+        let others: Vec<usize> = (0..n).filter(|&j| j != leader).collect();
+        let step = match rng.below(10) {
+            _ if model.leases.is_empty() => Step::Issue,
+            0 | 1 => Step::Issue,
+            2..=4 => Step::Call(rng.below(model.leases.len())),
+            5 => Step::Revoke(rng.below(model.leases.len())),
+            6 => Step::Deposed(others[rng.below(others.len())]),
+            7 | 8 => Step::Failover(others[rng.below(others.len())]),
+            _ => Step::KillAndFailover(others[rng.below(others.len())]),
+        };
+        let name = format!("seed {seed}, step {i}: {step:?} (leader n{leader})");
+        history.push(name.clone());
+        match step {
+            Step::Issue => {
+                let (status, v) = nodes[leader]
+                    .send(
+                        "POST",
+                        "/admin/root-token",
+                        ADMIN,
+                        &[],
+                        &json!({"subject": "alice", "issuer": "https://idp.example",
+                                "agent": "planner",
+                                "capabilities": [{"server": "github", "tool": "read_file",
+                                                  "limits": {"calls": MODEL_LIMIT}}]}),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{name}: {v}");
+                model.leases.push(ModelLease {
+                    token: v["access_token"].as_str().unwrap().to_owned(),
+                    lease: v["lease"].as_str().unwrap().to_owned(),
+                    used: 0,
+                    revoked: false,
+                });
+            }
+            Step::Call(k) => {
+                let m = model.leases[k].clone();
+                let sid = match sessions.get(&(leader, k)) {
+                    Some(s) => Some(s.clone()),
+                    None => {
+                        let resp = nodes[leader]
+                            .client
+                            .post(nodes[leader].main.url("/mcp/github"))
+                            .header("accept", "application/json, text/event-stream")
+                            .bearer_auth(&m.token)
+                            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                          "params": {}}))
+                            .send()
+                            .await
+                            .unwrap();
+                        let ok = resp.status() == StatusCode::OK;
+                        assert_eq!(ok, !m.revoked, "{name}: initialize {}", resp.status());
+                        resp.headers()
+                            .get("mcp-session-id")
+                            .map(|h| h.to_str().unwrap().to_owned())
+                    }
+                };
+                if let Some(sid) = sid {
+                    sessions.insert((leader, k), sid.clone());
+                    let (_, v) = read_call(&nodes[leader], &m.token, &sid).await;
+                    let allowed = v["result"].is_object();
+                    // No allow after an acknowledged revocation (rule 1); every call within
+                    // the limit is allowed, none past it.
+                    let expect = !m.revoked && m.used < MODEL_LIMIT;
+                    assert_eq!(allowed, expect, "{name}: {v}");
+                    if allowed {
+                        model.leases[k].used += 1;
+                    }
+                }
+            }
+            Step::Revoke(k) => {
+                let lease = model.leases[k].lease.clone();
+                let (status, v) = nodes[leader]
+                    .send(
+                        "POST",
+                        &format!("/admin/leases/{lease}/revoke"),
+                        ADMIN,
+                        &[],
+                        &json!({"reason": "model"}),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{name}: {v}");
+                // Every acknowledged revocation is recorded, one that changed nothing too.
+                assert_eq!(
+                    v["revoked"].as_u64(),
+                    Some(u64::from(!model.leases[k].revoked)),
+                    "{name}: {v}"
+                );
+                model.revocations += 1;
+                model.leases[k].revoked = true;
+            }
+            Step::Deposed(j) => {
+                // A node that does not lead changes nothing and says so.
+                let Some(k) = (!model.leases.is_empty()).then(|| rng.below(model.leases.len()))
+                else {
+                    continue;
+                };
+                let lease = model.leases[k].lease.clone();
+                let (status, v) = nodes[j]
+                    .send(
+                        "POST",
+                        &format!("/admin/leases/{lease}/revoke"),
+                        ADMIN,
+                        &[],
+                        &json!({"reason": "deposed"}),
+                    )
+                    .await;
+                assert_eq!(
+                    (status, code_of(&v)),
+                    (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+                    "{name}: {v}"
+                );
+                if let Some(sid) = sessions.get(&(j, k)).cloned() {
+                    let token = model.leases[k].token.clone();
+                    let (_, v) = read_call(&nodes[j], &token, &sid).await;
+                    assert!(v["result"].is_null(), "{name}: a deposed node allowed: {v}");
+                }
+            }
+            Step::Failover(j) | Step::KillAndFailover(j) => {
+                if matches!(step, Step::KillAndFailover(_)) {
+                    let state = nodes[leader].state.clone().unwrap();
+                    let pid = tokio::task::spawn_blocking(move || {
+                        state
+                            .leadership
+                            .with_lease_for_tests(|l| l.backend_pid())
+                            .unwrap()
+                            .unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    db.admin
+                        .execute_batch(&format!("SELECT pg_terminate_backend({pid})"))
+                        .unwrap();
+                }
+                db.run_out();
+                model.epoch += 1;
+                assert_eq!(
+                    nodes[j].tick().await,
+                    Role::Leader { epoch: model.epoch },
+                    "{name}"
+                );
+                assert_eq!(nodes[j].ready().await, Some(model.epoch), "{name}");
+                // The old leader is told at its next tick, or not at all (half the time),
+                // so later steps meet a deposed node that has not noticed.
+                if rng.below(2) == 0 {
+                    let _ = nodes[leader].try_tick().await;
+                }
+                leader = j;
+            }
+        }
+        check_model(&db, &nodes, leader, &model, &name).await;
+    }
+    eprintln!("{test}: {} steps passed, seed {seed}", history.len());
+}
+
+/// Two nodes, a seeded schedule of issues, calls, revocations, requests to the deposed node
+/// and failovers (some after the leader's lease connection is killed), each step checked
+/// against the model: no allow after an acknowledged revocation, spend never past its limit
+/// and every charge with its record, every acknowledged revocation in the store and the
+/// chain, at most one node serving the database's epoch, a deposed node refusing with
+/// `not_leader`, and a chain with no gap that verifies. `ATTENUO_FAULT_SEED` replays a seed,
+/// `ATTENUO_FAULT_STEPS` sets the length (default 24).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_failovers_under_load_on_two_nodes_keep_the_model() {
+    run_schedule(
+        "random_failovers_under_load_on_two_nodes_keep_the_model",
+        2,
+        schedule_steps(24),
+    )
+    .await;
+}
+
+/// The same with three nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_failovers_under_load_on_three_nodes_keep_the_model() {
+    run_schedule(
+        "random_failovers_under_load_on_three_nodes_keep_the_model",
+        3,
+        schedule_steps(24),
+    )
+    .await;
+}
+
+/// The long run: `cargo test -p attenuo-server --features postgres --test cluster_postgres
+/// -- --ignored random_failovers_soak`, 400 steps on three nodes unless `ATTENUO_FAULT_STEPS`
+/// says otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a long soak; run it by hand (docs/design/postgres-fault-suite.md)"]
+async fn random_failovers_soak() {
+    run_schedule("random_failovers_soak", 3, schedule_steps(400)).await;
+}
