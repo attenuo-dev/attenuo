@@ -14,9 +14,10 @@
 //! memory and on disk), in `GET /admin/cluster` and in each node's row.
 //!
 //! **The digests in force.** The leader records the digests it enforces in
-//! `cluster_in_force` (Postgres) when it serves a new term, and in every `/admin/*/reload`,
-//! before the reload's record and swap (`record_change`); each record is signed with the
-//! leader's issuer key. A node that takes over compares the digests of its own files with the
+//! `cluster_in_force` (Postgres) when it serves a new term, in one transaction with the
+//! promotion record, and in every `/admin/*/reload`, in one transaction with the reload's
+//! record, before its swap (`record_reload`); each record is signed with the leader's issuer
+//! key. A node that takes over compares the digests of its own files with the
 //! newest record, which must verify under a key its own keys file lists. When they differ it
 //! does not serve (`promote`), unless an operator accepted exactly these files for one
 //! takeover ([`crate::cluster::Leadership::accept_cluster_digests`]). No record at all means
@@ -25,8 +26,8 @@
 //! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
 //! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
 //! with the records of its reloads held back (`hold`); it compares the digests of what the
-//! reload put in force, then writes the promotion record, then the held records. It may use
-//! the checkpoint slack only when no digest differs.
+//! reload put in force, then writes the promotion record with the digests in force, then the
+//! held records. It may use the checkpoint slack only when no digest differs.
 //!
 //! On SQLite, and with a test leadership that has no database, none of this runs: the
 //! single node needs no check, and `GET /admin/cluster` shows that node only.
@@ -458,8 +459,8 @@ pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> 
 /// The takeover's steps after its reload, which put the files in force and held its records
 /// back: on Postgres, compare the digests of what is now in force with the newest record of
 /// the digests in force (signed by a key the file lists); run the rollback checks (a seam);
-/// write the promotion record, then the reload's records; record the digests in force at the
-/// new epoch. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
+/// write the promotion record with the digests in force at the new epoch (one transaction),
+/// then the reload's records. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
 /// reload put in force is put back, the node does not serve and steps down.
 ///
 /// # Errors
@@ -670,8 +671,8 @@ async fn promote_on_postgres(
     Ok(())
 }
 
-/// The record of a leader's reload in the digests in force, held from before the reload's
-/// own record to its swap ([`record_change`]). Dropped without [`done`](Self::done) (the
+/// The record of a leader's reload in the digests in force, held from the reload's record
+/// (written with it) to its swap ([`record_reload`]). Dropped without [`done`](Self::done) (the
 /// reload failed after the record), the digests of what is in memory are recorded again.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) struct InForceWrite<'a> {
