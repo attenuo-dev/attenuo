@@ -12,7 +12,11 @@
 //!   database), which could shadow a table name;
 //! - may `SET session_replication_role`, which turns ordinary triggers off, or has a role or
 //!   database setting of it (every connection of the store also refuses a session whose
-//!   `session_replication_role` is not `origin`).
+//!   `session_replication_role` is not `origin`);
+//! - holds a privilege on a table, column or sequence of the schema beyond the ones the
+//!   migration grants its group role ([`granted`]): `TRIGGER` (a trigger of its own on an
+//!   audit table), `TRUNCATE`, `REFERENCES`, a `DELETE` or `UPDATE` the role split keeps
+//!   from it, and so on.
 //!
 //! Both the session user (the login) and the current user are checked, and with them every
 //! role either reaches through role memberships, at any depth and whatever the membership's
@@ -92,6 +96,9 @@ pub struct Facts {
     pub managed_admin: Vec<String>,
     /// The roles the login reaches through memberships that hold something refused here.
     pub privileged_via: Vec<String>,
+    /// Privileges on the schema's tables, columns and sequences beyond [`granted`], each as
+    /// `PRIVILEGE table` or `PRIVILEGE table(column)`.
+    pub beyond_grants: Vec<String>,
 }
 
 /// The verdict on `facts` for `login`: every refusal, joined, or the warnings.
@@ -134,6 +141,21 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
         "has a role or database setting of session_replication_role (it turns the audit \
          triggers off; remove it with ALTER ROLE or ALTER DATABASE ... RESET)",
     );
+    if !facts.beyond_grants.is_empty() {
+        let mut list = facts.beyond_grants.clone();
+        let more = list.len().saturating_sub(BEYOND_SHOWN);
+        list.truncate(BEYOND_SHOWN);
+        if more > 0 {
+            list.push(format!("{more} more"));
+        }
+        refuse(
+            true,
+            &format!(
+                "holds privileges the migration does not grant ({}; revoke them)",
+                list.join(", ")
+            ),
+        );
+    }
     for role in &facts.managed_admin {
         refuse(true, &format!("is a member of the administrator role {role}"));
     }
@@ -197,6 +219,9 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
     // membership's INHERIT and SET options: a member may `SET ROLE` to it (or be granted
     // that later), and then has its attributes and privileges.
     let reached = conn.query(REACHED_ROLES, &[], deadline)?;
+    let mut held = std::collections::BTreeSet::new();
+    let mut held_via = Vec::new();
+    let mut groups = (false, false);
     if reached.is_empty() {
         return Err(AuditError::Storage("Postgres: no role rows".into()));
     }
@@ -246,10 +271,35 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
             }
         }
         facts.set_replication_role |= set_role;
+        let rows = conn.query(ROLE_TABLE_PRIVILEGES, &[&schema, &oid], deadline)?;
+        let mut held_here = false;
+        for r in &rows {
+            held.insert(get::<String>(r, 0)?);
+            held_here = true;
+        }
+        if name == "attenuo_runtime" {
+            groups.0 = true;
+        }
+        if name == "attenuo_prune" {
+            groups.1 = true;
+        }
         let login_itself = name == session || name == current;
+        let group = name == "attenuo_runtime" || name == "attenuo_prune";
         if !login_itself && (attrs.contains(&true) || found.contains(&true) || set_role) {
             facts.privileged_via.push(name);
+        } else if !login_itself && !group && held_here {
+            held_via.push(name);
         }
+    }
+    // What the login may hold: its own group's grants, and those of every group role it
+    // reaches (a runtime login in `attenuo_prune` is warned below, not refused).
+    let allowed = granted(
+        login == Login::Runtime || groups.0,
+        login == Login::Prune || groups.1,
+    );
+    facts.beyond_grants = held.difference(&allowed).cloned().collect();
+    if !facts.beyond_grants.is_empty() {
+        facts.privileged_via.extend(held_via);
     }
     let rows = conn.query(REPLICATION_ROLE_SETTING, &[], deadline)?;
     if let Some(r) = rows.first() {
@@ -294,6 +344,86 @@ const ROLE_FACTS: &str = "SELECT \
      FROM pg_catalog.pg_namespace n WHERE n.nspname = 'public'), false), \
      EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = 'attenuo_prune' \
      AND pg_catalog.pg_has_role($2::oid, g.oid, 'MEMBER'))";
+
+/// The privileges one role (`$2`, its oid) holds, itself or through `INHERIT` memberships or
+/// `PUBLIC`, on the tables, views, columns and sequences of the schema `$1`, each as
+/// `PRIVILEGE table` or `PRIVILEGE table(column)` (a column only where the table-wide one is
+/// not held).
+const ROLE_TABLE_PRIVILEGES: &str = "SELECT p.priv || ' ' || c.relname::text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace, \
+     pg_catalog.unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+     'REFERENCES', 'TRIGGER']) AS p(priv) \
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+     AND pg_catalog.has_table_privilege($2::oid, c.oid, p.priv) \
+     UNION ALL SELECT p.priv || ' ' || c.relname::text || '(' || a.attname::text || ')' \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
+     AND NOT a.attisdropped, \
+     pg_catalog.unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p(priv) \
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+     AND pg_catalog.has_column_privilege($2::oid, c.oid, a.attnum, p.priv) \
+     AND NOT pg_catalog.has_table_privilege($2::oid, c.oid, p.priv) \
+     UNION ALL SELECT p.priv || ' ' || c.relname::text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace, \
+     pg_catalog.unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p(priv) \
+     WHERE n.nspname = $1 AND c.relkind = 'S' \
+     AND pg_catalog.has_sequence_privilege($2::oid, c.oid, p.priv)";
+
+/// How many privileges beyond the grants a refusal lists.
+const BEYOND_SHOWN: usize = 8;
+
+/// The table privileges the migration grants (`migrations::grant_runtime`) to
+/// `attenuo_runtime` (`runtime`), to `attenuo_prune` (`prune`), or to both, in the form of
+/// [`Facts::beyond_grants`].
+pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut add = |privs: &[&str], tables: &[&str]| {
+        for t in tables {
+            for p in privs {
+                out.insert(format!("{p} {t}"));
+            }
+        }
+    };
+    if runtime {
+        add(
+            &["SELECT", "INSERT", "UPDATE", "DELETE"],
+            super::migrations::RUNTIME_TABLES,
+        );
+        add(&["SELECT", "INSERT", "DELETE"], &["run_spans", "audit_pending"]);
+        add(&["SELECT"], &["budget_meta", "schema_migrations", "cluster_nodes"]);
+        add(
+            &["SELECT", "INSERT"],
+            &[
+                "audit",
+                "checkpoints",
+                "audit_anchors",
+                "cluster_in_force",
+                "audit_key_ceilings",
+                "checkpoint_deliveries",
+            ],
+        );
+        add(
+            &["SELECT", "UPDATE"],
+            &["audit_head", "cluster_epoch", "cluster_lease"],
+        );
+        add(
+            &["SELECT", "INSERT", "UPDATE"],
+            &["audit_meta", "audit_export_cursors"],
+        );
+    }
+    if prune {
+        add(
+            &["SELECT"],
+            &["schema_migrations", "audit_head", "audit_anchors", "cluster_epoch"],
+        );
+        add(&["SELECT", "DELETE"], &["audit", "checkpoints"]);
+        add(
+            &["UPDATE"],
+            &["audit_anchors(state)", "audit_anchors(shipped_at)"],
+        );
+    }
+    out
+}
 
 const ROLE_SET_REPLICATION_ROLE: &str =
     "SELECT pg_catalog.has_parameter_privilege($1::oid, 'session_replication_role', 'SET')";
@@ -421,6 +551,10 @@ mod tests {
             (
                 |f| f.replication_role_setting = true,
                 "setting of session_replication_role",
+            ),
+            (
+                |f| f.beyond_grants = vec!["TRIGGER audit".into()],
+                "does not grant (TRIGGER audit;",
             ),
         ];
         for login in [Login::Runtime, Login::Prune] {

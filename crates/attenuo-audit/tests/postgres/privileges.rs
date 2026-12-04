@@ -348,3 +348,66 @@ fn a_privilege_reached_through_memberships_is_refused() {
         schema.admin.execute_batch("DROP ROLE rds_superuser").unwrap();
     }
 }
+
+/// A table privilege beyond the migration's grants refuses the start (finding B3): `TRIGGER`
+/// on an audit table, `TRUNCATE`, `REFERENCES`, a `DELETE` the role split keeps from the
+/// runtime login, a column's `UPDATE`, one on a sequence; also when reached through a
+/// membership. The prune login's own grants (a column `UPDATE` among them) pass.
+#[test]
+fn a_table_privilege_beyond_the_grants_is_refused() {
+    let Some(schema) = ready("a_table_privilege_beyond_the_grants_is_refused") else {
+        return;
+    };
+    let cases: &[(&str, &str)] = &[
+        ("GRANT TRIGGER ON {s}.audit TO {r}", "TRIGGER audit"),
+        ("GRANT TRUNCATE ON {s}.leases TO {r}", "TRUNCATE leases"),
+        ("GRANT REFERENCES ON {s}.audit TO {r}", "REFERENCES audit"),
+        ("GRANT DELETE ON {s}.audit TO {r}", "DELETE audit"),
+        (
+            "GRANT UPDATE (entry_hash) ON {s}.audit TO {r}",
+            "UPDATE audit(entry_hash)",
+        ),
+        ("GRANT INSERT ON {s}.budget_meta TO {r}", "INSERT budget_meta"),
+    ];
+    for (grant, needle) in cases {
+        let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[grant]);
+        let e = login.check(Login::Runtime).expect_err(needle);
+        assert!(e.contains("privileges the migration does not grant"), "{e}");
+        assert!(e.contains(needle), "{needle}: {e}");
+    }
+    // A sequence of the schema, if it has one.
+    let sequence: String = schema
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text(&format!(
+                "SELECT coalesce((SELECT c.relname::text FROM pg_class c JOIN pg_namespace n \
+                 ON n.oid = c.relnamespace WHERE n.nspname = '{}' AND c.relkind = 'S' \
+                 ORDER BY 1 LIMIT 1), '')",
+                schema.config.schema
+            ))
+        })
+        .unwrap();
+    if !sequence.is_empty() {
+        let seq = sequence;
+        let grant = format!("GRANT UPDATE ON SEQUENCE {{s}}.{seq} TO {{r}}");
+        let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[&grant]);
+        let e = login.check(Login::Runtime).unwrap_err();
+        assert!(e.contains(&format!("UPDATE {seq}")), "{e}");
+    }
+    // Through a membership without INHERIT, named.
+    let holder = TestLogin::new(&schema, "", &["GRANT TRIGGER ON {s}.checkpoints TO {r}"]);
+    let member = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    member.sql(&format!(
+        "GRANT {} TO {} WITH INHERIT FALSE",
+        holder.name, member.name
+    ));
+    let e = member.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("TRIGGER checkpoints"), "{e}");
+    assert!(e.contains(&holder.name), "the role is named: {e}");
+    // The prune login: its grants pass, a table-wide UPDATE of the anchors does not.
+    let prune = TestLogin::new(&schema, "IN ROLE attenuo_prune", &[]);
+    assert_eq!(prune.check(Login::Prune), Ok(vec![]));
+    prune.sql("GRANT UPDATE ON {s}.audit_anchors TO {r}");
+    let e = prune.check(Login::Prune).unwrap_err();
+    assert!(e.contains("UPDATE audit_anchors"), "{e}");
+}
