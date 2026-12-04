@@ -28,12 +28,12 @@ The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks. |
+| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks; for `store import`, the copy committed, or the dry run passed. |
 | 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. |
-| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed). |
-| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). |
+| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed); for `store import`, a refusal (nothing was written to the schema). |
+| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). `store import`: 3 when the copy failed after the schema was marked; run it again (see [`store import`](#store-import)). |
 
-A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The exceptions are `audit prune` and `audit compact`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune) and [`audit compact`](#audit-compact---db-path)).
+A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The exceptions are `audit prune`, `audit compact` and `store import`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune) and [`audit compact`](#audit-compact---db-path)).
 
 ## Secrets
 
@@ -745,6 +745,76 @@ Exit status:
 - 0 when there is no marker, or it was acknowledged.
 - 2 when a marker is left: no `--acknowledge-head-seq`, the wrong seq, or an unreadable marker without `--acknowledge-unreadable`. Also 2 when the file is in use, printed as `refused: in_use: <detail>` on stderr (`{ok: false, refused: {code, detail}}`).
 - 1 on any other error, such as a missing file or one that is not an attenuo database.
+
+### `store migrate` / `import` / `activate-format`
+
+```sh
+attenuo store migrate --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem
+attenuo store import --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem \
+  --from /var/lib/attenuo/attenuo.sqlite --jwks /etc/attenuo/jwks.json --dry-run
+attenuo store activate-format --url postgres://attenuo_migrate@db.internal/attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem --reader-version 1
+```
+
+Unreleased. Set up the Postgres store of [ADR-0037](../decisions/0037-postgres-and-high-availability.md) offline: these commands talk to Postgres, never to an attenuo server, and need no token. They exist only in a build with the `postgres` cargo feature (install it with that feature turned on); in any other build each one prints that the build has no Postgres support and exits 1. Log in as the schema's owner, the migration login of the role script (`attenuo_migrate`), never the runtime login: the runtime login cannot change the schema, and `store import` refuses it. The step-by-step guide is [Moving from SQLite to Postgres](../guides/migrate-sqlite-to-postgres.md).
+
+The connection flags, the same for all three:
+
+| Flag | Meaning |
+|---|---|
+| `--url <URL>` | Required. The database, as `postgres://USER@HOST:PORT/DATABASE` (or a socket directory as the host). A URL with a password is refused and never printed. |
+| `--schema <NAME>` | The schema that holds the store. Default `attenuo`. |
+| `--password-file <PATH>` | A file holding the password, readable by its owner only. Read for each connection. |
+| `--password-env <NAME>` | The environment variable holding the password. Not with `--password-file`. |
+| `--ca-file <PATH>` | Use TLS, and trust only these CA certificates (PEM) for the server; its name is checked against the URL's host. Without it, only a socket or a loopback address is accepted, and only a SCRAM password exchange. |
+| `--client-cert <PATH>` | With `--client-key` and `--ca-file`: present this client certificate chain (PEM). |
+| `--client-key <PATH>` | The client certificate's key (PEM), readable by its owner only. |
+
+No password reaches the output: an error keeps only Postgres's code and message.
+
+#### `store migrate`
+
+Creates the schema when it is missing and brings it to this build's schema version, one step per transaction under an advisory lock, so two runs never migrate at once. When the role `attenuo_runtime` exists it is granted its tables. A schema that a newer attenuo migrated past what this build can run on (its newest step's `compatible_from` is above this build's version) is refused, and nothing is changed. The server never migrates Postgres: run this before the first server starts, and after each upgrade before the new build starts. It prints `schema S is current (version N)` or `schema S migrated from version M to N`; with `--json`, `{ok, schema, version, migrated_from}`. Exit 0 when the schema is current, 1 on an error.
+
+#### `store import`
+
+Copies a stopped server's SQLite file into an empty schema that `store migrate` just made ([ADR-0037 section 12](../decisions/0037-postgres-and-high-availability.md#12-migration-path-for-existing-users)). The file is opened read-only: its bytes and those of its `-wal` never change. The lock file `<PATH>.lock` may be created, as the server does, and SQLite makes an empty `-wal` and `-shm` next to the file when they are missing.
+
+| Flag | Meaning |
+|---|---|
+| `--from <PATH>` | Required. The SQLite file, the server's `[audit] sqlite_path`. |
+| `--jwks <PATH>` | Required. A JWKS file with every key that signed the log's checkpoints and anchors: the server's `/.well-known/jwks.json`, with the keys a rotation retired. |
+| `--dry-run` | Do every step and every check, then roll the copy back. The schema is left as it was, with no marker. |
+| `--batch-rows <N>` | Rows per insert statement, 1 to 10000. Default 1000. A batch also stops at 8 MiB of values. |
+
+The steps, in order:
+
+1. Open the file read-only under the server's lock file (`<PATH>.lock`): a file a server holds is refused (`in_use`), so is one on a network filesystem. Check it: the schema version is the one this build reads (no migration), `PRAGMA integrity_check` is `ok`, the tables and their columns are exactly the ones this build writes, `audit_meta` holds only keys this build knows and no single-writer latch marker or acknowledgement that is not in the log yet ([ADR-0038](../decisions/0038-single-writer-latch.md)), and every value has its column's type. Everything is read in one read transaction.
+2. Read every row once more and refuse a value Postgres cannot hold: a NUL byte in text, a record holding U+0000, a value over 16 MiB, an export cursor past the head. The refusal names the table and the row's key.
+3. Verify the audit log with `--jwks`: the hash chain (from genesis, or from the newest prune anchor), every checkpoint and every anchor. A log that does not verify is refused (`source_unverified`).
+4. Check the target: its schema version is this build's, every audit trigger is there and enabled, its record format is one this build reads, the login is a member of the role that owns the tables (`not_owner` otherwise), every table is one this build knows, and the schema is empty: no row in any table, no node ever led it, the budget keys the migration made.
+5. Mark the schema: the `audit_meta` row `import_from_sqlite` with state `pending`, in a transaction of its own. While it is there and not `done`, no server opens the schema and no node takes it over.
+6. Copy, in one transaction, so it commits whole or not at all: the budget keys, the retained audit rows in seq order a batch at a time (each row checked again by the chain trigger), the checkpoints, the prune anchors, every lease-store table, the DPoP marker, the export cursors. Rows are copied as stored: nothing is hashed or signed again. The anchors' insert trigger is turned off for their insert only, inside the transaction, and turned on and checked before the commit.
+7. Check the copy in the same transaction: the digest of every table read back from Postgres equals the source's, the signed verify of the copy gives the same report, every trigger is on, and the file was not changed meanwhile. Then the marker becomes `done` (with who, when, the source's head and a digest of the table digests) and the transaction commits. A dry run rolls back here.
+
+It prints the source's size, the schema version, the head, the prune boundary, the verify report, the bytes copied and the time the copy took, each table with its rows and SHA-256 digest, the leases (active, expired, revoked, and those that expire within the copy's time from now), and what is not carried over. With `--json`: `{ok: true, source, source_bytes, dry_run, schema, schema_version, head, pruned_through, verify, tables: [{table, rows, sha256}], bytes_copied, dpop_max_iat, copy_millis, leases: {active, expired, expire_within_estimate, revoked}, not_copied}`.
+
+Exit status:
+
+- 0 when the copy committed, or the dry run passed.
+- 2 on a refusal, printed as `import refused: <code>: <detail>` on stderr (`{ok: false, refused: {code, detail}}` with `--json`). Nothing was written to the schema. The codes are `not_a_file`, `network_filesystem`, `in_use`, `not_attenuo`, `schema_version`, `integrity`, `unknown_schema`, `latched`, `bad_value`, `source_unverified`, `not_owner` and `not_empty`.
+- 3 when the copy failed after step 5, printed as `THE IMPORT DID NOT FINISH: ...` (`{ok: false, unfinished, code}`). `code` is `source_changed` (the file changed meanwhile), `copy_differs` (the copy read back differs), or null for a fault such as a lost connection. The schema holds only the marker, and no server starts on it. Run the import again (it starts over), or drop the schema and migrate it again.
+- 1 on any other error, before anything was written.
+
+#### `store activate-format`
+
+| Flag | Meaning |
+|---|---|
+| `--reader-version <N>` | Required. The record format version every node must read. |
+
+Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
 
 ### `policy reload`
 

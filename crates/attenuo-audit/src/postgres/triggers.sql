@@ -384,8 +384,9 @@ BEGIN
 END $$;
 
 -- `audit_meta`: no row is deleted or renamed; the entry hash construction never changes;
--- `min_reader_version` is changed only by the schema's owner (a migration); it and the DPoP
--- liveness marker only grow, and both are plain decimal integers, not negative.
+-- `min_reader_version` and the marker of `attenuo store import` (`import_from_sqlite`) are
+-- written only by the schema's owner (a migration, an import); `min_reader_version` and the
+-- DPoP liveness marker only grow, and both are plain decimal integers, not negative.
 CREATE FUNCTION audit_meta_guard() RETURNS trigger LANGUAGE plpgsql
     SET search_path = pg_catalog, {schema}, pg_temp AS $$
 BEGIN
@@ -397,7 +398,7 @@ BEGIN
         RAISE EXCEPTION 'attenuo: audit_meta % is a decimal integer, not negative', NEW.key;
     END IF;
     IF TG_OP = 'INSERT' THEN
-        IF NEW.key IN ('entry_hash', 'min_reader_version')
+        IF NEW.key IN ('entry_hash', 'min_reader_version', 'import_from_sqlite')
            AND NOT pg_catalog.pg_has_role(current_user,
                (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID),
                'MEMBER') THEN
@@ -415,6 +416,11 @@ BEGIN
        AND NOT pg_catalog.pg_has_role(current_user,
            (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
         RAISE EXCEPTION 'attenuo: audit_meta min_reader_version is changed by a migration';
+    END IF;
+    IF OLD.key = 'import_from_sqlite' AND NEW.value IS DISTINCT FROM OLD.value
+       AND NOT pg_catalog.pg_has_role(current_user,
+           (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID), 'MEMBER') THEN
+        RAISE EXCEPTION 'attenuo: audit_meta import_from_sqlite is written by an import';
     END IF;
     IF OLD.key IN ('min_reader_version', 'dpop_max_iat')
        AND NEW.value::bigint < OLD.value::bigint THEN

@@ -568,6 +568,82 @@ pub(crate) fn check(conn: &mut PgConn, deadline: Deadline) -> Result<(), AuditEr
     }
 }
 
+/// What `attenuo store activate-format` did: `min_reader_version` before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FormatActivation {
+    /// `min_reader_version` before.
+    pub before: u32,
+    /// `min_reader_version` now.
+    pub after: u32,
+}
+
+/// Raise `min_reader_version` of the schema on `conn` to `version` (ADR-0037 section 9), in
+/// one transaction under the migration's lock: the schema must be one this build runs on,
+/// with its format gates passing ([`super::log`]'s `format_verdict`), and `version` at most
+/// [`super::READER_VERSION`], so a build never activates a format it cannot read. A version
+/// below the stored one is refused (it only grows); the same one changes nothing. Only the
+/// schema's owner may write it (the `audit_meta` trigger refuses anyone else).
+pub(crate) fn activate_format(
+    conn: &mut PgConn,
+    schema: &str,
+    budget: Duration,
+    version: u32,
+) -> Result<FormatActivation, AuditError> {
+    let reader = super::READER_VERSION;
+    if version == 0 || version > reader {
+        return Err(AuditError::Storage(format!(
+            "this build reads records of version {reader}: it activates a format from 1 to \
+             {reader}, not {version}"
+        )));
+    }
+    check(conn, Deadline::after(budget))?;
+    let mut tx = Tx {
+        conn: &mut *conn,
+        deadline: Deadline::after(budget),
+        schema,
+        open: true,
+        epoch: None,
+    };
+    let out = (|| {
+        tx.batch("BEGIN")?;
+        tx.lock_keys([("migrate", Vec::new())])?;
+        let meta = super::log::format_meta(&mut tx)?;
+        super::log::format_verdict(&meta)?;
+        let before: u32 = meta
+            .get("min_reader_version")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| {
+                AuditError::Storage("audit_meta min_reader_version is not set".into())
+            })?;
+        if version < before {
+            return Err(AuditError::Storage(format!(
+                "audit_meta min_reader_version is {before}: it only grows, and {version} is \
+                 lower"
+            )));
+        }
+        if version > before {
+            let value = version.to_string();
+            tx.execute(
+                "UPDATE audit_meta SET value = $1 WHERE key = 'min_reader_version'",
+                &[&value],
+            )?;
+        }
+        Ok(FormatActivation {
+            before,
+            after: version,
+        })
+    })();
+    let end = if out.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    let ended = tx.batch(end);
+    tx.open = false;
+    if ended.is_err() {
+        tx.conn.poison();
+    }
+    let out = out?;
+    ended?;
+    Ok(out)
+}
+
 /// Bring `schema` to [`POSTGRES_SCHEMA_VERSION`] on `conn`, one transaction per step, under
 /// an advisory lock so two migrations never run at once.
 pub(crate) fn migrate(
@@ -714,7 +790,7 @@ const AUDIT_TRIGGERS: &[&str] = &[
 /// PR 5 migrated (every version, no audit tables), one a build of PR 6 migrated (no leader
 /// fence tables), or one whose audit or fence triggers are missing or disabled (a schema
 /// restored without them, or a trigger an owner turned off).
-fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+pub(super) fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
     let (head, fence): (bool, bool) = {
         let row = tx.query_one(
             "SELECT to_regclass('audit_head') IS NOT NULL, \

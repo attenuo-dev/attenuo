@@ -5055,3 +5055,34 @@ async fn a_lease_connection_opened_again_runs_the_full_check() {
         "{v}"
     );
 }
+
+/// Plan PR 9: a node does not start on a schema an `attenuo store import` began to fill and
+/// did not finish (its marker `pending`), and never takes the lease there; once the marker
+/// says `done`, a node starts and leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_does_not_start_on_an_unfinished_import() {
+    let Some(db) = Db::new("a_node_does_not_start_on_an_unfinished_import").await else {
+        return;
+    };
+    db.admin
+        .execute_batch(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('import_from_sqlite', '{\"state\":\"pending\"}')",
+        )
+        .unwrap();
+    let err = db.try_node("a").await.err().expect("a must not start");
+    assert!(err.contains("did not finish"), "{err}");
+    let epoch = db
+        .admin
+        .with_raw_tx(|tx| tx.value_i64("SELECT epoch FROM cluster_epoch WHERE id = 1"))
+        .unwrap();
+    assert_eq!(epoch, 0, "no node took the lease");
+    db.admin
+        .execute_batch(
+            "UPDATE audit_meta SET value = '{\"state\":\"done\"}' \
+             WHERE key = 'import_from_sqlite'",
+        )
+        .unwrap();
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+}

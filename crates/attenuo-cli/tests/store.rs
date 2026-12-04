@@ -1,0 +1,432 @@
+//! `attenuo store migrate`, `store import` and `store activate-format` (plan PR 9) on a store
+//! a real server wrote: root tokens minted and exchanged, a lease revoked and a prune through
+//! the CLI, audit entries, and a row in every other table through the server's stores. The
+//! import is refused while the server runs; a dry run changes nothing; the import copies
+//! every table, with the same digests as the file's; a second import is refused; the file is
+//! not changed by a byte. Needs `ATTENUO_TEST_POSTGRES_URL` (and `PGPASSWORD`), as the audit
+//! crate's Postgres tests; without it the test says why and passes, unless
+//! `ATTENUO_REQUIRE_POSTGRES=1`.
+#![cfg(feature = "postgres")]
+// Configs are built field by field from `Config::default()`, as in the server tests.
+#![allow(clippy::field_reassign_with_default)]
+
+#[path = "../../attenuo-audit/tests/common/mod.rs"]
+mod audit_common;
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use attenuo_audit::{
+    Approval, ApprovalState, ExportSinkSpec, ExportStart, Fence, HopLimit, NewNotice,
+    PasswordSource, PostgresConfig, PostgresLeaseStore, RunLabel,
+};
+use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
+use attenuo_core::windows::window_charges;
+use attenuo_core::{Charge, LeaseId, LimitKind, Limits, ToolCall, WindowKind};
+use attenuo_proxy::testing::{spawn_router, Spawned};
+use attenuo_server::config::{AgentConfig, PruneMode, SinkKind, SinkSection};
+use attenuo_server::{AppState, Config};
+use serde_json::{json, Value};
+use time::{Duration, OffsetDateTime};
+
+use common::attenuo;
+
+const ADMIN: &str = "store-test-admin";
+const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
+
+fn config(dir: &Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.audit.sqlite_path = dir.join("audit.sqlite").to_string_lossy().into_owned();
+    cfg.audit.checkpoint_every = 10;
+    let mut sink = SinkSection::new(SinkKind::File);
+    sink.path = Some(dir.join("shipped.jsonl"));
+    sink.initial_backoff_ms = 5;
+    sink.max_backoff_seconds = 1;
+    cfg.audit.sink = Some(sink);
+    cfg.audit.retention.prune = PruneMode::Manual;
+    cfg.admin.token = Some(ADMIN.into());
+    cfg.dev.allow_root_mint = true;
+    cfg.agents = vec![AgentConfig::with_secret_sha256("coder", {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(b"coder-secret"))
+    })];
+    cfg.issuer.private_key_pem_path = Some(dir.join("issuer.pem"));
+    cfg
+}
+
+async fn run(mut cmd: Command) -> Output {
+    tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn assert_exit(out: &Output, code: i32) -> String {
+    let t = format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(code), "{t}");
+    t
+}
+
+async fn wait_for(mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !f() {
+        assert!(std::time::Instant::now() < end, "timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn stop(server: Spawned, state: Arc<AppState>) {
+    drop(server);
+    let released = state.released();
+    drop(state);
+    tokio::time::timeout(std::time::Duration::from_secs(10), released)
+        .await
+        .expect("the server let go of its state");
+}
+
+fn bytes(db: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    (
+        std::fs::read(db).unwrap(),
+        std::fs::read(PathBuf::from(wal)).ok(),
+    )
+}
+
+fn id(s: &str) -> LeaseId {
+    LeaseId::new(s)
+}
+
+/// Rows in the tables no CLI command writes, through the running server's stores.
+fn fill(state: &AppState, root: &str, child: &str) {
+    let s = &state.leases;
+    let now = OffsetDateTime::now_utc();
+    s.record_resources(&id(root), &["https://api.example/".to_string()])
+        .unwrap();
+    s.record_session(
+        "5e55101100000000000000000000000000000000000000000000000000000001",
+        "github",
+        &id(root),
+        now,
+    )
+    .unwrap();
+    s.add_label(
+        &id(root),
+        &RunLabel {
+            source: "github/read_file".into(),
+            decision_id: "d-label".into(),
+            seq: 5,
+            at: now,
+        },
+    )
+    .unwrap();
+    s.add_spans(
+        &id(root),
+        6,
+        &[Fingerprint::of(FingerprintKind::Leaf, "pay xx00evil")],
+    )
+    .unwrap();
+    s.record_hop_limits(
+        &id(child),
+        &[HopLimit {
+            cap: 0,
+            server: "banking".into(),
+            tool: "send_money".into(),
+            limits: Limits::default().with_calls(30),
+        }],
+    )
+    .unwrap();
+    let charge = Charge {
+        hop: 0,
+        cap: 0,
+        lease: id(child),
+        kind: LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max: 30,
+        usage: false,
+    };
+    for n in 0..3 {
+        s.charge(&format!("d-{n}"), std::slice::from_ref(&charge), now)
+            .unwrap();
+    }
+    let call = ToolCall::new("bank", "send_money", json!({"amount": 5}));
+    let windows = window_charges(
+        &audit_common::user("alice"),
+        &call,
+        Some("amount"),
+        &WindowKind::ALL,
+        now,
+    );
+    s.charge_windowed("d-w", &[], &windows, now, false).unwrap();
+    let approval = Approval {
+        id: "00000000-0000-4000-8000-000000000001".into(),
+        chain_id: id(root),
+        lease: id(child),
+        call_hash: "h1".into(),
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        arguments: json!({"repo": "alice/site"}),
+        labels: Vec::new(),
+        untrusted_args: Vec::new(),
+        decision_id: "d-gated-1".into(),
+        chain: audit_common::chain("alice", (root, child)),
+        created_at: now,
+        expires_at: now + Duration::hours(1),
+        state: ApprovalState::Pending,
+        approver: None,
+        decided_at: None,
+        consumed_by: None,
+        jkt: None,
+        x5t_s256: None,
+    };
+    s.create_approval(&approval).unwrap();
+    s.outbox_insert(
+        NewNotice {
+            event_id: "evt-1",
+            kind: "approval.pending",
+            approval_id: &approval.id,
+            body: b"{}",
+        },
+        now,
+    )
+    .unwrap();
+    s.use_all_once(&[("iss\njti-1", 4_000_000_000)], 1_000, 100)
+        .unwrap();
+    s.extend_dpop_max_iat(4_000_000_000).unwrap();
+}
+
+/// An export cursor (registered after the prune, which it would hold back).
+fn export_cursor(state: &AppState) {
+    let now = OffsetDateTime::now_utc();
+    state
+        .audit
+        .export_register(
+            &[ExportSinkSpec {
+                name: "siem".into(),
+                max_lag_records: None,
+                start: ExportStart::Beginning,
+            }],
+            now,
+        )
+        .unwrap();
+}
+
+/// The test database's config for a fresh schema name, or `None` after saying why not.
+fn postgres(test: &str) -> Option<PostgresConfig> {
+    let Ok(url) = std::env::var(URL_ENV) else {
+        let required = std::env::var("ATTENUO_REQUIRE_POSTGRES").is_ok_and(|v| v == "1");
+        assert!(
+            !required,
+            "ATTENUO_REQUIRE_POSTGRES=1 but {URL_ENV} is not set"
+        );
+        eprintln!("{test}: skipped, {URL_ENV} is not set");
+        return None;
+    };
+    let mut c = PostgresConfig::new(url);
+    c.schema = format!("pgcli_{}", uuid_like());
+    if std::env::var_os("PGPASSWORD").is_some() {
+        c.password = PasswordSource::Env("PGPASSWORD".into());
+    }
+    Some(c)
+}
+
+fn uuid_like() -> String {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut b).unwrap();
+    hex::encode(b)
+}
+
+/// `attenuo [--json] store <sub> --url .. --schema .. [--password-env PGPASSWORD] [extra]`.
+async fn store(pg: &PostgresConfig, json: bool, sub: &str, extra: &[&str]) -> Output {
+    let mut c = attenuo();
+    if json {
+        c.arg("--json");
+    }
+    c.args(["store", sub, "--url", &pg.url, "--schema", &pg.schema]);
+    if matches!(pg.password, PasswordSource::Env(_)) {
+        c.args(["--password-env", "PGPASSWORD"]);
+    }
+    c.args(extra);
+    run(c).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_servers_store_is_imported() {
+    let Some(pg) = postgres("a_real_servers_store_is_imported") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let (router, state) = attenuo_server::build(&config(dir.path())).unwrap();
+    let server = spawn_router(router).await.unwrap();
+    let url = server.url("").trim_end_matches('/').to_string();
+    let admin = || {
+        let mut c = attenuo();
+        c.env("ATTENUO_ADMIN_TOKEN", ADMIN).args(["--server", &url]);
+        c
+    };
+
+    // Old entries (for the prune), then tokens minted and exchanged through the CLI.
+    for i in 0..120 {
+        let mut r = audit_common::record(i);
+        r.at = OffsetDateTime::now_utc() - Duration::days(200);
+        state.audit.append(r).unwrap();
+    }
+    let mut leases = Vec::new();
+    for subject in ["alice", "bob"] {
+        let mut c = admin();
+        c.args(["--json", "token", "root", "--subject", subject])
+            .args(["--agent", "planner", "--cap", "github:*"]);
+        let root: Value = serde_json::from_slice(&run(c).await.stdout).unwrap();
+        let mut c = attenuo();
+        c.env("ATTENUO_TOKEN", root["access_token"].as_str().unwrap())
+            .env("ATTENUO_CLIENT_SECRET", "coder-secret")
+            .args(["--server", &url, "--json", "token", "exchange"])
+            .args(["--actor", "coder", "--cap", "github:*"]);
+        let child: Value = serde_json::from_slice(&run(c).await.stdout).unwrap();
+        leases.push((
+            root["lease"].as_str().unwrap().to_string(),
+            child["lease"].as_str().unwrap().to_string(),
+        ));
+    }
+    let mut c = admin();
+    c.args(["lease", "revoke", &leases[1].0, "--reason", "test"]);
+    assert_exit(&run(c).await, 0);
+    fill(&state, &leases[0].0, &leases[0].1);
+    // A prune through the CLI, its deletes done, the anchor shipped.
+    let sink = state.checkpoint_sink.as_ref().unwrap();
+    let head = state.audit.head().unwrap().unwrap().seq;
+    state
+        .audit
+        .checkpoint_signed(OffsetDateTime::now_utc())
+        .unwrap();
+    wait_for(|| sink.delivered_through() >= Some(head)).await;
+    let mut c = admin();
+    c.args(["audit", "prune", "--through", "100", "--archive"])
+        .arg(dir.path().join("archive.jsonl"));
+    assert_exit(&run(c).await, 0);
+    assert_eq!(attenuo_server::prune_audit_log(&state).await, 100);
+    let s = state.clone();
+    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
+    export_cursor(&state);
+    let jwks = reqwest::get(format!("{url}/.well-known/jwks.json"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let jwks_file = dir.path().join("jwks.json");
+    std::fs::write(&jwks_file, jwks).unwrap();
+    let jwks_arg = jwks_file.to_str().unwrap().to_string();
+    let db_arg = db.to_str().unwrap().to_string();
+    let args = ["--from", db_arg.as_str(), "--jwks", jwks_arg.as_str()];
+
+    // The schema, made by the CLI; a dropper handle for the end.
+    let t = assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    assert!(t.contains("migrated from version 0"), "{t}");
+    let t = assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    assert!(t.contains("is current"), "{t}");
+    let pg2 = pg.clone();
+    let dropper =
+        tokio::task::spawn_blocking(move || PostgresLeaseStore::open(&pg2, &Fence::new()).unwrap())
+            .await
+            .unwrap();
+
+    // Refused while the server runs.
+    let out = store(&pg, true, "import", &args).await;
+    assert_exit(&out, 2);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"]["code"], "in_use", "{v}");
+    stop(server, state).await;
+    let was = bytes(&db);
+
+    // A dry run, then the import.
+    let t = assert_exit(
+        &store(&pg, false, "import", &[&args[..], &["--dry-run"]].concat()).await,
+        0,
+    );
+    assert!(t.contains("dry run: every step and check passed"), "{t}");
+    let out = store(&pg, true, "import", &args).await;
+    assert_exit(&out, 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["verify"]["ok"], true, "{report}");
+    assert_eq!(report["pruned_through"], 100);
+    let tables = report["tables"].as_array().unwrap();
+    assert_eq!(tables.len(), 22);
+    for t in tables {
+        assert!(
+            t["rows"].as_u64().unwrap() > 0,
+            "empty in the server's store: {t}"
+        );
+    }
+    assert_eq!(report["leases"]["revoked"].as_u64(), Some(2), "{report}");
+    // Not a byte changed. A read-only SQLite connection makes an empty `-wal` (and `-shm`)
+    // when there is none; it holds nothing.
+    let now = bytes(&db);
+    assert!(now.0 == was.0, "the file is not changed");
+    assert_eq!(now.1.unwrap_or_default(), was.1.unwrap_or_default());
+    // Every table's digest, read back from Postgres, is the file's (the import checks it;
+    // the marker keeps their digest).
+    let marker = tokio::task::spawn_blocking(move || {
+        let m = dropper
+            .with_raw_tx(|tx| {
+                tx.value_text("SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'")
+            })
+            .unwrap();
+        (m, dropper)
+    })
+    .await
+    .unwrap();
+    let (marker, dropper) = marker;
+    let marker: Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(marker["state"], "done");
+    assert_eq!(marker["source_head_seq"], report["head"][0]);
+
+    // Again: refused, the schema holds an import.
+    let out = store(&pg, false, "import", &args).await;
+    let t = assert_exit(&out, 2);
+    assert!(t.contains("import refused: not_empty"), "{t}");
+
+    // activate-format: the same version is no change; a higher one is refused.
+    let t = assert_exit(
+        &store(&pg, false, "activate-format", &["--reader-version", "1"]).await,
+        0,
+    );
+    assert!(t.contains("nothing changed"), "{t}");
+    let t = assert_exit(
+        &store(&pg, false, "activate-format", &["--reader-version", "2"]).await,
+        1,
+    );
+    assert!(t.contains("activates a format"), "{t}");
+
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
+    tokio::task::spawn_blocking(move || dropper.execute_batch(&sql).unwrap())
+        .await
+        .unwrap();
+}
+
+/// No password reaches the output: a URL with one is refused without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_in_the_url_is_never_shown() {
+    let secret = format!("pw{}", uuid_like());
+    let mut c = attenuo();
+    c.args([
+        "store",
+        "migrate",
+        "--url",
+        &format!("postgres://attenuo:{secret}@127.0.0.1:1/attenuo"),
+    ]);
+    let out = run(c).await;
+    let t = assert_exit(&out, 1);
+    assert!(!t.contains(&secret), "{t}");
+}

@@ -45,7 +45,9 @@ mod approvals;
 mod budgets;
 mod cluster;
 mod deliveries;
+pub(crate) mod digest;
 mod export_cursor;
+pub(crate) mod import;
 mod leases;
 mod liveness;
 mod log;
@@ -84,10 +86,15 @@ pub use cluster::{
     DEFAULT_MAX_CLOCK_SKEW, MAX_LEADER_TTL,
 };
 pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX};
+pub use digest::TableDigest;
+pub use import::{
+    import_sqlite, ImportError, ImportOptions, ImportReport, ImportStep, LeaseLapse,
+    DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
-pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
+pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
     CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
     KEY_CEILING_CONTEXT,
@@ -855,6 +862,31 @@ impl PostgresLeaseStore {
         )
     }
 
+    /// Raise the schema's `min_reader_version` to `version`, for `attenuo store
+    /// activate-format`: every node of the cluster must run a build that reads records of
+    /// that version first, since a node whose [`READER_VERSION`] is lower refuses the schema
+    /// from then on. Run with the schema owner's login.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a `version` of 0 or above [`READER_VERSION`], one below the
+    /// stored version, a schema this build does not run on or whose format gates refuse it;
+    /// [`AuditError::Database`] for a statement that fails, as for a login that does not own
+    /// the schema.
+    pub fn activate_format(
+        config: &PostgresConfig,
+        version: u32,
+    ) -> Result<FormatActivation, AuditError> {
+        let connector = Connector::new(config)?;
+        let mut conn = connector.connect()?;
+        migrations::activate_format(
+            &mut conn,
+            &config.schema,
+            config.io_timeout.max(Duration::from_secs(60)),
+            version,
+        )
+    }
+
     /// Open the store on a schema [`migrate`](Self::migrate) brought to
     /// [`POSTGRES_SCHEMA_VERSION`] (or to a later version that is still compatible with it),
     /// fenced by `fence`, the [`Fence`] of this node's [`LeaderLease`]: every write and every
@@ -900,6 +932,19 @@ impl PostgresLeaseStore {
             migrations::check(&mut conn, deadline)?;
             let mut keys = std::collections::BTreeMap::new();
             if budget_keys {
+                // A schema an import began to fill and did not finish is not opened. (A
+                // prune's handle, which cannot read `audit_meta`, is opened only by a log that
+                // passed this.)
+                let marker = conn.query(
+                    "SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'",
+                    &[],
+                    deadline,
+                )?;
+                let marker: Option<String> = match marker.first() {
+                    Some(r) => Some(r.try_get(0).map_err(db_error)?),
+                    None => None,
+                };
+                log::import_verdict(marker.as_deref())?;
                 let rows = conn.query(
                     "SELECT key, value FROM budget_meta \
                      WHERE key IN ('value_key', 'span_key', 'user_key')",

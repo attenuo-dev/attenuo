@@ -18,6 +18,7 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Production checklist](production-checklist.md) | Go through what a production deployment needs, with links to the four pages below |
 | [Backup and restore](backup-restore.md) | Back up a running server (`attenuo audit backup`, not in 0.2.1), restore it, check the restore, and know what restoring an older backup brings back (revoked leases, spent budgets) |
 | [Postgres durability](postgres-durability.md) | The experimental Postgres store: the replication mode, the Postgres settings, what each replication warning means, the rollback reference and checks, and what to do when a rollback is detected |
+| [Moving from SQLite to Postgres](migrate-sqlite-to-postgres.md) | The experimental Postgres store: make the schema, rehearse and measure the copy, import a stopped server's SQLite file (`attenuo store import`), what to check, how to go back to SQLite, and what is not carried over |
 | [Upgrading](upgrading.md) | Know what versions promise before 1.0, how the database is migrated, why there is no downgrade and no rolling upgrade, and what to check before and after |
 | [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), and why it runs one replica |
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |

@@ -235,7 +235,9 @@ fn scram_fake(iterations: u32) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
         let mut body = vec![0u8; len - 4];
         sock.read_exact(&mut body).unwrap();
         let text = String::from_utf8_lossy(&body).into_owned();
-        let nonce = text.rsplit("r=").next().unwrap().to_owned();
+        // The nonce follows the first `,r=`: it is printable text without a comma, and may
+        // itself hold `r=`, so the last `r=` is not where it starts.
+        let nonce = text.split_once(",r=").unwrap().1.to_owned();
         let challenge = format!("r={nonce}srv,s=c2FsdHNhbHRzYWx0,i={iterations}");
         sock.write_all(&auth_request(11, challenge.as_bytes()))
             .unwrap();

@@ -35,6 +35,8 @@ pub mod filesystem;
 mod golden_edge_tests;
 #[cfg(test)]
 mod golden_tests;
+#[cfg(feature = "postgres")]
+pub(crate) mod import_source;
 mod latch_marker;
 mod leases;
 mod liveness;

@@ -186,6 +186,21 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         Kind::Other,
         "the runtime role's grants on run_spans, without UPDATE (grant_runtime)",
     ),
+    // `attenuo store import`: copies `run_spans` and `run_span_counts` as the SQLite file
+    // holds them, in the one transaction of the copy, and checks the digest of both
+    // (`tests/postgres/import.rs`).
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "run_spans",
+        Kind::Writer,
+        "the import's copy (a table name in its list of tables)",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "CASE WHEN EXISTS (SELECT 1 FROM run_spans) THEN 'run_spans' END",
+        Kind::Other,
+        "the import's check that the target is empty (NON_EMPTY)",
+    ),
 ];
 
 // ---------------------------------------------------------------------------------------
@@ -535,8 +550,9 @@ fn every_sql_that_names_run_spans_is_known() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     let writers = KNOWN.iter().filter(|e| e.2 == Kind::Writer).count();
     assert_eq!(
-        writers, 8,
-        "add_spans (two statements), revoke_subtree and the prune, on SQLite and on Postgres"
+        writers, 9,
+        "add_spans (two statements), revoke_subtree and the prune, on SQLite and on Postgres; \
+         the import's copy"
     );
 }
 

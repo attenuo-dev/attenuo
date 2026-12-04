@@ -1,0 +1,138 @@
+# Moving from SQLite to Postgres
+
+This guide moves a server's SQLite store into the experimental Postgres store ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), section 12). It copies everything: the audit log with its checkpoints and prune anchors, the leases and revocations, approvals, budget counters, the replay markers, the outbox and the export cursors. The copy is checked row by row before it is kept, and the SQLite file is never changed, so going back is always possible.
+
+The commands are `attenuo store migrate` and `attenuo store import` ([CLI reference](../reference/cli.md#store-migrate--import--activate-format)). They exist only in a build with the `postgres` cargo feature:
+
+```sh
+cargo install attenuo-cli --features postgres
+```
+
+A build without it prints that `attenuo store` is not available and exits 1.
+
+The Postgres store is not reachable from the server's config file yet (PR 11 of the [Postgres and HA plan](../design/postgres-ha-plan.md)). Until then this guide is for trying the import and for preparing a move; a server runs on the result only through the Rust API.
+
+## What you need
+
+- The server stopped. The import refuses a file a server holds.
+- The attenuo version the server ran, built with `postgres`. The import reads only the SQLite schema version of its own build, and does not migrate the file.
+- A Postgres database set up with the role script (`attenuo_audit::postgres::ROLES_SQL`, run once by a superuser), and the password of the migration login, `attenuo_migrate`. The import logs in as the schema's owner. It refuses the runtime login, which may not write some of what it copies.
+- The server's JWKS with every key that ever signed a checkpoint or a prune anchor, retired keys too: save `/.well-known/jwks.json` from the running server, and add the keys a rotation retired. The import verifies the whole log with these keys before it writes anything.
+- A backup of the SQLite file (`attenuo audit backup`).
+
+In the examples, `PG` stands for the connection flags:
+
+```sh
+PG="--url postgres://attenuo_migrate@db.internal/attenuo --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem"
+```
+
+Without `--ca-file` only a Unix socket or a loopback address is accepted. Never put the password in the URL: it is refused.
+
+## Step by step
+
+### 1. Make the schema
+
+```sh
+attenuo store migrate $PG
+```
+
+This makes the schema `attenuo` (or the one `--schema` names) at this build's version. The import goes only into a schema that `store migrate` just made and that no server has used. To start over at any point, drop the schema and run this again.
+
+### 2. Rehearse on a copy, and measure
+
+Take a backup while the server runs, and import it with `--dry-run`:
+
+```sh
+attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /tmp/attenuo-rehearsal.sqlite
+attenuo store import $PG --from /tmp/attenuo-rehearsal.sqlite --jwks jwks.json --dry-run
+```
+
+A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. What it prints:
+
+- `copied: ... in N ms`: the time the copy and its check took. The server is stopped for about the time of step 4, so this is your downtime estimate.
+- `verified:` the entries, checkpoints and anchors of the log, the same on both sides.
+- one line per table with its rows and a SHA-256 digest.
+- `leases:` how many are active, expired and revoked, and how many of the active ones expire within the copy's time. Those lapse while the server is stopped.
+- `not carried over:` what the new store does not take from the file (below).
+
+A refusal here (exit 2) shows what to fix before the real run. See [When the import refuses](#when-the-import-refuses).
+
+### 3. Stop the server, and back up the file
+
+Stop the server, and every other process that writes to the file. Then take the backup you would restore from:
+
+```sh
+attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /var/backups/attenuo-before-postgres.sqlite
+```
+
+### 4. Import
+
+```sh
+attenuo store import $PG --from /var/lib/attenuo/attenuo.sqlite --jwks jwks.json
+```
+
+What it does, in order:
+
+1. Opens the file read-only under the server's lock, and checks it: its schema version, `PRAGMA integrity_check`, its tables and columns, its `audit_meta` keys, every value's type. A NUL byte in text, a record holding U+0000, or a value over 16 MiB is refused with its table and the row's key.
+2. Verifies the audit log with your JWKS: the hash chain, every checkpoint and every prune anchor.
+3. Checks the schema: this build's version, every audit trigger on, empty, and owned by the login.
+4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there, no server opens the schema and no node takes it over.
+5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry.
+6. Reads it all back in the same transaction: each table's digest must equal the file's, and the copy must verify with your JWKS just as the file did. Only then is the mark set to `done` and the transaction committed.
+
+Exit 0 means the copy is committed and checked. The file was not changed.
+
+### 5. What to check
+
+- The output's `verified:` line names the entries and the newest signed seq you expect, and `head:` is the head of the old server's log (`attenuo audit tail` printed it before you stopped it).
+- The mark says what was imported. As the migration login:
+
+  ```sql
+  SELECT value FROM attenuo.audit_meta WHERE key = 'import_from_sqlite';
+  ```
+
+  It holds `state` `done`, the source's head seq and hash, the prune boundary, a digest of the table digests (`tables_sha256`), who ran it and when.
+- Keep the output (or its `--json` form) with the backup: the table digests are the record of what moved.
+
+### 6. Start on Postgres
+
+The first node to start leads (no node led the schema before). It ships the newest checkpoint to `[audit.sink]` again, since the delivery record starts empty, and a prune waits for that delivery. Check the log on the new store with `attenuo audit verify` against the server.
+
+## If the import stops halfway
+
+If the import fails after step 4 (the connection drops, Postgres stops, the file changed meanwhile (`source_changed`), the copy read back differs (`copy_differs`)), it exits 3 and prints `THE IMPORT DID NOT FINISH`. The copy's transaction was rolled back, so the schema holds only the `pending` mark, and no server starts on it: a server says `an attenuo store import into this Postgres schema did not finish`. Run the same import again; it starts over. Or drop the schema and migrate it again. The file was not changed either way.
+
+## Going back to SQLite
+
+There is no tool to copy Postgres back into SQLite. Going back means starting the server on the SQLite file again:
+
+1. Stop every server on Postgres.
+2. Start the server with its old config, on the file you imported from (or the backup of step 3). The file is exactly as it was when you stopped the server.
+3. Everything written to Postgres after the import is not in the file: audit entries, revocations, approvals, counters. Export the Postgres audit log first (`attenuo audit export`) if you need to keep those entries. Revoke again any lease revoked only on Postgres.
+
+The older the switch, the more is lost going back. Decide soon after the import.
+
+## What is not carried over
+
+- **The delivery record** (`checkpoint_deliveries`). SQLite kept what the sink took in memory. The first leader ships the newest checkpoint again, and a prune waits until a delivery is recorded.
+- **Leadership.** The leader rows start at epoch 0; the first node to start becomes the first leader.
+- **Rows below the newest prune anchor** that the prune had not deleted yet. They are not part of the retained log, and their archive holds them.
+- **The SQLite file's own lock and schema history.** Postgres keeps its own.
+- **Leases that lapse** while the server is stopped. The import prints how many expire within the time the copy took.
+
+## When the import refuses
+
+A refusal (exit 2) writes nothing. The code says which check refused:
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `in_use` | A server, or another tool, holds the file's lock. | Stop it. |
+| `network_filesystem` | The file is on NFS or another network filesystem, where locks cannot show it is unused. | Copy it to a local disk, with the server stopped, and import the copy. |
+| `not_attenuo`, `integrity` | The file is not an attenuo database, or SQLite's integrity check found damage. | Import a backup. |
+| `schema_version` | The file, or the Postgres schema, is not at this build's version. | For the file: start this version's server on it once, stop it, then import. For the schema: run this build's `store migrate`. |
+| `unknown_schema` | A table, a column or an `audit_meta` key this build does not know, in the file or the schema. | Use the attenuo version that wrote the file; import into a schema `store migrate` made. |
+| `latched` | The file holds a single-writer latch marker, or an acknowledgement not in the log yet ([ADR-0038](../decisions/0038-single-writer-latch.md)). | Look into it with `attenuo audit single-writer`, start the server on the file once so it records the acknowledgement, stop it, then import. |
+| `bad_value` | A value Postgres cannot hold: a NUL byte in text, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head. The message names the table and the key. | Such a log cannot be imported as it is. |
+| `source_unverified` | The log does not verify with the keys given. | Give the JWKS with every retired key. If it still fails, run `attenuo audit verify` on a backup: the file was changed outside attenuo. |
+| `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
+| `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |

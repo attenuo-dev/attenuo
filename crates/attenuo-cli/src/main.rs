@@ -37,6 +37,7 @@ mod secrets;
 mod single_writer_cmd;
 mod sse;
 mod stdio_bridge;
+mod store_cmd;
 mod tls;
 mod watch;
 
@@ -686,6 +687,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
         }
         // Works on the file, talks to no server; the server may be running.
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),
+        // Offline: talks to Postgres, never to an attenuo server.
+        Command::Store(cmd) => store_cmd::run(cmd, json).await,
         // Offline: works on the file, talks to no server.
         Command::Audit(AuditCmd::Compact { db, dry_run }) => {
             compact_cmd::audit_compact(&db, dry_run, json)

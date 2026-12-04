@@ -1,0 +1,1153 @@
+//! `attenuo store import` (plan PR 9, ADR-0037 section 12): a SQLite store, pruned, with
+//! approvals, counters, markers and a row in every table, copied into an empty Postgres
+//! schema, verified and read back the same; and every refusal before anything is written: a
+//! tampered source, a source in use, a target that is not empty, a value Postgres cannot
+//! hold, a login that does not own the schema, a schema or record format this build does not
+//! run on. An import stopped at any step (a hook error, its connection killed) leaves the
+//! target holding only the marker `pending`, which no server opens, with every trigger on; a
+//! run again finishes it. A large store is copied within a time bound.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use attenuo_audit::postgres::{
+    import_sqlite, lead_for_tests, ImportError, ImportOptions, ImportReport, ImportStep,
+    IMPORT_MARKER_KEY, POSTGRES_SCHEMA_VERSION, READER_VERSION,
+};
+use attenuo_audit::{
+    Approval, ApprovalState, ApprovalStore, AuditExportCursors, AuditLog, AuditRetention,
+    AuditSink, ClusterStore, Durability, ExportSinkSpec, ExportStart, Fence, HopLimit,
+    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
+    RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
+};
+use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
+use attenuo_core::windows::window_charges;
+use attenuo_core::{Charge, DecisionRecord, LeaseId, LimitKind, Limits, ToolCall, WindowKind};
+use attenuo_token::Issuer;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use time::Duration;
+
+use crate::audit::roles_ready;
+use crate::audit::{issuer, keys, now, prune_record};
+use crate::common::{chain, record, user};
+use crate::{base, drop_schema, fresh};
+
+/// Entries before the prune, its boundary (a checkpoint every 10), and entries after it.
+const ENTRIES: usize = 300;
+const THROUGH: u64 = 200;
+const AFTER: usize = 15;
+
+/// A schema migrated and never used: no node led it, so an import may fill it. A handle
+/// opened before the import drops it at the end (once an import marked it, no new handle
+/// opens it until the import finishes).
+struct Target {
+    config: PostgresConfig,
+    dropper: PostgresLeaseStore,
+}
+
+impl Target {
+    fn new(base: &PostgresConfig) -> Self {
+        let mut config = base.clone();
+        config.schema = fresh("pgimport");
+        PostgresLeaseStore::migrate(&config).expect("migrate the target");
+        let dropper = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
+        Self { config, dropper }
+    }
+
+    fn text(&self, sql: &str) -> String {
+        self.dropper
+            .with_raw_tx(|tx| tx.value_text(sql))
+            .expect("read the target")
+    }
+
+    fn int(&self, sql: &str) -> i64 {
+        self.dropper
+            .with_raw_tx(|tx| tx.value_i64(sql))
+            .expect("read the target")
+    }
+
+    fn batch(&self, sql: &str) -> Result<(), attenuo_audit::AuditError> {
+        self.dropper.execute_batch(sql)
+    }
+
+    /// The marker's state, or `none`.
+    fn marker(&self) -> String {
+        self.text(&format!(
+            "SELECT coalesce((SELECT value::json ->> 'state' FROM audit_meta \
+             WHERE key = '{IMPORT_MARKER_KEY}'), 'none')"
+        ))
+    }
+
+    /// The rows of the tables an import fills, all together.
+    fn rows(&self) -> i64 {
+        self.int(
+            "SELECT (SELECT count(*) FROM audit) + (SELECT count(*) FROM checkpoints) \
+             + (SELECT count(*) FROM audit_anchors) + (SELECT count(*) FROM leases) \
+             + (SELECT count(*) FROM approvals) + (SELECT count(*) FROM notice_outbox) \
+             + (SELECT count(*) FROM audit_export_cursors) \
+             + (SELECT count(*) FROM audit_meta WHERE key = 'dpop_max_iat')",
+        )
+    }
+
+    /// The audit triggers that are off (none, unless something left one off).
+    fn triggers_off(&self) -> i64 {
+        self.int(
+            "SELECT count(*) FROM pg_catalog.pg_trigger t \
+             WHERE t.tgrelid IN (SELECT c.oid FROM pg_catalog.pg_class c \
+                 WHERE c.relnamespace = to_regnamespace(current_schema())) \
+             AND NOT t.tgisinternal AND t.tgenabled NOT IN ('O', 'A')",
+        )
+    }
+
+    /// The anchor insert trigger is on: an anchor no prune wrote is refused.
+    fn assert_anchor_rule_holds(&self) {
+        assert_eq!(self.triggers_off(), 0, "a trigger is off");
+        let err = self
+            .batch(
+                "INSERT INTO audit_anchors (through_seq, through_hash, prune_seq, \
+                 prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, \
+                 state, shipped_at) VALUES (999999, repeat('0', 64), 1000000, repeat('0', 64), \
+                 NULL, NULL, '2026-10-22T21:00:00Z', 'k', 's', 'done', NULL)",
+            )
+            .expect_err("a forged anchor is refused");
+        assert!(err.to_string().contains("anchor"), "{err}");
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        drop_schema(&self.dropper, &self.config);
+    }
+}
+
+fn id(s: &str) -> LeaseId {
+    LeaseId::new(s)
+}
+
+fn approval(n: u32) -> Approval {
+    Approval {
+        id: format!("00000000-0000-4000-8000-{n:012}"),
+        chain_id: id("r0"),
+        lease: id("r1"),
+        call_hash: format!("h{n}"),
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        arguments: json!({"repo": "alice/site", "n": n}),
+        labels: Vec::new(),
+        untrusted_args: Vec::new(),
+        decision_id: format!("d-gated-{n}"),
+        chain: chain("alice", ("r0", "r1")),
+        created_at: now(),
+        expires_at: now() + Duration::hours(1),
+        state: ApprovalState::Pending,
+        approver: None,
+        decided_at: None,
+        consumed_by: None,
+        jkt: None,
+        x5t_s256: None,
+    }
+}
+
+fn calls(lease: &str, max: u64) -> Charge {
+    Charge {
+        hop: 0,
+        cap: 0,
+        lease: id(lease),
+        kind: LimitKind::Calls,
+        arg: None,
+        value: None,
+        amount: 1,
+        max,
+        usage: false,
+    }
+}
+
+fn fp(text: &str) -> Fingerprint {
+    Fingerprint::of(FingerprintKind::Leaf, text)
+}
+
+/// A SQLite store with a row in every table: `entries` entries, pruned through `through`
+/// (the deletes done) when it is not 0, a checkpoint every 10, entries after the prune;
+/// leases with bindings, subjects, sessions, resources, `cnf`, hop limits; run labels and
+/// spans; approvals with gaps in their positions; counters, charges and windows; credential
+/// markers; outbox notices; an export cursor; the DPoP marker. Every store is closed on
+/// return.
+fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathBuf {
+    let path = dir.join("attenuo.db");
+    let log = SqliteAudit::open_with(&path, Durability::Normal)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 10);
+    for i in 0..entries {
+        log.append(record(i)).unwrap();
+    }
+    if through > 0 {
+        let limits = PruneLimits {
+            min_age: Duration::days(90),
+            sink: None,
+            now: now(),
+        };
+        log.prune_through(through, Some("ab".repeat(32)), &limits, prune_record)
+            .unwrap();
+        loop {
+            let step = log.prune_step(500).unwrap();
+            if step.through_seq.is_none() || step.done {
+                break;
+            }
+        }
+    }
+    for i in 0..AFTER {
+        log.append(record(entries + i)).unwrap();
+    }
+    log.export_register(
+        &[ExportSinkSpec {
+            name: "siem".into(),
+            max_lag_records: Some(10_000),
+            start: ExportStart::Beginning,
+        }],
+        now(),
+    )
+    .unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    let exp = now() + Duration::hours(1);
+    store.register(&id("r0"), None, exp).unwrap();
+    for i in 1..30 {
+        let parent = id(&format!("r{}", (i - 1) / 3));
+        store
+            .register(&id(&format!("r{i}")), Some(&parent), exp)
+            .unwrap();
+    }
+    // One lease that has run out against the real clock, for the lapse report.
+    store
+        .register(
+            &id("old"),
+            None,
+            time::OffsetDateTime::now_utc() - Duration::days(1),
+        )
+        .unwrap();
+    store.bind(&id("r0"), "chain-digest-r0").unwrap();
+    store
+        .record_originating_user(&id("r0"), "https://idp.example", "alice")
+        .unwrap();
+    store.record_subject(&id("r4"), "bob").unwrap();
+    store
+        .record_resources(&id("r0"), &["https://api.example/".to_string()])
+        .unwrap();
+    store.record_cnf(&id("r0"), None).unwrap();
+    store.revoke(&id("r9"), "test", now()).unwrap();
+    store
+        .record_session(
+            "5e55101100000000000000000000000000000000000000000000000000000001",
+            "github",
+            &id("r0"),
+            now(),
+        )
+        .unwrap();
+    store
+        .add_label(
+            &id("r0"),
+            &RunLabel {
+                source: "github/read_file".into(),
+                decision_id: "d-label".into(),
+                seq: 5,
+                at: now(),
+            },
+        )
+        .unwrap();
+    store
+        .add_spans(&id("r0"), 6, &[fp("pay xx00evil"), fp("shared value")])
+        .unwrap();
+    store
+        .record_hop_limits(
+            &id("r1"),
+            &[HopLimit {
+                cap: 0,
+                server: "banking".into(),
+                tool: "send_money".into(),
+                limits: Limits::default().with_calls(30),
+            }],
+        )
+        .unwrap();
+    for n in 0..12 {
+        store
+            .charge(&format!("d-{n}"), &[calls("r1", 30)], now())
+            .unwrap();
+    }
+    store.refund("d-3", now()).unwrap();
+    let call = ToolCall::new("bank", "send_money", json!({"amount": 5}));
+    let windows = window_charges(
+        &user("alice"),
+        &call,
+        Some("amount"),
+        &WindowKind::ALL,
+        now(),
+    );
+    store
+        .charge_windowed("d-w", &[], &windows, now(), false)
+        .unwrap();
+    for n in 1..=9 {
+        store.create_approval(&approval(n)).unwrap();
+    }
+    store.remove_approval(&approval(4).id).unwrap();
+    store.remove_approval(&approval(9).id).unwrap();
+    for n in 1..=6 {
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: &format!("evt-{n}"),
+                    kind: "approval.pending",
+                    approval_id: &approval(n).id,
+                    body: format!("{{\"n\":{n}}}").as_bytes(),
+                },
+                now(),
+            )
+            .unwrap();
+    }
+    let first = store.outbox_open(1).unwrap()[0].id;
+    store.outbox_delivered(first + 1, now()).unwrap();
+    store
+        .use_all_once(
+            &[("iss\njti-1", 4_000_000_000), ("iss\njti-2", 4_000_000_000)],
+            1_000,
+            100,
+        )
+        .unwrap();
+    store.extend_dpop_max_iat(4_000_000_000).unwrap();
+    store
+        .with_connection(|c| {
+            c.execute_batch(
+                "DELETE FROM leases WHERE id = 'r28';
+                 DELETE FROM lease_bindings WHERE id = 'r22';
+                 DELETE FROM budget_charges WHERE decision_id = 'd-5';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    path
+}
+
+fn file_digest(path: &Path) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(std::fs::read(path).unwrap());
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if let Ok(b) = std::fs::read(PathBuf::from(wal)) {
+        h.update(b);
+    }
+    h.finalize().to_vec()
+}
+
+/// Change the SQLite file with a plain connection (a test's tampering).
+fn tamper(path: &Path, sql: &str) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch(sql).unwrap();
+}
+
+fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
+    match r {
+        Err(e @ ImportError::Refused { .. }) => {
+            assert_eq!(e.code(), Some(code), "{e}");
+            e.to_string()
+        }
+        other => panic!("expected the refusal {code}, got {other:?}"),
+    }
+}
+
+fn setup(test: &str) -> Option<(PostgresConfig, Issuer, tempfile::TempDir)> {
+    let config = base(test)?;
+    Some((config, issuer(), tempfile::tempdir().unwrap()))
+}
+
+/// The plan's round trip: a pruned store with approvals, counters and markers is copied,
+/// verifies on Postgres with the same report, every table's digest matches, and the copy is
+/// a working store: a node leads it, its log verifies and takes the next entry, a new
+/// approval and notice get numbers past the source's. The source file is not changed by a
+/// byte, and the marker says what was imported. An import again into it is refused.
+#[test]
+fn a_pruned_store_round_trips() {
+    let Some((config, issuer, dir)) = setup("a_pruned_store_round_trips") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
+    let before = file_digest(&path);
+    let source_report = {
+        let log = SqliteAudit::open(&path).unwrap();
+        log.verify_chain_signed(&keys(&issuer)).unwrap()
+    };
+    let target = Target::new(&config);
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().batch_rows(7),
+    )
+    .expect("import");
+    assert_eq!(file_digest(&path), before, "the source is not changed");
+    assert!(report.verify.ok);
+    assert_eq!(report.verify, source_report);
+    assert_eq!(report.pruned_through, Some(THROUGH));
+    assert_eq!(report.schema_version, POSTGRES_SCHEMA_VERSION);
+    assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
+    let head = report.head.clone().expect("a head");
+    // Every table the import copies holds rows.
+    assert_eq!(report.tables.len(), 22, "{:?}", report.tables);
+    for t in &report.tables {
+        assert!(t.rows > 0, "table {} is empty in the test store", t.table);
+    }
+    // r9 and its one child left (r28 was deleted).
+    assert_eq!(report.leases.revoked, 2);
+    assert_eq!(report.leases.expired, 1);
+    assert_eq!(target.marker(), "done");
+    assert_eq!(
+        target.text(&format!(
+            "SELECT value::json ->> 'source_head_hash' FROM audit_meta \
+             WHERE key = '{IMPORT_MARKER_KEY}'"
+        )),
+        head.1
+    );
+    target.assert_anchor_rule_holds();
+
+    // A node leads it; the log reads back as the source's and takes the next entry.
+    let fence = lead_for_tests(&target.config).expect("a node leads the imported schema");
+    let pg = PostgresAudit::open(&target.config, &fence).expect("open the log");
+    let src = SqliteAudit::open(&path).unwrap();
+    assert_eq!(
+        pg.verify_chain_signed(&keys(&issuer)).unwrap(),
+        source_report
+    );
+    assert_eq!(
+        pg.first_retained_seq().unwrap(),
+        src.first_retained_seq().unwrap()
+    );
+    assert_eq!(pg.newest_anchor().unwrap(), src.newest_anchor().unwrap());
+    assert_eq!(
+        pg.range(0, 1_000_000).unwrap(),
+        src.range(0, 1_000_000).unwrap()
+    );
+    assert_eq!(pg.export_cursors().unwrap(), src.export_cursors().unwrap());
+    let next = pg.append(record(10_000)).unwrap();
+    assert_eq!(next.seq, head.0 + 1);
+    assert!(pg.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+
+    let store = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let sstore = SqliteLeaseStore::open(&path).unwrap();
+    let t = time::OffsetDateTime::now_utc();
+    for lease in ["r0", "r1", "r4", "r9", "r28", "old"] {
+        let l = id(lease);
+        let read = |s: &dyn ServerReads| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?}",
+                s.is_active(&l, t),
+                s.binding(&l),
+                s.subject(&l),
+                s.originating_user(&l),
+                s.resources(&l),
+                s.lease_cnf(&l)
+            )
+        };
+        assert_eq!(read(&store), read(&sstore), "{lease}");
+    }
+    assert_eq!(
+        format!("{:?}", store.approvals(None, None, None, 100).unwrap()),
+        format!("{:?}", sstore.approvals(None, None, None, 100).unwrap())
+    );
+    assert_eq!(
+        store.dpop_max_iat().unwrap(),
+        sstore.dpop_max_iat().unwrap()
+    );
+    // Numbers given out after the import follow the source's, gaps included.
+    store.create_approval(&approval(20)).unwrap();
+    assert_eq!(
+        target.int(&format!(
+            "SELECT position FROM approvals WHERE id = '{}'",
+            approval(20).id
+        )),
+        10
+    );
+    store
+        .outbox_insert(
+            NewNotice {
+                event_id: "evt-after",
+                kind: "approval.pending",
+                approval_id: &approval(20).id,
+                body: b"{}",
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        target.int("SELECT max(id) FROM notice_outbox WHERE event_id = 'evt-after'"),
+        7
+    );
+    drop((store, sstore, pg, src));
+
+    // An import into a schema that holds an import is refused.
+    let again = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    );
+    refused(again, "not_empty");
+}
+
+/// A store that never pruned copies too: the verify starts at genesis.
+#[test]
+fn an_unpruned_store_round_trips() {
+    let Some((config, issuer, dir)) = setup("an_unpruned_store_round_trips") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    let target = Target::new(&config);
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
+    assert!(report.verify.ok);
+    assert_eq!(report.pruned_through, None);
+    assert_eq!(report.verify.entries, 40 + AFTER as u64);
+    let fence = lead_for_tests(&target.config).unwrap();
+    let pg = PostgresAudit::open(&target.config, &fence).unwrap();
+    assert!(pg.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+}
+
+/// A dry run does every step and check, and leaves the target as it was: no row, no marker;
+/// a real import into it follows.
+#[test]
+fn a_dry_run_changes_nothing() {
+    let Some((config, issuer, dir)) = setup("a_dry_run_changes_nothing") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 60, 30);
+    let target = Target::new(&config);
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().dry_run(true),
+    )
+    .expect("dry run");
+    assert!(report.dry_run && report.verify.ok);
+    assert_eq!(target.rows(), 0);
+    assert_eq!(target.marker(), "none");
+    assert_eq!(target.triggers_off(), 0);
+    import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("the import after a dry run");
+}
+
+/// A source that does not verify is refused before anything is written: an entry changed, a
+/// checkpoint's signature changed, an anchor changed, or the keys given are not the
+/// signer's.
+#[test]
+fn a_tampered_source_is_refused() {
+    let Some((config, issuer, dir)) = setup("a_tampered_source_is_refused") else {
+        return;
+    };
+    let clean = populated(dir.path(), &issuer, 60, 30);
+    let target = Target::new(&config);
+    for (n, change) in [
+        "UPDATE audit SET reason = 'policy_allow_edited' WHERE seq = 40",
+        "UPDATE checkpoints SET signature = 'AAAA' || substr(signature, 5) \
+         WHERE seq = (SELECT max(seq) FROM checkpoints)",
+        "UPDATE audit_anchors SET at = '2026-10-23T00:00:00Z'",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let copy = dir.path().join(format!("tampered-{n}.db"));
+        std::fs::copy(&clean, &copy).unwrap();
+        tamper(&copy, change);
+        let why = refused(
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            "source_unverified",
+        );
+        assert!(why.contains("nothing was written"), "{why}");
+        assert_eq!(target.rows(), 0, "{change}");
+        assert_eq!(target.marker(), "none", "{change}");
+    }
+    // The right file, the wrong keys.
+    refused(
+        import_sqlite(
+            &clean,
+            &target.config,
+            &keys(&issuer_other()),
+            ImportOptions::default(),
+        ),
+        "source_unverified",
+    );
+    assert_eq!(target.marker(), "none");
+}
+
+fn issuer_other() -> Issuer {
+    issuer()
+}
+
+/// The source's own refusals: a file a server holds, one with a table or an `audit_meta` key
+/// this build does not know, one at another schema version, one with a single-writer latch
+/// marker, one that is not a database.
+#[test]
+fn a_source_this_build_cannot_read_is_refused() {
+    let Some((config, issuer, dir)) = setup("a_source_this_build_cannot_read_is_refused") else {
+        return;
+    };
+    let clean = populated(dir.path(), &issuer, 30, 0);
+    let target = Target::new(&config);
+    let try_copy = |name: &str, change: Option<&str>, code: &str| -> String {
+        let copy = dir.path().join(name);
+        std::fs::copy(&clean, &copy).unwrap();
+        if let Some(sql) = change {
+            tamper(&copy, sql);
+        }
+        let why = refused(
+            import_sqlite(
+                &copy,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            code,
+        );
+        assert_eq!(target.marker(), "none");
+        why
+    };
+    try_copy(
+        "extra-table.db",
+        Some("CREATE TABLE extra (x TEXT)"),
+        "unknown_schema",
+    );
+    try_copy(
+        "extra-column.db",
+        Some("ALTER TABLE leases ADD COLUMN extra TEXT"),
+        "unknown_schema",
+    );
+    try_copy(
+        "extra-meta.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('something_new', '1')"),
+        "unknown_schema",
+    );
+    try_copy(
+        "version.db",
+        Some("PRAGMA user_version = 99"),
+        "schema_version",
+    );
+    try_copy(
+        "latched.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
+        "latched",
+    );
+    try_copy(
+        "real.db",
+        Some("UPDATE run_labels SET seq = 2.5"),
+        "bad_value",
+    );
+    let why = try_copy(
+        "cursor.db",
+        Some("UPDATE audit_export_cursors SET delivered_seq = 999999"),
+        "bad_value",
+    );
+    assert!(
+        why.contains("audit_export_cursors") && why.contains("siem"),
+        "{why}"
+    );
+    let junk = dir.path().join("junk.db");
+    std::fs::write(&junk, vec![7u8; 8192]).unwrap();
+    refused(
+        import_sqlite(
+            &junk,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "not_attenuo",
+    );
+    // A file a server holds (its single-writer fence).
+    let held = WriterFence::acquire(&clean).unwrap();
+    refused(
+        import_sqlite(
+            &clean,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "in_use",
+    );
+    drop(held);
+    assert_eq!(target.rows(), 0);
+}
+
+/// A NUL byte in a text column, or a record holding U+0000, is refused with its table and
+/// key before anything is written (Postgres text cannot hold it).
+#[test]
+fn a_nul_is_refused_with_its_table_and_key() {
+    let Some((config, issuer, dir)) = setup("a_nul_is_refused_with_its_table_and_key") else {
+        return;
+    };
+    let clean = populated(dir.path(), &issuer, 30, 0);
+    let target = Target::new(&config);
+    let copy = dir.path().join("nul.db");
+    std::fs::copy(&clean, &copy).unwrap();
+    tamper(
+        &copy,
+        "UPDATE lease_bindings SET binding = 'a' || char(0) || 'b' WHERE id = 'r0'",
+    );
+    let why = refused(
+        import_sqlite(
+            &copy,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "bad_value",
+    );
+    assert!(
+        why.contains("lease_bindings") && why.contains("r0"),
+        "{why}"
+    );
+    assert_eq!(target.marker(), "none");
+
+    // A record holding U+0000, in a column (`reason`) or only in the record's text (its
+    // `upstream_credential`): SQLite hashed and kept it, Postgres cannot.
+    for (column, edit) in [
+        (
+            "reason",
+            (|r| r.reason = "a\u{0}b".into()) as fn(&mut DecisionRecord),
+        ),
+        ("U+0000", |r| r.upstream_credential = Some("c\u{0}x".into())),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attenuo.db");
+        {
+            let log = SqliteAudit::open(&path)
+                .unwrap()
+                .with_checkpointing(issuer.detached_signer(), 10);
+            for i in 0..5 {
+                log.append(record(i)).unwrap();
+            }
+            let mut r = record(5);
+            edit(&mut r);
+            log.append(r).unwrap();
+            log.checkpoint_signed(now()).unwrap();
+            log.settle_checkpoints().unwrap();
+            // The lease store's tables, made by opening it.
+            drop(SqliteLeaseStore::open(&path).unwrap());
+        }
+        let why = refused(
+            import_sqlite(
+                &path,
+                &target.config,
+                &keys(&issuer),
+                ImportOptions::default(),
+            ),
+            "bad_value",
+        );
+        assert!(why.contains("audit row 6") && why.contains(column), "{why}");
+        assert_eq!(target.marker(), "none");
+        assert_eq!(target.rows(), 0);
+    }
+}
+
+/// A target that is not empty is refused: a node led it, a lease is in it, an entry is in
+/// it, an import finished in it; so is one with a table this build does not know.
+#[test]
+fn a_target_that_is_not_empty_is_refused() {
+    let Some((config, issuer, dir)) = setup("a_target_that_is_not_empty_is_refused") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 30, 0);
+    let import =
+        |t: &Target| import_sqlite(&path, &t.config, &keys(&issuer), ImportOptions::default());
+
+    let led = Target::new(&config);
+    lead_for_tests(&led.config).unwrap();
+    let why = refused(import(&led), "not_empty");
+    assert!(why.contains("a node led it"), "{why}");
+
+    let leased = Target::new(&config);
+    leased
+        .batch(
+            "INSERT INTO leases (id, parent, expires_at) \
+             VALUES ('x', NULL, '2030-01-01T00:00:00Z')",
+        )
+        .unwrap();
+    let why = refused(import(&leased), "not_empty");
+    assert!(why.contains("leases"), "{why}");
+
+    let logged = Target::new(&config);
+    {
+        let fence = lead_for_tests(&logged.config).unwrap();
+        PostgresAudit::open(&logged.config, &fence)
+            .unwrap()
+            .append(record(0))
+            .unwrap();
+    }
+    let why = refused(import(&logged), "not_empty");
+    assert!(why.contains("audit"), "{why}");
+
+    let odd = Target::new(&config);
+    odd.batch("CREATE TABLE extra (x TEXT)").unwrap();
+    refused(import(&odd), "unknown_schema");
+
+    let mut bare = config.clone();
+    bare.schema = fresh("pgbare");
+    refused(
+        import_sqlite(&path, &bare, &keys(&issuer), ImportOptions::default()),
+        "schema_version",
+    );
+    for t in [&led, &leased, &logged, &odd] {
+        assert_ne!(t.marker(), "pending");
+    }
+}
+
+/// An import stopped at each step, by an error there or by its connection killed, leaves the
+/// target with the marker `pending` and nothing else, every trigger on; no server opens it
+/// and no node takes it over; a run again finishes it.
+#[test]
+fn an_interrupted_import_is_marked_and_a_run_again_finishes_it() {
+    const TEST: &str = "an_interrupted_import_is_marked_and_a_run_again_finishes_it";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 80, 40);
+    // A handle on another schema, to kill the import's connection from the hook.
+    let killer = Arc::new(Mutex::new(Target::new(&config)));
+    let steps: Vec<(StepMatch, bool)> = vec![
+        (|s| s == ImportStep::Marked, false),
+        (|s| s == ImportStep::BudgetKeys, false),
+        (|s| matches!(s, ImportStep::AuditBatch(n) if n >= 10), false),
+        (|s| matches!(s, ImportStep::AuditBatch(n) if n >= 10), true),
+        (|s| s == ImportStep::Checkpoints, false),
+        (|s| s == ImportStep::AnchorTriggerOff, false),
+        (|s| s == ImportStep::AnchorTriggerOff, true),
+        (|s| s == ImportStep::LeaseTables, true),
+        (|s| s == ImportStep::Verified, false),
+    ];
+    for (n, (at, kill)) in steps.into_iter().enumerate() {
+        let target = Target::new(&config);
+        let k = Arc::clone(&killer);
+        let options = ImportOptions::default()
+            .batch_rows(5)
+            .on_step(move |step, pid| {
+                if !at(step) {
+                    return Ok(());
+                }
+                if kill {
+                    k.lock()
+                        .unwrap()
+                        .batch(&format!("SELECT pg_terminate_backend({pid})"))
+                        .map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                Err(format!("stopped at {step:?}"))
+            });
+        let err = import_sqlite(&path, &target.config, &keys(&issuer), options)
+            .expect_err("the import was stopped");
+        assert!(
+            matches!(err, ImportError::Unfinished(_)),
+            "case {n}: {err:?}"
+        );
+        assert_eq!(target.marker(), "pending", "case {n}");
+        assert_eq!(target.rows(), 0, "case {n}");
+        target.assert_anchor_rule_holds();
+        // No server opens it, no node takes it over.
+        let err = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("did not finish"),
+            "case {n}: {err}"
+        );
+        for err in [
+            PostgresAudit::open(&target.config, &Fence::new()).map(drop),
+            ClusterStore::open(&target.config, &Fence::new(), "node-b").map(drop),
+        ] {
+            let err = err.unwrap_err();
+            assert!(
+                err.to_string().contains("did not finish"),
+                "case {n}: {err}"
+            );
+        }
+        // A run again starts over and finishes.
+        let report = import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("case {n}: the run again: {e}"));
+        assert!(report.verify.ok);
+        assert_eq!(target.marker(), "done");
+        target.assert_anchor_rule_holds();
+        let fence = lead_for_tests(&target.config).unwrap();
+        assert!(
+            PostgresAudit::open(&target.config, &fence)
+                .unwrap()
+                .verify_chain_signed(&keys(&issuer))
+                .unwrap()
+                .ok
+        );
+    }
+}
+
+/// What the copy's check catches, each from a step's hook: a row another connection commits
+/// into a table the copy filled (the copy runs at read committed, so its read-back sees it)
+/// is `copy_differs`; a write to the SQLite file during the copy is `source_changed`. Either
+/// way nothing of the copy is kept and the schema keeps the marker `pending`.
+#[test]
+fn a_copy_that_differs_or_a_source_that_changed_is_not_kept() {
+    const TEST: &str = "a_copy_that_differs_or_a_source_that_changed_is_not_kept";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+
+    let target = Arc::new(Target::new(&config));
+    let t = Arc::clone(&target);
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            t.batch("INSERT INTO hop_limits (lease, limits) VALUES ('planted', '[]')")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(err.code(), Some("copy_differs"), "{err}");
+    assert!(err.to_string().contains("hop_limits"), "{err}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+
+    let target = Target::new(&config);
+    let file = path.clone();
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            let c = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
+            c.execute_batch("UPDATE lease_bindings SET binding = 'changed' WHERE id = 'r0'")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(err.code(), Some("source_changed"), "{err}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+}
+
+/// A node that opened its stores before an import marked the schema (a standby waiting on
+/// the empty schema) does not take it over while the import is unfinished: the takeover's
+/// version check refuses it.
+#[test]
+fn a_waiting_node_does_not_take_over_an_unfinished_import() {
+    const TEST: &str = "a_waiting_node_does_not_take_over_an_unfinished_import";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    target
+        .batch(&format!(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('{IMPORT_MARKER_KEY}', '{{\"state\":\"pending\"}}')"
+        ))
+        .unwrap();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("did not finish"), "{err}");
+}
+
+/// Which step a case stops at.
+type StepMatch = fn(ImportStep) -> bool;
+
+/// A login that is not a member of the schema's owner (the runtime login) is refused before
+/// the marker is written.
+#[test]
+fn the_runtime_login_cannot_import() {
+    const TEST: &str = "the_runtime_login_cannot_import";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let path = populated(dir.path(), &issuer, 20, 0);
+    let target = Target::new(&config);
+    let login = fresh("rt");
+    let secret = fresh("pw");
+    target
+        .batch(&format!(
+            "CREATE ROLE {login} LOGIN PASSWORD '{secret}' IN ROLE attenuo_runtime"
+        ))
+        .unwrap();
+    let file = dir.path().join("pw");
+    crate::write_secret(&file, &format!("{secret}\n"));
+    let mut runtime = target.config.clone();
+    runtime.url = runtime_url(&config.url, &login);
+    runtime.password = PasswordSource::File(file);
+    let r = import_sqlite(&path, &runtime, &keys(&issuer), ImportOptions::default());
+    let _ = target.batch(&format!("DROP ROLE {login}"));
+    refused(r, "not_owner");
+    assert_eq!(target.marker(), "none");
+}
+
+/// `url` with its user replaced by `user`.
+fn runtime_url(url: &str, user: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("a URL");
+    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+    format!("{scheme}://{user}@{rest}")
+}
+
+/// The version gates: a schema past this build's `compatible_from` or with a
+/// `min_reader_version` above its reader version is refused by the import, by a server and
+/// by a takeover; `activate-format` raises `min_reader_version` only within this build's
+/// reader version, never lowers it.
+#[test]
+fn the_version_gates() {
+    let Some((config, issuer, dir)) = setup("the_version_gates") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 20, 0);
+    let target = Target::new(&config);
+    let import = || {
+        import_sqlite(
+            &path,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        )
+    };
+
+    // activate-format: 0 and above this build's reader version are refused, the same
+    // version changes nothing.
+    for bad in [0, READER_VERSION + 1] {
+        let err = PostgresLeaseStore::activate_format(&target.config, bad).unwrap_err();
+        assert!(err.to_string().contains("activates a format"), "{err}");
+    }
+    let same = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap();
+    assert_eq!((same.before, same.after), (READER_VERSION, READER_VERSION));
+    // Not on a schema whose import did not finish.
+    target
+        .batch(&format!(
+            "INSERT INTO audit_meta (key, value) \
+             VALUES ('{IMPORT_MARKER_KEY}', '{{\"state\":\"pending\"}}')"
+        ))
+        .unwrap();
+    let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
+    assert!(err.to_string().contains("did not finish"), "{err}");
+    target
+        .batch(&format!(
+            "UPDATE audit_meta SET value = '{{\"state\":\"done\"}}' \
+             WHERE key = '{IMPORT_MARKER_KEY}'"
+        ))
+        .unwrap();
+
+    // A later schema step this build cannot run on.
+    target
+        .batch(&format!(
+            "INSERT INTO schema_migrations (version, compatible_from, description) \
+             VALUES ({v}, {v}, 'a later step')",
+            v = POSTGRES_SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+    refused(import(), "schema_version");
+    assert!(matches!(
+        PostgresLeaseStore::open(&target.config, &Fence::new()),
+        Err(attenuo_audit::AuditError::SchemaTooNew { .. })
+    ));
+    assert!(PostgresLeaseStore::activate_format(&target.config, READER_VERSION).is_err());
+    target
+        .batch(&format!(
+            "DELETE FROM schema_migrations WHERE version > {POSTGRES_SCHEMA_VERSION}"
+        ))
+        .unwrap();
+
+    // A record format above this build's reader version (as a newer build activates it).
+    target
+        .batch(&format!(
+            "UPDATE audit_meta SET value = '{}' WHERE key = 'min_reader_version'",
+            READER_VERSION + 1
+        ))
+        .unwrap();
+    let err = import().unwrap_err();
+    assert!(err.to_string().contains("min_reader_version"), "{err}");
+    let err = PostgresAudit::open(&target.config, &Fence::new()).unwrap_err();
+    assert!(err.to_string().contains("min_reader_version"), "{err}");
+    let err = PostgresLeaseStore::activate_format(&target.config, READER_VERSION).unwrap_err();
+    assert!(err.to_string().contains("min_reader_version"), "{err}");
+    assert_eq!(target.marker(), "done", "the import did not touch it");
+    // A node that takes over checks again before it writes anything.
+    let fence = lead_for_tests(&target.config).unwrap();
+    let err = ClusterStore::open(&target.config, &fence, "node-b")
+        .unwrap()
+        .check_versions()
+        .unwrap_err();
+    assert!(err.to_string().contains("min_reader_version"), "{err}");
+}
+
+/// Tens of thousands of audit rows copy within a bound, a batch at a time; the time and the
+/// rows are printed for the record.
+#[test]
+fn a_large_store_copies_in_bounded_time() {
+    let Some((config, issuer, dir)) = setup("a_large_store_copies_in_bounded_time") else {
+        return;
+    };
+    let entries = 40_000;
+    let built = Instant::now();
+    let path = populated(dir.path(), &issuer, entries, 0);
+    let built = built.elapsed();
+    let target = Target::new(&config);
+    let started = Instant::now();
+    let report = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("import");
+    let took = started.elapsed();
+    let rss = peak_rss_kib();
+    eprintln!(
+        "large store: {} entries, {} bytes on disk, {} bytes copied; built in {built:?}; \
+         import (verify, copy, check) in {took:?}, copy and check {} ms; peak RSS {rss:?} KiB",
+        report.verify.entries, report.source_bytes, report.bytes_copied, report.copy_millis
+    );
+    assert_eq!(report.verify.entries, (entries + AFTER) as u64);
+    assert!(
+        took < std::time::Duration::from_secs(300),
+        "the import of {entries} entries took {took:?}"
+    );
+}
+
+/// The process's peak resident set (`VmHWM`), on Linux.
+fn peak_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
+/// The lease reads the round trip compares.
+trait ServerReads: LeaseRegistry {}
+impl<T: LeaseRegistry> ServerReads for T {}

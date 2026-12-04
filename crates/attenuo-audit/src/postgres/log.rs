@@ -309,7 +309,8 @@ pub const DEFAULT_DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// `min_reader_version`.
 pub(super) fn format_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, AuditError> {
     tx.query(
-        "SELECT key, value FROM audit_meta WHERE key IN ('entry_hash', 'min_reader_version')",
+        "SELECT key, value FROM audit_meta \
+         WHERE key IN ('entry_hash', 'min_reader_version', 'import_from_sqlite')",
         &[],
     )?
     .iter()
@@ -318,8 +319,18 @@ pub(super) fn format_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, A
 }
 
 /// Refuse a record format this build cannot write or read: an entry hash construction other
-/// than [`ENTRY_HASH_VERSION`], or a `min_reader_version` above [`READER_VERSION`] (or none).
+/// than [`ENTRY_HASH_VERSION`], or a `min_reader_version` above [`READER_VERSION`] (or none);
+/// and a schema an `attenuo store import` began to fill and did not finish
+/// ([`import_verdict`]).
 pub(super) fn format_verdict(meta: &BTreeMap<String, String>) -> Result<(), AuditError> {
+    format_verdict_ignoring_import(meta)?;
+    import_verdict(meta.get(super::IMPORT_MARKER_KEY).map(String::as_str))
+}
+
+/// [`format_verdict`] without the import's marker, for the import itself.
+pub(super) fn format_verdict_ignoring_import(
+    meta: &BTreeMap<String, String>,
+) -> Result<(), AuditError> {
     match meta.get("entry_hash").map(String::as_str) {
         Some(ENTRY_HASH_VERSION) => {}
         other => {
@@ -337,6 +348,27 @@ pub(super) fn format_verdict(meta: &BTreeMap<String, String>) -> Result<(), Audi
              version {READER_VERSION}: upgrade attenuo before it runs on this database"
         ))),
     }
+}
+
+/// Refuse a schema whose import marker (`import_from_sqlite`) is there and not `done`: an
+/// `attenuo store import` wrote it and its copy did not commit, so the schema is not the
+/// store it was to hold. No marker is a schema no import touched.
+pub(super) fn import_verdict(marker: Option<&str>) -> Result<(), AuditError> {
+    let Some(marker) = marker else {
+        return Ok(());
+    };
+    let done = serde_json::from_str::<serde_json::Value>(marker)
+        .ok()
+        .is_some_and(|v| v["state"] == "done");
+    if done {
+        return Ok(());
+    }
+    Err(AuditError::Storage(
+        "an `attenuo store import` into this Postgres schema did not finish (audit_meta \
+         import_from_sqlite is not done): no server runs on it. Run the import again, or drop \
+         the schema and migrate it again"
+            .into(),
+    ))
 }
 
 impl PostgresAudit {

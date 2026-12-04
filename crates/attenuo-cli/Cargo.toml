@@ -15,6 +15,12 @@ categories = ["command-line-utilities", "authentication"]
 name = "attenuo"
 path = "src/main.rs"
 
+[features]
+default = []
+# `attenuo store` (migrate, import, activate-format): the Postgres store of ADR-0037. Off by
+# default; a build without it says so when `attenuo store` is run.
+postgres = ["attenuo-audit/postgres"]
+
 [dependencies]
 attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }
@@ -45,6 +51,8 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `tests/store.rs` reads the Postgres schema it imported into with the store's test access.
+attenuo-audit = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }

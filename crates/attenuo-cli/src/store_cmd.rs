@@ -1,0 +1,272 @@
+//! `attenuo store`: set up a Postgres store offline (ADR-0037; plan PR 9): `migrate`, `import`
+//! (a stopped server's SQLite file, `attenuo_audit::postgres::import_sqlite`) and
+//! `activate-format`. Built only with the `postgres` feature; without it each command says so
+//! and exits 1.
+//!
+//! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
+//! was written, 3 when an import failed after it marked the schema (no server opens it until
+//! an import finishes; run it again), 1 on any other error. Nothing printed holds a password:
+//! the URL is refused when it carries one, and errors keep only Postgres's code and message.
+
+use crate::cli::StoreCmd;
+use crate::Outcome;
+
+/// The exit status of an import that failed after it marked the schema `pending`.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) const UNFINISHED: u8 = 3;
+
+/// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
+pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
+    #[cfg(feature = "postgres")]
+    {
+        tokio::task::spawn_blocking(move || imp::run(cmd, json))
+            .await
+            .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (cmd, json);
+        Err(anyhow::anyhow!(
+            "this attenuo was built without Postgres support (the `postgres` cargo feature), \
+             so `attenuo store` is not available; use a build with it \
+             (`cargo install attenuo-cli --features postgres`)"
+        ))
+    }
+}
+
+#[cfg(feature = "postgres")]
+mod imp {
+    use anyhow::{Context, Result};
+    use attenuo_audit::postgres::{
+        import_sqlite, ImportError, ImportOptions, ImportReport, POSTGRES_SCHEMA_VERSION,
+        READER_VERSION,
+    };
+    use attenuo_audit::{
+        CheckpointKeys, PasswordSource, PostgresConfig, PostgresLeaseStore, TlsSetting,
+    };
+    use serde_json::{json, Value};
+
+    use super::UNFINISHED;
+    use crate::cli::{PostgresArgs, StoreCmd};
+    use crate::{print_json, render, Outcome};
+
+    pub(super) fn run(cmd: StoreCmd, json: bool) -> Result<Outcome> {
+        match cmd {
+            StoreCmd::Migrate { pg } => migrate(&config(&pg), json),
+            StoreCmd::Import {
+                pg,
+                from,
+                jwks,
+                dry_run,
+                batch_rows,
+            } => {
+                let keys = keys(&jwks)?;
+                let options = ImportOptions::default()
+                    .dry_run(dry_run)
+                    .batch_rows(usize::try_from(batch_rows).unwrap_or(usize::MAX));
+                import(&from, &config(&pg), &keys, options, json)
+            }
+            StoreCmd::ActivateFormat { pg, reader_version } => {
+                activate(&config(&pg), reader_version, json)
+            }
+        }
+    }
+
+    /// The store's config from the flags.
+    pub(super) fn config(a: &PostgresArgs) -> PostgresConfig {
+        let mut c = PostgresConfig::new(a.url.clone());
+        c.schema = a.schema.clone();
+        c.password = match (&a.password_file, &a.password_env) {
+            (Some(f), _) => PasswordSource::File(f.clone()),
+            (None, Some(v)) => PasswordSource::Env(v.clone()),
+            (None, None) => PasswordSource::None,
+        };
+        if let Some(ca) = &a.ca_file {
+            c.tls = TlsSetting::VerifyFull {
+                ca_file: ca.clone(),
+                client: a.client_cert.clone().zip(a.client_key.clone()),
+            };
+        }
+        c
+    }
+
+    fn keys(path: &std::path::Path) -> Result<CheckpointKeys> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let jwks: Value = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not JSON", path.display()))?;
+        Ok(CheckpointKeys::from_jwks(&jwks)?)
+    }
+
+    fn migrate(c: &PostgresConfig, json: bool) -> Result<Outcome> {
+        let v = PostgresLeaseStore::migrate(c)
+            .with_context(|| format!("migrating the Postgres schema {}", c.schema))?;
+        if json {
+            print_json(&json!({
+                "ok": true,
+                "schema": c.schema,
+                "version": v.version,
+                "migrated_from": v.migrated_from,
+            }))?;
+        } else {
+            match v.migrated_from {
+                Some(from) => outln!(
+                    "schema {} migrated from version {from} to {}",
+                    c.schema,
+                    v.version
+                )?,
+                None => outln!("schema {} is current (version {})", c.schema, v.version)?,
+            }
+        }
+        Ok(Outcome::Ok)
+    }
+
+    fn activate(c: &PostgresConfig, version: u32, json: bool) -> Result<Outcome> {
+        let a = PostgresLeaseStore::activate_format(c, version)
+            .with_context(|| format!("activating record format {version} on {}", c.schema))?;
+        if json {
+            print_json(&json!({
+                "ok": true,
+                "schema": c.schema,
+                "min_reader_version_before": a.before,
+                "min_reader_version": a.after,
+                "this_build_reads": READER_VERSION,
+            }))?;
+        } else if a.before == a.after {
+            outln!(
+                "schema {}: min_reader_version is {} already; nothing changed",
+                c.schema,
+                a.after
+            )?;
+        } else {
+            outln!(
+                "schema {}: min_reader_version raised from {} to {}; nodes of a build that \
+                 reads less refuse it from now on",
+                c.schema,
+                a.before,
+                a.after
+            )?;
+        }
+        Ok(Outcome::Ok)
+    }
+
+    fn import(
+        from: &std::path::Path,
+        c: &PostgresConfig,
+        keys: &CheckpointKeys,
+        options: ImportOptions,
+        json: bool,
+    ) -> Result<Outcome> {
+        match import_sqlite(from, c, keys, options) {
+            Ok(report) => {
+                if json {
+                    let mut v = serde_json::to_value(&report)?;
+                    v["ok"] = Value::Bool(true);
+                    print_json(&v)?;
+                } else {
+                    for line in report_lines(&report) {
+                        outln!("{line}")?;
+                    }
+                }
+                Ok(Outcome::Ok)
+            }
+            Err(e @ ImportError::Refused { .. }) => {
+                let code = e.code().unwrap_or_default();
+                let text = render::escape_controls(&e.to_string());
+                if json {
+                    print_json(&json!({"ok": false, "refused": {"code": code, "detail": text}}))?;
+                } else {
+                    errln!("import refused: {text}");
+                    errln!("nothing was written to the Postgres schema {}", c.schema);
+                }
+                Ok(Outcome::No)
+            }
+            Err(e @ ImportError::Unfinished(_)) => {
+                let text = render::escape_controls(&e.to_string());
+                if json {
+                    print_json(&json!({"ok": false, "unfinished": text, "code": e.code()}))?;
+                } else {
+                    errln!("THE IMPORT DID NOT FINISH: {text}");
+                    errln!(
+                        "The Postgres schema {} holds only the import's marker (pending): no \
+                         server opens it. Run the import again (it starts over), or drop the \
+                         schema and migrate it again. The SQLite file was not changed.",
+                        c.schema
+                    );
+                }
+                Ok(Outcome::Exit(UNFINISHED))
+            }
+            Err(ImportError::Failed(e)) => Err(anyhow::Error::new(e).context(format!(
+                "importing {} into {}",
+                from.display(),
+                c.schema
+            ))),
+        }
+    }
+
+    fn report_lines(r: &ImportReport) -> Vec<String> {
+        let mut out = Vec::new();
+        if r.dry_run {
+            out.push(format!(
+                "dry run: every step and check passed, then the copy was rolled back; the \
+                 schema {} was not changed",
+                r.schema
+            ));
+        } else {
+            out.push(format!(
+                "imported {} into the schema {}",
+                r.source.display(),
+                r.schema
+            ));
+        }
+        out.push(format!(
+            "source:        {} bytes (with its -wal), not changed",
+            r.source_bytes
+        ));
+        out.push(format!(
+            "schema:        version {} (this build: {POSTGRES_SCHEMA_VERSION})",
+            r.schema_version
+        ));
+        match &r.head {
+            Some((seq, hash)) => out.push(format!("head:          seq {seq}, hash {hash}")),
+            None => out.push("head:          no retained entry".into()),
+        }
+        if let Some(p) = r.pruned_through {
+            out.push(format!(
+                "pruned:        through seq {p} (the newest anchor)"
+            ));
+        }
+        let v = &r.verify;
+        out.push(format!(
+            "verified:      {} entries, {} checkpoints, {} anchors, newest signed seq {}, {} \
+             unsigned at the end; the same on both sides",
+            v.entries,
+            v.checkpoints,
+            v.anchors,
+            v.last_signed_seq
+                .map_or_else(|| "none".to_string(), |s| s.to_string()),
+            v.unsigned_tail
+        ));
+        out.push(format!(
+            "copied:        {} bytes of values in {} ms (with the check after it)",
+            r.bytes_copied, r.copy_millis
+        ));
+        for t in &r.tables {
+            out.push(format!(
+                "  {:<22} {:>9} rows  sha256 {}",
+                t.table, t.rows, t.sha256
+            ));
+        }
+        let l = &r.leases;
+        out.push(format!(
+            "leases:        {} active, {} expired, {} revoked; {} of the active ones expire \
+             within the copy's time from now",
+            l.active, l.expired, l.revoked, l.expire_within_estimate
+        ));
+        out.push("not carried over:".into());
+        for n in &r.not_copied {
+            out.push(format!("  - {n}"));
+        }
+        out
+    }
+}
