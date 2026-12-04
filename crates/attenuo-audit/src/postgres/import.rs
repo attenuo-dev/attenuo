@@ -1566,7 +1566,9 @@ fn copy(
         let position = positions
             .unwrap_or(0)
             .max(source.approvals_sequence.unwrap_or(0));
-        if position >= 1 {
+        // `setval` is not rolled back with the transaction: a dry run leaves the sequences as
+        // they were (finding D4).
+        if position >= 1 && !options.dry_run {
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('approvals', 'position'), $1, true)",
                 &[&position],
@@ -1575,7 +1577,7 @@ fn copy(
         let ids: Option<i64> = tx
             .query_one("SELECT max(id) FROM notice_outbox", &[])
             .and_then(|r| get(&r, 0))?;
-        if let Some(id) = ids.filter(|&i| i >= 1) {
+        if let Some(id) = ids.filter(|&i| i >= 1 && !options.dry_run) {
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('notice_outbox', 'id'), $1, true)",
                 &[&id],

@@ -540,6 +540,16 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(target.rows(), 0);
     assert_eq!(target.marker(), "none");
     assert_eq!(target.triggers_off(), 0);
+    // Nor the sequences, which a `setval` moves outside the transaction (finding D4).
+    for (table, column) in [("approvals", "position"), ("notice_outbox", "id")] {
+        assert_eq!(
+            target.int(&format!(
+                "SELECT nextval(pg_get_serial_sequence('{table}', '{column}'))"
+            )),
+            1,
+            "{table}.{column} moved"
+        );
+    }
     import_sqlite(
         &path,
         &target.config,
