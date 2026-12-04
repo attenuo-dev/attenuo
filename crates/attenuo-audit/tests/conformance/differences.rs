@@ -422,7 +422,7 @@ fn a_record_with_u0000_sqlite_stores_postgres_refuses() {
     };
     let (out, len, next) = append(&*f);
     assert!(
-        matches!(&out, Err(AuditError::Storage(m)) if m.contains("U+0000")),
+        matches!(&out, Err(AuditError::Unstorable(m)) if m.contains("U+0000")),
         "{out:?}"
     );
     assert_eq!((len, next), (1, 2));
