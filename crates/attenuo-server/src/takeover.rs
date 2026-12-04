@@ -40,7 +40,7 @@
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
 //! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
 //! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
-//! too, exactly), so the node holds what it held before; it does not serve, steps down, and tries
+//! too, exactly, and the TLS certificate), so the node holds what it held before; it does not serve, steps down, and tries
 //! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
 //! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres
 //! one refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the
@@ -189,6 +189,9 @@ struct InForce {
     keys: Arc<crate::issuer_keys::IssuerKeys>,
     /// What the audit log trusted for checkpoints and anchors, ceilings included.
     trust: attenuo_audit::CheckpointTrust,
+    /// The `[server.tls]` certificate in force (the TLS reload is the last step, but the
+    /// digest check after it can still refuse the takeover).
+    tls: Option<Arc<crate::tls::Material>>,
 }
 
 impl InForce {
@@ -200,13 +203,13 @@ impl InForce {
             clients: state.clients.snapshot(),
             keys: state.keys.snapshot(),
             trust: state.audit.checkpoint_trust(),
+            tls: state.main_tls.as_ref().map(|t| t.current()),
         }
     }
 
-    /// Put every set back as it was (the TLS certificate is reloaded last, so a refused
-    /// takeover never changed it), the trusted checkpoint keys exactly as they were: a key
-    /// the failed reload's file added is not trusted after, even if it signed a row
-    /// meanwhile.
+    /// Put every set back as it was, the TLS certificate too, and the trusted checkpoint keys
+    /// exactly as they were: a key the failed reload's file added is not trusted after, even
+    /// if it signed a row meanwhile.
     fn restore(self, state: &AppState) {
         let kid = self.keys.issuer.key_id();
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
@@ -237,6 +240,11 @@ impl InForce {
             // The checkpoint keys trusted before, as they were, and no key the failed
             // reload's file added.
             state.audit.apply_checkpoint_trust(self.trust);
+            if let (Some(tls), Some(material)) = (&state.main_tls, self.tls) {
+                let not_after = material.not_after_unix();
+                tls.put_back(material, c);
+                state.metrics.tls_certificate_not_after(not_after);
+            }
         });
         if put_back.is_some() {
             tracing::warn!(

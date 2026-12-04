@@ -10,6 +10,8 @@
 //! unless `ATTENUO_REQUIRE_POSTGRES=1`. Each test migrates a schema of its own and drops it.
 #![cfg(feature = "postgres")]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1751,6 +1753,63 @@ fn assert_no_reload_record(records: &[(String, String, String)]) {
     assert!(
         records.iter().all(|r| !r.0.ends_with(".reload")),
         "a takeover's reload is a record of its own: {records:#?}"
+    );
+}
+
+/// A refused takeover puts the TLS certificate back too (finding A2): the TLS reload is the
+/// takeover's last step, but the digest check after it refuses a standby whose files differ,
+/// and the certificate that reload put in force must not stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_puts_the_tls_certificate_back() {
+    let Some(db) = Db::new("a_refused_takeover_puts_the_tls_certificate_back").await else {
+        return;
+    };
+    let ca = common::tls::Ca::new("cluster tls test CA");
+    let (cert, key) = ca.write_server_files(db.dir.path(), &["127.0.0.1"]);
+    let extra = format!(
+        "[server]\npublic_url = \"https://127.0.0.1\"\n\n[server.tls]\ncert_pem_path = {:?}\n\
+         key_pem_path = {:?}\n",
+        cert.display().to_string(),
+        key.display().to_string()
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    let (a, b) = two_paused(&db).await;
+    // The main listener answers only over TLS: `GET /admin/cluster` on the admin listener.
+    let admin = spawn_router(attenuo_server::admin_router(b.state.clone().unwrap()))
+        .await
+        .unwrap();
+    let cluster = |_: &Node| {
+        let url = admin.url("/admin/cluster");
+        let client = b.client.clone();
+        async move {
+            let resp = client.get(url).bearer_auth(ADMIN).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let before = cluster(&b).await["in_memory"]["tls_certificate"].clone();
+    assert!(before.is_string(), "{before}");
+    // A new certificate on disk, and a policy that differs from the one in force: the
+    // takeover reloads the certificate, then its digest check refuses it.
+    ca.write_server_files(db.dir.path(), &["127.0.0.1"]);
+    db.write_policy("forbid(principal, action, resource);");
+    let on_disk = cluster(&b).await["files"]["tls_certificate"].clone();
+    assert_ne!(on_disk, before);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with files that differ");
+    assert_eq!(
+        b.counters().takeover_digest_mismatches[1].load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["in_memory"]["tls_certificate"], before,
+        "the refused takeover's certificate stayed in force: {v}"
     );
 }
 
