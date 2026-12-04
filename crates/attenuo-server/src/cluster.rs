@@ -240,7 +240,22 @@ pub struct ClusterCounters {
     pub rollback_detected: AtomicU64,
     /// Runs of the full rollback check: `[ok, rollback, unavailable]`.
     pub full_checks: [AtomicU64; 3],
+    /// Requests that wait at the gate now for the takeover reload of the term the node holds.
+    pub gate_waiting: AtomicU64,
+    /// Requests the gate answered `503 not_leader` because the takeover reload was not done
+    /// within [`GATE_WAIT`], or [`GATE_WAITERS`] requests waited already (tests read it).
+    pub gate_gave_up: AtomicU64,
 }
+
+/// How long a request of a leader-only route waits at the gate for the takeover reload of the
+/// term its node holds. A reload that takes longer answers it `503 not_leader`, as a standby
+/// would; the reload itself goes on (finding A5).
+pub const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// How many requests may wait at the gate at once for a takeover reload; more are answered
+/// `503 not_leader` at once. The gate runs inside `[limits] max_in_flight` too, when that is
+/// set, so its waiters also count against that cap.
+pub const GATE_WAITERS: u64 = 512;
 
 /// The background jobs that run on the leader only.
 #[derive(Debug, Clone, Copy)]
@@ -804,6 +819,34 @@ impl Leadership {
         let _ = tokio::spawn(async move { me.take_over(pair).await }).await;
     }
 
+    /// [`ensure_ready`](Self::ensure_ready) for a request at the gate: it waits at most
+    /// `wait`, and only while fewer than `waiters` requests wait already; past either the
+    /// caller goes on (and finds the node not serving), and the reload goes on in its own task.
+    async fn ensure_ready_bounded(self: &Arc<Self>, wait: Duration, waiters: u64) {
+        if self.owed().is_none() {
+            return;
+        }
+        /// Counts one waiter for as long as it lives.
+        struct Waiting<'a>(&'a AtomicU64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let before = self.counters.gate_waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.counters.gate_waiting);
+        if before >= waiters
+            || tokio::time::timeout(wait, self.ensure_ready())
+                .await
+                .is_err()
+        {
+            self.counters.gate_gave_up.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                "a request did not wait longer for the takeover reload: answered 503 not_leader"
+            );
+        }
+    }
+
     /// The body of [`ensure_ready`](Self::ensure_ready), in its own task.
     async fn take_over(self: Arc<Self>, pair: (u64, u64)) {
         let _one = self.reloading.lock().await;
@@ -1358,8 +1401,11 @@ pub(crate) async fn gate(
         return in_scope(scope, answer);
     }
     let mcp = req.uri().path().starts_with("/mcp/");
-    // A new term is served only once its takeover reload is done (checked by `serving`).
-    leadership.ensure_ready().await;
+    // A new term is served only once its takeover reload is done (checked by `serving`). The
+    // wait is bounded, in time and in the number of requests that wait (finding A5).
+    leadership
+        .ensure_ready_bounded(GATE_WAIT, GATE_WAITERS)
+        .await;
     let Some(serving) = leadership.serving() else {
         return not_serving(&leadership, mcp);
     };
@@ -2321,6 +2367,106 @@ mod tests {
         assert_eq!(l.serving(), Some((1, 1)));
     }
 
+    /// Finding A5: a request at the gate waits for a takeover reload at most [`GATE_WAIT`],
+    /// then is answered `503 not_leader` while the reload goes on; and no more than a set
+    /// number of requests wait at once. Before, every leader-only request parked until the
+    /// reload ended, outside the in-flight cap.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_a_takeover_reload_a_bounded_time() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let l = Arc::new(Leadership::manual(None));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = release.clone();
+        let runs = counting_hook(&l, move |_| {
+            let r = r.clone();
+            Box::pin(async move {
+                r.notified().await;
+                Ok(())
+            })
+        });
+        l.set_serving(Some(1));
+        let app = axum::Router::new()
+            .route("/token", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                (l.clone(), Listener::Main),
+                gate,
+            ));
+        let started = tokio::time::Instant::now();
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("not_leader"));
+        assert!(started.elapsed() >= GATE_WAIT);
+        assert!(started.elapsed() < GATE_WAIT + Duration::from_secs(1));
+        let c = l.counters();
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+        assert_eq!(c.gate_waiting.load(Ordering::SeqCst), 0);
+        // The reload went on; once done, the term is served.
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(l.serving(), None);
+        release.notify_one();
+        let r = app
+            .oneshot(
+                Request::get("/token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+    }
+
+    /// Finding A5: past the cap of waiters, a request at the gate does not wait at all.
+    #[tokio::test]
+    async fn no_more_requests_wait_for_a_takeover_reload_than_the_cap() {
+        let l = Arc::new(Leadership::manual(None));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = release.clone();
+        counting_hook(&l, move |_| {
+            let r = r.clone();
+            Box::pin(async move {
+                r.notified().await;
+                Ok(())
+            })
+        });
+        l.set_serving(Some(1));
+        let long = Duration::from_secs(3600);
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let l = l.clone();
+                tokio::spawn(async move { l.ensure_ready_bounded(long, 2).await })
+            })
+            .collect();
+        let c = l.counters();
+        while c.gate_waiting.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // The third does not wait for the reload.
+        tokio::time::timeout(Duration::from_secs(10), l.ensure_ready_bounded(long, 2))
+            .await
+            .expect("a request past the cap does not wait");
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+        assert_eq!(l.serving(), None);
+        release.notify_one();
+        for w in waiters {
+            w.await.unwrap();
+        }
+        assert_eq!(l.serving(), Some((1, 1)));
+        assert_eq!(c.gate_waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+    }
+
     /// A caller that goes away while the takeover reload runs (a client that hung up) changes
     /// nothing: the reload runs on in its own task, and every outcome happens with no one
     /// waiting. A success serves the term; a failure is counted, withdraws the stores'
@@ -3037,7 +3183,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 42, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 44, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, and the requests that wait at the gate), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),

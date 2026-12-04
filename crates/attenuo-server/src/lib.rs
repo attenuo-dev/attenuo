@@ -642,15 +642,17 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             state.limits.clone(),
             limits::deadlines,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.limits.clone(),
-            limits::shed,
-        ))
-        // The self-fence: a node that does not lead answers `503 not_leader` before anything
-        // else runs, but on the routes every node serves ([`cluster::gate`]).
+        // The self-fence: a node that does not lead answers `503 not_leader` before its
+        // handler runs, but on the routes every node serves ([`cluster::gate`]). Inside the
+        // in-flight cap: a request that waits there for a takeover reload holds a slot
+        // (finding A5).
         .layer(axum::middleware::from_fn_with_state(
             (state.leadership.clone(), cluster::Listener::Main),
             cluster::gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            limits::shed,
         ));
     takeover::install(&state);
     let app = outer_layers(app, &state);
