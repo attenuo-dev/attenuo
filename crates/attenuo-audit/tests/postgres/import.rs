@@ -1223,3 +1223,33 @@ fn an_import_whose_commit_is_not_confirmed_says_what_the_target_holds() {
     assert_eq!(target.marker(), "pending");
     assert_eq!(target.rows(), 0);
 }
+
+/// A copy's `COMMIT` that did not answer in time may still run on the server (one that waits
+/// for a synchronous standby that is down): its marker reads `pending` to other sessions until
+/// it ends, and it may still commit. The import says the outcome is open (exit 4), not that the
+/// target holds only the marker (exit 3, "run it again"), which a later commit would make wrong.
+#[test]
+fn an_import_whose_commit_is_still_open_is_not_reported_unfinished() {
+    const TEST: &str = "an_import_whose_commit_is_still_open_is_not_reported_unfinished";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 10, 0);
+    let target = Target::new(&config);
+    let options = ImportOptions::default().hold_commit();
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ImportError::NotConfirmed {
+                committed: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("may still commit"), "{err}");
+    // The held transaction ended with the import's connection: nothing was copied.
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+}

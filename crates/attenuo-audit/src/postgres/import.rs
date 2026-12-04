@@ -481,7 +481,9 @@ pub enum ImportError {
     /// Postgres's warning that the wait for a synchronous standby was cancelled. `committed`
     /// is what the marker read afterwards on a new connection says: `Some(true)` when the
     /// copy is in the target (it may not have reached a standby), `None` when the marker
-    /// could not be read. (When the marker says the copy did not commit, the answer is
+    /// could not be read, or the copy's transaction was still open (a `COMMIT` that waits
+    /// for a synchronous standby), so the copy may still commit. (When the marker, read
+    /// after the copy's transaction ended, says the copy did not commit, the answer is
     /// [`ImportError::Unfinished`].)
     #[error("{}", not_confirmed(*.committed, .detail))]
     NotConfirmed {
@@ -506,10 +508,14 @@ fn not_confirmed(committed: Option<bool>, detail: &str) -> String {
              import again"
         ),
         _ => format!(
-            "the copy's commit did not answer ({detail}), and the marker could not be read \
-             afterwards: the copy may or may not be in the target. Read the marker \
-             `{IMPORT_MARKER_KEY}` in the schema's `audit_meta`: `done` means the copy \
-             committed, `pending` that it did not (run the import again)"
+            "the copy's commit did not answer ({detail}), and its outcome could not be read \
+             afterwards (the marker could not be read, or the copy's transaction was still \
+             open, as a commit that waits for a synchronous standby is): the copy may or may \
+             not be in the target, and may still commit. Do not run the import again, and do \
+             not start a server on it, before you know. Once no session of the import is left \
+             in `pg_stat_activity`, read the marker `{IMPORT_MARKER_KEY}` in the schema's \
+             `audit_meta`: `done` means the copy committed, `pending` that it did not (then \
+             run the import again)"
         ),
     }
 }
@@ -564,6 +570,9 @@ pub struct ImportOptions {
     /// Tests: the fault the copy's `COMMIT` meets.
     #[cfg(any(test, feature = "testing"))]
     commit_fault: Option<super::CommitFault>,
+    /// Tests: the copy's `COMMIT` does not answer and its transaction stays open.
+    #[cfg(any(test, feature = "testing"))]
+    commit_held: bool,
 }
 
 impl Default for ImportOptions {
@@ -575,6 +584,8 @@ impl Default for ImportOptions {
             hook: None,
             #[cfg(any(test, feature = "testing"))]
             commit_fault: None,
+            #[cfg(any(test, feature = "testing"))]
+            commit_held: false,
         }
     }
 }
@@ -619,6 +630,16 @@ impl ImportOptions {
     #[doc(hidden)]
     pub fn fail_commit(mut self, fault: super::CommitFault) -> Self {
         self.commit_fault = Some(fault);
+        self
+    }
+
+    /// Tests: the copy's `COMMIT` does not answer in time, as one that still waits for a
+    /// synchronous standby: its transaction stays open, with its locks, until the import
+    /// returns.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_commit(mut self) -> Self {
+        self.commit_held = true;
         self
     }
 
@@ -1093,7 +1114,16 @@ pub fn import_sqlite(
         Err(e) if options.dry_run => return Err(e),
         Err(ImportError::NotConfirmed { detail, .. }) => {
             // Settle it from the marker, read on a new connection: `done` is set in the
-            // copy's own transaction.
+            // copy's own transaction. The copy's connection is closed first, so that a
+            // transaction it left open ends with it (a `COMMIT` that still waits on the
+            // server does not end so; the tests' held commit stands for one).
+            #[cfg(any(test, feature = "testing"))]
+            let keep = options.commit_held;
+            #[cfg(not(any(test, feature = "testing")))]
+            let keep = false;
+            if !keep {
+                drop(conn);
+            }
             return Err(match marker_state(&connector, target, budget) {
                 Some(state) if state == "done" => ImportError::NotConfirmed {
                     committed: Some(true),
@@ -1115,8 +1145,16 @@ pub fn import_sqlite(
     Ok(out)
 }
 
-/// The `state` of the import marker of `target`, read on a new connection; `None` when it
-/// could not be read.
+/// The `state` of the import marker of `target`, read on a new connection once the copy's
+/// transaction is over; `None` when it could not be read, or when that transaction may still
+/// be open.
+///
+/// A `COMMIT` whose answer did not come in time may still be running on the server: one
+/// that waits for a synchronous standby has its commit record written, but is not visible
+/// to other sessions until the standby answers (or the wait is cancelled), and then commits.
+/// Its marker reads `pending` meanwhile, which would be read as "the copy did not commit".
+/// The copy's transaction holds the `migrate` lock to its end, so the marker is read under
+/// that lock, taken with a short wait; when the lock is not had, the outcome stays open.
 fn marker_state(
     connector: &Connector,
     target: &PostgresConfig,
@@ -1124,6 +1162,16 @@ fn marker_state(
 ) -> Option<String> {
     let mut conn = connector.connect().ok()?;
     let mut tx = begin(&mut conn, &target.schema, budget).ok()?;
+    let locked = tx
+        .batch(&format!(
+            "SET LOCAL lock_timeout = {}",
+            MARKER_LOCK_WAIT.as_millis()
+        ))
+        .and_then(|()| tx.lock_keys([("migrate", Vec::new())]));
+    if locked.is_err() {
+        let _ = end(&mut tx, false);
+        return None;
+    }
     let state = tx
         .query_opt(
             "SELECT value::json ->> 'state' FROM audit_meta WHERE key = $1",
@@ -1138,6 +1186,9 @@ fn marker_state(
     let _ = end(&mut tx, false);
     Some(state)
 }
+
+/// How long [`marker_state`] waits for the copy's transaction to end.
+const MARKER_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// `BEGIN` with the import's timeouts: the client's deadline per statement is `budget`, and
 /// so is the server's `statement_timeout`; an idle gap in the transaction (the source read
@@ -1568,6 +1619,16 @@ fn copy(
     let fault = options.commit_fault.take().filter(|_| commit);
     #[cfg(not(any(test, feature = "testing")))]
     let fault = None;
+    #[cfg(any(test, feature = "testing"))]
+    if commit && options.commit_held {
+        // Neither committed nor rolled back: the server keeps the transaction open until
+        // the connection goes, when the import returns.
+        tx.open = false;
+        return Err(ImportError::NotConfirmed {
+            committed: None,
+            detail: "the commit did not answer in time (test hook)".into(),
+        });
+    }
     let ended = if commit {
         end_copy(&mut tx, fault)
     } else {
