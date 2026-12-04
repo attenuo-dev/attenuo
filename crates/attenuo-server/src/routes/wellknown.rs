@@ -13,8 +13,23 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 /// `GET /healthz`
-pub async fn healthz() -> Json<Value> {
-    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+///
+/// On Postgres it is 503 `{"status":"lease_thread_stopped",...}` when the thread that ticks
+/// the leader lease has stopped (it ends only with the process otherwise): such a node can
+/// never lead again, and a restart is the cure. A tick that panicked does not stop it; it is
+/// counted in `cluster_lease_tick_panics_total`.
+pub async fn healthz(State(state): State<Arc<AppState>>) -> (axum::http::StatusCode, Json<Value>) {
+    if !state.leadership.ticking() {
+        tracing::error!("liveness: the leader lease thread has stopped; restart the server");
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "lease_thread_stopped", "version": env!("CARGO_PKG_VERSION") })),
+        );
+    }
+    (
+        axum::http::StatusCode::OK,
+        Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })),
+    )
 }
 
 /// `GET /.well-known/jwks.json`: the issuer's Ed25519 public key, so other verifiers can check

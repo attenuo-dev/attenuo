@@ -1148,10 +1148,15 @@ pub(crate) fn switched_issuer() -> (Arc<Switch>, Issuer) {
 
 /// The checkpoint keys of `issuer`, as its JWKS gives them.
 pub(crate) fn keys(issuer: &Issuer) -> attenuo_audit::CheckpointKeys {
+    keys_of(&[issuer])
+}
+
+/// The keys of every issuer in `issuers`, as one keys file lists a current and older keys.
+pub(crate) fn keys_of(issuers: &[&Issuer]) -> attenuo_audit::CheckpointKeys {
     use base64::Engine as _;
-    let keys: Vec<Value> = issuer
-        .trusted_public_keys()
-        .into_iter()
+    let keys: Vec<Value> = issuers
+        .iter()
+        .flat_map(|i| i.trusted_public_keys())
         .map(|(kid, pem)| {
             let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
             let der = base64::engine::general_purpose::STANDARD

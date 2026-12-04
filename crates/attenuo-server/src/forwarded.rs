@@ -697,6 +697,10 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "MCP clients read the token endpoint's metadata at the public URL (RFC 8414)",
     ),
     ("/healthz", "the proxy's health check"),
+    (
+        "/leaderz",
+        "the proxy routes to the node that leads (ADR-0037 section 2)",
+    ),
     ("/readyz", "the proxy's readiness check"),
 ];
 

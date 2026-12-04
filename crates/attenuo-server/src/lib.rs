@@ -20,6 +20,7 @@
 //! | `GET /healthz` | none | liveness |
 //! | `GET /metrics` | none | Prometheus metrics, on `[metrics] listen` only (separate port) |
 //! | `GET /readyz` | none | readiness: audit store and lease store answer; `[audit.sink]` health ([`sink`]); `[[audit.export]]` state, which never fails readiness ([`audit_export`]) |
+//! | `GET /leaderz` | none | 200 while this node leads and serves, 503 otherwise (always 200 on SQLite, the only node); load balancers route on it ([`cluster`]) |
 //! | `POST/GET/DELETE /mcp/{server}` | delegation token | MCP proxy |
 //! | `POST/GET/DELETE /ext-authz/v1/mcp/{server}` | gateway secret, then the delegation token it forwards | the proxy's decision for a gateway's `extAuthz` check, mounted only with an `[[ext_authz]]` entry |
 //! | `POST /admin/root-token` | admin | dev-only hop-0 mint ([`routes::dev_root`]), mounted only with `[dev] allow_root_mint = true` |
@@ -97,6 +98,8 @@ pub(crate) mod client_spiffe;
 pub(crate) mod client_spiffe_endpoint;
 pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
+// Used by the integration tests (the route lists, a manual leadership).
+pub mod cluster;
 pub mod config;
 // Used by the fuzz targets.
 pub mod dpop;
@@ -107,6 +110,8 @@ pub(crate) mod early_close;
 pub mod error;
 pub(crate) mod forwarded;
 pub(crate) mod idp;
+/// The cells that hold what a node enforces from memory, written only after the term check.
+pub mod in_force;
 pub mod issuer_keys;
 pub(crate) mod limits;
 pub(crate) mod listen;
@@ -125,6 +130,7 @@ pub mod routes;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
+pub mod takeover;
 pub mod telemetry;
 pub(crate) mod tls;
 // Used by the integration tests.
@@ -550,6 +556,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     let mut api = Router::new()
         .route("/healthz", get(wellknown::healthz))
         .route("/readyz", get(routes::ops::readyz))
+        .route("/leaderz", get(routes::ops::leaderz))
         .route("/.well-known/jwks.json", get(wellknown::jwks))
         .route(
             "/.well-known/authzen-configuration",
@@ -591,7 +598,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             .with_dpop(state.dpop.clone())
             .with_trace(state.trace.clone())
             .with_limits(state.limits.clone())
-            .with_clients(state.clone()),
+            .with_clients(state.clone())
+            .with_leadership(state.leadership.clone()),
     );
     let proxy = attenuo_proxy::router_with_clock(
         // Validated in `AppState::from_config`.
@@ -631,7 +639,14 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .layer(axum::middleware::from_fn_with_state(
             state.limits.clone(),
             limits::shed,
+        ))
+        // The self-fence: a node that does not lead answers `503 not_leader` before anything
+        // else runs, but on the routes every node serves ([`cluster::gate`]).
+        .layer(axum::middleware::from_fn_with_state(
+            (state.leadership.clone(), cluster::Listener::Main),
+            cluster::gate,
         ));
+    takeover::install(&state);
     let app = outer_layers(app, &state);
     // `[server.tls]`: so nothing runs for a request that did not come over TLS (or from a
     // trusted peer of the forwarding listener, whose proxy ended TLS).
@@ -658,7 +673,18 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
     let admin = admin_routes(&state)
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
+        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        // `[limits] request_body_timeout_seconds` (the `/admin/*` routes have no handler
+        // deadline): a body that trickles in does not hold a request open.
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            limits::deadlines,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            (state.leadership.clone(), cluster::Listener::Admin),
+            cluster::gate,
+        ));
+    takeover::install(&state);
     outer_layers(admin, &state)
 }
 
@@ -764,17 +790,23 @@ async fn checkpoint_ticks(
     stop: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(stop);
-    let mut tick = tokio::time::interval(period);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate
+    // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
+    let mut timer = cluster::JobTimer::new(period, &state.leadership);
     loop {
-        tokio::select! {
+        // Each run acts in the term it was started in, and no other.
+        let scope = tokio::select! {
             () = &mut stop => return,
-            _ = tick.tick() => {}
-        }
-        let result = state
-            .blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc()))
-            .await;
+            scope = timer.next(&state.leadership) => scope,
+        };
+        state
+            .leadership
+            .counters()
+            .job_ran(cluster::Job::Checkpoint);
+        let result = cluster::scoped(
+            scope,
+            state.blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc())),
+        )
+        .await;
         match result {
             Ok(Some(cp)) => {
                 tracing::info!(seq = cp.seq, kid = %cp.kid, "audit checkpoint signed")
@@ -988,6 +1020,33 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
     total
 }
 
+/// Whether [`run`] starts the lease maintenance timer: a retention or a prune is set, a
+/// prune is deleting, or the node has a lease.
+///
+/// A prune's deletes resume after a restart even if `prune` was turned off since. A node with
+/// a lease cannot read that on a standby (its stores are fenced), and may take over a prune
+/// another node left deleting: it always starts the timer, which is quiet until the node
+/// leads and runs at once at each takeover (running the takeover reload with no request
+/// needed).
+#[doc(hidden)]
+pub fn maintenance_timer_wanted(state: &AppState) -> bool {
+    let prune_deleting = || {
+        state
+            .audit
+            .newest_anchor()
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.state == attenuo_audit::AnchorState::Deleting)
+    };
+    state.session_retention.is_some()
+        || state.lease_retention.is_some()
+        || state.run_state_retention.is_some()
+        || state.user_window_retention.is_some()
+        || state.retention.prune != config::PruneMode::Off
+        || state.leadership.has_lease()
+        || prune_deleting()
+}
+
 /// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
 /// [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
 /// [`prune_user_windows`], then [`prune_audit_log`] (each
@@ -1003,19 +1062,26 @@ pub fn spawn_lease_maintenance(state: Arc<AppState>) -> tokio::task::JoinHandle<
 /// between runs, as in [`checkpoint_ticks`]: a run in progress finishes its passes first.
 async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<Output = ()>) {
     tokio::pin!(stop);
-    let mut tick = tokio::time::interval(state.lease_maintenance.interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate
+    // Quiet while the node does not lead; at once after a takeover (ADR-0037 section 2).
+    let mut timer = cluster::JobTimer::new(state.lease_maintenance.interval, &state.leadership);
     loop {
-        tokio::select! {
+        // Each run acts in the term it was started in, and no other.
+        let scope = tokio::select! {
             () = &mut stop => return,
-            _ = tick.tick() => {}
-        }
-        prune_session_bindings(&state).await;
-        prune_lease_registry(&state).await;
-        prune_run_state(&state).await;
-        prune_user_windows(&state).await;
-        prune_audit_log(&state).await;
+            scope = timer.next(&state.leadership) => scope,
+        };
+        state
+            .leadership
+            .counters()
+            .job_ran(cluster::Job::LeaseMaintenance);
+        cluster::scoped(scope, async {
+            prune_session_bindings(&state).await;
+            prune_lease_registry(&state).await;
+            prune_run_state(&state).await;
+            prune_user_windows(&state).await;
+            prune_audit_log(&state).await;
+        })
+        .await;
     }
 }
 
@@ -1166,20 +1232,7 @@ pub async fn run(
             }),
         ));
     }
-    // A prune's deletes resume after a restart even if `prune` was turned off since.
-    let prune_deleting = state
-        .audit
-        .newest_anchor()
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.state == attenuo_audit::AnchorState::Deleting);
-    if state.session_retention.is_some()
-        || state.lease_retention.is_some()
-        || state.run_state_retention.is_some()
-        || state.user_window_retention.is_some()
-        || state.retention.prune != config::PruneMode::Off
-        || prune_deleting
-    {
+    if maintenance_timer_wanted(&state) {
         let ticks = maintenance_ticks(state.clone(), stopped());
         tasks.push((
             "lease maintenance",
@@ -1668,6 +1721,72 @@ mod shutdown_tests {
 mod maintenance_tests {
     use super::*;
     use attenuo_core::LeaseId;
+
+    /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune) run nothing
+    /// on a node that does not serve, however many periods pass, and each runs at once when it
+    /// takes over, then stops again when it steps down.
+    #[tokio::test(start_paused = true)]
+    async fn the_leader_only_jobs_are_quiet_on_a_standby_and_run_after_a_takeover() {
+        use cluster::Job;
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = ":memory:".into();
+        let state = Arc::new(
+            AppState::from_config_with_leadership(
+                &cfg,
+                attenuo_core::clock::system_clock(),
+                cluster::Leadership::manual(None),
+            )
+            .unwrap(),
+        );
+        let period = std::time::Duration::from_secs(60);
+        let longest = period
+            .max(state.lease_maintenance.interval)
+            .max(state.retention.interval());
+        let tasks = [
+            tokio::spawn(checkpoint_ticks(
+                state.clone(),
+                period,
+                std::future::pending(),
+            )),
+            tokio::spawn(maintenance_ticks(state.clone(), std::future::pending())),
+            tokio::spawn(auto_prune::auto_prune_ticks(
+                state.clone(),
+                std::future::pending(),
+            )),
+        ];
+        let jobs = [Job::Checkpoint, Job::LeaseMaintenance, Job::AutoPrune];
+        let counters = state.leadership.counters();
+        let runs = || jobs.map(|j| counters.job_runs(j));
+        // Ten of the longest periods on a standby: nothing ran.
+        tokio::time::sleep(longest * 10).await;
+        assert_eq!(runs(), [0, 0, 0]);
+        // A takeover: each job runs at once, without waiting a period.
+        let at = tokio::time::Instant::now();
+        state.leadership.set_serving(Some(1));
+        // Time stands still here (it is paused), so the bound is a count of yields: far more
+        // than the few each job needs, and a job that never runs fails instead of hanging.
+        let mut yields = 0;
+        while runs().contains(&0) {
+            yields += 1;
+            assert!(yields < 100_000, "a job never ran: {:?}", runs());
+            tokio::task::yield_now().await;
+            assert_eq!(
+                tokio::time::Instant::now(),
+                at,
+                "a job waited: {:?}",
+                runs()
+            );
+        }
+        // Stepped down: quiet again.
+        state.leadership.set_serving(None);
+        tokio::task::yield_now().await;
+        let after = runs();
+        tokio::time::sleep(longest * 10).await;
+        assert_eq!(runs(), after);
+        for t in tasks {
+            t.abort();
+        }
+    }
 
     /// A server on an in-memory store with a lease retention of 1 s, the given
     /// `[leases] maintenance_batch_rows` and `maintenance_max_passes`, and 30 single-lease

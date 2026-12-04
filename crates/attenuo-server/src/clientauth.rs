@@ -83,7 +83,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use axum::http::{header, HeaderMap, StatusCode};
@@ -3209,30 +3209,33 @@ fn jwk_thumbprint(jwk: &Value) -> String {
 /// replace the pointer, never across an `await`, so a request sees the old lists or the new
 /// ones, never a mix, and agents and PEPs change together.
 ///
-/// The lock guards a single `Arc` replaced in one store, so a panic cannot leave it
-/// half-written: poisoning is ignored.
+/// The lists are in an [`InForce`](crate::in_force::InForce) cell: only a change checked by
+/// the node's term may swap them.
 #[derive(Debug)]
 pub struct SharedClients {
-    current: RwLock<Arc<ClientSets>>,
+    current: crate::in_force::InForce<ClientSets>,
 }
 
 impl SharedClients {
     /// Put `sets` in force.
     pub fn new(sets: ClientSets) -> Self {
         Self {
-            current: RwLock::new(Arc::new(sets)),
+            current: crate::in_force::InForce::new(Arc::new(sets)),
         }
     }
 
     /// The lists in force now. They stay usable, unchanged, after a later swap.
     pub fn snapshot(&self) -> Arc<ClientSets> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.current.snapshot()
     }
 
     /// Put `sets` in force and return the lists they replace.
-    pub fn swap(&self, sets: Arc<ClientSets>) -> Arc<ClientSets> {
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *current, sets)
+    pub(crate) fn swap(
+        &self,
+        sets: Arc<ClientSets>,
+        changing: &crate::in_force::Changing<'_>,
+    ) -> Arc<ClientSets> {
+        self.current.replace(changing, sets)
     }
 }
 

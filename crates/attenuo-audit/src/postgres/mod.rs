@@ -75,7 +75,7 @@ use crate::spans::SpanKey;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
-pub use cluster::{Fence, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
+pub use cluster::{Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
@@ -916,7 +916,7 @@ impl PostgresLeaseStore {
                 AuditError::NotLeader { epoch }
             }
         };
-        let epoch = self.fence.acting().map_err(refused)?;
+        let epoch = self.fence.acting_here().map_err(refused)?;
         // A write locks the epoch row `FOR SHARE` (through `cluster_fence`, which runs as the
         // schema's owner, so the prune login needs no `UPDATE` grant): a takeover waits for
         // it. A read compares the epoch in its snapshot.
@@ -979,6 +979,14 @@ impl PostgresLeaseStore {
             let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
             match out {
                 Ok(End::Commit(r)) => {
+                    // Work whose admission was withdrawn meanwhile (another term, another
+                    // takeover attempt) commits nothing.
+                    if !self.fence.admitted_here() {
+                        let _ = Self::finish(&mut tx, "ROLLBACK");
+                        return Err(AuditError::LeaderFenced {
+                            epoch: self.fence.held_epoch(),
+                        });
+                    }
                     // A failed COMMIT is not retried: it may have committed.
                     Self::finish(&mut tx, "COMMIT")?;
                     return Ok(r);
@@ -1385,6 +1393,23 @@ impl TestTx<'_, '_> {
             &self
                 .0
                 .query_one("SELECT current_setting('attenuo.test_value')::bigint", &[])?,
+            0,
+        )
+    }
+
+    /// The one `text` value `sql` answers.
+    ///
+    /// # Errors
+    ///
+    /// What the statement fails with.
+    pub fn value_text(&mut self, sql: &str) -> Result<String, AuditError> {
+        self.0.batch(&format!(
+            "SELECT set_config('attenuo.test_value', ({sql})::text, true)"
+        ))?;
+        get(
+            &self
+                .0
+                .query_one("SELECT current_setting('attenuo.test_value')", &[])?,
             0,
         )
     }

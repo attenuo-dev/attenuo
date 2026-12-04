@@ -31,14 +31,14 @@
 //! know counts as unsigned: fail closed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use tokio_postgres::Row;
 
 use super::log::{bound, seq_of};
 use super::{big, get, Tx};
-use crate::checkpoint::{Anchor, Checkpoint, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT};
+use crate::checkpoint::{Anchor, Checkpoint, CheckpointTrust, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT};
 use crate::error::AuditError;
 use crate::prune::{AnchorState, StoredAnchor};
 
@@ -79,43 +79,134 @@ const PAGE: i64 = 64;
 /// signature check (ADR-0037's update of PR 6).
 #[derive(Debug, Default)]
 pub(super) struct Trust {
-    keys: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// The keys, and the ceilings of the keys the file dropped (see [`CheckpointTrust`]).
+    keys: Mutex<CheckpointTrust>,
     seen: Mutex<BTreeSet<[u8; 32]>>,
     failed: Mutex<BTreeSet<[u8; 32]>>,
     /// Whether a row that does not verify was logged: once per handle.
     warned: AtomicBool,
+    /// Bumped by each change of the keys, under their lock.
+    generation: AtomicU64,
     /// Signature checks made (tests).
     #[cfg(any(test, feature = "testing"))]
     pub(super) checks: std::sync::atomic::AtomicU64,
 }
 
 impl Trust {
-    /// Trust `key` under `kid` from now on. A row that did not verify may now: the ones
-    /// remembered as not verified are forgotten.
+    /// Trust `key` under `kid` from now on, for every seq (a ceiling it had goes). A row that
+    /// did not verify may now: the ones remembered as not verified are forgotten.
     pub(super) fn add(&self, kid: String, key: Vec<u8>) {
-        self.keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(kid, key);
+        {
+            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            t.ceilings.remove(&kid);
+            t.keys.insert(kid, key);
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
         self.failed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
 
-    /// Whether `cp` carries a valid signature by a trusted key.
-    fn checkpoint(&self, cp: &Checkpoint) -> bool {
-        self.verifies(
-            &cp.kid,
-            CHECKPOINT_CONTEXT,
-            &cp.signing_payload(),
-            &cp.signature,
-        )
+    /// What is trusted now.
+    pub(super) fn state(&self) -> CheckpointTrust {
+        let mut t = self
+            .keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        t.exact = true;
+        t
     }
 
-    /// Whether `a` carries a valid signature by a trusted key.
+    /// The `kid`s trusted now.
+    fn kids(&self) -> Vec<String> {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Put `plan` in force (see [`AuditLog::apply_checkpoint_trust`]), `own` (the handle's
+    /// signer) trusted for every seq unless the plan is put back as it is. The signatures
+    /// remembered as checked (verified or not) are forgotten, so each row is checked again
+    /// under the new set.
+    ///
+    /// [`AuditLog::apply_checkpoint_trust`]: crate::AuditLog::apply_checkpoint_trust
+    pub(super) fn apply(&self, plan: CheckpointTrust, own: Option<(String, Vec<u8>)>) {
+        {
+            let mut t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = if plan.exact {
+                plan
+            } else {
+                let mut next = CheckpointTrust::default();
+                for (kid, key) in plan.keys {
+                    match plan.ceilings.get(&kid) {
+                        None => {
+                            next.keys.insert(kid, key);
+                        }
+                        // Kept under a ceiling: only while it is still trusted, the same key,
+                        // and never higher than it was.
+                        Some(&ceiling) => {
+                            if t.keys.get(&kid) != Some(&key) {
+                                continue;
+                            }
+                            let ceiling = t.ceilings.get(&kid).map_or(ceiling, |&c| c.min(ceiling));
+                            next.ceilings.insert(kid.clone(), ceiling);
+                            next.keys.insert(kid, key);
+                        }
+                    }
+                }
+                if let Some((kid, key)) = own {
+                    next.ceilings.remove(&kid);
+                    next.keys.insert(kid, key);
+                }
+                next
+            };
+            next.exact = false;
+            *t = next;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Whether a row `kid` signed at `seq` is above that key's ceiling.
+    fn above_ceiling(&self, kid: &str, seq: u64) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ceilings
+            .get(kid)
+            .is_some_and(|&c| seq > c)
+    }
+
+    /// Whether `cp` carries a valid signature by a trusted key, at or below that key's
+    /// ceiling.
+    fn checkpoint(&self, cp: &Checkpoint) -> bool {
+        !self.above_ceiling(&cp.kid, cp.seq)
+            && self.verifies(
+                &cp.kid,
+                CHECKPOINT_CONTEXT,
+                &cp.signing_payload(),
+                &cp.signature,
+            )
+    }
+
+    /// Whether `a` carries a valid signature by a trusted key, its prune record at or below
+    /// that key's ceiling.
     fn anchor(&self, a: &Anchor) -> bool {
-        self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
+        !self.above_ceiling(&a.kid, a.prune_seq)
+            && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
 
     /// Whether `a` counts for a read: it verifies, or the prune role marked it done (only it
@@ -154,19 +245,24 @@ impl Trust {
         #[cfg(any(test, feature = "testing"))]
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ok = self
-            .keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(kid)
-            .is_some_and(|key| attenuo_token::verify_detached(key, context, payload, signature));
+        let (ok, generation) = {
+            let t = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let ok = t.keys.get(kid).is_some_and(|key| {
+                attenuo_token::verify_detached(key, context, payload, signature)
+            });
+            (ok, self.generation.load(Ordering::SeqCst))
+        };
         if ok {
             drop(failed);
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if seen.len() >= SEEN_MAX {
-                seen.clear();
+            // Not when the keys changed meanwhile: the change empties the set after it, so a
+            // row checked under the keys before would stay in it.
+            if self.generation.load(Ordering::SeqCst) == generation {
+                if seen.len() >= SEEN_MAX {
+                    seen.clear();
+                }
+                seen.insert(id);
             }
-            seen.insert(id);
         } else {
             if failed.len() >= SEEN_MAX {
                 failed.clear();
@@ -769,54 +865,124 @@ pub(super) fn rows_for_verify(
     Ok((checkpoints, anchors))
 }
 
-/// The `kid`s of the checkpoints at or past `floor` and of the anchors: first those of rows
-/// that verify under a key the handle trusts, then the names the other rows carry (a key the
-/// handle does not hold cannot be told from a forged name, so these are for a warning only).
-/// The server refuses to start, or to drop a key, while a row that verifies names it.
+/// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
+/// are for a warning only).
+const OTHER_KIDS_MAX: i64 = 64;
+
+fn too_many_named(kid: &str, table: &str, max: usize) -> AuditError {
+    AuditError::Storage(format!(
+        "more than {max} {table} rows name the trusted kid `{kid}` above the newest one that \
+         verifies under it, and none of them verifies: the keys in force are not changed. Check \
+         first whether a node whose keys file is stale signs with that key (its rows are \
+         honest); only rows that are forged may be removed, by the schema owner (ADR-0037, \
+         repairs)"
+    ))
+}
+
+/// The keys the handle trusts that signed a checkpoint at or past `floor`, or an anchor, that
+/// verifies, each with the highest seq it signed (an anchor counts at its prune record's seq);
+/// then up to [`OTHER_KIDS_MAX`] names the other rows carry (a key the handle does not hold
+/// cannot be told from a forged name, so these are for a warning only). The server refuses to
+/// start, or to drop a key, while a row that verifies names it, and a key the file drops keeps
+/// the seq found here as its ceiling ([`AuditLog::plan_checkpoint_trust`]).
+///
+/// The scan is bounded: for each trusted key it reads its rows newest first, and fails at the
+/// first row past [`SCAN_MAX`] checkpoints (or [`ANCHOR_SCAN_MAX`] anchors) that do not verify
+/// (fail closed, as no cap the runtime role can fill may hide a key's real rows): 256 rows that
+/// do not verify above a real one still find it. There is no index on `kid`: on a key with few
+/// rows, the checkpoint query walks the rows at or past `floor` (the retained ones), which the
+/// log's bound and its prunes bound, not this cap.
 ///
 /// # Errors
 ///
-/// A store fault.
+/// [`AuditError::Storage`] past those caps; a store fault.
+///
+/// [`AuditLog::plan_checkpoint_trust`]: crate::AuditLog::plan_checkpoint_trust
 pub(super) fn named_kids(
     tx: &mut Tx<'_>,
     trust: &Trust,
     floor: i64,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), AuditError> {
-    let mut verified = BTreeSet::new();
+) -> Result<(BTreeMap<String, u64>, BTreeSet<String>), AuditError> {
+    let mut verified: BTreeMap<String, u64> = BTreeMap::new();
+    for kid in trust.kids() {
+        let mut below = i64::MAX;
+        let mut read = 0i64;
+        'checkpoints: loop {
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    checkpoint_columns!(),
+                    " FROM checkpoints WHERE kid = $1 AND seq >= $2 AND seq < $3 \
+                     ORDER BY seq DESC LIMIT $4"
+                ),
+                &[&kid, &floor, &below, &PAGE],
+            )?;
+            let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+            for row in &rows {
+                let cp = checkpoint_of(row)?;
+                below = big(cp.seq, "seq")?;
+                if trust.checkpoint(&cp) {
+                    verified.insert(kid.clone(), cp.seq);
+                    break 'checkpoints;
+                }
+                read += 1;
+                if read > SCAN_MAX {
+                    return Err(too_many_named(
+                        &kid,
+                        "checkpoint",
+                        usize::try_from(SCAN_MAX).unwrap_or(usize::MAX),
+                    ));
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        let mut below = i64::MAX;
+        let mut read = 0usize;
+        'anchors: loop {
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    anchor_columns!(),
+                    " FROM audit_anchors WHERE kid = $1 AND through_seq < $2 \
+                     ORDER BY through_seq DESC LIMIT $3"
+                ),
+                &[&kid, &below, &PAGE],
+            )?;
+            let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PAGE;
+            for row in &rows {
+                let a = anchor_of(row)?;
+                below = bound(a.anchor.through_seq);
+                if trust.anchor(&a.anchor) {
+                    let seq = verified.entry(kid.clone()).or_insert(0);
+                    *seq = (*seq).max(a.anchor.prune_seq);
+                    break 'anchors;
+                }
+                read += 1;
+                if read > ANCHOR_SCAN_MAX {
+                    return Err(too_many_named(&kid, "anchor", ANCHOR_SCAN_MAX));
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+    }
     let mut other = BTreeSet::new();
-    let checkpoints = tx.query(
-        concat!(
-            "SELECT ",
-            checkpoint_columns!(),
-            " FROM checkpoints WHERE seq >= $1 ORDER BY seq"
-        ),
-        &[&floor],
-    )?;
-    for row in &checkpoints {
-        let cp = checkpoint_of(row)?;
-        if trust.checkpoint(&cp) {
-            verified.insert(cp.kid);
-        } else {
-            other.insert(cp.kid);
-        }
+    for row in tx.query(
+        "SELECT DISTINCT kid FROM checkpoints WHERE seq >= $1 ORDER BY kid LIMIT $2",
+        &[&floor, &OTHER_KIDS_MAX],
+    )? {
+        other.insert(get::<String>(&row, 0)?);
     }
-    let anchors = tx.query(
-        concat!(
-            "SELECT ",
-            anchor_columns!(),
-            " FROM audit_anchors ORDER BY through_seq"
-        ),
-        &[],
-    )?;
-    for row in &anchors {
-        let a = anchor_of(row)?;
-        if trust.anchor(&a.anchor) {
-            verified.insert(a.anchor.kid);
-        } else {
-            other.insert(a.anchor.kid);
-        }
+    for row in tx.query(
+        "SELECT DISTINCT kid FROM audit_anchors ORDER BY kid LIMIT $1",
+        &[&OTHER_KIDS_MAX],
+    )? {
+        other.insert(get::<String>(&row, 0)?);
     }
-    other.retain(|k| !verified.contains(k));
+    other.retain(|k| !verified.contains_key(k));
     Ok((verified, other))
 }
 

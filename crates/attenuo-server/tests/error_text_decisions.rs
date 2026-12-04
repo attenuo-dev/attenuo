@@ -141,13 +141,22 @@ fn suspects(line: &str) -> Vec<(&'static str, String)> {
 
 /// Comparisons on text that are not decisions on an error's words, with why: (file under
 /// `crates/`, receiver as the scan prints it, reason).
-const ALLOWED: &[(&str, &str, &str)] = &[(
-    "attenuo-proxy/src/sse.rs",
-    "text",
-    "the SSE event data being parsed, not an error's text: when serde_json refuses it and it \
+const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-proxy/src/sse.rs",
+        "text",
+        "the SSE event data being parsed, not an error's text: when serde_json refuses it and it \
      holds a `\\u` escape, it is parsed again with lone surrogates replaced (SR-78); the \
      parse error itself decides nothing",
-)];
+    ),
+    (
+        "attenuo-server/src/takeover.rs",
+        "e.stable_code()",
+        "the stable error code of an `ApiError` (one of `ERROR_CODES`, set by the reload route, \
+     never a store's or library's message): the takeover reload skips a file set that is not \
+     configured (`reload_unavailable`) and fails on any other refusal",
+    ),
+];
 
 #[test]
 fn the_scan_finds_what_it_is_meant_to_find() {

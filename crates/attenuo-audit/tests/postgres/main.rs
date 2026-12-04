@@ -52,6 +52,7 @@ const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
 /// The test database's config with the password from `PGPASSWORD`, or `None` after saying
 /// why the test does not run.
 pub(crate) fn base(test: &str) -> Option<PostgresConfig> {
+    hang_watchdog();
     let Ok(url) = std::env::var(URL_ENV) else {
         let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
         assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -77,6 +78,8 @@ pub(crate) struct Schema {
     /// The leader fence of the test's node: the schema's lease is taken at once and the
     /// fence pinned (`lead_for_tests`), so every handle of the test leads.
     pub(crate) fence: Fence,
+    /// A handle outside the fence, opened before the test runs, that drops the schema.
+    dropper: PostgresLeaseStore,
 }
 
 impl Schema {
@@ -85,10 +88,12 @@ impl Schema {
         PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
         let fence = lead_for_tests(&config).expect("lead the fresh schema");
         let admin = PostgresLeaseStore::open(&config, &fence).expect("open it");
+        let dropper = PostgresLeaseStore::open(&config, &Fence::new()).expect("open it");
         Self {
             config,
             admin,
             fence,
+            dropper,
         }
     }
 
@@ -101,10 +106,31 @@ impl Schema {
 
 impl Drop for Schema {
     fn drop(&mut self) {
-        let _ = self.admin.execute_batch(&format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            self.config.schema
-        ));
+        drop_schema(&self.dropper, &self.config);
+    }
+}
+
+/// Drop the schema of `config` with `admin`, a handle opened outside any fence when the schema
+/// was made (a test may have deposed the fence its other handles act on, and a fenced
+/// statement is then refused; it may have broken the schema, and a new handle is then
+/// refused). A failure (a lock a node's connection still holds, a connection a test killed)
+/// is tried again for up to 30 s, on a new handle too; a schema left over is named on
+/// stderr, never silently.
+pub(crate) fn drop_schema(admin: &PostgresLeaseStore, config: &PostgresConfig) {
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", config.schema);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let result = admin.execute_batch(&sql).or_else(|_| {
+            PostgresLeaseStore::open(config, &Fence::new()).and_then(|a| a.execute_batch(&sql))
+        });
+        match result {
+            Ok(()) => return,
+            Err(e) if Instant::now() >= deadline => {
+                eprintln!("could not drop the test schema {}: {e}", config.schema);
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
     }
 }
 
@@ -864,4 +890,25 @@ fn a_server_without_tls_is_refused() {
     let sent = server.join().unwrap();
     assert!(sent.is_empty(), "the client went on in the clear: {sent:?}");
     assert!(!format!("{err:?}").contains(HANDSHAKE_OK), "{err:?}");
+}
+
+/// No run of this test binary hangs forever: the first test that starts a node (or a
+/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
+/// code under test included (a lock that never comes back cannot be timed out from inside
+/// the test). A run on a loaded machine takes about a minute.
+fn hang_watchdog() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("hang-watchdog".into())
+            .spawn(|| {
+                let (_never, wait) = std::sync::mpsc::channel::<()>();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
+                eprintln!(
+                    "{}: still running after 15 minutes: aborting",
+                    module_path!()
+                );
+                std::process::abort();
+            });
+    });
 }

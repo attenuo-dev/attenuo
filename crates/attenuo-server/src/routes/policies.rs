@@ -52,10 +52,10 @@ fn lock_poisoned() -> ApiError {
 pub async fn get_policies(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     // The snapshot is taken while the loaded-policy info is held for reading, and a reload
     // swaps the engine while holding it for writing, so the pair describes one policy set.
-    let (engine, loaded) = {
-        let loaded = state.loaded_policies.read().map_err(|_| lock_poisoned())?;
-        (state.pipeline.policy_snapshot(), loaded.clone())
-    };
+    let (engine, loaded) = state
+        .loaded_policies
+        .read(|loaded| (state.pipeline.policy_snapshot(), loaded.clone()))
+        .map_err(|_| lock_poisoned())?;
     let policies: Vec<Value> = engine
         .policy_texts()
         .into_iter()
@@ -112,10 +112,8 @@ pub async fn check_policies(State(state): State<Arc<AppState>>) -> Result<Json<V
     };
     let loaded = state
         .loaded_policies
-        .read()
-        .map_err(|_| lock_poisoned())?
-        .sha256
-        .clone();
+        .read(|loaded| loaded.sha256.clone())
+        .map_err(|_| lock_poisoned())?;
     Ok(Json(json!({
         "path": path,
         "sha256": digest,

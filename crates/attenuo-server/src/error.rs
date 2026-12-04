@@ -285,7 +285,7 @@ impl IntoResponse for ApiError {
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
 /// | storage, lock, encoding, `BindingConflict`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
-/// | `LeaderFenced`, `NotLeader` (Postgres only, not reachable yet) | 500 | `server_error`, no detail |
+/// | `LeaderFenced`, `NotLeader` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -408,10 +408,15 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::NetworkFilesystem { .. }
             | E::Overloaded(_)
             | E::SchemaTooNew { .. }) => ApiError::internal(e),
-            // Only the Postgres store returns these, and the server does not run on Postgres
-            // yet (plan PR 11): the server's leader fence (plan PR 7b) answers them with
-            // `503 not_leader`. Until then a 500, as any store fault.
-            e @ (E::LeaderFenced { .. } | E::NotLeader { .. }) => ApiError::internal(e),
+            // Only the Postgres store returns these: the database's epoch is not this node's,
+            // or its self-fence has come (ADR-0037 section 2). The client goes to the leader.
+            E::LeaderFenced { .. } | E::NotLeader { .. } => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                crate::cluster::NOT_LEADER_DETAIL,
+            )
+            .with_description(crate::cluster::NOT_LEADER)
+            .with_retry_after(1),
         }
     }
 }
@@ -945,9 +950,9 @@ mod tests {
                 E::OutcomeUnknown { .. } => (26, true),
                 // A 500 with its own code and a fixed detail (below).
                 E::SingleWriterLatched { .. } => (27, true),
-                // Postgres only, not reachable from the server yet (plan PR 7b maps them).
-                E::LeaderFenced { .. } => (28, true),
-                E::NotLeader { .. } => (29, true),
+                // Neither: a 503 `not_leader`, so the client goes to the leader (below).
+                E::LeaderFenced { .. } => (28, false),
+                E::NotLeader { .. } => (29, false),
             }
         }
         let all = one_of_each_audit_error();
@@ -964,7 +969,15 @@ mod tests {
             let latched = matches!(e, E::SignerLatched { .. });
             let unknown = matches!(e, E::OutcomeUnknown { .. });
             let single = matches!(e, E::SingleWriterLatched { .. });
+            let not_leader = matches!(e, E::LeaderFenced { .. } | E::NotLeader { .. });
             let got = ApiError::from(e);
+            if not_leader {
+                // ADR-0037 section 2: this node does not lead; no epoch in the answer.
+                assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                assert_eq!(got.stable_code(), crate::cluster::NOT_LEADER, "{name}");
+                assert_eq!(got.detail, crate::cluster::NOT_LEADER_DETAIL, "{name}");
+                continue;
+            }
             if single {
                 assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
                 assert_eq!(got.stable_code(), "audit_single_writer_latched", "{name}");

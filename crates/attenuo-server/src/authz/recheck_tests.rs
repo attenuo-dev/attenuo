@@ -1230,3 +1230,43 @@ async fn an_authzen_batch_is_rechecked_before_the_answer() {
         assert_eq!(answer["context"]["decision_id"], json!(f.id));
     }
 }
+
+/// A lease check on a node deposed before it noticed (ADR-0037 section 2): the node serves
+/// when the check begins, the store refuses the read, and the refusal ends its lead (on
+/// Postgres it clears the fence). The check answers `not_leader`, not `lease_error`, so an
+/// open stream ends with `not_leader`. A store fault on a node that still serves stays
+/// `lease_error`.
+#[tokio::test]
+async fn a_lease_check_refused_because_the_node_was_deposed_is_not_leader() {
+    use attenuo_proxy::{AuthError, Authorizer};
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(super::run_lock_tests::Rendezvous::plain());
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let p = pipeline_over(leases.clone(), Arc::new(MemoryAudit::new()));
+    let leadership = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+    leadership.ensure_ready().await;
+    assert!(leadership.is_serving());
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.example".into(),
+        audience: "attenuo-test".into(),
+        max_depth: 4,
+        default_ttl: Duration::minutes(5),
+    });
+    let auth =
+        ServerAuthorizer::new(issuer.verifier(), Arc::new(p)).with_leadership(leadership.clone());
+    leases.no_check.store(true, Ordering::SeqCst);
+    let unavailable = auth.check_active(&root(now), now).await.unwrap_err();
+    assert!(
+        matches!(&unavailable, AuthError::LeaseInactive(r) if r == REASON_LEASE_ERROR),
+        "{unavailable:?}"
+    );
+    let deposed = leadership.clone();
+    *leases.on_failed_check.lock().unwrap() = Some(Box::new(move || deposed.set_serving(None)));
+    let refused = auth.check_active(&root(now), now).await.unwrap_err();
+    assert!(
+        matches!(&refused, AuthError::Unavailable(r) if r == crate::cluster::NOT_LEADER),
+        "{refused:?}"
+    );
+}

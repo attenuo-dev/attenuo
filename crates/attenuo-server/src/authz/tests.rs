@@ -256,12 +256,18 @@ async fn the_verified_token_cache_follows_a_key_reload() {
     // k2 with k1 retired: the token verifies again (a miss), then is served from the cache.
     let mut k2 = attenuo_token::Issuer::generate(config.clone());
     k2.trust_previous_key(&k1_pem).unwrap();
-    keys.swap(IssuerKeys::new(k2).unwrap());
+    keys.swap(
+        IssuerKeys::new(k2).unwrap(),
+        &crate::cluster::Changing::for_tests(),
+    );
     assert!(!auth.verify_inner(&issued.token, now).unwrap().1, "a miss");
     assert!(auth.verify_inner(&issued.token, now).unwrap().1);
 
     // k3 alone: the cached entry is not used, and the token is refused.
-    keys.swap(IssuerKeys::new(attenuo_token::Issuer::generate(config)).unwrap());
+    keys.swap(
+        IssuerKeys::new(attenuo_token::Issuer::generate(config)).unwrap(),
+        &crate::cluster::Changing::for_tests(),
+    );
     assert_eq!(keys.snapshot().generation(), 2);
     assert!(auth.authenticate(&issued.token, now).await.is_err());
 }

@@ -23,7 +23,7 @@
 //! from 32 random bytes, so there is nothing for a slow hash to protect against guessing.
 
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
 use axum::http::Method;
 use serde::{Deserialize, Serialize};
@@ -515,34 +515,37 @@ impl AdminCredentials {
 /// The admin credentials in force, swapped whole by `POST /admin/operators/reload`, the way
 /// [`crate::authz::SharedPolicy`] holds the policy engine. A request takes one
 /// [`snapshot`](Self::snapshot) in [`crate::routes::admin::require_admin`] and authenticates
-/// against it; a reload builds the new set with no lock held and [`swap`](Self::swap)s it in.
+/// against it; a reload builds the new set with no lock held and swaps it in (`swap`).
 /// The lock is held only to copy or replace the pointer, so a request that was admitted before
 /// a swap completes, and none sees half of two sets.
 ///
-/// The lock guards a single `Arc` replaced in one store, so a panic cannot leave it
-/// half-written: poisoning is ignored.
+/// The set is in an [`InForce`](crate::in_force::InForce) cell: only a change checked by the
+/// node's term may swap it.
 #[derive(Debug, Default)]
 pub struct SharedAdminCredentials {
-    current: RwLock<Arc<AdminCredentials>>,
+    current: crate::in_force::InForce<AdminCredentials>,
 }
 
 impl SharedAdminCredentials {
     /// Put `creds` in force.
     pub fn new(creds: AdminCredentials) -> Self {
         Self {
-            current: RwLock::new(Arc::new(creds)),
+            current: crate::in_force::InForce::new(Arc::new(creds)),
         }
     }
 
     /// The credentials in force now. They stay usable, unchanged, after a later swap.
     pub fn snapshot(&self) -> Arc<AdminCredentials> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.current.snapshot()
     }
 
     /// Put `creds` in force and return the set they replace.
-    pub fn swap(&self, creds: Arc<AdminCredentials>) -> Arc<AdminCredentials> {
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *current, creds)
+    pub(crate) fn swap(
+        &self,
+        creds: Arc<AdminCredentials>,
+        changing: &crate::in_force::Changing<'_>,
+    ) -> Arc<AdminCredentials> {
+        self.current.replace(changing, creds)
     }
 }
 
@@ -978,11 +981,14 @@ mod tests {
                 .unwrap(),
         );
         let before = shared.snapshot();
-        let old = shared.swap(Arc::new(
-            AdminCredentials::default()
-                .with_operators(&[op("b", "b-token", AdminRole::Admin)])
-                .unwrap(),
-        ));
+        let old = shared.swap(
+            Arc::new(
+                AdminCredentials::default()
+                    .with_operators(&[op("b", "b-token", AdminRole::Admin)])
+                    .unwrap(),
+            ),
+            &crate::cluster::Changing::for_tests(),
+        );
         assert!(before.authenticate("a-token", now).is_ok());
         assert!(old.authenticate("a-token", now).is_ok());
         assert_eq!(

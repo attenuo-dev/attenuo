@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     AuditLog, AuditRetention, AuditSink, Fence, LeaderConfig, LeaderLease, LeaderRole,
-    LeaseRegistry, PostgresLeaseStore,
+    LeaseRegistry, PostgresAudit, PostgresLeaseStore,
 };
 use attenuo_core::LeaseId;
 
@@ -162,6 +162,42 @@ fn finding_another_leader_clears_the_fence() {
     );
 }
 
+/// `observe` never takes the lease: a node that holds it renews it, and one that does not
+/// stays a standby even when the lease ran out, so another node can take it.
+#[test]
+fn observing_renews_a_held_lease_and_never_takes_one() {
+    let Some(db) = Bare::new("observing_renews_a_held_lease_and_never_takes_one") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    assert_eq!(
+        a.observe().unwrap(),
+        LeaderRole::Standby {
+            leader: None,
+            epoch: 0
+        }
+    );
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert_eq!(a.observe().unwrap(), leader(1), "renewed");
+    db.run_out();
+    assert!(matches!(
+        b.observe().unwrap(),
+        LeaderRole::Standby { epoch: 1, .. }
+    ));
+    assert!(!b.fence().is_leading());
+    a.step_down().unwrap();
+    assert!(matches!(
+        a.observe().unwrap(),
+        LeaderRole::Standby { epoch: 1, .. }
+    ));
+    assert!(
+        !a.fence().is_leading(),
+        "its own run-out lease is not adopted"
+    );
+    assert_eq!(b.tick().unwrap(), leader(2));
+}
+
 /// A node that finds the lease naming itself (after it stepped down) renews it before it
 /// leads: a standby then finds a live lease.
 #[test]
@@ -290,6 +326,28 @@ impl attenuo_token::ExternalSigner for Deposer {
     }
 }
 
+/// Run `f` with `admin` in the first fenced read of `log`'s store, on whatever thread, that
+/// comes after the prune committed (its anchor row is in the database). A read of the
+/// checkpoint signer that runs while the prune is still open does not take it: the hook is
+/// set again for the next read.
+fn after_the_prune_committed(
+    log: Arc<PostgresAudit>,
+    admin: PostgresLeaseStore,
+    f: impl FnOnce(&PostgresLeaseStore) + Send + 'static,
+) {
+    let store = Arc::clone(&log);
+    log.store().after_next_fenced_read(move || {
+        let anchors = admin
+            .with_raw_tx(|tx| tx.value_i64("SELECT count(*) FROM audit_anchors"))
+            .unwrap();
+        if anchors == 0 {
+            after_the_prune_committed(store, admin, f);
+        } else {
+            f(&admin);
+        }
+    });
+}
+
 /// A node deposed between the checkpoint signer's snapshot and its store: the pass answers
 /// `LeaderFenced` at the epoch it held (the write's refusal), and the signer is not latched.
 #[test]
@@ -373,18 +431,19 @@ fn a_committed_prune_is_answered_as_done_when_deposed_after() {
     let schema = Schema::new(config);
     let issuer = issuer();
     let log = Arc::new(signed(&schema, &issuer, 2));
+    // Settled after each append: the signer signs one boundary a pass (the newest it sees),
+    // so appends it did not watch one by one may leave no checkpoint at 4.
     for i in 1..=6 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
-    log.settle_checkpoints().unwrap();
     let cfg = schema.config.clone();
     let admin = PostgresLeaseStore::open(&schema.config, &Fence::new()).unwrap();
     let (tx, rx) = mpsc::channel();
     let same = Arc::clone(&log);
-    // After the prune signed, the next fenced read of the log's store (after the commit: the
-    // prune's transaction is a write) deposes the node.
+    // The first fenced read of the log's store after the prune committed deposes the node.
     log.on_next_prune_signed(move || {
-        same.store().after_next_fenced_read(move || {
+        after_the_prune_committed(same, admin, move |admin| {
             admin
                 .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
                 .unwrap();
@@ -443,15 +502,17 @@ fn a_committed_prune_answers_another_read_error() {
     let schema = Schema::new(config);
     let issuer = issuer();
     let log = Arc::new(signed(&schema, &issuer, 2));
+    // Settled after each append: the signer signs one boundary a pass (the newest it sees),
+    // so appends it did not watch one by one may leave no checkpoint at 4.
     for i in 1..=6 {
         log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
     }
-    log.settle_checkpoints().unwrap();
     let admin = PostgresLeaseStore::open(&schema.config, &Fence::new()).unwrap();
     let same = Arc::clone(&log);
     // After the commit, the next fenced read finds the checkpoints gone (a broken schema).
     log.on_next_prune_signed(move || {
-        same.store().after_next_fenced_read(move || {
+        after_the_prune_committed(same, admin, |admin| {
             admin
                 .execute_batch("ALTER TABLE checkpoints RENAME TO checkpoints_gone")
                 .unwrap();
@@ -496,4 +557,28 @@ fn a_standby_probing_a_live_lease_takes_no_row_lock() {
             "{role:?}"
         );
     });
+}
+
+/// A standby's checkpoint signer and drain (plan PR 7b): started on a handle whose node does not
+/// lead, with records owed a checkpoint, the signer passes idle and is not counted as failing,
+/// so a standby's readiness and logs show no fault; it signs nothing. A pass after the step
+/// down of a leader is quiet the same way.
+#[test]
+fn a_standby_signer_is_quiet_and_not_failing() {
+    let Some(config) = base("a_standby_signer_is_quiet_and_not_failing") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let issuer = issuer();
+    // The leader owes a checkpoint (every 1_000 records: none is signed by itself).
+    let leader = signed(&schema, &issuer, 1_000);
+    leader.append(record(1)).unwrap();
+    let standby = PostgresAudit::open(&schema.config, &Fence::new())
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1);
+    standby.start();
+    // The first pass at start, and one more after the retry interval.
+    assert!(eventually(|| standby.signer_passes() >= 2), "no pass ran");
+    assert_eq!(standby.signer_state(), (false, None));
+    assert_eq!(leader.last_checkpoint().unwrap(), None, "a standby signed");
 }

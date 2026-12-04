@@ -13,8 +13,8 @@ use attenuo_audit::{
 };
 
 use crate::audit::{
-    as_role, forged_row, head_to, issuer, keys, limits, log, now, pending_sql, prune_record,
-    refused_with, revocation, roles_ready, setup, signed, sql, switched_issuer,
+    as_role, forged_row, head_to, issuer, keys, keys_of, limits, log, now, pending_sql,
+    prune_record, refused_with, revocation, roles_ready, setup, signed, sql, switched_issuer,
 };
 use crate::common::record;
 use crate::{base, Schema};
@@ -663,4 +663,196 @@ fn a_finished_prune_under_another_key_does_not_latch_the_signer() {
     a.settle_checkpoints().unwrap();
     assert_eq!(a.signer_state(), (false, None));
     assert_eq!(a.append(record(9)).unwrap().seq, 8);
+}
+
+/// A standby that was not given the key the leader rotated to finds the leader's checkpoints
+/// unsigned, so its signer owes a boundary where a row already stands and is refused with the
+/// cause named. Told every key the keys file lists (`trust_checkpoint_keys`), it signs on.
+/// This is the store half of a standby that could never take over after a rotation at a
+/// small `checkpoint_every`.
+#[test]
+fn a_standby_signs_on_after_it_trusts_a_rotated_key() {
+    let Some(schema) = setup("a_standby_signs_on_after_it_trusts_a_rotated_key") else {
+        return;
+    };
+    let (first, rotated) = (issuer(), issuer());
+    let leader = signed(&schema, &first, 1);
+    let standby = signed(&schema, &first, 1);
+    leader.append(record(0)).unwrap();
+    leader.settle_checkpoints().unwrap();
+    leader
+        .set_checkpoint_signer(rotated.detached_signer())
+        .unwrap();
+    for i in 1..4 {
+        leader.append(record(i)).unwrap();
+        leader.settle_checkpoints().unwrap();
+    }
+    // The append commits; the pass it waits for is refused.
+    let err = standby
+        .append(record(4))
+        .map(|_| ())
+        .and_then(|()| standby.settle_checkpoints())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("a checkpoint is stored at its seq under a key this handle does not trust"),
+        "{err:?}"
+    );
+    let both = keys_of(&[&first, &rotated]);
+    standby.trust_checkpoint_keys(&both).unwrap();
+    standby.append(record(5)).unwrap();
+    standby.settle_checkpoints().unwrap();
+    let report = standby.verify_chain_signed(&both).unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
+/// The keys reload's trust is the file's: a key the file no longer lists is no longer
+/// trusted, so a checkpoint it signs from then on counts as an unsigned row; listed again it
+/// is trusted again. A key that signed a checkpoint the log still holds stays trusted for the
+/// rows that were there, so the signer can go on past that checkpoint (as on SQLite, where
+/// such rows stay counted and only `verify` with the server's verifying set fails on them).
+/// The handle's own signer stays trusted throughout.
+#[test]
+fn a_key_the_file_no_longer_lists_is_no_longer_trusted() {
+    let Some(schema) = setup("a_key_the_file_no_longer_lists_is_no_longer_trusted") else {
+        return;
+    };
+    let (first, rotated) = (issuer(), issuer());
+    let newest = |log: &PostgresAudit| log.last_checkpoint().unwrap().map(|c| c.seq);
+    let standby = signed(&schema, &rotated, 100).with_trusted_keys(&keys(&first));
+    standby.trust_checkpoint_keys(&keys(&rotated)).unwrap();
+    // A checkpoint the removed key signs after the reload is not accepted.
+    let other = signed(&schema, &first, 1);
+    other.append(record(0)).unwrap();
+    other.settle_checkpoints().unwrap();
+    assert_eq!(newest(&other), Some(1));
+    assert_eq!(newest(&standby), None, "a removed key is still trusted");
+    standby
+        .trust_checkpoint_keys(&keys_of(&[&first, &rotated]))
+        .unwrap();
+    assert_eq!(newest(&standby), Some(1));
+    // Now it signed a checkpoint the log holds: it stays trusted, listed or not.
+    standby.trust_checkpoint_keys(&keys(&rotated)).unwrap();
+    assert_eq!(newest(&standby), Some(1));
+    // Its own signer is trusted whatever the file lists.
+    standby.trust_checkpoint_keys(&keys(&first)).unwrap();
+    standby.append(record(1)).unwrap();
+    assert_eq!(standby.checkpoint_signed(now()).unwrap().seq, 2);
+    assert_eq!(newest(&standby), Some(2));
+}
+
+/// A key the file dropped stays trusted only for the rows that were in the log when it was
+/// dropped (round four of the PR 7b-1 review, probe P2). Whoever holds that key also holds
+/// the runtime credential, which may insert checkpoints: a checkpoint signed with it after
+/// the drop counts as unsigned, however many reloads follow, and no reload raises the
+/// ceiling. A handle opened from the same keys (a restart) does not trust the key at all.
+/// Listed again, the key is trusted for every seq.
+#[test]
+fn a_dropped_key_is_not_kept_alive_by_rows_its_holder_inserts() {
+    let Some(config) = base("a_dropped_key_is_not_kept_alive_by_rows_its_holder_inserts") else {
+        return;
+    };
+    if !roles_ready(
+        "a_dropped_key_is_not_kept_alive_by_rows_its_holder_inserts",
+        &config,
+    ) {
+        return;
+    }
+    let schema = Schema::new(config);
+    let (dropped, current) = (issuer(), issuer());
+    let newest = |log: &PostgresAudit| log.last_checkpoint().unwrap().map(|c| c.seq);
+    // The node signs with `current` and still lists `dropped` (a previous key); no boundary
+    // falls in this test (every 100), so only the rows inserted below name `dropped`.
+    let node = signed(&schema, &current, 100).with_trusted_keys(&keys(&dropped));
+    for i in 0..6 {
+        node.append(record(i)).unwrap();
+    }
+    let hash = |seq: u64| node.range(seq, 1).unwrap()[0].entry_hash.clone();
+    let insert = |seq: u64| {
+        let cp =
+            attenuo_audit::Checkpoint::sign(&dropped.detached_signer(), seq, &hash(seq), now())
+                .unwrap();
+        as_role(
+            &schema,
+            "attenuo_runtime",
+            &format!(
+                "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) VALUES ({}, '{}', \
+                 '{}', '{}', '{}')",
+                cp.seq, cp.head_hash, cp.at, cp.kid, cp.signature
+            ),
+        )
+        .unwrap();
+    };
+    // Before the drop: a checkpoint it signed is in the log.
+    insert(1);
+    assert_eq!(newest(&node), Some(1));
+    for seq in 2..5u64 {
+        node.trust_checkpoint_keys(&keys(&current)).unwrap();
+        assert_eq!(node.checkpoint_trust().ceiling(&dropped.key_id()), Some(1));
+        insert(seq);
+        assert_eq!(
+            newest(&node),
+            Some(1),
+            "a checkpoint signed after the drop counts"
+        );
+    }
+    // A restart from the same keys: the key is not trusted at all.
+    let restarted = signed(&schema, &current, 100);
+    assert_eq!(newest(&restarted), None);
+    // Listed again: every seq.
+    node.trust_checkpoint_keys(&keys_of(&[&dropped, &current]))
+        .unwrap();
+    assert_eq!(node.checkpoint_trust().ceiling(&dropped.key_id()), None);
+    assert_eq!(newest(&node), Some(4));
+    // Dropped again: the ceiling is what the log holds now, and rises no more after.
+    node.trust_checkpoint_keys(&keys(&current)).unwrap();
+    assert_eq!(node.checkpoint_trust().ceiling(&dropped.key_id()), Some(4));
+    insert(5);
+    node.trust_checkpoint_keys(&keys(&current)).unwrap();
+    assert_eq!(node.checkpoint_trust().ceiling(&dropped.key_id()), Some(4));
+    assert_eq!(newest(&node), Some(4));
+    // A plan that kept the key under its ceiling, applied after the key stopped being trusted
+    // at all (a put back in between): it does not bring the key back.
+    let plan = node.plan_checkpoint_trust(&keys(&current)).unwrap();
+    assert_eq!(plan.ceiling(&dropped.key_id()), Some(4));
+    node.apply_checkpoint_trust(restarted.checkpoint_trust());
+    node.apply_checkpoint_trust(plan);
+    assert_eq!(
+        node.checkpoint_trust().kids().collect::<Vec<_>>(),
+        [current.key_id()],
+        "a key no longer trusted came back with a plan made before"
+    );
+    assert_eq!(newest(&node), None);
+}
+
+/// A key the file dropped that signed nothing the log holds is no longer trusted at all, and
+/// a reload whose read of the log's keys fails changes nothing (it does not keep every key).
+#[test]
+fn a_reload_that_cannot_read_the_logs_keys_changes_nothing() {
+    let Some(schema) = setup("a_reload_that_cannot_read_the_logs_keys_changes_nothing") else {
+        return;
+    };
+    let (first, current) = (issuer(), issuer());
+    let node = signed(&schema, &current, 100).with_trusted_keys(&keys(&first));
+    node.append(record(0)).unwrap();
+    let before = node.checkpoint_trust();
+    assert!(before.kids().any(|k| k == first.key_id()));
+    sql(
+        &schema,
+        "ALTER TABLE checkpoints RENAME TO checkpoints_gone",
+    )
+    .unwrap();
+    assert!(node.trust_checkpoint_keys(&keys(&current)).is_err());
+    assert_eq!(
+        node.checkpoint_trust(),
+        before,
+        "a failed read changed the trust"
+    );
+    sql(
+        &schema,
+        "ALTER TABLE checkpoints_gone RENAME TO checkpoints",
+    )
+    .unwrap();
+    node.trust_checkpoint_keys(&keys(&current)).unwrap();
+    assert!(!node.checkpoint_trust().kids().any(|k| k == first.key_id()));
 }

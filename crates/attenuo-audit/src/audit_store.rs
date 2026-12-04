@@ -34,6 +34,37 @@ use crate::query::{EntryFilter, Order};
 use crate::sqlite::{slack_eligible, SqliteAudit};
 use crate::sqlite::{ExportCursor, ExportProgress, ExportSinkSpec};
 
+/// A swap of the checkpoint signer that waited already and is not done yet
+/// ([`AuditLog::prepare_checkpoint_signer`]): [`commit`](Self::commit) swaps without waiting,
+/// and dropping it swaps nothing.
+pub struct SignerSwap<'a> {
+    commit: Box<dyn FnOnce() -> Result<String, AuditError> + 'a>,
+}
+
+impl std::fmt::Debug for SignerSwap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignerSwap").finish_non_exhaustive()
+    }
+}
+
+impl<'a> SignerSwap<'a> {
+    /// A swap that `commit` makes.
+    pub fn new(commit: impl FnOnce() -> Result<String, AuditError> + 'a) -> Self {
+        Self {
+            commit: Box::new(commit),
+        }
+    }
+
+    /// Put the new signer in force; returns the `kid` of the one it replaces.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditLog::set_checkpoint_signer`].
+    pub fn commit(self) -> Result<String, AuditError> {
+        (self.commit)()
+    }
+}
+
 /// The audit log: [`AuditSink`] plus the queries, the signed checkpoints and the signed
 /// verify that the server's admin routes and timers use.
 ///
@@ -80,6 +111,106 @@ pub trait AuditLog: AuditSink {
     /// The `kid` of the key that signs checkpoints and anchors now; `None` without
     /// [`SqliteAudit::with_checkpointing`].
     fn checkpoint_signer_kid(&self) -> Option<String>;
+
+    /// [`prepare_checkpoint_signer`](Self::prepare_checkpoint_signer), then
+    /// [`SignerSwap::commit`] at once: [`set_checkpoint_signer`](Self::set_checkpoint_signer)
+    /// in two steps. The first waits (for a transaction that is storing a checkpoint or an
+    /// anchor) and the second does not, so a caller can wait before it takes a lock of its own
+    /// and swap under that lock. Until the swap is committed or dropped, no checkpoint or
+    /// anchor is stored. The default puts nothing on hold and swaps at the commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_checkpoint_signer`](Self::set_checkpoint_signer).
+    fn prepare_checkpoint_signer(
+        &self,
+        signer: attenuo_token::DetachedSigner,
+    ) -> Result<SignerSwap<'_>, AuditError> {
+        Ok(SignerSwap::new(move || self.set_checkpoint_signer(signer)))
+    }
+
+    /// What the handle would trust for the checkpoints and anchors it reads after the keys
+    /// file changed to `keys` (the server's verifying set after a keys reload: the current key
+    /// and the previous ones the file lists), read from the log now and put in force by
+    /// [`apply_checkpoint_trust`](Self::apply_checkpoint_trust), which reads nothing:
+    ///
+    /// - every key of `keys` is trusted, for every seq;
+    /// - a key trusted now that `keys` leaves out stays trusted only for the rows that exist
+    ///   now: when a checkpoint or an anchor it signed is in the log, its ceiling is the
+    ///   highest seq of those (an anchor counts at its prune record's seq), and a row it signs
+    ///   above that counts as unsigned. A ceiling it had already is never raised. When it signed
+    ///   nothing the log holds, it is no longer trusted;
+    /// - the handle's own checkpoint signer is added when the plan is put in force.
+    ///
+    /// So whoever holds a dropped key cannot keep it trusted by inserting new rows signed
+    /// with it, on this handle. The ceiling lives in this handle only: it is for a reload on
+    /// the node that leads and trusted the key until then. A handle opened later from the same
+    /// keys does not know the dropped key at all, and counts its old rows as unsigned too; a
+    /// node that takes over plans with
+    /// [`listed_checkpoint_trust`](Self::listed_checkpoint_trust), the same as a handle opened
+    /// then, since rows inserted after another node dropped the key would set its ceiling here.
+    ///
+    /// Where a checkpoint that does not verify counts as unsigned (Postgres,
+    /// `with_trusted_keys`), a node that never learned a key another node signed with takes
+    /// that node's checkpoints for unsigned rows, and its signer then refuses the seqs they
+    /// hold. The default plans nothing: the SQLite and memory logs keep every checkpoint row
+    /// as signed and check signatures only in `verify`.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or more rows naming a trusted key than the scan reads before it finds
+    /// one that verifies (fail closed: nothing is planned, and the caller changes nothing).
+    fn plan_checkpoint_trust(
+        &self,
+        keys: &crate::CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let _ = keys;
+        Ok(crate::CheckpointTrust::default())
+    }
+
+    /// What a handle opened now from `keys` would trust, reading nothing: every key of `keys`,
+    /// for every seq, and no other (the handle's own checkpoint signer is added when it is put
+    /// in force with [`apply_checkpoint_trust`](Self::apply_checkpoint_trust)). A key trusted
+    /// now that `keys` leaves out is not trusted at all, whatever rows it signed: no ceiling
+    /// is derived from the log. For a node that takes over: a ceiling may come only from the
+    /// node's own trust of the key while it led ([`plan_checkpoint_trust`]), never from rows
+    /// read when another node may have dropped the key long before. The default plans
+    /// nothing, as [`plan_checkpoint_trust`] does.
+    ///
+    /// [`plan_checkpoint_trust`]: Self::plan_checkpoint_trust
+    fn listed_checkpoint_trust(&self, keys: &crate::CheckpointKeys) -> crate::CheckpointTrust {
+        let _ = keys;
+        crate::CheckpointTrust::default()
+    }
+
+    /// Put `plan` in force, reading nothing. A plan from
+    /// [`plan_checkpoint_trust`](Self::plan_checkpoint_trust) is checked against what is
+    /// trusted at this time: a key it keeps under a ceiling that is no longer trusted stays
+    /// out, a ceiling is never raised, and the handle's own checkpoint signer is trusted for
+    /// every seq. A plan from [`checkpoint_trust`](Self::checkpoint_trust) is put in force as
+    /// it is (a put back). The default does nothing.
+    fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
+        let _ = plan;
+    }
+
+    /// What the handle trusts now, to put back later with
+    /// [`apply_checkpoint_trust`](Self::apply_checkpoint_trust) exactly as it is. The default
+    /// is empty.
+    fn checkpoint_trust(&self) -> crate::CheckpointTrust {
+        crate::CheckpointTrust::default()
+    }
+
+    /// [`plan_checkpoint_trust`](Self::plan_checkpoint_trust), then
+    /// [`apply_checkpoint_trust`](Self::apply_checkpoint_trust) of that plan.
+    ///
+    /// # Errors
+    ///
+    /// As [`plan_checkpoint_trust`](Self::plan_checkpoint_trust): then nothing changes.
+    fn trust_checkpoint_keys(&self, keys: &crate::CheckpointKeys) -> Result<(), AuditError> {
+        let plan = self.plan_checkpoint_trust(keys)?;
+        self.apply_checkpoint_trust(plan);
+        Ok(())
+    }
 
     /// The `kid`s that signed a checkpoint or an anchor this log still holds (a checkpoint
     /// pruned with its entries is not counted), in order. A key whose `kid` is listed must stay

@@ -363,20 +363,64 @@ pub async fn reload_keys(
     let (audit_signing_kid, audit_id) = state
         .blocking(move |state| {
             let _reloading = reloading;
-            if !changed && !reconnected && other_paths {
-                // The same keys from other files: only what an agents reload compares changes.
-                state.keys.swap(new);
-            } else if changed || reconnected {
-                // The verifying set first, then the audit signer: a checkpoint signed with the
-                // new key is never checked against a set without it. A request in flight
-                // finishes with the snapshot it took.
-                let signer = new.issuer.detached_signer();
-                state.keys.swap(new);
-                if let Err(e) = state.audit.set_checkpoint_signer(signer) {
+            // What the swaps wait for or read is done first, with no lock of the leadership
+            // held: the signer swap waits for a checkpoint or prune transaction that holds
+            // the key (and holds the next ones off until it is committed or dropped), and the
+            // trust plan reads which keys signed the log's rows. A plan that cannot be read
+            // fails the reload, and nothing is swapped.
+            let signer = (changed || reconnected)
+                .then(|| {
+                    state
+                        .audit
+                        .prepare_checkpoint_signer(new.issuer.detached_signer())
+                })
+                .transpose()
+                .unwrap_or_else(|e| {
                     // Not expected: the server always signs checkpoints.
                     tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
+                    None
+                });
+            // A takeover trusts what the file lists and nothing more, as a node that starts
+            // does: a key the file dropped is not trusted at all. Only the node that led when
+            // the key was dropped, and trusted it then, keeps it under a ceiling (from its own
+            // trust, checked against the rows it reads now). A ceiling read from the log at a
+            // takeover would count rows the key's holder inserted after another node dropped
+            // it.
+            let trust = if matches!(
+                crate::cluster::Scope::current(),
+                Some(crate::cluster::Scope::Takeover { .. })
+            ) {
+                state.audit.listed_checkpoint_trust(&new.checkpoint_keys)
+            } else {
+                state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
+            };
+            // Only while the request's term is the one served (a takeover's reload: while it
+            // runs), checked under the reload lock, right before the swaps.
+            state.leadership.change_memory(|c| {
+                if !changed && !reconnected && other_paths {
+                    // The same keys from other files: only what an agents reload compares
+                    // changes.
+                    state.keys.swap(new, c);
+                } else if changed || reconnected {
+                    // The verifying set first, then the audit signer: a checkpoint signed with
+                    // the new key is never checked against a set without it. A request in
+                    // flight finishes with the snapshot it took.
+                    state.keys.swap(new, c);
+                    if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
+                        tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
+                    }
                 }
-            }
+                // The audit log trusts the keys the file lists, the previous ones too, and no
+                // other (its own signer stays trusted); a key the file dropped stays trusted
+                // only for the rows it signed before (its ceiling): checkpoints another node
+                // signed with the listed keys (a leader that rotated its key while this node
+                // stood by) verify here from now on, and new ones of a key the file dropped
+                // do not.
+                state.audit.apply_checkpoint_trust(trust);
+            })?;
+            // In a takeover, the stores' checkpoint signer may run from here: it signs with
+            // the key the file names.
+            state.leadership.keys_in_force();
             let (new_signing, old_signing, added, removed) = logged;
             tracing::info!(
                 signing_kid = %new_signing,
@@ -389,9 +433,9 @@ pub async fn reload_keys(
             );
             let kid = state.audit.checkpoint_signer_kid();
             let id = audit_taken_action(state, &who, TOOL, Vec::new(), args, now, slack);
-            (kid, id)
+            Ok::<_, ApiError>((kid, id))
         })
-        .await;
+        .await?;
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,

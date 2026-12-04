@@ -2975,6 +2975,10 @@ async fn checkpoint_endpoint_returns_a_signed_checkpoint_verifiable_with_the_jwk
 async fn checkpoints_are_written_automatically_every_n_entries() {
     let h = Harness::start_tweaked(true, |cfg| cfg.audit.checkpoint_every = 3).await;
     let alice = h.mint_root("alice", "planner", &["github:*"]).await; // entries 1, 2
+
+    // The signer signs one boundary a pass (the newest it sees): settled after each step,
+    // no boundary is passed unseen.
+    h.state.audit.settle_checkpoints().unwrap();
     for i in 0..4 {
         h.call(
             &alice.token,
@@ -2982,6 +2986,7 @@ async fn checkpoints_are_written_automatically_every_n_entries() {
             json!({"repo": format!("alice/public-{i}")}),
         )
         .await;
+        h.state.audit.settle_checkpoints().unwrap();
     }
     // 10 entries so far (a decision and a tool_result per call): checkpoints at 3, 6 and 9,
     // tail of 1.

@@ -463,6 +463,11 @@ impl PostgresAudit {
         deadline: Instant,
         head_request: Option<OffsetDateTime>,
     ) -> Result<(), AuditError> {
+        if let Some(held) = self.inner.store.leader_fence().scope_refusal() {
+            return Err(AuditError::LeaderFenced {
+                epoch: held.and_then(|e| u64::try_from(e).ok()),
+            });
+        }
         self.ensure_threads();
         self.inner
             .signer
@@ -757,6 +762,13 @@ impl PostgresAudit {
             .store(step, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests: how many passes the checkpoint signer of this handle has finished, idle ones
+    /// on a node that does not lead included.
+    #[doc(hidden)]
+    pub fn signer_passes(&self) -> u64 {
+        self.inner.signer.passes()
+    }
+
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
     #[doc(hidden)]
     pub fn gate_waits(&self) -> u64 {
@@ -1031,14 +1043,16 @@ impl ChainTx for PgChainTx<'_, '_> {
         }
         // Another row holds the seq. One whose signature this handle cannot verify is not
         // taken as signed, and cannot be replaced (no update, no delete): refused, so the
-        // signer fails and the log stops at its bound until someone looks (fail closed).
+        // signer fails and the log stops at its bound until someone looks (fail closed). Most
+        // often it is signed by a key this handle was not given: another node rotated its
+        // key, and this one must trust the new key ([`AuditLog::trust_checkpoint_keys`]).
         if matches!(
             super::trust::checkpoint_at(self.tx, self.trust, cp.seq)?,
             super::trust::Stored::Unsigned
         ) {
             return Err(AuditError::Corrupt {
                 seq: cp.seq,
-                detail: chain_engine::fault::STORED_CONFLICT.into(),
+                detail: chain_engine::fault::STORED_UNTRUSTED.into(),
             });
         }
         Ok(false)
@@ -1175,6 +1189,14 @@ impl Inner {
                 return Err(CommitFailure::NotCommitted(e, back(appended)));
             }
             if let Err(e) = super::pending::delete_drained(ctx.tx, &drained.ids) {
+                return Err(CommitFailure::NotCommitted(e, back(appended)));
+            }
+            // Work whose admission was withdrawn while it waited (another term, another
+            // takeover attempt) commits nothing (as `PostgresLeaseStore::write_with`).
+            if !store.leader_fence().admitted_here() {
+                let e = AuditError::LeaderFenced {
+                    epoch: store.leader_fence().held_epoch(),
+                };
                 return Err(CommitFailure::NotCommitted(e, back(appended)));
             }
             #[cfg(any(test, feature = "testing"))]
@@ -1480,6 +1502,82 @@ impl AuditLog for PostgresAudit {
         self.inner.checkpointing.as_ref().map(|c| c.signer().kid())
     }
 
+    fn prepare_checkpoint_signer(
+        &self,
+        signer: attenuo_token::DetachedSigner,
+    ) -> Result<crate::SignerSwap<'_>, AuditError> {
+        let c = self
+            .inner
+            .checkpointing
+            .as_ref()
+            .ok_or(AuditError::NoCheckpointSigner)?;
+        // Waits for a transaction storing a checkpoint or an anchor, and holds the next ones
+        // off until the swap is committed or dropped.
+        let mut current = c
+            .signer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let trust = &self.inner.trust;
+        Ok(crate::SignerSwap::new(move || {
+            trust.add(signer.kid(), signer.public_key());
+            Ok(std::mem::replace(&mut *current, signer).kid())
+        }))
+    }
+
+    fn plan_checkpoint_trust(
+        &self,
+        keys: &CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let trust = &self.inner.trust;
+        let now = trust.state();
+        // The keys that signed a row the log holds, with the highest seq each signed: a key
+        // the file no longer lists keeps that seq as its ceiling. When they cannot be read,
+        // nothing is planned (the reload fails).
+        let retained = self.inner.store.snapshot(|tx| {
+            let floor = self.inner.floor(tx)?;
+            Ok(super::trust::named_kids(tx, trust, floor)?.0)
+        })?;
+        let mut plan = crate::CheckpointTrust::default();
+        for (kid, key) in keys.entries() {
+            plan.keys.insert(kid.to_owned(), key.to_vec());
+        }
+        for (kid, key) in now.keys {
+            if plan.keys.contains_key(&kid) {
+                continue;
+            }
+            let Some(&seq) = retained.get(&kid) else {
+                continue;
+            };
+            let ceiling = now.ceilings.get(&kid).map_or(seq, |&c| c.min(seq));
+            plan.ceilings.insert(kid.clone(), ceiling);
+            plan.keys.insert(kid, key);
+        }
+        Ok(plan)
+    }
+
+    fn listed_checkpoint_trust(&self, keys: &CheckpointKeys) -> crate::CheckpointTrust {
+        let mut plan = crate::CheckpointTrust::default();
+        for (kid, key) in keys.entries() {
+            plan.keys.insert(kid.to_owned(), key.to_vec());
+        }
+        plan
+    }
+
+    fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {
+        // The handle's own signer stays trusted: it signs from here on.
+        let own = self
+            .inner
+            .checkpointing
+            .as_ref()
+            .map(|c| c.signer())
+            .map(|s| (s.kid(), s.public_key()));
+        self.inner.trust.apply(plan, own);
+    }
+
+    fn checkpoint_trust(&self) -> crate::CheckpointTrust {
+        self.inner.trust.state()
+    }
+
     /// The `kid`s of the rows that verify under a key the handle trusts (`trust::named_kids`):
     /// a row the runtime role inserted names any `kid` it likes, and must not stop a start.
     /// The names on the other rows are [`unverified_kids`](PostgresAudit::unverified_kids).
@@ -1487,7 +1585,10 @@ impl AuditLog for PostgresAudit {
         let trust = &self.inner.trust;
         self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
-            Ok(super::trust::named_kids(tx, trust, floor)?.0)
+            Ok(super::trust::named_kids(tx, trust, floor)?
+                .0
+                .into_keys()
+                .collect())
         })
     }
 

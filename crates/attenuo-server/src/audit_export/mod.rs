@@ -498,7 +498,13 @@ impl SinkHandle {
                     .build()
                 {
                     Ok(rt) => {
-                        let run = std::panic::AssertUnwindSafe(|| rt.block_on(worker.run()));
+                        // The server's own thread: it reads the log and moves its cursor
+                        // while the node serves a term whose takeover is done.
+                        let run = std::panic::AssertUnwindSafe(|| {
+                            crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
+                                rt.block_on(worker.run())
+                            })
+                        });
                         if std::panic::catch_unwind(run).is_err() {
                             tracing::error!(
                                 sink = %watch.snapshot().name,

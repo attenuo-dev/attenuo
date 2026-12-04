@@ -170,24 +170,30 @@ fn reload_flips_it() {
     let s = setup(PLAIN, false, TrackUsage::Auto);
     s.pay();
     assert_eq!(s.usage_rows(), 0);
-    s.pipeline.policy().swap(Arc::new(
-        s.pipeline
-            .policy_snapshot()
-            .with_policies_reloaded(READS_USAGE)
-            .unwrap(),
-    ));
+    s.pipeline.policy().swap(
+        Arc::new(
+            s.pipeline
+                .policy_snapshot()
+                .with_policies_reloaded(READS_USAGE)
+                .unwrap(),
+        ),
+        &crate::cluster::Changing::for_tests(),
+    );
     assert!(s.tracks());
     // Usage counts from the reload on: the call before it was not kept.
     assert_eq!(s.pay().usage, Some(UsageContext::default()));
     assert_eq!(s.pay().usage.map(|u| u.calls), Some(1));
     let rows = s.usage_rows();
     assert!(rows > 0);
-    s.pipeline.policy().swap(Arc::new(
-        s.pipeline
-            .policy_snapshot()
-            .with_policies_reloaded(PLAIN)
-            .unwrap(),
-    ));
+    s.pipeline.policy().swap(
+        Arc::new(
+            s.pipeline
+                .policy_snapshot()
+                .with_policies_reloaded(PLAIN)
+                .unwrap(),
+        ),
+        &crate::cluster::Changing::for_tests(),
+    );
     assert!(!s.tracks());
     assert_eq!(s.pay().usage, None);
     assert!(!s.last_record_has_usage());
@@ -217,9 +223,10 @@ fn one_generation(d: &PipelineDecision) -> bool {
 }
 
 fn reload(p: &Pipeline, text: &str) {
-    p.policy().swap(Arc::new(
-        p.policy_snapshot().with_policies_reloaded(text).unwrap(),
-    ));
+    p.policy().swap(
+        Arc::new(p.policy_snapshot().with_policies_reloaded(text).unwrap()),
+        &crate::cluster::Changing::for_tests(),
+    );
 }
 
 /// A-8: a reload that lands between the stages of a decision does not reach it; the decision
@@ -235,7 +242,7 @@ fn a_reload_mid_decision_does_not_mix_policy_sets() {
     );
     let shared = Arc::clone(s.pipeline.policy());
     *s.pipeline.mid_decision_hook.lock().unwrap() = Some(Box::new(move || {
-        shared.swap(Arc::clone(&target));
+        shared.swap(Arc::clone(&target), &crate::cluster::Changing::for_tests());
     }));
     let d = s.pay();
     assert!(d.is_allow(), "{d:?}");

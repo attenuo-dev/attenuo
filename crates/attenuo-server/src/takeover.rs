@@ -1,0 +1,250 @@
+//! The takeover reload (ADR-0037 section 2, its first takeover step; plan PR 7b-1): a node
+//! that enters a new term re-reads every file set an `/admin/*/reload` route covers before it
+//! serves a request of that term, so it enforces what the files say now, not what it loaded
+//! at start. A reload the old leader made is in the files; a standby cannot make one (the
+//! reload routes are leader-only), so it makes them all when it takes over.
+//!
+//! Each reload runs as its route would, with its audit record, as the operator
+//! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
+//! `[[agents]]` and `[[peps]]` (with their CRLs), and the `[server.tls]` certificate. The
+//! keys come first so that the checkpoints of the takeover's own records, and of everything
+//! after, are signed with the key the file names, and so that the node trusts the keys the
+//! file lists (current and previous), and no others (a key the file dropped vouches only for
+//! the rows it signed before the drop), before it checks a checkpoint another node signed; the stores' checkpoint signer
+//! does not run at the new epoch before that
+//! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
+//! (`reload_unavailable`) is skipped.
+//!
+//! **What the takeover trusts.** It enforces the files on this node's own disk. Nothing
+//! checks yet that they are the files the old leader enforced: a node whose disk is behind
+//! (a policy file not yet copied to it) enforces the older file once it leads. Keeping the
+//! nodes' files the same is the operator's job until the cluster compares their digests
+//! (`cluster_nodes`, plan PR 7b-2, which PR 11 waits for). So the checks of a reload that
+//! guard against a file that lowers trust by mistake (a dropped signing key, a dropped audit
+//! key, an empty agent list) are waived here, as less trust is the safe side; the check that
+//! the file is this server's at all (`config_file_mismatch`) is not waived.
+//!
+//! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
+//! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
+//! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
+//! too, exactly), so the node holds what it held before; it does not serve, steps down, and tries
+//! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
+//! blocking pool (setting the audit signer waits for a checkpoint transaction). The records
+//! of the sets reloaded before the refusal stay in the log, followed by the refusal. A
+//! reload cut off while its last step runs on the blocking pool cannot swap that set after
+//! the put back: each swap is checked by `Leadership::change_memory`,
+//! which refuses the takeover's own work once the takeover ended.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+
+use crate::error::ApiError;
+use crate::operators::{AdminIdentity, AdminRole};
+use crate::routes::extract::Body;
+use crate::state::AppState;
+
+/// The operator name the takeover reload's audit records carry
+/// (`urn:attenuo:admin:cluster.takeover`).
+pub const TAKEOVER_OPERATOR: &str = "cluster.takeover";
+
+/// Make `state`'s leadership run [`reload_files`] at each new term, and put back what a
+/// failed one changed. Nothing on a single node.
+pub(crate) fn install(state: &Arc<AppState>) {
+    if state.leadership.is_single() {
+        return;
+    }
+    // What was in force before the reload that runs now: taken when it starts, put back when
+    // it failed (a refusal, a panic, or the time limit: the leadership calls the undo after
+    // it withdrew the stores' admission), dropped when it succeeded.
+    let before: Arc<std::sync::Mutex<Option<InForce>>> = Arc::default();
+    let weak = Arc::downgrade(state);
+    let kept = Arc::clone(&before);
+    state.leadership.install_takeover(Box::new(move |_pair| {
+        let weak = weak.clone();
+        let kept = Arc::clone(&kept);
+        Box::pin(async move {
+            let Some(state) = weak.upgrade() else {
+                return Err("the server is stopping".to_owned());
+            };
+            *kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
+            reload_files(&state).await
+        })
+    }));
+    let weak = Arc::downgrade(state);
+    state
+        .leadership
+        .install_takeover_undo(Box::new(move |succeeded| {
+            let taken = before
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let (false, Some(before), Some(state)) = (succeeded, taken, weak.upgrade()) {
+                before.restore(&state);
+            }
+        }));
+}
+
+fn who() -> AdminIdentity {
+    AdminIdentity {
+        name: TAKEOVER_OPERATOR.to_owned(),
+        role: AdminRole::Admin,
+        expires_at: None,
+    }
+}
+
+/// `Ok` for a reload that was made or had nothing to reload; the set and its refusal otherwise.
+fn outcome<T>(set: &str, r: Result<T, ApiError>) -> Result<(), String> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) if e.stable_code() == "reload_unavailable" => Ok(()),
+        Err(e) => Err(format!("{set}: {} ({})", e.stable_code(), e.detail)),
+    }
+}
+
+/// What the reloads of a takeover may change in memory, as it was before them.
+struct InForce {
+    policy: Arc<attenuo_policy::PolicyEngine>,
+    loaded: Arc<crate::state::LoadedPolicies>,
+    operators: Arc<crate::operators::AdminCredentials>,
+    clients: Arc<crate::clientauth::ClientSets>,
+    keys: Arc<crate::issuer_keys::IssuerKeys>,
+    /// What the audit log trusted for checkpoints and anchors, ceilings included.
+    trust: attenuo_audit::CheckpointTrust,
+}
+
+impl InForce {
+    fn take(state: &AppState) -> Self {
+        Self {
+            policy: state.pipeline.policy().snapshot(),
+            loaded: state.loaded_policies.snapshot(),
+            operators: state.admin_credentials.snapshot(),
+            clients: state.clients.snapshot(),
+            keys: state.keys.snapshot(),
+            trust: state.audit.checkpoint_trust(),
+        }
+    }
+
+    /// Put every set back as it was (the TLS certificate is reloaded last, so a refused
+    /// takeover never changed it), the trusted checkpoint keys exactly as they were: a key
+    /// the failed reload's file added is not trusted after, even if it signed a row
+    /// meanwhile.
+    fn restore(self, state: &AppState) {
+        let kid = self.keys.issuer.key_id();
+        // Blocking (it waits for a checkpoint transaction that holds the key): made before
+        // the leadership's lock, and committed under it. The undo runs on the blocking pool.
+        let signer = if state.audit.checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
+            None
+        } else {
+            match state
+                .audit
+                .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
+            {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+                    None
+                }
+            }
+        };
+        let put_back = state.leadership.put_back_memory(|c| {
+            state.pipeline.policy().swap(self.policy, c);
+            state.loaded_policies.replace(c, self.loaded);
+            state.admin_credentials.swap(self.operators, c);
+            state.clients.swap(self.clients, c);
+            state.keys.put_back(self.keys, c);
+            if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
+                tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+            }
+            // The checkpoint keys trusted before, as they were, and no key the failed
+            // reload's file added.
+            state.audit.apply_checkpoint_trust(self.trust);
+        });
+        if put_back.is_some() {
+            tracing::warn!(
+                "takeover reload refused: every file set in memory is as it was before it"
+            );
+        }
+    }
+}
+
+/// Re-read every reloadable file set, the keys first (see the module docs): the first
+/// refusal stops the reload and is answered.
+///
+/// # Errors
+///
+/// The set whose reload was refused, and why.
+pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
+    use crate::routes::{admin, keys, tls_reload};
+    let body = |json: &'static [u8]| Body(Bytes::from_static(json));
+    outcome(
+        "keys",
+        keys::reload_keys(
+            State(state.clone()),
+            Extension(who()),
+            body(br#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#),
+        )
+        .await,
+    )?;
+    // Also when there was no key file to reload: the keys in force are the file's.
+    state.leadership.keys_in_force();
+    outcome(
+        "policies",
+        admin::reload_policies(State(state.clone()), Extension(who())).await,
+    )?;
+    outcome(
+        "operators",
+        admin::reload_operators(State(state.clone()), Extension(who())).await,
+    )?;
+    outcome(
+        "agents",
+        admin::reload_agents(
+            State(state.clone()),
+            Extension(who()),
+            body(br#"{"allow_empty": true}"#),
+        )
+        .await,
+    )?;
+    outcome(
+        "tls",
+        tls_reload::reload_tls(State(state.clone()), Extension(who())).await,
+    )?;
+    tracing::info!("takeover reload: every file set is the one on disk");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// No reload of the takeover waives `config_file_mismatch`: a file that is another
+    /// server's fails the takeover, whichever step reads it first (the keys step does today,
+    /// and the agents step checks the same sections). The cluster test
+    /// `a_config_file_of_another_server_fails_the_takeover` shows the refusal; this pins that
+    /// no later step waives it either.
+    #[test]
+    fn no_takeover_reload_waives_the_mismatch_check() {
+        let src = include_str!("takeover.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        assert!(
+            !code.contains("allow_mismatch"),
+            "a takeover reload waives the check"
+        );
+        // Every body the takeover sends is one of these.
+        let bodies: Vec<&str> = code
+            .match_indices("body(br#\"")
+            .map(|(at, _)| {
+                let rest = &code[at + 9..];
+                &rest[..rest.find("\"#)").expect("a body ends")]
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                r#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#,
+                r#"{"allow_empty": true}"#,
+            ]
+        );
+    }
+}

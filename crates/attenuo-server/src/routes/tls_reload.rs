@@ -130,6 +130,9 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
     for (k, v) in summary.as_object().into_iter().flatten() {
         args[k] = v.clone();
     }
+    // No record for work whose term is not the one served (see `Leadership::may_change`);
+    // checked again at the swap.
+    state.leadership.may_change()?;
     // Audit first: no record, no swap.
     let audit_id = audit_admin(
         state,
@@ -150,7 +153,8 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
         not_audited(TOOL, &e)
     })?;
     let not_after_unix = new.not_after_unix();
-    tls.swap(new);
+    // Only while the request's term is the one served (see `change_memory`).
+    state.leadership.change_memory(|c| tls.swap(new, c))?;
     state.metrics.tls_certificate_not_after(not_after_unix);
     state.metrics.tls_reload(true);
     tracing::info!(

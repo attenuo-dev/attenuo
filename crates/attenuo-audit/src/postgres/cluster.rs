@@ -128,6 +128,106 @@ struct FenceState {
     /// Tests: act on `epoch` with no time limit.
     #[cfg(any(test, feature = "testing"))]
     pinned: bool,
+    /// Whether the stores act only inside a [`FenceScope`] the admission allows
+    /// ([`Fence::require_admission`]).
+    admission_required: bool,
+    /// What the server let act at the epoch held, as the node takes over: cleared with the
+    /// epoch, and by an epoch that changes.
+    admission: Option<Admission>,
+    /// Tests: the admission the last deposition cleared, which [`Fence::pin_for_tests`]
+    /// gives back at the same epoch (a node whose clock stopped has not noticed it).
+    #[cfg(any(test, feature = "testing"))]
+    stash: Option<Admission>,
+}
+
+/// What a node lets act at one epoch, as its takeover goes (see [`Fence::require_admission`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Admission {
+    epoch: i64,
+    /// The server's term of that epoch: one count per time the node entered it.
+    term: u64,
+    /// The takeover attempt in that term: a failed attempt's work is refused in the next.
+    attempt: u64,
+    phase: Phase,
+}
+
+/// How far a takeover went, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    /// The takeover's own work runs ([`FenceScope::Takeover`]).
+    Takeover,
+    /// The keys are reloaded: the store's own threads (the checkpoint signer and the drain)
+    /// may run too ([`FenceScope::Background`]).
+    Background,
+    /// The takeover is done: requests and jobs of the term act ([`FenceScope::Term`]).
+    Serving,
+}
+
+/// Who acts on a store, set for the current thread by [`FenceScope::run`]: what a [`Fence`]
+/// that [requires admission](Fence::require_admission) checks before every write and fenced
+/// read. A store call with no scope is refused on such a fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FenceScope {
+    /// A request or a job admitted while the node served at `epoch` in `term`: it acts only
+    /// while that is still the pair admitted, so work admitted before a takeover never acts
+    /// after it.
+    Term {
+        /// The server's term.
+        term: u64,
+        /// The epoch of that term.
+        epoch: u64,
+    },
+    /// The takeover of `epoch` in `term`, before the node serves: its reload of the files
+    /// and their records. Each attempt has its own number, so the work of an attempt that
+    /// failed (a step cut off at its time limit) acts in no later one.
+    Takeover {
+        /// The server's term.
+        term: u64,
+        /// The epoch taken over.
+        epoch: u64,
+        /// The attempt.
+        attempt: u64,
+    },
+    /// The store's own threads (the checkpoint signer, the drain): they act once the
+    /// takeover of the epoch held has reloaded its keys.
+    Background,
+    /// The server's own threads (notice delivery, approval expiry, audit export): they act
+    /// only while the node serves a term whose takeover is done, whichever term that is.
+    /// Each statement is checked, so none acts before a new term's reload has finished.
+    Serving,
+}
+
+thread_local! {
+    static SCOPE: std::cell::Cell<Option<FenceScope>> = const { std::cell::Cell::new(None) };
+}
+
+impl FenceScope {
+    /// Run `f` on this thread under this scope (the scope before comes back after, also
+    /// when `f` panics).
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        Self::enter(Some(self), f)
+    }
+
+    /// Run `f` on this thread under no scope (the scope before comes back after).
+    pub fn without<R>(f: impl FnOnce() -> R) -> R {
+        Self::enter(None, f)
+    }
+
+    fn enter<R>(scope: Option<Self>, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<FenceScope>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPE.with(|s| s.set(self.0));
+            }
+        }
+        let _restore = Restore(SCOPE.with(|s| s.replace(scope)));
+        f()
+    }
+
+    /// The scope of this thread, if any.
+    pub fn current() -> Option<Self> {
+        SCOPE.with(std::cell::Cell::get)
+    }
 }
 
 /// What the stores of one node share with its [`LeaderLease`]: the epoch the node leads with,
@@ -166,6 +266,11 @@ impl Fence {
         self.acting().ok().and_then(|e| u64::try_from(e).ok())
     }
 
+    /// The epoch the fence holds, acting or not (past its self-fence): what a refusal names.
+    pub fn held_epoch(&self) -> Option<u64> {
+        self.state().epoch.and_then(|e| u64::try_from(e).ok())
+    }
+
     /// Whether the node may act now ([`epoch`](Self::epoch) is `Some`).
     pub fn is_leading(&self) -> bool {
         self.acting().is_ok()
@@ -185,7 +290,10 @@ impl Fence {
 
     /// The epoch to act on now, or, refused, the epoch held (`None` when none is).
     pub(crate) fn acting(&self) -> Result<i64, Option<i64>> {
-        let s = self.state();
+        Self::acting_in(&self.state())
+    }
+
+    fn acting_in(s: &FenceState) -> Result<i64, Option<i64>> {
         let Some(epoch) = s.epoch else {
             return Err(None);
         };
@@ -199,9 +307,156 @@ impl Fence {
         }
     }
 
+    /// The epoch a store statement acts on, on this thread: [`acting`](Self::acting), and,
+    /// when the fence [requires admission](Self::require_admission), only inside a
+    /// [`FenceScope`] the admission allows. Every write and fenced read of the stores asks
+    /// this before it reaches the database.
+    pub(crate) fn acting_here(&self) -> Result<i64, Option<i64>> {
+        let s = self.state();
+        let epoch = Self::acting_in(&s)?;
+        if !s.admission_required {
+            return Ok(epoch);
+        }
+        if Self::scope_allowed(&s, epoch, FenceScope::current()) {
+            Ok(epoch)
+        } else {
+            Err(Some(epoch))
+        }
+    }
+
+    /// Whether the admission of the epoch held still allows this thread's [`FenceScope`]
+    /// (always, when the fence does not require admission): asked again just before a write
+    /// commits, so that work whose term, or takeover attempt, was withdrawn while its
+    /// transaction ran (a step cut off at its time limit that waited for a lock) commits
+    /// nothing. The self-fence's clock is not looked at here (the epoch row's lock is).
+    pub(crate) fn admitted_here(&self) -> bool {
+        let s = self.state();
+        if !s.admission_required {
+            return true;
+        }
+        s.epoch
+            .is_some_and(|epoch| Self::scope_allowed(&s, epoch, FenceScope::current()))
+    }
+
+    /// When the fence [requires admission](Self::require_admission) and the calling thread's
+    /// [`FenceScope`] is not one it allows, the epoch held (as [`acting_here`](Self::acting_here)
+    /// refuses); else `None`. For a call that hands its work to the store's own threads (a
+    /// wait for the signer's pass), so that a caller outside its admitted term is refused
+    /// there too.
+    pub(crate) fn scope_refusal(&self) -> Option<Option<i64>> {
+        if !self.state().admission_required {
+            return None;
+        }
+        self.acting_here().err()
+    }
+
+    fn scope_allowed(s: &FenceState, epoch: i64, scope: Option<FenceScope>) -> bool {
+        let Some(a) = s.admission.filter(|a| a.epoch == epoch) else {
+            return false;
+        };
+        let same = |term: u64, e: u64| a.term == term && i64::try_from(e).ok() == Some(epoch);
+        match scope {
+            None => false,
+            Some(FenceScope::Term { term, epoch: e }) => same(term, e) && a.phase == Phase::Serving,
+            Some(FenceScope::Takeover {
+                term,
+                epoch: e,
+                attempt,
+            }) => same(term, e) && a.attempt == attempt && a.phase < Phase::Serving,
+            Some(FenceScope::Background) => a.phase >= Phase::Background,
+            Some(FenceScope::Serving) => a.phase == Phase::Serving,
+        }
+    }
+
+    /// From now on, a store statement acts only inside a [`FenceScope`] that the admission of
+    /// the epoch held allows ([`begin_takeover`](Self::begin_takeover),
+    /// [`open_background`](Self::open_background), [`admit`](Self::admit)); with no scope it
+    /// is refused as a statement of a node that does not lead is. The server sets this, so
+    /// that nothing acts at an epoch before its takeover is done, and nothing admitted in one
+    /// term acts in another (ADR-0037 section 2). Without it (the default) the fence answers
+    /// as before.
+    pub fn require_admission(&self) {
+        self.state().admission_required = true;
+    }
+
+    /// Whether the store's own threads may act now ([`FenceScope::Background`]): the
+    /// node leads, and the takeover of its epoch reloaded its keys (always, when the fence
+    /// does not require admission).
+    pub fn background_allowed(&self) -> bool {
+        let s = self.state();
+        match Self::acting_in(&s) {
+            Ok(epoch) => {
+                !s.admission_required
+                    || Self::scope_allowed(&s, epoch, Some(FenceScope::Background))
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Attempt `attempt` of the takeover of `epoch` in `term` begins: [`FenceScope::Takeover`]
+    /// of that attempt may act, and that of any other attempt no more. False, and nothing
+    /// changes, when the fence does not hold `epoch`.
+    pub fn begin_takeover(&self, epoch: u64, term: u64, attempt: u64) -> bool {
+        self.move_to(epoch, term, attempt, Phase::Takeover)
+    }
+
+    /// That attempt has reloaded its keys: the store's own threads may act too. False when
+    /// the fence does not hold `epoch`, or that attempt is not under way.
+    pub fn open_background(&self, epoch: u64, term: u64, attempt: u64) -> bool {
+        self.move_to(epoch, term, attempt, Phase::Background)
+    }
+
+    /// That attempt is done: [`FenceScope::Term`] of (`epoch`, `term`) acts, and the
+    /// takeover's own scope no more. False when the fence does not hold `epoch`, or that
+    /// attempt is not under way.
+    pub fn admit(&self, epoch: u64, term: u64, attempt: u64) -> bool {
+        self.move_to(epoch, term, attempt, Phase::Serving)
+    }
+
+    /// Nothing is admitted any more (a failed takeover, a step down).
+    pub fn withdraw(&self) {
+        self.state().admission = None;
+    }
+
+    /// The (epoch, term) admitted to serve, if any, while the fence holds that epoch.
+    pub fn admitted(&self) -> Option<(u64, u64)> {
+        let s = self.state();
+        let a = s.admission.filter(|a| a.phase == Phase::Serving)?;
+        (s.epoch == Some(a.epoch)).then(|| (u64::try_from(a.epoch).unwrap_or(0), a.term))
+    }
+
+    fn move_to(&self, epoch: u64, term: u64, attempt: u64, phase: Phase) -> bool {
+        let mut s = self.state();
+        let Ok(epoch) = i64::try_from(epoch) else {
+            return false;
+        };
+        if s.epoch != Some(epoch) {
+            return false;
+        }
+        let ok = match (s.admission, phase) {
+            (_, Phase::Takeover) => true,
+            (Some(a), _) => {
+                a.epoch == epoch && a.term == term && a.attempt == attempt && a.phase < phase
+            }
+            (None, _) => false,
+        };
+        if ok {
+            s.admission = Some(Admission {
+                epoch,
+                term,
+                attempt,
+                phase,
+            });
+        }
+        ok
+    }
+
     /// Lead with `epoch` until `until`.
     fn set(&self, epoch: i64, until: Instant) {
         let mut s = self.state();
+        if s.epoch != Some(epoch) {
+            s.admission = None;
+        }
         s.epoch = Some(epoch);
         s.until = Some(until);
     }
@@ -211,6 +466,7 @@ impl Fence {
         let mut s = self.state();
         s.epoch = None;
         s.until = None;
+        s.admission = None;
         #[cfg(any(test, feature = "testing"))]
         {
             s.pinned = false;
@@ -225,6 +481,11 @@ impl Fence {
         if s.epoch == Some(epoch) {
             s.epoch = None;
             s.until = None;
+            #[cfg(any(test, feature = "testing"))]
+            {
+                s.stash = s.admission;
+            }
+            s.admission = None;
             #[cfg(any(test, feature = "testing"))]
             {
                 s.pinned = false;
@@ -245,7 +506,11 @@ impl Fence {
     #[doc(hidden)]
     pub fn pin_for_tests(&self, epoch: u64) {
         let mut s = self.state();
-        s.epoch = i64::try_from(epoch).ok();
+        let e = i64::try_from(epoch).ok();
+        if s.epoch != e {
+            s.admission = s.stash.filter(|a| Some(a.epoch) == e);
+        }
+        s.epoch = e;
         s.until = None;
         s.pinned = true;
     }
@@ -624,6 +889,34 @@ impl LeaderLease {
         }
     }
 
+    /// As [`tick`](Self::tick), but it never takes the lease over: it renews the lease when
+    /// this node leads, and otherwise only reads who holds it, without a row lock. For a node
+    /// that must not lead for a while (its takeover reload failed, and it waits before it
+    /// tries again), so a standby stays a standby.
+    ///
+    /// # Errors
+    ///
+    /// Not confirmed (see [`tick`](Self::tick)); this node holds no epoch then.
+    pub fn observe(&mut self) -> Result<LeaderRole, AuditError> {
+        if self.epoch.is_some() {
+            if let Some(epoch) = self.renew()? {
+                return Ok(LeaderRole::Leader { epoch });
+            }
+        }
+        self.epoch = None;
+        self.fence.clear();
+        let (leader, epoch) = self.transaction(|tx, _, _| {
+            let row = tx.query_one("SELECT node_id, epoch FROM cluster_lease WHERE id = 1", &[])?;
+            let leader: Option<String> = get(&row, 0)?;
+            let epoch: i64 = get(&row, 1)?;
+            Ok((false, (leader, epoch)))
+        })?;
+        Ok(LeaderRole::Standby {
+            leader,
+            epoch: u64::try_from(epoch).unwrap_or(0),
+        })
+    }
+
     /// Stop leading: the fence holds no epoch from now on, then the lease is let go
     /// (`lease_until` set in the past), so a standby can take over at its next tick without
     /// waiting for the TTL. A write already past the fence still commits, before the
@@ -757,5 +1050,57 @@ mod tests {
         assert_eq!(f.acting(), Ok(5));
         f.deposed(5);
         assert_eq!(f.acting(), Err(None));
+    }
+
+    /// Admission moves forward only from a takeover begun for the same (epoch, term) and
+    /// attempt: with none begun, or after a withdrawal, neither the stores' own threads nor
+    /// the term are admitted; it never moves back; and a later attempt of the same pair
+    /// shuts the earlier one's scope out.
+    #[test]
+    fn admission_needs_a_takeover_begun() {
+        let f = Fence::new();
+        f.require_admission();
+        f.set(3, Instant::now() + Duration::from_secs(60));
+        let takeover = |attempt| {
+            Some(FenceScope::Takeover {
+                term: 1,
+                epoch: 3,
+                attempt,
+            })
+        };
+        // None begun.
+        assert!(!f.open_background(3, 1, 1));
+        assert!(!f.admit(3, 1, 1));
+        assert!(!f.background_allowed());
+        assert_eq!(f.admitted(), None);
+        // Begun, then withdrawn (a failed takeover): refused again.
+        assert!(f.begin_takeover(3, 1, 1));
+        assert!(Fence::scope_allowed(&f.state(), 3, takeover(1)));
+        f.withdraw();
+        assert!(!Fence::scope_allowed(&f.state(), 3, takeover(1)));
+        assert!(!f.open_background(3, 1, 1));
+        assert!(!f.admit(3, 1, 1));
+        assert!(!f.background_allowed());
+        assert_eq!(f.admitted(), None);
+        // A second attempt of the same pair: the first one's scope is refused.
+        assert!(f.begin_takeover(3, 1, 2));
+        assert!(!Fence::scope_allowed(&f.state(), 3, takeover(1)));
+        assert!(Fence::scope_allowed(&f.state(), 3, takeover(2)));
+        assert!(!f.open_background(3, 1, 1), "an earlier attempt");
+        assert!(!f.admit(3, 1, 1), "an earlier attempt");
+        // Begun: forward only, for its own pair and attempt only.
+        assert!(!f.open_background(3, 2, 2));
+        assert!(!f.background_allowed());
+        assert!(f.open_background(3, 1, 2));
+        assert!(f.background_allowed());
+        assert!(!f.open_background(3, 1, 2), "no step back or in place");
+        assert!(f.admit(3, 1, 2));
+        assert_eq!(f.admitted(), Some((3, 1)));
+        assert!(!Fence::scope_allowed(&f.state(), 3, takeover(2)));
+        assert!(!f.admit(3, 1, 2));
+        f.withdraw();
+        assert_eq!(f.admitted(), None);
+        assert!(!f.background_allowed());
+        assert!(!f.admit(3, 1, 2));
     }
 }

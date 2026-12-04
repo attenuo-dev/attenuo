@@ -1814,6 +1814,9 @@ pub async fn reload_policies(
             let audit_id = state
                 .blocking(move |state| {
                     let _reloading = reloading;
+                    // No record for work whose term is not the one served (see
+                    // `Leadership::may_change`); checked again at the swap.
+                    state.leadership.may_change()?;
                     let audit_id = audit_admin(
                         state,
                         &by,
@@ -1825,16 +1828,18 @@ pub async fn reload_policies(
                         now,
                     )
                     .map_err(|e| not_audited("admin.policies.reload", &e))?;
-                    // Poisoned only by a panic while the two plain fields were written.
-                    let mut loaded = state
-                        .loaded_policies
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.pipeline.policy().swap(e);
-                    *loaded = crate::state::LoadedPolicies {
-                        sha256: Some(d),
-                        loaded_at: now,
-                    };
+                    // Only while the request's term is the one served (see `change_memory`).
+                    state.leadership.change_memory(|c| {
+                        // The engine is swapped while the loaded-policy info is held, so
+                        // `GET /admin/policies` never pairs one with the other's set.
+                        state.loaded_policies.update(c, |loaded| {
+                            state.pipeline.policy().swap(e, c);
+                            *loaded = Arc::new(crate::state::LoadedPolicies {
+                                sha256: Some(d),
+                                loaded_at: now,
+                            });
+                        });
+                    })?;
                     Ok::<_, ApiError>(audit_id)
                 })
                 .await?;
@@ -2027,6 +2032,9 @@ pub async fn reload_operators(
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
+            // No record for work whose term is not the one served (see
+            // `Leadership::may_change`); checked again at the swap.
+            state.leadership.may_change()?;
             let audit_id = if narrows {
                 audit_taken_action(
                     state,
@@ -2052,8 +2060,11 @@ pub async fn reload_operators(
                     .map_err(|e| not_audited("admin.operators.reload", &e))?,
                 )
             };
-            new.warn_expired(now, "by the reload");
-            state.admin_credentials.swap(new);
+            // Only while the request's term is the one served (see `change_memory`).
+            state.leadership.change_memory(|c| {
+                new.warn_expired(now, "by the reload");
+                state.admin_credentials.swap(new, c);
+            })?;
             Ok::<_, ApiError>(audit_id)
         })
         .await?;
@@ -2318,6 +2329,9 @@ pub async fn reload_agents(
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
+            // No record for work whose term is not the one served (see
+            // `Leadership::may_change`); checked again at the swap.
+            state.leadership.may_change()?;
             let audit_id = if removes_only {
                 audit_taken_action(state, &who, TOOL, Vec::new(), args, now, Slack::Use)
             } else {
@@ -2335,7 +2349,10 @@ pub async fn reload_agents(
                     .map_err(|e| not_audited(TOOL, &e))?,
                 )
             };
-            state.clients.swap(swapped);
+            // Only while the request's term is the one served (see `change_memory`).
+            state
+                .leadership
+                .change_memory(|c| state.clients.swap(swapped, c))?;
             Ok::<_, ApiError>(audit_id)
         })
         .await?;
