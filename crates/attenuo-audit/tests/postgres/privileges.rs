@@ -268,3 +268,35 @@ fn a_role_default_of_synchronous_commit_local_does_not_reach_a_write() {
         .unwrap();
     assert_eq!(setting, "on");
 }
+
+/// A role default of `session_replication_role = replica` turns every ordinary trigger off,
+/// the audit triggers among them, without the login having the right to `SET` it: every
+/// connection of the store refuses it, and so does the start-up check. A setting for another
+/// database, not in effect here, is refused by the start-up check (finding B1).
+#[test]
+fn a_session_replication_role_setting_is_refused() {
+    let Some(schema) = ready("a_session_replication_role_setting_is_refused") else {
+        return;
+    };
+    let replica = TestLogin::new(
+        &schema,
+        "IN ROLE attenuo_runtime",
+        &["ALTER ROLE {r} SET session_replication_role = replica"],
+    );
+    let e = match PostgresLeaseStore::open(&replica.config, &schema.fence) {
+        Ok(_) => panic!("a store whose login runs as replica was opened"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("session_replication_role"), "{e}");
+    let e = replica.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("session_replication_role"), "{e}");
+    let elsewhere = TestLogin::new(
+        &schema,
+        "IN ROLE attenuo_runtime",
+        &["ALTER ROLE {r} IN DATABASE postgres SET session_replication_role = replica"],
+    );
+    PostgresLeaseStore::open(&elsewhere.config, &schema.fence)
+        .expect("the setting is not in effect in this database");
+    let e = elsewhere.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("setting of session_replication_role"), "{e}");
+}

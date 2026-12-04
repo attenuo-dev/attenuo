@@ -10,7 +10,9 @@
 //!   that does (an owner can turn a trigger off);
 //! - may `CREATE` in the schema or in `public`, or make temporary tables (`TEMP` on the
 //!   database), which could shadow a table name;
-//! - may `SET session_replication_role`, which turns ordinary triggers off.
+//! - may `SET session_replication_role`, which turns ordinary triggers off, or has a role or
+//!   database setting of it (every connection of the store also refuses a session whose
+//!   `session_replication_role` is not `origin`).
 //!
 //! Both the session user (the login) and the current user are checked, so neither a login
 //! with a role setting nor a login that is itself privileged passes. The prune login must
@@ -78,6 +80,9 @@ pub struct Facts {
     pub temp: bool,
     /// May `SET session_replication_role`.
     pub set_replication_role: bool,
+    /// `pg_db_role_setting` sets `session_replication_role` for the login, the current user
+    /// or every role, in any database (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`).
+    pub replication_role_setting: bool,
     /// A member of `attenuo_prune`.
     pub prune_member: bool,
 }
@@ -116,6 +121,11 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
     refuse(
         facts.set_replication_role,
         "may SET session_replication_role",
+    );
+    refuse(
+        facts.replication_role_setting,
+        "has a role or database setting of session_replication_role (it turns the audit \
+         triggers off; remove it with ALTER ROLE or ALTER DATABASE ... RESET)",
     );
     if login == Login::Prune {
         refuse(!facts.prune_member, "is not a member of attenuo_prune");
@@ -206,6 +216,10 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
             }
         }
     }
+    let rows = conn.query(REPLICATION_ROLE_SETTING, &[], deadline)?;
+    if let Some(r) = rows.first() {
+        facts.replication_role_setting = get::<bool>(r, 0)?;
+    }
     let warnings = judge(login, schema, &facts)?;
     Ok(PrivilegeReport {
         login: session,
@@ -255,6 +269,15 @@ const SESSION_SET_ROLE: &str =
     "SELECT pg_catalog.has_parameter_privilege(session_user, 'session_replication_role', 'SET')";
 const CURRENT_SET_ROLE: &str =
     "SELECT pg_catalog.has_parameter_privilege(current_user, 'session_replication_role', 'SET')";
+
+/// A `pg_db_role_setting` entry that sets `session_replication_role` for the session user,
+/// the current user or every role, in any database. (The connection itself refuses one that is
+/// in effect now; this also finds one for another database or the other user.)
+const REPLICATION_ROLE_SETTING: &str = "SELECT EXISTS (SELECT 1 FROM \
+     pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c \
+     WHERE (s.setrole = 0 OR s.setrole IN (SELECT r.oid FROM pg_catalog.pg_roles r \
+     WHERE r.rolname IN (session_user, current_user))) \
+     AND pg_catalog.lower(c) LIKE 'session\\_replication\\_role=%')";
 
 /// How many transactions [`check_backend_pid`] compares.
 pub const PID_PROBES: usize = 4;
@@ -366,6 +389,10 @@ mod tests {
             (
                 |f| f.set_replication_role = true,
                 "session_replication_role",
+            ),
+            (
+                |f| f.replication_role_setting = true,
+                "setting of session_replication_role",
             ),
         ];
         for login in [Login::Runtime, Login::Prune] {

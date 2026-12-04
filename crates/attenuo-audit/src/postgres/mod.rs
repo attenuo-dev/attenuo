@@ -146,6 +146,16 @@ pub fn roles_sql(schema: &str) -> Result<String, AuditError> {
 /// waiting for a synchronous standby ("committed locally, but might not have been
 /// replicated"). Such a commit is in the primary and may be lost at a failover, so it is not
 /// taken as a success (ADR-0037 sections 7 and 10).
+/// A connection whose `session_replication_role` is not `origin`: its ordinary triggers,
+/// the audit triggers among them, do not fire.
+pub(crate) fn replication_role_refused(found: &str) -> AuditError {
+    AuditError::Storage(format!(
+        "Postgres: session_replication_role is {found:?} for the store's login, not \"origin\": \
+         the audit triggers would not fire; remove the setting (ALTER ROLE or ALTER DATABASE \
+         ... RESET session_replication_role, or postgresql.conf) (ADR-0037 section 8)"
+    ))
+}
+
 pub(crate) fn not_replicated() -> AuditError {
     AuditError::Storage(
         "the commit came with a warning from Postgres (a commit not replicated to a \
@@ -593,7 +603,8 @@ impl Connector {
             deadline,
         )?;
         let rows = conn.query(
-            "SELECT current_setting('server_version_num'), pg_is_in_recovery()",
+            "SELECT current_setting('server_version_num'), pg_is_in_recovery(), \
+             current_setting('session_replication_role')",
             &[],
             deadline,
         )?;
@@ -602,6 +613,13 @@ impl Connector {
             .ok_or_else(|| AuditError::Storage("Postgres: no server version".into()))?;
         let version: String = row.try_get(0).map_err(db_error)?;
         let standby: bool = row.try_get(1).map_err(db_error)?;
+        let replication_role: String = row.try_get(2).map_err(db_error)?;
+        // `replica` (or `local`) turns every ordinary trigger off, the audit triggers among
+        // them. A role, database or server default can set it without the login having the
+        // right to `SET` it.
+        if replication_role != "origin" {
+            return Err(replication_role_refused(&replication_role));
+        }
         // A Postgres standby is never read (ADR-0037 section 7): it may be behind the primary,
         // and a fenced read there could answer from before a revocation.
         if standby {
