@@ -1050,6 +1050,101 @@ fn a_copy_that_differs_or_a_source_that_changed_is_not_kept() {
     assert_eq!(target.rows(), 0);
 }
 
+/// Two imports into one schema at once: the second waits for the first's `migrate` lock
+/// (held from the copy's check to its commit), then finds the schema holds an import and is
+/// refused, writing nothing. The first one's copy is whole.
+#[test]
+fn a_second_import_at_the_same_time_waits_and_is_refused() {
+    const TEST: &str = "a_second_import_at_the_same_time_waits_and_is_refused";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    // A copy of the file: the first import holds the file's own lock (`in_use`).
+    let other = dir.path().join("other.db");
+    std::fs::copy(&path, &other).unwrap();
+    let target = Arc::new(Target::new(&config));
+    let second: Arc<Mutex<Option<std::thread::JoinHandle<Result<ImportReport, ImportError>>>>> =
+        Arc::default();
+    let (t, s2, p2, ks) = (target.clone(), second.clone(), other, keys(&issuer));
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::BudgetKeys {
+            let (c, p, k) = (t.config.clone(), p2.clone(), ks.clone());
+            *s2.lock().unwrap() = Some(std::thread::spawn(move || {
+                import_sqlite(&p, &c, &k, ImportOptions::default())
+            }));
+            // The second import waits on the advisory lock this copy holds.
+            let end = Instant::now() + std::time::Duration::from_secs(30);
+            while t.int(
+                "SELECT count(*) FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted",
+            ) == 0
+            {
+                if Instant::now() > end {
+                    return Err("the second import did not wait".into());
+                }
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    });
+    import_sqlite(&path, &target.config, &keys(&issuer), options).expect("the first import");
+    let handle = second
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the second import ran");
+    let why = refused(handle.join().unwrap(), "not_empty");
+    assert!(why.contains("an import finished"), "{why}");
+    assert_eq!(target.marker(), "done");
+    assert!(target.rows() > 0);
+}
+
+/// A node that tries to take the lease while the copy runs does not get it: the copy holds
+/// rows the takeover writes, and the takeover gives up at its timeout. After the copy a node
+/// opened before it still refuses to lead (the budget keys changed).
+#[test]
+fn a_takeover_during_the_copy_does_not_get_the_lease() {
+    const TEST: &str = "a_takeover_during_the_copy_does_not_get_the_lease";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    let target = Target::new(&config);
+    let mut lease_config = target.config.clone();
+    lease_config.lock_timeout = std::time::Duration::from_millis(200);
+    let lease = Arc::new(Mutex::new(
+        LeaderLease::new(&lease_config, LeaderConfig::new("standby")).unwrap(),
+    ));
+    let fence = lease.lock().unwrap().fence();
+    let node = lease.lock().unwrap().node_id().to_owned();
+    let cluster = ClusterStore::open(&target.config, &fence, &node).unwrap();
+    let during: Arc<Mutex<Option<String>>> = Arc::default();
+    let (l, d) = (lease.clone(), during.clone());
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            let got = l.lock().unwrap().try_take_over();
+            *d.lock().unwrap() = Some(format!("{got:?}"));
+        }
+        Ok(())
+    });
+    import_sqlite(&path, &target.config, &keys(&issuer), options).expect("the import");
+    let during = during.lock().unwrap().clone().expect("the hook ran");
+    assert!(
+        during.starts_with("Err"),
+        "a takeover during the copy: {during}"
+    );
+    assert_eq!(target.marker(), "done");
+    assert_eq!(target.int("SELECT epoch FROM cluster_epoch"), 0);
+    // After it the lease is free, but this node's keys are not the imported ones.
+    let LeaderRole::Leader { epoch } = lease.lock().unwrap().try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget"), "{err}");
+}
+
 /// A node that opened its stores before an import marked the schema (a standby waiting on
 /// the empty schema) does not take it over while the import is unfinished: the takeover's
 /// version check refuses it.

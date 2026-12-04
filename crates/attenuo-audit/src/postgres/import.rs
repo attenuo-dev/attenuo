@@ -2211,3 +2211,39 @@ fn check_copy(
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::holds_nul_escape;
+
+    /// The import refuses a record holding the escape of U+0000 exactly when the store's own
+    /// append would (`log::storable`): every text of up to 8 characters over `\`, `u`, `0`
+    /// and `a`, so escaped backslashes, short escapes and longer runs are all there.
+    #[test]
+    fn the_import_and_the_store_agree_on_the_nul_escape() {
+        let alphabet = [b'\\', b'u', b'0', b'a'];
+        let mut checked = 0usize;
+        for len in 0..=8u32 {
+            for n in 0..4usize.pow(len) {
+                let mut k = n;
+                let text: String = (0..len)
+                    .map(|_| {
+                        let c = alphabet[k % 4];
+                        k /= 4;
+                        char::from(c)
+                    })
+                    .collect();
+                assert_eq!(
+                    holds_nul_escape(&text),
+                    super::super::log::storable(&text).is_err(),
+                    "{text:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 80_000);
+        assert!(holds_nul_escape(r#"{"a":"\u0000"}"#));
+        assert!(!holds_nul_escape(r#"{"a":"\\u0000"}"#));
+        assert!(holds_nul_escape(r#"{"a":"\\\u0000"}"#));
+    }
+}
