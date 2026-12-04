@@ -308,10 +308,10 @@ mod imp {
                 vec![
                     format!("THE IMPORT DID NOT FINISH, a check refused during the copy: {text}"),
                     format!(
-                        "The copy was rolled back: the Postgres schema {schema} holds only the \
-                         import's marker (pending), and no server opens it. Fix what the \
-                         refusal names, then run the import again (it starts over). The SQLite \
-                         file was not changed."
+                        "This run's copy was rolled back and wrote nothing to the Postgres \
+                         schema {schema} but the import's marker, which no server opens while \
+                         it is pending. Fix what the refusal names, then run the import again \
+                         (it starts over). The SQLite file was not changed."
                     ),
                 ],
             );
