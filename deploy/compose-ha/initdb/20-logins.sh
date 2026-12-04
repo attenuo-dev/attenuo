@@ -1,4 +1,8 @@
 #!/bin/sh
+# DEMO ONLY: DO NOT COPY INTO PRODUCTION. This file runs a two-node demo on one machine,
+# with passwords from the shell, plain-text Postgres, a single database server and no
+# standby. For a real deployment, follow docs/guides/high-availability.md.
+#
 # Runs once, when the database is first made, after 10-roles.sql (the repository's roles.sql):
 # passwords for the logins roles.sql made, from the environment.
 set -eu

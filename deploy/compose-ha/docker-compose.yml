@@ -1,3 +1,7 @@
+# DEMO ONLY: DO NOT COPY INTO PRODUCTION. This file runs a two-node demo on one machine,
+# with passwords from the shell, plain-text Postgres, a single database server and no
+# standby. For a real deployment, follow docs/guides/high-availability.md.
+#
 # Two attenuo nodes on one Postgres database: the high-availability demo (EXPERIMENTAL,
 # docs/guides/high-availability.md). Node a and node b run the release image with the same
 # config; one leads, the other waits as a standby and takes over when the leader stops.

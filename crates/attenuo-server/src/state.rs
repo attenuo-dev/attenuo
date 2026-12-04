@@ -1431,6 +1431,31 @@ pub(crate) fn start_skew_verdict(
     Ok(())
 }
 
+#[cfg(feature = "postgres")]
+/// The start-up line for `[store] replication`, and whether it is a warning: every mode that
+/// rests on what attenuo cannot check (`storage`, an attestation about the storage below
+/// Postgres; `async_accepted`, a known loss) is one.
+fn replication_note(mode: attenuo_audit::ReplicationMode) -> (bool, &'static str) {
+    use attenuo_audit::ReplicationMode;
+    match mode {
+        ReplicationMode::Synchronous => (
+            false,
+            "[store] replication = \"synchronous\": checked at every tick of the leader lease",
+        ),
+        ReplicationMode::Storage => (
+            true,
+            "[store] replication = \"storage\": the operator attests that the storage below \
+             Postgres loses no acknowledged commit; this cannot be checked from Postgres, and \
+             a failover to storage that lost commits loses revocations too",
+        ),
+        ReplicationMode::AsyncAccepted => (
+            true,
+            "[store] replication = \"async_accepted\": a failover can lose acknowledged \
+             commits, revocations included; the rollback checks find it after the fact",
+        ),
+    }
+}
+
 /// What [`AppState::from_config_on_postgres`] refuses (ADR-0037 section 7, plan PR 8), and
 /// what it logs at start:
 ///
@@ -1483,18 +1508,9 @@ fn check_postgres_seam(config: &Config, pg: &attenuo_audit::PostgresConfig) -> a
         ),
         _ => {}
     }
-    match mode {
-        ReplicationMode::Synchronous => tracing::info!(
-            "[store] replication = \"synchronous\": checked at every tick of the leader lease"
-        ),
-        ReplicationMode::Storage => tracing::info!(
-            "[store] replication = \"storage\": the operator attests that the storage below \
-             Postgres loses no acknowledged commit; this cannot be checked from Postgres"
-        ),
-        ReplicationMode::AsyncAccepted => tracing::warn!(
-            "[store] replication = \"async_accepted\": a failover can lose acknowledged \
-             commits, revocations included; the rollback checks find it after the fact"
-        ),
+    match replication_note(mode) {
+        (true, note) => tracing::warn!("{note}"),
+        (false, note) => tracing::info!("{note}"),
     }
     if pg.rollback_reference == RollbackReference::NoneAttested {
         tracing::warn!(
@@ -1867,6 +1883,17 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `replication = "storage"` and `"async_accepted"` rest on what attenuo cannot check:
+    /// both are logged at warn at start; `"synchronous"` at info.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn an_unchecked_replication_mode_is_a_warning() {
+        use attenuo_audit::ReplicationMode;
+        assert!(replication_note(ReplicationMode::Storage).0);
+        assert!(replication_note(ReplicationMode::AsyncAccepted).0);
+        assert!(!replication_note(ReplicationMode::Synchronous).0);
+    }
 
     /// At start a node whose clock is more than five times `[store] max_clock_skew_ms` off
     /// the database's (beyond the measure's uncertainty) is refused, and so is one whose gap

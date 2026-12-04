@@ -1,3 +1,7 @@
+# DEMO ONLY: DO NOT COPY INTO PRODUCTION. This file runs a two-node demo on one machine,
+# with passwords from the shell, plain-text Postgres, a single database server and no
+# standby. For a real deployment, follow docs/guides/high-availability.md.
+#
 # attenuo-server config for the two-node high-availability demo (docker-compose.yml in this
 # directory). Both nodes read this file; each gets its own runtime login through the
 # environment (ATTENUO__STORE__URL). EXPERIMENTAL: see docs/guides/high-availability.md.
