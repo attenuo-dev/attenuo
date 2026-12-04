@@ -1,7 +1,8 @@
 {{- if .Values.store.podLabel.enabled }}
 # store.podLabel: the leader sets attenuo.dev/role on its own pod. Patch on pods only, in
 # this namespace. Kubernetes cannot limit it to this chart's pods, so a pod of this chart
-# could relabel any pod of the namespace: install the chart in a namespace of its own.
+# could patch any pod of the namespace, its image included: install the chart in a
+# namespace of its own. The chart refuses it without serviceAccount.create.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

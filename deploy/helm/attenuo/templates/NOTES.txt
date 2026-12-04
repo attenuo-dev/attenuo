@@ -3,6 +3,11 @@ attenuo {{ .Values.image.tag | default .Chart.AppVersion }} is starting as {{ .V
 One pod leads; the others wait as standbys and answer 503 not_leader.
 {{- if .Values.store.podLabel.enabled }}
 The Service sends traffic to the pod labelled attenuo.dev/role=leader.
+
+WARNING: store.podLabel gives the pods a Role that may patch ANY pod in the namespace
+{{ .Release.Namespace }}, its image included. Anyone with an attenuo pod's token can run
+their own code in another pod of the namespace, with that pod's secrets. Keep this
+namespace for attenuo only.
 {{- else }}
 store.podLabel is off: the Service sends traffic to every ready pod. Route on GET /leaderz,
 or turn store.podLabel on.

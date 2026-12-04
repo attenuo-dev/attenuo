@@ -255,8 +255,12 @@ store:
   # The leader labels its own pod attenuo.dev/role=leader (standbys get "standby"), and the
   # main Service selects that label, so traffic goes to the leader only. Opt in: it adds a
   # Role that may patch the pods of this namespace and mounts the service account token in
-  # the pod. Kubernetes cannot limit the Role to the chart's own pods, so install the chart
-  # in a namespace of its own. Without it the Service sends traffic to every ready pod and a
-  # standby answers 503 not_leader: then route on GET /leaderz in your load balancer.
+  # the pod. It needs serviceAccount.create (the chart refuses it otherwise).
+  # RISK: Kubernetes cannot limit the Role to the chart's own pods or to labels. Anyone who
+  # gets the token from an attenuo pod can patch ANY pod in the namespace, its image
+  # included, and so run their own code with that pod's secrets (for example the migrate
+  # Job's database login). Install the chart in a namespace of its own, with nothing else in
+  # it. Without podLabel the Service sends traffic to every ready pod and a standby answers
+  # 503 not_leader: then route on GET /leaderz in your load balancer.
   podLabel:
     enabled: false

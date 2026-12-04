@@ -18,8 +18,9 @@
 # "postgres" (experimental): two replicas, a rolling update, no PVC, the [store] overrides
 # with the passwords from Secrets, the migrate Job as a pre-install and pre-upgrade hook, a
 # PodDisruptionBudget of one, anti-affinity, and with store.podLabel the Role (patch on pods
-# only), the token mount and the Service on the leader label; and each Postgres value the
-# chart must refuse. The cluster test runs the SQLite default only.
+# only) bound to the chart's own service account, the token mount, the Service on the leader
+# label and the warning about the Role in values.yaml and NOTES.txt; and each Postgres value
+# the chart must refuse (store.podLabel without serviceAccount.create among them). The cluster test runs the SQLite default only.
 #
 # Cluster test (needs `helm`, `kubectl` and a cluster; CI uses kind): a fake GitHub MCP server
 # (examples/github-leak-demo/fake_github_mcp.py, in the stock Python image) and the chart
@@ -211,6 +212,17 @@ role=$(awk '/^kind: Role$/,/^---$/' <<<"$out")
 grep -qF 'verbs: ["patch"]' <<<"$role" || fail "the Role does not allow exactly patch"
 grep -qF 'resources: ["pods"]' <<<"$role" || fail "the Role is not on pods"
 has "kind: RoleBinding"
+# The RoleBinding goes to the chart's own service account, never to default.
+binding=$(awk '/^kind: RoleBinding$/,/^---$/' <<<"$out")
+grep -qF "kind: ServiceAccount" <<<"$binding" || fail "the RoleBinding has no ServiceAccount subject"
+grep -qF "name: $release-attenuo" <<<"$binding" || fail "the RoleBinding is not to the chart's service account"
+if grep -qE '^\s*name: default$' <<<"$binding"; then fail "the RoleBinding is to the default service account"; fi
+has "kind: ServiceAccount"
+# The risk of the Role is stated where an operator reads it.
+for f in "$chart/values.yaml" "$chart/templates/NOTES.txt"; do
+    grep -qF "ANY pod" "$f" || fail "$f does not say the Role may patch any pod"
+    grep -qF "namespace" "$f" || fail "$f does not recommend a namespace of its own"
+done
 # The main Service selects the leader label; the PDB lets one pod go at a time.
 svc=$(awk '/^kind: Service$/,/^---$/' <<<"$out")
 grep -qF "attenuo.dev/role: leader" <<<"$svc" || fail "the Service does not select the leader label"
@@ -251,6 +263,8 @@ refuses "image.digest must be sha256:" --set publicUrl=https://a.example --set c
     --set "image.digest=sha256:$(printf 'AB%.0s' $(seq 32))"
 refuses 'store.backend must be' "${base_values[@]}" --set store.backend=mysql
 refuses "store.podLabel is for store.backend" "${base_values[@]}" --set store.podLabel.enabled=true
+refuses "store.podLabel needs serviceAccount.create" "${pg_values[@]}" \
+    --set store.podLabel.enabled=true --set serviceAccount.create=false
 refuses "store.replicas must be 2 or more" "${pg_values[@]}" --set store.replicas=1
 refuses "store.postgres.url is required" "${pg_values[@]}" --set store.postgres.url=
 refuses "must not hold a password" "${pg_values[@]}" \

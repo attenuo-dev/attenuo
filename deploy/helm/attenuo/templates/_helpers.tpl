@@ -129,6 +129,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.persistence.existingClaim }}
 {{- fail "persistence.existingClaim is for store.backend \"sqlite\": with \"postgres\" there is no data volume" }}
 {{- end }}
+{{- if and .Values.store.podLabel.enabled (not .Values.serviceAccount.create) }}
+{{- fail "store.podLabel needs serviceAccount.create: its Role lets the pod patch any pod in the namespace, and it must go to a service account of this chart only, not to one other pods use (such as default)" }}
+{{- end }}
 {{- else }}
 {{- if .Values.store.podLabel.enabled }}
 {{- fail "store.podLabel is for store.backend \"postgres\": on SQLite the one pod always leads" }}
