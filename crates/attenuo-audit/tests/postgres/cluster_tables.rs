@@ -167,6 +167,36 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
 /// The digests in force: recorded only while the node leads at the epoch, signed, the newest
 /// read back; a row in another node's name or epoch is refused, and one the runtime role
 /// planted does not verify.
+/// No more than 1024 nodes are listed: past that a new node's report is refused, and a
+/// listed node still reports.
+#[test]
+fn the_node_list_is_capped_at_1024_rows() {
+    const TEST: &str = "the_node_list_is_capped_at_1024_rows";
+    if base(TEST).is_none() {
+        return;
+    }
+    let db = Bare::new(TEST).unwrap();
+    let (_lease, _) = led(&db, "a");
+    let listed = db.value("SELECT count(*) FROM cluster_nodes");
+    assert!(listed < 1024, "{listed}");
+    let report = |from: i64, to: i64| {
+        db.sql(&format!(
+            "SELECT count(cluster_node_report('cap' || g, \
+             decode(lpad(to_hex(g), 64, '0'), 'hex'), 'standby', 1, '{{}}')) \
+             FROM generate_series({from}, {to}) g"
+        ))
+    };
+    report(1, 1024 - listed).unwrap();
+    assert_eq!(db.value("SELECT count(*) FROM cluster_nodes"), 1024);
+    refused(
+        report(1025, 1025),
+        "P0001",
+        "1024 nodes reported within a day",
+    );
+    report(1, 1).unwrap();
+    assert_eq!(db.value("SELECT count(*) FROM cluster_nodes"), 1024);
+}
+
 #[test]
 fn the_digests_in_force_are_signed_and_fenced() {
     let Some(db) = Bare::new("the_digests_in_force_are_signed_and_fenced") else {
