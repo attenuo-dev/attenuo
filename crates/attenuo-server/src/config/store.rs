@@ -499,9 +499,12 @@ impl StoreSection {
             anyhow::bail!("[store] leader_ttl_seconds must be 1 to {MAX_LEADER_TTL_SECONDS}");
         }
         let ttl_ms = self.leader_ttl_seconds * 1000;
-        if self.leader_margin_ms == 0 || self.leader_margin_ms >= ttl_ms {
+        // The margin covers the clock drift over a TTL and a scheduling stall (finding E4).
+        let min_margin = (ttl_ms / 50).max(100);
+        if self.leader_margin_ms < min_margin || self.leader_margin_ms >= ttl_ms {
             anyhow::bail!(
-                "[store] leader_margin_ms must be at least 1 and less than leader_ttl_seconds"
+                "[store] leader_margin_ms must be at least {min_margin} (100 ms or a fiftieth \
+                 of leader_ttl_seconds, the larger) and less than leader_ttl_seconds"
             );
         }
         if self.leader_renew_ms == 0 || self.leader_renew_ms >= ttl_ms - self.leader_margin_ms {
@@ -779,6 +782,21 @@ mod tests {
             (|s| s.leader_ttl_seconds = 61, "leader_ttl_seconds"),
             (|s| s.leader_margin_ms = 5000, "leader_margin_ms"),
             (|s| s.leader_margin_ms = 0, "leader_margin_ms"),
+            (
+                |s| {
+                    s.leader_ttl_seconds = 1;
+                    s.leader_renew_ms = 200;
+                    s.leader_margin_ms = 99;
+                },
+                "at least 100",
+            ),
+            (
+                |s| {
+                    s.leader_ttl_seconds = 60;
+                    s.leader_margin_ms = 1199;
+                },
+                "at least 1200",
+            ),
             (|s| s.leader_renew_ms = 4000, "leader_renew_ms"),
             (|s| s.leader_renew_ms = 0, "leader_renew_ms"),
             (|s| s.max_clock_skew_ms = 0, "max_clock_skew_ms"),
@@ -789,6 +807,12 @@ mod tests {
             change(&mut s);
             refused(&s, &a, needle);
         }
+        let mut s = pg();
+        s.leader_margin_ms = 100;
+        s.check(&a).unwrap();
+        s.leader_ttl_seconds = 60;
+        s.leader_margin_ms = 1200;
+        s.check(&a).unwrap();
         let mut s = pg();
         s.leader_renew_ms = 3999;
         s.check(&a).unwrap();

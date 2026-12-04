@@ -305,7 +305,7 @@ With `backend = "sqlite"` every other key of this section refuses to start when 
 | `node_name` | `HOSTNAME`, else `"attenuo"` | This node's name in `GET /admin/cluster` and the lease (a random suffix per process is added). 1 to 64 printable ASCII bytes, no spaces. |
 | `leader_ttl_seconds` | 5 | How long a renewal holds the leader lease, by the database's clock. 1 to 60. A leader that dies without giving the lease up is replaced after about this long. |
 | `leader_renew_ms` | 1000 | How often the leader renews the lease and a standby looks at it. Below `leader_ttl_seconds` less `leader_margin_ms`. |
-| `leader_margin_ms` | 1000 | The self-fence margin: the leader stops serving this long before its lease runs out by its own clock. Below the TTL. |
+| `leader_margin_ms` | 1000 | The self-fence margin: the leader stops serving this long before its lease runs out by its own clock. At least 100 ms and at least a fiftieth of the TTL (1200 ms for a 60 s TTL), to cover clock drift and a stalled process; below the TTL. |
 | `max_clock_skew_ms` | 2000 | The largest gap between this node's clock and the database's at which it takes the lease over (1 to 60000). A node past it does not take over; a leader past it logs an error and keeps leading. At start, a gap surely larger than 5 times this refuses the start. |
 | `prune_url` | none | The prune login (a member of `attenuo_prune` only): it deletes pruned audit rows and records which prune anchors the sink shipped. Same rules as `url`. Required with `[audit.sink]` or `[audit.retention] prune = "auto"`. Without it the server cannot record a shipped anchor, so a new leader ships it again. |
 | `prune_password_file` | none | A file holding the prune login's password. Same rules as `password_file`. |
