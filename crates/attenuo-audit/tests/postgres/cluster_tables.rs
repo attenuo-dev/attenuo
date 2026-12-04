@@ -330,18 +330,18 @@ fn a_stored_ceiling_counts_only_when_a_listed_key_signed_it() {
     assert_eq!(plan.ceiling(&kid), Some(2));
 
     // The leader's own row: a planted row of the same key and signer came first, so the
-    // insert finds it (the leader logs the conflict). It does not verify: the key stays
-    // untrusted for a reader of that file, which fails closed.
-    match store
+    // insert finds it. It does not verify under that signer: an error that names the key and
+    // the signer, so the operator deletes it (finding B4). The key stays untrusted for a
+    // reader of that file meanwhile, which fails closed.
+    let signer_kid = leader_key.detached_signer().kid();
+    let err = store
         .record_key_ceiling(&kid, &pk, 4, &leader_key.detached_signer())
-        .unwrap()
-    {
-        CeilingWrite::Present(row) => {
-            assert_eq!(row.ceiling, 1);
-            assert!(row.verify(&listed).is_err());
-        }
-        other => panic!("{other:?}"),
-    }
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&kid) && err.contains(&signer_kid) && err.contains("does not verify"),
+        "{err}"
+    );
     assert!(!log
         .listed_checkpoint_trust(&listed)
         .unwrap()

@@ -600,7 +600,8 @@ impl ClusterStore {
     /// # Errors
     ///
     /// [`AuditError::LeaderFenced`] when the node does not lead; a signer that gave no
-    /// signature; a store fault.
+    /// signature; [`AuditError::Storage`] for a row of that key and signer there already that
+    /// the signer did not make; a store fault.
     pub fn record_key_ceiling(
         &self,
         kid: &str,
@@ -609,7 +610,8 @@ impl ClusterStore {
         signer: &DetachedSigner,
     ) -> Result<CeilingWrite, AuditError> {
         let row = signed_ceiling(kid, public_key, ceiling, signer)?;
-        self.store.write(|tx| insert_ceiling(tx, &row))
+        let signer_key = signer.public_key();
+        self.store.write(|tx| insert_ceiling(tx, &row, &signer_key))
     }
 }
 
@@ -705,10 +707,14 @@ pub(super) fn signed_ceiling(
     })
 }
 
-/// Insert `row` on `tx` unless a row of that key and signer is there already.
+/// Insert `row` on `tx` unless a row of that key and signer is there already. A row there
+/// already must be one that signer made (`signer_public_key`): one whose signature does not
+/// verify under it, or that names another public key, was put there by someone else (a
+/// database credential), and is an error naming the key and the signer (finding B4).
 pub(super) fn insert_ceiling(
     tx: &mut Tx<'_>,
     row: &KeyCeiling,
+    signer_public_key: &[u8],
 ) -> Result<CeilingWrite, AuditError> {
     let c = big(row.ceiling, "ceiling")?;
     let inserted = tx.query_opt(
@@ -737,7 +743,24 @@ pub(super) fn insert_ceiling(
         ),
         &[&row.kid, &row.signer_kid],
     )?;
-    Ok(CeilingWrite::Present(ceiling_of(&found)?))
+    let found = ceiling_of(&found)?;
+    let signed = found.public_key == row.public_key
+        && attenuo_token::verify_detached(
+            signer_public_key,
+            KEY_CEILING_CONTEXT,
+            &KeyCeiling::signing_payload(&found.kid, &found.public_key, found.ceiling),
+            &found.signature,
+        );
+    if !signed {
+        return Err(AuditError::Storage(format!(
+            "audit_key_ceilings holds a row for key {} signed by {} that does not verify \
+             under that signer (one this leader did not write, as a row planted with a \
+             database credential): the ceiling was not stored. Delete that row, then reload \
+             the keys again",
+            found.kid, found.signer_kid
+        )));
+    }
+    Ok(CeilingWrite::Present(found))
 }
 
 #[cfg(test)]

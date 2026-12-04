@@ -1184,9 +1184,10 @@ fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
 }
 
 /// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
-/// there already for that key and signer is kept; when it is not the one wanted (a planted
-/// row, or a lower ceiling stored before) that is logged and counted, and the lower or
-/// failing row wins for readers, which fails closed.
+/// there already for that key and signer is kept; when it is not the one wanted (a lower
+/// ceiling stored before) that is logged and counted, and the lower row wins for readers,
+/// which fails closed. A row there that the signer did not make (a planted one) never gets
+/// here: the store refuses it, naming the key and the signer, and the keys reload with it.
 #[cfg(feature = "postgres")]
 fn note_ceiling(
     state: &AppState,
