@@ -1099,7 +1099,7 @@ fn prescan(
 }
 
 /// How far ahead of the importing host's clock an unsigned entry may be timed.
-pub const TAIL_AHEAD: Duration = Duration::from_secs(10 * 60);
+const TAIL_AHEAD: Duration = Duration::from_secs(10 * 60);
 
 fn tail_check(
     values: &[Value],
