@@ -300,3 +300,51 @@ fn a_session_replication_role_setting_is_refused() {
     let e = elsewhere.check(Login::Runtime).unwrap_err();
     assert!(e.contains("setting of session_replication_role"), "{e}");
 }
+
+/// A role the login reaches only through memberships, two deep and without `INHERIT`, is
+/// checked as the login is: a member may `SET ROLE` to it. A managed service's administrator
+/// role is refused by its name (finding B2).
+#[test]
+fn a_privilege_reached_through_memberships_is_refused() {
+    let Some(schema) = ready("a_privilege_reached_through_memberships_is_refused") else {
+        return;
+    };
+    let top = TestLogin::new(&schema, "CREATEROLE", &[]);
+    let mid = TestLogin::new(&schema, "", &[]);
+    mid.sql(&format!("GRANT {} TO {} WITH INHERIT FALSE", top.name, mid.name));
+    let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    assert_eq!(login.check(Login::Runtime), Ok(vec![]));
+    login.sql(&format!(
+        "GRANT {} TO {} WITH INHERIT FALSE",
+        mid.name, login.name
+    ));
+    let e = login.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("has CREATEROLE"), "{e}");
+    assert!(e.contains(&top.name), "the role is named: {e}");
+    // The same reached through a role that grants CREATE on the schema.
+    let creator = TestLogin::new(&schema, "", &["GRANT CREATE ON SCHEMA {s} TO {r}"]);
+    let second = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    second.sql(&format!(
+        "GRANT {} TO {} WITH INHERIT FALSE",
+        creator.name, second.name
+    ));
+    let e = second.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("may CREATE in"), "{e}");
+    // A managed service's administrator role, refused by name. Made here when the cluster
+    // has none (a throwaway cluster), and dropped again.
+    let made = schema
+        .admin
+        .execute_batch(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_superuser') \
+             THEN CREATE ROLE rds_superuser NOLOGIN; ELSE RAISE EXCEPTION 'exists'; END IF; END $$",
+        )
+        .is_ok();
+    let admin = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    admin.sql("GRANT rds_superuser TO {r} WITH INHERIT FALSE");
+    let e = admin.check(Login::Runtime).unwrap_err();
+    assert!(e.contains("administrator role rds_superuser"), "{e}");
+    admin.sql("REVOKE rds_superuser FROM {r}");
+    if made {
+        schema.admin.execute_batch("DROP ROLE rds_superuser").unwrap();
+    }
+}

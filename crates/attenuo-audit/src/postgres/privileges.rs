@@ -14,8 +14,11 @@
 //!   database setting of it (every connection of the store also refuses a session whose
 //!   `session_replication_role` is not `origin`).
 //!
-//! Both the session user (the login) and the current user are checked, so neither a login
-//! with a role setting nor a login that is itself privileged passes. The prune login must
+//! Both the session user (the login) and the current user are checked, and with them every
+//! role either reaches through role memberships, at any depth and whatever the membership's
+//! `INHERIT` option (a member may `SET ROLE` to it). A member of a managed service's
+//! administrator role (`rds_superuser`, `cloudsqlsuperuser`, `azure_pg_admin`) is refused by
+//! the role's name. The prune login must
 //! also be a member of `attenuo_prune`, or every prune fails. A runtime login that is a member
 //! of `attenuo_prune` is reported (the role split then protects nothing), not refused.
 //!
@@ -85,6 +88,10 @@ pub struct Facts {
     pub replication_role_setting: bool,
     /// A member of `attenuo_prune`.
     pub prune_member: bool,
+    /// The managed services' administrator roles ([`MANAGED_ADMIN_ROLES`]) the login reaches.
+    pub managed_admin: Vec<String>,
+    /// The roles the login reaches through memberships that hold something refused here.
+    pub privileged_via: Vec<String>,
 }
 
 /// The verdict on `facts` for `login`: every refusal, joined, or the warnings.
@@ -127,12 +134,23 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
         "has a role or database setting of session_replication_role (it turns the audit \
          triggers off; remove it with ALTER ROLE or ALTER DATABASE ... RESET)",
     );
+    for role in &facts.managed_admin {
+        refuse(true, &format!("is a member of the administrator role {role}"));
+    }
     if login == Login::Prune {
         refuse(!facts.prune_member, "is not a member of attenuo_prune");
     }
     if !refused.is_empty() {
+        let via = if facts.privileged_via.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (through its membership in {})",
+                facts.privileged_via.join(", ")
+            )
+        };
         return Err(AuditError::Storage(format!(
-            "Postgres: the login of [store] {} ({}) {}: the server does not start with a \
+            "Postgres: the login of [store] {} ({}) {}{via}: the server does not start with a \
              login that can step around the audit triggers or the role split (ADR-0037 section \
              8); use a login made by roles.sql",
             login.key(),
@@ -161,14 +179,7 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
     let mut conn = connector.connect()?;
     let deadline = Deadline::after(config.io_timeout);
     let schema = config.schema.as_str();
-    let rows = conn.query(
-        "SELECT session_user::text, current_user::text, \
-         bool_or(r.rolsuper), bool_or(r.rolbypassrls), bool_or(r.rolcreaterole), \
-         bool_or(r.rolcreatedb) \
-         FROM pg_catalog.pg_roles r WHERE r.rolname IN (session_user, current_user)",
-        &[],
-        deadline,
-    )?;
+    let rows = conn.query("SELECT session_user::text, current_user::text", &[], deadline)?;
     let row = rows
         .first()
         .ok_or_else(|| AuditError::Storage("Postgres: no role rows".into()))?;
@@ -178,42 +189,66 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
         names: if session == current {
             vec![session.clone()]
         } else {
-            vec![session.clone(), current]
+            vec![session.clone(), current.clone()]
         },
-        superuser: get(row, 2)?,
-        bypass_rls: get(row, 3)?,
-        create_role: get(row, 4)?,
-        create_db: get(row, 5)?,
         ..Facts::default()
     };
-    // Each test for both users: `who` is `session_user` then `current_user`.
-    for who in ["session_user", "current_user"] {
-        let sql: &'static str = match who {
-            "session_user" => SESSION_FACTS,
-            _ => CURRENT_FACTS,
-        };
-        let rows = conn.query(sql, &[&schema], deadline)?;
-        let row = rows
+    // Every role either user reaches through `pg_auth_members`, at any depth, whatever the
+    // membership's INHERIT and SET options: a member may `SET ROLE` to it (or be granted
+    // that later), and then has its attributes and privileges.
+    let reached = conn.query(REACHED_ROLES, &[], deadline)?;
+    if reached.is_empty() {
+        return Err(AuditError::Storage("Postgres: no role rows".into()));
+    }
+    for (i, row) in reached.iter().enumerate() {
+        let oid: u32 = get(row, 0)?;
+        let name: String = get(row, 1)?;
+        let attrs = [
+            get::<bool>(row, 2)?,
+            get::<bool>(row, 3)?,
+            get::<bool>(row, 4)?,
+            get::<bool>(row, 5)?,
+        ];
+        facts.superuser |= attrs[0];
+        facts.bypass_rls |= attrs[1];
+        facts.create_role |= attrs[2];
+        facts.create_db |= attrs[3];
+        if MANAGED_ADMIN_ROLES.contains(&name.as_str()) {
+            facts.managed_admin.push(name.clone());
+        }
+        let rows = conn.query(ROLE_FACTS, &[&schema, &oid], deadline)?;
+        let r = rows
             .first()
             .ok_or_else(|| AuditError::Storage("Postgres: no privilege row".into()))?;
-        facts.schema_exists = get(row, 0)?;
-        facts.owns_schema |= get::<bool>(row, 1)?;
-        facts.owns_objects |= get::<bool>(row, 2)?;
-        facts.create_in_schema |= get::<bool>(row, 3)?;
-        facts.temp |= get::<bool>(row, 4)?;
-        facts.create_in_public |= get::<bool>(row, 5)?;
-        facts.prune_member |= get::<bool>(row, 6)?;
+        if i == 0 {
+            facts.schema_exists = get(r, 0)?;
+        }
+        let found = [
+            get::<bool>(r, 1)?,
+            get::<bool>(r, 2)?,
+            get::<bool>(r, 3)?,
+            get::<bool>(r, 4)?,
+            get::<bool>(r, 5)?,
+        ];
+        facts.owns_schema |= found[0];
+        facts.owns_objects |= found[1];
+        facts.create_in_schema |= found[2];
+        facts.temp |= found[3];
+        facts.create_in_public |= found[4];
+        facts.prune_member |= get::<bool>(r, 6)?;
         // `has_parameter_privilege` exists from Postgres 15; before it, only a superuser may
         // set the parameter, which the attributes above already refuse.
+        let mut set_role = false;
         if conn.server_version >= 150_000 {
-            let sql: &'static str = match who {
-                "session_user" => SESSION_SET_ROLE,
-                _ => CURRENT_SET_ROLE,
-            };
-            let rows = conn.query(sql, &[], deadline)?;
+            let rows = conn.query(ROLE_SET_REPLICATION_ROLE, &[&oid], deadline)?;
             if let Some(r) = rows.first() {
-                facts.set_replication_role |= get::<bool>(r, 0)?;
+                set_role = get::<bool>(r, 0)?;
             }
+        }
+        facts.set_replication_role |= set_role;
+        let login_itself = name == session || name == current;
+        if !login_itself && (attrs.contains(&true) || found.contains(&true) || set_role) {
+            facts.privileged_via.push(name);
         }
     }
     let rows = conn.query(REPLICATION_ROLE_SETTING, &[], deadline)?;
@@ -227,48 +262,41 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
     })
 }
 
-/// The privileges of one user, as `$1` the schema's name. Written twice (for `session_user`
-/// and `current_user`) so that every statement is a fixed string.
-macro_rules! facts_sql {
-    ($who:literal) => {
-        concat!(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), ",
-            "COALESCE((SELECT pg_catalog.pg_has_role(",
-            $who,
-            ", n.nspowner, 'MEMBER') FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), \
-             false), ",
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n \
-             ON n.oid = c.relnamespace WHERE n.nspname = $1 AND pg_catalog.pg_has_role(",
-            $who,
-            ", c.relowner, 'MEMBER')) OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN \
-             pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND \
-             pg_catalog.pg_has_role(",
-            $who,
-            ", p.proowner, 'MEMBER')), ",
-            "COALESCE((SELECT pg_catalog.has_schema_privilege(",
-            $who,
-            ", n.oid, 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), false), ",
-            "pg_catalog.has_database_privilege(",
-            $who,
-            ", pg_catalog.current_database(), 'TEMP'), ",
-            "COALESCE((SELECT pg_catalog.has_schema_privilege(",
-            $who,
-            ", n.oid, 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = 'public'), \
-             false), ",
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = 'attenuo_prune' \
-             AND pg_catalog.pg_has_role(",
-            $who,
-            ", g.oid, 'MEMBER'))"
-        )
-    };
-}
+/// The managed services' administrator roles, refused by name: their powers are not all in
+/// the attributes the check reads.
+pub const MANAGED_ADMIN_ROLES: &[&str] = &["rds_superuser", "cloudsqlsuperuser", "azure_pg_admin"];
 
-const SESSION_FACTS: &str = facts_sql!("session_user");
-const CURRENT_FACTS: &str = facts_sql!("current_user");
-const SESSION_SET_ROLE: &str =
-    "SELECT pg_catalog.has_parameter_privilege(session_user, 'session_replication_role', 'SET')";
-const CURRENT_SET_ROLE: &str =
-    "SELECT pg_catalog.has_parameter_privilege(current_user, 'session_replication_role', 'SET')";
+/// The session user, the current user and every role either reaches through
+/// `pg_auth_members`, at any depth, with their attributes.
+const REACHED_ROLES: &str = "WITH RECURSIVE reach(oid) AS ( \
+     SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname IN (session_user, current_user) \
+     UNION SELECT m.roleid FROM pg_catalog.pg_auth_members m JOIN reach ON m.member = reach.oid) \
+     SELECT r.oid, r.rolname::text, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb \
+     FROM pg_catalog.pg_roles r JOIN reach ON reach.oid = r.oid ORDER BY r.rolname";
+
+/// The privileges of one role (`$2`, its oid) in the schema `$1`: the schema exists, the role
+/// is a member of the schema's owner, of the owner of a relation or function in it, may
+/// `CREATE` in it, may make temporary tables, may `CREATE` in `public`, is a member of
+/// `attenuo_prune`.
+const ROLE_FACTS: &str = "SELECT \
+     EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), \
+     COALESCE((SELECT pg_catalog.pg_has_role($2::oid, n.nspowner, 'MEMBER') \
+     FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), false), \
+     EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n \
+     ON n.oid = c.relnamespace WHERE n.nspname = $1 AND pg_catalog.pg_has_role($2::oid, c.relowner, \
+     'MEMBER')) OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n \
+     ON n.oid = p.pronamespace WHERE n.nspname = $1 AND pg_catalog.pg_has_role($2::oid, p.proowner, \
+     'MEMBER')), \
+     COALESCE((SELECT pg_catalog.has_schema_privilege($2::oid, n.oid, 'CREATE') \
+     FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), false), \
+     pg_catalog.has_database_privilege($2::oid, pg_catalog.current_database(), 'TEMP'), \
+     COALESCE((SELECT pg_catalog.has_schema_privilege($2::oid, n.oid, 'CREATE') \
+     FROM pg_catalog.pg_namespace n WHERE n.nspname = 'public'), false), \
+     EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = 'attenuo_prune' \
+     AND pg_catalog.pg_has_role($2::oid, g.oid, 'MEMBER'))";
+
+const ROLE_SET_REPLICATION_ROLE: &str =
+    "SELECT pg_catalog.has_parameter_privilege($1::oid, 'session_replication_role', 'SET')";
 
 /// A `pg_db_role_setting` entry that sets `session_replication_role` for the session user,
 /// the current user or every role, in any database. (The connection itself refuses one that is
@@ -418,6 +446,19 @@ mod tests {
         let w = judge(Login::Runtime, "attenuo", &f).unwrap();
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("role split protects nothing"), "{}", w[0]);
+    }
+
+    #[test]
+    fn a_managed_admin_role_and_the_role_reached_are_named() {
+        let mut f = clean();
+        f.managed_admin = vec!["cloudsqlsuperuser".into()];
+        let e = judge(Login::Runtime, "attenuo", &f).unwrap_err().to_string();
+        assert!(e.contains("administrator role cloudsqlsuperuser"), "{e}");
+        let mut f = clean();
+        f.create_role = true;
+        f.privileged_via = vec!["admins".into()];
+        let e = judge(Login::Runtime, "attenuo", &f).unwrap_err().to_string();
+        assert!(e.contains("through its membership in admins"), "{e}");
     }
 
     #[test]
