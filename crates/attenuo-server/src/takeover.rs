@@ -17,37 +17,35 @@
 //! dropped before its takeover is refused. A set that is not configured
 //! (`reload_unavailable`) is skipped.
 //!
-//! **What the takeover trusts.** It enforces the files on this node's own disk, and on
-//! Postgres only when their digests are the ones the last leader recorded as in force
-//! (`crate::cluster_status`, plan PR 7b-2a): a node whose disk is behind does not serve.
-//! The records of the reloads are held back; once the digests of what the reload put in
-//! force are checked, the promotion record (`cluster.promote`) is written, in one
-//! transaction with those digests as the ones in force at the new epoch, and it lists the
-//! reloads (`reloads`) in place of records of their own. The checks of a reload that guard against a file
-//! that lowers trust by mistake (a dropped signing key, a dropped audit key, an empty agent
-//! list) are waived here, as less trust is the safe side; the check that the file is this
-//! server's at all (`config_file_mismatch`) is not waived.
+//! **What the takeover trusts.** It enforces the files on this node's own disk, and on Postgres
+//! only when their digests are the ones the last leader recorded as in force
+//! (`crate::cluster_status`, plan PR 7b-2a): a node whose disk is behind does not serve. The
+//! records of the reloads are held back; once the digests of what the reload put in force are
+//! checked, the promotion record (`cluster.promote`) is written, in one transaction with those
+//! digests as the ones in force at the new epoch, and it lists the reloads (`reloads`) in place of
+//! records of their own. The checks of a reload that guard against a file that lowers trust by
+//! mistake (a dropped signing key, a dropped audit key, an empty agent list) are waived here, as
+//! less trust is the safe side; the check that the file is this server's at all
+//! (`config_file_mismatch`) is not waived.
 //!
-//! **Before the reload** (plan PR 7b-2b) the takeover checks that this build may lead on the
-//! schema and record format the database holds now (ADR-0037 section 9; a migration may
-//! have run while the node waited), then runs the full rollback check (section 7, on
-//! Postgres: no record is chained onto a database that lost commits), and takes the DPoP
-//! fence (section 2, step 5): it reads the liveness marker the last leader left, refuses
-//! every proof with `iat` at or before it, and writes its own marker. Any of them failing
-//! fails the takeover before anything is written. A
-//! DPoP fence raised by a takeover that fails later stays raised: it only refuses more.
+//! **Before the reload** (plan PR 7b-2b) the takeover checks that this build may lead on the schema
+//! and record format the database holds now (ADR-0037 section 9; a migration may have run while the
+//! node waited), then runs the full rollback check (section 7, on Postgres: no record is chained
+//! onto a database that lost commits), and takes the DPoP fence (section 2, step 5): it reads the
+//! liveness marker the last leader left, refuses every proof with `iat` at or before it, and writes
+//! its own marker. Any of them failing fails the takeover before anything is written. A DPoP fence
+//! raised by a takeover that fails later stays raised: it only refuses more.
 //!
-//! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
-//! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
-//! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
-//! too, exactly, and the TLS certificate), so the node holds what it held before; it does not serve, steps down, and tries
-//! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
-//! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres
-//! one refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the
-//! refusal and the refused one. A
-//! reload cut off while its last step runs on the blocking pool cannot swap that set after
-//! the put back: each swap is checked by `Leadership::change_memory`,
-//! which refuses the takeover's own work once the takeover ended.
+//! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so do a
+//! panic and a reload cut off at its time limit: the stores' admission is withdrawn, then what the
+//! sets reloaded before put in force is put back (the trusted checkpoint keys too, exactly, and the
+//! TLS certificate), so the node holds what it held before; it does not serve, steps down, and
+//! tries again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
+//! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres one
+//! refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the refusal
+//! and the refused one. A reload cut off while its last step runs on the blocking pool cannot swap
+//! that set after the put back: each swap is checked by `Leadership::change_memory`, which refuses
+//! the takeover's own work once the takeover ended.
 
 use std::sync::Arc;
 

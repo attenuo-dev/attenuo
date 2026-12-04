@@ -215,7 +215,9 @@ store:
     # The schema the role script made.
     schema: attenuo
     # REQUIRED. What a commit survives: "synchronous", "storage" or "async_accepted"
-    # (docs/guides/postgres-durability.md). The server checks it at start and every tick.
+    # (docs/guides/postgres-durability.md). With "synchronous" the server checks the
+    # database's settings at start and at every tick of the leader lease; "storage" and
+    # "async_accepted" are your word and cannot be checked (logged at start).
     replication: ""
     # "required" (an [audit.sink] that can be read back) or "none_attested".
     rollbackReference: required

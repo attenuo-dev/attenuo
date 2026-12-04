@@ -203,8 +203,10 @@ spec:
             httpGet:
               path: /healthz
               port: http
-            # Schema migrations run before the listener opens, and one on a large
-            # database can take minutes. A probe that gives up restarts it from the start.
+            # With SQLite, schema migrations run before the listener opens, and one on a
+            # large database can take minutes. A probe that gives up restarts it from the
+            # start. With Postgres the server never migrates (the migrate Job, or `attenuo
+            # store migrate`, does), but its start-up checks and first takeover take time.
             periodSeconds: 2
             failureThreshold: {{ .Values.startupProbe.failureThreshold }}
           livenessProbe:

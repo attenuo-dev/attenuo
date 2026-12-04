@@ -21,12 +21,12 @@
 //!    holds up a renewal), locked and read again, given to this node with the epoch one more,
 //!    then `cluster_epoch` is raised to it, after an `EXCLUSIVE` lock on that table. The lock
 //!    waits for every write that holds the share lock, and a write that comes after it queues
-//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a write
-//!    of the old epoch commits before the takeover or is refused after it.
+//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a
+//!    write of the old epoch commits before the takeover or is refused after it.
 //! 3. *Fence every write.* The first statement of every write transaction of the stores is
 //!    `SELECT cluster_fence($mine)`, which reads `cluster_epoch` at that epoch `FOR SHARE` as
-//!    the schema's owner; false: [`AuditError::LeaderFenced`] and a rollback. The triggers check it again: an audit row
-//!    or a head of another epoch than the leader's is refused.
+//!    the schema's owner; false: [`AuditError::LeaderFenced`] and a rollback. The triggers
+//!    check it again: an audit row or a head of another epoch than the leader's is refused.
 //! 4. *Fence the enforcement reads.* The lease checks, approval-token signing, and the admin
 //!    and export reads compare the epoch in the snapshot they read; another epoch:
 //!    [`AuditError::NotLeader`].
@@ -424,8 +424,8 @@ impl Fence {
     }
 
     /// Whether the store's own threads may act now ([`FenceScope::Background`]): the
-    /// node leads, and the takeover of its epoch reloaded its keys (always, when the fence
-    /// does not require admission).
+    /// node leads, and the takeover of its epoch put its keys in force and passed its digest
+    /// check (always, when the fence does not require admission).
     pub fn background_allowed(&self) -> bool {
         let s = self.state();
         match Self::acting_in(&s) {
@@ -444,8 +444,9 @@ impl Fence {
         self.move_to(epoch, term, attempt, Phase::Takeover)
     }
 
-    /// That attempt has reloaded its keys: the store's own threads may act too. False when
-    /// the fence does not hold `epoch`, or that attempt is not under way.
+    /// That attempt has put its keys in force and passed its digest check (the server calls
+    /// this right before the promotion record): the store's own threads may act too. False
+    /// when the fence does not hold `epoch`, or that attempt is not under way.
     pub fn open_background(&self, epoch: u64, term: u64, attempt: u64) -> bool {
         self.move_to(epoch, term, attempt, Phase::Background)
     }

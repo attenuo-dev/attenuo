@@ -15,8 +15,8 @@ The mode is required with Postgres; the server does not start without one.
 
 | Mode | What you attest | What Attenuo checks |
 | --- | --- | --- |
-| `synchronous` | A synchronous standby confirms each commit before it is acknowledged. | At every tick of the leader lease: `synchronous_commit` is `on` or `remote_apply`, and `synchronous_standby_names` is not empty. If not, the node does not lead, and a leader steps down at once. |
-| `storage` | The storage below Postgres loses no acknowledged commit (a managed service or a replicated disk that guarantees it). | Nothing: Postgres cannot see it. Logged at every start. |
+| `synchronous` | A synchronous standby confirms each commit before it is acknowledged. | At every tick of the leader lease: `synchronous_commit` is `on` or `remote_apply`, and `synchronous_standby_names` is not empty. If not, the node does not lead, and a leader steps down at that tick. |
+| `storage` | The storage below Postgres loses no acknowledged commit (a managed service or a replicated disk that guarantees it). | Nothing: Postgres cannot see it. Logged as a warning at every start. |
 | `async_accepted` | A failover may lose acknowledged commits, revocations included. You accept this. | Logged as a warning at every start. A readable rollback reference is required. |
 
 `synchronous_commit = off` is refused in every mode: a commit would be acknowledged before it is on disk anywhere.
@@ -41,9 +41,9 @@ Attenuo connects only to the primary. A standby is refused at connect. With seve
 | You see | It means | What to do |
 | --- | --- | --- |
 | Log error "the Postgres replication settings do not give what [store] replication attests", `cluster_replication_refused` 1, `/readyz` `checks.replication` `"refused"`, `GET /admin/cluster` `replication.refused` | The settings changed (or were never right). No node leads while this holds. | Fix the settings on the primary (`synchronous_standby_names`, `synchronous_commit`), or change the mode if you meant to. The node leads again at its next tick. |
-| Log warning "Postgres replication: warning: ... no standby ...", `cluster_replication_warning` 1 | With `synchronous`: the settings are right, but no standby is in state `sync` or `quorum` now. Commits wait for one, so the leader cannot renew its lease and fences itself. | Bring a standby back, or check its `application_name`. |
+| Log warning "Postgres replication: warning: ... no standby ...", `cluster_replication_warning` 1 | With `synchronous`: the settings are right, but no standby is in state `sync` or `quorum` now. Every commit waits for one, requests included (until their time limit), so the leader cannot renew its lease and fences itself. | Bring a standby back, or check its `application_name`. |
 | `cluster_replication_warning` 1 with `async_accepted` | The mode itself: a failover can lose commits. | Nothing, if you accept it. |
-| A request answered `500` with code `audit_outcome_unknown` | Most often: the commit came back with Postgres's warning "committed locally, but might not have been replicated" (its wait for the standby was cancelled), or the connection broke during the commit. The entry is in the primary, but a failover could lose it. | Treat the request as failed. Check the standby. |
+| A request answered `500` with code `audit_outcome_unknown` | Most often: the commit came back with Postgres's warning "committed locally, but might not have been replicated" (its wait for the standby was cancelled), or the connection broke during the commit. This holds for an audit append and for every other write of the store (a lease, a revocation, a budget charge, an approval). The change is in the primary, but a failover could lose it. | Treat the request as failed. Check the standby. |
 | `503 audit_rollback_detected`, `cluster_rollback_detected` 1, `/readyz` 503 with `checks.rollback` `"detected"` | The database lost audit entries this node had seen or shipped. See below. | Follow [When a rollback is detected](#when-a-rollback-is-detected). Do not just restart. |
 | Log "the full rollback check could not be made", `cluster_rollback_checks_total{result="unavailable"}` | The sink could not be read back, or what it holds does not fit what the database records. The node refuses to start, take over, or renew until the check can be made. | Check the sink (credentials, network, the `reference_url` receiver). |
 
@@ -69,6 +69,10 @@ Each delivery of the sink is also kept in the database (`checkpoint_deliveries`)
 
 A failure at start refuses the start. A failure at takeover refuses the takeover. A rollback found by either check is kept until the process ends: the node never leads again, `503 audit_rollback_detected` answers every leader-only route, and `/readyz` is 503. A check that could not be made (the sink is down) refuses only that start, takeover or renewal; it is tried again.
 
+**A rollback the cheap check found is kept in memory only.** A node that restarts forgets it. At start the full check runs, and it finds the rollback again only when it reaches below what the sink holds. A rollback inside the unsigned tail, which only the cheap check saw, is then not found. Do not restart a node that reports a rollback: follow [When a rollback is detected](#when-a-rollback-is-detected).
+
+**The window after a database failover.** When the database fails over to a standby that is behind (with `storage` or `async_accepted`, or a `synchronous` setup that was not), a node that leads finds it at its next tick of the leader lease, at most `leader_ttl_seconds` less `leader_margin_ms` later (a new connection, or a changed timeline, runs the full check before the lease uses it). Requests served in that window run on the database that lost commits.
+
 **What is not caught.** A rollback inside the tail that never reached the sink, on a node that had not seen it yet. Only synchronous replication prevents that.
 
 ## When a rollback is detected
@@ -87,3 +91,5 @@ Continuing from a database that is behind the sink needs a declared break in the
 - Who holds the runtime database login can still insert a delivery row in the leader's name, at the leader's epoch, for a checkpoint or anchor the database holds. Such a row does not verify without the node's audit key, so no reader counts it. That login can insert many such rows: past 256 rows of one sink and kind, readers stop looking and fail closed (no prune, and the rollback check cannot be made). It cannot change or delete a row.
 - Who holds the sink's credentials can delete or hide its newest checkpoints. The check then finds the sink behind what the database says was delivered, and fails closed.
 - `checkpoint_deliveries` is never pruned; it grows by one row for each delivery.
+- The signed rows (deliveries, the digests in force, key ceilings) are signed over their own fields, not bound to a deployment. Two deployments that share an issuer key can have such rows copied between their databases, where they verify. Do not share an issuer key between deployments ([ADR-0037](../decisions/0037-postgres-and-high-availability.md), review fixes, second set).
+- `session_replication_role` is checked when a connection is opened. A change to it later in a running session is not seen; the runtime login cannot make one (the start-up check refuses a login that may set it), so only a superuser could.
