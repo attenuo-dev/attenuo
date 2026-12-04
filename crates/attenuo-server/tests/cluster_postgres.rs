@@ -3458,9 +3458,9 @@ fn signer_of(db: &Db, file: &str) -> attenuo_token::DetachedSigner {
 /// (signed with k2). Then k1's holder plants a checkpoint above it. A node started after the
 /// drop (as after a restart: its file never listed k1) takes over: it trusts k1 for the
 /// checkpoints up to the stored ceiling and lists none above it. With `plant`, a row for k1
-/// under the leader's new key was planted before the drop: the leader's write finds it and
-/// counts a conflict, the row does not verify, and the new leader does not trust k1 at all
-/// (fails closed).
+/// under the leader's new key was planted before the drop: it does not verify, so the keys
+/// reload is refused (`key_ceiling_unrecorded`) until the operator deletes the row; then it
+/// goes as without one.
 async fn dropped_key_after_failover(test: &str, plant: bool) {
     let Some(db) = Db::new(test).await else {
         return;
@@ -3491,12 +3491,22 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         ..Files::default()
     });
     checkpoint_every(&db, 2);
-    let (status, v) = reload(
-        &a,
-        "/admin/keys/reload",
-        &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
-    )
-    .await;
+    let drop_k1 = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    if plant {
+        // A planted row for the same key and signing key does not verify: the reload is
+        // refused, and goes through once the operator deleted the row.
+        let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert!(v.to_string().contains("key_ceiling_unrecorded"), "{v}");
+        db.admin
+            .execute_batch(&format!(
+                "BEGIN; SET LOCAL session_replication_role = replica; \
+                 DELETE FROM audit_key_ceilings WHERE kid = '{k1}' AND signer_kid = '{k2}'; \
+                 COMMIT"
+            ))
+            .unwrap();
+    }
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let ceiling = a
         .state()
@@ -3511,7 +3521,7 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         .counters()
         .key_ceiling_conflicts
         .load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(conflicts, u64::from(plant));
+    assert_eq!(conflicts, 0);
     let v = cluster(&a).await;
     let rows: Vec<&Value> = v["key_ceilings"]
         .as_array()
@@ -3520,10 +3530,8 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         .filter(|r| r["kid"] == json!(k1))
         .collect();
     assert_eq!(rows.len(), 1, "{v}");
-    assert_eq!(rows[0]["verified"], json!(!plant), "{v}");
-    if !plant {
-        assert_eq!(rows[0]["ceiling"], json!(ceiling), "{v}");
-    }
+    assert_eq!(rows[0]["verified"], json!(true), "{v}");
+    assert_eq!(rows[0]["ceiling"], json!(ceiling), "{v}");
     a.mint_root().await;
     let planted = plant_checkpoint_above_head(&db, &signer_of(&db, "k1.pem"));
     assert!(planted > ceiling);
@@ -3536,15 +3544,10 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
     assert_eq!(eventually_serving(&c).await, Some(2));
     let trust = c.state().audit.checkpoint_trust();
     let listed = signed_by(&c, &k1).await;
-    if plant {
-        assert!(!trust.kids().any(|k| k == k1), "trusted on a planted row");
-        assert!(listed.is_empty(), "{listed:?}");
-    } else {
-        assert_eq!(trust.ceiling(&k1), Some(ceiling));
-        let expected: Vec<u64> = by_k1.iter().copied().filter(|s| *s <= ceiling).collect();
-        assert_eq!(listed, expected, "history up to the ceiling, nothing after");
-        assert!(!listed.contains(&planted));
-    }
+    assert_eq!(trust.ceiling(&k1), Some(ceiling));
+    let expected: Vec<u64> = by_k1.iter().copied().filter(|s| *s <= ceiling).collect();
+    assert_eq!(listed, expected, "history up to the ceiling, nothing after");
+    assert!(!listed.contains(&planted));
     assert!(trust.kids().any(|k| k == k2));
 }
 
@@ -3558,9 +3561,9 @@ async fn a_new_node_trusts_a_dropped_key_up_to_its_stored_ceiling_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_planted_key_ceiling_makes_a_new_node_trust_the_key_not_at_all() {
+async fn a_planted_key_ceiling_refuses_the_keys_reload_until_it_is_deleted() {
     dropped_key_after_failover(
-        "a_planted_key_ceiling_makes_a_new_node_trust_the_key_not_at_all",
+        "a_planted_key_ceiling_refuses_the_keys_reload_until_it_is_deleted",
         true,
     )
     .await;
