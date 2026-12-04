@@ -234,6 +234,47 @@ fn a_delivery_a_dropped_key_signs_later_counts_for_nothing() {
     assert_eq!(log.delivered_through().unwrap(), Some(newer));
 }
 
+/// Rows that do not verify (the runtime login can insert them) in front of the newest
+/// verified delivery hide it up to [`DELIVERY_SCAN_MAX`] of them; at that many the read
+/// fails closed (finding C2): `delivered_through` and the rollback check's view are errors,
+/// never "nothing delivered", which would skip the rollback check's stale-reference guards.
+#[test]
+fn delivery_rows_that_do_not_verify_cannot_hide_a_delivery() {
+    use attenuo_audit::postgres::DELIVERY_SCAN_MAX;
+    let Some(db) = Bare::new("delivery_rows_that_do_not_verify_cannot_hide_a_delivery") else {
+        return;
+    };
+    let key = issuer();
+    let (lease, log) = led_log(&db, "sink-a", &key);
+    let me = lease.node_id().to_string();
+    let (first, first_hash) = checkpointed(&log, 4);
+    assert!(log
+        .record_delivery(DeliveryKind::Checkpoint, first, &first_hash)
+        .unwrap());
+    let (newer, newer_hash) = checkpointed(&log, first + 4);
+    let junk = |from: i64, to: i64| {
+        db.sql(&format!(
+            "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+             signature, delivered_at) SELECT 'checkpoint', {newer}, '{newer_hash}', 'sink-a', 1, \
+             '{me}', '{}', 'junk' || i, now() FROM generate_series({from}, {to}) i",
+            key.detached_signer().kid()
+        ))
+        .unwrap();
+    };
+    junk(1, DELIVERY_SCAN_MAX - 1);
+    assert_eq!(log.delivered_through().unwrap(), Some(first));
+    assert_eq!(log.rollback_view(None).unwrap().delivered_seq, Some(first));
+    junk(DELIVERY_SCAN_MAX, DELIVERY_SCAN_MAX);
+    let e = log.delivered_through().unwrap_err().to_string();
+    assert!(e.contains("do not verify"), "{e}");
+    let e = log.rollback_view(None).unwrap_err().to_string();
+    assert!(e.contains("do not verify"), "{e}");
+    // The prune guard fails closed too.
+    assert!(log
+        .prune_plan(PlanBound::Through(first), &sink_limits(None))
+        .is_err());
+}
+
 /// The lease judges the replication settings at every tick: `synchronous` without a
 /// standby named is refused (the node does not lead), and a leader whose standby names are
 /// emptied lets its lease go at the next tick; `synchronous_commit = off` is refused in every
