@@ -497,6 +497,57 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     assert!(lease.fence().epoch().is_none());
 }
 
+/// Finding C4: when the connection a tick opens again finds a new timeline (a standby was
+/// promoted), the full check runs again before that tick's transaction, not at the next
+/// tick: the check the tick ran first was made before the connection showed the promotion.
+#[test]
+fn a_new_timeline_found_by_a_new_connection_is_checked_before_it_is_used() {
+    let Some(db) =
+        Bare::new("a_new_timeline_found_by_a_new_connection_is_checked_before_it_is_used")
+    else {
+        return;
+    };
+    let mut lease = db.lease("a", 30_000, 1_000, 1_000);
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    let Some(timeline) = lease.timeline() else {
+        eprintln!("skipped: this login may not read the timeline");
+        return;
+    };
+    // The answers of the check, one per run, then `Ok` for good.
+    let answers: Arc<std::sync::Mutex<Vec<u32>>> = Arc::default();
+    let calls = Arc::new(AtomicU32::new(0));
+    {
+        let (answers, calls) = (answers.clone(), calls.clone());
+        lease.set_reconnect_check(Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let next = answers.lock().unwrap().pop().unwrap_or(0);
+            match next {
+                0 => Ok(()),
+                1 => Err(RollbackVerdict::Unavailable("the sink is down".into())),
+                _ => Err(RollbackVerdict::Rollback(
+                    "the head is behind the sink".into(),
+                )),
+            }
+        }));
+    }
+    // The check before the tick passes; the new connection then finds another timeline, and
+    // the check it owes cannot be made: the tick renews nothing.
+    *answers.lock().unwrap() = vec![1, 0];
+    lease.reconnect_from_timeline_for_tests(Some(timeline + 1));
+    let out = lease.tick();
+    assert!(matches!(out, Err(AuditError::Storage(_))), "{out:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Once it can, the node leads again on that connection.
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // Again, and the second check finds a rollback: down in that tick, for good.
+    *answers.lock().unwrap() = vec![2, 0];
+    lease.reconnect_from_timeline_for_tests(Some(timeline + 1));
+    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert!(lease.fence().epoch().is_none());
+}
+
 /// A `COMMIT` that came with a warning (Postgres sends one when it stopped waiting for a
 /// synchronous standby) is outcome-unknown: the record is in the log, the caller is denied.
 #[test]

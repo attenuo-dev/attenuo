@@ -902,6 +902,19 @@ impl LeaderLease {
         out
     }
 
+    /// [`conn`](Self::conn), and when opening it found the full rollback check owed (a new
+    /// timeline: a standby was promoted), that check first, as [`gate`](Self::gate) runs it
+    /// before a tick: no transaction runs on a connection to a promoted standby before the
+    /// check passed (finding C4). Not while the node steps down after a rollback it found
+    /// (the step down's own transaction).
+    fn checked_conn(&mut self) -> Result<&mut PgConn, AuditError> {
+        self.conn()?;
+        if self.check_owed && self.rollback.is_none() {
+            self.gate()?;
+        }
+        self.conn()
+    }
+
     /// The open connection, opened again when it broke.
     fn conn(&mut self) -> Result<&mut PgConn, AuditError> {
         if self.conn.as_ref().is_some_and(|c| !c.usable(Duration::MAX)) {
@@ -982,7 +995,7 @@ impl LeaderLease {
         #[cfg(not(any(test, feature = "testing")))]
         let offset = 0i64;
         let mut measured = None;
-        let conn = self.conn()?;
+        let conn = self.checked_conn()?;
         let before = conn.warnings();
         let deadline = Deadline::after(budget);
         let mut tx = Tx {
@@ -1409,6 +1422,16 @@ impl LeaderLease {
             )?;
             Ok((true, ()))
         })
+    }
+
+    /// Tests: drop the lease's connection on this side (the next transaction opens a new
+    /// one), and take `timeline` as the one the last connection read, so that the new
+    /// connection finds the timeline changed when it differs.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn reconnect_from_timeline_for_tests(&mut self, timeline: Option<i64>) {
+        self.conn = None;
+        self.timeline = timeline;
     }
 
     /// Tests: the backend process id of the lease's connection (opened if needed).
