@@ -1,5 +1,6 @@
 //! The server's accept loop: `axum::serve` with a header-read timeout, the peer address and,
-//! on the main listener with `[server.tls]`, TLS.
+//! on the main listener with `[server.tls]` and on the console listener with
+//! `[admin_ui.tls]`, TLS.
 //!
 //! `axum::serve` gives hyper no timer, so hyper's header-read timeout never runs and a client
 //! can hold a connection (and a task) open forever by sending a request's headers one byte at
@@ -280,8 +281,9 @@ async fn accept_error(e: std::io::Error) {
 }
 
 /// Put into each request that came over a TLS connection of this accept loop. A router built
-/// over a state with `[server.tls]` refuses requests without it ([`require_tls`]), so that it
-/// is never served as plain HTTP by a loop that does not speak TLS.
+/// over a state with `[server.tls]` (the console router: `[admin_ui.tls]`) refuses requests
+/// without it ([`require_tls`]), so that it is never served as plain HTTP by a loop that does
+/// not speak TLS.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ServedOverTls;
 
@@ -341,13 +343,16 @@ impl hyper::service::Service<hyper::Request<Incoming>> for PeerService {
     }
 }
 
-/// Middleware of the main router when `[server.tls]` is set: a request that did not come over
-/// a TLS connection of [`serve`] (or from a trusted peer of the forwarding listener,
+/// Middleware of the main router when `[server.tls]` is set, and of the console router when
+/// `[admin_ui.tls]` is set (`section` names which): a request that did not come over a TLS
+/// connection of [`serve`] (or from a trusted peer of the forwarding listener,
 /// [`ServedForwarded`]) is answered `500` with an empty body and logged as an error.
 /// This catches a router served by something other than [`crate::run`] (such as
 /// [`crate::serve_until`], which never speaks TLS) while discovery and DPoP name `https://`
-/// URLs: fail closed rather than take tokens in cleartext.
+/// URLs, or while the console's operators expect TLS: fail closed rather than take tokens or
+/// admin bearers in cleartext.
 pub(crate) async fn require_tls(
+    axum::extract::State(section): axum::extract::State<&'static str>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -360,10 +365,14 @@ pub(crate) async fn require_tls(
     // later refusal at debug.
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::debug!("a request reached the main router without TLS; refused with 500");
+        tracing::debug!(
+            section,
+            "a request reached a router without TLS; refused with 500"
+        );
     } else {
         tracing::error!(
-            "a request reached the main router without TLS although [server.tls] is set; \
+            section,
+            "a request reached a router without TLS although its TLS section is set; \
              serve the router with attenuo_server::run or serve, not serve_until or another \
              server. Every such request is refused with 500 (logged at debug from now on)"
         );

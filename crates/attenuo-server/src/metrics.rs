@@ -1766,9 +1766,9 @@ impl Metrics {
         header_lines(
             out,
             "tls_handshake_failures_total",
-            "Failed TLS handshakes of the main listener ([server.tls]), by reason \
-             (bad_client_certificate, protocol, peer_alert, timeout, other). Always 0 without \
-             [server.tls].",
+            "Failed TLS handshakes of the main listener ([server.tls]) and of the console \
+             listener ([admin_ui.tls]), by reason (bad_client_certificate, protocol, \
+             peer_alert, timeout, other). Always 0 without either section.",
             "counter",
         );
         for reason in HandshakeFailure::ALL {

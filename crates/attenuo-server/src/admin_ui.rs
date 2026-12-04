@@ -35,6 +35,10 @@
 //!
 //! Every response, errors and 404s included, carries [`SECURITY_HEADERS`]; every response that
 //! is not an asset also carries `Cache-Control: no-store`.
+//!
+//! With `[admin_ui.tls]` the listener speaks HTTPS only (`crate::run` serves it with the
+//! section's certificate, which `POST /admin/tls/reload` swaps), and this router refuses with
+//! `500` any request that did not come over TLS, as the main router does with `[server.tls]`.
 
 use std::sync::Arc;
 
@@ -354,6 +358,17 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
             crate::forwarded::headers,
         )),
         None => app,
+    };
+    // `[admin_ui.tls]`: nothing runs for a request that did not come over TLS (500), so the
+    // router is never served in cleartext by something other than `crate::run`. Inside the
+    // security headers, so that answer carries them too.
+    let app = if state.console_tls.is_some() {
+        app.layer(middleware::from_fn_with_state(
+            crate::tls::ADMIN_UI_TLS,
+            crate::listen::require_tls,
+        ))
+    } else {
+        app
     };
     app.layer(middleware::from_fn(security_headers))
         // The span records the route template, never the URI (SR-90).

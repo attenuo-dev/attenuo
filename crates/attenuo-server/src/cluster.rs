@@ -3148,7 +3148,7 @@ mod tests {
             ("routes/admin.rs", ".loaded_policies.update(", 1, GUARDED),
             ("routes/tls_reload.rs", ".swap(", 1, GUARDED),
             ("takeover.rs", ".swap(", 3, PUT_BACK),
-            ("takeover.rs", ".put_back(", 2, PUT_BACK),
+            ("takeover.rs", ".put_back(", 3, PUT_BACK),
             ("takeover.rs", "SignerSwap::commit", 1, PUT_BACK),
             ("takeover.rs", "apply_checkpoint_trust(", 1, PUT_BACK),
             ("takeover.rs", ".loaded_policies.replace(", 1, PUT_BACK),
