@@ -1461,7 +1461,8 @@ fn copy(
     let mut tx = begin(conn, &target.schema, budget)?;
     let out = (|| -> Result<ImportReport, ImportError> {
         check_target(&mut tx)?;
-        // No node takes the schema over while the copy runs: a takeover updates these rows.
+        // A takeover waits for the copy: it updates these rows, locked here to the copy's end.
+        // (It then refuses the `pending` or imported schema: the marker, the budget keys.)
         tx.execute("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE", &[])?;
         tx.execute("SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE", &[])?;
         let mut digests: Vec<TableDigest> = Vec::new();
