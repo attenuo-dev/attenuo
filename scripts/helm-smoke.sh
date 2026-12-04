@@ -269,6 +269,11 @@ refuses "store.replicas must be 2 or more" "${pg_values[@]}" --set store.replica
 refuses "store.postgres.url is required" "${pg_values[@]}" --set store.postgres.url=
 refuses "must not hold a password" "${pg_values[@]}" \
     --set store.postgres.url=postgres://u:pw@db.internal/attenuo
+refuses "pruneUrl must not hold a password" "${pg_values[@]}" \
+    --set store.postgres.pruneUrl=postgres://p:pw@db.internal/attenuo \
+    --set store.postgres.prunePasswordSecret.name=s
+refuses "migrate.url must not hold a password" "${pg_values[@]}" \
+    --set store.postgres.migrate.url=postgresql://m:pw@db.internal/attenuo
 refuses "passwordSecret.name is required" "${pg_values[@]}" --set store.postgres.passwordSecret.name=
 refuses "store.postgres.replication is required" "${pg_values[@]}" --set store.postgres.replication=
 refuses "caSecret.name is required" "${pg_values[@]}" --set store.postgres.caSecret.name=

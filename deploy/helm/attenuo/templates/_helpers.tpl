@@ -114,6 +114,12 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and (eq $pg.tls "verify-full") (not $pg.caSecret.name) }}
 {{- fail "store.postgres.caSecret.name is required with tls \"verify-full\": the CA of the database's certificate" }}
 {{- end }}
+{{- if and $pg.pruneUrl (regexMatch "^postgres(ql)?://[^/@]*:[^/@]*@" $pg.pruneUrl) }}
+{{- fail "store.postgres.pruneUrl must not hold a password: give it in store.postgres.prunePasswordSecret" }}
+{{- end }}
+{{- if and $pg.migrate.url (regexMatch "^postgres(ql)?://[^/@]*:[^/@]*@" $pg.migrate.url) }}
+{{- fail "store.postgres.migrate.url must not hold a password: give it in store.postgres.migrate.passwordSecret" }}
+{{- end }}
 {{- if and $pg.pruneUrl (not $pg.prunePasswordSecret.name) }}
 {{- fail "store.postgres.prunePasswordSecret.name is required with pruneUrl" }}
 {{- end }}

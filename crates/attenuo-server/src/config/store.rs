@@ -760,6 +760,26 @@ mod tests {
         let a = AuditSection::default();
         type Case = (fn(&mut StoreSection), &'static str);
         let cases: Vec<Case> = vec![
+            (|s| s.url = Some(" ".into()), "[store] url is empty"),
+            (
+                |s| s.password_env = Some("P".into()),
+                "password_file and password_env cannot both be set",
+            ),
+            (
+                |s| {
+                    s.password_file = None;
+                    s.password_env = Some(" ".into());
+                },
+                "[store] password_env is empty",
+            ),
+            (
+                |s| {
+                    s.prune_url = Some("postgres://attenuo_pruner@db.example/attenuo".into());
+                    s.prune_password_file = Some("/run/secrets/prune".into());
+                    s.prune_password_env = Some("P".into());
+                },
+                "prune_password_file and prune_password_env cannot both be set",
+            ),
             (|s| s.pool_size = 0, "pool_size"),
             (|s| s.pool_size = MAX_POOL_SIZE + 1, "pool_size"),
             (|s| s.io_timeout_ms = 0, "io_timeout_ms"),

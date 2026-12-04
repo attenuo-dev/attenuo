@@ -231,7 +231,8 @@ store:
       name: ""
       key: ca.crt
     # The prune login (a member of attenuo_prune only). Required with [audit.sink] or
-    # [audit.retention] prune = "auto" in the config.
+    # [audit.retention] prune = "auto" in the config. No password in it: it goes in
+    # prunePasswordSecret.
     pruneUrl: ""
     prunePasswordSecret:
       name: ""
