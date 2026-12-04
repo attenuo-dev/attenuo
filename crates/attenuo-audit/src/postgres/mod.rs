@@ -49,6 +49,7 @@ mod leases;
 mod liveness;
 mod log;
 mod migrations;
+mod nodes;
 mod outbox;
 mod pending;
 mod plain;
@@ -75,11 +76,18 @@ use crate::spans::SpanKey;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
-pub use cluster::{Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, MAX_LEADER_TTL};
+pub use cluster::{
+    ClockSkew, Fence, FenceScope, LeaderConfig, LeaderLease, LeaderRole, DEFAULT_MAX_CLOCK_SKEW,
+    MAX_LEADER_TTL,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use log::CommitFault;
 pub use log::{PostgresAudit, DEFAULT_DRAIN_INTERVAL, READER_VERSION};
 pub use migrations::{SchemaVersion, POSTGRES_SCHEMA_VERSION};
+pub use nodes::{
+    CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
+    KEY_CEILING_CONTEXT,
+};
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
@@ -1017,6 +1025,28 @@ impl PostgresLeaseStore {
         mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         self.write_with(|tx| f(tx).map(End::Commit))
+    }
+
+    /// Run `f` in one `READ COMMITTED` write transaction with no fence: only for the row a
+    /// node writes about itself whether or not it leads (`cluster_nodes`, through the
+    /// function that guards it, `nodes.rs`). Not retried.
+    pub(crate) fn unfenced_write<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut conn = self.pool.get()?;
+        let deadline = Deadline::after(self.io_timeout());
+        let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
+        match f(&mut tx) {
+            Ok(r) => {
+                Self::finish(&mut tx, "COMMIT")?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = Self::finish(&mut tx, "ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// Run `f` in one `REPEATABLE READ` read-only transaction, so every statement of it reads

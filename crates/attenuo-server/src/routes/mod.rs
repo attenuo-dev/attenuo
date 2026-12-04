@@ -273,6 +273,12 @@ pub(crate) fn audit_admin(
 ) -> Result<uuid::Uuid, ApiError> {
     let record = admin_record(actor, tool, decision, reason, leases, arguments, now);
     let id = record.id;
+    // A takeover's record waits for its promotion record (`crate::cluster_status::hold`).
+    let Some(record) =
+        crate::cluster_status::hold(state, record, crate::cluster_status::Held::Strict)
+    else {
+        return Ok(id);
+    };
     state
         .metrics
         .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))?;
@@ -324,6 +330,33 @@ pub(crate) fn audit_taken_action(
         arguments.clone(),
         now,
     );
+    let id = record.id;
+    // A takeover's record waits for its promotion record (`crate::cluster_status::hold`).
+    let Some(record) = crate::cluster_status::hold(
+        state,
+        record,
+        crate::cluster_status::Held::Taken {
+            slack,
+            actor: actor.clone(),
+            tool,
+            arguments: arguments.clone(),
+        },
+    ) else {
+        return Some(id);
+    };
+    append_taken(state, actor, tool, &arguments, record, slack)
+}
+
+/// The append of [`audit_taken_action`]: `record` with the slack `slack` allows, logged and
+/// counted when it cannot be written.
+pub(crate) fn append_taken(
+    state: &AppState,
+    actor: &AdminIdentity,
+    tool: &'static str,
+    arguments: &Value,
+    record: DecisionRecord,
+    slack: Slack,
+) -> Option<uuid::Uuid> {
     let id = record.id;
     let logged = serde_json::to_string(&record).unwrap_or_default();
     let appended = state.metrics.time_audit_append(|| match slack {

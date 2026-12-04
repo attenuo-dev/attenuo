@@ -577,7 +577,10 @@ pub fn the_signer_swap_and_the_trust_plan_go_in_steps(f: &dyn Factory) {
     assert_eq!(b.checkpoint_trust(), before, "{name}: put back as it was");
     // What a handle opened from both keys trusts (a takeover's plan): the same here, where
     // neither key was dropped.
-    b.apply_checkpoint_trust(b.listed_checkpoint_trust(&keys_of(&[&first, &rotated])));
+    b.apply_checkpoint_trust(
+        b.listed_checkpoint_trust(&keys_of(&[&first, &rotated]))
+            .unwrap(),
+    );
     assert_eq!(b.checkpoint_trust(), both, "{name}: the listed keys");
     b.apply_checkpoint_trust(before.clone());
     b.apply_checkpoint_trust(both);

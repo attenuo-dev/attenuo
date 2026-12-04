@@ -1,0 +1,1106 @@
+//! What each node enforces, and whether it may lead with it (plan PR 7b-2a; ADR-0037,
+//! "PR 7b-2a as built").
+//!
+//! **Digests.** Each file set a takeover reloads has a digest ([`SETS`]): the keys (the
+//! signing `kid` and every verifying `kid`), the policy file's text, the operators (name,
+//! role, token digest and expiry of each), the agents and PEPs with their CA files and CRLs
+//! (the digests an agents reload reports), and the TLS certificate. A node computes them from
+//! what it holds in memory (`in_memory`) and from its files on disk, read as the reloads
+//! read them, without putting anything in force (`on_disk`).
+//!
+//! **The digests in force.** The leader records the digests it enforces in
+//! `cluster_in_force` (Postgres) when it serves a new term, and in every `/admin/*/reload`,
+//! before the reload's record and swap (`record_change`); each record is signed with the
+//! leader's issuer key. A node that takes over compares the digests of its own files with the
+//! newest record, which must verify under a key its own keys file lists. When they differ it
+//! does not serve (`promote`), unless an operator accepted exactly these files for one
+//! takeover ([`crate::cluster::Leadership::accept_cluster_digests`]). No record at all means
+//! the first leader ever: it goes ahead and writes the first record.
+//!
+//! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
+//! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
+//! with the records of its reloads held back (`hold`); it compares the digests of what the
+//! reload put in force, then writes the promotion record, then the held records. It may use
+//! the checkpoint slack only when no digest differs.
+//!
+//! On SQLite, and with a test leadership that has no database, none of this runs: the
+//! single node needs no check, and `GET /admin/cluster` shows that node only.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::Json;
+use serde_json::{json, Value};
+use sha2::Digest as _;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// The file sets a takeover reloads, in the order of the reload, as the digests name them.
+pub const SETS: [&str; 5] = ["keys", "policies", "operators", "agents", "tls"];
+
+/// The digest of a set that has nothing in force (no `policy.policies_path`, no
+/// `[server.tls]`).
+pub const NONE: &str = "none";
+
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, between
+/// takeovers: reading them connects to Vault).
+pub const UNCHECKED: &str = "unchecked";
+
+/// The digests of the file sets, by set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Digests(pub BTreeMap<String, String>);
+
+impl Digests {
+    /// The canonical JSON: an object of the sets, in name order.
+    pub fn json(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+
+    /// The SHA-256 of [`json`](Self::json), hex: what an operator names to accept these
+    /// digests for one takeover.
+    pub fn combined(&self) -> String {
+        sha_hex(self.json().as_bytes())
+    }
+
+    /// Parse [`json`](Self::json); `None` for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// The sets whose digests differ between `self` and `other` (a set missing on one side
+    /// differs).
+    pub fn differing(&self, other: &Self) -> Vec<&'static str> {
+        SETS.into_iter()
+            .filter(|s| self.0.get(*s) != other.0.get(*s))
+            .collect()
+    }
+
+    /// As [`differing`](Self::differing), leaving out a set either side did not read.
+    pub fn drift(&self, other: &Self) -> Vec<&'static str> {
+        self.differing(other)
+            .into_iter()
+            .filter(|s| {
+                self.0.get(*s).map(String::as_str) != Some(UNCHECKED)
+                    && other.0.get(*s).map(String::as_str) != Some(UNCHECKED)
+            })
+            .collect()
+    }
+
+    fn set(&mut self, set: &str, digest: String) {
+        self.0.insert(set.to_owned(), digest);
+    }
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The keys' digest: the signing `kid`, then every verifying `kid` in order. A `kid` is the
+/// digest of its public key, so the same digest means the same keys.
+pub(crate) fn keys_digest(keys: &crate::issuer_keys::IssuerKeys) -> String {
+    let mut kids = keys.kids();
+    kids.sort();
+    sha_hex(
+        format!(
+            "signing {}\nverifying {}",
+            keys.issuer.key_id(),
+            kids.join(" ")
+        )
+        .as_bytes(),
+    )
+}
+
+pub(crate) fn agents_digest(clients: &crate::clientauth::ClientSets) -> String {
+    let (agents, peps) = clients.sha256();
+    sha_hex(format!("agents {agents}\npeps {peps}").as_bytes())
+}
+
+/// The digests of what this node enforces now, from memory.
+pub fn in_memory(state: &AppState) -> Digests {
+    let mut d = Digests::default();
+    d.set("keys", keys_digest(&state.keys()));
+    d.set(
+        "policies",
+        state
+            .loaded_policies
+            .snapshot()
+            .sha256
+            .clone()
+            .unwrap_or_else(|| NONE.to_owned()),
+    );
+    d.set(
+        "operators",
+        state.admin_credentials.snapshot().fingerprint(),
+    );
+    d.set("agents", agents_digest(&state.clients.snapshot()));
+    d.set(
+        "tls",
+        state
+            .main_tls
+            .as_ref()
+            .map_or_else(|| NONE.to_owned(), |t| t.current().leaf_sha256_hex()),
+    );
+    d
+}
+
+/// The digests of this node's files, read as the reloads read them, and the checkpoint keys
+/// its keys file lists (to check a signed record with).
+pub(crate) struct OnDisk {
+    pub(crate) digests: Digests,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) keys: Option<attenuo_audit::CheckpointKeys>,
+}
+
+/// Read this node's files as the reloads do, and put nothing in force. A set the server
+/// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
+/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` are
+/// [`UNCHECKED`] (reading them connects to Vault).
+///
+/// # Errors
+///
+/// A file that cannot be read or that a reload would refuse, as text.
+pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
+    let mut d = in_memory(state);
+    let mut keys = Some(state.keys().checkpoint_keys.clone());
+    if let Some(path) = state.policies_path.clone() {
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("policies: reading {}: {e}", path.display()))?;
+        d.set("policies", sha_hex(text.as_bytes()));
+    }
+    if let Some(path) = state.config_path.clone() {
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
+            .map_err(|e| format!("keys: {e:#}"))?;
+        // Keys: as the keys reload reads them.
+        let current = state.keys();
+        let issuer = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
+            // Reading the keys of a Vault issuer connects to Vault: not between takeovers.
+            (Some(_), _) => None,
+            (None, Some(signing)) => Some(
+                crate::issuer_keys::read_key_files(
+                    current.issuer.config().clone(),
+                    signing,
+                    &file.issuer.previous_key_paths,
+                )
+                .await
+                .map_err(|e| format!("keys: {e}"))?,
+            ),
+            (None, None) => {
+                return Err("keys: the file sets no [issuer] private_key_pem_path".into());
+            }
+        };
+        match issuer {
+            Some(issuer) => {
+                let read = crate::issuer_keys::IssuerKeys::new(issuer)
+                    .map_err(|e| format!("keys: {e:#}"))?;
+                d.set("keys", keys_digest(&read));
+                keys = Some(read.checkpoint_keys.clone());
+            }
+            None => {
+                d.set("keys", UNCHECKED.to_owned());
+                keys = None;
+            }
+        }
+        // Operators: as the operators reload reads them.
+        let operators = crate::operators::operators_from_toml(&text)
+            .and_then(|ops| state.admin_credentials.snapshot().with_operators(&ops))
+            .map_err(|e| format!("operators: {e:#}"))?;
+        d.set("operators", operators.fingerprint());
+        // Agents and PEPs: as the agents reload checks them (it reads the CA files and CRLs).
+        let (agents, peps) = (file.agents.clone(), file.peps.clone());
+        let clients = state
+            .blocking(move |s| s.client_rules.check(&agents, &peps, s.now()))
+            .await
+            .map_err(|e| format!("agents: {e:#}"))?
+            .0;
+        d.set("agents", agents_digest(&clients));
+    }
+    if let Some(tls) = state.main_tls.clone() {
+        let leaf = state
+            .blocking(move |s| tls.read_new(s.now()).map(|m| m.leaf_sha256_hex()))
+            .await
+            .map_err(|e| format!("tls: {}", e.reload_message()))?;
+        d.set("tls", leaf);
+    }
+    Ok(OnDisk { digests: d, keys })
+}
+
+/// The seam of plan PR 8's rollback checks (ADR-0037 section 7): a takeover runs them after
+/// the digest check and before the promotion record. Not built: always `Ok`, and every
+/// promotion record says so (`rollback_check`).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+#[allow(clippy::unnecessary_wraps)]
+fn rollback_checks(_state: &AppState) -> Result<(), String> {
+    Ok(())
+}
+
+/// How a record held back during a takeover is written once the promotion record is in.
+pub(crate) enum Held {
+    /// As [`crate::routes::audit_admin`] writes it: a failure to write it fails the takeover.
+    Strict,
+    /// As [`crate::routes::audit_taken_action`] writes it: a failure is logged and counted.
+    Taken {
+        slack: crate::routes::Slack,
+        actor: crate::operators::AdminIdentity,
+        tool: &'static str,
+        arguments: Value,
+    },
+}
+
+/// A record a takeover's reload made, held back so that the promotion record comes first.
+pub(crate) struct Pending {
+    record: attenuo_core::DecisionRecord,
+    held: Held,
+}
+
+/// The records of the takeover attempt that runs now, held back until its promotion record
+/// is written; `None` outside a takeover.
+pub(crate) type HeldRecords = std::sync::Mutex<Option<(u64, Vec<Pending>)>>;
+
+/// Hold `record` back when the work on this thread is a takeover's (its records come after
+/// the promotion record), and answer `None`; otherwise give it back to be written now.
+pub(crate) fn hold(
+    state: &AppState,
+    record: attenuo_core::DecisionRecord,
+    held: Held,
+) -> Option<attenuo_core::DecisionRecord> {
+    let Some(crate::cluster::Scope::Takeover { attempt, .. }) = crate::cluster::Scope::current()
+    else {
+        return Some(record);
+    };
+    let mut slot = state
+        .leadership
+        .held_records
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match slot.as_mut() {
+        Some((a, list)) if *a == attempt => {
+            list.push(Pending { record, held });
+            None
+        }
+        // A step of an attempt that ended (cut off at its time limit): what it changed was
+        // put back, and its record is not written.
+        Some(_) => {
+            tracing::warn!(
+                tool = %record.tool,
+                "a record of a takeover attempt that ended is not written"
+            );
+            None
+        }
+        None => Some(record),
+    }
+}
+
+/// Start holding back the records of the takeover attempt that runs on this task.
+pub(crate) fn begin_holding(state: &AppState) {
+    let attempt = match crate::cluster::Scope::current() {
+        Some(crate::cluster::Scope::Takeover { attempt, .. }) => attempt,
+        _ => return,
+    };
+    let old = state
+        .leadership
+        .held_records
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace((attempt, Vec::new()));
+    if let Some((_, list)) = old.filter(|(_, l)| !l.is_empty()) {
+        tracing::warn!(
+            records = list.len(),
+            "the records of a takeover attempt cut off at its time limit are not written: \
+             what it changed was put back"
+        );
+    }
+}
+
+/// Stop holding back records, and hand over those held.
+pub(crate) fn end_holding(state: &AppState) -> Vec<Pending> {
+    state
+        .leadership
+        .held_records
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .map(|(_, l)| l)
+        .unwrap_or_default()
+}
+
+/// Write the held records in order. With `strict`, the first [`Held::Strict`] record that
+/// cannot be written stops it with an error; without, every failure is only logged (a
+/// takeover that failed already).
+async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> Result<(), String> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    state
+        .blocking(move |s| {
+            for p in held {
+                match p.held {
+                    Held::Strict => {
+                        let tool = p.record.tool.clone();
+                        let r = s.metrics.time_audit_append(|| {
+                            attenuo_audit::AuditSink::append(s.audit.as_ref(), p.record)
+                        });
+                        if let Err(e) = r {
+                            tracing::error!(tool, error = %e, "a takeover's record could not be written");
+                            if strict {
+                                return Err(format!(
+                                    "the record of {tool} could not be written: the node does \
+                                     not serve"
+                                ));
+                            }
+                        }
+                    }
+                    Held::Taken {
+                        slack,
+                        actor,
+                        tool,
+                        arguments,
+                    } => {
+                        let _ = crate::routes::append_taken(
+                            s, &actor, tool, &arguments, p.record, slack,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// The end of a takeover whose reload failed: its held records are written as they can be,
+/// so the log shows what it reloaded before the refusal, then the refusal.
+pub(crate) async fn reload_failed(state: &Arc<AppState>) {
+    let held = end_holding(state);
+    let _ = write_held(state, held, false).await;
+}
+
+/// The takeover's steps after its reload, which put the files in force and held its records
+/// back: on Postgres, compare the digests of what is now in force with the newest record of
+/// the digests in force (signed by a key the file lists); run the rollback checks (a seam);
+/// write the promotion record, then the reload's records; record the digests in force at the
+/// new epoch. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
+/// reload put in force is put back, the node does not serve and steps down.
+///
+/// # Errors
+///
+/// Why the takeover may not go on, as text.
+pub(crate) async fn promote(
+    state: &Arc<AppState>,
+    (term, epoch): (u64, u64),
+) -> Result<(), String> {
+    let held = end_holding(state);
+    #[cfg(feature = "postgres")]
+    if state.leadership.cluster_store().is_some() {
+        return promote_on_postgres(state, (term, epoch), held).await;
+    }
+    let _ = (term, epoch);
+    write_held(state, held, true).await
+}
+
+#[cfg(feature = "postgres")]
+async fn promote_on_postgres(
+    state: &Arc<AppState>,
+    (term, epoch): (u64, u64),
+    held: Vec<Pending>,
+) -> Result<(), String> {
+    let memory = in_memory(state);
+    let combined = memory.combined();
+    let found = state
+        .blocking(|s| {
+            s.leadership
+                .cluster_store()
+                .map(attenuo_audit::ClusterStore::newest_in_force)
+                .transpose()
+        })
+        .await
+        .map_err(|e| format!("the digests in force could not be read: {e}"))?
+        .flatten();
+    let node = state.leadership.node_id().unwrap_or_default().to_owned();
+    let keys = state.keys().checkpoint_keys.clone();
+    // What differs from the digests in force: every set when their record does not verify
+    // under a key the file lists, or does not parse.
+    let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<&str>) = match &found
+    {
+        None => (None, None, Vec::new()),
+        Some(row) => match (row.verify(&keys), Digests::parse(&row.digests)) {
+            (Ok(()), Some(old)) => {
+                let d = memory.differing(&old);
+                (Some(row.epoch), Some(old), d)
+            }
+            (Err(why), _) => {
+                tracing::error!(
+                    in_force_epoch = row.epoch,
+                    in_force_seq = row.seq,
+                    kid = %row.kid,
+                    why = %why,
+                    "the newest record of the digests in force does not verify under a key \
+                     this node's keys file lists"
+                );
+                (Some(row.epoch), None, SETS.to_vec())
+            }
+            (Ok(()), None) => (Some(row.epoch), None, SETS.to_vec()),
+        },
+    };
+    let accepted = state
+        .leadership
+        .accepted_digests()
+        .filter(|a| *a == combined);
+    if !differs.is_empty() && accepted.is_none() {
+        let counters = state.leadership.counters();
+        for set in &differs {
+            if let Some(i) = SETS.iter().position(|s| s == set) {
+                counters.takeover_digest_mismatches[i]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                counters.digest_drift[i].store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let sets = differs.join(", ");
+        tracing::error!(
+            term,
+            epoch,
+            differing = %sets,
+            combined = %combined,
+            "takeover refused: this node's files differ from the ones the last leader \
+             enforced (cluster_digest_mismatch); copy the leader's files here, or accept these \
+             files for one takeover"
+        );
+        let args = json!({
+            "old_epoch": old_epoch,
+            "new_epoch": epoch,
+            "node_id": node,
+            "digests": memory.0,
+            "in_force_digests": old_digests.as_ref().map(|d| d.0.clone()),
+            "differing": differs,
+        });
+        let _ = write_held(state, held, false).await;
+        let _ = state
+            .blocking(move |s| {
+                crate::routes::audit_admin(
+                    s,
+                    &crate::takeover::who(),
+                    attenuo_audit::PROMOTE_TOOL,
+                    attenuo_core::Decision::Deny,
+                    "cluster_digest_mismatch",
+                    Vec::new(),
+                    args,
+                    s.now(),
+                )
+            })
+            .await
+            .inspect_err(|e| {
+                tracing::error!(error = ?e.detail, "the refused promotion was not audited");
+            });
+        return Err(format!(
+            "cluster_digest_mismatch: this node's files differ from the digests in force in \
+             {sets}"
+        ));
+    }
+    rollback_checks(state)?;
+    // The promotion record: the first record of the term. With no digest differing it may
+    // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
+    // first leader, or files an operator accepted) it is written first, or the node does not
+    // serve.
+    let no_drift = found.is_some() && differs.is_empty();
+    let args = json!({
+        "old_epoch": old_epoch,
+        "new_epoch": epoch,
+        "term": term,
+        "node_id": node,
+        "digests": memory.0,
+        "in_force_digests": old_digests.as_ref().map(|d| d.0.clone()),
+        "differing": differs,
+        "first_leader": found.is_none(),
+        "accepted_digests": accepted,
+        "rollback_check": "not built (plan PR 8)",
+    });
+    let written = state
+        .blocking(move |s| {
+            let reason = if no_drift {
+                attenuo_audit::PROMOTE_NO_DRIFT
+            } else {
+                crate::routes::REASON_ADMIN_ACTION
+            };
+            let record = crate::routes::admin_record(
+                &crate::takeover::who(),
+                attenuo_audit::PROMOTE_TOOL,
+                attenuo_core::Decision::Allow,
+                reason,
+                Vec::new(),
+                args,
+                s.now(),
+            );
+            s.metrics.time_audit_append(|| {
+                if no_drift {
+                    s.audit.append_with_slack(record)
+                } else {
+                    attenuo_audit::AuditSink::append(s.audit.as_ref(), record)
+                }
+            })
+        })
+        .await;
+    if let Err(e) = written {
+        return Err(format!(
+            "the promotion record could not be written ({e}): the node does not serve"
+        ));
+    }
+    write_held(state, held, true).await?;
+    let json = memory.json();
+    state
+        .blocking(move |s| {
+            let store = s
+                .leadership
+                .cluster_store()
+                .ok_or_else(|| "no cluster store".to_owned())?;
+            store
+                .record_in_force(epoch, &json, &s.keys().issuer.detached_signer())
+                .map(|_| ())
+                .map_err(|e| format!("the digests in force could not be recorded: {e}"))
+        })
+        .await?;
+    let counters = state.leadership.counters();
+    for d in &counters.digest_drift {
+        d.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(a) = &accepted {
+        state.leadership.accepted_digests_used(a);
+    }
+    tracing::info!(
+        term,
+        epoch,
+        old_epoch,
+        first_leader = found.is_none(),
+        accepted = accepted.is_some(),
+        "promotion recorded (cluster.promote); the digests in force are this node's"
+    );
+    Ok(())
+}
+
+/// The record of a leader's reload in the digests in force, held from before the reload's
+/// own record to its swap ([`record_change`]). Dropped without [`done`](Self::done) (the
+/// reload failed after the record), the digests of what is in memory are recorded again.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) struct InForceWrite<'a> {
+    state: &'a AppState,
+    epoch: u64,
+    done: bool,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl InForceWrite<'_> {
+    /// The reload put its set in force.
+    pub(crate) fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for InForceWrite<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(store) = self.state.leadership.cluster_store() {
+            let digests = in_memory(self.state);
+            if let Err(e) = store.record_in_force(
+                self.epoch,
+                &digests.json(),
+                &self.state.keys().issuer.detached_signer(),
+            ) {
+                tracing::error!(
+                    error = %e,
+                    "a reload failed after it recorded its digests in force, and the digests \
+                     of what is in force could not be recorded again: a standby with the \
+                     reload's files may take over"
+                );
+            }
+        }
+        let _ = self.epoch;
+    }
+}
+
+/// Record, on a leader on Postgres serving a term, the digests in force with `set` at
+/// `digest`, signed by `signer` (the key in force when `None`): before a reload writes its
+/// own record and swaps. The returned write holds the leader's in-force lock until it is
+/// dropped; the reload calls [`InForceWrite::done`] once its swap is made. `None` where no
+/// record is kept: SQLite, a node with no cluster store, a takeover's own reloads (the
+/// takeover records once, at its end).
+///
+/// # Errors
+///
+/// `503 cluster_in_force_unrecorded` when the record could not be written: the reload is
+/// refused and nothing changes.
+pub(crate) fn record_change<'a>(
+    state: &'a AppState,
+    set: &str,
+    digest: String,
+    signer: Option<&attenuo_token::DetachedSigner>,
+) -> Result<Option<InForceWrite<'a>>, ApiError> {
+    #[cfg(feature = "postgres")]
+    {
+        let Some(store) = state.leadership.cluster_store() else {
+            return Ok(None);
+        };
+        let Some(crate::cluster::Scope::Term { epoch, .. }) = crate::cluster::Scope::current()
+        else {
+            return Ok(None);
+        };
+        let lock = state
+            .leadership
+            .in_force_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut digests = in_memory(state);
+        digests.set(set, digest);
+        let own;
+        let signer = match signer {
+            Some(s) => s,
+            None => {
+                own = state.keys().issuer.detached_signer();
+                &own
+            }
+        };
+        store
+            .record_in_force(epoch, &digests.json(), signer)
+            .map_err(|e| {
+                tracing::error!(set, error = %e, "the digests in force could not be recorded: the reload is refused");
+                ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "the reload passed its checks but the cluster's record of the digests in \
+                     force could not be written, so it was not applied; what was in force \
+                     stays in force",
+                )
+                .with_code("cluster_in_force_unrecorded")
+            })?;
+        Ok(Some(InForceWrite {
+            state,
+            epoch,
+            done: false,
+            _lock: lock,
+        }))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (state, set, digest, signer);
+        Ok(None)
+    }
+}
+
+/// Store, on a leader on Postgres serving a term, the ceiling of every key `plan` keeps under
+/// one that `listed` (the new keys file) does not list, signed by `signer` (the new signing
+/// key): a node that takes over or starts later trusts such a key up to that ceiling only.
+/// A row there already for that key and signer is kept; when it is not the one wanted (a
+/// planted row, or a lower ceiling stored before) that is logged and counted, and the lower
+/// or failing row wins for readers, which fails closed.
+///
+/// # Errors
+///
+/// `503 key_ceiling_unrecorded` when a ceiling could not be written: the keys reload is
+/// refused and nothing changes.
+pub(crate) fn record_key_ceilings(
+    state: &AppState,
+    plan: &attenuo_audit::CheckpointTrust,
+    listed: &attenuo_audit::CheckpointKeys,
+    signer: &attenuo_token::DetachedSigner,
+) -> Result<(), ApiError> {
+    #[cfg(feature = "postgres")]
+    {
+        let Some(store) = state.leadership.cluster_store() else {
+            return Ok(());
+        };
+        if !matches!(
+            crate::cluster::Scope::current(),
+            Some(crate::cluster::Scope::Term { .. })
+        ) {
+            return Ok(());
+        }
+        for (kid, key, ceiling) in plan.ceilings() {
+            if listed.contains(kid) {
+                continue;
+            }
+            let written = store
+                .record_key_ceiling(kid, key, ceiling, signer)
+                .map_err(|e| {
+                    tracing::error!(kid, error = %e, "a key ceiling could not be stored: the keys reload is refused");
+                    ApiError::new(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "the keys reload passed its checks but the ceiling of a dropped audit \
+                         key could not be stored, so it was not applied; the keys in force are \
+                         unchanged",
+                    )
+                    .with_code("key_ceiling_unrecorded")
+                })?;
+            match written {
+                attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
+                attenuo_audit::CeilingWrite::Inserted(at) => {
+                    state
+                        .leadership
+                        .counters()
+                        .key_ceiling_conflicts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        kid,
+                        wanted = ceiling,
+                        stored = at,
+                        "a key ceiling was capped at the audit head: its row does not verify, \
+                         so a node that takes over does not trust the key at all"
+                    );
+                }
+                attenuo_audit::CeilingWrite::Present(row) => {
+                    let verifies = row.verify(listed).is_ok();
+                    if !verifies || row.ceiling != ceiling {
+                        state
+                            .leadership
+                            .counters()
+                            .key_ceiling_conflicts
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            kid,
+                            wanted = ceiling,
+                            stored = row.ceiling,
+                            verifies,
+                            "a key ceiling row of this key and signer was there already, and is \
+                             not the one this leader would store: readers take the lowest \
+                             ceiling that verifies, and none from a row that does not"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (state, plan, listed, signer);
+        Ok(())
+    }
+}
+
+/// How often a node on Postgres writes its own row in `cluster_nodes`.
+pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What this node says of itself in `cluster_nodes`, and the drift it found: the digests of
+/// its files and of what it holds in memory, the sets whose files differ from the digests in
+/// force, and its clock gap.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+async fn own_report(state: &Arc<AppState>) -> (Value, Vec<&'static str>) {
+    let files = on_disk(state).await;
+    let memory = in_memory(state);
+    #[cfg(feature = "postgres")]
+    let in_force = state
+        .blocking(|s| {
+            s.leadership
+                .cluster_store()
+                .map(attenuo_audit::ClusterStore::newest_in_force)
+                .transpose()
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    #[cfg(not(feature = "postgres"))]
+    let in_force: Option<()> = None;
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut drift = Vec::new();
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut verified: Option<bool> = None;
+    #[cfg(feature = "postgres")]
+    if let (Ok(f), Some(row)) = (&files, &in_force) {
+        let ok = f.keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
+        verified = Some(ok);
+        match Digests::parse(&row.digests) {
+            Some(old) if ok => drift = f.digests.drift(&old),
+            _ => drift = SETS.to_vec(),
+        }
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = &in_force;
+    let report = json!({
+        "files": match &files {
+            Ok(f) => json!({"digests": f.digests.0, "combined": f.digests.combined()}),
+            Err(e) => json!({"error": e}),
+        },
+        "in_memory": {"digests": memory.0, "combined": memory.combined()},
+        "drift": drift,
+        "in_force_verified": verified,
+        "clock_skew_seconds": clock_seconds(state),
+    });
+    (report, drift)
+}
+
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn clock_seconds(state: &AppState) -> Option<f64> {
+    #[cfg(feature = "postgres")]
+    {
+        state
+            .leadership
+            .clock_skew()
+            .and_then(|(s, _)| s)
+            .map(|s| s.seconds())
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+/// Write this node's row in `cluster_nodes` now, and set the drift gauge. Nothing without a
+/// cluster store.
+///
+/// # Errors
+///
+/// The store's refusal, as text.
+#[doc(hidden)]
+pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
+    #[cfg(feature = "postgres")]
+    {
+        if state.leadership.cluster_store().is_none() {
+            return Ok(());
+        }
+        let (report, drift) = own_report(state).await;
+        let counters = state.leadership.counters();
+        for (i, set) in SETS.iter().enumerate() {
+            counters.digest_drift[i].store(
+                u64::from(drift.contains(set)),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if !drift.is_empty() {
+            tracing::warn!(
+                differing = %drift.join(", "),
+                "this node's files differ from the digests in force: it would not take over"
+            );
+        }
+        let (role, epoch) = role_and_epoch(state);
+        state
+            .blocking(move |s| {
+                s.leadership
+                    .cluster_store()
+                    .map_or(Ok(()), |c| c.report(role, epoch, &report))
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = state;
+        Ok(())
+    }
+}
+
+fn role_and_epoch(state: &AppState) -> (&'static str, u64) {
+    match state.leadership.state().role {
+        crate::cluster::Role::Leader { epoch } => ("leader", epoch),
+        crate::cluster::Role::Standby => ("standby", 0),
+        crate::cluster::Role::Unknown => ("unknown", 0),
+    }
+}
+
+/// Write this node's row every [`REPORT_EVERY`] until `stop` resolves (Postgres; nothing
+/// otherwise). A failed report is logged once until one succeeds.
+pub(crate) async fn report_ticks(
+    state: Arc<AppState>,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(stop);
+    let mut tick = tokio::time::interval(REPORT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = false;
+    loop {
+        tokio::select! {
+            () = &mut stop => return,
+            _ = tick.tick() => {}
+        }
+        match report_now(&state).await {
+            Ok(()) => failing = false,
+            Err(e) => {
+                if !failing {
+                    tracing::warn!(error = %e, "this node's cluster report was not written");
+                }
+                failing = true;
+            }
+        }
+    }
+}
+
+/// Whether this server writes a cluster report (it has a cluster store).
+pub(crate) fn reports(state: &AppState) -> bool {
+    #[cfg(feature = "postgres")]
+    {
+        state.leadership.cluster_store().is_some()
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = state;
+        false
+    }
+}
+
+/// `GET /admin/cluster` (role `admin`, every node): this node's role, epoch, term and clock
+/// gap; the lease's holder and expiry; the digests of this node's files and of what it holds
+/// in memory; the newest record of the digests in force and whether it verifies under this
+/// node's keys file; the sets whose files differ from it (`drift`); each node's row (last
+/// seen, digests, drift, clock gap); and the stored ceilings of dropped audit keys, each with
+/// whether it verifies here. Reads only: a standby serves it. On SQLite, the one node: no
+/// lease, no record, no other node.
+///
+/// # Errors
+///
+/// 500 `server_error` when the cluster tables cannot be read.
+pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let files = on_disk(&state).await;
+    let memory = in_memory(&state);
+    let leadership = &state.leadership;
+    let rs = leadership.state();
+    let (role, _) = role_and_epoch(&state);
+    let serving = leadership.serving();
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut body = json!({
+        "single_node": leadership.is_single(),
+        "node": {
+            "role": role,
+            "serving": serving.is_some(),
+            "term": rs.term,
+            "epoch": match rs.role {
+                crate::cluster::Role::Leader { epoch } => Some(epoch),
+                _ => None,
+            },
+        },
+        "files": match &files {
+            Ok(f) => json!({"digests": f.digests.0, "combined": f.digests.combined()}),
+            Err(e) => json!({"error": e}),
+        },
+        "in_memory": {"digests": memory.0, "combined": memory.combined()},
+        "accepted_digests": leadership.accepted_digests(),
+        "lease": Value::Null,
+        "clock": Value::Null,
+        "in_force": Value::Null,
+        "drift": Vec::<&str>::new(),
+        "nodes": Vec::<Value>::new(),
+        "key_ceilings": Vec::<Value>::new(),
+    });
+    #[cfg(feature = "postgres")]
+    if leadership.cluster_store().is_some() {
+        body["node"]["id"] = json!(leadership.node_id());
+        if let Some((skew, bound)) = leadership.clock_skew() {
+            body["clock"] = json!({
+                "skew_seconds": skew.map(|s| s.seconds()),
+                "uncertainty_seconds": skew.map(|s| s.uncertainty_micros as f64 / 1e6),
+                "max_seconds": bound.as_secs_f64(),
+                "over_bound": skew.is_some_and(|s| s.exceeds(bound)),
+            });
+        }
+        let keys = files.as_ref().ok().and_then(|f| f.keys.clone());
+        let read = state
+            .blocking(move |s| {
+                let store = s.leadership.cluster_store().expect("checked above");
+                Ok::<_, attenuo_audit::AuditError>((
+                    store.lease()?,
+                    store.newest_in_force()?,
+                    store.nodes()?,
+                    store.key_ceilings()?,
+                ))
+            })
+            .await?;
+        let (lease, in_force, nodes, ceilings) = read;
+        body["lease"] = json!({
+            "holder": lease.holder,
+            "epoch": lease.epoch,
+            "until": lease.until,
+            "expired": lease.expired,
+        });
+        if let Some(row) = &in_force {
+            let verified = keys.as_ref().is_some_and(|k| row.verify(k).is_ok());
+            let old = Digests::parse(&row.digests);
+            body["in_force"] = json!({
+                "epoch": row.epoch,
+                "seq": row.seq,
+                "node_id": row.node_id,
+                "kid": row.kid,
+                "recorded_at": row.recorded_at,
+                "digests": old.as_ref().map(|d| d.0.clone()),
+                "verified": verified,
+            });
+            body["drift"] = match (&files, &old) {
+                (Ok(f), Some(old)) if verified => json!(f.digests.drift(old)),
+                _ => json!(SETS),
+            };
+        }
+        body["nodes"] = nodes
+            .into_iter()
+            .map(|n| {
+                json!({
+                    "node_id": n.node_id,
+                    "role": n.role,
+                    "epoch": n.epoch,
+                    "first_seen": n.first_seen,
+                    "last_seen": n.last_seen,
+                    "seen_seconds_ago": n.seen_ms_ago as f64 / 1000.0,
+                    "files": n.report.get("files"),
+                    "in_memory": n.report.get("in_memory"),
+                    "drift": n.report.get("drift"),
+                    "clock_skew_seconds": n.report.get("clock_skew_seconds"),
+                })
+            })
+            .collect();
+        body["key_ceilings"] = ceilings
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "kid": c.kid,
+                    "signer_kid": c.signer_kid,
+                    "ceiling": c.ceiling,
+                    "recorded_at": c.recorded_at,
+                    "verified": keys.as_ref().is_some_and(|k| c.verify(k).is_ok()),
+                })
+            })
+            .collect();
+    }
+    Ok(Json(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digests(pairs: &[(&str, &str)]) -> Digests {
+        Digests(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn digests_differ_by_set_and_combine_in_one_order() {
+        let a = digests(&[("keys", "1"), ("policies", "2"), ("tls", NONE)]);
+        let b = digests(&[("tls", NONE), ("policies", "3"), ("keys", "1")]);
+        assert_eq!(a.differing(&b), ["policies"]);
+        assert_eq!(a.differing(&a), Vec::<&str>::new());
+        // Missing on one side: differs.
+        let c = digests(&[("keys", "1"), ("policies", "2")]);
+        assert_eq!(a.differing(&c), ["tls"]);
+        // The combined digest does not depend on the order the sets were set in.
+        let d = digests(&[("policies", "2"), ("tls", NONE), ("keys", "1")]);
+        assert_eq!(a.combined(), d.combined());
+        assert_ne!(a.combined(), b.combined());
+        assert_eq!(Digests::parse(&a.json()), Some(a.clone()));
+        assert_eq!(Digests::parse("[1]"), None);
+    }
+
+    #[test]
+    fn a_set_not_read_is_no_drift_but_still_differs() {
+        let a = digests(&[("keys", UNCHECKED), ("policies", "2")]);
+        let b = digests(&[("keys", "9"), ("policies", "2")]);
+        assert!(a.drift(&b).is_empty());
+        assert_eq!(a.differing(&b), ["keys"]);
+    }
+}

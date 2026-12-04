@@ -205,6 +205,22 @@ pub struct ClusterCounters {
     pub admitted: AtomicU64,
     /// Runs of the background jobs, by [`Job`] (tests read them).
     pub job_runs: [AtomicU64; 3],
+    /// Takeovers refused because the digests of this node's files differ from the digests
+    /// in force, by set ([`crate::cluster_status::SETS`]).
+    pub takeover_digest_mismatches: [AtomicU64; 5],
+    /// Whether this node's files differ from the digests in force, by set, at its last check
+    /// (`1`) or not (`0`).
+    pub digest_drift: [AtomicU64; 5],
+    /// Takeovers this node did not try because its clock was too far from the database's.
+    pub takeover_skew_refusals: AtomicU64,
+    /// The last gap between this node's clock and the database's, in microseconds (the
+    /// database's less this node's), and whether one was measured.
+    pub clock_skew_micros: std::sync::atomic::AtomicI64,
+    /// Whether [`clock_skew_micros`](Self::clock_skew_micros) holds a measure.
+    pub clock_skew_known: std::sync::atomic::AtomicBool,
+    /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
+    /// lower ceiling stored before).
+    pub key_ceiling_conflicts: AtomicU64,
 }
 
 /// The background jobs that run on the leader only.
@@ -276,6 +292,20 @@ pub struct Leadership {
     backoff: Arc<std::sync::Mutex<Backoff>>,
     /// The longest a takeover reload may run.
     reload_timeout: std::sync::Mutex<Duration>,
+    /// Held by a leader's reload from the record of the digests in force to its swap, so
+    /// that two reloads of different sets never record each other's sets out of date
+    /// ([`crate::cluster_status`]).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) in_force_lock: std::sync::Mutex<()>,
+    /// The combined digest an operator accepted for the next takeover only
+    /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
+    accepted_digests: std::sync::Mutex<Option<String>>,
+    /// The records of the takeover attempt that runs, held back until its promotion record
+    /// is written ([`crate::cluster_status::hold`]).
+    pub(crate) held_records: crate::cluster_status::HeldRecords,
+    /// The cluster tables (Postgres).
+    #[cfg(feature = "postgres")]
+    cluster_store: std::sync::OnceLock<attenuo_audit::ClusterStore>,
 }
 
 impl std::fmt::Debug for Leadership {
@@ -322,6 +352,49 @@ impl Leadership {
             counters,
             backoff,
             reload_timeout: std::sync::Mutex::new(reload_timeout),
+            in_force_lock: std::sync::Mutex::new(()),
+            accepted_digests: std::sync::Mutex::new(None),
+            held_records: std::sync::Mutex::new(None),
+            #[cfg(feature = "postgres")]
+            cluster_store: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Let the next takeover of this node go ahead although the digests of its files differ
+    /// from the digests in force (or the record of those does not verify), when the files'
+    /// combined digest is `combined` (as `GET /admin/cluster` shows it under
+    /// `files.combined`): for a change made on purpose while no leader ran. Used once, by the
+    /// first takeover that succeeds with it; the promotion record names it. Replaces an
+    /// earlier one not used yet.
+    pub fn accept_cluster_digests(&self, combined: &str) {
+        tracing::warn!(
+            combined,
+            "the next takeover accepts files that differ from the digests in force, if their \
+             combined digest is this one"
+        );
+        *self
+            .accepted_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(combined.to_owned());
+    }
+
+    /// The combined digest accepted for the next takeover, if any.
+    pub(crate) fn accepted_digests(&self) -> Option<String> {
+        self.accepted_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forget the accepted digest once a takeover used it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn accepted_digests_used(&self, combined: &str) {
+        let mut a = self
+            .accepted_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if a.as_deref() == Some(combined) {
+            *a = None;
         }
     }
 
@@ -997,6 +1070,8 @@ pub enum Listener {
 }
 
 const MAIN: &[Listener] = &[Listener::Main];
+/// Where the admin routes are mounted: the main listener, or `[admin] listen`.
+const ADMIN: &[Listener] = &[Listener::Main, Listener::Admin];
 const CONSOLE: &[Listener] = &[Listener::Console];
 
 /// The routes every node serves, leader or not, by router, each with the reason. Every other
@@ -1013,6 +1088,12 @@ pub const ANY_NODE_ROUTES: &[(&[Listener], &str, &str)] = &[
         MAIN,
         "/leaderz",
         "says whether this node leads; load balancers route on it",
+    ),
+    (
+        ADMIN,
+        "/admin/cluster",
+        "reads only (role admin): what this node holds, its files' digests and the cluster \
+         tables, so a standby shows its own drift",
     ),
     (CONSOLE, "/", "the console listener's redirect to its page"),
     (
@@ -1211,7 +1292,7 @@ pub(crate) mod lease {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use attenuo_audit::{Fence, LeaderLease, LeaderRole};
+    use attenuo_audit::{ClockSkew, Fence, LeaderLease, LeaderRole};
     use tokio::sync::watch;
 
     use super::{publish, Backoff, ClusterCounters, Role, RoleState};
@@ -1241,6 +1322,10 @@ pub(crate) mod lease {
         answered: Arc<Mutex<Option<Instant>>>,
         commands: Mutex<Option<mpsc::Sender<Command>>>,
         thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        /// The last clock gap the lease measured.
+        skew: Arc<Mutex<Option<ClockSkew>>>,
+        /// The bound of the clock gap ([`attenuo_audit::LeaderConfig::max_clock_skew`]).
+        max_skew: Duration,
     }
 
     /// The longest wait after ticks that panicked, in renewal periods.
@@ -1260,7 +1345,13 @@ pub(crate) mod lease {
             let ttl = lease.config().ttl;
             let every = lease.config().renew_every;
             let answered = Arc::new(Mutex::new(None));
+            let skew = Arc::new(Mutex::new(None));
+            let max_skew = lease.config().max_clock_skew;
             let mut ticker = Ticker {
+                skew: Arc::clone(&skew),
+                max_skew,
+                skew_logged: false,
+                refusals_seen: 0,
                 fence: fence.clone(),
                 role,
                 answered: answered.clone(),
@@ -1282,7 +1373,19 @@ pub(crate) mod lease {
                 answered,
                 commands: Mutex::new(Some(tx)),
                 thread: Mutex::new(Some(thread)),
+                skew,
+                max_skew,
             })
+        }
+
+        pub(super) fn clock_skew(&self) -> (Option<ClockSkew>, Duration) {
+            (
+                *self
+                    .skew
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                self.max_skew,
+            )
         }
 
         pub(super) fn node_id(&self) -> &str {
@@ -1345,6 +1448,13 @@ pub(crate) mod lease {
         panics_in_a_row: u32,
         /// The node's wait after failed takeover reloads: no takeover while it runs.
         backoff: Arc<Mutex<Backoff>>,
+        /// Where the last clock gap goes ([`LeaseNode::clock_skew`]).
+        skew: Arc<Mutex<Option<ClockSkew>>>,
+        max_skew: Duration,
+        /// Whether the gap past the bound was logged, so it is logged once per episode.
+        skew_logged: bool,
+        /// The lease's refusals for the clock counted so far.
+        refusals_seen: u64,
     }
 
     impl Ticker {
@@ -1478,6 +1588,7 @@ pub(crate) mod lease {
             } else {
                 lease.tick()
             };
+            self.clock(lease, &out);
             let role = match &out {
                 Ok(LeaderRole::Leader { epoch }) => Role::Leader { epoch: *epoch },
                 Ok(LeaderRole::Standby { .. }) => Role::Standby,
@@ -1507,6 +1618,68 @@ pub(crate) mod lease {
             }
             publish(&self.role, role);
             out.map(|_| role).map_err(|e| e.to_string())
+        }
+    }
+
+    impl Ticker {
+        /// Keep the clock gap the tick measured, count the takeovers it refused for it, and
+        /// log a gap past the bound loudly, once until it is back within. A leader keeps
+        /// leading with such a gap: the lease runs on the database's clock and on this
+        /// process's monotonic clock (ADR-0037, PR 7b-2a as built).
+        fn clock(
+            &mut self,
+            lease: &LeaderLease,
+            out: &Result<LeaderRole, attenuo_audit::AuditError>,
+        ) {
+            use std::sync::atomic::Ordering;
+            let skew = lease.clock_skew();
+            *self
+                .skew
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = skew;
+            if let Some(s) = skew {
+                self.counters
+                    .clock_skew_micros
+                    .store(s.micros, Ordering::Relaxed);
+                self.counters
+                    .clock_skew_known
+                    .store(true, Ordering::Relaxed);
+            }
+            let refusals = lease.skew_refusals();
+            if refusals > self.refusals_seen {
+                self.counters
+                    .takeover_skew_refusals
+                    .fetch_add(refusals - self.refusals_seen, Ordering::Relaxed);
+                self.refusals_seen = refusals;
+                tracing::warn!(
+                    skew_seconds = skew.map(|s| s.seconds()),
+                    max_seconds = self.max_skew.as_secs_f64(),
+                    "this node did not take the leader lease over: its clock is further from \
+                     the database's than the bound"
+                );
+            }
+            let over = skew.is_some_and(|s| s.exceeds(self.max_skew));
+            if over && !self.skew_logged {
+                if matches!(out, Ok(LeaderRole::Leader { .. })) {
+                    tracing::error!(
+                        skew_seconds = skew.map(|s| s.seconds()),
+                        max_seconds = self.max_skew.as_secs_f64(),
+                        "this leader's clock is further from the database's than the bound: \
+                         token, lease and approval expiry are judged by a wrong clock; fix the \
+                         clock (it keeps leading)"
+                    );
+                } else {
+                    tracing::warn!(
+                        skew_seconds = skew.map(|s| s.seconds()),
+                        max_seconds = self.max_skew.as_secs_f64(),
+                        "this node's clock is further from the database's than the bound: it \
+                         does not take the leader lease over until it is back within"
+                    );
+                }
+                self.skew_logged = true;
+            } else if !over && skew.is_some() {
+                self.skew_logged = false;
+            }
         }
     }
 
@@ -1564,6 +1737,22 @@ impl Leadership {
     /// This node's id in the lease row, with a lease.
     pub fn node_id(&self) -> Option<&str> {
         self.node().map(lease::LeaseNode::node_id)
+    }
+
+    /// Give the node its cluster tables. The first call wins.
+    pub fn set_cluster_store(&self, store: attenuo_audit::ClusterStore) {
+        let _ = self.cluster_store.set(store);
+    }
+
+    /// The cluster tables, with a lease.
+    pub fn cluster_store(&self) -> Option<&attenuo_audit::ClusterStore> {
+        self.cluster_store.get()
+    }
+
+    /// The last gap measured between this node's clock and the database's, and the bound
+    /// above which it does not take over, with a lease.
+    pub fn clock_skew(&self) -> Option<(Option<attenuo_audit::ClockSkew>, Duration)> {
+        self.node().map(lease::LeaseNode::clock_skew)
     }
 
     /// The fence the node's stores share, with a lease.
@@ -2385,7 +2574,7 @@ mod tests {
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
-            ("lib.rs", 16, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own"),
+            ("lib.rs", 17, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node)"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: Scope::Serving"),
             ("sink.rs", 1, "the delivery thread: Scope::Serving"),
@@ -2569,13 +2758,13 @@ mod tests {
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
             ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
             ("authz/shared_policy.rs", 1, "the policy set in force: changed through change_memory"),
-            ("audit_export/mod.rs", 5, "the export thread's state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("audit_export/mod.rs", 5, "the export thread's state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 25, "the leadership's own state"),
+            ("cluster.rs", 36, "the leadership's own state: its role, counters and gauges, the clock gap, the in-force lock, the accepted digests and the records a takeover holds back (none of them a set in force)"),
             ("dpop.rs", 8, "proof jtis seen (only refuses more) and the liveness beat"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
@@ -2584,9 +2773,9 @@ mod tests {
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
             ("metrics.rs", 109, "metrics, read by no decision"),
-            ("notify.rs", 8, "the notifier threads' state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("notify.rs", 8, "the notifier threads' state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
-            ("sink.rs", 11, "the delivery thread's state (Scope::Serving; queued work per term is owed in PR 7b-2)"),
+            ("sink.rs", 11, "the delivery thread's state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
             ("state.rs", 5, "the loaded policies' digest (changed through change_memory) and the reload locks"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),

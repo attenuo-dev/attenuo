@@ -1,0 +1,545 @@
+//! The cluster tables of plan PR 7b-2a: each node's report (`cluster_nodes`), the digests in
+//! force (`cluster_in_force`) and the stored ceilings of dropped checkpoint keys
+//! (`audit_key_ceilings`); and the clock check of the lease. Each attack is made as the role
+//! that could make it: the runtime role where it has the grant, the superuser as a stand-in
+//! where only a grant made by mistake would let it. What the runtime role can still insert
+//! counts only when its signature verifies under a key the reader's keys file lists.
+
+use std::time::Duration;
+
+use attenuo_audit::{
+    AuditLog, AuditSink, CeilingWrite, ClusterStore, Fence, KeyCeiling, LeaderRole,
+    KEY_CEILING_CONTEXT,
+};
+use serde_json::json;
+
+use crate::audit::{issuer, keys, keys_of, roles_ready, signed};
+use crate::cluster::{leader, refused, Bare};
+use crate::common::record;
+use crate::{base, Schema};
+
+/// A leader of a fresh schema at epoch 1 (lease of 30 s), with its cluster store.
+fn led(db: &Bare, name: &str) -> (attenuo_audit::LeaderLease, ClusterStore) {
+    let mut lease = db.lease(name, 30_000, 1_000, 1_000);
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    let store = ClusterStore::open(&db.config, &lease.fence(), lease.node_id()).unwrap();
+    (lease, store)
+}
+
+/// The runtime role reads the cluster tables, and writes only what it must: a node report
+/// only through the function (and only its own row), a record of the digests in force only at
+/// the leader epoch in the name of its holder, a key ceiling only up to the audit head; and
+/// none of them is ever changed or removed, by it or by a superuser.
+#[test]
+fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
+    const TEST: &str = "the_runtime_role_cannot_rewrite_the_cluster_tables";
+    let Some(config) = base(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &config) {
+        return;
+    }
+    let db = Bare::new(TEST).unwrap();
+    let (lease, _) = led(&db, "a");
+    let me = lease.node_id().to_string();
+    let runtime = |stmt: &str| db.sql(&format!("SET LOCAL ROLE attenuo_runtime; {stmt}"));
+    let prune = |stmt: &str| db.sql(&format!("SET LOCAL ROLE attenuo_prune; {stmt}"));
+    let nonce = |b: u8| format!("'\\x{}'::bytea", hex::encode([b; 32]));
+
+    // Node reports: through the function only, and a row only by the process that made it.
+    runtime(&format!(
+        "SELECT cluster_node_report('n1', {}, 'standby', 1, '{{}}')",
+        nonce(1)
+    ))
+    .unwrap();
+    runtime(&format!(
+        "SELECT cluster_node_report('n1', {}, 'leader', 2, '{{\"a\":1}}')",
+        nonce(1)
+    ))
+    .unwrap();
+    refused(
+        runtime(&format!(
+            "SELECT cluster_node_report('n1', {}, 'leader', 2, '{{}}')",
+            nonce(2)
+        )),
+        "P0001",
+        "written only by the process that made it",
+    );
+    for bad in [
+        format!(
+            "SELECT cluster_node_report('n 2', {}, 'leader', 2, '{{}}')",
+            nonce(1)
+        ),
+        "SELECT cluster_node_report('n2', '\\x01'::bytea, 'leader', 2, '{}')".to_owned(),
+        format!(
+            "SELECT cluster_node_report('n2', {}, 'king', 2, '{{}}')",
+            nonce(1)
+        ),
+        format!(
+            "SELECT cluster_node_report('n2', {}, 'leader', -1, '{{}}')",
+            nonce(1)
+        ),
+        format!(
+            "SELECT cluster_node_report('n2', {}, 'leader', 1, repeat('x', 16385))",
+            nonce(1)
+        ),
+    ] {
+        refused(runtime(&bad), "P0001", "a node report names its node");
+    }
+    assert_eq!(
+        db.value("SELECT count(*) FROM cluster_nodes WHERE node_id = 'n1' AND epoch = 2"),
+        1
+    );
+    for stmt in [
+        "INSERT INTO cluster_nodes (node_id, nonce_sha256, role, epoch, report) VALUES \
+         ('x', sha256('\\x00'::bytea), 'leader', 1, '{}')"
+            .to_string(),
+        "UPDATE cluster_nodes SET role = 'leader'".to_string(),
+        "DELETE FROM cluster_nodes".to_string(),
+        "TRUNCATE cluster_nodes".to_string(),
+    ] {
+        refused(runtime(&stmt), "42501", "");
+        refused(prune(&stmt), "42501", "");
+    }
+    refused(
+        prune(&format!(
+            "SELECT cluster_node_report('n3', {}, 'leader', 1, '{{}}')",
+            nonce(3)
+        )),
+        "42501",
+        "",
+    );
+
+    // Digests in force: only at the leader epoch now, in its holder's name.
+    let in_force = |epoch: i64, node: &str| {
+        format!(
+            "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+             recorded_at) VALUES ({epoch}, 1, '{node}', '{{}}', 'k', 's', now())"
+        )
+    };
+    let not_now = "recorded only at the leader epoch now";
+    refused(runtime(&in_force(1, "evil")), "P0001", not_now);
+    refused(runtime(&in_force(2, &me)), "P0001", not_now);
+    // The holder's name at its epoch goes through: the database cannot tell who wrote it.
+    // Its signature does not verify, so no reader counts it (the tests below).
+    runtime(&in_force(1, &me)).unwrap();
+    // Key ceilings: capped at the audit head (no rows yet: 0).
+    runtime(&format!(
+        "INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
+         recorded_at) VALUES ('k', 's', '\\x{}', 1000, 'sig', now())",
+        "00".repeat(32)
+    ))
+    .unwrap();
+    assert_eq!(db.value("SELECT ceiling FROM audit_key_ceilings"), 0);
+    for table in ["cluster_in_force", "audit_key_ceilings"] {
+        for stmt in [
+            format!("UPDATE {table} SET signature = 'x'"),
+            format!("DELETE FROM {table}"),
+            format!("TRUNCATE {table}"),
+        ] {
+            refused(runtime(&stmt), "42501", "");
+            refused(db.sql(&stmt), "P0001", "append-only");
+        }
+        refused(
+            runtime(&format!("ALTER TABLE {table} DISABLE TRIGGER USER")),
+            "42501",
+            "",
+        );
+    }
+    // A superuser that writes a node row directly is the owner's member: the guard is for a
+    // grant made by mistake to another role.
+    db.sql("GRANT INSERT, UPDATE, DELETE ON cluster_nodes TO attenuo_prune")
+        .unwrap();
+    for stmt in [
+        "INSERT INTO cluster_nodes (node_id, nonce_sha256, role, epoch, report) VALUES \
+         ('x', sha256('\\x00'::bytea), 'leader', 1, '{}')",
+        "UPDATE cluster_nodes SET role = 'leader'",
+        "DELETE FROM cluster_nodes",
+    ] {
+        refused(
+            prune(stmt),
+            "P0001",
+            "changes only through cluster_node_report",
+        );
+    }
+}
+
+/// The digests in force: recorded only while the node leads at the epoch, signed, the newest
+/// read back; a row in another node's name or epoch is refused, and one the runtime role
+/// planted does not verify.
+#[test]
+fn the_digests_in_force_are_signed_and_fenced() {
+    let Some(db) = Bare::new("the_digests_in_force_are_signed_and_fenced") else {
+        return;
+    };
+    let (_lease, store) = led(&db, "a");
+    let leader_key = issuer();
+    let other = issuer();
+    let signer = leader_key.detached_signer();
+    assert_eq!(store.newest_in_force().unwrap(), None);
+    let first = store
+        .record_in_force(1, r#"{"keys":"aa"}"#, &signer)
+        .unwrap();
+    assert_eq!((first.epoch, first.seq), (1, 1));
+    let second = store
+        .record_in_force(1, r#"{"keys":"bb"}"#, &signer)
+        .unwrap();
+    assert_eq!(second.seq, 2);
+    let newest = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(newest.digests, r#"{"keys":"bb"}"#);
+    newest.verify(&keys(&leader_key)).unwrap();
+    assert!(newest.verify(&keys(&other)).is_err());
+    // Changed digests under the same signature: no longer verifies.
+    let mut changed = newest.clone();
+    changed.digests = r#"{"keys":"cc"}"#.into();
+    assert!(changed.verify(&keys(&leader_key)).is_err());
+    let mut moved = newest.clone();
+    moved.epoch = 2;
+    assert!(moved.verify(&keys(&leader_key)).is_err());
+
+    // Another node's name at the leader's epoch: the trigger refuses it.
+    let impostor = ClusterStore::open(&db.config, &_lease.fence(), "impostor/0").unwrap();
+    let err = impostor
+        .record_in_force(1, "{}", &signer)
+        .expect_err("refused");
+    assert!(err.to_string().contains("in the name of the node"), "{err}");
+    // A node that acts at another epoch: fenced, nothing written.
+    let stale = ClusterStore::open(&db.config, &Bare::pinned(2), "a").unwrap();
+    assert!(matches!(
+        stale.record_in_force(2, "{}", &signer),
+        Err(attenuo_audit::AuditError::LeaderFenced { .. })
+    ));
+    let none = ClusterStore::open(&db.config, &Fence::new(), "a").unwrap();
+    assert!(none.record_in_force(1, "{}", &signer).is_err());
+    assert_eq!(db.value("SELECT count(*) FROM cluster_in_force"), 2);
+
+    // A planted newer row (as the runtime role may write it): newest, and does not verify.
+    db.sql(&format!(
+        "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+         recorded_at) VALUES (1, 9, '{}', '{{}}', '{}', 'AAAA', now())",
+        store.node_id(),
+        signer.kid()
+    ))
+    .unwrap();
+    let planted = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(planted.seq, 9);
+    assert!(planted.verify(&keys(&leader_key)).is_err());
+}
+
+/// A node's report row: written and read back, the newest first, and bound to the process.
+#[test]
+fn a_node_reports_its_own_row() {
+    let Some(db) = Bare::new("a_node_reports_its_own_row") else {
+        return;
+    };
+    let (lease, store) = led(&db, "a");
+    store
+        .report("leader", 1, &json!({"digests": {"keys": "aa"}}))
+        .unwrap();
+    store
+        .report("leader", 1, &json!({"digests": {"keys": "bb"}}))
+        .unwrap();
+    // Another process with the same node id: refused (its nonce differs).
+    let twin = ClusterStore::open(&db.config, &lease.fence(), lease.node_id()).unwrap();
+    let err = twin.report("standby", 1, &json!({})).expect_err("refused");
+    assert!(
+        err.to_string().contains("written only by the process"),
+        "{err}"
+    );
+    let other = ClusterStore::open(&db.config, &Fence::new(), "b/1").unwrap();
+    other.report("standby", 1, &json!({"x": 1})).unwrap();
+    let rows = store.nodes().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].node_id, "b/1");
+    let mine = rows.iter().find(|r| r.node_id == lease.node_id()).unwrap();
+    assert_eq!(mine.role, "leader");
+    assert_eq!(mine.report["digests"]["keys"], "bb");
+    assert!(mine.seen_ms_ago >= 0);
+    let view = store.lease().unwrap();
+    assert_eq!(view.holder.as_deref(), Some(lease.node_id()));
+    assert_eq!(view.epoch, 1);
+    assert!(!view.expired);
+}
+
+/// A stored ceiling counts for a reader only when a key its file lists signed it, for a key
+/// the file does not list, with the key its kid names: then the key is trusted up to the
+/// lowest such ceiling and no higher. A planted row (no valid signature, a signer the file
+/// does not list, the key signing its own ceiling) counts for nothing: the key is not trusted
+/// at all, which fails closed.
+#[test]
+fn a_stored_ceiling_counts_only_when_a_listed_key_signed_it() {
+    let Some(config) = base("a_stored_ceiling_counts_only_when_a_listed_key_signed_it") else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let leader_key = issuer();
+    let dropped = issuer();
+    let stranger = issuer();
+    let log = signed(&schema, &leader_key, 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let head = log.head().unwrap().unwrap().seq;
+    assert!(head >= 6, "{head}");
+    let store = ClusterStore::open(&schema.config, &schema.fence, "a").unwrap();
+    let d = dropped.detached_signer();
+    let (kid, pk) = (d.kid(), d.public_key());
+    let listed = keys(&leader_key);
+
+    // Nothing stored: a key the file does not list is not trusted.
+    let plan = log.listed_checkpoint_trust(&listed).unwrap();
+    assert!(!plan.kids().any(|k| k == kid));
+
+    // Planted rows first: none counts.
+    let plant = |signer_kid: &str, ceiling: u64, signature: &str| {
+        crate::audit::sql(
+            &schema,
+            &format!(
+                "INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, \
+                 signature, recorded_at) VALUES ('{kid}', '{signer_kid}', '\\x{}', {ceiling}, \
+                 '{signature}', now())",
+                hex::encode(&pk)
+            ),
+        )
+        .unwrap();
+    };
+    plant(&leader_key.detached_signer().kid(), 1, "AAAA");
+    let by_stranger = stranger
+        .detached_signer()
+        .sign(
+            KEY_CEILING_CONTEXT,
+            &KeyCeiling::signing_payload(&kid, &pk, 2),
+        )
+        .unwrap();
+    plant(&stranger.detached_signer().kid(), 2, &by_stranger);
+    let by_itself = d
+        .sign(
+            KEY_CEILING_CONTEXT,
+            &KeyCeiling::signing_payload(&kid, &pk, 2),
+        )
+        .unwrap();
+    plant(&kid, 2, &by_itself);
+    let plan = log.listed_checkpoint_trust(&listed).unwrap();
+    assert!(!plan.kids().any(|k| k == kid), "a planted row counted");
+    // The key's own ceiling under a file that lists both the dropped key and the stranger:
+    // the stranger's row counts now, the key's own does not.
+    let plan = log
+        .listed_checkpoint_trust(&keys_of(&[&leader_key, &stranger]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(2));
+
+    // The leader's own row: a planted row of the same key and signer came first, so the
+    // insert finds it (the leader logs the conflict). It does not verify: the key stays
+    // untrusted for a reader of that file, which fails closed.
+    match store
+        .record_key_ceiling(&kid, &pk, 4, &leader_key.detached_signer())
+        .unwrap()
+    {
+        CeilingWrite::Present(row) => {
+            assert_eq!(row.ceiling, 1);
+            assert!(row.verify(&listed).is_err());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!log
+        .listed_checkpoint_trust(&listed)
+        .unwrap()
+        .kids()
+        .any(|k| k == kid));
+    // The row of a later leader key: counts, at its ceiling.
+    let next = issuer();
+    let write = store
+        .record_key_ceiling(&kid, &pk, 4, &next.detached_signer())
+        .unwrap();
+    assert_eq!(write, CeilingWrite::Inserted(4));
+    let plan = log
+        .listed_checkpoint_trust(&keys_of(&[&leader_key, &next]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(4));
+    // Twice: the row there is given back, unchanged.
+    match store
+        .record_key_ceiling(&kid, &pk, 5, &next.detached_signer())
+        .unwrap()
+    {
+        CeilingWrite::Present(row) => assert_eq!(row.ceiling, 4),
+        other => panic!("{other:?}"),
+    }
+    // A file that lists the dropped key: trusted for every seq, no ceiling.
+    let plan = log
+        .listed_checkpoint_trust(&keys_of(&[&next, &dropped]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), None);
+    assert!(plan.kids().any(|k| k == kid));
+    // Two valid rows: the lowest counts.
+    let third = issuer();
+    store
+        .record_key_ceiling(&kid, &pk, 3, &third.detached_signer())
+        .unwrap();
+    let plan = log
+        .listed_checkpoint_trust(&keys_of(&[&next, &third]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(3));
+    // A ceiling above the head is capped by the trigger: the row then does not verify, and
+    // counts for nothing (fails closed).
+    let late = issuer();
+    let k2 = issuer().detached_signer();
+    assert_eq!(
+        store
+            .record_key_ceiling(
+                &k2.kid(),
+                &k2.public_key(),
+                head + 50,
+                &late.detached_signer()
+            )
+            .unwrap(),
+        CeilingWrite::Inserted(head)
+    );
+    let plan = log.listed_checkpoint_trust(&keys(&late)).unwrap();
+    assert!(!plan.kids().any(|k| k == k2.kid()));
+    // A node that does not lead stores nothing.
+    let standby = ClusterStore::open(&schema.config, &Fence::new(), "b").unwrap();
+    assert!(standby
+        .record_key_ceiling(&k2.kid(), &k2.public_key(), 1, &next.detached_signer())
+        .is_err());
+    let rows = store.key_ceilings().unwrap();
+    assert!(rows.iter().any(|r| r.kid == kid && r.ceiling == 1));
+    assert!(rows.iter().any(|r| r.kid == kid && r.ceiling == 3));
+}
+
+/// The leader's own plan for a keys reload that drops a key takes the lower of the ceiling it
+/// finds in the log and a stored ceiling of that key that verifies: a ceiling only goes down.
+#[test]
+fn a_leader_drops_a_key_at_the_lower_of_its_own_and_a_stored_ceiling() {
+    let Some(config) = base("a_leader_drops_a_key_at_the_lower_of_its_own_and_a_stored_ceiling")
+    else {
+        return;
+    };
+    let schema = Schema::new(config);
+    let dropped = issuer();
+    let next = issuer();
+    let log = signed(&schema, &dropped, 2);
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+        log.settle_checkpoints().unwrap();
+    }
+    let d = dropped.detached_signer();
+    let kid = d.kid();
+    // With nothing stored, the ceiling is the highest seq the key signed.
+    let own = log
+        .plan_checkpoint_trust(&keys(&next))
+        .unwrap()
+        .ceiling(&kid)
+        .expect("a ceiling of the dropped key");
+    assert!(own >= 2, "{own}");
+    // A lower ceiling stored (by an earlier leader, signed by a key the new file lists).
+    let store = ClusterStore::open(&schema.config, &schema.fence, "a").unwrap();
+    store
+        .record_key_ceiling(&kid, &d.public_key(), 1, &next.detached_signer())
+        .unwrap();
+    let plan = log.plan_checkpoint_trust(&keys(&next)).unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(1));
+    // A stored ceiling above its own changes nothing.
+    let other = issuer();
+    store
+        .record_key_ceiling(&kid, &d.public_key(), own, &other.detached_signer())
+        .unwrap();
+    let plan = log
+        .plan_checkpoint_trust(&keys_of(&[&next, &other]))
+        .unwrap();
+    assert_eq!(plan.ceiling(&kid), Some(1));
+}
+
+/// A stored ceiling row's own checks, without a database: the kid must be the digest of the
+/// key, the key not weak, and the signer another key the file lists.
+#[test]
+fn a_ceiling_row_is_checked_before_its_signature() {
+    let leader_key = issuer();
+    let dropped = issuer().detached_signer();
+    let s = leader_key.detached_signer();
+    let row = |kid: &str, pk: Vec<u8>, ceiling: u64| {
+        let signature = s
+            .sign(
+                KEY_CEILING_CONTEXT,
+                &KeyCeiling::signing_payload(kid, &pk, ceiling),
+            )
+            .unwrap();
+        KeyCeiling {
+            kid: kid.into(),
+            signer_kid: s.kid(),
+            public_key: pk,
+            ceiling,
+            signature,
+            recorded_at: None,
+        }
+    };
+    let listed = keys(&leader_key);
+    row(&dropped.kid(), dropped.public_key(), 3)
+        .verify(&listed)
+        .unwrap();
+    // The kid of another key.
+    let other = issuer().detached_signer();
+    assert!(row(&other.kid(), dropped.public_key(), 3)
+        .verify(&listed)
+        .is_err());
+    // Not 32 bytes; a weak key (all zero) under a kid made for it.
+    assert!(row(&dropped.kid(), vec![1; 31], 3).verify(&listed).is_err());
+    let weak = attenuo_token::Issuer::public_key_id([0; 32]);
+    assert!(row(&weak, vec![0; 32], 3).verify(&listed).is_err());
+    // A changed ceiling.
+    let mut raised = row(&dropped.kid(), dropped.public_key(), 3);
+    raised.ceiling = 30;
+    assert!(raised.verify(&listed).is_err());
+}
+
+/// A node whose clock is further from the database's than the bound does not take the lease
+/// over; with its clock right again it does. A leader whose clock goes off keeps leading (the
+/// lease runs on the database's clock), and the gap is measured at every tick.
+#[test]
+fn a_node_whose_clock_is_off_does_not_take_over() {
+    let Some(db) = Bare::new("a_node_whose_clock_is_off_does_not_take_over") else {
+        return;
+    };
+    let mut a = db.lease("a", 30_000, 1_000, 1_000);
+    a.set_clock_offset_for_tests(Duration::from_secs(10), true);
+    assert_eq!(
+        a.tick().unwrap(),
+        LeaderRole::Standby {
+            leader: None,
+            epoch: 0
+        }
+    );
+    assert_eq!(a.skew_refusals(), 1);
+    let skew = a.clock_skew().unwrap();
+    assert!(skew.seconds() < -9.0, "{skew:?}");
+    assert!(skew.exceeds(Duration::from_secs(2)));
+    // Behind by as much: refused too.
+    a.set_clock_offset_for_tests(Duration::from_secs(10), false);
+    assert!(matches!(a.tick().unwrap(), LeaderRole::Standby { .. }));
+    assert_eq!(a.skew_refusals(), 2);
+    assert!(a.clock_skew().unwrap().seconds() > 9.0);
+    // Within the bound (1 s of a 2 s bound): takes over.
+    a.set_clock_offset_for_tests(Duration::from_secs(1), true);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert_eq!(a.skew_refusals(), 2);
+    // Its clock goes off while it leads: it keeps leading, and the gap shows.
+    a.set_clock_offset_for_tests(Duration::from_secs(10), true);
+    assert_eq!(a.tick().unwrap(), leader(1));
+    assert!(a.clock_skew().unwrap().exceeds(Duration::from_secs(2)));
+    // A wider bound lets a node with that gap take over.
+    let mut b = db.lease("b", 30_000, 1_000, 1_000);
+    b.set_clock_offset_for_tests(Duration::from_secs(10), true);
+    assert!(matches!(b.tick().unwrap(), LeaderRole::Standby { .. }));
+    assert_eq!(b.skew_refusals(), 0, "a live lease is no refusal");
+    a.step_down().unwrap();
+    assert!(matches!(b.tick().unwrap(), LeaderRole::Standby { .. }));
+    assert_eq!(b.skew_refusals(), 1);
+    let mut c = {
+        let mut cfg = attenuo_audit::LeaderConfig::new("c");
+        cfg.ttl = Duration::from_secs(30);
+        cfg.max_clock_skew = Duration::from_secs(20);
+        attenuo_audit::LeaderLease::new(&db.config, cfg).unwrap()
+    };
+    c.set_clock_offset_for_tests(Duration::from_secs(10), true);
+    assert_eq!(c.tick().unwrap(), leader(2));
+}

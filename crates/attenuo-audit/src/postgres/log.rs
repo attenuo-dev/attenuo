@@ -1533,9 +1533,11 @@ impl AuditLog for PostgresAudit {
         // The keys that signed a row the log holds, with the highest seq each signed: a key
         // the file no longer lists keeps that seq as its ceiling. When they cannot be read,
         // nothing is planned (the reload fails).
-        let retained = self.inner.store.snapshot(|tx| {
+        // The stored ceilings too (signed rows, see `nodes`): a ceiling only ever goes down.
+        let (retained, stored) = self.inner.store.snapshot(|tx| {
             let floor = self.inner.floor(tx)?;
-            Ok(super::trust::named_kids(tx, trust, floor)?.0)
+            let retained = super::trust::named_kids(tx, trust, floor)?.0;
+            Ok((retained, super::nodes::verified_ceilings(tx, keys)?))
         })?;
         let mut plan = crate::CheckpointTrust::default();
         for (kid, key) in keys.entries() {
@@ -1548,19 +1550,41 @@ impl AuditLog for PostgresAudit {
             let Some(&seq) = retained.get(&kid) else {
                 continue;
             };
-            let ceiling = now.ceilings.get(&kid).map_or(seq, |&c| c.min(seq));
+            let mut ceiling = now.ceilings.get(&kid).map_or(seq, |&c| c.min(seq));
+            if let Some((stored_key, c)) = stored.get(&kid) {
+                if *stored_key == key {
+                    ceiling = ceiling.min(*c);
+                }
+            }
             plan.ceilings.insert(kid.clone(), ceiling);
             plan.keys.insert(kid, key);
         }
         Ok(plan)
     }
 
-    fn listed_checkpoint_trust(&self, keys: &CheckpointKeys) -> crate::CheckpointTrust {
+    /// The keys of `keys`, and every key a stored ceiling row names that verifies under one
+    /// of them (`nodes::verified_ceilings`), up to the lowest such ceiling.
+    fn listed_checkpoint_trust(
+        &self,
+        keys: &CheckpointKeys,
+    ) -> Result<crate::CheckpointTrust, AuditError> {
+        let stored = self
+            .inner
+            .store
+            .snapshot(|tx| super::nodes::verified_ceilings(tx, keys))?;
         let mut plan = crate::CheckpointTrust::default();
         for (kid, key) in keys.entries() {
             plan.keys.insert(kid.to_owned(), key.to_vec());
         }
-        plan
+        for (kid, (key, ceiling)) in stored {
+            if plan.keys.contains_key(&kid) {
+                continue;
+            }
+            plan.ceilings.insert(kid.clone(), ceiling);
+            plan.stored.insert(kid.clone());
+            plan.keys.insert(kid, key);
+        }
+        Ok(plan)
     }
 
     fn apply_checkpoint_trust(&self, plan: crate::CheckpointTrust) {

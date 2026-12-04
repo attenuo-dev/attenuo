@@ -236,7 +236,7 @@ impl AppState {
     /// a thread ticks it ([`crate::cluster`]). Not reachable from the config until plan PR 11;
     /// the tests use it.
     ///
-    /// Until the takeover steps of plan PR 7b-2 are built, a config that needs them is refused:
+    /// Until the takeover steps of plan PR 7b-2b are built, a config that needs them is refused:
     /// `[token] dpop` other than `off` (the DPoP restart fence is taken at takeover),
     /// `[audit.sink]`, `[[audit.export]]`, `[approvals.notify]` and `[leases.notify]` (their
     /// queues and outbox are recovered at takeover).
@@ -1107,14 +1107,14 @@ pub(crate) enum Storage {
 }
 
 /// What [`AppState::from_config_on_postgres`] refuses until the takeover steps that need it
-/// are built (plan PR 7b-2): each of these keeps state on the node that the next leader must
+/// are built (plan PR 7b-2b): each of these keeps state on the node that the next leader must
 /// take over, and taking over is not built yet. Fail closed: no start, rather than a node that
 /// would serve without it.
 #[cfg(feature = "postgres")]
 fn check_postgres_seam(config: &Config) -> anyhow::Result<()> {
     let refuse = |what: &str, why: &str| {
         Err(anyhow::anyhow!(
-            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2)"
+            "{what} is not supported with the Postgres store yet: {why} (ADR-0037, plan PR 7b-2b)"
         ))
     };
     if config.token.dpop != crate::config::DpopMode::Off {
@@ -1287,9 +1287,12 @@ fn open_postgres(
     ship_anchor: impl Fn(&attenuo_audit::Anchor) + Send + Sync + 'static,
     checkpoint_keys: &attenuo_audit::CheckpointKeys,
 ) -> anyhow::Result<OpenedStores> {
-    use attenuo_audit::{LeaderLease, PostgresAudit, PostgresLeaseStore};
+    use attenuo_audit::{ClusterStore, LeaderLease, PostgresAudit, PostgresLeaseStore};
     let lease = LeaderLease::new(pg, leader).context("the leader lease")?;
     let fence = lease.fence();
+    // The cluster tables: each node's report, the digests in force, the key ceilings.
+    let cluster = ClusterStore::open(pg, &fence, lease.node_id())
+        .context("opening the Postgres cluster tables")?;
     // Opened before the first tick: a node that cannot open its stores never takes the lease.
     let leases =
         PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
@@ -1304,6 +1307,7 @@ fn open_postgres(
     audit.start();
     let leadership =
         crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
+    leadership.set_cluster_store(cluster);
     tracing::info!(
         schema = %pg.schema,
         node = leadership.node_id().unwrap_or(""),
@@ -1389,7 +1393,7 @@ mod tests {
     use super::*;
 
     /// On Postgres, the sections whose state a new leader must take over are refused until
-    /// the takeover steps exist (plan PR 7b-2); a config without them passes.
+    /// the takeover steps exist (plan PR 7b-2b); a config without them passes.
     #[cfg(feature = "postgres")]
     #[test]
     fn the_postgres_store_refuses_what_a_takeover_cannot_carry_yet() {

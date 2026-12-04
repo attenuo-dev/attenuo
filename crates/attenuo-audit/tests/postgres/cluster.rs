@@ -794,7 +794,14 @@ const CLASSES: &[(&str, &str, Fenced)] = {
             "plan_checkpoint_trust",
             Plain("reads the keys of the log's rows as signing_kids does"),
         ),
-        ("AuditLog", "listed_checkpoint_trust", Plain(NO_DATABASE)),
+        (
+            "AuditLog",
+            "listed_checkpoint_trust",
+            Plain(
+                "reads the stored key ceilings, whose rows count only when signed by a key the \
+                 file lists",
+            ),
+        ),
         ("AuditLog", "apply_checkpoint_trust", Plain(NO_DATABASE)),
         ("AuditLog", "checkpoint_trust", Plain(NO_DATABASE)),
         (
@@ -1157,7 +1164,7 @@ fn call(
             unit(Ok(()))
         }
         ("AuditLog", "checkpoint_trust") => unit(Ok(log.checkpoint_trust())),
-        ("AuditLog", "listed_checkpoint_trust") => unit(Ok(log.listed_checkpoint_trust(keys))),
+        ("AuditLog", "listed_checkpoint_trust") => unit(log.listed_checkpoint_trust(keys)),
         ("AuditLog", "trust_checkpoint_keys") => unit(log.trust_checkpoint_keys(keys)),
         ("AuditLog", "signing_kids") => unit(log.signing_kids()),
         ("AuditLog", "checkpoint_signed") => unit(log.checkpoint_signed(t)),

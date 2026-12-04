@@ -343,6 +343,32 @@ impl AdminCredentials {
             .map(|c| c.sha256)
     }
 
+    /// A digest of every credential: name, role, token digest and expiry, in name order.
+    /// Two sets with the same digest authenticate the same tokens as the same operators.
+    /// For the cluster's digests of the file sets ([`crate::cluster_status`]); it names no
+    /// token, and a token's digest only under a second hash.
+    pub(crate) fn fingerprint(&self) -> String {
+        use sha2::Digest as _;
+        let mut rows: Vec<String> = self
+            .creds
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    c.identity.name,
+                    c.identity.role.as_str(),
+                    hex::encode(c.sha256),
+                    c.identity
+                        .expires_at
+                        .map(|t| t.unix_timestamp().to_string())
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        rows.sort();
+        hex::encode(sha2::Sha256::digest(rows.join("\n").as_bytes()))
+    }
+
     /// These credentials with `[[admin.operators]]` replaced by `ops`, checked as at startup
     /// ([`check_operators`], against the `[admin] token` kept from `self`). `[admin] token` is
     /// kept as it is.
@@ -565,8 +591,9 @@ fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// - operator: revoking leases (by id or by selector, the `?preview=true` dry run included)
 ///   and deciding approvals;
 /// - admin: everything else (policy reload, operators reload, agents reload, keys reload,
-///   budget refunds, the dev root mint, and the audit retention routes: the prune plan, the
-///   prune and the anchors).
+///   budget refunds, the dev root mint, the audit retention routes: the prune plan, the
+///   prune and the anchors, and `GET /admin/cluster`, which a standby serves with the
+///   operators it loaded, so it asks for the highest role).
 pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/whoami", AdminRole::Viewer),
     ("GET", "/admin/leases/{lease_id}", AdminRole::Viewer),
@@ -597,6 +624,7 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole)] = &[
     ("POST", "/admin/agents/reload", AdminRole::Admin),
     ("POST", "/admin/keys/reload", AdminRole::Admin),
     ("POST", "/admin/tls/reload", AdminRole::Admin),
+    ("GET", "/admin/cluster", AdminRole::Admin),
     ("POST", "/admin/root-token", AdminRole::Admin),
     ("GET", "/admin/audit/prune/plan", AdminRole::Admin),
     ("POST", "/admin/audit/prune", AdminRole::Admin),

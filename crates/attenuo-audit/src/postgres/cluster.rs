@@ -58,6 +58,36 @@ use crate::error::AuditError;
 /// the database's clock.
 pub const MAX_LEADER_TTL: Duration = Duration::from_secs(60);
 
+/// The default bound on the gap between a node's clock and the database's
+/// ([`LeaderConfig::max_clock_skew`]): 2 seconds.
+pub const DEFAULT_MAX_CLOCK_SKEW: Duration = Duration::from_secs(2);
+
+/// The gap between this node's wall clock and the database's, measured in every lease
+/// transaction: the database's `clock_timestamp()` less the middle of the local times
+/// taken just before and just after the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSkew {
+    /// The database's clock less this node's, in microseconds: positive when this node's
+    /// clock is behind.
+    pub micros: i64,
+    /// How far off the measure may be: half the query's round trip, in microseconds.
+    pub uncertainty_micros: i64,
+}
+
+impl ClockSkew {
+    /// The gap in seconds (signed, as [`micros`](Self::micros)).
+    pub fn seconds(&self) -> f64 {
+        self.micros as f64 / 1e6
+    }
+
+    /// Whether the gap is surely more than `bound`: by more than the bound plus the
+    /// measure's uncertainty. A slow round trip never counts against the node.
+    pub fn exceeds(&self, bound: Duration) -> bool {
+        let bound = i64::try_from(bound.as_micros()).unwrap_or(i64::MAX);
+        self.micros.unsigned_abs() > bound.saturating_add(self.uncertainty_micros).unsigned_abs()
+    }
+}
+
 /// How a node holds the leader lease (ADR-0037 section 2). Defaults: TTL 5 s, a renewal every
 /// second, a self-fence margin of 1 s.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +105,11 @@ pub struct LeaderConfig {
     /// The self-fence margin: a node stops acting this long before its lease runs out by
     /// its own clock, measured from the moment it sent its last confirmed renewal.
     pub margin: Duration,
+    /// The largest gap between this node's clock and the database's at which it takes the
+    /// lease over ([`ClockSkew::exceeds`]). A leader whose clock drifts past it keeps
+    /// leading: the lease runs on the database's clock and on this process's monotonic
+    /// clock, and the server logs the gap loudly. Default [`DEFAULT_MAX_CLOCK_SKEW`].
+    pub max_clock_skew: Duration,
 }
 
 impl LeaderConfig {
@@ -85,6 +120,7 @@ impl LeaderConfig {
             ttl: Duration::from_secs(5),
             renew_every: Duration::from_secs(1),
             margin: Duration::from_secs(1),
+            max_clock_skew: DEFAULT_MAX_CLOCK_SKEW,
         }
     }
 
@@ -99,6 +135,9 @@ impl LeaderConfig {
         }
         if self.margin < Duration::from_millis(1) || self.margin >= self.ttl {
             return refuse("`margin` is at least 1 ms and less than `ttl`");
+        }
+        if self.max_clock_skew < Duration::from_millis(1) || self.max_clock_skew > MAX_LEADER_TTL {
+            return refuse("`max_clock_skew` is 1 ms to 60 s");
         }
         if self.renew_every < Duration::from_millis(1) || self.renew_every >= self.ttl - self.margin
         {
@@ -562,6 +601,13 @@ pub struct LeaderLease {
     /// Tests: run once in the next takeover attempt, right after its probe of the lease.
     #[cfg(any(test, feature = "testing"))]
     after_probe: Option<Box<dyn FnOnce() + Send>>,
+    /// The last measure of the clock gap ([`clock_skew`](Self::clock_skew)).
+    skew: Option<ClockSkew>,
+    /// Takeovers this node did not try because its clock was too far off.
+    skew_refusals: u64,
+    /// Tests: added to this node's clock in the measure, in microseconds.
+    #[cfg(any(test, feature = "testing"))]
+    clock_offset: i64,
 }
 
 impl std::fmt::Debug for LeaderLease {
@@ -626,6 +672,10 @@ impl LeaderLease {
             warn_next: false,
             #[cfg(any(test, feature = "testing"))]
             after_probe: None,
+            skew: None,
+            skew_refusals: 0,
+            #[cfg(any(test, feature = "testing"))]
+            clock_offset: 0,
         })
     }
 
@@ -642,6 +692,18 @@ impl LeaderLease {
     /// The config.
     pub fn config(&self) -> &LeaderConfig {
         &self.config
+    }
+
+    /// The gap between this node's clock and the database's at the last lease transaction
+    /// that measured it, if any did.
+    pub fn clock_skew(&self) -> Option<ClockSkew> {
+        self.skew
+    }
+
+    /// How many takeovers this node did not try because its clock was further from the
+    /// database's than [`LeaderConfig::max_clock_skew`].
+    pub fn skew_refusals(&self) -> u64 {
+        self.skew_refusals
     }
 
     /// When the last confirmed renewal or takeover was sent, on this process's clock.
@@ -683,7 +745,7 @@ impl LeaderLease {
     /// during the transaction; on any failure the connection is dropped.
     fn transaction<R>(
         &mut self,
-        f: impl FnOnce(&mut Tx<'_>, &str, i64) -> Result<(bool, R), AuditError>,
+        f: impl FnOnce(&mut Tx<'_>, &str, i64, ClockSkew) -> Result<(bool, R), AuditError>,
     ) -> Result<R, AuditError> {
         let budget = self.config.budget();
         let server = ms(budget * 3 / 4);
@@ -691,6 +753,11 @@ impl LeaderLease {
         let node_id = self.node_id.clone();
         #[cfg(any(test, feature = "testing"))]
         let warn = std::mem::take(&mut self.warn_next);
+        #[cfg(any(test, feature = "testing"))]
+        let offset = self.clock_offset;
+        #[cfg(not(any(test, feature = "testing")))]
+        let offset = 0i64;
+        let mut measured = None;
         let conn = self.conn()?;
         let before = conn.warnings();
         let deadline = Deadline::after(budget);
@@ -712,7 +779,30 @@ impl LeaderLease {
                  SET LOCAL idle_in_transaction_session_timeout = {server}; \
                  SET LOCAL synchronous_commit = on"
             ))?;
-            let (commit, r) = f(&mut tx, &node_id, ttl)?;
+            // The clock gap, on the same round trip budget: one short query.
+            let local = || -> i64 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                now.saturating_add(offset)
+            };
+            let before = local();
+            let db: i64 = get(
+                &tx.query_one(
+                    "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+                    &[],
+                )?,
+                0,
+            )?;
+            let after = local();
+            let half = (after.saturating_sub(before) / 2).max(0);
+            let skew = ClockSkew {
+                micros: db.saturating_sub(before.saturating_add(half)),
+                uncertainty_micros: half,
+            };
+            measured = Some(skew);
+            let (commit, r) = f(&mut tx, &node_id, ttl, skew)?;
             #[cfg(any(test, feature = "testing"))]
             if warn {
                 tx.batch(
@@ -741,6 +831,11 @@ impl LeaderLease {
             tx.conn.poison();
             drop(tx);
             self.conn = None;
+        } else {
+            drop(tx);
+        }
+        if measured.is_some() {
+            self.skew = measured;
         }
         let r = out?;
         if warned {
@@ -766,7 +861,7 @@ impl LeaderLease {
             return Ok(None);
         };
         let sent = Instant::now();
-        let renewed = self.transaction(|tx, me, ttl| {
+        let renewed = self.transaction(|tx, me, ttl, _| {
             let n = tx.execute(
                 "UPDATE cluster_lease SET lease_until = now() + $3::bigint * interval '1 \
                  millisecond' WHERE id = 1 AND node_id = $1 AND epoch = $2",
@@ -800,7 +895,9 @@ impl LeaderLease {
         let sent = Instant::now();
         #[cfg(any(test, feature = "testing"))]
         let probed = self.after_probe.take();
-        let out = self.transaction(|tx, me, ttl| {
+        let bound = self.config.max_clock_skew;
+        let mut refused = false;
+        let out = self.transaction(|tx, me, ttl, skew| {
             let read = |tx: &mut Tx<'_>, sql: &'static str| -> Result<LeaseRow, AuditError> {
                 let row = tx.query_one(sql, &[])?;
                 Ok(LeaseRow {
@@ -820,6 +917,12 @@ impl LeaderLease {
                 hook();
             }
             if row.node_id.as_deref() == Some(me) || !row.expired {
+                return Ok((false, Err(row)));
+            }
+            // A node whose clock is too far from the database's does not take over: as a
+            // leader it would judge token, lease and approval expiry by a wrong clock.
+            if skew.exceeds(bound) {
+                refused = true;
                 return Ok((false, Err(row)));
             }
             // It looks run out: lock it and look again.
@@ -854,6 +957,9 @@ impl LeaderLease {
             }
             Ok((true, Ok(epoch)))
         });
+        if refused {
+            self.skew_refusals += 1;
+        }
         match out {
             Ok(Ok(epoch)) => {
                 self.confirmed(epoch, sent);
@@ -905,7 +1011,7 @@ impl LeaderLease {
         }
         self.epoch = None;
         self.fence.clear();
-        let (leader, epoch) = self.transaction(|tx, _, _| {
+        let (leader, epoch) = self.transaction(|tx, _, _, _| {
             let row = tx.query_one("SELECT node_id, epoch FROM cluster_lease WHERE id = 1", &[])?;
             let leader: Option<String> = get(&row, 0)?;
             let epoch: i64 = get(&row, 1)?;
@@ -931,7 +1037,7 @@ impl LeaderLease {
         let Some(epoch) = self.epoch.take() else {
             return Ok(());
         };
-        self.transaction(|tx, me, _| {
+        self.transaction(|tx, me, _, _| {
             tx.execute(
                 "UPDATE cluster_lease SET lease_until = '-infinity' \
                  WHERE id = 1 AND node_id = $1 AND epoch = $2",
@@ -960,6 +1066,15 @@ impl LeaderLease {
     #[doc(hidden)]
     pub fn warn_on_next_transaction(&mut self) {
         self.warn_next = true;
+    }
+
+    /// Tests: add `offset` (positive or negative) to this node's clock wherever the lease
+    /// measures the clock gap, as a node whose clock is off would.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_clock_offset_for_tests(&mut self, offset: std::time::Duration, ahead: bool) {
+        let m = i64::try_from(offset.as_micros()).unwrap_or(i64::MAX);
+        self.clock_offset = if ahead { m } else { -m };
     }
 
     /// Tests: run `f` once in the next takeover attempt, right after its first read of the
@@ -997,6 +1112,32 @@ pub fn lead_for_tests(config: &PostgresConfig) -> Result<Fence, AuditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_gap_counts_only_past_the_bound_plus_the_uncertainty() {
+        let bound = Duration::from_secs(2);
+        let gap = |micros, uncertainty_micros| ClockSkew {
+            micros,
+            uncertainty_micros,
+        };
+        assert!(!gap(2_000_000, 0).exceeds(bound));
+        assert!(gap(2_000_001, 0).exceeds(bound));
+        assert!(gap(-2_000_001, 0).exceeds(bound));
+        assert!(!gap(-2_400_000, 500_000).exceeds(bound));
+        assert!(gap(2_600_000, 500_000).exceeds(bound));
+        assert!((gap(-1_500_000, 0).seconds() + 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_clock_bound_is_checked() {
+        let mut c = LeaderConfig::new("n");
+        c.max_clock_skew = Duration::ZERO;
+        assert!(c.check().is_err());
+        c.max_clock_skew = Duration::from_secs(61);
+        assert!(c.check().is_err());
+        c.max_clock_skew = Duration::from_millis(1);
+        assert!(c.check().is_ok());
+    }
 
     #[test]
     fn only_levels_at_or_below_warning_let_warnings_through() {

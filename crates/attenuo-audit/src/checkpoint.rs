@@ -14,7 +14,7 @@
 //! checkpoint are covered by the hash chain only until the next one is written
 //! ([`SignedVerifyReport::unsigned_tail`] says how many).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use attenuo_token::verify_detached;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -275,6 +275,10 @@ pub struct CheckpointTrust {
     /// Put in force as it is (what was trusted before, put back), not merged with what is
     /// trusted at the time.
     pub(crate) exact: bool,
+    /// The keys whose ceiling comes from a key ceiling stored in the database and signed by a
+    /// key the keys file lists (Postgres, plan PR 7b-2a): trusted up to that ceiling even when
+    /// the handle did not trust them before (a node that takes over or starts after the drop).
+    pub(crate) stored: BTreeSet<String>,
 }
 
 impl CheckpointTrust {
@@ -286,6 +290,16 @@ impl CheckpointTrust {
     /// The ceiling of `kid`: `None` when the key is trusted for every seq, or not at all.
     pub fn ceiling(&self, kid: &str) -> Option<u64> {
         self.ceilings.get(kid).copied()
+    }
+
+    /// Every key under a ceiling, with its raw public key and its ceiling: the keys a keys
+    /// file dropped that are still trusted for the rows they signed before.
+    pub fn ceilings(&self) -> impl Iterator<Item = (&str, &[u8], u64)> {
+        self.ceilings.iter().filter_map(|(kid, &c)| {
+            self.keys
+                .get(kid)
+                .map(|key| (kid.as_str(), key.as_slice(), c))
+        })
     }
 }
 
@@ -357,6 +371,27 @@ impl CheckpointKeys {
     /// Whether the JWKS held no usable Ed25519 key.
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Whether the set holds the key `kid`.
+    pub fn contains(&self, kid: &str) -> bool {
+        self.keys.contains_key(kid)
+    }
+
+    /// `Ok` when `signature` is a valid detached signature of `payload` under `context` by
+    /// the key `kid` of this set (the signed records of the cluster tables, plan PR 7b-2a).
+    ///
+    /// # Errors
+    ///
+    /// The reason as text: `kid` names no key in the set, or the signature does not verify.
+    pub fn verify_by(
+        &self,
+        kid: &str,
+        context: &str,
+        payload: &[u8],
+        signature: &str,
+    ) -> Result<(), String> {
+        self.verify_signed(kid, context, payload, signature)
     }
 
     /// `Ok` when `cp` carries a valid signature by a known key.
