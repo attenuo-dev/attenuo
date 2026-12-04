@@ -12,6 +12,7 @@ pub mod node_marker;
 pub mod outbox;
 pub mod pending_records;
 pub mod race;
+pub mod recorded;
 pub mod replay;
 pub mod run_state;
 pub mod selectors;

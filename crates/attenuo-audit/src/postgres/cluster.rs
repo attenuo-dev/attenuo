@@ -601,6 +601,9 @@ pub struct LeaderLease {
     /// Tests: run once in the next takeover attempt, right after its probe of the lease.
     #[cfg(any(test, feature = "testing"))]
     after_probe: Option<Box<dyn FnOnce() + Send>>,
+    /// Tests: run once at the start of the next renewal, before its transaction.
+    #[cfg(any(test, feature = "testing"))]
+    before_renewal: Option<Box<dyn FnOnce() + Send>>,
     /// The last measure of the clock gap ([`clock_skew`](Self::clock_skew)).
     skew: Option<ClockSkew>,
     /// Takeovers this node did not try because its clock was too far off.
@@ -672,6 +675,8 @@ impl LeaderLease {
             warn_next: false,
             #[cfg(any(test, feature = "testing"))]
             after_probe: None,
+            #[cfg(any(test, feature = "testing"))]
+            before_renewal: None,
             skew: None,
             skew_refusals: 0,
             #[cfg(any(test, feature = "testing"))]
@@ -860,6 +865,10 @@ impl LeaderLease {
         let Some(epoch) = self.epoch else {
             return Ok(None);
         };
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = self.before_renewal.take() {
+            hook();
+        }
         let sent = Instant::now();
         let renewed = self.transaction(|tx, me, ttl, _| {
             let n = tx.execute(
@@ -1083,6 +1092,14 @@ impl LeaderLease {
     #[doc(hidden)]
     pub fn after_next_probe(&mut self, f: impl FnOnce() + Send + 'static) {
         self.after_probe = Some(Box::new(f));
+    }
+
+    /// Tests: run `f` once at the start of the next renewal, before its transaction begins
+    /// (a renewal in flight that has not reached the database yet).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn before_next_renewal(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.before_renewal = Some(Box::new(f));
     }
 }
 

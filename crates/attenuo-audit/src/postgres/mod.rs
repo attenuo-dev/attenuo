@@ -54,6 +54,7 @@ mod outbox;
 mod pending;
 mod plain;
 pub(crate) mod pool;
+mod recorded;
 mod replay;
 mod retention;
 mod signer;
@@ -91,6 +92,7 @@ pub use nodes::{
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
 pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
+pub use recorded::ClusterChange;
 
 /// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
 /// migration role and the two runtime login roles, the schema they share, and what `PUBLIC`
@@ -694,6 +696,49 @@ pub(crate) enum End<R> {
     Commit(R),
     /// Roll back, and answer `R` (a refusal the method answers with `Ok`).
     Rollback(R),
+}
+
+/// Where a write method of the lease store runs its transaction: a transaction of its own
+/// ([`PostgresLeaseStore`]), or a step of a change unit, in the unit's transaction
+/// (`recorded.rs`), so that the change and its audit record commit together.
+pub(crate) trait Writer {
+    /// Run `f` as one write: commit or roll back as it says, run again on a deadlock or a
+    /// serialization failure (see [`PostgresLeaseStore::write_with`]).
+    fn run_with<R>(
+        &self,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError>;
+
+    /// [`run_with`](Self::run_with) for a write that commits whenever `f` succeeds.
+    fn run<R>(
+        &self,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.run_with(|tx| f(tx).map(End::Commit))
+    }
+
+    /// A read a write method makes before its write, in a fenced snapshot of its own; a unit
+    /// runs it in its transaction, which holds the fence already.
+    fn read_first<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError>;
+}
+
+impl Writer for PostgresLeaseStore {
+    fn run_with<R>(
+        &self,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.write_with(f)
+    }
+
+    fn read_first<R>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.fenced_snapshot(f)
+    }
 }
 
 /// The lease store on Postgres (see the module docs).

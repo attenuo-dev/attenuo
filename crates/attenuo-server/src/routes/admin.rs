@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditEntry, AuditError, EntryFilter, LeaseNode, LeaseSelector, Order, RunLimits,
+    AuditEntry, AuditError, ChainOptions, EntryFilter, LeaseNode, LeaseSelector, Order, RunLimits,
     SelectorRevocation, SignedVerifyReport,
 };
 use attenuo_core::{AgentId, LeaseId, RecordKind};
@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use super::extract::{Body, Path, Query};
 use super::page;
-use super::{audit_admin, audit_taken_action, bearer_of, not_audited, Slack, REASON_ADMIN_ACTION};
+use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
@@ -181,21 +181,30 @@ pub async fn revoke_lease(
     let now = state.now();
     state
         .blocking(move |state| {
-            let revoked = state.leases.revoke(&lease, &reason, now)?;
-            state.metrics.leases_revoked(revoked);
-            tracing::warn!(lease = ?lease.0, reason = ?reason, revoked, "lease revoked");
+            // The revocation and its record commit together (one transaction on Postgres).
             // The revocation stands even if it cannot be recorded: undoing it would be the
             // unsafe direction. The response says whether it was audited.
-            // A revocation that changed nothing uses no checkpoint slack.
-            let audit_id = audit_taken_action(
+            let unit = state.recorded.begin_change();
+            let revoked = unit.revoke(&lease, &reason, now)?;
+            let shown = |revoked: &u64| {
+                (
+                    vec![lease.clone()],
+                    json!({ "lease": lease, "reason": reason, "revoked": revoked }),
+                    *revoked,
+                )
+            };
+            let (revoked, audit_id) = record_revocation(
                 state,
                 &who,
-                "admin.lease.revoke",
-                vec![lease.clone()],
-                json!({ "lease": lease, "reason": reason, "revoked": revoked }),
+                unit,
+                revoked,
+                &shown,
+                &|pending, record| pending.revoke_recorded(&lease, &reason, now, &|n| record(&n)),
+                &|| state.leases.revoke(&lease, &reason, now),
                 now,
-                if revoked > 0 { Slack::Use } else { Slack::No },
-            );
+            )?;
+            state.metrics.leases_revoked(revoked);
+            tracing::warn!(lease = ?lease.0, reason = ?reason, revoked, "lease revoked");
             let named = std::slice::from_ref(&lease);
             notify_revoked(
                 state,
@@ -450,7 +459,40 @@ pub async fn revoke_by_selector(
                 let out = state.leases.preview_selected(&selector)?;
                 return Ok(selector_response(shown, &out, None, None));
             }
-            let out = state.leases.revoke_selected(&selector, &reason, now)?;
+            // The revocation and its record commit together (one transaction on Postgres).
+            // It stands even if it cannot be recorded (see `revoke_lease`).
+            let unit = state.recorded.begin_change();
+            let out = unit.revoke_selected(&selector, &reason, now)?;
+            let describe = |out: &SelectorRevocation| {
+                let revoked = out.revoked.len() as u64;
+                let audited: Vec<LeaseId> = out
+                    .revoked
+                    .iter()
+                    .take(MAX_SELECTOR_AUDIT_IDS)
+                    .cloned()
+                    .collect();
+                let listed = audited.len();
+                let arguments = json!({
+                    "selector": shown,
+                    "reason": reason,
+                    "revoked": revoked,
+                    "listed": listed,
+                    "truncated": out.revoked.len() > listed,
+                });
+                (audited, arguments, revoked)
+            };
+            let (out, audit_id) = record_revocation(
+                state,
+                &who,
+                unit,
+                out,
+                &describe,
+                &|pending, record| {
+                    pending.revoke_selected_recorded(&selector, &reason, now, record)
+                },
+                &|| state.leases.revoke_selected(&selector, &reason, now),
+                now,
+            )?;
             let revoked = out.revoked.len() as u64;
             state.metrics.leases_revoked(revoked);
             tracing::warn!(
@@ -459,29 +501,6 @@ pub async fn revoke_by_selector(
                 matched = out.matched.len(),
                 revoked,
                 "leases revoked by selector"
-            );
-            // The revocation stands even if it cannot be recorded (see `revoke_lease`).
-            let audited: Vec<LeaseId> = out
-                .revoked
-                .iter()
-                .take(MAX_SELECTOR_AUDIT_IDS)
-                .cloned()
-                .collect();
-            let listed = audited.len();
-            let audit_id = audit_taken_action(
-                state,
-                &who,
-                "admin.lease.revoke",
-                audited,
-                json!({
-                    "selector": shown,
-                    "reason": reason,
-                    "revoked": revoked,
-                    "listed": listed,
-                    "truncated": out.revoked.len() > listed,
-                }),
-                now,
-                if revoked > 0 { Slack::Use } else { Slack::No },
             );
             notify_revoked(
                 state,
@@ -556,13 +575,15 @@ pub async fn refund_budget(
                 AuditError::UnknownCharge(_) => no_charge_refusal(state, id),
                 other => ApiError::from(other),
             };
-            let (decision_id, refunded) = match state.leases.refund(&decision_id, now) {
+            // The refund and its record commit together (one transaction on Postgres).
+            let unit = state.recorded.begin_change();
+            let (decision_id, refunded) = match unit.refund(&decision_id, now) {
                 Ok(n) => (decision_id, n),
                 // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
                 // 11) charged nothing: refund the allow it names. Only a decision with no
                 // charge can be one, so no other refusal reads the audit log here.
                 Err(AuditError::UnknownCharge(_)) => match stopped_allow(state, &decision_id) {
-                    Some(allow) => match state.leases.refund(&allow, now) {
+                    Some(allow) => match unit.refund(&allow, now) {
                         Ok(n) => (allow, n),
                         Err(e) => return Err(refused(&allow, e)),
                     },
@@ -570,19 +591,9 @@ pub async fn refund_budget(
                 },
                 Err(e) => return Err(e.into()),
             };
+            let audit_id = record_refund(state, &who, unit, &decision_id, &reason, refunded, now)?;
             state.metrics.budget_refunded(RefundSource::Operator);
             tracing::warn!(decision = ?decision_id, reason = ?reason, refunded, "budget refunded");
-            // The refund stands without its record (see ADR-0035): the record it would have
-            // had is logged and counted, as for a revocation, without the slack.
-            let audit_id = audit_taken_action(
-                state,
-                &who,
-                "admin.budget.refund",
-                Vec::new(),
-                json!({ "decision_id": decision_id, "reason": reason, "refunded": refunded }),
-                now,
-                Slack::No,
-            );
             Ok(Json(json!({
                 "decision_id": decision_id,
                 "refunded": refunded,
@@ -591,6 +602,57 @@ pub async fn refund_budget(
             })))
         })
         .await
+}
+
+/// Commit the unit of an operator's refund with its record (tool `admin.budget.refund`, no
+/// checkpoint slack), and answer the record's id. A refund widens what a run may spend, so
+/// where the two can commit together (Postgres) a refund without its record is not applied:
+/// the answer is [`super::not_audited`]'s (`admin_action_not_audited`, 503 at the log's
+/// bound), with nothing refunded unless the commit's outcome is unknown. On SQLite the refund
+/// is in the store once the unit's write succeeded and stands without its record (ADR-0035):
+/// the record it would have had is logged and counted, and the id is `None`.
+fn record_refund(
+    state: &AppState,
+    who: &AdminIdentity,
+    unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
+    decision_id: &str,
+    reason: &str,
+    refunded: u64,
+    now: OffsetDateTime,
+) -> Result<Option<uuid::Uuid>, ApiError> {
+    const TOOL: &str = "admin.budget.refund";
+    let arguments = json!({ "decision_id": decision_id, "reason": reason, "refunded": refunded });
+    let record = super::admin_record(
+        who,
+        TOOL,
+        Decision::Allow,
+        REASON_ADMIN_ACTION,
+        Vec::new(),
+        arguments.clone(),
+        now,
+    );
+    let id = record.id;
+    let logged = serde_json::to_string(&record).unwrap_or_default();
+    match super::commit_recorded(state, unit, vec![record], ChainOptions::default()) {
+        Ok(_) => Ok(Some(id)),
+        // A node that no longer leads answers as such (`503 not_leader`): the refund is for
+        // the leader to make.
+        Err(failed)
+            if matches!(
+                failed.error,
+                AuditError::LeaderFenced { .. } | AuditError::NotLeader { .. }
+            ) =>
+        {
+            Err(ApiError::from(failed.error))
+        }
+        Err(failed) if state.recorded.atomic() => {
+            Err(super::not_audited(TOOL, &ApiError::from(failed.error)))
+        }
+        Err(failed) => {
+            super::log_unaudited(state, who, TOOL, &arguments, &logged, &failed.error);
+            Ok(None)
+        }
+    }
 }
 
 /// The allow that the record `id` stopped, when `id` is the follow-up `deny` the lease
@@ -1817,21 +1879,22 @@ pub async fn reload_policies(
                     // No record for work whose term is not the one served (see
                     // `Leadership::may_change`); checked again at the swap.
                     state.leadership.may_change()?;
-                    // On a leader on Postgres, the digests in force first (see
-                    // `crate::cluster_status::record_change`).
-                    let in_force =
-                        crate::cluster_status::record_change(state, "policies", d.clone(), None)?;
-                    let audit_id = audit_admin(
+                    // The record; on a leader on Postgres the digests in force with it, in
+                    // one transaction (see `crate::cluster_status::record_reload`).
+                    let (in_force, audit_id) = crate::cluster_status::record_reload(
                         state,
-                        &by,
-                        "admin.policies.reload",
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        json!({ "path": p, "sha256": d, "policy_ids": pids }),
-                        now,
-                    )
-                    .map_err(|e| not_audited("admin.policies.reload", &e))?;
+                        "policies",
+                        d.clone(),
+                        None,
+                        None,
+                        crate::cluster_status::ReloadRecord {
+                            actor: by,
+                            tool: "admin.policies.reload",
+                            arguments: json!({ "path": p, "sha256": d, "policy_ids": pids }),
+                            now,
+                            taken: None,
+                        },
+                    )?;
                     // Only while the request's term is the one served (see `change_memory`).
                     state.leadership.change_memory(|c| {
                         // The engine is swapped while the loaded-policy info is held, so
@@ -2043,33 +2106,21 @@ pub async fn reload_operators(
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
-            // On a leader on Postgres, the digests in force first.
-            let in_force = crate::cluster_status::record_change(state, "operators", digest, None)?;
-            let audit_id = if narrows {
-                audit_taken_action(
-                    state,
-                    &who,
-                    "admin.operators.reload",
-                    Vec::new(),
-                    args,
+            // The record; on a leader on Postgres the digests in force with it.
+            let (in_force, audit_id) = crate::cluster_status::record_reload(
+                state,
+                "operators",
+                digest,
+                None,
+                None,
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: "admin.operators.reload",
+                    arguments: args,
                     now,
-                    Slack::Use,
-                )
-            } else {
-                Some(
-                    audit_admin(
-                        state,
-                        &who,
-                        "admin.operators.reload",
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        args,
-                        now,
-                    )
-                    .map_err(|e| not_audited("admin.operators.reload", &e))?,
-                )
-            };
+                    taken: narrows.then_some(Slack::Use),
+                },
+            )?;
             // Only while the request's term is the one served (see `change_memory`).
             state.leadership.change_memory(|c| {
                 new.warn_expired(now, "by the reload");
@@ -2346,25 +2397,21 @@ pub async fn reload_agents(
             // No record for work whose term is not the one served (see
             // `Leadership::may_change`); checked again at the swap.
             state.leadership.may_change()?;
-            // On a leader on Postgres, the digests in force first.
-            let in_force = crate::cluster_status::record_change(state, "agents", digest, None)?;
-            let audit_id = if removes_only {
-                audit_taken_action(state, &who, TOOL, Vec::new(), args, now, Slack::Use)
-            } else {
-                Some(
-                    audit_admin(
-                        state,
-                        &who,
-                        TOOL,
-                        Decision::Allow,
-                        REASON_ADMIN_ACTION,
-                        Vec::new(),
-                        args,
-                        now,
-                    )
-                    .map_err(|e| not_audited(TOOL, &e))?,
-                )
-            };
+            // The record; on a leader on Postgres the digests in force with it.
+            let (in_force, audit_id) = crate::cluster_status::record_reload(
+                state,
+                "agents",
+                digest,
+                None,
+                None,
+                crate::cluster_status::ReloadRecord {
+                    actor: who,
+                    tool: TOOL,
+                    arguments: args,
+                    now,
+                    taken: removes_only.then_some(Slack::Use),
+                },
+            )?;
             // Only while the request's term is the one served (see `change_memory`).
             state
                 .leadership

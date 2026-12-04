@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 
 use attenuo_token::DetachedSigner;
 
+use super::log::PostgresAudit;
+use super::recorded::ClusterChange;
 use super::{big, get, Fence, PostgresConfig, PostgresLeaseStore, Tx};
 use crate::checkpoint::CheckpointKeys;
 use crate::error::AuditError;
@@ -205,6 +207,8 @@ pub struct ClusterStore {
     node_id: String,
     /// The secret that binds this process to its row of `cluster_nodes`.
     nonce: [u8; 32],
+    /// The audit log whose change units [`ClusterStore::begin_change`] opens.
+    records: Option<std::sync::Arc<PostgresAudit>>,
 }
 
 impl std::fmt::Debug for ClusterStore {
@@ -319,7 +323,31 @@ impl ClusterStore {
             store: PostgresLeaseStore::open(&config, fence)?,
             node_id: node_id.to_owned(),
             nonce,
+            records: None,
         })
+    }
+
+    /// Open the change units of [`ClusterStore::begin_change`] on `audit`, the node's audit
+    /// log on the same database.
+    #[must_use]
+    pub fn with_records(mut self, audit: std::sync::Arc<PostgresAudit>) -> Self {
+        self.records = Some(audit);
+        self
+    }
+
+    /// A change unit of the audit log given to [`ClusterStore::with_records`] that also
+    /// writes this node's rows of the digests in force and of the key ceilings: those rows
+    /// and the unit's records commit in one transaction, or none of them does (plan PR
+    /// 7b-2c).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when no audit log was given.
+    pub fn begin_change(&self) -> Result<ClusterChange<'_>, AuditError> {
+        let audit = self.records.as_deref().ok_or_else(|| {
+            AuditError::Storage("the cluster tables have no audit log for change units".into())
+        })?;
+        Ok(ClusterChange::new(audit, &self.node_id))
     }
 
     /// The takeover's schema and record-format gates (ADR-0037 sections 2 and 9; plan PR
@@ -479,53 +507,9 @@ impl ClusterStore {
     ) -> Result<InForceRecord, AuditError> {
         let e = big(epoch, "epoch")?;
         for _ in 0..5 {
-            let seq: i64 = self.store.snapshot(|tx| {
-                get(
-                    &tx.query_one(
-                        "SELECT COALESCE(max(seq), 0) + 1 FROM cluster_in_force WHERE epoch = $1",
-                        &[&e],
-                    )?,
-                    0,
-                )
-            })?;
-            let mut record = InForceRecord {
-                epoch,
-                seq: u64::try_from(seq).unwrap_or(0),
-                node_id: self.node_id.clone(),
-                digests: digests.to_owned(),
-                kid: signer.kid(),
-                signature: String::new(),
-                recorded_at: None,
-            };
-            record.signature = signer
-                .sign(IN_FORCE_CONTEXT, &record.signing_payload())
-                .map_err(|e| AuditError::Storage(format!("signing the digests in force: {e}")))?;
-            let at: Option<String> = self.store.write(|tx| {
-                if tx.epoch != Some(e) {
-                    return Err(AuditError::LeaderFenced {
-                        epoch: tx.epoch.and_then(|x| u64::try_from(x).ok()),
-                    });
-                }
-                tx.query_opt(
-                    concat!(
-                        "INSERT INTO cluster_in_force \
-                         (epoch, seq, node_id, digests, kid, signature, recorded_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, now()) \
-                         ON CONFLICT (epoch, seq) DO NOTHING RETURNING ",
-                        utc!("recorded_at")
-                    ),
-                    &[
-                        &e,
-                        &seq,
-                        &record.node_id,
-                        &record.digests,
-                        &record.kid,
-                        &record.signature,
-                    ],
-                )?
-                .map(|r| get(&r, 0))
-                .transpose()
-            })?;
+            let seq = self.store.snapshot(|tx| next_in_force_seq(tx, e))?;
+            let mut record = signed_in_force(epoch, seq, &self.node_id, digests, signer)?;
+            let at = self.store.write(|tx| insert_in_force(tx, e, &record))?;
             if let Some(at) = at {
                 record.recorded_at = Some(at);
                 return Ok(record);
@@ -572,39 +556,136 @@ impl ClusterStore {
         ceiling: u64,
         signer: &DetachedSigner,
     ) -> Result<CeilingWrite, AuditError> {
-        let c = big(ceiling, "ceiling")?;
-        let signer_kid = signer.kid();
-        let signature = signer
-            .sign(
-                KEY_CEILING_CONTEXT,
-                &KeyCeiling::signing_payload(kid, public_key, ceiling),
-            )
-            .map_err(|e| AuditError::Storage(format!("signing a key ceiling: {e}")))?;
-        let key = public_key.to_vec();
-        self.store.write(|tx| {
-            let inserted = tx.query_opt(
-                "INSERT INTO audit_key_ceilings \
-                 (kid, signer_kid, public_key, ceiling, signature, recorded_at) \
-                 VALUES ($1, $2, $3, $4, $5, now()) \
-                 ON CONFLICT (kid, signer_kid) DO NOTHING RETURNING ceiling",
-                &[&kid, &signer_kid, &key, &c, &signature],
-            )?;
-            if let Some(r) = inserted {
-                return Ok(CeilingWrite::Inserted(
-                    u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
-                ));
-            }
-            let row = tx.query_one(
-                concat!(
-                    "SELECT ",
-                    ceiling_columns!(),
-                    " FROM audit_key_ceilings WHERE kid = $1 AND signer_kid = $2"
-                ),
-                &[&kid, &signer_kid],
-            )?;
-            Ok(CeilingWrite::Present(ceiling_of(&row)?))
-        })
+        let row = signed_ceiling(kid, public_key, ceiling, signer)?;
+        self.store.write(|tx| insert_ceiling(tx, &row))
     }
+}
+
+/// The next seq of the digests in force at `epoch` (`e`), as seen now on `tx`.
+pub(super) fn next_in_force_seq(tx: &mut Tx<'_>, e: i64) -> Result<i64, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT COALESCE(max(seq), 0) + 1 FROM cluster_in_force WHERE epoch = $1",
+            &[&e],
+        )?,
+        0,
+    )
+}
+
+/// The record of `digests` in force at `epoch`, seq `seq`, signed by `signer`, before it is
+/// stored.
+pub(super) fn signed_in_force(
+    epoch: u64,
+    seq: i64,
+    node_id: &str,
+    digests: &str,
+    signer: &DetachedSigner,
+) -> Result<InForceRecord, AuditError> {
+    let mut record = InForceRecord {
+        epoch,
+        seq: u64::try_from(seq).unwrap_or(0),
+        node_id: node_id.to_owned(),
+        digests: digests.to_owned(),
+        kid: signer.kid(),
+        signature: String::new(),
+        recorded_at: None,
+    };
+    record.signature = signer
+        .sign(IN_FORCE_CONTEXT, &record.signing_payload())
+        .map_err(|e| AuditError::Storage(format!("signing the digests in force: {e}")))?;
+    Ok(record)
+}
+
+/// Insert `record` at `epoch` (`e`) on `tx`, a write made only at that epoch: its time, or
+/// `None` when its seq was taken.
+pub(super) fn insert_in_force(
+    tx: &mut Tx<'_>,
+    e: i64,
+    record: &InForceRecord,
+) -> Result<Option<String>, AuditError> {
+    if tx.epoch != Some(e) {
+        return Err(AuditError::LeaderFenced {
+            epoch: tx.epoch.and_then(|x| u64::try_from(x).ok()),
+        });
+    }
+    let seq = big(record.seq, "seq")?;
+    tx.query_opt(
+        concat!(
+            "INSERT INTO cluster_in_force \
+             (epoch, seq, node_id, digests, kid, signature, recorded_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, now()) \
+             ON CONFLICT (epoch, seq) DO NOTHING RETURNING ",
+            utc!("recorded_at")
+        ),
+        &[
+            &e,
+            &seq,
+            &record.node_id,
+            &record.digests,
+            &record.kid,
+            &record.signature,
+        ],
+    )?
+    .map(|r| get(&r, 0))
+    .transpose()
+}
+
+/// A key ceiling row of `kid`, signed by `signer`, before it is stored.
+pub(super) fn signed_ceiling(
+    kid: &str,
+    public_key: &[u8],
+    ceiling: u64,
+    signer: &DetachedSigner,
+) -> Result<KeyCeiling, AuditError> {
+    let signature = signer
+        .sign(
+            KEY_CEILING_CONTEXT,
+            &KeyCeiling::signing_payload(kid, public_key, ceiling),
+        )
+        .map_err(|e| AuditError::Storage(format!("signing a key ceiling: {e}")))?;
+    Ok(KeyCeiling {
+        kid: kid.to_owned(),
+        signer_kid: signer.kid(),
+        public_key: public_key.to_vec(),
+        ceiling,
+        signature,
+        recorded_at: None,
+    })
+}
+
+/// Insert `row` on `tx` unless a row of that key and signer is there already.
+pub(super) fn insert_ceiling(
+    tx: &mut Tx<'_>,
+    row: &KeyCeiling,
+) -> Result<CeilingWrite, AuditError> {
+    let c = big(row.ceiling, "ceiling")?;
+    let inserted = tx.query_opt(
+        "INSERT INTO audit_key_ceilings \
+         (kid, signer_kid, public_key, ceiling, signature, recorded_at) \
+         VALUES ($1, $2, $3, $4, $5, now()) \
+         ON CONFLICT (kid, signer_kid) DO NOTHING RETURNING ceiling",
+        &[
+            &row.kid,
+            &row.signer_kid,
+            &row.public_key,
+            &c,
+            &row.signature,
+        ],
+    )?;
+    if let Some(r) = inserted {
+        return Ok(CeilingWrite::Inserted(
+            u64::try_from(get::<i64>(&r, 0)?).unwrap_or(0),
+        ));
+    }
+    let found = tx.query_one(
+        concat!(
+            "SELECT ",
+            ceiling_columns!(),
+            " FROM audit_key_ceilings WHERE kid = $1 AND signer_kid = $2"
+        ),
+        &[&row.kid, &row.signer_kid],
+    )?;
+    Ok(CeilingWrite::Present(ceiling_of(&found)?))
 }
 
 #[cfg(test)]

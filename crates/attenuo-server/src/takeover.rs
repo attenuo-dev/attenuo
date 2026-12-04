@@ -19,8 +19,9 @@
 //! Postgres only when their digests are the ones the last leader recorded as in force
 //! (`crate::cluster_status`, plan PR 7b-2a): a node whose disk is behind does not serve.
 //! The records of the reloads are held back; once the digests of what the reload put in
-//! force are checked, the promotion record (`cluster.promote`) is written first, then the
-//! held records, then those digests as the ones in force at the new epoch. The checks of a reload that guard against a file
+//! force are checked, the promotion record (`cluster.promote`) is written first, in one
+//! transaction with those digests as the ones in force at the new epoch, then the held
+//! records. The checks of a reload that guard against a file
 //! that lowers trust by mistake (a dropped signing key, a dropped audit key, an empty agent
 //! list) are waived here, as less trust is the safe side; the check that the file is this
 //! server's at all (`config_file_mismatch`) is not waived.
@@ -84,8 +85,8 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
             // The reload's records are held back, so the promotion record comes first: after
-            // the reload, the digest check, the promotion record, the held records, and the
-            // record of the digests in force (`crate::cluster_status`).
+            // the reload, the digest check, the promotion record with the record of the
+            // digests in force, then the held records (`crate::cluster_status`).
             crate::cluster_status::begin_holding(&state);
             if let Err(e) = reload_files(&state).await {
                 crate::cluster_status::reload_failed(&state).await;

@@ -8,7 +8,8 @@
 //! outcome-unknown commits, pending records and the races of the chain (`audit.rs`); and the
 //! leader fence: the lease, takeovers, and every write and fenced read refused on a node that
 //! does not lead (`cluster.rs`); the cluster tables of plan PR 7b-2a and the clock check
-//! (`cluster_tables.rs`).
+//! (`cluster_tables.rs`); and change units, each store change committed with its records or
+//! not at all (`recorded.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -31,6 +32,7 @@ mod cluster_rules;
 mod cluster_tables;
 mod connection;
 mod locks;
+mod recorded;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

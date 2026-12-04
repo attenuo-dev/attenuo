@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
-    AuditExportCursors, AuditLog, AuditRetention, AuditSink, EntryFilter, ExportProgress,
-    ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease, LeaderConfig, LeaderLease,
-    LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox,
-    Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter,
-    ReplayStore, RunLabel, RunLimits, RunState, StoreRetention, GENESIS_HASH,
+    AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit, EntryFilter,
+    ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
+    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice,
+    NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore,
+    RecordFilter, RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention,
+    GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -778,6 +779,44 @@ const CLASSES: &[(&str, &str, Fenced)] = {
             "wait_recorded",
             Either("drains first, a write; the reads after it are refused on this node"),
         ),
+        (
+            "RecordedChanges",
+            "begin_change",
+            Plain("a unit begins its transaction at its first step"),
+        ),
+        ("RecordedChanges", "atomic", Plain(NO_DATABASE)),
+        ("RecordedChanges", "as_pending", Plain(NO_DATABASE)),
+        ("ChangeUnit", "register_issued", Write),
+        ("ChangeUnit", "record_hop_limits", Write),
+        ("ChangeUnit", "renew", Write),
+        ("ChangeUnit", "revoke", Write),
+        ("ChangeUnit", "revoke_selected", Write),
+        ("ChangeUnit", "hold_run", Write),
+        ("ChangeUnit", "add_label", Write),
+        ("ChangeUnit", "add_spans", Write),
+        ("ChangeUnit", "create_approval", Write),
+        ("ChangeUnit", "decide_approval", Write),
+        (
+            "ChangeUnit",
+            "take_approval",
+            Either("before the unit's first write, looks in a fenced snapshot of its own"),
+        ),
+        ("ChangeUnit", "take_approval_by_id", Write),
+        ("ChangeUnit", "restore_approval", Write),
+        ("ChangeUnit", "charge_windowed", Write),
+        ("ChangeUnit", "refund", Write),
+        ("ChangeUnit", "chain", Write),
+        ("ChangeUnit", "commit_with", Write),
+        (
+            "ChangeUnit",
+            "commit",
+            Plain("commits what the unit's steps began; a unit with none sends nothing"),
+        ),
+        (
+            "ChangeUnit",
+            "abandon",
+            Plain("rolls back what the unit's steps began"),
+        ),
         ("AuditSink", "append", Write),
         ("AuditSink", "head", Read),
         ("AuditSink", "range", Read),
@@ -892,7 +931,10 @@ const TRAITS: &[(&str, &[&str])] = &[
         ],
     ),
     ("replay.rs", &["ReplayStore"]),
-    ("pending.rs", &["PendingRecords"]),
+    (
+        "pending.rs",
+        &["PendingRecords", "RecordedChanges", "ChangeUnit"],
+    ),
     ("log.rs", &["AuditSink"]),
     (
         "audit_store.rs",
@@ -993,6 +1035,16 @@ fn approver() -> Approver {
 
 fn unit<T>(r: Result<T, AuditError>) -> Result<(), AuditError> {
     r.map(|_| ())
+}
+
+/// Run `f` as the one step of a change unit of `log`, then commit the unit.
+fn in_unit<T>(
+    log: &attenuo_audit::PostgresAudit,
+    f: impl FnOnce(&dyn ChangeUnit) -> Result<T, AuditError>,
+) -> Result<(), AuditError> {
+    let u = log.begin_change();
+    f(&*u)?;
+    u.commit().map_err(|e| e.error)
 }
 
 /// Call `method` of `trait_` on the deposed node's stores, with arguments that would pass;
@@ -1141,6 +1193,53 @@ fn call(
         ("PendingRecords", "pending_records") => unit(log.pending_records()),
         ("PendingRecords", "wait_recorded") => {
             unit(log.wait_recorded("r1", Duration::from_millis(100)))
+        }
+        ("RecordedChanges", "begin_change") => {
+            drop(log.begin_change());
+            Ok(())
+        }
+        ("RecordedChanges", "atomic") => unit(Ok(log.atomic())),
+        ("RecordedChanges", "as_pending") => unit(Ok(log.as_pending().is_some())),
+        ("ChangeUnit", "register_issued") => in_unit(log, |u| u.register_issued(&issued)),
+        ("ChangeUnit", "record_hop_limits") => {
+            in_unit(log, |u| u.record_hop_limits(l, std::slice::from_ref(&hop)))
+        }
+        ("ChangeUnit", "renew") => in_unit(log, |u| u.renew(l, t, t)),
+        ("ChangeUnit", "revoke") => in_unit(log, |u| u.revoke(l, "r", t)),
+        ("ChangeUnit", "revoke_selected") => in_unit(log, |u| u.revoke_selected(&sel, "r", t)),
+        ("ChangeUnit", "hold_run") => in_unit(log, |u| u.hold_run(l)),
+        ("ChangeUnit", "add_label") => in_unit(log, |u| u.add_label(l, &label)),
+        ("ChangeUnit", "add_spans") => in_unit(log, |u| u.add_spans(l, 1, &fp)),
+        ("ChangeUnit", "create_approval") => in_unit(log, |u| u.create_approval(&approval())),
+        ("ChangeUnit", "decide_approval") => {
+            in_unit(log, |u| u.decide_approval("a-1", true, &approver(), t))
+        }
+        ("ChangeUnit", "take_approval") => {
+            in_unit(log, |u| u.take_approval(l, l, "h1", none, "d1", t))
+        }
+        ("ChangeUnit", "take_approval_by_id") => in_unit(log, |u| {
+            u.take_approval_by_id("a-1", l, l, "h1", none, "d1", t)
+        }),
+        ("ChangeUnit", "restore_approval") => in_unit(log, |u| u.restore_approval("a-1", "d1")),
+        ("ChangeUnit", "charge_windowed") => in_unit(log, |u| {
+            u.charge_windowed("d1", &[charge()], &[window()], t, false)
+        }),
+        ("ChangeUnit", "refund") => in_unit(log, |u| u.refund("d1", t)),
+        ("ChangeUnit", "chain") => {
+            in_unit(log, |u| u.chain(vec![record(4)], ChainOptions::default()))
+        }
+        ("ChangeUnit", "commit_with") => unit(
+            log.begin_change()
+                .commit_with(vec![record(5)], ChainOptions::default())
+                .map_err(|e| e.error),
+        ),
+        ("ChangeUnit", "commit") => unit(log.begin_change().commit().map_err(|e| e.error)),
+        ("ChangeUnit", "abandon") => {
+            let failed = log
+                .begin_change()
+                .abandon(AuditError::Storage("test".into()));
+            assert!(!failed.applied);
+            unit(Ok(()))
         }
         ("AuditSink", "append") => unit(log.append(record(1))),
         ("AuditSink", "head") => unit(log.head()),

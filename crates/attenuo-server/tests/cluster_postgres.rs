@@ -402,9 +402,16 @@ impl Drop for Stall {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        // The lease thread steps down and is joined: blocking, so not on a runtime thread.
+        // The lease thread ends its tick in flight, steps down and is joined before this
+        // returns, as at a server's stop, though the router's task (aborted only when `main`
+        // drops, and then later, on the runtime) still holds the state: blocking, so not on a
+        // runtime thread.
         if let Some(state) = self.state.take() {
-            let _ = std::thread::spawn(move || drop(state)).join();
+            let _ = std::thread::spawn(move || {
+                state.leadership.shutdown();
+                drop(state);
+            })
+            .join();
         }
     }
 }
@@ -3939,4 +3946,615 @@ async fn a_standby_does_not_lead_on_a_schema_or_format_newer_than_its_build() {
         node.state().leadership.pause_ticks(true);
         assert!(head(&db) > at, "no promotion record");
     }
+}
+
+/// A pair the server commits with its record (plan PR 7b-2c), for
+/// [`a_change_whose_node_loses_the_lead_before_its_record_leaves_neither`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    Issuance,
+    Renewal,
+    ApprovalDecision,
+    ApprovalCreation,
+    ApprovalTake,
+    Charge,
+    Labels,
+    Revocation,
+    Refund,
+}
+
+impl Pair {
+    /// Whether the policy asks for an approval of every call.
+    fn gated(self) -> bool {
+        matches!(
+            self,
+            Pair::ApprovalDecision | Pair::ApprovalCreation | Pair::ApprovalTake
+        )
+    }
+
+    /// Which change unit of the request loses the lead (1 is the first): the call's own
+    /// decision comes before an approval's creation and a result's labels.
+    fn unit(self) -> usize {
+        match self {
+            Pair::ApprovalCreation | Pair::Labels => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether the request reaches the upstream: a result's labels follow the call.
+    fn forwards(self) -> bool {
+        self == Pair::Labels
+    }
+
+    /// Whether `record` (tool, reason, decision) is one the pair writes with its change.
+    fn writes(self, (tool, reason, _): &(String, String, String)) -> bool {
+        match self {
+            Pair::Issuance => tool == "token.root" || tool == "admin.root_token",
+            Pair::Renewal => tool == "lease.renew",
+            Pair::ApprovalDecision | Pair::ApprovalTake | Pair::Charge => tool == "read_file",
+            Pair::ApprovalCreation => reason == "approval_requested",
+            Pair::Labels => reason == "tool_result",
+            Pair::Revocation => tool == "admin.lease.revoke",
+            Pair::Refund => tool == "admin.budget.refund",
+        }
+    }
+}
+
+/// A digest of the store's state rows a pair changes (leases, approvals, charges and
+/// counters, hop limits, run labels and spans, pending records), read outside any node.
+/// With `labels_only`, the run labels and spans alone (a result's labels follow its call's
+/// charge, which commits).
+async fn store_rows(db: &Db, labels_only: bool) -> i64 {
+    let config = db.config.clone();
+    let filter = if labels_only {
+        " WHERE t LIKE 'r%' OR t LIKE 's%'"
+    } else {
+        ""
+    };
+    tokio::task::spawn_blocking(move || {
+        let admin = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+        admin
+            .with_raw_tx(|tx| {
+                tx.value_i64(&format!(
+                    "SELECT ('x' || substr(md5(coalesce(string_agg(t, '|' ORDER BY t), '')), \
+                     1, 15))::bit(60)::bigint FROM (\
+                     SELECT 'l' || x::text AS t FROM leases x \
+                     UNION ALL SELECT 'a' || x::text FROM approvals x \
+                     UNION ALL SELECT 'c' || x::text FROM budget_charges x \
+                     UNION ALL SELECT 'n' || x::text FROM budget_counters x \
+                     UNION ALL SELECT 'h' || x::text FROM hop_limits x \
+                     UNION ALL SELECT 'r' || x::text FROM run_labels x \
+                     UNION ALL SELECT 's' || x::text FROM run_spans x \
+                     UNION ALL SELECT 'p' || x::text FROM audit_pending x) s{filter}",
+                ))
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// Arm `node` so that the change unit of `pair` loses the lead between its change and its
+/// record: the node's admission is withdrawn there, as its leadership does when the lease is
+/// lost. Before the records are chained for most pairs; before the commit for a result's
+/// labels, which are written after its record.
+fn lose_the_lead_before_the_record(node: &Node, pair: Pair) {
+    let audit = node
+        .state()
+        .audit
+        .as_any()
+        .downcast_ref::<attenuo_audit::PostgresAudit>()
+        .expect("a Postgres audit log");
+    let fence = node.fence().clone();
+    if pair == Pair::Labels {
+        audit.before_unit_commit_number(pair.unit(), move || fence.withdraw());
+    } else {
+        audit.before_unit_chain_number(pair.unit(), move || fence.withdraw());
+    }
+}
+
+/// A `read_file` call of the session `sid` on `node` with `token`.
+async fn read_call(node: &Node, token: &str, sid: &str) -> (StatusCode, Value) {
+    node.send(
+        "POST",
+        "/mcp/github",
+        token,
+        &[("mcp-session-id", sid)],
+        &read_file_call(),
+    )
+    .await
+}
+
+/// The id of the newest `read_file` record `node` reads that allowed the call.
+async fn newest_allow(node: &Node) -> String {
+    let (status, v) = node.get("/admin/audit?order=desc&limit=20").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["record"])
+        .find(|r| r["tool"] == "read_file" && r["decision"] == "allow" && r["kind"] == "decision")
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or_else(|| panic!("no allowed call: {v}"))
+        .to_owned()
+}
+
+/// Each pair the server writes (an issuance, a renewal, an approval's decision, creation
+/// and take, a charge, a result's labels, a revocation, a refund) is made on node `a`, which
+/// loses the lead between the change and its record. `a` answers `503 not_leader` (a call
+/// is refused, a result withheld), node `b` takes over, and neither the change nor its record
+/// is in the database: the store's rows are as they were and no record of the pair is in the
+/// log. The lead is lost by a hook in the unit, so nothing sleeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_node_loses_the_lead_before_its_record_leaves_neither() {
+    for pair in [
+        Pair::Issuance,
+        Pair::Renewal,
+        Pair::ApprovalDecision,
+        Pair::ApprovalCreation,
+        Pair::ApprovalTake,
+        Pair::Charge,
+        Pair::Labels,
+        Pair::Revocation,
+        Pair::Refund,
+    ] {
+        let Some(db) =
+            Db::new("a_change_whose_node_loses_the_lead_before_its_record_leaves_neither").await
+        else {
+            return;
+        };
+        if pair.gated() {
+            db.write_policy(
+                "@id(\"allow\")\npermit(principal, action, resource);\n\n\
+                 @id(\"ask\")\n@obligation(\"approval\")\nforbid(principal, action, resource)\n\
+                 when { !context.approval.present };",
+            );
+        }
+        let (a, b) = two_paused(&db).await;
+        // A token with a call limit on read_file, so a call charges it.
+        let (status, v) = a
+            .send(
+                "POST",
+                "/admin/root-token",
+                ADMIN,
+                &[],
+                &json!({"subject": "alice", "issuer": "https://idp.example",
+                        "agent": "planner",
+                        "capabilities": [{"server": "github", "tool": "read_file",
+                                          "limits": {"calls": 5}}]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let token = v["access_token"].as_str().unwrap().to_owned();
+        let lease = v["lease"].as_str().unwrap().to_owned();
+        let sid = a.initialize(&token).await;
+        // What the pair acts on: a pending approval, a granted one, a charged call.
+        let mut approval = None;
+        let mut charged = None;
+        if matches!(pair, Pair::ApprovalDecision | Pair::ApprovalTake) {
+            let (_, v) = read_call(&a, &token, &sid).await;
+            approval = v["error"]["data"]["approval_id"]
+                .as_str()
+                .map(str::to_owned);
+            assert!(approval.is_some(), "{pair:?}: the call was not gated: {v}");
+        }
+        if pair == Pair::ApprovalTake {
+            let id = approval.clone().unwrap();
+            let (status, v) = a
+                .send(
+                    "POST",
+                    &format!("/admin/approvals/{id}"),
+                    ADMIN,
+                    &[],
+                    &json!({"decision": "grant"}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+        }
+        if pair == Pair::Refund {
+            let (_, v) = read_call(&a, &token, &sid).await;
+            assert!(v["result"].is_object(), "{v}");
+            charged = Some(newest_allow(&a).await);
+        }
+        let head = head_of(&a).await;
+        let rows = store_rows(&db, pair == Pair::Labels).await;
+        let calls = db.fake.recorded_calls().len();
+        lose_the_lead_before_the_record(&a, pair);
+        let (status, v) = match pair {
+            Pair::Issuance => {
+                a.send(
+                    "POST",
+                    "/admin/root-token",
+                    ADMIN,
+                    &[],
+                    &json!({"subject": "mallory", "issuer": "https://idp.example",
+                            "agent": "planner", "capabilities": ["github:*"]}),
+                )
+                .await
+            }
+            Pair::Renewal => {
+                a.send("POST", "/token/renew", &token, &[], &json!({}))
+                    .await
+            }
+            Pair::ApprovalDecision => {
+                let id = approval.clone().unwrap();
+                a.send(
+                    "POST",
+                    &format!("/admin/approvals/{id}"),
+                    ADMIN,
+                    &[],
+                    &json!({"decision": "grant"}),
+                )
+                .await
+            }
+            Pair::ApprovalCreation | Pair::ApprovalTake | Pair::Charge | Pair::Labels => {
+                read_call(&a, &token, &sid).await
+            }
+            Pair::Revocation => {
+                a.send(
+                    "POST",
+                    &format!("/admin/leases/{lease}/revoke"),
+                    ADMIN,
+                    &[],
+                    &json!({"reason": "lost the lead"}),
+                )
+                .await
+            }
+            Pair::Refund => {
+                a.send(
+                    "POST",
+                    "/admin/budgets/refund",
+                    ADMIN,
+                    &[],
+                    &json!({"decision_id": charged.clone().unwrap()}),
+                )
+                .await
+            }
+        };
+        match pair {
+            // A call is refused in the protocol, a result withheld; an approval asked for
+            // with no request record is not offered.
+            Pair::ApprovalCreation | Pair::ApprovalTake | Pair::Charge | Pair::Labels => {
+                assert!(v["error"].is_object(), "{pair:?}: {status} {v}");
+                assert!(
+                    v["error"]["data"]["approval_id"].is_null(),
+                    "{pair:?}: an approval offered: {v}"
+                );
+            }
+            _ => assert_eq!(
+                (status, code_of(&v)),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("not_leader")),
+                "{pair:?}: {v}"
+            ),
+        }
+        assert_eq!(
+            db.fake.recorded_calls().len(),
+            calls + usize::from(pair.forwards()),
+            "{pair:?}: forwarded"
+        );
+        // The other node takes over: nothing of the pair is there.
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{pair:?}");
+        assert_eq!(eventually_serving(&b).await, Some(2), "{pair:?}");
+        assert_eq!(
+            store_rows(&db, pair == Pair::Labels).await,
+            rows,
+            "{pair:?}: the change stayed"
+        );
+        let after = records_after(&b, head).await;
+        assert!(
+            !after.iter().any(|r| pair.writes(r)),
+            "{pair:?}: a record stayed: {after:?}"
+        );
+    }
+}
+
+/// A count the database's owner reads.
+fn count(db: &Db, sql: &str) -> i64 {
+    db.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap()
+}
+
+/// Make the owner refuse every insert into `table` that `when` matches (a signer or a
+/// database that fails at just that moment); [`unrefuse`] takes it away.
+fn refuse(db: &Db, table: &str, when: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: refused'; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON {table} FOR EACH ROW \
+             WHEN ({when}) EXECUTE FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+fn unrefuse(db: &Db, table: &str) {
+    db.admin
+        .execute_batch(&format!(
+            "DROP TRIGGER test_refuse ON {table}; DROP FUNCTION test_refuse();"
+        ))
+        .unwrap();
+}
+
+/// The promotion record and the record of the digests in force commit in one transaction
+/// (plan PR 7b-2c): when the digests in force cannot be recorded, the promotion record is
+/// not in the log either, and the node does not serve. Once they can, it takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_whose_digests_in_force_fail_leaves_no_promotion_record() {
+    let Some(db) =
+        Db::new("a_promotion_whose_digests_in_force_fail_leaves_no_promotion_record").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let head = head_of(&a).await;
+    refuse(&db, "cluster_in_force", "NEW.epoch > 1");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with no digests in force");
+    assert_eq!(takeover_count(&b, false), 1);
+    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(newest_in_force(&db).await.map(|r| r.epoch), Some(1));
+    assert_eq!(
+        count(
+            &db,
+            &format!("SELECT count(*) FROM audit WHERE seq > {head} AND tool = '{PROMOTE}'")
+        ),
+        0,
+        "a promotion record without its digests in force"
+    );
+    unrefuse(&db, "cluster_in_force");
+    b.state().leadership.pause_ticks(false);
+    let epoch = eventually_serving(&b)
+        .await
+        .expect("b serves after the wait");
+    let records = records_after(&b, head).await;
+    assert_eq!(
+        records[0],
+        (PROMOTE.into(), NO_DRIFT.into(), "allow".into()),
+        "{records:#?}"
+    );
+    assert_eq!(newest_in_force(&db).await.map(|r| r.epoch), Some(epoch));
+}
+
+/// A reload's record and the digests in force it records (and, for a keys reload that drops
+/// a key, that key's ceiling) commit in one transaction on a leader on Postgres (plan PR
+/// 7b-2c): a reload applied only with its record leaves none of them when the record cannot
+/// be written, and changes nothing. A defensive reload (one that only removes agents) is
+/// applied without its record, as everywhere, with its digests in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceiling() {
+    let Some(db) =
+        Db::new("a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceiling").await
+    else {
+        return;
+    };
+    write_with_agents(&db, &Files::default(), &["agent-a", "agent-b"]);
+    checkpoint_every(&db, 2);
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    for _ in 0..3 {
+        a.mint_root().await;
+    }
+    let seq = || async { newest_in_force(&db).await.map(|r| r.seq) };
+    let before = seq().await;
+    let ceilings = || count(&db, "SELECT count(*) FROM audit_key_ceilings");
+
+    // A policies reload whose record is refused: no digests in force, the policy unchanged.
+    let (_, old) = a.get("/admin/policies").await;
+    db.write_policy("permit(principal, action, resource) when { context has nothing };");
+    refuse(&db, "audit", "NEW.tool = 'admin.policies.reload'");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    // 500: the database refused the record (503 for a store that is unavailable).
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("admin_action_not_audited")
+        ),
+        "{v}"
+    );
+    assert_eq!(
+        seq().await,
+        before,
+        "digests in force without their reload's record"
+    );
+    assert_eq!(a.get("/admin/policies").await.1["sha256"], old["sha256"]);
+    unrefuse(&db, "audit");
+
+    // A keys reload that drops k1 (which signed checkpoints), its record refused: no ceiling,
+    // no digests in force, k1 still trusted with no ceiling.
+    let k1 = kid_of(&db, "k1.pem");
+    assert!(
+        !signed_by(&a, &k1).await.is_empty(),
+        "k1 signed checkpoints"
+    );
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            ..Files::default()
+        },
+        &["agent-a", "agent-b"],
+    );
+    checkpoint_every(&db, 2);
+    let drop_k1 = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    refuse(&db, "audit", "NEW.tool = 'admin.keys.reload'");
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+    // 500: the database refused the record (503 for a store that is unavailable).
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("admin_action_not_audited")
+        ),
+        "{v}"
+    );
+    assert_eq!(ceilings(), 0, "a key ceiling without its reload's record");
+    assert_eq!(
+        seq().await,
+        before,
+        "digests in force without their reload's record"
+    );
+    assert_eq!(a.state().audit.checkpoint_trust().ceiling(&k1), None);
+    assert!(a.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    unrefuse(&db, "audit");
+
+    // The same reload once its record can be written: all three.
+    let head = head_of(&a).await;
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(ceilings(), 1);
+    assert_eq!(seq().await, before.map(|s| s + 1));
+    assert!(records_after(&a, head)
+        .await
+        .iter()
+        .any(|r| r.0 == "admin.keys.reload"));
+
+    // An agents reload that only removes an agent is applied without its record, and the
+    // digests in force are recorded alone.
+    write_with_agents(
+        &db,
+        &Files {
+            signing: "k2.pem",
+            ..Files::default()
+        },
+        &["agent-a"],
+    );
+    checkpoint_every(&db, 2);
+    refuse(&db, "audit", "NEW.tool = 'admin.agents.reload'");
+    let (status, v) = reload(&a, "/admin/agents/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_id"], Value::Null, "{v}");
+    assert_eq!(seq().await, before.map(|s| s + 2));
+    unrefuse(&db, "audit");
+}
+
+/// The root mint's own admin record (`admin.root_token`) is not in the unit of the lease and
+/// its issuance record (`token.root`): a unit's records go in whole, and a log whose bound of
+/// unsigned entries is one (`[audit] checkpoint_every = 1`) takes one record per commit. It
+/// is appended right after that unit, and when it cannot be written the mint fails and the
+/// lease is revoked (`audit_error`): no live lease and no token come out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_root_mint_whose_admin_record_fails_revokes_its_lease() {
+    let Some(db) = Db::new("a_root_mint_whose_admin_record_fails_revokes_its_lease").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let live = || count(&db, "SELECT count(*) FROM leases WHERE revoked_at IS NULL");
+    let undone = || {
+        count(
+            &db,
+            "SELECT count(*) FROM leases WHERE revoke_reason = 'audit_error'",
+        )
+    };
+    let before = live();
+    refuse(&db, "audit", "NEW.tool = 'admin.root_token'");
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "alice", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert!(status.is_server_error(), "{status} {v}");
+    assert!(v.get("access_token").is_none(), "{v}");
+    assert_eq!(live(), before, "a live lease without its admin record");
+    assert_eq!(undone(), 1, "the issuance was not undone");
+    unrefuse(&db, "audit");
+    a.mint_root().await;
+    assert_eq!(live(), before + 1);
+}
+
+/// Arm a renewal of `node` to wait at a gate: the next renewal its lease thread starts says so
+/// on the first channel, then waits until the second one is sent to (or dropped).
+fn renewal_gate(node: &Node) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    node.state().leadership.with_lease_for_tests(move |l| {
+        l.before_next_renewal(move || {
+            let _ = entered_tx.send(());
+            let _ = gate.recv();
+        });
+    });
+    (entered, release)
+}
+
+/// A node stopped while a renewal of its lease is in flight renews no more once its stop
+/// returns, though something else still holds its state (here the test, as the router's
+/// task does until its abort is carried out on the runtime): the stop waits for the tick in
+/// flight, then the lease thread steps down and ends. So the standby takes over at its next
+/// tick with no help (no `run_out`). Before the fix the stop returned at once, the renewal
+/// landed after it (after a `run_out` too), and the lease thread went on while the state was
+/// held: the standby's tick found the lease live (`a_failing_takeover_backs_off` failed so,
+/// once in 15 runs, with a timer tick in flight when its ticks were paused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_stopped_during_a_renewal_renews_no_more_and_gives_the_lease_up() {
+    let Some(db) =
+        Db::new("a_node_stopped_during_a_renewal_renews_no_more_and_gives_the_lease_up").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let (entered, release) = renewal_gate(&a);
+    // A tick of a's lease thread, as its timer makes one: its renewal waits at the gate.
+    let held = a.state.clone().unwrap();
+    let st = Arc::clone(&held);
+    let ticking = tokio::task::spawn_blocking(move || st.leadership.tick_now());
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    let stopping = tokio::task::spawn_blocking(move || drop(a));
+    release.send(()).unwrap();
+    stopping.await.unwrap();
+    assert_eq!(ticking.await.unwrap(), Ok(Role::Leader { epoch: 1 }));
+    assert!(!held.leadership.ticking(), "the lease thread runs on");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM cluster_lease WHERE lease_until < now()"
+        ),
+        1,
+        "the lease is live after the node's stop"
+    );
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    drop(held);
+}
+
+/// `attenuo_server::run` stops the leader lease at its end: once it returns the node renews
+/// no more and has given the lease up, though a request (here the test) still holds the
+/// state, so the standby takes over at its next tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stops_gives_its_lease_up() {
+    let Some(db) = Db::new("a_server_that_stops_gives_its_lease_up").await else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let state = a.state.clone().unwrap();
+    let cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+    let app = attenuo_server::router(state.clone(), cfg.upstreams.clone(), &cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn({
+        let state = state.clone();
+        async move {
+            attenuo_server::run(&cfg, state, app, listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(!state.leadership.ticking(), "the lease thread runs on");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    drop(a);
+    drop(state);
 }

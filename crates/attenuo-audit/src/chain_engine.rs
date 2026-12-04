@@ -547,6 +547,17 @@ pub(crate) fn settle_commit(
     }
 }
 
+/// The error of a record of a transaction whose commit failed with its outcome open, as its
+/// store settled it (`error` is the commit's own): [`AuditError::OutcomeUnknown`] unless the
+/// lookup showed the transaction absent.
+pub(crate) fn uncertain_error(outcome: Outcome, error: &AuditError) -> AuditError {
+    match outcome {
+        Outcome::Committed { .. } => AuditError::OutcomeUnknown { found: true },
+        Outcome::Unknown => AuditError::OutcomeUnknown { found: false },
+        Outcome::Absent => not_committed(error),
+    }
+}
+
 /// The error of a record that is confirmed absent after a commit failed: its caller may undo
 /// what it charged, as for any other failed append.
 fn not_committed(e: &AuditError) -> AuditError {
@@ -560,12 +571,7 @@ fn not_committed(e: &AuditError) -> AuditError {
 /// fail with [`AuditError::OutcomeUnknown`] unless the lookup showed them absent, and the
 /// records refused at the bound, never in it, fail as not committed.
 fn refuse_uncertain(u: Uncertain, out: &mut Vec<Result<AuditEntry, AuditError>>) {
-    let held = |u: &Uncertain| match u.outcome {
-        Outcome::Committed { .. } => AuditError::OutcomeUnknown { found: true },
-        Outcome::Unknown => AuditError::OutcomeUnknown { found: false },
-        Outcome::Absent => not_committed(&u.error),
-    };
-    out.extend((0..u.written).map(|_| Err(held(&u))));
+    out.extend((0..u.written).map(|_| Err(uncertain_error(u.outcome, &u.error))));
     out.extend((0..u.rest).map(|_| Err(not_committed(&u.error))));
 }
 

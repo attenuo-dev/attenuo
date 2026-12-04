@@ -14,9 +14,10 @@
 //! memory and on disk), in `GET /admin/cluster` and in each node's row.
 //!
 //! **The digests in force.** The leader records the digests it enforces in
-//! `cluster_in_force` (Postgres) when it serves a new term, and in every `/admin/*/reload`,
-//! before the reload's record and swap (`record_change`); each record is signed with the
-//! leader's issuer key. A node that takes over compares the digests of its own files with the
+//! `cluster_in_force` (Postgres) when it serves a new term, in one transaction with the
+//! promotion record, and in every `/admin/*/reload`, in one transaction with the reload's
+//! record, before its swap (`record_reload`); each record is signed with the leader's issuer
+//! key. A node that takes over compares the digests of its own files with the
 //! newest record, which must verify under a key its own keys file lists. When they differ it
 //! does not serve (`promote`), unless an operator accepted exactly these files for one
 //! takeover ([`crate::cluster::Leadership::accept_cluster_digests`]). No record at all means
@@ -25,8 +26,8 @@
 //! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
 //! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
 //! with the records of its reloads held back (`hold`); it compares the digests of what the
-//! reload put in force, then writes the promotion record, then the held records. It may use
-//! the checkpoint slack only when no digest differs.
+//! reload put in force, then writes the promotion record with the digests in force, then the
+//! held records. It may use the checkpoint slack only when no digest differs.
 //!
 //! On SQLite, and with a test leadership that has no database, none of this runs: the
 //! single node needs no check, and `GET /admin/cluster` shows that node only.
@@ -458,8 +459,8 @@ pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> 
 /// The takeover's steps after its reload, which put the files in force and held its records
 /// back: on Postgres, compare the digests of what is now in force with the newest record of
 /// the digests in force (signed by a key the file lists); run the rollback checks (a seam);
-/// write the promotion record, then the reload's records; record the digests in force at the
-/// new epoch. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
+/// write the promotion record with the digests in force at the new epoch (one transaction),
+/// then the reload's records. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
 /// reload put in force is put back, the node does not serve and steps down.
 ///
 /// # Errors
@@ -580,7 +581,11 @@ async fn promote_on_postgres(
     // The promotion record: the first record of the term. With no digest differing it may
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
     // first leader, or files an operator accepted) it is written first, or the node does not
-    // serve.
+    // serve. It and the record of the digests now in force commit in one transaction (plan PR
+    // 7b-2c): a failure leaves neither, and the node does not serve. The held records follow
+    // in transactions of their own: a unit's records go in whole, and at a small
+    // `checkpoint_every` the bound of unsigned entries does not take the promotion and every
+    // held record at once (the signer signs only committed rows).
     let no_drift = found.is_some() && differs.is_empty();
     let args = json!({
         "old_epoch": old_epoch,
@@ -594,14 +599,19 @@ async fn promote_on_postgres(
         "accepted_digests": accepted,
         "rollback_check": "not built (plan PR 8)",
     });
-    let written = state
+    let json = memory.json();
+    state
         .blocking(move |s| {
+            let store = s
+                .leadership
+                .cluster_store()
+                .ok_or_else(|| "no cluster store".to_owned())?;
             let reason = if no_drift {
                 attenuo_audit::PROMOTE_NO_DRIFT
             } else {
                 crate::routes::REASON_ADMIN_ACTION
             };
-            let record = crate::routes::admin_record(
+            let promotion = crate::routes::admin_record(
                 &crate::takeover::who(),
                 attenuo_audit::PROMOTE_TOOL,
                 attenuo_core::Decision::Allow,
@@ -610,34 +620,39 @@ async fn promote_on_postgres(
                 args,
                 s.now(),
             );
-            s.metrics.time_audit_append(|| {
-                if no_drift {
-                    s.audit.append_with_slack(record)
-                } else {
-                    attenuo_audit::AuditSink::append(s.audit.as_ref(), record)
-                }
+            let change = store
+                .begin_change()
+                .map_err(|e| format!("the promotion could not begin ({e}): the node does not serve"))?;
+            if let Err(e) =
+                change.record_in_force(epoch, &json, &s.keys().issuer.detached_signer())
+            {
+                let why = format!("the digests in force could not be recorded: {e}");
+                let _ = change.abandon(e);
+                return Err(why);
+            }
+            let chained = s.metrics.time_audit_append(|| {
+                change.chain(
+                    vec![promotion],
+                    attenuo_audit::ChainOptions {
+                        slack: no_drift,
+                        synced: false,
+                    },
+                )
+            });
+            let committed = match chained {
+                Ok(_) => change.commit(),
+                Err(e) => Err(change.abandon(e)),
+            };
+            committed.map_err(|f| {
+                tracing::error!(error = %f.error, "neither the promotion record nor the digests in force were written");
+                format!(
+                    "the promotion record could not be written ({}): the node does not serve",
+                    f.error
+                )
             })
         })
-        .await;
-    if let Err(e) = written {
-        return Err(format!(
-            "the promotion record could not be written ({e}): the node does not serve"
-        ));
-    }
-    write_held(state, held, true).await?;
-    let json = memory.json();
-    state
-        .blocking(move |s| {
-            let store = s
-                .leadership
-                .cluster_store()
-                .ok_or_else(|| "no cluster store".to_owned())?;
-            store
-                .record_in_force(epoch, &json, &s.keys().issuer.detached_signer())
-                .map(|_| ())
-                .map_err(|e| format!("the digests in force could not be recorded: {e}"))
-        })
         .await?;
+    write_held(state, held, true).await?;
     let counters = state.leadership.counters();
     for d in &counters.digest_drift {
         d.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -656,8 +671,8 @@ async fn promote_on_postgres(
     Ok(())
 }
 
-/// The record of a leader's reload in the digests in force, held from before the reload's
-/// own record to its swap ([`record_change`]). Dropped without [`done`](Self::done) (the
+/// The record of a leader's reload in the digests in force, held from the reload's record
+/// (written with it) to its swap ([`record_reload`]). Dropped without [`done`](Self::done) (the
 /// reload failed after the record), the digests of what is in memory are recorded again.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) struct InForceWrite<'a> {
@@ -699,32 +714,123 @@ impl Drop for InForceWrite<'_> {
     }
 }
 
-/// Record, on a leader on Postgres serving a term, the digests in force with `set` at
-/// `digest`, signed by `signer` (the key in force when `None`): before a reload writes its
-/// own record and swaps. The returned write holds the leader's in-force lock until it is
-/// dropped; the reload calls [`InForceWrite::done`] once its swap is made. `None` where no
-/// record is kept: SQLite, a node with no cluster store, a takeover's own reloads (the
-/// takeover records once, at its end).
+/// The audit record of an `/admin/*/reload` that passed its checks, as [`record_reload`]
+/// writes it: allowed, reason `admin_action`, no leases.
+pub(crate) struct ReloadRecord {
+    pub(crate) actor: crate::operators::AdminIdentity,
+    pub(crate) tool: &'static str,
+    pub(crate) arguments: Value,
+    pub(crate) now: time::OffsetDateTime,
+    /// `Some`: a defensive reload, applied even when its record cannot be written, with this
+    /// slack ([`crate::routes::audit_taken_action`]); `None`: applied only once its record
+    /// is written ([`crate::routes::audit_admin`]).
+    pub(crate) taken: Option<crate::routes::Slack>,
+}
+
+/// Write the record of a reload of `set` (its digest now `digest`) that passed its checks,
+/// before its swap. On a leader on Postgres serving a term, the digests in force with the
+/// new digest (signed by `signer`, the key in force when `None`), the ceilings of the keys a
+/// keys reload drops (`ceilings`: every key the trust plan keeps that the new keys file does
+/// not list, signed by `signer`) and the record commit in one transaction (plan PR 7b-2c):
+/// all or none. The returned write holds the leader's in-force lock until it is dropped; the
+/// reload calls [`InForceWrite::done`] once its swap is made. Elsewhere (SQLite, a node with
+/// no cluster store, a takeover's own reloads, whose records the takeover holds back and
+/// writes with its promotion) only the record, as before, and no write.
+///
+/// A defensive reload (`taken`) is applied without its record when the record cannot be
+/// written, as everywhere: on Postgres the digests in force are then recorded alone. A keys
+/// reload that drops a key is not: its key ceilings are stored with its record or not at all.
 ///
 /// # Errors
 ///
-/// `503 cluster_in_force_unrecorded` when the record could not be written: the reload is
-/// refused and nothing changes.
-pub(crate) fn record_change<'a>(
+/// `503 cluster_in_force_unrecorded` when the digests in force could not be written,
+/// `503 key_ceiling_unrecorded` when a ceiling could not, `admin_action_not_audited` when the
+/// record of a reload applied only with its record could not: nothing is applied.
+pub(crate) fn record_reload<'a>(
     state: &'a AppState,
     set: &str,
     digest: String,
     signer: Option<&attenuo_token::DetachedSigner>,
-) -> Result<Option<InForceWrite<'a>>, ApiError> {
+    ceilings: Option<(
+        &attenuo_audit::CheckpointTrust,
+        &attenuo_audit::CheckpointKeys,
+    )>,
+    record: ReloadRecord,
+) -> Result<(Option<InForceWrite<'a>>, Option<uuid::Uuid>), ApiError> {
     #[cfg(feature = "postgres")]
-    {
-        let Some(store) = state.leadership.cluster_store() else {
-            return Ok(None);
-        };
-        let Some(crate::cluster::Scope::Term { epoch, .. }) = crate::cluster::Scope::current()
-        else {
-            return Ok(None);
-        };
+    if let (Some(store), Some(crate::cluster::Scope::Term { epoch, .. })) = (
+        state.leadership.cluster_store(),
+        crate::cluster::Scope::current(),
+    ) {
+        return Reload {
+            state,
+            store,
+            epoch,
+        }
+        .record(set, digest, signer, ceilings, record);
+    }
+    let _ = (set, digest, signer, ceilings);
+    let ReloadRecord {
+        actor,
+        tool,
+        arguments,
+        now,
+        taken,
+    } = record;
+    let id = match taken {
+        Some(slack) => crate::routes::audit_taken_action(
+            state,
+            &actor,
+            tool,
+            Vec::new(),
+            arguments,
+            now,
+            slack,
+        ),
+        None => Some(
+            crate::routes::audit_admin(
+                state,
+                &actor,
+                tool,
+                attenuo_core::Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Vec::new(),
+                arguments,
+                now,
+            )
+            .map_err(|e| crate::routes::not_audited(tool, &e))?,
+        ),
+    };
+    Ok((None, id))
+}
+
+/// A reload on a leader on Postgres serving the term of `epoch` ([`record_reload`]).
+#[cfg(feature = "postgres")]
+struct Reload<'a> {
+    state: &'a AppState,
+    store: &'a attenuo_audit::ClusterStore,
+    epoch: u64,
+}
+
+#[cfg(feature = "postgres")]
+impl<'a> Reload<'a> {
+    fn record(
+        self,
+        set: &str,
+        digest: String,
+        signer: Option<&attenuo_token::DetachedSigner>,
+        ceilings: Option<(
+            &attenuo_audit::CheckpointTrust,
+            &attenuo_audit::CheckpointKeys,
+        )>,
+        record: ReloadRecord,
+    ) -> Result<(Option<InForceWrite<'a>>, Option<uuid::Uuid>), ApiError> {
+        use attenuo_audit::AuditError;
+        let Self {
+            state,
+            store,
+            epoch,
+        } = self;
         let lock = state
             .leadership
             .in_force_lock
@@ -732,6 +838,7 @@ pub(crate) fn record_change<'a>(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut digests = in_memory(state);
         digests.set(set, digest);
+        let digests = digests.json();
         let own;
         let signer = match signer {
             Some(s) => s,
@@ -740,121 +847,187 @@ pub(crate) fn record_change<'a>(
                 &own
             }
         };
-        store
-            .record_in_force(epoch, &digests.json(), signer)
-            .map_err(|e| {
-                tracing::error!(set, error = %e, "the digests in force could not be recorded: the reload is refused");
-                ApiError::new(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "temporarily_unavailable",
-                    "the reload passed its checks but the cluster's record of the digests in \
-                     force could not be written, so it was not applied; what was in force \
-                     stays in force",
-                )
-                .with_code("cluster_in_force_unrecorded")
-            })?;
-        Ok(Some(InForceWrite {
+        let dropped: Vec<(String, Vec<u8>, u64)> = ceilings
+            .map(|(plan, listed)| {
+                plan.ceilings()
+                    .filter(|(kid, _, _)| !listed.contains(kid))
+                    .map(|(kid, key, c)| (kid.to_owned(), key.to_vec(), c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A keys reload that drops a key is applied only with its record: the ceilings and
+        // the record go in together or not at all.
+        let taken = record.taken.filter(|_| dropped.is_empty());
+        let ReloadRecord {
+            actor,
+            tool,
+            arguments,
+            now,
+            taken: asked,
+        } = record;
+        let audit_record = crate::routes::admin_record(
+            &actor,
+            tool,
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            arguments.clone(),
+            now,
+        );
+        let id = audit_record.id;
+        let logged = serde_json::to_string(&audit_record).unwrap_or_default();
+        let change = store
+            .begin_change()
+            .map_err(|e| in_force_refused(set, &e))?;
+        if let Err(e) = change.record_in_force(epoch, &digests, signer) {
+            let refused = in_force_refused(set, &e);
+            let _ = change.abandon(e);
+            return Err(refused);
+        }
+        let mut written = Vec::with_capacity(dropped.len());
+        for (kid, key, ceiling) in &dropped {
+            match change.record_key_ceiling(kid, key, *ceiling, signer) {
+                Ok(w) => written.push((kid.as_str(), *ceiling, w)),
+                Err(e) => {
+                    let refused = ceiling_refused(kid, &e);
+                    let _ = change.abandon(e);
+                    return Err(refused);
+                }
+            }
+        }
+        let opts = attenuo_audit::ChainOptions {
+            slack: asked == Some(crate::routes::Slack::Use),
+            synced: false,
+        };
+        let chained = state
+            .metrics
+            .time_audit_append(|| change.chain(vec![audit_record], opts));
+        let committed = match chained {
+            Ok(_) => change.commit(),
+            Err(e) => Err(change.abandon(e)),
+        };
+        let write = InForceWrite {
             state,
             epoch,
             done: false,
             _lock: lock,
-        }))
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        let _ = (state, set, digest, signer);
-        Ok(None)
+        };
+        match committed {
+            Ok(())
+            | Err(attenuo_audit::ChangeFailed {
+                error: AuditError::OutcomeUnknown { found: true },
+                ..
+            }) => {}
+            Err(failed) if taken.is_some() => {
+                // A defensive reload goes on without its record: the digests in force alone.
+                if let Err(e) = store.record_in_force(epoch, &digests, signer) {
+                    write.done();
+                    return Err(in_force_refused(set, &e));
+                }
+                crate::routes::log_unaudited(
+                    state,
+                    &actor,
+                    tool,
+                    &arguments,
+                    &logged,
+                    &failed.error,
+                );
+                return Ok((Some(write), None));
+            }
+            Err(failed) => {
+                // The rows and the record may be in the store together (an unknown outcome):
+                // the digests of what stays in force are then recorded again as `write` drops.
+                if !failed.error.may_be_in_log() {
+                    write.done();
+                }
+                return Err(crate::routes::not_audited(
+                    tool,
+                    &ApiError::from(failed.error),
+                ));
+            }
+        }
+        if let Some((_, listed)) = ceilings {
+            for (kid, ceiling, w) in written {
+                note_ceiling(state, listed, kid, ceiling, w);
+            }
+        }
+        Ok((Some(write), Some(id)))
     }
 }
 
-/// Store, on a leader on Postgres serving a term, the ceiling of every key `plan` keeps under
-/// one that `listed` (the new keys file) does not list, signed by `signer` (the new signing
-/// key): a node that takes over or starts later trusts such a key up to that ceiling only.
-/// A row there already for that key and signer is kept; when it is not the one wanted (a
-/// planted row, or a lower ceiling stored before) that is logged and counted, and the lower
-/// or failing row wins for readers, which fails closed.
-///
-/// # Errors
-///
-/// `503 key_ceiling_unrecorded` when a ceiling could not be written: the keys reload is
-/// refused and nothing changes.
-pub(crate) fn record_key_ceilings(
+/// The refusal of a reload whose digests in force could not be recorded.
+#[cfg(feature = "postgres")]
+fn in_force_refused(set: &str, e: &attenuo_audit::AuditError) -> ApiError {
+    tracing::error!(set, error = %e, "the digests in force could not be recorded: the reload is refused");
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the reload passed its checks but the cluster's record of the digests in force could \
+         not be written, so it was not applied; what was in force stays in force",
+    )
+    .with_code("cluster_in_force_unrecorded")
+}
+
+/// The refusal of a keys reload whose ceiling of the dropped key `kid` could not be stored.
+#[cfg(feature = "postgres")]
+fn ceiling_refused(kid: &str, e: &attenuo_audit::AuditError) -> ApiError {
+    tracing::error!(kid, error = %e, "a key ceiling could not be stored: the keys reload is refused");
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the keys reload passed its checks but the ceiling of a dropped audit key could not be \
+         stored, so it was not applied; the keys in force are unchanged",
+    )
+    .with_code("key_ceiling_unrecorded")
+}
+
+/// What the store found when it stored the ceiling `ceiling` of the dropped key `kid`: a row
+/// there already for that key and signer is kept; when it is not the one wanted (a planted
+/// row, or a lower ceiling stored before) that is logged and counted, and the lower or
+/// failing row wins for readers, which fails closed.
+#[cfg(feature = "postgres")]
+fn note_ceiling(
     state: &AppState,
-    plan: &attenuo_audit::CheckpointTrust,
     listed: &attenuo_audit::CheckpointKeys,
-    signer: &attenuo_token::DetachedSigner,
-) -> Result<(), ApiError> {
-    #[cfg(feature = "postgres")]
-    {
-        let Some(store) = state.leadership.cluster_store() else {
-            return Ok(());
-        };
-        if !matches!(
-            crate::cluster::Scope::current(),
-            Some(crate::cluster::Scope::Term { .. })
-        ) {
-            return Ok(());
+    kid: &str,
+    ceiling: u64,
+    written: attenuo_audit::CeilingWrite,
+) {
+    match written {
+        attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
+        attenuo_audit::CeilingWrite::Inserted(at) => {
+            state
+                .leadership
+                .counters()
+                .key_ceiling_conflicts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                kid,
+                wanted = ceiling,
+                stored = at,
+                "a key ceiling was capped at the audit head: its row does not verify, \
+                 so a node that takes over does not trust the key at all"
+            );
         }
-        for (kid, key, ceiling) in plan.ceilings() {
-            if listed.contains(kid) {
-                continue;
-            }
-            let written = store
-                .record_key_ceiling(kid, key, ceiling, signer)
-                .map_err(|e| {
-                    tracing::error!(kid, error = %e, "a key ceiling could not be stored: the keys reload is refused");
-                    ApiError::new(
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                        "temporarily_unavailable",
-                        "the keys reload passed its checks but the ceiling of a dropped audit \
-                         key could not be stored, so it was not applied; the keys in force are \
-                         unchanged",
-                    )
-                    .with_code("key_ceiling_unrecorded")
-                })?;
-            match written {
-                attenuo_audit::CeilingWrite::Inserted(at) if at == ceiling => {}
-                attenuo_audit::CeilingWrite::Inserted(at) => {
-                    state
-                        .leadership
-                        .counters()
-                        .key_ceiling_conflicts
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tracing::warn!(
-                        kid,
-                        wanted = ceiling,
-                        stored = at,
-                        "a key ceiling was capped at the audit head: its row does not verify, \
-                         so a node that takes over does not trust the key at all"
-                    );
-                }
-                attenuo_audit::CeilingWrite::Present(row) => {
-                    let verifies = row.verify(listed).is_ok();
-                    if !verifies || row.ceiling != ceiling {
-                        state
-                            .leadership
-                            .counters()
-                            .key_ceiling_conflicts
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        tracing::warn!(
-                            kid,
-                            wanted = ceiling,
-                            stored = row.ceiling,
-                            verifies,
-                            "a key ceiling row of this key and signer was there already, and is \
-                             not the one this leader would store: readers take the lowest \
-                             ceiling that verifies, and none from a row that does not"
-                        );
-                    }
-                }
+        attenuo_audit::CeilingWrite::Present(row) => {
+            let verifies = row.verify(listed).is_ok();
+            if !verifies || row.ceiling != ceiling {
+                state
+                    .leadership
+                    .counters()
+                    .key_ceiling_conflicts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    kid,
+                    wanted = ceiling,
+                    stored = row.ceiling,
+                    verifies,
+                    "a key ceiling row of this key and signer was there already, and is \
+                     not the one this leader would store: readers take the lowest \
+                     ceiling that verifies, and none from a row that does not"
+                );
             }
         }
-        Ok(())
-    }
-    #[cfg(not(feature = "postgres"))]
-    {
-        let _ = (state, plan, listed, signer);
-        Ok(())
     }
 }
 

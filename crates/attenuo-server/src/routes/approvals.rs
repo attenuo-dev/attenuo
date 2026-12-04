@@ -39,7 +39,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, AuditError};
+use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, AuditError, ChainOptions};
 use attenuo_core::{
     ApprovalInfo, Decision, DecisionRecord, LeaseId, RecordKind, ToolCall,
     REASON_APPROVAL_DECLINED, REASON_APPROVAL_GRANTED,
@@ -54,7 +54,7 @@ use time::OffsetDateTime;
 
 use super::extract::{Body, Path, Query};
 use super::page;
-use super::{bearer_of, parse_json};
+use super::{bearer_of, commit_recorded, parse_json};
 use crate::authz::quarantine::{retry_undo, UndoKind};
 use crate::error::{ApiError, REASON_MISSING_TOKEN};
 use crate::operators::AdminIdentity;
@@ -302,8 +302,9 @@ fn decide(
     // record (`Quarantine::await_decided`). The guard, once armed by the grant, holds the
     // approval when it is dropped without the record (an error, an early return, a panic).
     let mut deciding = grant.then(|| quarantine.begin_decide(id, &state.metrics));
-    let a = state
-        .leases
+    // The decision and its record commit together (one transaction on Postgres).
+    let unit = state.recorded.begin_change();
+    let a = unit
         .decide_approval(id, grant, &approver, now)
         .map_err(|e| {
             if matches!(e, AuditError::ApprovalExpired(_)) {
@@ -334,15 +335,17 @@ fn decide(
     info.method = Some(approver.method.as_str().to_string());
     info.outcome = Some(if grant { "grant" } else { "decline" }.to_string());
     record.approval = Some(info);
-    if let Err(e) = state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))
-    {
+    if let Err(failed) = commit_recorded(state, unit, vec![record], ChainOptions::default()) {
         state.metrics.audit_append_error();
-        // No grant the log does not show: drop the approval; the agent's retry asks again.
-        // Also when the record may be in the log (ADR-0037 section 10): a grant record with
-        // no grant behind it lets nothing through.
-        drop_unrecorded_grant(state, &a, grant, now);
+        let e = failed.error;
+        if failed.applied {
+            // No grant the log does not show: drop the approval; the agent's retry asks
+            // again. Also when the record may be in the log (ADR-0037 section 10): a grant
+            // record with no grant behind it lets nothing through.
+            drop_unrecorded_grant(state, &a, grant, now);
+        }
+        // Else nothing was written (Postgres): the approval stays pending, to be decided
+        // again.
         if let Some(d) = deciding.as_mut() {
             d.undone();
         }

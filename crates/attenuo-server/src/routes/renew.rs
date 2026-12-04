@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::AuditError;
+use attenuo_audit::{AuditError, ChainOptions};
 use attenuo_core::{DelegationChain, RecordKind, ToolCall};
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -46,7 +46,7 @@ use time::OffsetDateTime;
 use crate::authz::quarantine::{retry_undo, UndoKind};
 use crate::authz::{REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN};
 
-use super::{audit_event, bearer_of, no_store};
+use super::{bearer_of, commit_recorded, event_record, no_store};
 use crate::client_cert::ClientCertificate;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -270,7 +270,9 @@ fn renew_verified(
     // The time this renewal adds is not usable until its record is in: held from the old
     // expiry until the record is appended (or the renewal undone).
     let prior = quarantine.hold_renewal(&hop.lease, previous.expires_at, new_expiry, now);
-    if let Err(e) = state.leases.renew(&hop.lease, new_expiry, now) {
+    // The renewal and its record commit together (one transaction on Postgres).
+    let unit = state.recorded.begin_change();
+    if let Err(e) = unit.renew(&hop.lease, new_expiry, now) {
         quarantine.restore(&hop.lease, prior, now);
         return Err(match e {
             AuditError::LeaseRevoked(_) => own_lease_refused(REASON_LEASE_REVOKED),
@@ -285,20 +287,22 @@ fn renew_verified(
         "expires_at": new_expiry.format(&Rfc3339).unwrap_or_default(),
     });
     binding.add_to(&mut args);
-    #[cfg(test)]
-    tests::before_append(&hop.lease, now);
-    if let Err(e) = audit_event(
-        state,
+    let record = event_record(
         RecordKind::LeaseRenew,
         RENEW_TOOL,
         chain,
         args,
         binding,
         now,
-    ) {
-        // A renewal we cannot record does not happen. A lease revoked or gone meanwhile has
-        // no time left to take back.
-        let undone =
+    );
+    #[cfg(test)]
+    tests::before_append(&hop.lease, now);
+    if let Err(failed) = commit_recorded(state, unit, vec![record], ChainOptions::default()) {
+        state.metrics.audit_append_error();
+        // A renewal we cannot record does not happen. Nothing to take back when the unit
+        // wrote nothing (Postgres); a lease revoked or gone meanwhile has no time left to
+        // take back either.
+        let undone = if failed.applied {
             retry_undo(
                 || match state.leases.renew(&hop.lease, previous.expires_at, now) {
                     Ok(()) | Err(AuditError::LeaseRevoked(_) | AuditError::UnknownLease(_)) => {
@@ -306,7 +310,10 @@ fn renew_verified(
                     }
                     Err(e) => Err(e),
                 },
-            );
+            )
+        } else {
+            Ok(())
+        };
         match undone {
             Ok(()) => quarantine.restore(&hop.lease, prior, now),
             Err((undo_error, tries)) => {
@@ -325,7 +332,7 @@ fn renew_verified(
                 );
             }
         }
-        return Err(e.into());
+        return Err(ApiError::from(failed.error).into());
     }
     quarantine.release_renewal(&hop.lease, now);
     tracing::info!(lease = %hop.lease.0, expires_at = %new_expiry, "lease renewed");

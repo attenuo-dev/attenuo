@@ -30,7 +30,10 @@ const TRAITS: &[(&str, &[&str])] = &[
         ],
     ),
     ("replay.rs", &["ReplayStore"]),
-    ("pending.rs", &["PendingRecords"]),
+    (
+        "pending.rs",
+        &["PendingRecords", "RecordedChanges", "ChangeUnit"],
+    ),
     ("log.rs", &["AuditSink"]),
     (
         "audit_store.rs",

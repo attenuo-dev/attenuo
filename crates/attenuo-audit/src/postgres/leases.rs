@@ -43,7 +43,7 @@ use attenuo_core::LeaseId;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
-use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx};
+use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Writer};
 use crate::approval::LeaseCnf;
 use crate::budget::USAGE_KINDS;
 use crate::error::AuditError;
@@ -617,19 +617,7 @@ impl LeaseRegistry for PostgresLeaseStore {
     }
 
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
-        crate::approval::check_cnf(issued.cnf.as_ref())?;
-        let expires = fmt_time(issued.expires_at)?;
-        // Run again with the subject lock when the parent's tree went away (a prune) between
-        // the first read and the locks: the lease is then a run's root after all.
-        for subject_lock in [false, true] {
-            if let Some(()) = self.write_with(|tx| issue_in(tx, issued, &expires, subject_lock))? {
-                return Ok(());
-            }
-        }
-        Err(AuditError::Storage(format!(
-            "the tree of lease `{}` kept changing while it was issued",
-            issued.lease.0
-        )))
+        register_issued_on(self, issued)
     }
 
     fn revoke(
@@ -638,39 +626,16 @@ impl LeaseRegistry for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        self.write(|tx| revoke_in(tx, lease, reason, now))
+        revoke_on(self, lease, reason, now)
     }
 
     fn renew(
         &self,
         lease: &LeaseId,
         new_expires_at: OffsetDateTime,
-        _now: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        let expires = fmt_time(new_expires_at)?;
-        self.write(|tx| {
-            let path = lock_roots(tx, &[lease])?.swap_remove(0);
-            let Some((_, row)) = path.first() else {
-                return Err(AuditError::UnknownLease(lease.0.clone()));
-            };
-            let revoked = row.revoked_at.is_some();
-            prune_guard(tx, &ids(&path), Some(lease))?;
-            if revoked {
-                return Err(AuditError::LeaseRevoked(lease.0.clone()));
-            }
-            let renewed = tx.execute(
-                "UPDATE leases SET expires_at = $2 WHERE id = $1 AND revoked_at IS NULL",
-                &[&lease.0, &expires],
-            )?;
-            if renewed == 0 {
-                // Revoked (or gone) after the read: never answered as renewed.
-                return Err(match get_row(tx, lease)? {
-                    Some(_) => AuditError::LeaseRevoked(lease.0.clone()),
-                    None => AuditError::UnknownLease(lease.0.clone()),
-                });
-            }
-            Ok(())
-        })
+        renew_on(self, lease, new_expires_at, now)
     }
 
     fn is_active(&self, lease: &LeaseId, now: OffsetDateTime) -> Result<bool, AuditError> {
@@ -771,7 +736,7 @@ impl LeaseRegistry for PostgresLeaseStore {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        self.write(|tx| revoke_selected_in(tx, selector, reason, now))
+        revoke_selected_on(self, selector, reason, now)
     }
 
     fn check_all(
@@ -799,6 +764,216 @@ impl LeaseRegistry for PostgresLeaseStore {
                 .map(|(_, row)| row.clone()))
         })
     }
+}
+
+/// [`RunState::add_label`] through `w`.
+pub(super) fn add_label_on(
+    w: &impl Writer,
+    chain_id: &LeaseId,
+    label: &RunLabel,
+) -> Result<(), AuditError> {
+    let at = fmt_time(label.at)?;
+    w.run(|tx| {
+        known(tx, chain_id)?;
+        let seq = i64::try_from(label.seq)
+            .map_err(|_| AuditError::Storage(format!("label seq {} out of range", label.seq)))?;
+        // One row per source: the label with the smallest seq wins.
+        tx.execute(
+            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (chain_id, source) DO UPDATE SET \
+               decision_id = excluded.decision_id, seq = excluded.seq, at = excluded.at \
+             WHERE excluded.seq < run_labels.seq",
+            &[&chain_id.0, &label.source, &label.decision_id, &seq, &at],
+        )?;
+        Ok(())
+    })
+}
+
+impl PostgresLeaseStore {
+    /// [`RunState::add_spans`] through `w`.
+    pub(super) fn add_spans_on(
+        &self,
+        w: &impl Writer,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<(), AuditError> {
+        let seq = i64::try_from(seq)
+            .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
+        let mut hashes = distinct_hashes(&self.span_key, spans);
+        hashes.truncate(MAX_SPANS_PER_RUN);
+        let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
+        w.run(|tx| {
+            // The run's root row, as every write to the run takes it.
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM leases WHERE id = $1 FOR UPDATE",
+                    &[&chain_id.0],
+                )?
+                .is_none()
+            {
+                return Err(AuditError::UnknownLease(chain_id.0.clone()));
+            }
+            if hashes.is_empty() {
+                return Ok(());
+            }
+            let recorded: u64 = tx
+                .query_opt(
+                    "SELECT spans FROM run_span_counts WHERE chain_id = $1",
+                    &[&chain_id.0],
+                )?
+                .map(|r| get::<i64>(&r, 0))
+                .transpose()?
+                .map_or(0, |n| u64::try_from(n).unwrap_or(0));
+            let mut total = recorded;
+            let mut gone = Vec::new();
+            if usize::try_from(total)
+                .unwrap_or(usize::MAX)
+                .saturating_add(hashes.len())
+                > MAX_SPANS_PER_RUN
+            {
+                // The run's results oldest first, with their sizes; the count is checked
+                // against them on the way.
+                let results: Vec<(u64, usize)> = tx
+                    .query(
+                        "SELECT seq, count(*) FROM run_spans WHERE chain_id = $1 \
+                         GROUP BY seq ORDER BY seq",
+                        &[&chain_id.0],
+                    )?
+                    .iter()
+                    .map(|r| {
+                        let s: i64 = get(r, 0)?;
+                        let n: i64 = get(r, 1)?;
+                        Ok((
+                            u64::try_from(s).unwrap_or_default(),
+                            usize::try_from(n).unwrap_or_default(),
+                        ))
+                    })
+                    .collect::<Result<_, AuditError>>()?;
+                let counted: u64 = results.iter().map(|(_, n)| *n as u64).sum();
+                if counted != recorded {
+                    tracing::error!(
+                        chain_id = %chain_id.0,
+                        recorded,
+                        counted,
+                        "span count of a run differs from its span index; recounted"
+                    );
+                    total = counted;
+                }
+                gone = evictions(
+                    usize::try_from(total).unwrap_or(usize::MAX),
+                    results.into_iter().map(Ok::<_, AuditError>),
+                    hashes.len(),
+                )?
+                .into_iter()
+                .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
+                .collect();
+            }
+            gone.push(seq);
+            let deleted = tx.execute(
+                "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1",
+                &[&chain_id.0, &gone],
+            )?;
+            if deleted > total {
+                let counted: i64 = get(
+                    &tx.query_one(
+                        "SELECT count(*) FROM run_spans WHERE chain_id = $1",
+                        &[&chain_id.0],
+                    )?,
+                    0,
+                )?;
+                tracing::error!(
+                    chain_id = %chain_id.0,
+                    recorded = total,
+                    "span count of a run is lower than the rows deleted; recounted"
+                );
+                total = u64::try_from(counted).unwrap_or(0) + deleted;
+            }
+            let inserted = tx.execute(
+                "INSERT INTO run_spans (chain_id, hash, seq) \
+                 SELECT $1, h, $3 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING",
+                &[&chain_id.0, &hashes, &seq],
+            )?;
+            let now = super::big(total - deleted + inserted, "span count")?;
+            tx.execute(
+                "INSERT INTO run_span_counts (chain_id, spans) VALUES ($1, $2) \
+                 ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans",
+                &[&chain_id.0, &now],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// [`LeaseRegistry::register_issued`] through `w`.
+pub(super) fn register_issued_on(w: &impl Writer, issued: &IssuedLease) -> Result<(), AuditError> {
+    crate::approval::check_cnf(issued.cnf.as_ref())?;
+    let expires = fmt_time(issued.expires_at)?;
+    // Run again with the subject lock when the parent's tree went away (a prune) between
+    // the first read and the locks: the lease is then a run's root after all.
+    for subject_lock in [false, true] {
+        if let Some(()) = w.run_with(|tx| issue_in(tx, issued, &expires, subject_lock))? {
+            return Ok(());
+        }
+    }
+    Err(AuditError::Storage(format!(
+        "the tree of lease `{}` kept changing while it was issued",
+        issued.lease.0
+    )))
+}
+
+/// [`LeaseRegistry::revoke`] through `w`.
+pub(super) fn revoke_on(
+    w: &impl Writer,
+    lease: &LeaseId,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64, AuditError> {
+    w.run(|tx| revoke_in(tx, lease, reason, now))
+}
+
+/// [`LeaseRegistry::revoke_selected`] through `w`.
+pub(super) fn revoke_selected_on(
+    w: &impl Writer,
+    selector: &LeaseSelector,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<SelectorRevocation, AuditError> {
+    w.run(|tx| revoke_selected_in(tx, selector, reason, now))
+}
+
+/// [`LeaseRegistry::renew`] through `w`.
+pub(super) fn renew_on(
+    w: &impl Writer,
+    lease: &LeaseId,
+    new_expires_at: OffsetDateTime,
+    _now: OffsetDateTime,
+) -> Result<(), AuditError> {
+    let expires = fmt_time(new_expires_at)?;
+    w.run(|tx| {
+        let path = lock_roots(tx, &[lease])?.swap_remove(0);
+        let Some((_, row)) = path.first() else {
+            return Err(AuditError::UnknownLease(lease.0.clone()));
+        };
+        let revoked = row.revoked_at.is_some();
+        prune_guard(tx, &ids(&path), Some(lease))?;
+        if revoked {
+            return Err(AuditError::LeaseRevoked(lease.0.clone()));
+        }
+        let renewed = tx.execute(
+            "UPDATE leases SET expires_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+            &[&lease.0, &expires],
+        )?;
+        if renewed == 0 {
+            // Revoked (or gone) after the read: never answered as renewed.
+            return Err(match get_row(tx, lease)? {
+                Some(_) => AuditError::LeaseRevoked(lease.0.clone()),
+                None => AuditError::UnknownLease(lease.0.clone()),
+            });
+        }
+        Ok(())
+    })
 }
 
 /// [`LeaseRegistry::revoke`] in the caller's write transaction (the lease store's, or a
@@ -935,23 +1110,7 @@ impl RunState for PostgresLeaseStore {
     }
 
     fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
-        let at = fmt_time(label.at)?;
-        self.write(|tx| {
-            known(tx, chain_id)?;
-            let seq = i64::try_from(label.seq).map_err(|_| {
-                AuditError::Storage(format!("label seq {} out of range", label.seq))
-            })?;
-            // One row per source: the label with the smallest seq wins.
-            tx.execute(
-                "INSERT INTO run_labels (chain_id, source, decision_id, seq, at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (chain_id, source) DO UPDATE SET \
-                   decision_id = excluded.decision_id, seq = excluded.seq, at = excluded.at \
-                 WHERE excluded.seq < run_labels.seq",
-                &[&chain_id.0, &label.source, &label.decision_id, &seq, &at],
-            )?;
-            Ok(())
-        })
+        add_label_on(self, chain_id, label)
     }
 
     fn labels(&self, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
@@ -984,110 +1143,7 @@ impl RunState for PostgresLeaseStore {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        let seq = i64::try_from(seq)
-            .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let mut hashes = distinct_hashes(&self.span_key, spans);
-        hashes.truncate(MAX_SPANS_PER_RUN);
-        let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
-        self.write(|tx| {
-            // The run's root row, as every write to the run takes it.
-            if tx
-                .query_opt(
-                    "SELECT 1 FROM leases WHERE id = $1 FOR UPDATE",
-                    &[&chain_id.0],
-                )?
-                .is_none()
-            {
-                return Err(AuditError::UnknownLease(chain_id.0.clone()));
-            }
-            if hashes.is_empty() {
-                return Ok(());
-            }
-            let recorded: u64 = tx
-                .query_opt(
-                    "SELECT spans FROM run_span_counts WHERE chain_id = $1",
-                    &[&chain_id.0],
-                )?
-                .map(|r| get::<i64>(&r, 0))
-                .transpose()?
-                .map_or(0, |n| u64::try_from(n).unwrap_or(0));
-            let mut total = recorded;
-            let mut gone = Vec::new();
-            if usize::try_from(total)
-                .unwrap_or(usize::MAX)
-                .saturating_add(hashes.len())
-                > MAX_SPANS_PER_RUN
-            {
-                // The run's results oldest first, with their sizes; the count is checked
-                // against them on the way.
-                let results: Vec<(u64, usize)> = tx
-                    .query(
-                        "SELECT seq, count(*) FROM run_spans WHERE chain_id = $1 \
-                         GROUP BY seq ORDER BY seq",
-                        &[&chain_id.0],
-                    )?
-                    .iter()
-                    .map(|r| {
-                        let s: i64 = get(r, 0)?;
-                        let n: i64 = get(r, 1)?;
-                        Ok((
-                            u64::try_from(s).unwrap_or_default(),
-                            usize::try_from(n).unwrap_or_default(),
-                        ))
-                    })
-                    .collect::<Result<_, AuditError>>()?;
-                let counted: u64 = results.iter().map(|(_, n)| *n as u64).sum();
-                if counted != recorded {
-                    tracing::error!(
-                        chain_id = %chain_id.0,
-                        recorded,
-                        counted,
-                        "span count of a run differs from its span index; recounted"
-                    );
-                    total = counted;
-                }
-                gone = evictions(
-                    usize::try_from(total).unwrap_or(usize::MAX),
-                    results.into_iter().map(Ok::<_, AuditError>),
-                    hashes.len(),
-                )?
-                .into_iter()
-                .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
-                .collect();
-            }
-            gone.push(seq);
-            let deleted = tx.execute(
-                "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1",
-                &[&chain_id.0, &gone],
-            )?;
-            if deleted > total {
-                let counted: i64 = get(
-                    &tx.query_one(
-                        "SELECT count(*) FROM run_spans WHERE chain_id = $1",
-                        &[&chain_id.0],
-                    )?,
-                    0,
-                )?;
-                tracing::error!(
-                    chain_id = %chain_id.0,
-                    recorded = total,
-                    "span count of a run is lower than the rows deleted; recounted"
-                );
-                total = u64::try_from(counted).unwrap_or(0) + deleted;
-            }
-            let inserted = tx.execute(
-                "INSERT INTO run_spans (chain_id, hash, seq) \
-                 SELECT $1, h, $3 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING",
-                &[&chain_id.0, &hashes, &seq],
-            )?;
-            let now = super::big(total - deleted + inserted, "span count")?;
-            tx.execute(
-                "INSERT INTO run_span_counts (chain_id, spans) VALUES ($1, $2) \
-                 ON CONFLICT (chain_id) DO UPDATE SET spans = excluded.spans",
-                &[&chain_id.0, &now],
-            )?;
-            Ok(())
-        })
+        self.add_spans_on(self, chain_id, seq, spans)
     }
 
     fn find_spans(
