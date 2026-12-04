@@ -188,17 +188,13 @@ mod imp {
                 Ok(Outcome::No)
             }
             Err(e @ ImportError::Unfinished(_)) => {
-                let text = render::escape_controls(&e.to_string());
+                let (v, lines) = unfinished(&e, &c.schema);
                 if json {
-                    print_json(&json!({"ok": false, "unfinished": text, "code": e.code()}))?;
+                    print_json(&v)?;
                 } else {
-                    errln!("THE IMPORT DID NOT FINISH: {text}");
-                    errln!(
-                        "The Postgres schema {} holds only the import's marker (pending): no \
-                         server opens it. Run the import again (it starts over), or drop the \
-                         schema and migrate it again. The SQLite file was not changed.",
-                        c.schema
-                    );
+                    for l in lines {
+                        errln!("{l}");
+                    }
                 }
                 Ok(Outcome::Exit(UNFINISHED))
             }
@@ -284,5 +280,71 @@ mod imp {
             out.push(format!("  - {n}"));
         }
         out
+    }
+
+    /// What an import that failed after it marked the schema prints: the JSON answer and the
+    /// lines for a person. A check that refused inside the copy (finding D5) keeps exit 3,
+    /// as the marker is `pending`, but gives the refusal's advice: a new schema would not help.
+    pub(super) fn unfinished(e: &ImportError, schema: &str) -> (Value, Vec<String>) {
+        let ImportError::Unfinished(inner) = e else {
+            unreachable!("only an unfinished import is printed so")
+        };
+        if let ImportError::Refused { .. } = **inner {
+            let code = inner.code().unwrap_or_default();
+            let text = render::escape_controls(&inner.to_string());
+            let v = json!({"ok": false, "code": code,
+                           "unfinished": format!("a check refused during the copy: {text}"),
+                           "refused": {"code": code, "detail": text}});
+            return (
+                v,
+                vec![
+                    format!("THE IMPORT DID NOT FINISH, a check refused during the copy: {text}"),
+                    format!(
+                        "The copy was rolled back: the Postgres schema {schema} holds only the \
+                         import's marker (pending), and no server opens it. Fix what the \
+                         refusal names, then run the import again (it starts over). The SQLite \
+                         file was not changed."
+                    ),
+                ],
+            );
+        }
+        let text = render::escape_controls(&e.to_string());
+        (
+            json!({"ok": false, "unfinished": text, "code": e.code()}),
+            vec![
+                format!("THE IMPORT DID NOT FINISH: {text}"),
+                format!(
+                    "The Postgres schema {schema} holds only the import's marker (pending): no \
+                     server opens it. Run the import again (it starts over), or drop the \
+                     schema and migrate it again. The SQLite file was not changed."
+                ),
+            ],
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_refusal_inside_the_copy_gives_its_own_advice_not_a_new_schema() {
+            let refused = ImportError::Unfinished(Box::new(ImportError::Refused {
+                code: "copy_differs",
+                detail: "the copy read back differs".into(),
+            }));
+            let (v, lines) = unfinished(&refused, "s1");
+            assert_eq!(v["refused"]["code"], "copy_differs");
+            assert_eq!(v["code"], "copy_differs");
+            let all = lines.join("\n");
+            assert!(all.contains("Fix what the refusal names"), "{all}");
+            assert!(!all.contains("drop the schema"), "{all}");
+
+            let failed = ImportError::Unfinished(Box::new(ImportError::Failed(
+                attenuo_audit::AuditError::Storage("gone".into()),
+            )));
+            let (v, lines) = unfinished(&failed, "s1");
+            assert!(v.get("refused").is_none());
+            assert!(lines.join("\n").contains("drop the schema"));
+        }
     }
 }
