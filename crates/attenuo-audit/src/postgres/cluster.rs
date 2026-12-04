@@ -173,8 +173,11 @@ struct FenceState {
     /// ([`Fence::require_admission`]).
     admission_required: bool,
     /// What the server let act at the epoch held, as the node takes over: cleared with the
-    /// epoch, and by an epoch that changes.
+    /// epoch, by an epoch that changes, and by a renewal after the self-fence came.
     admission: Option<Admission>,
+    /// A renewal at the same epoch came after the self-fence and withdrew an admission
+    /// ([`Fence::take_lapse`]).
+    lapsed: bool,
     /// Tests: the admission the last deposition cleared, which [`Fence::pin_for_tests`]
     /// gives back at the same epoch (a node whose clock stopped has not noticed it).
     #[cfg(any(test, feature = "testing"))]
@@ -454,6 +457,13 @@ impl Fence {
         self.move_to(epoch, term, attempt, Phase::Serving)
     }
 
+    /// Whether a renewal after the self-fence withdrew the admission since the last call:
+    /// the node leads at the same epoch again, but the term before the lapse is over, so the
+    /// server serves only once a new takeover is done. Cleared by the call.
+    pub fn take_lapse(&self) -> bool {
+        std::mem::take(&mut self.state().lapsed)
+    }
+
     /// Nothing is admitted any more (a failed takeover, a step down).
     pub fn withdraw(&self) {
         self.state().admission = None;
@@ -492,11 +502,18 @@ impl Fence {
         ok
     }
 
-    /// Lead with `epoch` until `until`.
+    /// Lead with `epoch` until `until`. A renewal after the self-fence came (the node could
+    /// not act for a while, though no other node took the epoch) withdraws the admission: the
+    /// work of the term before the lapse acts no more, and the server takes the epoch up as a
+    /// new term ([`take_lapse`](Self::take_lapse)).
     fn set(&self, epoch: i64, until: Instant) {
         let mut s = self.state();
+        let acting = Self::acting_in(&s).is_ok();
         if s.epoch != Some(epoch) {
             s.admission = None;
+        } else if !acting && s.admission.is_some() {
+            s.admission = None;
+            s.lapsed = true;
         }
         s.epoch = Some(epoch);
         s.until = Some(until);
@@ -1466,6 +1483,27 @@ pub fn lead_for_tests(config: &PostgresConfig) -> Result<Fence, AuditError> {
 
 #[cfg(test)]
 mod tests {
+    /// A renewal at the same epoch after the self-fence came withdraws the admission and
+    /// says so once (finding A4); one before it keeps it.
+    #[test]
+    fn a_renewal_after_the_self_fence_withdraws_the_admission() {
+        let f = Fence::new();
+        f.require_admission();
+        let later = || Instant::now() + Duration::from_secs(3600);
+        f.set(1, later());
+        assert!(f.begin_takeover(1, 1, 1));
+        assert!(f.admit(1, 1, 1));
+        f.set(1, later());
+        assert_eq!(f.admitted(), Some((1, 1)), "a renewal in time withdrew it");
+        assert!(!f.take_lapse());
+        f.set(1, Instant::now());
+        assert_eq!(f.epoch(), None, "the self-fence came");
+        f.set(1, later());
+        assert_eq!(f.admitted(), None);
+        assert!(f.take_lapse());
+        assert!(!f.take_lapse(), "said twice");
+    }
+
     use super::*;
 
     #[test]

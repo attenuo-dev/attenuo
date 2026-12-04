@@ -1753,6 +1753,17 @@ pub(crate) mod lease {
                     self.failing = true;
                 }
             }
+            // Renewed at the same epoch after the self-fence came: the stores withdrew the
+            // admission of the term before (`Fence::take_lapse`), so the node takes the epoch
+            // up as a new term, with a takeover of its own, and nothing of the old one acts.
+            if self.fence.take_lapse() && self.role.borrow().role == role {
+                tracing::warn!(
+                    ?role,
+                    "the self-fence came before the lease was renewed: the node takes its epoch \
+                     up as a new term"
+                );
+                publish(&self.role, Role::Unknown);
+            }
             publish(&self.role, role);
             out.map(|_| role).map_err(|e| e.to_string())
         }

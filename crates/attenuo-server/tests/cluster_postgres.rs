@@ -1813,6 +1813,35 @@ async fn a_refused_takeover_puts_the_tls_certificate_back() {
     );
 }
 
+/// A leader whose self-fence came before its renewal (a paused process, a slow database),
+/// though no other node took the lease, renews at the same epoch: the stores withdraw the
+/// admission of the term before the lapse, and the node takes the epoch up as a new term with
+/// a takeover of its own, so nothing admitted in the old term acts in the new one (finding
+/// A4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_after_the_self_fence_starts_a_new_term() {
+    let Some(db) = Db::new("a_renewal_after_the_self_fence_starts_a_new_term").await else {
+        return;
+    };
+    // The fence runs out half a second after a renewal; the lease in the database lasts ten.
+    let a = db
+        .node_with("a", Duration::from_secs(10), Duration::from_millis(9_500))
+        .await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.pause_ticks(true);
+    let term = a.state().leadership.state().term;
+    assert_eq!(a.fence().admitted(), Some((1, term)));
+    assert!(eventually(|| a.fence().epoch().is_none()).await);
+    assert_eq!(a.serving(), None);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.fence().admitted(), None, "the old term is still admitted");
+    assert_eq!(a.state().leadership.state().term, term + 1);
+    assert_eq!(a.ready().await, Some(1), "the new term was never served");
+    assert_eq!(a.fence().admitted(), Some((1, term + 1)));
+    assert_eq!(takeover_count(&a, true), 2);
+}
+
 /// The checkpoint interval of the shared config file, set to `every`.
 fn checkpoint_every(db: &Db, every: u64) {
     let p = db.path("attenuo.toml");
