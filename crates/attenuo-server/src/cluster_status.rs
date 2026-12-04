@@ -19,9 +19,9 @@
 //! record, before its swap (`record_reload`); each record is signed with the leader's issuer
 //! key. A node that takes over compares the digests of its own files with the
 //! newest record, which must verify under a key its own keys file lists. When they differ it
-//! does not serve (`promote`), unless an operator accepted exactly these files for one
-//! takeover ([`crate::cluster::Leadership::accept_cluster_digests`]). No record at all means
-//! the first leader ever: it goes ahead and writes the first record.
+//! does not serve (`promote`), unless an operator accepted exactly these files over exactly
+//! that record ([`crate::cluster::Leadership::accept_cluster_digests`], [`DigestOverride`]).
+//! No record at all means the first leader ever: it goes ahead and writes the first record.
 //!
 //! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
 //! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
@@ -96,6 +96,68 @@ impl Digests {
 
     fn set(&mut self, set: &str, digest: String) {
         self.0.insert(set.to_owned(), digest);
+    }
+}
+
+/// An operator's acceptance of changed files for one takeover (`--accept-cluster-digests`):
+/// the combined digest of the files, and the record of the digests in force it overrides,
+/// written `<combined>@<epoch>.<seq>`. It is honoured only while that record is the newest
+/// one; the takeover it lets through writes a newer one, so it is spent for good, also across
+/// restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestOverride {
+    /// The files' combined digest ([`Digests::combined`]), 64 lower-case hex digits.
+    pub combined: String,
+    /// The epoch of the record of the digests in force it overrides.
+    pub epoch: u64,
+    /// The seq of that record within its epoch.
+    pub seq: u64,
+}
+
+impl DigestOverride {
+    /// The value an operator passes: `<combined>@<epoch>.<seq>`.
+    pub fn value(&self) -> String {
+        format!("{}@{}.{}", self.combined, self.epoch, self.seq)
+    }
+
+    /// Parse `<combined>@<epoch>.<seq>`.
+    ///
+    /// # Errors
+    ///
+    /// Why the text is not one, as text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || {
+            "--accept-cluster-digests takes <combined>@<epoch>.<seq> exactly as the takeover's \
+             refusal log line and GET /admin/cluster (in_force.accept_value) show it: 64 \
+             lower-case hex digits, then the epoch and seq of the record of the digests in force \
+             it overrides"
+                .to_owned()
+        };
+        let (combined, at) = text.split_once('@').ok_or_else(bad)?;
+        let (epoch, seq) = at.split_once('.').ok_or_else(bad)?;
+        let number = |s: &str| {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            s.parse::<u64>().map_err(|_| bad())
+        };
+        let hex = combined.len() == 64
+            && combined
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !hex {
+            return Err(bad());
+        }
+        Ok(Self {
+            combined: combined.to_owned(),
+            epoch: number(epoch)?,
+            seq: number(seq)?,
+        })
+    }
+
+    /// Whether it accepts files of `combined` over the record `(epoch, seq)`.
+    pub fn accepts(&self, combined: &str, epoch: u64, seq: u64) -> bool {
+        self.combined == combined && self.epoch == epoch && self.seq == seq
     }
 }
 
@@ -553,10 +615,26 @@ async fn promote_on_postgres(
             (Ok(()), None) => (Some(row.epoch), None, SETS.to_vec()),
         },
     };
-    let accepted = state
-        .leadership
-        .accepted_digests()
-        .filter(|a| *a == combined);
+    // The value that accepts these files over the newest record: what the refusal prints,
+    // and what an acceptance must be. With no record at all there is nothing to override.
+    let wanted = found.as_ref().map(|row| DigestOverride {
+        combined: combined.clone(),
+        epoch: row.epoch,
+        seq: row.seq,
+    });
+    let armed = state.leadership.accepted_digests();
+    let accepted = match (&armed, &wanted) {
+        (Some(a), Some(w)) if a.accepts(&w.combined, w.epoch, w.seq) => Some(a.value()),
+        _ => None,
+    };
+    if let (Some(a), None, false) = (&armed, &accepted, differs.is_empty()) {
+        tracing::warn!(
+            armed = %a.value(),
+            wanted = ?wanted.as_ref().map(DigestOverride::value),
+            "the accepted cluster digests do not apply: they name other files, or a record of \
+             the digests in force that is no longer the newest (spent)"
+        );
+    }
     if !differs.is_empty() && accepted.is_none() {
         let counters = state.leadership.counters();
         for set in &differs {
@@ -567,15 +645,18 @@ async fn promote_on_postgres(
             }
         }
         let sets = differs.join(", ");
+        let accept_value = wanted.as_ref().map(DigestOverride::value);
         tracing::error!(
             term,
             epoch,
             differing = %sets,
             combined = %combined,
+            accept_value = accept_value.as_deref().unwrap_or_default(),
             "takeover refused: this node's files differ from the ones the last leader \
-             enforced (cluster_digest_mismatch); copy the leader's files here, or accept these \
-             files for one takeover"
+             enforced (cluster_digest_mismatch); copy the leader's files here, or, for files \
+             changed on purpose, start this node with --accept-cluster-digests <accept_value>"
         );
+        state.leadership.note_refused_override(wanted.clone());
         let args = json!({
             "old_epoch": old_epoch,
             "new_epoch": epoch,
@@ -687,9 +768,10 @@ async fn promote_on_postgres(
     for d in &counters.digest_drift {
         d.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(a) = &accepted {
-        state.leadership.accepted_digests_used(a);
+    if accepted.is_some() {
+        state.leadership.accepted_digests_used();
     }
+    state.leadership.note_refused_override(None);
     tracing::info!(
         term,
         epoch,
@@ -1226,6 +1308,34 @@ pub(crate) fn reports(state: &AppState) -> bool {
     }
 }
 
+/// The value of `--accept-cluster-digests` that accepts this node's files over `row`, the
+/// newest record of the digests in force: the combined digest a takeover compares (of what
+/// its reload puts in force), then the record. From the files on disk when they give every
+/// digest; with keys this node does not read between takeovers (`[issuer.vault]`), the value
+/// its last refused takeover printed over that same record; otherwise `None`.
+#[cfg(feature = "postgres")]
+fn accept_value(
+    files: Option<&OnDisk>,
+    leadership: &crate::cluster::Leadership,
+    row: &attenuo_audit::InForceRecord,
+) -> Option<String> {
+    let all_read = files.filter(|f| f.digests.0.values().all(|d| d != UNCHECKED));
+    if let Some(f) = all_read {
+        return Some(
+            DigestOverride {
+                combined: f.digests.combined(),
+                epoch: row.epoch,
+                seq: row.seq,
+            }
+            .value(),
+        );
+    }
+    leadership
+        .refused_override()
+        .filter(|o| o.epoch == row.epoch && o.seq == row.seq)
+        .map(|o| o.value())
+}
+
 /// `GET /admin/cluster` (role `admin`, every node): this node's role, epoch, term and clock
 /// gap; the lease's holder and expiry; the digests of this node's files and of what it holds
 /// in memory; the newest record of the digests in force and whether it verifies under this
@@ -1265,7 +1375,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             "combined": memory.combined(),
             "tls_certificate": own_certificate(&state),
         },
-        "accepted_digests": leadership.accepted_digests(),
+        "accepted_digests": leadership.accepted_digests().map(|a| a.value()),
         "lease": Value::Null,
         "clock": Value::Null,
         "replication": Value::Null,
@@ -1318,6 +1428,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 "recorded_at": row.recorded_at,
                 "digests": old.as_ref().map(|d| d.0.clone()),
                 "verified": verified,
+                "accept_value": accept_value(files.as_ref().ok(), leadership, row),
             });
             body["drift"] = match (&files, &old) {
                 (Ok(f), Some(old)) if verified => json!(f.digests.drift(old)),
@@ -1385,6 +1496,49 @@ mod tests {
         assert_ne!(a.combined(), b.combined());
         assert_eq!(Digests::parse(&a.json()), Some(a.clone()));
         assert_eq!(Digests::parse("[1]"), None);
+    }
+
+    /// The value `GET /admin/cluster` shows to accept this node's files is the one a takeover
+    /// compares: from the files when every digest was read; with keys not read between
+    /// takeovers (`[issuer.vault]`), the value the last refused takeover printed over the same
+    /// record, and none for another record (finding A6).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_accept_value_shown_is_the_one_a_takeover_compares() {
+        let row = |epoch, seq| attenuo_audit::InForceRecord {
+            epoch,
+            seq,
+            node_id: "n".into(),
+            digests: String::new(),
+            kid: String::new(),
+            signature: String::new(),
+            recorded_at: None,
+        };
+        let files = |keys: &str| OnDisk {
+            digests: digests(&[("keys", keys), ("policies", "2")]),
+            keys: None,
+            tls_certificate: None,
+        };
+        let leadership = crate::cluster::Leadership::manual(None);
+        let read = files("1");
+        assert_eq!(
+            accept_value(Some(&read), &leadership, &row(3, 4)),
+            Some(format!("{}@3.4", read.digests.combined()))
+        );
+        let vault = files(UNCHECKED);
+        assert_eq!(accept_value(Some(&vault), &leadership, &row(3, 4)), None);
+        let refused = DigestOverride {
+            combined: "ab".repeat(32),
+            epoch: 3,
+            seq: 4,
+        };
+        leadership.note_refused_override(Some(refused.clone()));
+        assert_eq!(
+            accept_value(Some(&vault), &leadership, &row(3, 4)),
+            Some(refused.value())
+        );
+        assert_eq!(accept_value(Some(&vault), &leadership, &row(3, 5)), None);
+        assert_eq!(accept_value(None, &leadership, &row(3, 4)), Some(refused.value()));
     }
 
     #[test]

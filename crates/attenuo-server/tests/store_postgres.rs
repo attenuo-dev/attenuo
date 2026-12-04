@@ -292,7 +292,7 @@ async fn a_runtime_login_starts_a_node_that_leads() {
         runtime_pw.display().to_string(),
         prune_pw.display().to_string(),
     ));
-    let accepted = "ab".repeat(32);
+    let accepted = format!("{}@1.1", "ab".repeat(32));
     config.store.accept_cluster_digests = Some(accepted.clone());
     let node = start(config).await.expect("a node from [store]");
     let (status, cluster) = node.get("/admin/cluster").await;

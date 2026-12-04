@@ -20,11 +20,13 @@ struct Args {
     /// Path to the TOML config file. Falls back to the ATTENUO_CONFIG environment variable.
     #[arg(long, short)]
     config: Option<PathBuf>,
-    /// Postgres store only: let the next takeover of this node go ahead although its files
-    /// differ from the digests in force, when their combined digest is exactly this one (as
-    /// `GET /admin/cluster` shows it under `files.combined`). For files changed on purpose
-    /// while no leader ran; used once.
-    #[arg(long, value_name = "SHA256_HEX")]
+    /// Postgres store only: let a takeover of this node go ahead although its files differ
+    /// from the digests in force. The value is <combined>@<epoch>.<seq>, exactly as the
+    /// refused takeover's log line (accept_value) or GET /admin/cluster (in_force.accept_value)
+    /// shows it: the files' combined digest and the record of the digests in force it
+    /// overrides. For files changed on purpose while no leader ran. Spent after one takeover,
+    /// also across restarts; remove the flag afterwards.
+    #[arg(long, value_name = "COMBINED@EPOCH.SEQ")]
     accept_cluster_digests: Option<String>,
 }
 

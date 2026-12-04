@@ -476,16 +476,27 @@ async fn cluster(node: &Node) -> Value {
     v
 }
 
-/// Accept the files on `node`'s disk now for its next takeover, by their combined digest as
-/// `GET /admin/cluster` shows it (an operator's deliberate change while no leader ran).
+/// Accept the files on `node`'s disk now over the newest record of the digests in force, by
+/// the value `GET /admin/cluster` shows for it (`in_force.accept_value`: the files' combined
+/// digest, then the record), as an operator does for a deliberate change made while no leader
+/// ran. The value accepted.
 async fn accept_files(node: &Node) -> String {
     let v = cluster(node).await;
-    let combined = v["files"]["combined"]
+    let value = v["in_force"]["accept_value"]
         .as_str()
         .unwrap_or_else(|| panic!("{v}"))
         .to_owned();
-    node.state().leadership.accept_cluster_digests(&combined);
-    combined
+    let combined = v["files"]["combined"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        value,
+        format!("{combined}@{}.{}", v["in_force"]["epoch"], v["in_force"]["seq"]),
+        "{v}"
+    );
+    node.state()
+        .leadership
+        .accept_cluster_digests(&value)
+        .unwrap();
+    value
 }
 
 /// Poll `ready` until it holds, at most 30 s; false when it never did.
@@ -3114,15 +3125,22 @@ async fn an_operator_accepts_files_changed_while_no_leader_ran() {
     let _stalled = a.stall();
     db.run_out();
     db.write_policy("forbid(principal, action, resource);");
-    b.state().leadership.accept_cluster_digests(&"0".repeat(64));
+    let in_force = newest_in_force(&db).await.unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&format!("{}@{}.{}", "0".repeat(64), in_force.epoch, in_force.seq))
+        .unwrap();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(
         b.ready().await,
         None,
         "served with a digest of other files accepted"
     );
-    let combined = accept_files(&b).await;
-    assert_eq!(cluster(&b).await["accepted_digests"], json!(combined));
+    // The refusal leaves the exact value to pass in `GET /admin/cluster`.
+    let shown = cluster(&b).await["in_force"]["accept_value"].clone();
+    let value = accept_files(&b).await;
+    assert_eq!(shown, json!(value));
+    assert_eq!(cluster(&b).await["accepted_digests"], json!(value));
     let epoch = eventually_serving(&b).await.expect("served once accepted");
     let records = records_after(&b, head).await;
     let allow = records
@@ -3134,8 +3152,36 @@ async fn an_operator_accepts_files_changed_while_no_leader_ran() {
     assert_eq!(row.epoch, epoch);
     let v = cluster(&b).await;
     assert_eq!(v["accepted_digests"], Value::Null, "{v}");
+    let combined = value.split('@').next().unwrap();
     assert_eq!(v["files"]["combined"], json!(combined), "{v}");
     assert_eq!(v["drift"], json!([]), "{v}");
+
+    // The acceptance is spent for good: the takeover wrote a newer record. The leader then
+    // reloads other files (another record), and the accepted files come back on disk while
+    // no leader runs: the same value given again (a restart with the same flag) lets no
+    // takeover through, though the files' combined digest is the one it names.
+    db.write_policy("permit(principal, action, resource);");
+    let (status, v) = b
+        .send("POST", "/admin/policies/reload", ADMIN, &[], &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    db.write_policy("forbid(principal, action, resource);");
+    let _stalled_b = b.stall();
+    db.run_out();
+    let c = db.node("c").await;
+    c.state().leadership.accept_cluster_digests(&value).unwrap();
+    let v = cluster(&c).await;
+    assert_eq!(v["files"]["combined"], json!(combined), "{v}");
+    assert_eq!(c.tick().await, Role::Leader { epoch: epoch + 1 });
+    assert_eq!(c.ready().await, None, "a spent acceptance was used again");
+    let v = cluster(&c).await;
+    let row = newest_in_force(&db).await.unwrap();
+    assert_eq!(
+        v["in_force"]["accept_value"],
+        json!(format!("{combined}@{}.{}", row.epoch, row.seq)),
+        "{v}"
+    );
+    assert_ne!(v["in_force"]["accept_value"], json!(value), "{v}");
 }
 
 /// A record of the digests in force that does not verify under a key the node's file lists

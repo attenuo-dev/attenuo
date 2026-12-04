@@ -1753,7 +1753,9 @@ fn open_postgres(
         // `--accept-cluster-digests`: set before any takeover can run (the first one runs
         // when the node first serves, not in the tick above).
         if let Some(d) = &c.accept_cluster_digests {
-            leadership.accept_cluster_digests(d);
+            leadership
+                .accept_cluster_digests(d)
+                .map_err(|why| anyhow::anyhow!(why))?;
         }
     }
     leadership.note_reference(pg.rollback_reference, reference_kind);

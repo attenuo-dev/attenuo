@@ -485,11 +485,8 @@ impl StoreSection {
             }
         }
         if let Some(d) = &self.accept_cluster_digests {
-            if !is_sha256_hex(d) {
-                anyhow::bail!(
-                    "--accept-cluster-digests takes the combined digest as GET /admin/cluster \
-                     shows it: 64 lower-case hex digits"
-                );
+            if let Err(why) = crate::cluster_status::DigestOverride::parse(d) {
+                anyhow::bail!("{why}");
             }
         }
         Ok(())
@@ -550,10 +547,6 @@ fn valid_schema(s: &str) -> bool {
 }
 
 /// 64 lower-case hex digits.
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
@@ -829,15 +822,34 @@ mod tests {
     }
 
     #[test]
-    fn the_accepted_digest_is_a_sha256_in_hex() {
+    fn the_accepted_digest_names_the_record_it_overrides() {
         let a = AuditSection::default();
         let mut s = pg();
-        s.accept_cluster_digests = Some("A".repeat(64));
-        refused(&s, &a, "--accept-cluster-digests");
-        s.accept_cluster_digests = Some("a".repeat(63));
-        refused(&s, &a, "--accept-cluster-digests");
-        s.accept_cluster_digests = Some("0f".repeat(32));
+        let hex = "0f".repeat(32);
+        for bad in [
+            "A".repeat(64) + "@1.1",
+            "a".repeat(63) + "@1.1",
+            hex.clone(),
+            hex.clone() + "@1",
+            hex.clone() + "@1.",
+            hex.clone() + "@.1",
+            hex.clone() + "@1.1.1",
+            hex.clone() + "@-1.1",
+            hex.clone() + "@+1.1",
+            hex.clone() + "@1.99999999999999999999",
+        ] {
+            s.accept_cluster_digests = Some(bad.clone());
+            refused(&s, &a, "--accept-cluster-digests");
+        }
+        s.accept_cluster_digests = Some(hex.clone() + "@3.12");
         s.check(&a).unwrap();
+        let o = crate::cluster_status::DigestOverride::parse(&(hex.clone() + "@3.12")).unwrap();
+        assert_eq!((o.epoch, o.seq), (3, 12));
+        assert_eq!(o.value(), hex.clone() + "@3.12");
+        assert!(o.accepts(&hex, 3, 12));
+        assert!(!o.accepts(&hex, 3, 13));
+        assert!(!o.accepts(&hex, 4, 12));
+        assert!(!o.accepts(&"1f".repeat(32), 3, 12));
     }
 
     #[test]

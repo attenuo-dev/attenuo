@@ -316,9 +316,12 @@ pub struct Leadership {
     /// ([`crate::cluster_status`]).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
-    /// The combined digest an operator accepted for the next takeover only
+    /// The files an operator accepted over one record of the digests in force
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
-    accepted_digests: std::sync::Mutex<Option<String>>,
+    accepted_digests: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
+    /// The value that would have accepted this node's files at its last refused takeover
+    /// (`<combined>@<epoch>.<seq>`, as its log line printed it), for `GET /admin/cluster`.
+    refused_override: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
     /// The records of the takeover attempt that runs, held back until its promotion record
     /// is written ([`crate::cluster_status::hold`]).
     pub(crate) held_records: crate::cluster_status::HeldRecords,
@@ -379,6 +382,7 @@ impl Leadership {
             reload_timeout: std::sync::Mutex::new(reload_timeout),
             in_force_lock: std::sync::Mutex::new(()),
             accepted_digests: std::sync::Mutex::new(None),
+            refused_override: std::sync::Mutex::new(None),
             held_records: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
             cluster_store: std::sync::OnceLock::new(),
@@ -389,42 +393,70 @@ impl Leadership {
         }
     }
 
-    /// Let the next takeover of this node go ahead although the digests of its files differ
-    /// from the digests in force (or the record of those does not verify), when the files'
-    /// combined digest is `combined` (as `GET /admin/cluster` shows it under
-    /// `files.combined`): for a change made on purpose while no leader ran. Used once, by the
-    /// first takeover that succeeds with it; the promotion record names it. Replaces an
-    /// earlier one not used yet.
-    pub fn accept_cluster_digests(&self, combined: &str) {
+    /// Let a takeover of this node go ahead although the digests of its files differ from
+    /// the digests in force (or the record of those does not verify), for a change made on
+    /// purpose while no leader ran. `value` is `<combined>@<epoch>.<seq>`: the combined digest
+    /// of the files the takeover puts in force, and the record of the digests in force it
+    /// overrides, exactly as the takeover's refusal log line and `GET /admin/cluster`
+    /// (`in_force.accept_value`) show it. It is honoured only while that record is the newest
+    /// one: the takeover it lets through writes a newer one, so it is spent for good, and a
+    /// node started again with the same flag does not use it again. Replaces an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// `value` is not of that form.
+    pub fn accept_cluster_digests(&self, value: &str) -> Result<(), String> {
+        let parsed = crate::cluster_status::DigestOverride::parse(value)?;
         tracing::warn!(
-            combined,
-            "the next takeover accepts files that differ from the digests in force, if their \
-             combined digest is this one"
+            accepted = %parsed.value(),
+            "a takeover accepts files that differ from the digests in force, if their combined \
+             digest is this one and the record of the digests in force is still this one"
         );
         *self
             .accepted_digests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(combined.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+        Ok(())
     }
 
-    /// The combined digest accepted for the next takeover, if any.
-    pub(crate) fn accepted_digests(&self) -> Option<String> {
+    /// The acceptance of changed files, if any ([`accept_cluster_digests`](Self::accept_cluster_digests)).
+    pub(crate) fn accepted_digests(&self) -> Option<crate::cluster_status::DigestOverride> {
         self.accepted_digests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Forget the accepted digest once a takeover used it.
+    /// Forget the acceptance once a takeover used it (it is spent anyway: the takeover wrote
+    /// a newer record of the digests in force).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) fn accepted_digests_used(&self, combined: &str) {
-        let mut a = self
+    pub(crate) fn accepted_digests_used(&self) {
+        *self
             .accepted_digests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if a.as_deref() == Some(combined) {
-            *a = None;
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Keep the value that would have accepted the files of a refused takeover; `None` once
+    /// a takeover went ahead.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn note_refused_override(
+        &self,
+        value: Option<crate::cluster_status::DigestOverride>,
+    ) {
+        *self
+            .refused_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+    }
+
+    /// The value that would have accepted the files of this node's last refused takeover.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn refused_override(&self) -> Option<crate::cluster_status::DigestOverride> {
+        self.refused_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Tests: a node whose role the test sets with [`set_serving`](Self::set_serving), starting
