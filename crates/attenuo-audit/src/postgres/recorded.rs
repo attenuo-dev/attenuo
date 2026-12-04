@@ -18,8 +18,8 @@
 //! records past the head, the prune gate held from the head to the commit. A unit's records
 //! go in whole or not at all: at the bound of unsigned entries the records are rolled back to
 //! a savepoint taken before the head was locked, the signer is asked for a pass and waited
-//! for (within [`SIGNING_BUDGET`](crate::SIGNING_BUDGET), the unit's locks held, the head
-//! not), and the records are tried again; when the signer gives nothing the unit fails and
+//! for (within [`SIGNING_BUDGET`](crate::SIGNING_BUDGET) and half the store's `io_timeout`,
+//! the unit's locks held, the head not), and the records are tried again; when the signer gives nothing the unit fails and
 //! nothing of it is applied.
 //!
 //! **The commit** is the append's: the admission of the node's work checked first, `COMMIT`,
@@ -377,7 +377,7 @@ impl<'a> PgUnit<'a> {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let inner: &'a super::log::Inner = &self.audit.inner;
         let every = inner.every();
-        let deadline = Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = Instant::now() + signer_wait(self.store().io_timeout());
         loop {
             st.gate = Some(
                 inner
@@ -433,6 +433,16 @@ impl<'a> PgUnit<'a> {
             }
         }
     }
+}
+
+/// How long a unit at the bound of unsigned entries waits for the signer, its transaction
+/// open: [`SIGNING_BUDGET`](crate::SIGNING_BUDGET), and never more than half the store's
+/// `io_timeout` (finding B5). The unit holds the epoch row's share lock and its own row locks
+/// while it waits, so a takeover and the writes behind them wait too; the bound keeps that
+/// wait apart from, and shorter than, the deadline of the transaction itself, which still
+/// leaves time for the records and the commit.
+pub(crate) fn signer_wait(io_timeout: std::time::Duration) -> std::time::Duration {
+    crate::SIGNING_BUDGET.min(io_timeout / 2)
 }
 
 /// The error of a unit that cannot go on.
@@ -754,6 +764,33 @@ impl Drop for PgUnit<'_> {
             // Neither committed nor given up (an early return, a panic): nothing is applied.
             let mut st = std::mem::take(st);
             self.roll_back(&mut st);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    /// Finding B5: the unit's wait for the signer is bounded on its own, and shorter than the
+    /// store's `io_timeout`, whatever that is set to.
+    #[test]
+    fn a_unit_waits_for_the_signer_less_than_its_io_timeout() {
+        assert_eq!(
+            super::signer_wait(Duration::from_secs(10)),
+            crate::SIGNING_BUDGET
+        );
+        assert_eq!(
+            super::signer_wait(Duration::from_secs(3)),
+            Duration::from_millis(1500)
+        );
+        for ms in [1, 100, 1000, 2500, 5000, 60_000] {
+            let io = Duration::from_millis(ms);
+            let wait = super::signer_wait(io);
+            assert!(
+                wait < io && wait <= crate::SIGNING_BUDGET,
+                "{ms} ms: {wait:?}"
+            );
         }
     }
 }
