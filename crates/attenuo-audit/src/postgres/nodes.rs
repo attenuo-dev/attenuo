@@ -355,7 +355,7 @@ impl ClusterStore {
     fn budget_keys_of_records(&self) -> Option<String> {
         self.records
             .as_deref()
-            .and_then(|a| a.store().cached_budget_keys())
+            .and_then(|a| a.inner.store.cached_budget_keys())
             .map(str::to_owned)
     }
 
@@ -363,7 +363,7 @@ impl ClusterStore {
     /// log on the same database.
     #[must_use]
     pub fn with_records(mut self, audit: std::sync::Arc<PostgresAudit>) -> Self {
-        if let Some(keys) = audit.store().cached_budget_keys() {
+        if let Some(keys) = audit.inner.store.cached_budget_keys() {
             self.budget_keys.push(keys.to_owned());
         }
         self.records = Some(audit);

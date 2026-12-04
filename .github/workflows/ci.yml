@@ -138,6 +138,10 @@ jobs:
       - run: cargo clippy -p attenuo-server --features postgres --all-targets --locked -- -D warnings
       # `attenuo store` (plan PR 9), built only with the CLI's `postgres` feature.
       - run: cargo clippy -p attenuo-cli --features postgres --all-targets --locked -- -D warnings
+      # The binaries as the release builds them: with `postgres` and without the tests'
+      # `testing` feature, which `--all-targets` turns on (a call to a test-only method builds
+      # there and fails here).
+      - run: cargo check -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres --locked
 
   # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
