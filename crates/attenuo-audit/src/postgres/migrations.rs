@@ -740,8 +740,8 @@ pub(crate) fn migrate(
 
 /// The triggers of the audit tables and of the span index: name, table and function, each
 /// name used once in the schema (ADR-0037 section 8). Every one must be there, enabled, on its
-/// table and calling its function in the schema, and no other trigger may be on a table of
-/// the schema, for a store to open.
+/// table and calling its function in the schema, and no other trigger may be on a table the
+/// server uses, for a store to open.
 #[rustfmt::skip]
 const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
     ("audit_no_update", "audit", "audit_refuse"),
@@ -879,9 +879,20 @@ fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<()
             .iter()
             .any(|(n, t, f)| *n == name && *t == table && *f == function)
     };
+    // The tables the server uses: those of the expected triggers and those the migration
+    // grants its logins. A table of the schema that is none of these is not read or written
+    // by the server, so a trigger on it changes nothing the server relies on.
+    let grants = super::privileges::granted(true, true);
+    let store_table = |table: &str| {
+        AUDIT_TRIGGERS.iter().any(|(_, t, _)| *t == table)
+            || grants.iter().any(|g| {
+                g.split_once(' ')
+                    .is_some_and(|(_, on)| on.split('(').next() == Some(table))
+            })
+    };
     let unexpected: Vec<String> = found
         .iter()
-        .filter(|(n, t, f, own, _)| !expected(n, t, f, *own))
+        .filter(|(n, t, f, own, _)| store_table(t) && !expected(n, t, f, *own))
         .map(|(n, t, f, _, _)| format!("{n} on {t} calling {f}"))
         .collect();
     if !unexpected.is_empty() {

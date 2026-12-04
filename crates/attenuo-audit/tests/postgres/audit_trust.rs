@@ -667,7 +667,7 @@ fn a_schema_without_its_audit_triggers_is_refused() {
     }
 }
 
-/// A trigger the migration did not make, on any table of the schema, refuses the open: it
+/// A trigger the migration did not make, on any table the server uses, refuses the open: it
 /// could change or hide what is written (finding B3). So does an expected trigger made again
 /// on its table with another function, or under its name on another table.
 #[test]
@@ -730,6 +730,18 @@ fn a_schema_with_a_trigger_of_its_own_is_refused() {
         )
         .unwrap();
     refused("audit_no_update on leases calling audit_refuse");
+    admin
+        .execute_batch("DROP TRIGGER audit_no_update ON leases")
+        .unwrap();
+    // A table of the schema the server does not use is not its business.
+    admin
+        .execute_batch(
+            "CREATE TABLE not_the_servers (x int); \
+             CREATE TRIGGER extra_elsewhere BEFORE INSERT ON not_the_servers \
+             FOR EACH ROW EXECUTE FUNCTION extra_noop()",
+        )
+        .unwrap();
+    PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap();
 }
 
 /// A prune by another handle, signed with a key this handle does not know, deletes rows this

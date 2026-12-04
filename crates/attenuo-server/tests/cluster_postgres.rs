@@ -68,6 +68,10 @@ fn operator_credential(name: &str) -> String {
 struct Db {
     config: PostgresConfig,
     admin: PostgresLeaseStore,
+    /// A reader of the cluster tables outside any node, opened while the schema is as the
+    /// migration made it: a test that plants a fault trigger on a store table later would
+    /// have a new handle refused at open (`audit_ready`).
+    reader: Arc<attenuo_audit::ClusterStore>,
     dir: tempfile::TempDir,
     upstream: Spawned,
     fake: FakeMcpServer,
@@ -90,11 +94,15 @@ impl Db {
         // The tests' throwaway cluster has no standby; the rollback tests set a reference.
         config.replication = Some(attenuo_audit::ReplicationMode::Storage);
         config.rollback_reference = attenuo_audit::RollbackReference::NoneAttested;
-        let admin = tokio::task::spawn_blocking({
+        let (admin, reader) = tokio::task::spawn_blocking({
             let config = config.clone();
             move || {
                 PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
-                PostgresLeaseStore::open(&config, &Fence::new()).expect("open it")
+                (
+                    PostgresLeaseStore::open(&config, &Fence::new()).expect("open it"),
+                    attenuo_audit::ClusterStore::open(&config, &Fence::new(), "test-reader")
+                        .expect("open the cluster tables"),
+                )
             }
         })
         .await
@@ -114,6 +122,7 @@ impl Db {
         let db = Self {
             config,
             admin,
+            reader: Arc::new(reader),
             dir,
             upstream,
             fake,
@@ -3011,18 +3020,8 @@ async fn head_of(node: &Node) -> u64 {
     v["entries"][0]["seq"].as_u64().unwrap_or(0)
 }
 
-/// The cluster tables of `db`, read outside any node.
-async fn cluster_tables(db: &Db) -> attenuo_audit::ClusterStore {
-    let config = db.config.clone();
-    tokio::task::spawn_blocking(move || {
-        attenuo_audit::ClusterStore::open(&config, &Fence::new(), "test-reader").unwrap()
-    })
-    .await
-    .unwrap()
-}
-
 async fn newest_in_force(db: &Db) -> Option<attenuo_audit::InForceRecord> {
-    let store = cluster_tables(db).await;
+    let store = Arc::clone(&db.reader);
     tokio::task::spawn_blocking(move || store.newest_in_force().unwrap())
         .await
         .unwrap()
