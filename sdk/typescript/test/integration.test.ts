@@ -1700,7 +1700,17 @@ describe.skipIf(!enabled)("audit retention against the real server", () => {
     expect((await admin.auditAnchors()).anchors).toEqual([]);
     // Admin records belong to no run, so the live-run guard does not hold them.
     for (let i = 0; i < 6; i++) await admin.policyReload();
-    const early = await admin.auditPrunePlan();
+    // The server signs and ships checkpoints after each append has answered, so the sink may
+    // not have delivered any yet; the plan would then name `sink_behind`, the tighter bound.
+    // Wait for the head's checkpoint (polled; a slow disk only waits longer), so the answer is
+    // the age guard's.
+    const delivered = Date.now() + 30_000;
+    let early = await admin.auditPrunePlan();
+    while (early.guards.sinkDeliveredThrough !== early.guards.requested && Date.now() < delivered) {
+      await sleep(50);
+      early = await admin.auditPrunePlan();
+    }
+    expect([early.guards.sinkDeliveredThrough, early.guards.requested]).toEqual([6, 6]);
     expect([early.through, early.guards.limitedBy]).toEqual([undefined, "prune_too_recent"]);
     // Until the entries are old enough: polled, not one fixed sleep, so a slow machine only
     // waits longer.
