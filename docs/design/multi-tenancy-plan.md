@@ -138,13 +138,14 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
 
 ### PR 6. Tenant registry from files
 
-- **Scope.** `[tenancy]` (`enabled`, `directory`, `guard_policies`, `egress_allow`, the caps of section 8) and the `tenant.toml` schema: which sections it may hold and which it may not (ADR-0039 section 2). Loading, validation, digests per tenant in `cluster_nodes`, `POST /admin/tenants/reload` and `GET /admin/tenants` (platform admin), disable. The egress check at load and at connect, after DNS. Not yet routed: tenants other than `default` exist in the registry only.
-- **Tests.** A tenant file with a platform-only section is refused. A reserved or malformed name is refused. A URL outside `egress_allow` is refused at load, and a name that resolves outside it is refused at connect. A reload that breaks one tenant keeps the others and reports which one failed. Standbys publish per-tenant digests.
+- **Scope.** `[tenancy]` (`enabled`, `directory`, `guard_policies`, `egress_allow`, the caps of section 8) and the `tenant.toml` schema: which sections it may hold and which it may not (ADR-0039 section 2). Loading, validation, digests per tenant in `cluster_nodes`, `POST /admin/tenants/reload` and `GET /admin/tenants` (platform admin), disable. The path rule for files a `tenant.toml` names (relative, no `..`, inside the tenant's directory after links are resolved). The egress check at load and at connect, after DNS. Not yet routed: tenants other than `default` exist in the registry only.
+- **Tests.** A tenant file with a platform-only section is refused. A reserved or malformed name is refused. A policy path that is absolute, holds `..`, or is a symbolic link out of the tenant's directory is refused, and so is a `tenant.toml` that names a key location. A URL outside `egress_allow` is refused at load, and a name that resolves outside it is refused at connect. A reload that breaks one tenant keeps the others and reports which one failed. Standbys publish per-tenant digests.
+- **Mutations.** Skip the link resolution in the path check: the symbolic link test fails.
 - **Must not break.** A deployment with no `[tenancy]`.
 
 ### PR 7. Per-tenant issuer and keys. Security review.
 
-- **Scope.** Each tenant's issuer URL and key (file or Vault), its JWKS, verifier, approval-token signer and checkpoint keys. ID-JAG `aud` is the tenant issuer. `POST /t/{tenant}/admin/keys/reload` (route mounted in PR 10; the function lands here).
+- **Scope.** Each tenant's issuer URL and key (a file under `[tenancy] keys_directory` or the Vault key `<key_prefix><tenant>`; never named by the tenant's own file), its JWKS, verifier, approval-token signer and checkpoint keys. ID-JAG `aud` is the tenant issuer. `POST /t/{tenant}/admin/keys/reload` (route mounted in PR 10; the function lands here).
 - **Tests.** A's token is refused by B's verifier (both by `iss` and by signature, each checked alone). A's approval token is refused at B. B's JWKS holds none of A's keys. An ID-JAG for A's issuer is refused at B's intake. Key reload in A leaves B's tokens verifying.
 - **Mutations.** Standard 5. Compare `iss` to the default issuer instead of the tenant's.
 - **Must not break.** Default tokens, JWKS and Vault signing.
@@ -154,7 +155,7 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
 - **Scope.** `/t/{tenant}/` for token, renew, MCP, AuthZEN, approvals, JWKS, discovery and `[[ext_authz]]`. The tenant middleware with `404 tenant_unknown` before any credential is read. Per-tenant proxy routers and session tables. RFC 8707 canonical URLs with the prefix. `context.attenuo_tenant` in the Cedar context.
 - **Tests (cross-tenant, one per route).** A's token at B's `/mcp` is `401`. A's PEP with an unsigned chain naming A's leases at B's AuthZEN is denied as unknown leases. A's approval id at B's `/approvals/{id}` is `404`, with A's user's ID token too. A's agent credentials at B's `/token` are `401`. A token bound to A's resource is refused at B's. A's MCP session id at B is unknown. An unknown tenant and a disabled tenant answer the same. Discovery documents of A name no URL of B.
 - **Mutations.** Standard 2, 3 and 6.
-- **Must not break.** Every unprefixed route for the default tenant; `/t/default/` gives the same answers.
+- **Must not break.** Every unprefixed route for the default tenant. `/t/default/` is `404 tenant_unknown`.
 
 ### PR 9. Per-tenant policy sets and the platform guard. Security review.
 
@@ -196,7 +197,7 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
   1. Login with a test IdP: state, nonce and PKCE checked; a wrong state, a reused code, a wrong nonce, a wrong `aud` and an expired ID token are each refused.
   2. A login cookie from another browser does not complete the callback (login CSRF).
   3. From the main listener's origin, on the same host: a `POST` with the cookie and no CSRF header is refused; with a wrong `Origin`, refused; the browser test shows the preflight blocks it.
-  4. The main and admin listeners ignore the cookie.
+  4. The main and admin listeners ignore the cookie, and the main listener does not pass a `Cookie` header to an upstream.
   5. Idle and absolute timeouts end the session; logout deletes it.
   6. A role mapping in tenant A's file cannot grant a role in B or the platform.
   7. Reloading the mappings narrows live sessions at once.
@@ -229,7 +230,7 @@ These are the places where a mistake lets one tenant reach another, or an outsid
 4. **Unknown and forbidden look the same.** `404 tenant_unknown` for an unknown tenant, a disabled tenant and a tenant the credential does not cover (PR 8, PR 10).
 5. **The guard only takes away** (PR 9).
 6. **Platform access is recorded in the tenant's chain** before it is granted, and expires (PR 10).
-7. **Tenant files cannot reach the platform**: no platform sections, no platform roles, URLs inside `egress_allow` after DNS (PR 6, PR 14).
+7. **Tenant files cannot reach the platform**: no platform sections, no platform roles, no key locations, file paths inside the tenant's own directory after links are resolved, URLs inside `egress_allow` after DNS (PR 6, PR 7, PR 14).
 8. **Cookies work only on the console listener**, and every write needs `Origin`, the CSRF header and JSON, because the main listener on the same host is the same site (PR 14).
 9. **The OIDC callback** checks state against the login cookie, nonce, PKCE, `aud`, `azp` and expiry, and redeems a code once (PR 14).
 10. **Step-up reads `auth_time`**, never `iat` (PR 15).
