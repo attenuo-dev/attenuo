@@ -2221,7 +2221,7 @@ mod tests {
     /// and `a`, so escaped backslashes, short escapes and longer runs are all there.
     #[test]
     fn the_import_and_the_store_agree_on_the_nul_escape() {
-        let alphabet = [b'\\', b'u', b'0', b'a'];
+        let alphabet = *b"\\u0a";
         let mut checked = 0usize;
         for len in 0..=8u32 {
             for n in 0..4usize.pow(len) {

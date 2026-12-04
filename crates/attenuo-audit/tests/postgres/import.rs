@@ -1064,8 +1064,8 @@ fn a_second_import_at_the_same_time_waits_and_is_refused() {
     let other = dir.path().join("other.db");
     std::fs::copy(&path, &other).unwrap();
     let target = Arc::new(Target::new(&config));
-    let second: Arc<Mutex<Option<std::thread::JoinHandle<Result<ImportReport, ImportError>>>>> =
-        Arc::default();
+    type Second = std::thread::JoinHandle<Result<ImportReport, ImportError>>;
+    let second: Arc<Mutex<Option<Second>>> = Arc::default();
     let (t, s2, p2, ks) = (target.clone(), second.clone(), other, keys(&issuer));
     let options = ImportOptions::default().on_step(move |step, _| {
         if step == ImportStep::BudgetKeys {
