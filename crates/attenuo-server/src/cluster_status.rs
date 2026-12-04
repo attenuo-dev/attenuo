@@ -350,7 +350,9 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
 /// # Errors
 ///
 /// Why the takeover may not go on, as text.
-pub(crate) async fn takeover_rollback_check(state: &Arc<AppState>) -> Result<Option<Value>, String> {
+pub(crate) async fn takeover_rollback_check(
+    state: &Arc<AppState>,
+) -> Result<Option<Value>, String> {
     #[cfg(feature = "postgres")]
     if state.leadership.cluster_store().is_some() {
         return rollback_checks(state).await.map(Some);
@@ -562,7 +564,10 @@ pub(crate) async fn reload_failed(state: &Arc<AppState>, (term, epoch): (u64, u6
             .iter()
             .rev()
             .find(|p| p.record.decision == attenuo_core::Decision::Deny)
-            .map_or_else(|| "takeover_reload_failed".to_owned(), |p| p.record.reason.clone());
+            .map_or_else(
+                || "takeover_reload_failed".to_owned(),
+                |p| p.record.reason.clone(),
+            );
         let args = json!({
             "new_epoch": epoch,
             "term": term,
@@ -1623,7 +1628,10 @@ mod tests {
             Some(refused.value())
         );
         assert_eq!(accept_value(Some(&vault), &leadership, &row(3, 5)), None);
-        assert_eq!(accept_value(None, &leadership, &row(3, 4)), Some(refused.value()));
+        assert_eq!(
+            accept_value(None, &leadership, &row(3, 4)),
+            Some(refused.value())
+        );
     }
 
     #[test]

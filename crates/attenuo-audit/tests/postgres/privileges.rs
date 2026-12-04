@@ -311,7 +311,10 @@ fn a_privilege_reached_through_memberships_is_refused() {
     };
     let top = TestLogin::new(&schema, "CREATEROLE", &[]);
     let mid = TestLogin::new(&schema, "", &[]);
-    mid.sql(&format!("GRANT {} TO {} WITH INHERIT FALSE", top.name, mid.name));
+    mid.sql(&format!(
+        "GRANT {} TO {} WITH INHERIT FALSE",
+        top.name, mid.name
+    ));
     let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
     assert_eq!(login.check(Login::Runtime), Ok(vec![]));
     login.sql(&format!(
@@ -345,7 +348,10 @@ fn a_privilege_reached_through_memberships_is_refused() {
     assert!(e.contains("administrator role rds_superuser"), "{e}");
     admin.sql("REVOKE rds_superuser FROM {r}");
     if made {
-        schema.admin.execute_batch("DROP ROLE rds_superuser").unwrap();
+        schema
+            .admin
+            .execute_batch("DROP ROLE rds_superuser")
+            .unwrap();
     }
 }
 
@@ -367,7 +373,10 @@ fn a_table_privilege_beyond_the_grants_is_refused() {
             "GRANT UPDATE (entry_hash) ON {s}.audit TO {r}",
             "UPDATE audit(entry_hash)",
         ),
-        ("GRANT INSERT ON {s}.budget_meta TO {r}", "INSERT budget_meta"),
+        (
+            "GRANT INSERT ON {s}.budget_meta TO {r}",
+            "INSERT budget_meta",
+        ),
     ];
     for (grant, needle) in cases {
         let login = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[grant]);

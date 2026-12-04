@@ -2949,8 +2949,7 @@ mod tests {
     fn an_unstorable_record_does_not_mark_the_audit_log_failing() {
         let m = Metrics::new();
         let hold = Duration::from_secs(30);
-        let unstorable =
-            || Err::<(), _>(attenuo_audit::AuditError::Unstorable("U+0000".into()));
+        let unstorable = || Err::<(), _>(attenuo_audit::AuditError::Unstorable("U+0000".into()));
         assert!(m.time_audit_append(unstorable).is_err());
         assert!(!m.audit_append_failing(hold));
         m.note_audit_append(&unstorable());

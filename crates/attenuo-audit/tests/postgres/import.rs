@@ -998,9 +998,7 @@ fn a_node_opened_before_the_budget_keys_changed_does_not_lead() {
     cluster.check_versions().unwrap();
     // What an import does to the keys: each replaced by the source's.
     target
-        .batch(
-            "UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'",
-        )
+        .batch("UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'")
         .unwrap();
     let err = cluster.check_versions().unwrap_err();
     assert!(err.to_string().contains("budget keys"), "{err}");

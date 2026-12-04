@@ -488,10 +488,15 @@ async fn accept_files(node: &Node) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("{v}"))
         .to_owned();
-    let combined = v["files"]["combined"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let combined = v["files"]["combined"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"));
     assert_eq!(
         value,
-        format!("{combined}@{}.{}", v["in_force"]["epoch"], v["in_force"]["seq"]),
+        format!(
+            "{combined}@{}.{}",
+            v["in_force"]["epoch"], v["in_force"]["seq"]
+        ),
         "{v}"
     );
     node.state()
@@ -1741,9 +1746,10 @@ async fn a_refused_takeover_puts_every_set_back() {
     assert_eq!(refusal["record"]["tool"], PROMOTE, "{refusal}");
     assert_eq!(refusal["record"]["decision"], "deny", "{refusal}");
     assert!(
-        takeover
-            .iter()
-            .all(|e| !e["record"]["tool"].as_str().unwrap_or_default().ends_with(".reload")),
+        takeover.iter().all(|e| !e["record"]["tool"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with(".reload")),
         "{takeover:#?}"
     );
 }
@@ -3219,7 +3225,12 @@ async fn an_operator_accepts_files_changed_while_no_leader_ran() {
     let in_force = newest_in_force(&db).await.unwrap();
     b.state()
         .leadership
-        .accept_cluster_digests(&format!("{}@{}.{}", "0".repeat(64), in_force.epoch, in_force.seq))
+        .accept_cluster_digests(&format!(
+            "{}@{}.{}",
+            "0".repeat(64),
+            in_force.epoch,
+            in_force.seq
+        ))
         .unwrap();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(
@@ -5009,7 +5020,11 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     let why = b.state().leadership.rollback_detected().unwrap();
     assert!(why.contains("below the checkpoint"), "{why}");
     assert_eq!(b.ready().await, None, "b serves");
-    assert_eq!(written(), before_rollback, "the refused takeover wrote to the database");
+    assert_eq!(
+        written(),
+        before_rollback,
+        "the refused takeover wrote to the database"
+    );
     let (status, v) = b.get("/admin/audit").await;
     assert_eq!(
         (status, code_of(&v)),

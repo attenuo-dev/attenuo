@@ -157,7 +157,10 @@ pub fn judge(login: Login, schema: &str, facts: &Facts) -> Result<Vec<String>, A
         );
     }
     for role in &facts.managed_admin {
-        refuse(true, &format!("is a member of the administrator role {role}"));
+        refuse(
+            true,
+            &format!("is a member of the administrator role {role}"),
+        );
     }
     if login == Login::Prune {
         refuse(!facts.prune_member, "is not a member of attenuo_prune");
@@ -201,7 +204,11 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
     let mut conn = connector.connect()?;
     let deadline = Deadline::after(config.io_timeout);
     let schema = config.schema.as_str();
-    let rows = conn.query("SELECT session_user::text, current_user::text", &[], deadline)?;
+    let rows = conn.query(
+        "SELECT session_user::text, current_user::text",
+        &[],
+        deadline,
+    )?;
     let row = rows
         .first()
         .ok_or_else(|| AuditError::Storage("Postgres: no role rows".into()))?;
@@ -389,8 +396,14 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
             &["SELECT", "INSERT", "UPDATE", "DELETE"],
             super::migrations::RUNTIME_TABLES,
         );
-        add(&["SELECT", "INSERT", "DELETE"], &["run_spans", "audit_pending"]);
-        add(&["SELECT"], &["budget_meta", "schema_migrations", "cluster_nodes"]);
+        add(
+            &["SELECT", "INSERT", "DELETE"],
+            &["run_spans", "audit_pending"],
+        );
+        add(
+            &["SELECT"],
+            &["budget_meta", "schema_migrations", "cluster_nodes"],
+        );
         add(
             &["SELECT", "INSERT"],
             &[
@@ -414,7 +427,12 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
     if prune {
         add(
             &["SELECT"],
-            &["schema_migrations", "audit_head", "audit_anchors", "cluster_epoch"],
+            &[
+                "schema_migrations",
+                "audit_head",
+                "audit_anchors",
+                "cluster_epoch",
+            ],
         );
         add(&["SELECT", "DELETE"], &["audit", "checkpoints"]);
         add(
@@ -586,12 +604,16 @@ mod tests {
     fn a_managed_admin_role_and_the_role_reached_are_named() {
         let mut f = clean();
         f.managed_admin = vec!["cloudsqlsuperuser".into()];
-        let e = judge(Login::Runtime, "attenuo", &f).unwrap_err().to_string();
+        let e = judge(Login::Runtime, "attenuo", &f)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("administrator role cloudsqlsuperuser"), "{e}");
         let mut f = clean();
         f.create_role = true;
         f.privileged_via = vec!["admins".into()];
-        let e = judge(Login::Runtime, "attenuo", &f).unwrap_err().to_string();
+        let e = judge(Login::Runtime, "attenuo", &f)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("through its membership in admins"), "{e}");
     }
 

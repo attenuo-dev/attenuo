@@ -742,6 +742,7 @@ pub(crate) fn migrate(
 /// name used once in the schema (ADR-0037 section 8). Every one must be there, enabled, on its
 /// table and calling its function in the schema, and no other trigger may be on a table of
 /// the schema, for a store to open.
+#[rustfmt::skip]
 const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
     ("audit_no_update", "audit", "audit_refuse"),
     ("audit_no_truncate", "audit", "audit_refuse"),
