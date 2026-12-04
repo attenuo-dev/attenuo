@@ -1006,6 +1006,67 @@ fn a_node_opened_before_the_budget_keys_changed_does_not_lead() {
     fresh.check_versions().unwrap();
 }
 
+/// The takeover compares `budget_meta` with the keys of the stores that charge with them
+/// (the lease store, the audit log's change units), not with the cluster store's own, which a
+/// node opens first (finding D1, the window between the opens). Keys replaced after the lease
+/// store opened but before the cluster store did are refused; keys replaced after the
+/// cluster store opened but before the lease store did are the ones the node charges with.
+#[test]
+fn the_takeover_compares_the_keys_the_charging_stores_read() {
+    const TEST: &str = "the_takeover_compares_the_keys_the_charging_stores_read";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let replace = || {
+        target
+            .batch(
+                "UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'",
+            )
+            .unwrap();
+    };
+    // The lease store read the old keys, the cluster store the new ones.
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    replace();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&leases);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
+    // The audit log's units charge too: its keys count as well.
+    let audit = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    let fresh_leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&fresh_leases)
+        .with_records(std::sync::Arc::clone(&audit));
+    cluster.check_versions().unwrap();
+    // The cluster store read the old keys, the lease store and the log the new ones: the
+    // node charges with the keys in force, and leads.
+    let early = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    replace();
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let audit = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    let early = early.with_lease_store(&leases).with_records(audit);
+    early.check_versions().unwrap();
+    // A log opened before the change is refused, though the lease store is current.
+    let stale_log = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    replace();
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&leases)
+        .with_records(stale_log);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
+}
+
 /// Which step a case stops at.
 type StepMatch = fn(ImportStep) -> bool;
 

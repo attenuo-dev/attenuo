@@ -209,6 +209,10 @@ pub struct ClusterStore {
     nonce: [u8; 32],
     /// The audit log whose change units [`ClusterStore::begin_change`] opens.
     records: Option<std::sync::Arc<PostgresAudit>>,
+    /// The budget keys the takeover's check compares `budget_meta` with: those of the
+    /// handles that charge with them ([`ClusterStore::with_lease_store`],
+    /// [`ClusterStore::with_records`]), else this store's own.
+    budget_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for ClusterStore {
@@ -319,18 +323,49 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
+        let store = PostgresLeaseStore::open(&config, fence)?;
+        let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
-            store: PostgresLeaseStore::open(&config, fence)?,
+            store,
             node_id: node_id.to_owned(),
             nonce,
             records: None,
+            budget_keys: budget_keys.into_iter().collect(),
         })
+    }
+
+    /// Compare `budget_meta` at a takeover with the keys `leases` read at its open, and not
+    /// with this store's own: the node charges caps, run limits and windows through
+    /// `leases`, which opens after this store, so an import between the two opens would
+    /// otherwise go unseen (or be seen where there is nothing wrong). Replaces this store's
+    /// own keys; [`ClusterStore::with_records`] adds the audit log's.
+    #[must_use]
+    pub fn with_lease_store(mut self, leases: &PostgresLeaseStore) -> Self {
+        self.budget_keys = leases
+            .cached_budget_keys()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(self.budget_keys_of_records())
+            .collect();
+        self
+    }
+
+    /// The budget keys of the audit log given to [`ClusterStore::with_records`], if any:
+    /// its change units charge with them.
+    fn budget_keys_of_records(&self) -> Option<String> {
+        self.records
+            .as_deref()
+            .and_then(|a| a.store().cached_budget_keys())
+            .map(str::to_owned)
     }
 
     /// Open the change units of [`ClusterStore::begin_change`] on `audit`, the node's audit
     /// log on the same database.
     #[must_use]
     pub fn with_records(mut self, audit: std::sync::Arc<PostgresAudit>) -> Self {
+        if let Some(keys) = audit.store().cached_budget_keys() {
+            self.budget_keys.push(keys.to_owned());
+        }
         self.records = Some(audit);
         self
     }
@@ -377,7 +412,7 @@ impl ClusterStore {
         versions_verdict(version, &meta)?;
         // The budget keys this node's stores read at open: an import may have replaced them
         // while the node waited as a standby.
-        self.store.check_budget_keys()
+        self.store.check_budget_keys(&self.budget_keys)
     }
 
     /// Tests: the store handle this cluster store writes through (its hooks).

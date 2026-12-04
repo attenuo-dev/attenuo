@@ -1684,6 +1684,10 @@ fn open_postgres(
     // Opened before the first tick: a node that cannot open its stores never takes the lease.
     let leases =
         PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
+    // A takeover compares `budget_meta` with the keys the stores that charge with them read
+    // (this lease store and the audit log's units), not with the cluster store's own, read
+    // before them: an import between the opens is seen either way.
+    let cluster = cluster.with_lease_store(&leases);
     let mut audit = PostgresAudit::open(pg, &fence)
         .context("opening the Postgres audit log")?
         // Every handle on one database gets every key, retired ones too (plan PR 6, note 14).

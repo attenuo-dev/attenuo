@@ -1036,18 +1036,24 @@ impl PostgresLeaseStore {
         Ok(store)
     }
 
-    /// Read `budget_meta` again and compare it with the keys this handle read at open: an
-    /// import (`attenuo store import`) replaces them, and a node that opened its stores
-    /// before it would charge caps, run limits and windows under the old keys, so every
+    /// The budget keys this handle read at open, as one text (`None` for a prune's handle).
+    pub(crate) fn cached_budget_keys(&self) -> Option<&str> {
+        self.budget_keys.as_deref()
+    }
+
+    /// Read `budget_meta` again and compare it with the keys each of `cached` read at open
+    /// ([`cached_budget_keys`](Self::cached_budget_keys) of the handles that charge with
+    /// them): an import (`attenuo store import`) replaces them, and a node that opened its
+    /// stores before it would charge caps, run limits and windows under the old keys, so every
     /// counter would start again at 0. A plain read, run by a takeover before it leads.
     ///
     /// # Errors
     ///
-    /// [`AuditError::Storage`] when they differ; a store fault.
-    pub(crate) fn check_budget_keys(&self) -> Result<(), AuditError> {
-        let Some(cached) = &self.budget_keys else {
+    /// [`AuditError::Storage`] when one of them differs; a store fault.
+    pub(crate) fn check_budget_keys(&self, cached: &[String]) -> Result<(), AuditError> {
+        if cached.is_empty() {
             return Ok(());
-        };
+        }
         let now = self.snapshot(|tx| {
             let mut keys = std::collections::BTreeMap::new();
             for r in tx.query(
@@ -1061,7 +1067,8 @@ impl PostgresLeaseStore {
             }
             Ok(keys)
         })?;
-        if budget_keys_text(&now) == *cached {
+        let now = budget_keys_text(&now);
+        if cached.iter().all(|c| *c == now) {
             return Ok(());
         }
         Err(AuditError::Storage(
