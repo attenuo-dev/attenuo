@@ -359,20 +359,25 @@ impl ClusterStore {
     /// 7b-2b): a fenced read, at the node's epoch, of the schema's version and the newest
     /// step's `compatible_from`, the entry hash construction and `min_reader_version`. A node
     /// that takes over checks them again, since `attenuo store migrate` or
-    /// `attenuo store activate-format` may have run while it waited as a standby.
+    /// `attenuo store activate-format` may have run while it waited as a standby. Then the
+    /// budget keys in `budget_meta`, which `attenuo store import` replaces, must still be the
+    /// ones this node's stores read at open.
     ///
     /// # Errors
     ///
     /// [`AuditError::SchemaTooNew`] for a schema newer than this build runs on;
-    /// [`AuditError::Storage`] for an older schema, another entry hash construction, or a
-    /// `min_reader_version` above [`super::READER_VERSION`] (or missing); the fence's
-    /// refusals; a store fault.
+    /// [`AuditError::Storage`] for an older schema, another entry hash construction, a
+    /// `min_reader_version` above [`super::READER_VERSION`] (or missing), or budget keys that
+    /// changed since open; the fence's refusals; a store fault.
     pub fn check_versions(&self) -> Result<(), AuditError> {
         let (version, meta) = self.store.fenced_snapshot(|tx| {
             let version = super::migrations::current(tx)?;
             Ok((version, super::log::format_meta(tx)?))
         })?;
-        versions_verdict(version, &meta)
+        versions_verdict(version, &meta)?;
+        // The budget keys this node's stores read at open: an import may have replaced them
+        // while the node waited as a standby.
+        self.store.check_budget_keys()
     }
 
     /// Tests: the store handle this cluster store writes through (its hooks).

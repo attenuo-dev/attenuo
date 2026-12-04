@@ -126,6 +126,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- Postgres (experimental): a node opened before `attenuo store import` replaced the budget keys (`budget_meta`) could still take the lease afterwards and charge budgets under the keys it read at open, so caps, run limits and windows started again from zero without a word. A node now reads `budget_meta` again before it takes over and refuses to lead when it differs; restart it.
 - Postgres (experimental): a leader whose self-fence came before its renewal (a paused process, a slow database), while no other node took the lease, kept the admission of its term when it renewed at the same epoch, so work admitted before the lapse could still commit after it. The renewal now withdraws the admission, and the node takes the epoch up as a new term with a takeover of its own.
 - Postgres (experimental): a takeover refused after its reload (a digest mismatch) put every file set back but left the `[server.tls]` certificate its reload put in force. The certificate is put back too.
 - Postgres (experimental): a node that took over let its checkpoint signer and pending-record drain act at the new epoch as soon as its keys reload was done, before the digest check. A standby whose keys file still listed a key the cluster dropped could sign checkpoints with it before its takeover was refused. They now act only once the digest check passed.

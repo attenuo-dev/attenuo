@@ -156,6 +156,11 @@ pub(crate) fn replication_role_refused(found: &str) -> AuditError {
     ))
 }
 
+/// The budget keys as one text, to compare (`key=value` lines, in key order).
+fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String {
+    keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
 pub(crate) fn not_replicated() -> AuditError {
     AuditError::Storage(
         "the commit came with a warning from Postgres (a commit not replicated to a \
@@ -848,6 +853,10 @@ pub struct PostgresLeaseStore {
     run_state_cursor: Mutex<(u8, i64)>,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
+    /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
+    /// (`None` for a prune's handle, which does not read them): an import that replaced them
+    /// later is found by [`check_budget_keys`](Self::check_budget_keys).
+    budget_keys: Option<String>,
     /// Tests: how many write transactions passed the fence, and how many attempts ran.
     #[cfg(any(test, feature = "testing"))]
     counters: TestCounters,
@@ -1020,7 +1029,47 @@ impl PostgresLeaseStore {
             }
             keys
         };
-        Self::assemble(config, pool, fence, &keys)
+        let mut store = Self::assemble(config, pool, fence, &keys)?;
+        if budget_keys {
+            store.budget_keys = Some(budget_keys_text(&keys));
+        }
+        Ok(store)
+    }
+
+    /// Read `budget_meta` again and compare it with the keys this handle read at open: an
+    /// import (`attenuo store import`) replaces them, and a node that opened its stores
+    /// before it would charge caps, run limits and windows under the old keys, so every
+    /// counter would start again at 0. A plain read, run by a takeover before it leads.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when they differ; a store fault.
+    pub(crate) fn check_budget_keys(&self) -> Result<(), AuditError> {
+        let Some(cached) = &self.budget_keys else {
+            return Ok(());
+        };
+        let now = self.snapshot(|tx| {
+            let mut keys = std::collections::BTreeMap::new();
+            for r in tx.query(
+                "SELECT key, value FROM budget_meta \
+                 WHERE key IN ('value_key', 'span_key', 'user_key')",
+                &[],
+            )? {
+                let k: String = get(&r, 0)?;
+                let v: String = get(&r, 1)?;
+                keys.insert(k, v);
+            }
+            Ok(keys)
+        })?;
+        if budget_keys_text(&now) == *cached {
+            return Ok(());
+        }
+        Err(AuditError::Storage(
+            "the budget keys in budget_meta are not the ones this node read when it opened \
+             its stores (an import replaced them since): it does not lead with them, or every \
+             cap, run limit and window would start again at 0; restart the node"
+                .into(),
+        ))
     }
 
     fn assemble(
@@ -1044,6 +1093,7 @@ impl PostgresLeaseStore {
             session_cursor: Mutex::new(0),
             run_state_cursor: Mutex::new((0, 0)),
             fence: fence.clone(),
+            budget_keys: None,
             #[cfg(any(test, feature = "testing"))]
             counters: TestCounters::default(),
         };

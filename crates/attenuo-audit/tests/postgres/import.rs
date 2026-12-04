@@ -977,6 +977,37 @@ fn a_waiting_node_does_not_take_over_an_unfinished_import() {
     assert!(err.to_string().contains("did not finish"), "{err}");
 }
 
+/// A node that opened its stores before an import replaced the budget keys does not lead with
+/// the old ones (finding D1): the takeover's version check reads `budget_meta` again and
+/// refuses, so caps, run limits and windows do not start again at 0 under keys nobody else
+/// uses. A node opened afterwards passes.
+#[test]
+fn a_node_opened_before_the_budget_keys_changed_does_not_lead() {
+    const TEST: &str = "a_node_opened_before_the_budget_keys_changed_does_not_lead";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    cluster.check_versions().unwrap();
+    // What an import does to the keys: each replaced by the source's.
+    target
+        .batch(
+            "UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'",
+        )
+        .unwrap();
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
+    let fresh = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    fresh.check_versions().unwrap();
+}
+
 /// Which step a case stops at.
 type StepMatch = fn(ImportStep) -> bool;
 
