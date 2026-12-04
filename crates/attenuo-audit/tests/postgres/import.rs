@@ -701,6 +701,31 @@ fn a_source_this_build_cannot_read_is_refused() {
         why.contains("audit_export_cursors") && why.contains("siem"),
         "{why}"
     );
+    // Values a `CHECK` of the Postgres tables refuses: refused before the marker, with the
+    // table, row and column, and not at their insert in the copy (finding D6).
+    // A value a Postgres CHECK refuses: SQLite has the same CHECKs, so the file is changed
+    // with them off, as an older or hand-edited file could hold it.
+    for (name, sql, column) in [
+        (
+            "dropped.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET dropped_total = -1",
+            "dropped_total",
+        ),
+        (
+            "lag.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET max_lag_records = -5",
+            "max_lag_records",
+        ),
+        (
+            "blind.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET blind_key = x'00'",
+            "blind_key",
+        ),
+        ("spans.db", "PRAGMA ignore_check_constraints = ON; UPDATE run_span_counts SET spans = 0", "spans"),
+    ] {
+        let why = try_copy(name, Some(sql), "bad_value");
+        assert!(why.contains(column), "{why}");
+    }
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(

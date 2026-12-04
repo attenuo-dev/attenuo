@@ -984,6 +984,61 @@ fn holds_nul_escape(record_json: &str) -> bool {
 /// store refuses and SQLite let through: a record holding U+0000, an export cursor past the
 /// head (`head_seq`, the newest retained entry, or the prune boundary).
 fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+    // A value a `CHECK` of the Postgres table refuses (finding D6): refused here, with its
+    // table, row and column, and not at its insert halfway through the copy.
+    let bad = |row: String, column: &str, value: String, rule: &str| {
+        refuse(
+            "bad_value",
+            format!(
+                "{} {row}: {column} is {value}, which the Postgres store refuses ({rule}); \
+                 this store cannot be imported as it is",
+                spec.name
+            ),
+        )
+    };
+    let column = |name: &str| spec.columns.iter().position(|(c, _)| *c == name);
+    let int_at = |name: &str| {
+        column(name).and_then(|i| match &values[i] {
+            Value::Int(v) => Some(*v),
+            _ => None,
+        })
+    };
+    let key = || match values.first() {
+        Some(Value::Text(t)) => format!("{:?}", t.chars().take(64).collect::<String>()),
+        Some(Value::Int(i)) => i.to_string(),
+        _ => String::new(),
+    };
+    let checks: &[(&str, i64, &str)] = match spec.name {
+        "audit" => &[("seq", 1, "seq > 0")],
+        "checkpoints" => &[("seq", 0, "seq >= 0")],
+        "audit_anchors" => &[("through_seq", 1, "through_seq > 0")],
+        "run_span_counts" => &[("spans", 1, "spans > 0")],
+        "audit_export_cursors" => &[
+            ("delivered_seq", 0, "delivered_seq >= 0"),
+            ("last_sent_seq", 0, "last_sent_seq >= 0"),
+            ("pending_dropped", 0, "pending_dropped >= 0"),
+            ("dropped_total", 0, "dropped_total >= 0"),
+            ("max_lag_records", 0, "max_lag_records >= 0"),
+        ],
+        _ => &[],
+    };
+    for (name, min, rule) in checks {
+        if let Some(v) = int_at(name).filter(|v| v < min) {
+            return Err(bad(key(), name, v.to_string(), rule));
+        }
+    }
+    if spec.name == "audit_export_cursors" {
+        if let Some(Value::Blob(b)) = column("blind_key").map(|i| &values[i]) {
+            if b.len() != 32 {
+                return Err(bad(
+                    key(),
+                    "blind_key",
+                    format!("{} bytes long", b.len()),
+                    "length(blind_key) = 32",
+                ));
+            }
+        }
+    }
     match spec.name {
         "audit" => {
             if let (Value::Int(seq), Value::Text(json)) = (&values[0], &values[16]) {
