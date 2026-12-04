@@ -28,9 +28,11 @@
 //!
 //! **Before the reload** (plan PR 7b-2b) the takeover checks that this build may lead on the
 //! schema and record format the database holds now (ADR-0037 section 9; a migration may
-//! have run while the node waited), and takes the DPoP fence (section 2, step 5): it reads the
-//! liveness marker the last leader left, refuses every proof with `iat` at or before it, and
-//! writes its own marker. Either failing fails the takeover before anything is written. A
+//! have run while the node waited), then runs the full rollback check (section 7, on
+//! Postgres: no record is chained onto a database that lost commits), and takes the DPoP
+//! fence (section 2, step 5): it reads the liveness marker the last leader left, refuses
+//! every proof with `iat` at or before it, and writes its own marker. Any of them failing
+//! fails the takeover before anything is written. A
 //! DPoP fence raised by a takeover that fails later stays raised: it only refuses more.
 //!
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
@@ -78,8 +80,11 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 return Err("the server is stopping".to_owned());
             };
             // Before anything is written or changed: a schema or record format this build
-            // may not lead on (ADR-0037 section 9), then the DPoP fence (section 2, step 5).
+            // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
+            // nothing may be chained onto a database that lost commits), then the DPoP fence
+            // (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
+            let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
             take_dpop_fence(&state).await?;
             *kept
                 .lock()
@@ -92,7 +97,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 crate::cluster_status::reload_failed(&state).await;
                 return Err(e);
             }
-            crate::cluster_status::promote(&state, pair).await
+            crate::cluster_status::promote(&state, pair, rollback_check).await
         })
     }));
     let weak = Arc::downgrade(state);

@@ -337,16 +337,26 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     })
 }
 
-/// The rollback checks of a takeover (ADR-0037 section 7, plan PR 8), after the digest check
-/// and before the promotion record: the full check against the sink's newest checkpoint and
-/// the export cursors. `Ok` with what the promotion record says of them (`rollback_check`).
-/// A rollback is kept for good (the node never leads again in this process); a check that
-/// could not be made refuses this takeover only. No record is written on a refusal: the
-/// database is behind what was attested, and the record would be chained onto it.
+/// The rollback checks of a takeover (ADR-0037 section 7, plan PR 8), its first step after
+/// [`check_versions`], before the DPoP fence, the reload and any record: the full check
+/// against the sink's newest checkpoint and the export cursors. `Ok` with what the promotion
+/// record says of them (`rollback_check`), `None` without the cluster tables (nothing to
+/// check). A rollback is kept for good (the node never leads again in this process); a check
+/// that could not be made refuses this takeover only. Nothing is written on a refusal: the
+/// database is behind what was attested, and a record would be chained onto it.
 ///
 /// # Errors
 ///
 /// Why the takeover may not go on, as text.
+pub(crate) async fn takeover_rollback_check(state: &Arc<AppState>) -> Result<Option<Value>, String> {
+    #[cfg(feature = "postgres")]
+    if state.leadership.cluster_store().is_some() {
+        return rollback_checks(state).await.map(Some);
+    }
+    let _ = state;
+    Ok(None)
+}
+
 #[cfg(feature = "postgres")]
 async fn rollback_checks(state: &Arc<AppState>) -> Result<Value, String> {
     use attenuo_audit::RollbackVerdict;
@@ -550,8 +560,8 @@ pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> 
 
 /// The takeover's steps after its reload, which put the files in force and held its records
 /// back: on Postgres, compare the digests of what is now in force with the newest record of
-/// the digests in force (signed by a key the file lists); run the rollback checks (a seam);
-/// write the promotion record with the digests in force at the new epoch (one transaction),
+/// the digests in force (signed by a key the file lists); write the promotion record, which
+/// says what the rollback check the takeover ran first found (`rollback_check`), with the digests in force at the new epoch (one transaction),
 /// then the reload's records. Elsewhere, only the reload's records. Any refusal fails the takeover: what the
 /// reload put in force is put back, the node does not serve and steps down.
 ///
@@ -561,13 +571,15 @@ pub(crate) async fn check_versions(state: &Arc<AppState>) -> Result<(), String> 
 pub(crate) async fn promote(
     state: &Arc<AppState>,
     (term, epoch): (u64, u64),
+    rollback_check: Option<Value>,
 ) -> Result<(), String> {
     let held = end_holding(state);
     #[cfg(feature = "postgres")]
     if state.leadership.cluster_store().is_some() {
-        return promote_on_postgres(state, (term, epoch), held).await;
+        let rollback_check = rollback_check.unwrap_or(Value::Null);
+        return promote_on_postgres(state, (term, epoch), held, rollback_check).await;
     }
-    let _ = (term, epoch);
+    let _ = (term, epoch, rollback_check);
     write_held(state, held, true).await
 }
 
@@ -576,6 +588,7 @@ async fn promote_on_postgres(
     state: &Arc<AppState>,
     (term, epoch): (u64, u64),
     held: Vec<Pending>,
+    rollback_check: Value,
 ) -> Result<(), String> {
     let memory = in_memory(state);
     let combined = memory.combined();
@@ -688,7 +701,6 @@ async fn promote_on_postgres(
              {sets}"
         ));
     }
-    let rollback_check = rollback_checks(state).await?;
     // The promotion record: the first record of the term. With no digest differing it may
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
     // first leader, or files an operator accepted) it is written first, or the node does not

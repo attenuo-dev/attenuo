@@ -4870,8 +4870,27 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     );
     assert!(b.state().leadership.rollback_detected().is_none());
     assert_eq!(b.serving(), None);
-    // Then a checkpoint the node's key signed: the database is behind it.
+    // Then a checkpoint the node's key signed: the database is behind it. The standby's
+    // files also differ from the digests in force now: the rollback check runs before the
+    // digest check, so no refusal record (nor any other) is chained onto the database that
+    // lost commits.
     hook.plant(&shipped_ahead(&db, head + 10));
+    db.write_policy("forbid(principal, action, resource);");
+    let written = || {
+        let mut n = (0, 0, 0);
+        db.admin
+            .with_raw_tx(|tx| {
+                n = (
+                    tx.value_i64("SELECT coalesce(max(seq), 0) FROM audit")?,
+                    tx.value_i64("SELECT count(*) FROM cluster_in_force")?,
+                    tx.value_i64("SELECT count(*) FROM audit_key_ceilings")?,
+                );
+                Ok(())
+            })
+            .unwrap();
+        n
+    };
+    let before_rollback = written();
     let deadline = Instant::now() + Duration::from_secs(30);
     while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
         // A request would run the owed takeover; so does this.
@@ -4886,6 +4905,7 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     let why = b.state().leadership.rollback_detected().unwrap();
     assert!(why.contains("below the checkpoint"), "{why}");
     assert_eq!(b.ready().await, None, "b serves");
+    assert_eq!(written(), before_rollback, "the refused takeover wrote to the database");
     let (status, v) = b.get("/admin/audit").await;
     assert_eq!(
         (status, code_of(&v)),
