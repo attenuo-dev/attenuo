@@ -209,6 +209,10 @@ pub struct ClusterStore {
     nonce: [u8; 32],
     /// The audit log whose change units [`ClusterStore::begin_change`] opens.
     records: Option<std::sync::Arc<PostgresAudit>>,
+    /// The budget keys the takeover's check compares `budget_meta` with: those of the
+    /// handles that charge with them ([`ClusterStore::with_lease_store`],
+    /// [`ClusterStore::with_records`]), else this store's own.
+    budget_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for ClusterStore {
@@ -319,18 +323,49 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
+        let store = PostgresLeaseStore::open(&config, fence)?;
+        let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
-            store: PostgresLeaseStore::open(&config, fence)?,
+            store,
             node_id: node_id.to_owned(),
             nonce,
             records: None,
+            budget_keys: budget_keys.into_iter().collect(),
         })
+    }
+
+    /// Compare `budget_meta` at a takeover with the keys `leases` read at its open, and not
+    /// with this store's own: the node charges caps, run limits and windows through
+    /// `leases`, which opens after this store, so an import between the two opens would
+    /// otherwise go unseen (or be seen where there is nothing wrong). Replaces this store's
+    /// own keys; [`ClusterStore::with_records`] adds the audit log's.
+    #[must_use]
+    pub fn with_lease_store(mut self, leases: &PostgresLeaseStore) -> Self {
+        self.budget_keys = leases
+            .cached_budget_keys()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(self.budget_keys_of_records())
+            .collect();
+        self
+    }
+
+    /// The budget keys of the audit log given to [`ClusterStore::with_records`], if any:
+    /// its change units charge with them.
+    fn budget_keys_of_records(&self) -> Option<String> {
+        self.records
+            .as_deref()
+            .and_then(|a| a.inner.store.cached_budget_keys())
+            .map(str::to_owned)
     }
 
     /// Open the change units of [`ClusterStore::begin_change`] on `audit`, the node's audit
     /// log on the same database.
     #[must_use]
     pub fn with_records(mut self, audit: std::sync::Arc<PostgresAudit>) -> Self {
+        if let Some(keys) = audit.inner.store.cached_budget_keys() {
+            self.budget_keys.push(keys.to_owned());
+        }
         self.records = Some(audit);
         self
     }
@@ -359,20 +394,25 @@ impl ClusterStore {
     /// 7b-2b): a fenced read, at the node's epoch, of the schema's version and the newest
     /// step's `compatible_from`, the entry hash construction and `min_reader_version`. A node
     /// that takes over checks them again, since `attenuo store migrate` or
-    /// `attenuo store activate-format` may have run while it waited as a standby.
+    /// `attenuo store activate-format` may have run while it waited as a standby. Then the
+    /// budget keys in `budget_meta`, which `attenuo store import` replaces, must still be the
+    /// ones this node's stores read at open.
     ///
     /// # Errors
     ///
     /// [`AuditError::SchemaTooNew`] for a schema newer than this build runs on;
-    /// [`AuditError::Storage`] for an older schema, another entry hash construction, or a
-    /// `min_reader_version` above [`super::READER_VERSION`] (or missing); the fence's
-    /// refusals; a store fault.
+    /// [`AuditError::Storage`] for an older schema, another entry hash construction, a
+    /// `min_reader_version` above [`super::READER_VERSION`] (or missing), or budget keys that
+    /// changed since open; the fence's refusals; a store fault.
     pub fn check_versions(&self) -> Result<(), AuditError> {
         let (version, meta) = self.store.fenced_snapshot(|tx| {
             let version = super::migrations::current(tx)?;
             Ok((version, super::log::format_meta(tx)?))
         })?;
-        versions_verdict(version, &meta)
+        versions_verdict(version, &meta)?;
+        // The budget keys this node's stores read at open: an import may have replaced them
+        // while the node waited as a standby.
+        self.store.check_budget_keys(&self.budget_keys)
     }
 
     /// Tests: the store handle this cluster store writes through (its hooks).
@@ -560,7 +600,8 @@ impl ClusterStore {
     /// # Errors
     ///
     /// [`AuditError::LeaderFenced`] when the node does not lead; a signer that gave no
-    /// signature; a store fault.
+    /// signature; [`AuditError::Storage`] for a row of that key and signer there already that
+    /// the signer did not make; a store fault.
     pub fn record_key_ceiling(
         &self,
         kid: &str,
@@ -569,7 +610,8 @@ impl ClusterStore {
         signer: &DetachedSigner,
     ) -> Result<CeilingWrite, AuditError> {
         let row = signed_ceiling(kid, public_key, ceiling, signer)?;
-        self.store.write(|tx| insert_ceiling(tx, &row))
+        let signer_key = signer.public_key();
+        self.store.write(|tx| insert_ceiling(tx, &row, &signer_key))
     }
 }
 
@@ -665,10 +707,14 @@ pub(super) fn signed_ceiling(
     })
 }
 
-/// Insert `row` on `tx` unless a row of that key and signer is there already.
+/// Insert `row` on `tx` unless a row of that key and signer is there already. A row there
+/// already must be one that signer made (`signer_public_key`): one whose signature does not
+/// verify under it, or that names another public key, was put there by someone else (a
+/// database credential), and is an error naming the key and the signer (finding B4).
 pub(super) fn insert_ceiling(
     tx: &mut Tx<'_>,
     row: &KeyCeiling,
+    signer_public_key: &[u8],
 ) -> Result<CeilingWrite, AuditError> {
     let c = big(row.ceiling, "ceiling")?;
     let inserted = tx.query_opt(
@@ -697,7 +743,24 @@ pub(super) fn insert_ceiling(
         ),
         &[&row.kid, &row.signer_kid],
     )?;
-    Ok(CeilingWrite::Present(ceiling_of(&found)?))
+    let found = ceiling_of(&found)?;
+    let signed = found.public_key == row.public_key
+        && attenuo_token::verify_detached(
+            signer_public_key,
+            KEY_CEILING_CONTEXT,
+            &KeyCeiling::signing_payload(&found.kid, &found.public_key, found.ceiling),
+            &found.signature,
+        );
+    if !signed {
+        return Err(AuditError::Storage(format!(
+            "audit_key_ceilings holds a row for key {} signed by {} that does not verify \
+             under that signer (one this leader did not write, as a row planted with a \
+             database credential): the ceiling was not stored. Delete that row, then reload \
+             the keys again",
+            found.kid, found.signer_kid
+        )));
+    }
+    Ok(CeilingWrite::Present(found))
 }
 
 #[cfg(test)]

@@ -125,6 +125,7 @@ pub mod metrics;
 pub mod notify;
 // Used by the integration tests.
 pub mod operators;
+pub mod pod_label;
 pub(crate) mod replay;
 pub(crate) mod resources;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
@@ -641,15 +642,17 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             state.limits.clone(),
             limits::deadlines,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.limits.clone(),
-            limits::shed,
-        ))
-        // The self-fence: a node that does not lead answers `503 not_leader` before anything
-        // else runs, but on the routes every node serves ([`cluster::gate`]).
+        // The self-fence: a node that does not lead answers `503 not_leader` before its
+        // handler runs, but on the routes every node serves ([`cluster::gate`]). Inside the
+        // in-flight cap: a request that waits there for a takeover reload holds a slot
+        // (finding A5).
         .layer(axum::middleware::from_fn_with_state(
             (state.leadership.clone(), cluster::Listener::Main),
             cluster::gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            limits::shed,
         ));
     takeover::install(&state);
     let app = outer_layers(app, &state);
@@ -1264,6 +1267,18 @@ pub async fn run(
             "automatic audit prune",
             tokio::spawn(async move {
                 ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if config.store.pod_label && state.leadership.has_lease() {
+        let target = pod_label::Target::from_env(|v| std::env::var(v).ok())?;
+        let labeller = pod_label::Labeller::new(target)?;
+        let labels = pod_label::run(state.clone(), labeller, stopped());
+        tasks.push((
+            "pod label",
+            tokio::spawn(async move {
+                labels.await;
                 Ok(())
             }),
         ));

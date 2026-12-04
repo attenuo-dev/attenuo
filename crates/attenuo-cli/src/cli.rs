@@ -258,7 +258,8 @@ pub(crate) enum StoreCmd {
     /// left as it was, and the time it took is an estimate of the downtime. Exits 0 when the copy
     /// is committed (or the dry run passed), 2 when a check refused and nothing was written, 3 when
     /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
-    /// again), 1 on an error.
+    /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
+    /// marker before anything else), 1 on an error.
     Import {
         #[command(flatten)]
         pg: PostgresArgs,

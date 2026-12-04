@@ -399,6 +399,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::TimeFormat(_)
             | E::TimeParse(_)
             | E::Storage(_)
+            | E::Unstorable(_)
             | E::Poisoned
             | E::Corrupt { .. }
             | E::Export(_)
@@ -921,6 +922,7 @@ mod tests {
             E::NotLeader { epoch: None },
             E::RollbackDetected("the audit head moved back".into()),
             E::ReplicationRefused("synchronous_commit is off".into()),
+            E::Unstorable("U+0000".into()),
         ]
     }
 
@@ -977,6 +979,8 @@ mod tests {
                 E::RollbackDetected(_) => (30, false),
                 // Neither: a 503 `not_leader` (below).
                 E::ReplicationRefused(_) => (31, false),
+                // A 500: nothing was written, and the request cannot be recorded as it is.
+                E::Unstorable(_) => (32, true),
             }
         }
         let all = one_of_each_audit_error();

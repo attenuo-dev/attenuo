@@ -1393,9 +1393,9 @@ fn every_write_and_enforcement_read_is_fenced() {
     assert!(!fresh.is_active(&LeaseId::new("l1"), now()).unwrap());
 }
 
-/// The fence's function is checked at open: there, `SECURITY DEFINER`, its `search_path`
-/// fixed, and not executable by `PUBLIC` (as the migration leaves it). A changed or missing
-/// one is refused.
+/// The fence's function and the node report's are checked at open: there, `SECURITY
+/// DEFINER`, their settings only the fixed `search_path`, and not executable by `PUBLIC` (as
+/// the migration leaves them). A changed or missing one is refused.
 #[test]
 fn the_fence_function_is_checked_at_open() {
     let Some(db) = Bare::new("the_fence_function_is_checked_at_open") else {
@@ -1411,29 +1411,43 @@ fn the_fence_function_is_checked_at_open() {
     let schema = db.config.schema.clone();
     let opens = || PostgresLeaseStore::open(&db.config, &Fence::new()).map(|_| ());
     opens().unwrap();
-    for (change, undo) in [
+    // The node report's function too: it writes the rows the runtime role may not.
+    for (name, f) in [
+        ("cluster_fence", "cluster_fence(bigint)"),
         (
-            "GRANT EXECUTE ON FUNCTION cluster_fence(bigint) TO PUBLIC".to_string(),
-            "REVOKE EXECUTE ON FUNCTION cluster_fence(bigint) FROM PUBLIC".to_string(),
-        ),
-        (
-            "ALTER FUNCTION cluster_fence(bigint) SECURITY INVOKER".into(),
-            "ALTER FUNCTION cluster_fence(bigint) SECURITY DEFINER".into(),
-        ),
-        (
-            "ALTER FUNCTION cluster_fence(bigint) SET search_path = public".into(),
-            format!("ALTER FUNCTION cluster_fence(bigint) SET search_path = pg_catalog, {schema}, pg_temp"),
-        ),
-        (
-            "ALTER FUNCTION cluster_fence(bigint) RESET search_path".into(),
-            format!("ALTER FUNCTION cluster_fence(bigint) SET search_path = pg_catalog, {schema}, pg_temp"),
+            "cluster_node_report",
+            "cluster_node_report(text, bytea, text, bigint, text)",
         ),
     ] {
-        db.sql(&change).unwrap();
-        let err = opens().unwrap_err();
-        assert!(err.to_string().contains("cluster_fence"), "{change}: {err}");
-        db.sql(&undo).unwrap();
-        opens().unwrap();
+        let fixed = format!("ALTER FUNCTION {f} SET search_path = pg_catalog, {schema}, pg_temp");
+        for (change, undo) in [
+            (
+                format!("GRANT EXECUTE ON FUNCTION {f} TO PUBLIC"),
+                format!("REVOKE EXECUTE ON FUNCTION {f} FROM PUBLIC"),
+            ),
+            (
+                format!("ALTER FUNCTION {f} SECURITY INVOKER"),
+                format!("ALTER FUNCTION {f} SECURITY DEFINER"),
+            ),
+            (
+                format!("ALTER FUNCTION {f} SET search_path = public"),
+                fixed.clone(),
+            ),
+            (
+                format!("ALTER FUNCTION {f} RESET search_path"),
+                fixed.clone(),
+            ),
+            (
+                format!("ALTER FUNCTION {f} SET work_mem = '1MB'"),
+                format!("ALTER FUNCTION {f} RESET work_mem"),
+            ),
+        ] {
+            db.sql(&change).unwrap();
+            let err = opens().unwrap_err();
+            assert!(err.to_string().contains(name), "{change}: {err}");
+            db.sql(&undo).unwrap();
+            opens().unwrap();
+        }
     }
     db.sql("DROP FUNCTION cluster_fence(bigint)").unwrap();
     let err = opens().unwrap_err();

@@ -10,6 +10,8 @@
 //! unless `ATTENUO_REQUIRE_POSTGRES=1`. Each test migrates a schema of its own and drops it.
 #![cfg(feature = "postgres")]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,10 @@ fn operator_credential(name: &str) -> String {
 struct Db {
     config: PostgresConfig,
     admin: PostgresLeaseStore,
+    /// A reader of the cluster tables outside any node, opened while the schema is as the
+    /// migration made it: a test that plants a fault trigger on a store table later would
+    /// have a new handle refused at open (`audit_ready`).
+    reader: Arc<attenuo_audit::ClusterStore>,
     dir: tempfile::TempDir,
     upstream: Spawned,
     fake: FakeMcpServer,
@@ -88,11 +94,15 @@ impl Db {
         // The tests' throwaway cluster has no standby; the rollback tests set a reference.
         config.replication = Some(attenuo_audit::ReplicationMode::Storage);
         config.rollback_reference = attenuo_audit::RollbackReference::NoneAttested;
-        let admin = tokio::task::spawn_blocking({
+        let (admin, reader) = tokio::task::spawn_blocking({
             let config = config.clone();
             move || {
                 PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
-                PostgresLeaseStore::open(&config, &Fence::new()).expect("open it")
+                (
+                    PostgresLeaseStore::open(&config, &Fence::new()).expect("open it"),
+                    attenuo_audit::ClusterStore::open(&config, &Fence::new(), "test-reader")
+                        .expect("open the cluster tables"),
+                )
             }
         })
         .await
@@ -112,6 +122,7 @@ impl Db {
         let db = Self {
             config,
             admin,
+            reader: Arc::new(reader),
             dir,
             upstream,
             fake,
@@ -476,16 +487,32 @@ async fn cluster(node: &Node) -> Value {
     v
 }
 
-/// Accept the files on `node`'s disk now for its next takeover, by their combined digest as
-/// `GET /admin/cluster` shows it (an operator's deliberate change while no leader ran).
+/// Accept the files on `node`'s disk now over the newest record of the digests in force, by
+/// the value `GET /admin/cluster` shows for it (`in_force.accept_value`: the files' combined
+/// digest, then the record), as an operator does for a deliberate change made while no leader
+/// ran. The value accepted.
 async fn accept_files(node: &Node) -> String {
     let v = cluster(node).await;
-    let combined = v["files"]["combined"]
+    let value = v["in_force"]["accept_value"]
         .as_str()
         .unwrap_or_else(|| panic!("{v}"))
         .to_owned();
-    node.state().leadership.accept_cluster_digests(&combined);
-    combined
+    let combined = v["files"]["combined"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        value,
+        format!(
+            "{combined}@{}.{}",
+            v["in_force"]["epoch"], v["in_force"]["seq"]
+        ),
+        "{v}"
+    );
+    node.state()
+        .leadership
+        .accept_cluster_digests(&value)
+        .unwrap();
+    value
 }
 
 /// Poll `ready` until it holds, at most 30 s; false when it never did.
@@ -1648,7 +1675,9 @@ async fn a_config_file_of_another_server_fails_the_takeover() {
         .filter(|e| e.contains("config_file_mismatch"))
         .collect();
     assert_eq!(refusals.len(), 1, "{v}");
-    assert!(refusals[0].contains("admin.keys.reload"), "{}", refusals[0]);
+    // One refusal record of the takeover, which lists the reloads (the keys reload's refusal
+    // among them) in its arguments.
+    assert!(refusals[0].contains("cluster.promote"), "{}", refusals[0]);
     assert!(refusals[0].contains("cluster.takeover"), "{}", refusals[0]);
 }
 
@@ -1709,25 +1738,123 @@ async fn a_refused_takeover_puts_every_set_back() {
     eventually_serving(&b)
         .await
         .expect("b serves once the files are fixed");
-    // The refusal was the agents reload's, after the keys, policies and operators were
-    // reloaded (their records are in the log, before it).
+    // The refusal was the agents reload's: one `cluster.promote` deny record with its
+    // reason, which lists the keys, policies and operators reloads before it in its
+    // arguments; no reload is a record of its own.
     let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
-    let tools: Vec<String> = v["entries"]
+    let takeover: Vec<&Value> = v["entries"]
         .as_array()
         .unwrap_or_else(|| panic!("{v}"))
         .iter()
-        .map(Value::to_string)
-        .filter(|e| e.contains("cluster.takeover"))
+        .filter(|e| e.to_string().contains("cluster.takeover"))
         .collect();
-    let at = |what: &str| tools.iter().position(|e| e.contains(what));
-    let refused = at("agents_invalid").unwrap_or_else(|| panic!("{tools:#?}"));
-    for done in [
-        "admin.keys.reload",
-        "admin.policies.reload",
-        "admin.operators.reload",
-    ] {
-        assert!(at(done).is_some_and(|i| i < refused), "{done}: {tools:#?}");
-    }
+    let refusal = takeover
+        .iter()
+        .find(|e| e["record"]["reason"] == "agents_invalid")
+        .unwrap_or_else(|| panic!("{takeover:#?}"));
+    assert_eq!(refusal["record"]["tool"], PROMOTE, "{refusal}");
+    assert_eq!(refusal["record"]["decision"], "deny", "{refusal}");
+    assert!(
+        takeover.iter().all(|e| !e["record"]["tool"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with(".reload")),
+        "{takeover:#?}"
+    );
+}
+
+/// No record of a takeover's own reloads: the promotion (or refusal) record lists them.
+fn assert_no_reload_record(records: &[(String, String, String)]) {
+    assert!(
+        records.iter().all(|r| !r.0.ends_with(".reload")),
+        "a takeover's reload is a record of its own: {records:#?}"
+    );
+}
+
+/// A refused takeover puts the TLS certificate back too (finding A2): the TLS reload is the
+/// takeover's last step, but the digest check after it refuses a standby whose files differ,
+/// and the certificate that reload put in force must not stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_takeover_puts_the_tls_certificate_back() {
+    let Some(db) = Db::new("a_refused_takeover_puts_the_tls_certificate_back").await else {
+        return;
+    };
+    let ca = common::tls::Ca::new("cluster tls test CA");
+    let (cert, key) = ca.write_server_files(db.dir.path(), &["127.0.0.1"]);
+    let extra = format!(
+        "[server]\npublic_url = \"https://127.0.0.1\"\n\n[server.tls]\ncert_pem_path = {:?}\n\
+         key_pem_path = {:?}\n",
+        cert.display().to_string(),
+        key.display().to_string()
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    let (a, b) = two_paused(&db).await;
+    // The main listener answers only over TLS: `GET /admin/cluster` on the admin listener.
+    let admin = spawn_router(attenuo_server::admin_router(b.state.clone().unwrap()))
+        .await
+        .unwrap();
+    let cluster = |_: &Node| {
+        let url = admin.url("/admin/cluster");
+        let client = b.client.clone();
+        async move {
+            let resp = client.get(url).bearer_auth(ADMIN).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let before = cluster(&b).await["in_memory"]["tls_certificate"].clone();
+    assert!(before.is_string(), "{before}");
+    // A new certificate on disk, and a policy that differs from the one in force: the
+    // takeover reloads the certificate, then its digest check refuses it.
+    ca.write_server_files(db.dir.path(), &["127.0.0.1"]);
+    db.write_policy("forbid(principal, action, resource);");
+    let on_disk = cluster(&b).await["files"]["tls_certificate"].clone();
+    assert_ne!(on_disk, before);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with files that differ");
+    assert_eq!(
+        b.counters().takeover_digest_mismatches[1].load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["in_memory"]["tls_certificate"], before,
+        "the refused takeover's certificate stayed in force: {v}"
+    );
+}
+
+/// A leader whose self-fence came before its renewal (a paused process, a slow database),
+/// though no other node took the lease, renews at the same epoch: the stores withdraw the
+/// admission of the term before the lapse, and the node takes the epoch up as a new term with
+/// a takeover of its own, so nothing admitted in the old term acts in the new one (finding
+/// A4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_after_the_self_fence_starts_a_new_term() {
+    let Some(db) = Db::new("a_renewal_after_the_self_fence_starts_a_new_term").await else {
+        return;
+    };
+    // The fence runs out half a second after a renewal; the lease in the database lasts ten.
+    let a = db
+        .node_with("a", Duration::from_secs(10), Duration::from_millis(9_500))
+        .await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.state().leadership.pause_ticks(true);
+    let term = a.state().leadership.state().term;
+    assert_eq!(a.fence().admitted(), Some((1, term)));
+    assert!(eventually(|| a.fence().epoch().is_none()).await);
+    assert_eq!(a.serving(), None);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.fence().admitted(), None, "the old term is still admitted");
+    assert_eq!(a.state().leadership.state().term, term + 1);
+    assert_eq!(a.ready().await, Some(1), "the new term was never served");
+    assert_eq!(a.fence().admitted(), Some((1, term + 1)));
+    assert_eq!(takeover_count(&a, true), 2);
 }
 
 /// The checkpoint interval of the shared config file, set to `every`.
@@ -2451,8 +2578,10 @@ async fn a_node_held_off_gives_the_lease_up_with_no_caller() {
     let term = b.state().leadership.state().term;
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
     let caller = tokio::spawn(async move { l.ensure_ready().await });
-    // The keys step is done (the stores' own threads may act), the policies step waits.
-    assert!(eventually(|| b.fence().background_allowed()).await);
+    // The keys step is done, the policies step waits. The stores' own threads may not act
+    // yet: the digest check has not run (finding A3).
+    assert!(eventually(|| b.state().leadership.takeover_records_held() == 1).await);
+    assert!(!b.fence().background_allowed());
     // Stepped down and back during the reload: a new term, at a new epoch.
     let state = b.state.clone().unwrap();
     tokio::task::spawn_blocking(move || {
@@ -2678,9 +2807,12 @@ async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
     drop(held);
 }
 
-/// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named
-/// signed a checkpoint during the reload (at `checkpoint_every` 1 the next record waits for
-/// it), and is not trusted after the put back (round four of the PR 7b-1 review, L5).
+/// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named is
+/// not trusted after the put back (round four of the PR 7b-1 review, L5). And it signed
+/// nothing meanwhile: the stores' checkpoint signer may act at the new epoch only once the
+/// takeover's digest check passed, so a standby whose keys file names a key the cluster does
+/// not use never signs with it (finding A3; at `checkpoint_every` 1 every record is owed a
+/// checkpoint at once, the refusal record too).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_takeover_trusts_no_key_its_file_added() {
     let Some(db) = Db::new("a_refused_takeover_trusts_no_key_its_file_added").await else {
@@ -2721,7 +2853,7 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
             ))
         })
         .unwrap();
-    assert!(signed > 0, "the refused reload's key signed nothing");
+    assert_eq!(signed, 0, "the refused takeover's key signed a checkpoint");
     assert_eq!(
         b.state().audit.checkpoint_trust(),
         before,
@@ -2768,7 +2900,8 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let stalled_b = b.stall();
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
     let first = tokio::spawn(async move { l.ensure_ready().await });
-    assert!(eventually(|| b.fence().background_allowed()).await);
+    assert!(eventually(|| b.state().leadership.takeover_records_held() == 1).await);
+    assert!(!b.fence().background_allowed());
     // The database is slow: appends wait for the head.
     let (unlock, wait) = std::sync::mpsc::channel::<()>();
     let (locked, has) = std::sync::mpsc::channel::<()>();
@@ -2820,34 +2953,18 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(b.state().leadership.state().term, term + 1);
     assert_eq!(b.ready().await, Some(2));
-    // Every reload record after the failed takeover's is the new term's, the keys first: no
-    // record of the step cut off.
+    // Two promotion records, a's takeover's and b's good one, and no reload record: b's
+    // attempt cut off at its time limit (whose changes were put back) wrote nothing, and a
+    // takeover's reloads are listed in its promotion record, not written on their own.
     let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
     let tools: Vec<String> = v["entries"]
         .as_array()
         .unwrap_or_else(|| panic!("{v}"))
         .iter()
         .map(|e| e["record"]["tool"].as_str().unwrap_or_default().to_owned())
-        .filter(|t| t.ends_with(".reload") || t.contains("takeover"))
+        .filter(|t| t.ends_with(".reload") || t == PROMOTE)
         .collect();
-    let keys_at: Vec<usize> = tools
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| *t == "admin.keys.reload")
-        .map(|(i, _)| i)
-        .collect();
-    // a's takeover and b's good one. b's failed attempt wrote none: a takeover holds its
-    // reloads' records back until its promotion record, and an attempt cut off at its time
-    // limit (whose changes were put back) never writes them.
-    assert_eq!(keys_at.len(), 2, "{tools:#?}");
-    assert_eq!(
-        tools[keys_at[0]..keys_at[1]]
-            .iter()
-            .filter(|t| t.ends_with(".reload"))
-            .count(),
-        4,
-        "a record of the attempt cut off: {tools:#?}"
-    );
+    assert_eq!(tools, [PROMOTE, PROMOTE], "a record of the attempt cut off");
 }
 
 /// No run of this test binary hangs forever: the first test that starts a node (or a
@@ -2903,18 +3020,8 @@ async fn head_of(node: &Node) -> u64 {
     v["entries"][0]["seq"].as_u64().unwrap_or(0)
 }
 
-/// The cluster tables of `db`, read outside any node.
-async fn cluster_tables(db: &Db) -> attenuo_audit::ClusterStore {
-    let config = db.config.clone();
-    tokio::task::spawn_blocking(move || {
-        attenuo_audit::ClusterStore::open(&config, &Fence::new(), "test-reader").unwrap()
-    })
-    .await
-    .unwrap()
-}
-
 async fn newest_in_force(db: &Db) -> Option<attenuo_audit::InForceRecord> {
-    let store = cluster_tables(db).await;
+    let store = Arc::clone(&db.reader);
     tokio::task::spawn_blocking(move || store.newest_in_force().unwrap())
         .await
         .unwrap()
@@ -2955,7 +3062,7 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         (PROMOTE.into(), "admin_action".into(), "allow".into()),
         "{records:#?}"
     );
-    assert_eq!(records[1].0, "admin.keys.reload", "{records:#?}");
+    assert_no_reload_record(&records);
     let row = newest_in_force(&db).await.expect("the digests in force");
     assert_eq!((row.epoch, row.seq), (1, 1));
     assert_eq!(Some(row.node_id.as_str()), a.state().leadership.node_id());
@@ -3011,7 +3118,7 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         (PROMOTE.into(), NO_DRIFT.into(), "allow".into()),
         "{records:#?}"
     );
-    assert_eq!(records[1].0, "admin.keys.reload", "{records:#?}");
+    assert_no_reload_record(&records);
     let row = newest_in_force(&db).await.unwrap();
     assert_eq!((row.epoch, row.seq), (2, 1));
     assert_eq!(Some(row.node_id.as_str()), b.state().leadership.node_id());
@@ -3090,8 +3197,8 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
         .unwrap_or_else(|| panic!("{records:#?}"));
     assert!(deny < allow, "{records:#?}");
     assert_eq!(records[allow].1, NO_DRIFT, "{records:#?}");
-    // Nothing of the new term comes before its promotion record.
-    assert_eq!(records[allow + 1].0, "admin.keys.reload", "{records:#?}");
+    // The takeover's reloads are in its promotion record, not records of their own.
+    assert_no_reload_record(&records[allow..]);
     assert_eq!(gauge(&b, 1), 0);
 }
 
@@ -3114,15 +3221,27 @@ async fn an_operator_accepts_files_changed_while_no_leader_ran() {
     let _stalled = a.stall();
     db.run_out();
     db.write_policy("forbid(principal, action, resource);");
-    b.state().leadership.accept_cluster_digests(&"0".repeat(64));
+    let in_force = newest_in_force(&db).await.unwrap();
+    b.state()
+        .leadership
+        .accept_cluster_digests(&format!(
+            "{}@{}.{}",
+            "0".repeat(64),
+            in_force.epoch,
+            in_force.seq
+        ))
+        .unwrap();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(
         b.ready().await,
         None,
         "served with a digest of other files accepted"
     );
-    let combined = accept_files(&b).await;
-    assert_eq!(cluster(&b).await["accepted_digests"], json!(combined));
+    // The refusal leaves the exact value to pass in `GET /admin/cluster`.
+    let shown = cluster(&b).await["in_force"]["accept_value"].clone();
+    let value = accept_files(&b).await;
+    assert_eq!(shown, json!(value));
+    assert_eq!(cluster(&b).await["accepted_digests"], json!(value));
     let epoch = eventually_serving(&b).await.expect("served once accepted");
     let records = records_after(&b, head).await;
     let allow = records
@@ -3134,8 +3253,36 @@ async fn an_operator_accepts_files_changed_while_no_leader_ran() {
     assert_eq!(row.epoch, epoch);
     let v = cluster(&b).await;
     assert_eq!(v["accepted_digests"], Value::Null, "{v}");
+    let combined = value.split('@').next().unwrap();
     assert_eq!(v["files"]["combined"], json!(combined), "{v}");
     assert_eq!(v["drift"], json!([]), "{v}");
+
+    // The acceptance is spent for good: the takeover wrote a newer record. The leader then
+    // reloads other files (another record), and the accepted files come back on disk while
+    // no leader runs: the same value given again (a restart with the same flag) lets no
+    // takeover through, though the files' combined digest is the one it names.
+    db.write_policy("permit(principal, action, resource);");
+    let (status, v) = b
+        .send("POST", "/admin/policies/reload", ADMIN, &[], &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    db.write_policy("forbid(principal, action, resource);");
+    let _stalled_b = b.stall();
+    db.run_out();
+    let c = db.node("c").await;
+    c.state().leadership.accept_cluster_digests(&value).unwrap();
+    let v = cluster(&c).await;
+    assert_eq!(v["files"]["combined"], json!(combined), "{v}");
+    assert_eq!(c.tick().await, Role::Leader { epoch: epoch + 1 });
+    assert_eq!(c.ready().await, None, "a spent acceptance was used again");
+    let v = cluster(&c).await;
+    let row = newest_in_force(&db).await.unwrap();
+    assert_eq!(
+        v["in_force"]["accept_value"],
+        json!(format!("{combined}@{}.{}", row.epoch, row.seq)),
+        "{v}"
+    );
+    assert_ne!(v["in_force"]["accept_value"], json!(value), "{v}");
 }
 
 /// A record of the digests in force that does not verify under a key the node's file lists
@@ -3176,7 +3323,8 @@ async fn a_planted_record_of_the_digests_in_force_refuses_the_takeover() {
 }
 
 /// A takeover that cannot write its promotion record does not serve: it steps down and waits,
-/// as for a refused reload, and writes nothing of the new term. Once the record can be written
+/// as for a refused reload, and writes nothing of the new term: no record of the digests in
+/// force, no reload record, no other record. Once the record can be written
 /// it takes over, with the promotion record first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_that_cannot_write_its_promotion_record_does_not_serve() {
@@ -3210,6 +3358,18 @@ async fn a_takeover_that_cannot_write_its_promotion_record_does_not_serve() {
         Some(1),
         "the failed takeover recorded digests in force"
     );
+    // Nor any reload record, nor anything else of it (the node does not serve, so the log
+    // is read in the database).
+    let mut after = 0;
+    db.admin
+        .with_raw_tx(|tx| {
+            after = tx.value_i64(&format!(
+                "SELECT count(*) FROM audit WHERE seq > {head} AND epoch = 2"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(after, 0, "the failed promotion left records of its term");
     db.admin
         .execute_batch(
             "DROP TRIGGER test_refuse_promote ON audit; DROP FUNCTION test_refuse_promote();",
@@ -3298,9 +3458,9 @@ fn signer_of(db: &Db, file: &str) -> attenuo_token::DetachedSigner {
 /// (signed with k2). Then k1's holder plants a checkpoint above it. A node started after the
 /// drop (as after a restart: its file never listed k1) takes over: it trusts k1 for the
 /// checkpoints up to the stored ceiling and lists none above it. With `plant`, a row for k1
-/// under the leader's new key was planted before the drop: the leader's write finds it and
-/// counts a conflict, the row does not verify, and the new leader does not trust k1 at all
-/// (fails closed).
+/// under the leader's new key was planted before the drop: it does not verify, so the keys
+/// reload is refused (`key_ceiling_unrecorded`) until the operator deletes the row; then it
+/// goes as without one.
 async fn dropped_key_after_failover(test: &str, plant: bool) {
     let Some(db) = Db::new(test).await else {
         return;
@@ -3331,12 +3491,22 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         ..Files::default()
     });
     checkpoint_every(&db, 2);
-    let (status, v) = reload(
-        &a,
-        "/admin/keys/reload",
-        &json!({"allow_drop_current": true, "allow_drop_audit_key": true}),
-    )
-    .await;
+    let drop_k1 = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    if plant {
+        // A planted row for the same key and signing key does not verify: the reload is
+        // refused, and goes through once the operator deleted the row.
+        let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert!(v.to_string().contains("key_ceiling_unrecorded"), "{v}");
+        db.admin
+            .execute_batch(&format!(
+                "BEGIN; SET LOCAL session_replication_role = replica; \
+                 DELETE FROM audit_key_ceilings WHERE kid = '{k1}' AND signer_kid = '{k2}'; \
+                 COMMIT"
+            ))
+            .unwrap();
+    }
+    let (status, v) = reload(&a, "/admin/keys/reload", &drop_k1).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let ceiling = a
         .state()
@@ -3344,11 +3514,14 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         .checkpoint_trust()
         .ceiling(&k1)
         .expect("the leader keeps k1 under a ceiling");
+    // Read again now that k1 signs nothing more: the signer runs behind the appends, so k1
+    // may have signed a checkpoint after the first read and before the reload.
+    let by_k1 = signed_by(&a, &k1).await;
     let conflicts = a
         .counters()
         .key_ceiling_conflicts
         .load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(conflicts, u64::from(plant));
+    assert_eq!(conflicts, 0);
     let v = cluster(&a).await;
     let rows: Vec<&Value> = v["key_ceilings"]
         .as_array()
@@ -3357,10 +3530,8 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
         .filter(|r| r["kid"] == json!(k1))
         .collect();
     assert_eq!(rows.len(), 1, "{v}");
-    assert_eq!(rows[0]["verified"], json!(!plant), "{v}");
-    if !plant {
-        assert_eq!(rows[0]["ceiling"], json!(ceiling), "{v}");
-    }
+    assert_eq!(rows[0]["verified"], json!(true), "{v}");
+    assert_eq!(rows[0]["ceiling"], json!(ceiling), "{v}");
     a.mint_root().await;
     let planted = plant_checkpoint_above_head(&db, &signer_of(&db, "k1.pem"));
     assert!(planted > ceiling);
@@ -3373,15 +3544,10 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
     assert_eq!(eventually_serving(&c).await, Some(2));
     let trust = c.state().audit.checkpoint_trust();
     let listed = signed_by(&c, &k1).await;
-    if plant {
-        assert!(!trust.kids().any(|k| k == k1), "trusted on a planted row");
-        assert!(listed.is_empty(), "{listed:?}");
-    } else {
-        assert_eq!(trust.ceiling(&k1), Some(ceiling));
-        let expected: Vec<u64> = by_k1.iter().copied().filter(|s| *s <= ceiling).collect();
-        assert_eq!(listed, expected, "history up to the ceiling, nothing after");
-        assert!(!listed.contains(&planted));
-    }
+    assert_eq!(trust.ceiling(&k1), Some(ceiling));
+    let expected: Vec<u64> = by_k1.iter().copied().filter(|s| *s <= ceiling).collect();
+    assert_eq!(listed, expected, "history up to the ceiling, nothing after");
+    assert!(!listed.contains(&planted));
     assert!(trust.kids().any(|k| k == k2));
 }
 
@@ -3395,9 +3561,9 @@ async fn a_new_node_trusts_a_dropped_key_up_to_its_stored_ceiling_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_planted_key_ceiling_makes_a_new_node_trust_the_key_not_at_all() {
+async fn a_planted_key_ceiling_refuses_the_keys_reload_until_it_is_deleted() {
     dropped_key_after_failover(
-        "a_planted_key_ceiling_makes_a_new_node_trust_the_key_not_at_all",
+        "a_planted_key_ceiling_refuses_the_keys_reload_until_it_is_deleted",
         true,
     )
     .await;
@@ -4821,8 +4987,27 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     );
     assert!(b.state().leadership.rollback_detected().is_none());
     assert_eq!(b.serving(), None);
-    // Then a checkpoint the node's key signed: the database is behind it.
+    // Then a checkpoint the node's key signed: the database is behind it. The standby's
+    // files also differ from the digests in force now: the rollback check runs before the
+    // digest check, so no refusal record (nor any other) is chained onto the database that
+    // lost commits.
     hook.plant(&shipped_ahead(&db, head + 10));
+    db.write_policy("forbid(principal, action, resource);");
+    let written = || {
+        let mut n = (0, 0, 0);
+        db.admin
+            .with_raw_tx(|tx| {
+                n = (
+                    tx.value_i64("SELECT coalesce(max(seq), 0) FROM audit")?,
+                    tx.value_i64("SELECT count(*) FROM cluster_in_force")?,
+                    tx.value_i64("SELECT count(*) FROM audit_key_ceilings")?,
+                );
+                Ok(())
+            })
+            .unwrap();
+        n
+    };
+    let before_rollback = written();
     let deadline = Instant::now() + Duration::from_secs(30);
     while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
         // A request would run the owed takeover; so does this.
@@ -4837,6 +5022,11 @@ async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
     let why = b.state().leadership.rollback_detected().unwrap();
     assert!(why.contains("below the checkpoint"), "{why}");
     assert_eq!(b.ready().await, None, "b serves");
+    assert_eq!(
+        written(),
+        before_rollback,
+        "the refused takeover wrote to the database"
+    );
     let (status, v) = b.get("/admin/audit").await;
     assert_eq!(
         (status, code_of(&v)),
@@ -5693,18 +5883,15 @@ async fn a_checkpoint_delivered_but_not_recorded_is_shipped_again_by_the_next_le
     assert_eq!(by_b, 1, "b did not record the delivery");
 }
 
-/// A known limit (plan PR 7b-2c, still owed; ADR-0037 note "PR 7b-2c as built"): the
-/// takeover's held records are not in the promotion's transaction. When they cannot be
-/// written, the promotion record of that attempt stays in the log with none of the reload
-/// records after it, and the node does not serve. The log then shows a promotion for a term
-/// that never served; the next attempt writes a promotion record of its own, then the reload
-/// records, and the chain verifies. What the limit does not allow is checked too: no record of
-/// the failed attempt other than its promotion, and nothing served in it.
+/// A takeover writes one record (finding L2): its reloads are listed in its promotion record,
+/// not written as records of their own. A database that refuses every reload record (a
+/// trigger) does not stop the takeover, and the term's log starts with its promotion and
+/// holds no reload record of it. (Before, each held reload record was written after the
+/// promotion in its own transaction, and a failure left the promotion record with only some
+/// reload records after it, in a term that never served.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_record() {
-    let Some(db) =
-        Db::new("known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_record").await
-    else {
+async fn a_takeover_writes_its_reloads_in_its_promotion_record() {
+    let Some(db) = Db::new("a_takeover_writes_its_reloads_in_its_promotion_record").await else {
         return;
     };
     let (a, b) = two_paused(&db).await;
@@ -5712,7 +5899,7 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     db.admin
         .execute_batch(
             "CREATE FUNCTION test_refuse_held() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN RAISE EXCEPTION 'test: no held record'; END $$; \
+             BEGIN RAISE EXCEPTION 'test: no reload record'; END $$; \
              CREATE TRIGGER test_refuse_held BEFORE INSERT ON audit FOR EACH ROW \
              WHEN (NEW.tool LIKE 'admin.%.reload') EXECUTE FUNCTION test_refuse_held();",
         )
@@ -5720,40 +5907,224 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     drop(a);
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    assert_eq!(b.ready().await, None, "served without its held records");
-    assert_eq!(takeover_count(&b, false), 1);
-    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
+    assert_eq!(
+        eventually_serving(&b).await,
+        Some(2),
+        "a takeover wrote a reload record of its own"
+    );
+    assert_eq!(takeover_count(&b, false), 0);
     db.admin
         .execute_batch("DROP TRIGGER test_refuse_held ON audit; DROP FUNCTION test_refuse_held();")
         .unwrap();
-    b.state().leadership.pause_ticks(false);
-    eventually_serving(&b)
-        .await
-        .expect("b serves after the wait");
     let records = records_after(&b, head).await;
-    let promotions: Vec<usize> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.0 == PROMOTE && r.2 == "allow")
-        .map(|(i, _)| i)
-        .collect();
-    // The limit: two promotion records, the first with nothing after it but the second.
-    assert_eq!(promotions.len(), 2, "{records:#?}");
-    assert_eq!(promotions[0], 0, "{records:#?}");
-    assert!(
-        records[1..promotions[1]]
-            .iter()
-            .all(|r| !r.0.starts_with("admin.")),
-        "the failed attempt wrote a reload record: {records:#?}"
-    );
-    // The attempt that served wrote its reload records after its own promotion.
-    assert!(
-        records[promotions[1]..]
-            .iter()
-            .any(|r| r.0 == "admin.keys.reload"),
-        "{records:#?}"
-    );
+    assert_eq!(records[0].0, PROMOTE, "{records:#?}");
+    assert_eq!(records[0].2, "allow", "{records:#?}");
+    assert_no_reload_record(&records);
     let (status, v) = b.get("/admin/audit/verify").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], json!(true), "{v}");
+}
+
+/// The audit record ids after `head`.
+async fn record_ids_after(node: &Node, head: u64) -> Vec<String> {
+    let (status, v) = node
+        .get(&format!(
+            "/admin/audit?from={}&limit=500&order=asc",
+            head + 1
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .filter_map(|e| e["record"]["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An admin revocation whose unit cannot commit is made again with its record pending (plan
+/// PR 7b-2c), and waits for that record to be chained up to the append timeout (ADR-0037
+/// section 5, plan PR 11). Chained in time, the answer names it with `audit_pending` false.
+/// Still pending then (the chain refuses it), the revocation stands, the answer names the
+/// record it will have with `"audit_pending": true`, and the record is chained once the log
+/// takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained() {
+    let Some(db) =
+        Db::new("an_admin_revocation_answers_audit_pending_until_its_record_is_chained").await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let revoke = || async {
+        a.send(
+            "POST",
+            "/admin/leases/revoke",
+            ADMIN,
+            &[],
+            &json!({"user": "alice", "reason": "test"}),
+        )
+        .await
+    };
+
+    // The unit's record is refused once; the pending record's drain passes.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    db.admin
+        .execute_batch(
+            "CREATE SEQUENCE test_once; \
+             CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF nextval('test_once') = 1 THEN RAISE EXCEPTION 'test: refused once'; \
+             END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
+        )
+        .unwrap();
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(false), "{v}");
+    let id = v["audit_id"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
+    unrefuse(&db, "audit");
+
+    // Refused for 1.5 seconds, well inside the append timeout (10 s): the first drain fails,
+    // a later one within the wait chains it, and the answer is not pending.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    db.admin
+        .execute_batch(
+            "DO $do$ BEGIN EXECUTE format( \
+               'CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS %L', \
+               'BEGIN IF clock_timestamp() < ' \
+               || quote_literal((clock_timestamp() + interval '1500 milliseconds')::text) \
+               || '::timestamptz THEN RAISE EXCEPTION ''test: refused for a while''; END IF; \
+                RETURN NEW; END'); END $do$; \
+             CREATE TRIGGER test_refuse BEFORE INSERT ON audit FOR EACH ROW \
+             WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
+        )
+        .unwrap();
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(false), "{v}");
+    let id = v["audit_id"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
+    unrefuse(&db, "audit");
+
+    // Refused for as long as the trigger is there: pending past the wait.
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    refuse(&db, "audit", "NEW.tool = 'admin.lease.revoke'");
+    let (status, v) = revoke().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], json!(1), "{v}");
+    assert_eq!(v["audit_pending"], json!(true), "{v}");
+    let id = v["audit_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_owned();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM audit_pending"),
+        1,
+        "the record is durable"
+    );
+    unrefuse(&db, "audit");
+    let chained = eventually_async(|| {
+        let id = id.clone();
+        let a = &a;
+        async move { record_ids_after(a, head).await.contains(&id) }
+    })
+    .await;
+    assert!(chained, "the pending record was never chained");
+}
+
+/// Poll the async `check` until it holds, at most 30 s.
+async fn eventually_async<F, Fut>(mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A request whose audit record would hold the character U+0000, which the Postgres store
+/// cannot record, is denied before its record is built (plan PR 11, the PR 6 note on U+0000):
+/// a root token for such a subject is refused with `invalid_subject` and writes nothing; a
+/// `tools/call` of such a name is denied `invalid_name`, and its deny record names the tool
+/// without the character, so the refusal is in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_record_would_hold_nul_is_denied_before_its_record() {
+    let Some(db) =
+        Db::new("a_request_whose_record_would_hold_nul_is_denied_before_its_record").await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let head = head_of(&a).await;
+    let (status, v) = a
+        .send(
+            "POST",
+            "/admin/root-token",
+            ADMIN,
+            &[],
+            &json!({"subject": "al\u{0}ice", "issuer": "https://idp.example",
+                    "agent": "planner", "capabilities": ["github:*"]}),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (StatusCode::BAD_REQUEST, Some("invalid_subject")),
+        "{v}"
+    );
+    assert_eq!(head_of(&a).await, head, "a refused mint wrote a record");
+
+    let token = a.mint_root().await;
+    let sid = a.initialize(&token).await;
+    let head = head_of(&a).await;
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                      "params": {"name": "read\u{0}file", "arguments": {}}});
+    let (status, v) = a
+        .send(
+            "POST",
+            "/mcp/github",
+            &token,
+            &[("mcp-session-id", &sid)],
+            &call,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], json!("invalid_name"), "{v}");
+    let id = v["error"]["data"]["decision_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_owned();
+    let (status, log) = a
+        .get(&format!(
+            "/admin/audit?from={}&limit=50&order=asc",
+            head + 1
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let record = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["record"])
+        .find(|r| r["id"] == json!(id))
+        .unwrap_or_else(|| panic!("the deny record is not in the log: {log}"));
+    assert_eq!(record["decision"], json!("deny"), "{record}");
+    assert_eq!(record["reason"], json!("invalid_name"), "{record}");
+    assert_eq!(record["tool"], json!("readfile"), "{record}");
 }

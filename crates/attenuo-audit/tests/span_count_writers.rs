@@ -196,6 +196,18 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "the import's copy (a table name in its list of tables)",
     ),
     (
+        "attenuo-audit/src/postgres/migrations.rs",
+        "run_spans",
+        Kind::Other,
+        "the table of the trigger run_spans_no_update, in the list audit_ready checks",
+    ),
+    (
+        "attenuo-audit/src/postgres/privileges.rs",
+        "run_spans",
+        Kind::Other,
+        "the runtime role's grants on run_spans, as the start-up privilege check expects them",
+    ),
+    (
         "attenuo-audit/src/postgres/import.rs",
         "CASE WHEN EXISTS (SELECT 1 FROM run_spans) THEN 'run_spans' END",
         Kind::Other,

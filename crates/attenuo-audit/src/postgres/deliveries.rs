@@ -162,16 +162,33 @@ pub(super) fn rows(
 }
 
 /// The newest delivery row of `sink` and `kind` whose signature `trust` verifies (and, for a
-/// checkpoint, whose seq is at or below its key's ceiling), if any among the rows looked at.
+/// checkpoint, whose seq is at or below its key's ceiling), if any.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] when [`DELIVERY_SCAN_MAX`] rows were looked at and none verifies:
+/// rows that do not verify (which the runtime login can insert) may hide one that does, so
+/// "nothing delivered" cannot be told. The prune guard and the rollback check then fail
+/// closed.
 pub(super) fn newest_verified(
     tx: &mut Tx<'_>,
     trust: &super::trust::Trust,
     sink: &str,
     kind: DeliveryKind,
 ) -> Result<Option<Delivery>, AuditError> {
-    Ok(rows(tx, sink, kind, None)?
-        .into_iter()
-        .find(|d| trust.delivery(d)))
+    let rows = rows(tx, sink, kind, None)?;
+    let full = i64::try_from(rows.len()).is_ok_and(|n| n >= DELIVERY_SCAN_MAX);
+    match rows.into_iter().find(|d| trust.delivery(d)) {
+        Some(d) => Ok(Some(d)),
+        None if full => Err(AuditError::Storage(format!(
+            "the newest {DELIVERY_SCAN_MAX} {} delivery rows of the sink do not verify under a \
+             trusted key: a delivery that does verify may be behind them, so what the sink \
+             received cannot be read (rows that do not verify were inserted outside attenuo; \
+             see the Postgres durability guide)",
+            kind.as_str()
+        ))),
+        None => Ok(None),
+    }
 }
 
 /// `limits` with the sink's progress read from the verified delivery rows of `sink` on `tx`,

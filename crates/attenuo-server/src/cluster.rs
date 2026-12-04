@@ -240,7 +240,22 @@ pub struct ClusterCounters {
     pub rollback_detected: AtomicU64,
     /// Runs of the full rollback check: `[ok, rollback, unavailable]`.
     pub full_checks: [AtomicU64; 3],
+    /// Requests that wait at the gate now for the takeover reload of the term the node holds.
+    pub gate_waiting: AtomicU64,
+    /// Requests the gate answered `503 not_leader` because the takeover reload was not done
+    /// within [`GATE_WAIT`], or [`GATE_WAITERS`] requests waited already (tests read it).
+    pub gate_gave_up: AtomicU64,
 }
+
+/// How long a request of a leader-only route waits at the gate for the takeover reload of the
+/// term its node holds. A reload that takes longer answers it `503 not_leader`, as a standby
+/// would; the reload itself goes on (finding A5).
+pub const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// How many requests may wait at the gate at once for a takeover reload; more are answered
+/// `503 not_leader` at once. The gate runs inside `[limits] max_in_flight` too, when that is
+/// set, so its waiters also count against that cap.
+pub const GATE_WAITERS: u64 = 512;
 
 /// The background jobs that run on the leader only.
 #[derive(Debug, Clone, Copy)]
@@ -316,9 +331,12 @@ pub struct Leadership {
     /// ([`crate::cluster_status`]).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
-    /// The combined digest an operator accepted for the next takeover only
+    /// The files an operator accepted over one record of the digests in force
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
-    accepted_digests: std::sync::Mutex<Option<String>>,
+    accepted_digests: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
+    /// The value that would have accepted this node's files at its last refused takeover
+    /// (`<combined>@<epoch>.<seq>`, as its log line printed it), for `GET /admin/cluster`.
+    refused_override: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
     /// The records of the takeover attempt that runs, held back until its promotion record
     /// is written ([`crate::cluster_status::hold`]).
     pub(crate) held_records: crate::cluster_status::HeldRecords,
@@ -379,6 +397,7 @@ impl Leadership {
             reload_timeout: std::sync::Mutex::new(reload_timeout),
             in_force_lock: std::sync::Mutex::new(()),
             accepted_digests: std::sync::Mutex::new(None),
+            refused_override: std::sync::Mutex::new(None),
             held_records: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
             cluster_store: std::sync::OnceLock::new(),
@@ -389,42 +408,70 @@ impl Leadership {
         }
     }
 
-    /// Let the next takeover of this node go ahead although the digests of its files differ
-    /// from the digests in force (or the record of those does not verify), when the files'
-    /// combined digest is `combined` (as `GET /admin/cluster` shows it under
-    /// `files.combined`): for a change made on purpose while no leader ran. Used once, by the
-    /// first takeover that succeeds with it; the promotion record names it. Replaces an
-    /// earlier one not used yet.
-    pub fn accept_cluster_digests(&self, combined: &str) {
+    /// Let a takeover of this node go ahead although the digests of its files differ from
+    /// the digests in force (or the record of those does not verify), for a change made on
+    /// purpose while no leader ran. `value` is `<combined>@<epoch>.<seq>`: the combined digest
+    /// of the files the takeover puts in force, and the record of the digests in force it
+    /// overrides, exactly as the takeover's refusal log line and `GET /admin/cluster`
+    /// (`in_force.accept_value`) show it. It is honoured only while that record is the newest
+    /// one: the takeover it lets through writes a newer one, so it is spent for good, and a
+    /// node started again with the same flag does not use it again. Replaces an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// `value` is not of that form.
+    pub fn accept_cluster_digests(&self, value: &str) -> Result<(), String> {
+        let parsed = crate::cluster_status::DigestOverride::parse(value)?;
         tracing::warn!(
-            combined,
-            "the next takeover accepts files that differ from the digests in force, if their \
-             combined digest is this one"
+            accepted = %parsed.value(),
+            "a takeover accepts files that differ from the digests in force, if their combined \
+             digest is this one and the record of the digests in force is still this one"
         );
         *self
             .accepted_digests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(combined.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+        Ok(())
     }
 
-    /// The combined digest accepted for the next takeover, if any.
-    pub(crate) fn accepted_digests(&self) -> Option<String> {
+    /// The acceptance of changed files, if any ([`accept_cluster_digests`](Self::accept_cluster_digests)).
+    pub(crate) fn accepted_digests(&self) -> Option<crate::cluster_status::DigestOverride> {
         self.accepted_digests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Forget the accepted digest once a takeover used it.
+    /// Forget the acceptance once a takeover used it (it is spent anyway: the takeover wrote
+    /// a newer record of the digests in force).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) fn accepted_digests_used(&self, combined: &str) {
-        let mut a = self
+    pub(crate) fn accepted_digests_used(&self) {
+        *self
             .accepted_digests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if a.as_deref() == Some(combined) {
-            *a = None;
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Keep the value that would have accepted the files of a refused takeover; `None` once
+    /// a takeover went ahead.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn note_refused_override(
+        &self,
+        value: Option<crate::cluster_status::DigestOverride>,
+    ) {
+        *self
+            .refused_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+    }
+
+    /// The value that would have accepted the files of this node's last refused takeover.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn refused_override(&self) -> Option<crate::cluster_status::DigestOverride> {
+        self.refused_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Tests: a node whose role the test sets with [`set_serving`](Self::set_serving), starting
@@ -640,10 +687,10 @@ impl Leadership {
         Some(put_back(&Changing::new()))
     }
 
-    /// The takeover reload on this thread ([`Scope::Takeover`]) has put the file's keys in
-    /// force (the verifying set, the trusted checkpoint keys and the audit signer): the
-    /// stores' own threads (the checkpoint signer, the drain) may act from now on. Nothing
-    /// outside a takeover.
+    /// The takeover on this thread ([`Scope::Takeover`]) has put the file's keys in force
+    /// (the verifying set, the trusted checkpoint keys and the audit signer) and its digest
+    /// check passed: the stores' own threads (the checkpoint signer, the drain) may act from
+    /// now on. Nothing outside a takeover.
     pub fn keys_in_force(&self) {
         let Some(Scope::Takeover {
             term,
@@ -665,6 +712,17 @@ impl Leadership {
             }
         }
         let _ = (term, epoch, attempt);
+    }
+
+    /// Tests: how many reload records the takeover that runs now holds back (the reloads
+    /// done so far); 0 outside a takeover.
+    #[doc(hidden)]
+    pub fn takeover_records_held(&self) -> usize {
+        self.held_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |(_, list)| list.len())
     }
 
     /// Tests: the longest a takeover reload may run from now on.
@@ -759,6 +817,34 @@ impl Leadership {
         let me = Arc::clone(self);
         // A panic in the task is a bug: the caller finds the node not serving.
         let _ = tokio::spawn(async move { me.take_over(pair).await }).await;
+    }
+
+    /// [`ensure_ready`](Self::ensure_ready) for a request at the gate: it waits at most
+    /// `wait`, and only while fewer than `waiters` requests wait already; past either the
+    /// caller goes on (and finds the node not serving), and the reload goes on in its own task.
+    async fn ensure_ready_bounded(self: &Arc<Self>, wait: Duration, waiters: u64) {
+        if self.owed().is_none() {
+            return;
+        }
+        /// Counts one waiter for as long as it lives.
+        struct Waiting<'a>(&'a AtomicU64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let before = self.counters.gate_waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.counters.gate_waiting);
+        if before >= waiters
+            || tokio::time::timeout(wait, self.ensure_ready())
+                .await
+                .is_err()
+        {
+            self.counters.gate_gave_up.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                "a request did not wait longer for the takeover reload: answered 503 not_leader"
+            );
+        }
     }
 
     /// The body of [`ensure_ready`](Self::ensure_ready), in its own task.
@@ -1315,8 +1401,11 @@ pub(crate) async fn gate(
         return in_scope(scope, answer);
     }
     let mcp = req.uri().path().starts_with("/mcp/");
-    // A new term is served only once its takeover reload is done (checked by `serving`).
-    leadership.ensure_ready().await;
+    // A new term is served only once its takeover reload is done (checked by `serving`). The
+    // wait is bounded, in time and in the number of requests that wait (finding A5).
+    leadership
+        .ensure_ready_bounded(GATE_WAIT, GATE_WAITERS)
+        .await;
     let Some(serving) = leadership.serving() else {
         return not_serving(&leadership, mcp);
     };
@@ -1709,6 +1798,17 @@ pub(crate) mod lease {
                     }
                     self.failing = true;
                 }
+            }
+            // Renewed at the same epoch after the self-fence came: the stores withdrew the
+            // admission of the term before (`Fence::take_lapse`), so the node takes the epoch
+            // up as a new term, with a takeover of its own, and nothing of the old one acts.
+            if self.fence.take_lapse() && self.role.borrow().role == role {
+                tracing::warn!(
+                    ?role,
+                    "the self-fence came before the lease was renewed: the node takes its epoch \
+                     up as a new term"
+                );
+                publish(&self.role, Role::Unknown);
             }
             publish(&self.role, role);
             out.map(|_| role).map_err(|e| e.to_string())
@@ -2267,6 +2367,106 @@ mod tests {
         assert_eq!(l.serving(), Some((1, 1)));
     }
 
+    /// Finding A5: a request at the gate waits for a takeover reload at most [`GATE_WAIT`],
+    /// then is answered `503 not_leader` while the reload goes on; and no more than a set
+    /// number of requests wait at once. Before, every leader-only request parked until the
+    /// reload ended, outside the in-flight cap.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_a_takeover_reload_a_bounded_time() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let l = Arc::new(Leadership::manual(None));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = release.clone();
+        let runs = counting_hook(&l, move |_| {
+            let r = r.clone();
+            Box::pin(async move {
+                r.notified().await;
+                Ok(())
+            })
+        });
+        l.set_serving(Some(1));
+        let app = axum::Router::new()
+            .route("/token", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                (l.clone(), Listener::Main),
+                gate,
+            ));
+        let started = tokio::time::Instant::now();
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("not_leader"));
+        assert!(started.elapsed() >= GATE_WAIT);
+        assert!(started.elapsed() < GATE_WAIT + Duration::from_secs(1));
+        let c = l.counters();
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+        assert_eq!(c.gate_waiting.load(Ordering::SeqCst), 0);
+        // The reload went on; once done, the term is served.
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(l.serving(), None);
+        release.notify_one();
+        let r = app
+            .oneshot(
+                Request::get("/token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+    }
+
+    /// Finding A5: past the cap of waiters, a request at the gate does not wait at all.
+    #[tokio::test]
+    async fn no_more_requests_wait_for_a_takeover_reload_than_the_cap() {
+        let l = Arc::new(Leadership::manual(None));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = release.clone();
+        counting_hook(&l, move |_| {
+            let r = r.clone();
+            Box::pin(async move {
+                r.notified().await;
+                Ok(())
+            })
+        });
+        l.set_serving(Some(1));
+        let long = Duration::from_secs(3600);
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let l = l.clone();
+                tokio::spawn(async move { l.ensure_ready_bounded(long, 2).await })
+            })
+            .collect();
+        let c = l.counters();
+        while c.gate_waiting.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // The third does not wait for the reload.
+        tokio::time::timeout(Duration::from_secs(10), l.ensure_ready_bounded(long, 2))
+            .await
+            .expect("a request past the cap does not wait");
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+        assert_eq!(l.serving(), None);
+        release.notify_one();
+        for w in waiters {
+            w.await.unwrap();
+        }
+        assert_eq!(l.serving(), Some((1, 1)));
+        assert_eq!(c.gate_waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
+    }
+
     /// A caller that goes away while the takeover reload runs (a client that hung up) changes
     /// nothing: the reload runs on in its own task, and every outcome happens with no one
     /// waiting. A success serves the term; a failure is counted, withdraws the stores'
@@ -2793,7 +2993,7 @@ mod tests {
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
             ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
-            ("lib.rs", 18, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits, the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node)"),
+            ("lib.rs", 19, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits, the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node); the pod label task, which reads the leadership and the DPoP fence in memory and calls the Kubernetes API, no store"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
             ("notify.rs", 2, "the approval expiry and outbox prune threads: with a gate (Workers), each step under Scope::Term of the term it began in, nothing while the node does not serve"),
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
@@ -2948,7 +3148,7 @@ mod tests {
             ("routes/admin.rs", ".loaded_policies.update(", 1, GUARDED),
             ("routes/tls_reload.rs", ".swap(", 1, GUARDED),
             ("takeover.rs", ".swap(", 3, PUT_BACK),
-            ("takeover.rs", ".put_back(", 1, PUT_BACK),
+            ("takeover.rs", ".put_back(", 2, PUT_BACK),
             ("takeover.rs", "SignerSwap::commit", 1, PUT_BACK),
             ("takeover.rs", "apply_checkpoint_trust(", 1, PUT_BACK),
             ("takeover.rs", ".loaded_policies.replace(", 1, PUT_BACK),
@@ -2983,7 +3183,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 41, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too), the clock gap, the in-force lock, the accepted digests, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 44, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, and the requests that wait at the gate), the clock gap, the in-force lock, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
@@ -2991,7 +3191,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
-            ("metrics.rs", 109, "metrics, read by no decision"),
+            ("metrics.rs", 110, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),

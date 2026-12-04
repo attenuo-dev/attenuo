@@ -540,6 +540,16 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(target.rows(), 0);
     assert_eq!(target.marker(), "none");
     assert_eq!(target.triggers_off(), 0);
+    // Nor the sequences, which a `setval` moves outside the transaction (finding D4).
+    for (table, column) in [("approvals", "position"), ("notice_outbox", "id")] {
+        assert_eq!(
+            target.int(&format!(
+                "SELECT nextval(pg_get_serial_sequence('{table}', '{column}'))"
+            )),
+            1,
+            "{table}.{column} moved"
+        );
+    }
     import_sqlite(
         &path,
         &target.config,
@@ -547,6 +557,29 @@ fn a_dry_run_changes_nothing() {
         ImportOptions::default(),
     )
     .expect("the import after a dry run");
+}
+
+/// Finding D3: the leases are read for the report before the copy commits, so a failure to
+/// read them fails a copy that committed nothing (unfinished, the marker `pending`), and never
+/// an import that is done.
+#[test]
+fn a_failed_lease_read_fails_the_copy_before_its_commit() {
+    let Some((config, issuer, dir)) = setup("a_failed_lease_read_fails_the_copy_before_its_commit")
+    else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 60, 30);
+    let target = Target::new(&config);
+    let err = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().fail_lease_read(),
+    )
+    .expect_err("the lease read fails");
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err}");
+    assert_eq!(target.rows(), 0);
+    assert_eq!(target.marker(), "pending");
 }
 
 /// A source that does not verify is refused before anything is written: an entry changed, a
@@ -599,6 +632,48 @@ fn a_tampered_source_is_refused() {
 
 fn issuer_other() -> Issuer {
     issuer()
+}
+
+/// An entry after the last checkpoint timed far ahead of the clock (finding D7) is refused
+/// before anything is written: no checkpoint vouches for its time. One a little ahead, within
+/// the bound, is copied.
+#[test]
+fn an_unsigned_entry_timed_far_ahead_is_refused() {
+    let Some((config, issuer, dir)) = setup("an_unsigned_entry_timed_far_ahead_is_refused") else {
+        return;
+    };
+    let file = populated(dir.path(), &issuer, 30, 0);
+    let ahead = |path: &Path, by: Duration| {
+        let log = SqliteAudit::open_with(path, Durability::Normal).unwrap();
+        let mut r = record(1_000);
+        r.at = time::OffsetDateTime::now_utc() + by;
+        log.append(r).unwrap();
+    };
+    let far = dir.path().join("far.db");
+    std::fs::copy(&file, &far).unwrap();
+    ahead(&far, Duration::days(3));
+    let target = Target::new(&config);
+    let why = refused(
+        import_sqlite(
+            &far,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "tail_ahead",
+    );
+    assert!(why.contains("no checkpoint signs it"), "{why}");
+    assert_eq!(target.marker(), "none");
+
+    ahead(&file, Duration::minutes(2));
+    let report = import_sqlite(
+        &file,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("an entry a little ahead is copied");
+    assert_eq!(report.verify.unsigned_tail, 1);
 }
 
 /// The source's own refusals: a file a server holds, one with a table or an `audit_meta` key
@@ -668,6 +743,31 @@ fn a_source_this_build_cannot_read_is_refused() {
         why.contains("audit_export_cursors") && why.contains("siem"),
         "{why}"
     );
+    // Values a `CHECK` of the Postgres tables refuses: refused before the marker, with the
+    // table, row and column, and not at their insert in the copy (finding D6).
+    // A value a Postgres CHECK refuses: SQLite has the same CHECKs, so the file is changed
+    // with them off, as an older or hand-edited file could hold it.
+    for (name, sql, column) in [
+        (
+            "dropped.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET dropped_total = -1",
+            "dropped_total",
+        ),
+        (
+            "lag.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET max_lag_records = -5",
+            "max_lag_records",
+        ),
+        (
+            "blind.db",
+            "PRAGMA ignore_check_constraints = ON; UPDATE audit_export_cursors SET blind_key = x'00'",
+            "blind_key",
+        ),
+        ("spans.db", "PRAGMA ignore_check_constraints = ON; UPDATE run_span_counts SET spans = 0", "spans"),
+    ] {
+        let why = try_copy(name, Some(sql), "bad_value");
+        assert!(why.contains(column), "{why}");
+    }
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
@@ -950,6 +1050,101 @@ fn a_copy_that_differs_or_a_source_that_changed_is_not_kept() {
     assert_eq!(target.rows(), 0);
 }
 
+/// Two imports into one schema at once: the second waits for the first's `migrate` lock
+/// (held from the copy's check to its commit), then finds the schema holds an import and is
+/// refused, writing nothing. The first one's copy is whole.
+#[test]
+fn a_second_import_at_the_same_time_waits_and_is_refused() {
+    const TEST: &str = "a_second_import_at_the_same_time_waits_and_is_refused";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    // A copy of the file: the first import holds the file's own lock (`in_use`).
+    let other = dir.path().join("other.db");
+    std::fs::copy(&path, &other).unwrap();
+    let target = Arc::new(Target::new(&config));
+    type Second = std::thread::JoinHandle<Result<ImportReport, ImportError>>;
+    let second: Arc<Mutex<Option<Second>>> = Arc::default();
+    let (t, s2, p2, ks) = (target.clone(), second.clone(), other, keys(&issuer));
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::BudgetKeys {
+            let (c, p, k) = (t.config.clone(), p2.clone(), ks.clone());
+            *s2.lock().unwrap() = Some(std::thread::spawn(move || {
+                import_sqlite(&p, &c, &k, ImportOptions::default())
+            }));
+            // The second import waits on the advisory lock this copy holds.
+            let end = Instant::now() + std::time::Duration::from_secs(30);
+            while t.int(
+                "SELECT count(*) FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted",
+            ) == 0
+            {
+                if Instant::now() > end {
+                    return Err("the second import did not wait".into());
+                }
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    });
+    import_sqlite(&path, &target.config, &keys(&issuer), options).expect("the first import");
+    let handle = second
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the second import ran");
+    let why = refused(handle.join().unwrap(), "not_empty");
+    assert!(why.contains("an import finished"), "{why}");
+    assert_eq!(target.marker(), "done");
+    assert!(target.rows() > 0);
+}
+
+/// A node that tries to take the lease while the copy runs does not get it: the copy holds
+/// rows the takeover writes, and the takeover gives up at its timeout. After the copy a node
+/// opened before it still refuses to lead (the budget keys changed).
+#[test]
+fn a_takeover_during_the_copy_does_not_get_the_lease() {
+    const TEST: &str = "a_takeover_during_the_copy_does_not_get_the_lease";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    let target = Target::new(&config);
+    let mut lease_config = target.config.clone();
+    lease_config.lock_timeout = std::time::Duration::from_millis(200);
+    let lease = Arc::new(Mutex::new(
+        LeaderLease::new(&lease_config, LeaderConfig::new("standby")).unwrap(),
+    ));
+    let fence = lease.lock().unwrap().fence();
+    let node = lease.lock().unwrap().node_id().to_owned();
+    let cluster = ClusterStore::open(&target.config, &fence, &node).unwrap();
+    let during: Arc<Mutex<Option<String>>> = Arc::default();
+    let (l, d) = (lease.clone(), during.clone());
+    let options = ImportOptions::default().on_step(move |step, _| {
+        if step == ImportStep::LeaseTables {
+            let got = l.lock().unwrap().try_take_over();
+            *d.lock().unwrap() = Some(format!("{got:?}"));
+        }
+        Ok(())
+    });
+    import_sqlite(&path, &target.config, &keys(&issuer), options).expect("the import");
+    let during = during.lock().unwrap().clone().expect("the hook ran");
+    assert!(
+        during.starts_with("Err"),
+        "a takeover during the copy: {during}"
+    );
+    assert_eq!(target.marker(), "done");
+    assert_eq!(target.int("SELECT epoch FROM cluster_epoch"), 0);
+    // After it the lease is free, but this node's keys are not the imported ones.
+    let LeaderRole::Leader { epoch } = lease.lock().unwrap().try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget"), "{err}");
+}
+
 /// A node that opened its stores before an import marked the schema (a standby waiting on
 /// the empty schema) does not take it over while the import is unfinished: the takeover's
 /// version check refuses it.
@@ -975,6 +1170,96 @@ fn a_waiting_node_does_not_take_over_an_unfinished_import() {
     fence.pin_for_tests(epoch);
     let err = cluster.check_versions().unwrap_err();
     assert!(err.to_string().contains("did not finish"), "{err}");
+}
+
+/// A node that opened its stores before an import replaced the budget keys does not lead with
+/// the old ones (finding D1): the takeover's version check reads `budget_meta` again and
+/// refuses, so caps, run limits and windows do not start again at 0 under keys nobody else
+/// uses. A node opened afterwards passes.
+#[test]
+fn a_node_opened_before_the_budget_keys_changed_does_not_lead() {
+    const TEST: &str = "a_node_opened_before_the_budget_keys_changed_does_not_lead";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    cluster.check_versions().unwrap();
+    // What an import does to the keys: each replaced by the source's.
+    target
+        .batch("UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'")
+        .unwrap();
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
+    let fresh = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    fresh.check_versions().unwrap();
+}
+
+/// The takeover compares `budget_meta` with the keys of the stores that charge with them
+/// (the lease store, the audit log's change units), not with the cluster store's own, which a
+/// node opens first (finding D1, the window between the opens). Keys replaced after the lease
+/// store opened but before the cluster store did are refused; keys replaced after the
+/// cluster store opened but before the lease store did are the ones the node charges with.
+#[test]
+fn the_takeover_compares_the_keys_the_charging_stores_read() {
+    const TEST: &str = "the_takeover_compares_the_keys_the_charging_stores_read";
+    let Some((config, _issuer, _dir)) = setup(TEST) else {
+        return;
+    };
+    let target = Target::new(&config);
+    let mut lease = LeaderLease::new(&target.config, LeaderConfig::new("standby")).unwrap();
+    let fence = lease.fence();
+    let LeaderRole::Leader { epoch } = lease.try_take_over().unwrap() else {
+        panic!("the lease is free");
+    };
+    fence.pin_for_tests(epoch);
+    let replace = || {
+        target
+            .batch(
+                "UPDATE budget_meta SET value = md5(value) || md5(value) WHERE key = 'value_key'",
+            )
+            .unwrap();
+    };
+    // The lease store read the old keys, the cluster store the new ones.
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    replace();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&leases);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
+    // The audit log's units charge too: its keys count as well.
+    let audit = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    let fresh_leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&fresh_leases)
+        .with_records(std::sync::Arc::clone(&audit));
+    cluster.check_versions().unwrap();
+    // The cluster store read the old keys, the lease store and the log the new ones: the
+    // node charges with the keys in force, and leads.
+    let early = ClusterStore::open(&target.config, &fence, lease.node_id()).unwrap();
+    replace();
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let audit = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    let early = early.with_lease_store(&leases).with_records(audit);
+    early.check_versions().unwrap();
+    // A log opened before the change is refused, though the lease store is current.
+    let stale_log = std::sync::Arc::new(PostgresAudit::open(&target.config, &fence).unwrap());
+    replace();
+    let leases = PostgresLeaseStore::open(&target.config, &fence).unwrap();
+    let cluster = ClusterStore::open(&target.config, &fence, lease.node_id())
+        .unwrap()
+        .with_lease_store(&leases)
+        .with_records(stale_log);
+    let err = cluster.check_versions().unwrap_err();
+    assert!(err.to_string().contains("budget keys"), "{err}");
 }
 
 /// Which step a case stops at.
@@ -1189,6 +1474,36 @@ fn an_import_whose_commit_is_not_confirmed_says_what_the_target_holds() {
     let options = ImportOptions::default().fail_commit(CommitFault::LostBeforeCommit);
     let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
     assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+}
+
+/// A copy's `COMMIT` that did not answer in time may still run on the server (one that waits
+/// for a synchronous standby that is down): its marker reads `pending` to other sessions until
+/// it ends, and it may still commit. The import says the outcome is open (exit 4), not that the
+/// target holds only the marker (exit 3, "run it again"), which a later commit would make wrong.
+#[test]
+fn an_import_whose_commit_is_still_open_is_not_reported_unfinished() {
+    const TEST: &str = "an_import_whose_commit_is_still_open_is_not_reported_unfinished";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 10, 0);
+    let target = Target::new(&config);
+    let options = ImportOptions::default().hold_commit();
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ImportError::NotConfirmed {
+                committed: None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("may still commit"), "{err}");
+    // The held transaction ended with the import's connection: nothing was copied.
     assert_eq!(target.marker(), "pending");
     assert_eq!(target.rows(), 0);
 }

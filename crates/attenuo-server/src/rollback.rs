@@ -5,16 +5,19 @@
 //! backup) can look whole from inside. Two checks find it:
 //!
 //! - **The cheap check** runs in the leader lease at every tick, on every node
-//!   ([`attenuo_audit::LeaderLease`]): the audit head never moves back.
+//!   ([`attenuo_audit::LeaderLease`]): the audit head never moves back, and the row at the
+//!   head it saw keeps its hash (unless it was pruned).
 //! - **The full check** ([`FullCheck`]) compares the database with the reference kept outside
 //!   it: the newest checkpoint the sink acknowledged, read back from the sink
 //!   ([`crate::sink::reference`]), the deliveries the database records, and the export
 //!   cursors. It runs at start (a failure refuses the start), at each takeover (a failure
-//!   refuses it) and after the lease's connection was opened again or the timeline changed
-//!   (a failure stops the node renewing).
+//!   refuses it) and before the lease uses a connection it opened again or one that found a
+//!   new timeline (a failure stops the node renewing).
 //!
-//! A rollback found by either is kept until the process ends: the node never leads again, and
-//! every leader-only route answers `503 audit_rollback_detected`. The operator follows the
+//! A rollback found by either is kept in memory until the process ends: the node never leads
+//! again, and every leader-only route answers `503 audit_rollback_detected`. A restart forgets
+//! it; the full check at start finds it again only below what the sink holds, so one only the
+//! cheap check saw (in the unsigned tail) is lost (a known limit). The operator follows the
 //! recovery runbook (`docs/guides/postgres-durability.md`) before restarting any node.
 //!
 //! What the node last found is kept in [`Facts`], which `GET /admin/cluster` and the metrics

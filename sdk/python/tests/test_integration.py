@@ -2066,7 +2066,19 @@ def test_audit_prune_plan_prune_and_anchors(prune_stack: Stack) -> None:
         # Admin records belong to no run, so the live-run guard does not hold them.
         for _ in range(6):
             admin.policy_reload()
+        # The server signs and ships checkpoints after each append has answered, so the sink
+        # may not have delivered any yet; the plan would then name `sink_behind`, the tighter
+        # bound. Wait for the head's checkpoint (polled; a slow disk only waits longer), so
+        # the answer is the age guard's.
+        deadline = time.monotonic() + 30
         early = admin.audit_prune_plan()
+        while (
+            early.guards.sink_delivered_through != early.guards.requested
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+            early = admin.audit_prune_plan()
+        assert early.guards.sink_delivered_through == early.guards.requested == 6
         assert early.through is None and early.guards.limited_by == "prune_too_recent"
         # Until the entries are old enough: polled, not one fixed sleep, so a slow machine
         # only waits longer.

@@ -57,6 +57,7 @@ mod outbox;
 mod pending;
 mod plain;
 pub(crate) mod pool;
+pub mod privileges;
 mod recorded;
 mod replay;
 mod replication;
@@ -100,8 +101,10 @@ pub use nodes::{
     KEY_CEILING_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
+#[cfg(any(test, feature = "testing"))]
+pub use pool::helper_thread_runs;
 use pool::{db_error, Deadline, Manage, PgConn, Pool};
-pub use pool::{DeadlineMissed, PoolExhausted, ServerError};
+pub use pool::{on_blocking_thread, DeadlineMissed, PoolExhausted, ServerError};
 pub use recorded::ClusterChange;
 pub use replication::{
     judge as judge_replication, judge_head, judge_reference, judge_within, Head, Reference,
@@ -143,6 +146,21 @@ pub fn roles_sql(schema: &str) -> Result<String, AuditError> {
 /// waiting for a synchronous standby ("committed locally, but might not have been
 /// replicated"). Such a commit is in the primary and may be lost at a failover, so it is not
 /// taken as a success (ADR-0037 sections 7 and 10).
+/// A connection whose `session_replication_role` is not `origin`: its ordinary triggers,
+/// the audit triggers among them, do not fire.
+pub(crate) fn replication_role_refused(found: &str) -> AuditError {
+    AuditError::Storage(format!(
+        "Postgres: session_replication_role is {found:?} for the store's login, not \"origin\": \
+         the audit triggers would not fire; remove the setting (ALTER ROLE or ALTER DATABASE \
+         ... RESET session_replication_role, or postgresql.conf) (ADR-0037 section 8)"
+    ))
+}
+
+/// The budget keys as one text, to compare (`key=value` lines, in key order).
+fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String {
+    keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
 pub(crate) fn not_replicated() -> AuditError {
     AuditError::Storage(
         "the commit came with a warning from Postgres (a commit not replicated to a \
@@ -576,8 +594,22 @@ impl Connector {
         drop(pg);
         let mut conn = conn?;
         let deadline = Deadline::after(budget);
+        // The same session settings as the startup options above, set again by statement: a
+        // pooler in session mode drops the startup options (PgBouncer accepts them only when
+        // told to ignore them) but keeps what a statement sets for the client's session.
+        let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
+        conn.batch(
+            &format!(
+                "SET search_path TO {}; SET statement_timeout = {}; SET lock_timeout = {}",
+                self.config.schema,
+                ms(self.config.statement_timeout),
+                ms(self.config.lock_timeout),
+            ),
+            deadline,
+        )?;
         let rows = conn.query(
-            "SELECT current_setting('server_version_num'), pg_is_in_recovery()",
+            "SELECT current_setting('server_version_num'), pg_is_in_recovery(), \
+             current_setting('session_replication_role')",
             &[],
             deadline,
         )?;
@@ -586,6 +618,13 @@ impl Connector {
             .ok_or_else(|| AuditError::Storage("Postgres: no server version".into()))?;
         let version: String = row.try_get(0).map_err(db_error)?;
         let standby: bool = row.try_get(1).map_err(db_error)?;
+        let replication_role: String = row.try_get(2).map_err(db_error)?;
+        // `replica` (or `local`) turns every ordinary trigger off, the audit triggers among
+        // them. A role, database or server default can set it without the login having the
+        // right to `SET` it.
+        if replication_role != "origin" {
+            return Err(replication_role_refused(&replication_role));
+        }
         // A Postgres standby is never read (ADR-0037 section 7): it may be behind the primary,
         // and a fenced read there could answer from before a revocation.
         if standby {
@@ -814,6 +853,10 @@ pub struct PostgresLeaseStore {
     run_state_cursor: Mutex<(u8, i64)>,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
+    /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
+    /// (`None` for a prune's handle, which does not read them): an import that replaced them
+    /// later is found by [`check_budget_keys`](Self::check_budget_keys).
+    budget_keys: Option<String>,
     /// Tests: how many write transactions passed the fence, and how many attempts ran.
     #[cfg(any(test, feature = "testing"))]
     counters: TestCounters,
@@ -929,6 +972,24 @@ impl PostgresLeaseStore {
         fence: &Fence,
         budget_keys: bool,
     ) -> Result<Self, AuditError> {
+        Self::open_inner(config, fence, budget_keys).map_err(|e| {
+            if pooler_sign(&e) {
+                AuditError::Storage(format!(
+                    "Postgres: a statement on one connection reached another backend ({e}); a \
+                     pooler in transaction mode is refused, use direct connections or session \
+                     mode"
+                ))
+            } else {
+                e
+            }
+        })
+    }
+
+    fn open_inner(
+        config: &PostgresConfig,
+        fence: &Fence,
+        budget_keys: bool,
+    ) -> Result<Self, AuditError> {
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
         let keys = {
@@ -968,7 +1029,54 @@ impl PostgresLeaseStore {
             }
             keys
         };
-        Self::assemble(config, pool, fence, &keys)
+        let mut store = Self::assemble(config, pool, fence, &keys)?;
+        if budget_keys {
+            store.budget_keys = Some(budget_keys_text(&keys));
+        }
+        Ok(store)
+    }
+
+    /// The budget keys this handle read at open, as one text (`None` for a prune's handle).
+    pub(crate) fn cached_budget_keys(&self) -> Option<&str> {
+        self.budget_keys.as_deref()
+    }
+
+    /// Read `budget_meta` again and compare it with the keys each of `cached` read at open
+    /// ([`cached_budget_keys`](Self::cached_budget_keys) of the handles that charge with
+    /// them): an import (`attenuo store import`) replaces them, and a node that opened its
+    /// stores before it would charge caps, run limits and windows under the old keys, so every
+    /// counter would start again at 0. A plain read, run by a takeover before it leads.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when one of them differs; a store fault.
+    pub(crate) fn check_budget_keys(&self, cached: &[String]) -> Result<(), AuditError> {
+        if cached.is_empty() {
+            return Ok(());
+        }
+        let now = self.snapshot(|tx| {
+            let mut keys = std::collections::BTreeMap::new();
+            for r in tx.query(
+                "SELECT key, value FROM budget_meta \
+                 WHERE key IN ('value_key', 'span_key', 'user_key')",
+                &[],
+            )? {
+                let k: String = get(&r, 0)?;
+                let v: String = get(&r, 1)?;
+                keys.insert(k, v);
+            }
+            Ok(keys)
+        })?;
+        let now = budget_keys_text(&now);
+        if cached.iter().all(|c| *c == now) {
+            return Ok(());
+        }
+        Err(AuditError::Storage(
+            "the budget keys in budget_meta are not the ones this node read when it opened \
+             its stores (an import replaced them since): it does not lead with them, or every \
+             cap, run limit and window would start again at 0; restart the node"
+                .into(),
+        ))
     }
 
     fn assemble(
@@ -992,6 +1100,7 @@ impl PostgresLeaseStore {
             session_cursor: Mutex::new(0),
             run_state_cursor: Mutex::new((0, 0)),
             fence: fence.clone(),
+            budget_keys: None,
             #[cfg(any(test, feature = "testing"))]
             counters: TestCounters::default(),
         };
@@ -1013,9 +1122,13 @@ impl PostgresLeaseStore {
         let c = &self.pool.manager().config;
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
         // `client_min_messages` so that a role or database set to `error` cannot hide the
-        // warning of a commit that was not replicated (`finish`).
+        // warning of a commit that was not replicated (`finish`). `synchronous_commit = on`
+        // so that a role or database default of `local` or `off` (the runtime login may
+        // `ALTER ROLE` itself) cannot make a commit return before the synchronous standby
+        // has it.
         let mut sql = format!(
             "BEGIN {mode}; SET LOCAL client_min_messages = warning; \
+             SET LOCAL synchronous_commit = on; \
              SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {};",
             ms(c.lock_timeout),
@@ -1045,6 +1158,11 @@ impl PostgresLeaseStore {
 
     fn finish(tx: &mut Tx<'_>, sql: &str) -> Result<(), AuditError> {
         let before = tx.conn.warnings();
+        Self::finish_counted(tx, sql, before)
+    }
+
+    /// [`finish`](Self::finish), counting the warnings the server sent since `before`.
+    fn finish_counted(tx: &mut Tx<'_>, sql: &str, before: u64) -> Result<(), AuditError> {
         let out = tx.batch(sql);
         tx.open = false;
         if out.is_err() {
@@ -1052,10 +1170,11 @@ impl PostgresLeaseStore {
             return out;
         }
         // A `COMMIT` with a warning (the not-replicated one): committed here, maybe lost at a
-        // failover. Not a success: the caller is told it failed (ADR-0037 section 7).
+        // failover. Not a success, and not a failure either: its outcome is not known
+        // (ADR-0037 sections 7 and 10), so a caller keeps what the write may have done.
         if sql == "COMMIT" && tx.conn.warnings() > before {
             tx.conn.poison();
-            return Err(not_replicated());
+            return Err(AuditError::OutcomeUnknown { found: false });
         }
         out
     }
@@ -1517,12 +1636,7 @@ impl PostgresLeaseStore {
                     "DO $w$ BEGIN RAISE WARNING 'attenuo test: committed locally, but might \
                      not have been replicated'; END $w$",
                 )?;
-                Self::finish(tx, "COMMIT")?;
-                if tx.conn.warnings() > before {
-                    tx.conn.poison();
-                    return Err(not_replicated());
-                }
-                Ok(())
+                Self::finish_counted(tx, "COMMIT", before)
             }
         }
     }
@@ -1766,6 +1880,16 @@ pub(crate) fn big(n: u64, what: &str) -> Result<i64, AuditError> {
 /// A count or limit as a Postgres `bigint`, capped.
 pub(crate) fn limit(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Whether `e` is what a pooler in transaction mode answers when the statements of one
+/// connection reach more than one backend: a statement the connection prepared is missing
+/// (`26000`, `invalid_sql_statement_name`), or the backend already holds another client's
+/// statement of the same name (`42P05`, `duplicate_prepared_statement`). A direct connection
+/// or a session-mode pooler answers neither, as each connection has a backend of its own.
+pub(crate) fn pooler_sign(e: &AuditError) -> bool {
+    matches!(e, AuditError::Database(d)
+        if d.downcast_ref::<ServerError>().is_some_and(|s| matches!(s.code(), "26000" | "42P05")))
 }
 
 #[cfg(test)]

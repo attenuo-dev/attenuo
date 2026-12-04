@@ -250,6 +250,56 @@ pub const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
 /// Audit `reason` of a successful admin action.
 pub const REASON_ADMIN_ACTION: &str = "admin_action";
 
+/// A user subject the store cannot record (ADR-0037, the PR 6 note on U+0000): on Postgres
+/// the triggers turn a record into text, which cannot hold the character U+0000, so a
+/// request whose record would name such a subject is refused before its record is built
+/// (`400 invalid_grant`, code `invalid_subject`) instead of failing at its append. SQLite
+/// stores the character, so nothing is refused there (`records_refuse_nul` false).
+///
+/// # Errors
+///
+/// The refusal above.
+pub(crate) fn check_subject_text(
+    records_refuse_nul: bool,
+    subject: &str,
+) -> Result<(), crate::error::ApiError> {
+    if records_refuse_nul && subject.contains('\0') {
+        return Err(crate::error::ApiError::bad_request(
+            "invalid_grant",
+            "the subject holds the character U+0000, which the audit log cannot record",
+        )
+        .with_code(crate::error::INVALID_SUBJECT));
+    }
+    Ok(())
+}
+
+/// Does `id` hold a control character (U+0000 to U+001F, U+007F to U+009F)? No agent id
+/// may: an agent id goes into tokens and into the `agents` of records, and a record with
+/// U+0000 is one the Postgres store cannot write (finding E2).
+pub(crate) fn has_control_character(id: &str) -> bool {
+    id.chars().any(char::is_control)
+}
+
+/// Refuse a requested `may_act` that names an agent id with a control character, as
+/// `400 invalid_request` with code `may_act_control_character`. Such an id can never act (an
+/// exchange refuses it as `actor`), so a token that names it is refused where it is minted.
+///
+/// # Errors
+///
+/// The refusal above.
+pub(crate) fn check_may_act_text(
+    may_act: Option<&attenuo_token::MayAct>,
+) -> Result<(), crate::error::ApiError> {
+    if may_act.is_some_and(|m| m.sub.iter().any(|id| has_control_character(id))) {
+        return Err(crate::error::ApiError::bad_request(
+            "invalid_request",
+            "a `may_act` entry holds a control character; an agent id may not",
+        )
+        .with_description("may_act_control_character"));
+    }
+    Ok(())
+}
+
 /// Is `subject` reserved for the server's own records ([`RESERVED_SUBJECT_PREFIX`])?
 pub fn is_reserved_subject(subject: &str) -> bool {
     subject
@@ -278,12 +328,22 @@ pub(crate) fn audit_admin(
     arguments: Value,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
-    let record = admin_record(actor, tool, decision, reason, leases, arguments, now);
+    let record = admin_record(
+        actor,
+        tool,
+        decision,
+        reason,
+        leases,
+        arguments.clone(),
+        now,
+    );
     let id = record.id;
     // A takeover's record waits for its promotion record (`crate::cluster_status::hold`).
-    let Some(record) =
-        crate::cluster_status::hold(state, record, crate::cluster_status::Held::Strict)
-    else {
+    let Some(record) = crate::cluster_status::hold(
+        state,
+        record,
+        crate::cluster_status::Held::Strict { arguments },
+    ) else {
         return Ok(id);
     };
     state
@@ -439,6 +499,13 @@ pub(crate) type RevokeAgain<'a, T> =
 ///   of that is the route's error.
 ///
 /// The record uses the checkpoint slack when the revocation revoked a lease ([`Slack`]).
+///
+/// The answer's third part says the record is pending: durable (in `audit_pending`, with the
+/// revocation) but not in the chain yet. After a revocation made again with its record
+/// pending, the route waits for the drain up to the append timeout
+/// ([`AppState::append_timeout`]); a record still pending then (or whose wait failed) is
+/// answered `"audit_pending": true`, with the `audit_id` it will have in the chain
+/// (ADR-0037 section 5).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation<T>(
     state: &AppState,
@@ -449,7 +516,7 @@ pub(crate) fn record_revocation<T>(
     again: RevokeAgain<'_, T>,
     plain: &dyn Fn() -> Result<T, attenuo_audit::AuditError>,
     now: OffsetDateTime,
-) -> Result<(T, Option<uuid::Uuid>), attenuo_audit::AuditError> {
+) -> Result<(T, Option<uuid::Uuid>, bool), attenuo_audit::AuditError> {
     const TOOL: &str = "admin.lease.revoke";
     let record_of = |v: &T| {
         let (leases, arguments, _) = shown(v);
@@ -472,12 +539,12 @@ pub(crate) fn record_revocation<T>(
         ..attenuo_audit::ChainOptions::default()
     };
     let Err(failed) = commit_recorded(state, unit, vec![record], opts) else {
-        return Ok((value, Some(id)));
+        return Ok((value, Some(id), false));
     };
     let Some(pending) = state.recorded.as_pending() else {
         // The revocation is in the store; its record is not.
         log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
-        return Ok((value, None));
+        return Ok((value, None, false));
     };
     tracing::warn!(
         error = %failed.error,
@@ -487,9 +554,23 @@ pub(crate) fn record_revocation<T>(
     match again(pending, &record_of) {
         Ok(r) => {
             let id = uuid::Uuid::parse_str(&r.record_id).ok();
+            let chained = match pending.wait_recorded(&r.record_id, state.append_timeout) {
+                Ok(entry) => entry.is_some(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not wait for the pending revocation record");
+                    false
+                }
+            };
+            if !chained {
+                tracing::warn!(
+                    audit_id = %r.record_id,
+                    "the revocation stands and its record is durable but not yet in the audit \
+                     chain (audit_pending); it is chained once the log takes it"
+                );
+            }
             // A unit whose outcome is unknown may have revoked them already: what it saw
             // is the answer then.
-            Ok((if failed.applied { value } else { r.value }, id))
+            Ok((if failed.applied { value } else { r.value }, id, !chained))
         }
         Err(e) => {
             tracing::error!(error = %e, "the revocation with a pending record failed too");
@@ -497,7 +578,7 @@ pub(crate) fn record_revocation<T>(
             let (_, arguments, _) = shown(&value);
             let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
             log_unaudited(state, actor, TOOL, &arguments, &logged, &e);
-            Ok((value, None))
+            Ok((value, None, false))
         }
     }
 }
@@ -698,4 +779,21 @@ pub(crate) fn append_audit(
         return Err(e.into());
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod subject_text_tests {
+    use super::check_subject_text;
+
+    /// A subject with U+0000 is refused `invalid_subject` only where records refuse it.
+    #[test]
+    fn a_nul_subject_is_refused_only_where_records_refuse_it() {
+        let nul = format!("al{}ice", '\0');
+        let e = check_subject_text(true, &nul).unwrap_err();
+        assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(e.code, "invalid_grant");
+        assert_eq!(e.description, Some(crate::error::INVALID_SUBJECT));
+        assert!(check_subject_text(false, &nul).is_ok());
+        assert!(check_subject_text(true, "alice").is_ok());
+    }
 }

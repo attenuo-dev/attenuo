@@ -1082,6 +1082,12 @@ mod tests {
     /// and messages. A new one fails the test until it is added here, after a look at whether
     /// it reads a row.
     const ALLOWED: &[(&str, &str)] = &[
+        // The start-up privilege check: the table grants of the migration, by name, compared
+        // with the privileges the catalogue reports. It reads no row of either table.
+        ("postgres/privileges.rs", "checkpoints"),
+        ("postgres/privileges.rs", "audit_anchors"),
+        ("postgres/privileges.rs", "audit_anchors(state)"),
+        ("postgres/privileges.rs", "audit_anchors(shipped_at)"),
         // `attenuo store import`: the table names of its specs, the copy's inserts, the check
         // that the target is empty, and the one trigger it turns off and on again (and checks
         // on). It reads the rows back for its verify through `rows_for_verify`.

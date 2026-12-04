@@ -167,6 +167,36 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
 /// The digests in force: recorded only while the node leads at the epoch, signed, the newest
 /// read back; a row in another node's name or epoch is refused, and one the runtime role
 /// planted does not verify.
+/// No more than 1024 nodes are listed: past that a new node's report is refused, and a
+/// listed node still reports.
+#[test]
+fn the_node_list_is_capped_at_1024_rows() {
+    const TEST: &str = "the_node_list_is_capped_at_1024_rows";
+    if base(TEST).is_none() {
+        return;
+    }
+    let db = Bare::new(TEST).unwrap();
+    let (_lease, _) = led(&db, "a");
+    let listed = db.value("SELECT count(*) FROM cluster_nodes");
+    assert!(listed < 1024, "{listed}");
+    let report = |from: i64, to: i64| {
+        db.sql(&format!(
+            "SELECT count(cluster_node_report('cap' || g, \
+             decode(lpad(to_hex(g), 64, '0'), 'hex'), 'standby', 1, '{{}}')) \
+             FROM generate_series({from}, {to}) g"
+        ))
+    };
+    report(1, 1024 - listed).unwrap();
+    assert_eq!(db.value("SELECT count(*) FROM cluster_nodes"), 1024);
+    refused(
+        report(1025, 1025),
+        "P0001",
+        "1024 nodes reported within a day",
+    );
+    report(1, 1).unwrap();
+    assert_eq!(db.value("SELECT count(*) FROM cluster_nodes"), 1024);
+}
+
 #[test]
 fn the_digests_in_force_are_signed_and_fenced() {
     let Some(db) = Bare::new("the_digests_in_force_are_signed_and_fenced") else {
@@ -330,18 +360,18 @@ fn a_stored_ceiling_counts_only_when_a_listed_key_signed_it() {
     assert_eq!(plan.ceiling(&kid), Some(2));
 
     // The leader's own row: a planted row of the same key and signer came first, so the
-    // insert finds it (the leader logs the conflict). It does not verify: the key stays
-    // untrusted for a reader of that file, which fails closed.
-    match store
+    // insert finds it. It does not verify under that signer: an error that names the key and
+    // the signer, so the operator deletes it (finding B4). The key stays untrusted for a
+    // reader of that file meanwhile, which fails closed.
+    let signer_kid = leader_key.detached_signer().kid();
+    let err = store
         .record_key_ceiling(&kid, &pk, 4, &leader_key.detached_signer())
-        .unwrap()
-    {
-        CeilingWrite::Present(row) => {
-            assert_eq!(row.ceiling, 1);
-            assert!(row.verify(&listed).is_err());
-        }
-        other => panic!("{other:?}"),
-    }
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&kid) && err.contains(&signer_kid) && err.contains("does not verify"),
+        "{err}"
+    );
     assert!(!log
         .listed_checkpoint_trust(&listed)
         .unwrap()

@@ -3,7 +3,9 @@
 //! the CLI, audit entries, and a row in every other table through the server's stores. The
 //! import is refused while the server runs; a dry run changes nothing; the import copies
 //! every table, with the same digests as the file's; a second import is refused; the file is
-//! not changed by a byte. Needs `ATTENUO_TEST_POSTGRES_URL` (and `PGPASSWORD`), as the audit
+//! not changed by a byte. On a cluster made for the tests (`ATTENUO_TEST_POSTGRES_THROWAWAY=1`)
+//! the exit statuses 3 (the copy cut off after the mark) and 4 (a commit not confirmed) are
+//! pinned too. Needs `ATTENUO_TEST_POSTGRES_URL` (and `PGPASSWORD`), as the audit
 //! crate's Postgres tests; without it the test says why and passes, unless
 //! `ATTENUO_REQUIRE_POSTGRES=1`.
 #![cfg(feature = "postgres")]
@@ -219,6 +221,9 @@ fn export_cursor(state: &AppState) {
         .unwrap();
 }
 
+/// One Postgres test at a time: the exit 4 test changes a setting of the whole cluster.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The test database's config for a fresh schema name, or `None` after saying why not.
 fn postgres(test: &str) -> Option<PostgresConfig> {
     let Ok(url) = std::env::var(URL_ENV) else {
@@ -264,6 +269,7 @@ async fn a_real_servers_store_is_imported() {
     let Some(pg) = postgres("a_real_servers_store_is_imported") else {
         return;
     };
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (router, state) = attenuo_server::build(&config(dir.path())).unwrap();
@@ -411,6 +417,246 @@ async fn a_real_servers_store_is_imported() {
 
     let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
     tokio::task::spawn_blocking(move || dropper.execute_batch(&sql).unwrap())
+        .await
+        .unwrap();
+}
+
+/// A small signed SQLite log, and the JWKS file that verifies it, for the exit status tests.
+fn signed_file(dir: &Path) -> (PathBuf, PathBuf) {
+    use attenuo_audit::{AuditLog as _, AuditSink as _};
+    use base64::Engine as _;
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: Duration::minutes(5),
+    });
+    let db = dir.join("audit.sqlite");
+    let log = attenuo_audit::SqliteAudit::open_with(&db, attenuo_audit::Durability::Normal)
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 10);
+    for i in 0..30 {
+        log.append(audit_common::record(i)).unwrap();
+    }
+    log.checkpoint_signed(OffsetDateTime::now_utc()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop(log);
+    let keys: Vec<Value> = issuer
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": kid,
+                   "x": base64::engine::general_purpose::URL_SAFE_NO_PAD
+                       .encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    let jwks = dir.join("jwks.json");
+    std::fs::write(&jwks, json!({ "keys": keys }).to_string()).unwrap();
+    (db, jwks)
+}
+
+/// A handle on the schema for the test's own statements, with room to hold a lock.
+async fn handle(pg: &PostgresConfig) -> Arc<PostgresLeaseStore> {
+    let mut c = pg.clone();
+    c.io_timeout = std::time::Duration::from_secs(60);
+    c.idle_in_transaction_timeout = std::time::Duration::from_secs(60);
+    tokio::task::spawn_blocking(move || {
+        Arc::new(PostgresLeaseStore::open(&c, &Fence::new()).unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+/// The one text value of `sql` (empty for none), on a pooled connection of `h`.
+async fn text(h: &Arc<PostgresLeaseStore>, sql: &str) -> String {
+    let h = h.clone();
+    let sql = format!("SELECT COALESCE(({sql}), '')");
+    tokio::task::spawn_blocking(move || h.with_raw_tx(|tx| tx.value_text(&sql)).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Hold `LOCK TABLE budget_meta IN SHARE MODE` in a transaction of its own until the answer
+/// comes back: the copy's first write, its delete of the budget keys, waits for it.
+async fn hold_budget_keys(h: &Arc<PostgresLeaseStore>) -> std::sync::mpsc::Sender<()> {
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let h = h.clone();
+    std::thread::spawn(move || {
+        h.with_raw_tx(|tx| {
+            tx.batch("LOCK TABLE budget_meta IN SHARE MODE")?;
+            let _ = locked_tx.send(());
+            let _ = wait.recv();
+            Ok(())
+        })
+        .unwrap();
+    });
+    locked_rx.await.unwrap();
+    release
+}
+
+/// The pid of the backend that waits on `wait`, once there is one (30 s at most).
+async fn waiting(h: &Arc<PostgresLeaseStore>, wait: &str) -> String {
+    let sql = format!(
+        "SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() \
+         AND {wait} AND pid <> pg_backend_pid() LIMIT 1"
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let pid = text(h, &sql).await;
+        if !pid.is_empty() {
+            return pid;
+        }
+        assert!(std::time::Instant::now() < end, "nothing waited on {wait}");
+        tokio::task::yield_now().await;
+    }
+}
+
+fn throwaway(test: &str) -> Option<PostgresConfig> {
+    let pg = postgres(test)?;
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!(
+            "{test}: skipped, it ends backends and changes synchronous_standby_names; set \
+             ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster made for the tests"
+        );
+        return None;
+    }
+    Some(pg)
+}
+
+/// Exit 3: the import's connection ends during the copy, after it marked the schema. The
+/// schema holds the marker `pending`, and the same import run again finishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_cut_off_during_the_copy_exits_3() {
+    let Some(pg) = throwaway("an_import_cut_off_during_the_copy_exits_3") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, jwks) = signed_file(dir.path());
+    let args: Vec<String> = vec![
+        "--from".into(),
+        db.to_str().unwrap().into(),
+        "--jwks".into(),
+        jwks.to_str().unwrap().into(),
+    ];
+    assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    let h = handle(&pg).await;
+    let release = hold_budget_keys(&h).await;
+    let (pg2, a2) = (pg.clone(), args.clone());
+    let import = tokio::spawn(async move {
+        let a: Vec<&str> = a2.iter().map(String::as_str).collect();
+        store(&pg2, true, "import", &a).await
+    });
+    let pid = waiting(
+        &h,
+        "wait_event_type = 'Lock' AND query LIKE 'DELETE FROM budget_meta%'",
+    )
+    .await;
+    text(&h, &format!("SELECT pg_terminate_backend({pid})::text")).await;
+    let out = import.await.unwrap();
+    release.send(()).unwrap();
+    let t = assert_exit(&out, 3);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{t}");
+    assert!(v["unfinished"].is_string(), "{t}");
+    assert!(v["code"].is_null(), "a fault, not a refusal: {t}");
+    let marker = text(
+        &h,
+        "SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'",
+    )
+    .await;
+    assert!(marker.contains("pending"), "{marker}");
+    // Run again, it finishes.
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_exit(&store(&pg, false, "import", &a).await, 0);
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
+    tokio::task::spawn_blocking(move || h.execute_batch(&sql).unwrap())
+        .await
+        .unwrap();
+}
+
+/// Puts `synchronous_standby_names` back to empty, whatever happened.
+struct ResetStandbyNames(Arc<PostgresLeaseStore>);
+
+impl Drop for ResetStandbyNames {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .execute_batch("ALTER SYSTEM RESET synchronous_standby_names");
+        let _ = self.0.execute_batch("SELECT pg_reload_conf()");
+    }
+}
+
+/// Exit 4: the copy's `COMMIT` waits for a synchronous standby no server is, and an
+/// operator's cancel ends the wait with Postgres's "not replicated" warning. The import
+/// reads the marker `done` on a new connection: the copy is in, its commit not confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_whose_commit_was_not_confirmed_exits_4() {
+    let Some(pg) = throwaway("an_import_whose_commit_was_not_confirmed_exits_4") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, jwks) = signed_file(dir.path());
+    let args: Vec<String> = vec![
+        "--from".into(),
+        db.to_str().unwrap().into(),
+        "--jwks".into(),
+        jwks.to_str().unwrap().into(),
+    ];
+    assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    let h = handle(&pg).await;
+    // The copy waits on the lock, after the marker committed; then every commit waits for
+    // a standby named so, and the lock goes.
+    let release = hold_budget_keys(&h).await;
+    let (pg2, a2) = (pg.clone(), args.clone());
+    let import = tokio::spawn(async move {
+        let a: Vec<&str> = a2.iter().map(String::as_str).collect();
+        store(&pg2, true, "import", &a).await
+    });
+    waiting(
+        &h,
+        "wait_event_type = 'Lock' AND query LIKE 'DELETE FROM budget_meta%'",
+    )
+    .await;
+    let reset = ResetStandbyNames(h.clone());
+    let set = h.clone();
+    tokio::task::spawn_blocking(move || {
+        set.execute_batch("ALTER SYSTEM SET synchronous_standby_names = 'nobody_has_this_name'")
+            .unwrap();
+        set.execute_batch("SELECT pg_reload_conf()").unwrap();
+    })
+    .await
+    .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while text(&h, "SELECT current_setting('synchronous_standby_names')").await
+        != "nobody_has_this_name"
+    {
+        assert!(std::time::Instant::now() < end, "the reload did not take");
+        tokio::task::yield_now().await;
+    }
+    release.send(()).unwrap();
+    let pid = waiting(&h, "wait_event = 'SyncRep'").await;
+    text(&h, &format!("SELECT pg_cancel_backend({pid})::text")).await;
+    let out = import.await.unwrap();
+    drop(reset);
+    let t = assert_exit(&out, 4);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["committed"], true, "{t}");
+    assert!(v["not_confirmed"].is_string(), "{t}");
+    let marker = text(
+        &h,
+        "SELECT value FROM audit_meta WHERE key = 'import_from_sqlite'",
+    )
+    .await;
+    assert!(marker.contains("done"), "{marker}");
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
+    tokio::task::spawn_blocking(move || h.execute_batch(&sql).unwrap())
         .await
         .unwrap();
 }

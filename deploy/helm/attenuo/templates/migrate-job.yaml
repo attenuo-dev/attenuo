@@ -1,0 +1,95 @@
+{{- if and (include "attenuo.postgres" .) .Values.store.postgres.migrate.enabled }}
+{{- $pg := .Values.store.postgres }}
+# `attenuo store migrate` with the migration login (the schema's owner), before any pod of
+# this release starts: at install and at each upgrade. The runtime pods never change the
+# schema. A failed Job fails the install or upgrade, and the running pods stay as they were.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "attenuo.fullname" . | trunc 55 | trimSuffix "-" }}-migrate
+  labels:
+    {{- include "attenuo.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: {{ $pg.migrate.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "attenuo.name" . }}-migrate
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      # A hook runs before the chart's ServiceAccount exists at install; it needs no token.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          {{- end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["attenuo"]
+          args:
+            - store
+            - migrate
+            - --url
+            - {{ $pg.migrate.url | quote }}
+            - --schema
+            - {{ $pg.schema | quote }}
+            - --password-env
+            - ATTENUO_STORE_MIGRATE_PASSWORD
+            {{- if eq $pg.tls "verify-full" }}
+            - --ca-file
+            - /etc/attenuo/postgres/ca.crt
+            {{- end }}
+          env:
+            - name: ATTENUO_STORE_MIGRATE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.migrate.passwordSecret.name | quote }}
+                  key: {{ $pg.migrate.passwordSecret.key | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          {{- if eq $pg.tls "verify-full" }}
+          volumeMounts:
+            - name: postgres-ca
+              mountPath: /etc/attenuo/postgres
+              readOnly: true
+          {{- end }}
+      {{- if eq $pg.tls "verify-full" }}
+      volumes:
+        - name: postgres-ca
+          secret:
+            secretName: {{ $pg.caSecret.name | quote }}
+            defaultMode: 0444
+            items:
+              - key: {{ $pg.caSecret.key | quote }}
+                path: ca.crt
+      {{- end }}
+{{- end }}

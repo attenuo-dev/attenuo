@@ -2152,7 +2152,7 @@ impl AuditLog for PostgresAudit {
 ///
 /// # Errors
 ///
-/// [`AuditError::Storage`] naming the character.
+/// [`AuditError::Unstorable`] naming the character.
 pub(super) fn storable(record_json: &str) -> Result<(), AuditError> {
     let bytes = record_json.as_bytes();
     let mut backslashes = 0usize;
@@ -2163,7 +2163,7 @@ pub(super) fn storable(record_json: &str) -> Result<(), AuditError> {
         }
         // An escape starts at an odd count of backslashes: `\\` pairs are text.
         if backslashes % 2 == 1 && bytes[i..].starts_with(b"u0000") {
-            return Err(AuditError::Storage(
+            return Err(AuditError::Unstorable(
                 "the record holds the character U+0000, which Postgres cannot store; nothing \
                  was written"
                     .into(),

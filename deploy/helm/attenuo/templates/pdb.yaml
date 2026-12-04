@@ -1,7 +1,4 @@
-{{- if .Values.podDisruptionBudget.enabled }}
-# One replica: this budget allows no voluntary eviction, so `kubectl drain` waits until
-# someone deletes the pod by hand, at a time they chose (the pod then restarts on another
-# node, with a short gap in service).
+{{- if or .Values.podDisruptionBudget.enabled (include "attenuo.postgres" .) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -9,7 +6,15 @@ metadata:
   labels:
     {{- include "attenuo.labels" . | nindent 4 }}
 spec:
+  {{- if include "attenuo.postgres" . }}
+  # Postgres: one pod at a time may be evicted, so a drain always leaves a pod to lead.
+  maxUnavailable: 1
+  {{- else }}
+  # One replica: this budget allows no voluntary eviction, so `kubectl drain` waits until
+  # someone deletes the pod by hand, at a time they chose (the pod then restarts on another
+  # node, with a short gap in service).
   maxUnavailable: 0
+  {{- end }}
   selector:
     matchLabels:
       {{- include "attenuo.selectorLabels" . | nindent 6 }}

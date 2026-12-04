@@ -363,6 +363,98 @@ async fn the_reserved_agent_id_cannot_receive_a_delegation_sr45() {
     assert_eq!(v["error_description"], "reserved_agent", "{v}");
 }
 
+/// Finding E2: an `actor` with a control character (U+0000 among them) is refused at intake
+/// with its own code, also when actor authentication is off. Before, such an exchange minted a
+/// token whose record a Postgres store cannot write.
+#[tokio::test]
+async fn an_actor_with_a_control_character_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), |cfg| cfg.token.require_actor_auth = false).await;
+    let key = DpopKey::generate().unwrap();
+    let root = s.root_token(&key).await;
+    let url = s.url("/token");
+    for actor in ["coder\u{0}x", "coder\u{7}", "coder\n", "coder\u{85}"] {
+        let resp = s
+            .client
+            .post(&url)
+            .header("DPoP", key.proof("POST", &url, Some(&root), now()))
+            .json(&json!({
+                "grant_type": EXCHANGE,
+                "subject_token": root,
+                "subject_token_type": JWT,
+                "actor": actor,
+                "authorization_details": [{"type": "attenuo_capabilities",
+                    "capabilities": [{"server": "github", "tool": "read_file"}]}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        let (status, _, v) = outcome(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{actor:?}: {v}");
+        assert_eq!(v["error_description"], "actor_control_character", "{v}");
+        assert_eq!(v["code"], "actor_control_character", "{v}");
+    }
+}
+
+/// Finding E2, the rest: a `may_act` entry with a control character is refused at an exchange,
+/// and so are an `agent` or a `may_act` entry with one at `POST /admin/root-token`, each with
+/// its own code. Before, each reached a token, and the agent a record a Postgres store cannot
+/// write.
+#[tokio::test]
+async fn an_agent_id_with_a_control_character_is_refused_wherever_one_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), |cfg| cfg.token.require_actor_auth = false).await;
+    let key = DpopKey::generate().unwrap();
+    let root = s.root_token(&key).await;
+    let token = s.url("/token");
+    let mint = s.url("/admin/root-token");
+    for bad in ["coder\u{0}x", "coder\u{7}", "coder\u{85}"] {
+        let resp = s
+            .client
+            .post(&token)
+            .header("DPoP", key.proof("POST", &token, Some(&root), now()))
+            .json(&json!({
+                "grant_type": EXCHANGE,
+                "subject_token": root,
+                "subject_token_type": JWT,
+                "actor": "coder",
+                "may_act": ["reviewer", bad],
+                "authorization_details": [{"type": "attenuo_capabilities",
+                    "capabilities": [{"server": "github", "tool": "read_file"}]}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        let (status, _, v) = outcome(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {v}");
+        assert_eq!(v["code"], "may_act_control_character", "{v}");
+
+        for (agent, may_act, code) in [
+            (bad, json!(null), "agent_control_character"),
+            ("planner", json!([bad]), "may_act_control_character"),
+        ] {
+            let resp = s
+                .client
+                .post(&mint)
+                .bearer_auth(ADMIN)
+                .header("DPoP", key.proof("POST", &mint, None, now()))
+                .json(&json!({
+                    "subject": "alice",
+                    "issuer": "https://idp.example",
+                    "agent": agent,
+                    "capabilities": ["github:read_file"],
+                    "may_act": may_act,
+                }))
+                .send()
+                .await
+                .unwrap();
+            let (status, _, v) = outcome(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{agent:?} {may_act}: {v}");
+            assert_eq!(v["code"], code, "{v}");
+        }
+    }
+}
+
 /// SR-47: a full DPoP replay cache is a server-side limit. The proxy now answers 503 with
 /// `Retry-After` and reason `dpop_replay_cache_full`, as the server's own routes do; before the
 /// fix it answered 401 `invalid_dpop_proof`, which tells the client its proof or key is bad.

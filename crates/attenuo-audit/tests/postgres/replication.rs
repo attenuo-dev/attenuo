@@ -234,6 +234,47 @@ fn a_delivery_a_dropped_key_signs_later_counts_for_nothing() {
     assert_eq!(log.delivered_through().unwrap(), Some(newer));
 }
 
+/// Rows that do not verify (the runtime login can insert them) in front of the newest
+/// verified delivery hide it up to [`DELIVERY_SCAN_MAX`] of them; at that many the read
+/// fails closed (finding C2): `delivered_through` and the rollback check's view are errors,
+/// never "nothing delivered", which would skip the rollback check's stale-reference guards.
+#[test]
+fn delivery_rows_that_do_not_verify_cannot_hide_a_delivery() {
+    use attenuo_audit::postgres::DELIVERY_SCAN_MAX;
+    let Some(db) = Bare::new("delivery_rows_that_do_not_verify_cannot_hide_a_delivery") else {
+        return;
+    };
+    let key = issuer();
+    let (lease, log) = led_log(&db, "sink-a", &key);
+    let me = lease.node_id().to_string();
+    let (first, first_hash) = checkpointed(&log, 4);
+    assert!(log
+        .record_delivery(DeliveryKind::Checkpoint, first, &first_hash)
+        .unwrap());
+    let (newer, newer_hash) = checkpointed(&log, first + 4);
+    let junk = |from: i64, to: i64| {
+        db.sql(&format!(
+            "INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+             signature, delivered_at) SELECT 'checkpoint', {newer}, '{newer_hash}', 'sink-a', 1, \
+             '{me}', '{}', 'junk' || i, now() FROM generate_series({from}, {to}) i",
+            key.detached_signer().kid()
+        ))
+        .unwrap();
+    };
+    junk(1, DELIVERY_SCAN_MAX - 1);
+    assert_eq!(log.delivered_through().unwrap(), Some(first));
+    assert_eq!(log.rollback_view(None).unwrap().delivered_seq, Some(first));
+    junk(DELIVERY_SCAN_MAX, DELIVERY_SCAN_MAX);
+    let e = log.delivered_through().unwrap_err().to_string();
+    assert!(e.contains("do not verify"), "{e}");
+    let e = log.rollback_view(None).unwrap_err().to_string();
+    assert!(e.contains("do not verify"), "{e}");
+    // The prune guard fails closed too.
+    assert!(log
+        .prune_plan(PlanBound::Through(first), &sink_limits(None))
+        .is_err());
+}
+
 /// The lease judges the replication settings at every tick: `synchronous` without a
 /// standby named is refused (the node does not lead), and a leader whose standby names are
 /// emptied lets its lease go at the next tick; `synchronous_commit = off` is refused in every
@@ -454,6 +495,82 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     answer.store(0, Ordering::SeqCst);
     assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
     assert!(lease.fence().epoch().is_none());
+}
+
+/// Finding C4: when the connection a tick opens again finds a new timeline (a standby was
+/// promoted), the full check runs again before that tick's transaction, not at the next
+/// tick: the check the tick ran first was made before the connection showed the promotion.
+#[test]
+fn a_new_timeline_found_by_a_new_connection_is_checked_before_it_is_used() {
+    let Some(db) =
+        Bare::new("a_new_timeline_found_by_a_new_connection_is_checked_before_it_is_used")
+    else {
+        return;
+    };
+    let mut lease = db.lease("a", 30_000, 1_000, 1_000);
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    let Some(timeline) = lease.timeline() else {
+        eprintln!("skipped: this login may not read the timeline");
+        return;
+    };
+    // The answers of the check, one per run, then `Ok` for good.
+    let answers: Arc<std::sync::Mutex<Vec<u32>>> = Arc::default();
+    let calls = Arc::new(AtomicU32::new(0));
+    {
+        let (answers, calls) = (answers.clone(), calls.clone());
+        lease.set_reconnect_check(Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let next = answers.lock().unwrap().pop().unwrap_or(0);
+            match next {
+                0 => Ok(()),
+                1 => Err(RollbackVerdict::Unavailable("the sink is down".into())),
+                _ => Err(RollbackVerdict::Rollback(
+                    "the head is behind the sink".into(),
+                )),
+            }
+        }));
+    }
+    // The check before the tick passes; the new connection then finds another timeline, and
+    // the check it owes cannot be made: the tick renews nothing.
+    *answers.lock().unwrap() = vec![1, 0];
+    lease.reconnect_from_timeline_for_tests(Some(timeline + 1));
+    let out = lease.tick();
+    assert!(matches!(out, Err(AuditError::Storage(_))), "{out:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Once it can, the node leads again on that connection.
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // Again, and the second check finds a rollback: down in that tick, for good.
+    *answers.lock().unwrap() = vec![2, 0];
+    lease.reconnect_from_timeline_for_tests(Some(timeline + 1));
+    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert!(lease.fence().epoch().is_none());
+}
+
+/// Finding C5: a plain write of the store (here a delivery row) whose `COMMIT` came with the
+/// not-replicated warning answers `OutcomeUnknown`, as an append does: the row is in the
+/// primary and a caller must keep what the write did. Before, it was a plain storage error,
+/// which reads as "nothing written".
+#[test]
+fn a_plain_write_not_replicated_is_outcome_unknown() {
+    let Some(db) = Bare::new("a_plain_write_not_replicated_is_outcome_unknown") else {
+        return;
+    };
+    let key = issuer();
+    let (_lease, log) = led_log(&db, "sink-a", &key);
+    let (seq, hash) = checkpointed(&log, 4);
+    log.store()
+        .fail_next_write_commit(CommitFault::NotReplicated);
+    match log.record_delivery(DeliveryKind::Checkpoint, seq, &hash) {
+        Err(AuditError::OutcomeUnknown { found: false }) => {}
+        other => panic!("outcome unknown expected: {other:?}"),
+    }
+    assert_eq!(
+        log.delivered_through().unwrap(),
+        Some(seq),
+        "the row landed"
+    );
 }
 
 /// A `COMMIT` that came with a warning (Postgres sends one when it stopped waiting for a

@@ -1,6 +1,6 @@
 # Kubernetes hardening
 
-This page lists what the Helm chart in `deploy/helm/attenuo` does by default, what to add for production, and why it runs one replica. The install itself is in [Deploying](deploying.md#kubernetes-helm).
+This page lists what the Helm chart in `deploy/helm/attenuo` does by default, what to add for production, why it runs one replica on SQLite, and what changes on the experimental Postgres store ([below](#on-the-postgres-store)). The install itself is in [Deploying](deploying.md#kubernetes-helm).
 
 **How this page was checked.** Every default below was read from the chart's templates and `values.yaml` at the commit that added this page. `helm` and `kubectl` are not installed on the machine this page was written on, so the chart was **not rendered** here. `scripts/helm-smoke.sh --template` checks the rendered output for each default named here, and CI runs it (job `helm chart`), together with an install into a kind cluster. The values marked *new* were added after 0.2.1 and are not in the chart of the 0.2.1 tag.
 
@@ -8,12 +8,12 @@ This page lists what the Helm chart in `deploy/helm/attenuo` does by default, wh
 
 | Area | Default | Notes |
 |---|---|---|
-| Replicas | exactly 1, `strategy: Recreate` | No value changes it. See [Why one replica](#why-one-replica). |
+| Replicas | exactly 1, `strategy: Recreate` | On SQLite, the default, no value changes it. See [Why one replica](#why-one-replica). With `store.backend=postgres`, `store.replicas` (2 or more) and a rolling update ([below](#on-the-postgres-store)). |
 | User | `runAsNonRoot: true`, uid and gid 10001, `fsGroup: 10001` (`OnRootMismatch`) | The image's `attenuo` user. |
 | Privilege | `allowPrivilegeEscalation: false`, `privileged: false` (*new*: explicit), `capabilities: drop: ["ALL"]` | The server needs no capability: it listens on ports above 1024. |
 | Seccomp | `RuntimeDefault` on the pod | |
 | Root filesystem | `readOnlyRootFilesystem: true` | The only writable place is the data volume at `/var/lib/attenuo`, which is also the working directory. SQLite falls back to the working directory for temporary files when `/tmp` is not writable, so `audit compact` and `audit backup` run inside the pod. |
-| Service account | its own, `automountServiceAccountToken: false` | The server never talks to the Kubernetes API. It needs no Role. |
+| Service account | its own, `automountServiceAccountToken: false` | The server never talks to the Kubernetes API and needs no Role, unless `store.podLabel.enabled` ([below](#on-the-postgres-store)). |
 | Service links | `enableServiceLinks: false` (*new*) | Before, Kubernetes put `<SERVICE>_PORT` style variables for every Service in the namespace into the container. A Service named `attenuo--<x>` makes `ATTENUO__<X>_...` variables, which the server reads as config overrides and refuses at start. This was checked by starting the server with such variables: it exits with `environment overrides refused`. |
 | Admin API | listens on `127.0.0.1:9102` in the pod | No Service, no Ingress. Reach it with `kubectl port-forward`. `admin.service.enabled=true` opens it to the cluster; then add a NetworkPolicy. |
 | Metrics | off; when on, port 9100 with a ClusterIP Service of its own | Never on the main Service. No authentication: restrict it with a NetworkPolicy. |
@@ -91,9 +91,28 @@ What this costs:
 - **No horizontal scaling.** Do not add a HorizontalPodAutoscaler. Scale up the pod instead ([capacity](capacity.md)).
 - **A node failure is an outage** until Kubernetes gives up on the node and the volume can attach elsewhere. For a `ReadWriteOnce` cloud volume that can take minutes.
 
+## On the Postgres store
+
+With `store.backend=postgres` (experimental, [high availability](high-availability.md)) the chart changes these defaults. The template tests in CI check each of them; the chart was not installed on a cluster with Postgres.
+
+| Area | With Postgres | Notes |
+|---|---|---|
+| Replicas | `store.replicas`, 2 by default, at least 2; `RollingUpdate` with `maxSurge: 1`, `maxUnavailable: 0` | One pod leads, the others are standbys. A new pod starts before an old one stops. |
+| Placement | a preferred `podAntiAffinity` on `kubernetes.io/hostname` | So one node's loss takes at most one pod. Replaced by `affinity` when you set it. |
+| Data volume | none: an `emptyDir` for the working directory | Everything durable is in the database. `persistence.existingClaim` is refused. |
+| Issuer key | `issuerKey.existingSecret` required | Every pod must sign with the same key. |
+| Database credentials | `ATTENUO_STORE_PASSWORD` (and `ATTENUO_STORE_PRUNE_PASSWORD`) from Secrets you create; the CA from a Secret, mounted read-only | The config and the logs never hold the passwords. A URL with a password is refused by the chart. |
+| Schema | a pre-install and pre-upgrade Job runs `attenuo store migrate` with the migration login | The runtime pods never change the schema. The Job has no service account token, a read-only root filesystem and drops every capability. |
+| PodDisruptionBudget | always, `maxUnavailable: 1` | A drain takes one pod at a time and leaves one to lead. |
+| Routing | with `store.podLabel.enabled`, the main Service selects `attenuo.dev/role: leader` | Readiness stays `/readyz`, which a standby passes: healthy and routable are kept apart. |
+| Service account | with `store.podLabel.enabled`, the pod mounts its token, and a Role allows `patch` on `pods` in the namespace, nothing else | Kubernetes cannot limit the Role to the chart's own pods: a pod of this chart can relabel any pod of the namespace. Install the chart in a namespace of its own. |
+| NetworkPolicy | with `egress` set, a rule to `networkPolicy.postgresTo` on `postgresPort` (5432) | With the pod label on, also allow the API server in `egress`. |
+
+The database credential gives access to everything the servers keep, so protect it like the issuer key: [what a leaked runtime credential can do](high-availability.md#what-a-leaked-runtime-database-credential-can-do).
+
 ## Disruptions
 
-With one replica, a PodDisruptionBudget can only say "never evict" (`maxUnavailable: 0`). That is what `podDisruptionBudget.enabled=true` renders. Then `kubectl drain` and unattended node upgrades wait until someone deletes the pod by hand, at a time they choose. Without it, a drain evicts the pod at once and it restarts elsewhere with the gap above. Pick the one that fits how you run node maintenance. Both are off by default because a budget that blocks drains surprises cluster operators.
+On the Postgres store the budget is always on, with `maxUnavailable: 1` (above). On SQLite, with one replica, a PodDisruptionBudget can only say "never evict" (`maxUnavailable: 0`). That is what `podDisruptionBudget.enabled=true` renders. Then `kubectl drain` and unattended node upgrades wait until someone deletes the pod by hand, at a time they choose. Without it, a drain evicts the pod at once and it restarts elsewhere with the gap above. Pick the one that fits how you run node maintenance. Both are off by default because a budget that blocks drains surprises cluster operators.
 
 ## Not covered here
 

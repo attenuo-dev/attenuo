@@ -21,12 +21,12 @@
 //!    holds up a renewal), locked and read again, given to this node with the epoch one more,
 //!    then `cluster_epoch` is raised to it, after an `EXCLUSIVE` lock on that table. The lock
 //!    waits for every write that holds the share lock, and a write that comes after it queues
-//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a write
-//!    of the old epoch commits before the takeover or is refused after it.
+//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a
+//!    write of the old epoch commits before the takeover or is refused after it.
 //! 3. *Fence every write.* The first statement of every write transaction of the stores is
 //!    `SELECT cluster_fence($mine)`, which reads `cluster_epoch` at that epoch `FOR SHARE` as
-//!    the schema's owner; false: [`AuditError::LeaderFenced`] and a rollback. The triggers check it again: an audit row
-//!    or a head of another epoch than the leader's is refused.
+//!    the schema's owner; false: [`AuditError::LeaderFenced`] and a rollback. The triggers
+//!    check it again: an audit row or a head of another epoch than the leader's is refused.
 //! 4. *Fence the enforcement reads.* The lease checks, approval-token signing, and the admin
 //!    and export reads compare the epoch in the snapshot they read; another epoch:
 //!    [`AuditError::NotLeader`].
@@ -173,8 +173,11 @@ struct FenceState {
     /// ([`Fence::require_admission`]).
     admission_required: bool,
     /// What the server let act at the epoch held, as the node takes over: cleared with the
-    /// epoch, and by an epoch that changes.
+    /// epoch, by an epoch that changes, and by a renewal after the self-fence came.
     admission: Option<Admission>,
+    /// A renewal at the same epoch came after the self-fence and withdrew an admission
+    /// ([`Fence::take_lapse`]).
+    lapsed: bool,
     /// Tests: the admission the last deposition cleared, which [`Fence::pin_for_tests`]
     /// gives back at the same epoch (a node whose clock stopped has not noticed it).
     #[cfg(any(test, feature = "testing"))]
@@ -421,8 +424,8 @@ impl Fence {
     }
 
     /// Whether the store's own threads may act now ([`FenceScope::Background`]): the
-    /// node leads, and the takeover of its epoch reloaded its keys (always, when the fence
-    /// does not require admission).
+    /// node leads, and the takeover of its epoch put its keys in force and passed its digest
+    /// check (always, when the fence does not require admission).
     pub fn background_allowed(&self) -> bool {
         let s = self.state();
         match Self::acting_in(&s) {
@@ -441,8 +444,9 @@ impl Fence {
         self.move_to(epoch, term, attempt, Phase::Takeover)
     }
 
-    /// That attempt has reloaded its keys: the store's own threads may act too. False when
-    /// the fence does not hold `epoch`, or that attempt is not under way.
+    /// That attempt has put its keys in force and passed its digest check (the server calls
+    /// this right before the promotion record): the store's own threads may act too. False
+    /// when the fence does not hold `epoch`, or that attempt is not under way.
     pub fn open_background(&self, epoch: u64, term: u64, attempt: u64) -> bool {
         self.move_to(epoch, term, attempt, Phase::Background)
     }
@@ -452,6 +456,13 @@ impl Fence {
     /// attempt is not under way.
     pub fn admit(&self, epoch: u64, term: u64, attempt: u64) -> bool {
         self.move_to(epoch, term, attempt, Phase::Serving)
+    }
+
+    /// Whether a renewal after the self-fence withdrew the admission since the last call:
+    /// the node leads at the same epoch again, but the term before the lapse is over, so the
+    /// server serves only once a new takeover is done. Cleared by the call.
+    pub fn take_lapse(&self) -> bool {
+        std::mem::take(&mut self.state().lapsed)
     }
 
     /// Nothing is admitted any more (a failed takeover, a step down).
@@ -492,11 +503,18 @@ impl Fence {
         ok
     }
 
-    /// Lead with `epoch` until `until`.
+    /// Lead with `epoch` until `until`. A renewal after the self-fence came (the node could
+    /// not act for a while, though no other node took the epoch) withdraws the admission: the
+    /// work of the term before the lapse acts no more, and the server takes the epoch up as a
+    /// new term ([`take_lapse`](Self::take_lapse)).
     fn set(&self, epoch: i64, until: Instant) {
         let mut s = self.state();
+        let acting = Self::acting_in(&s).is_ok();
         if s.epoch != Some(epoch) {
             s.admission = None;
+        } else if !acting && s.admission.is_some() {
+            s.admission = None;
+            s.lapsed = true;
         }
         s.epoch = Some(epoch);
         s.until = Some(until);
@@ -885,6 +903,19 @@ impl LeaderLease {
         out
     }
 
+    /// [`conn`](Self::conn), and when opening it found the full rollback check owed (a new
+    /// timeline: a standby was promoted), that check first, as [`gate`](Self::gate) runs it
+    /// before a tick: no transaction runs on a connection to a promoted standby before the
+    /// check passed (finding C4). Not while the node steps down after a rollback it found
+    /// (the step down's own transaction).
+    fn checked_conn(&mut self) -> Result<&mut PgConn, AuditError> {
+        self.conn()?;
+        if self.check_owed && self.rollback.is_none() {
+            self.gate()?;
+        }
+        self.conn()
+    }
+
     /// The open connection, opened again when it broke.
     fn conn(&mut self) -> Result<&mut PgConn, AuditError> {
         if self.conn.as_ref().is_some_and(|c| !c.usable(Duration::MAX)) {
@@ -965,7 +996,7 @@ impl LeaderLease {
         #[cfg(not(any(test, feature = "testing")))]
         let offset = 0i64;
         let mut measured = None;
-        let conn = self.conn()?;
+        let conn = self.checked_conn()?;
         let before = conn.warnings();
         let deadline = Deadline::after(budget);
         let mut tx = Tx {
@@ -1394,6 +1425,16 @@ impl LeaderLease {
         })
     }
 
+    /// Tests: drop the lease's connection on this side (the next transaction opens a new
+    /// one), and take `timeline` as the one the last connection read, so that the new
+    /// connection finds the timeline changed when it differs.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn reconnect_from_timeline_for_tests(&mut self, timeline: Option<i64>) {
+        self.conn = None;
+        self.timeline = timeline;
+    }
+
     /// Tests: the backend process id of the lease's connection (opened if needed).
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
@@ -1466,6 +1507,27 @@ pub fn lead_for_tests(config: &PostgresConfig) -> Result<Fence, AuditError> {
 
 #[cfg(test)]
 mod tests {
+    /// A renewal at the same epoch after the self-fence came withdraws the admission and
+    /// says so once (finding A4); one before it keeps it.
+    #[test]
+    fn a_renewal_after_the_self_fence_withdraws_the_admission() {
+        let f = Fence::new();
+        f.require_admission();
+        let later = || Instant::now() + Duration::from_secs(3600);
+        f.set(1, later());
+        assert!(f.begin_takeover(1, 1, 1));
+        assert!(f.admit(1, 1, 1));
+        f.set(1, later());
+        assert_eq!(f.admitted(), Some((1, 1)), "a renewal in time withdrew it");
+        assert!(!f.take_lapse());
+        f.set(1, Instant::now());
+        assert_eq!(f.epoch(), None, "the self-fence came");
+        f.set(1, later());
+        assert_eq!(f.admitted(), None);
+        assert!(f.take_lapse());
+        assert!(!f.take_lapse(), "said twice");
+    }
+
     use super::*;
 
     #[test]

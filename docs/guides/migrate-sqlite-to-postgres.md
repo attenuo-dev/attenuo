@@ -10,7 +10,7 @@ cargo install attenuo-cli --features postgres
 
 A build without it prints that `attenuo store` is not available and exits 1.
 
-The Postgres store is not reachable from the server's config file yet (PR 11 of the [Postgres and HA plan](../design/postgres-ha-plan.md)). Until then this guide is for trying the import and for preparing a move; a server runs on the result only through the Rust API.
+A server runs on the result with [`[store] backend = "postgres"`](../reference/config.md#store), which is experimental ([High availability](high-availability.md)).
 
 ## What you need
 
@@ -76,7 +76,7 @@ What it does, in order:
 1. Opens the file read-only under the server's lock, and checks it: its schema version, `PRAGMA integrity_check`, its tables and columns, its `audit_meta` keys, every value's type. A NUL byte in text, a record holding U+0000, or a value over 16 MiB is refused with its table and the row's key.
 2. Verifies the audit log with your JWKS: the hash chain, every checkpoint and every prune anchor.
 3. Checks the schema: this build's version, every audit trigger on, empty, and owned by the login.
-4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there, no server opens the schema and no node takes it over.
+4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there and not `done`, no server opens the schema, and a node that tries to take the lead refuses. A node already waiting as a standby waits for the copy, and then refuses to lead, as its budget keys are not the imported ones: restart it.
 5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry.
 6. Reads it all back in the same transaction: each table's digest must equal the file's, and the copy must verify with your JWKS just as the file did. Only then is the mark set to `done` and the transaction committed.
 
@@ -96,11 +96,11 @@ Exit 0 means the copy is committed and checked. The file was not changed.
 
 ### 6. Start on Postgres
 
-The first node to start leads (no node led the schema before). It ships the newest checkpoint to `[audit.sink]` again, since the delivery record starts empty, and a prune waits for that delivery. Check the log on the new store with `attenuo audit verify` against the server.
+Replace `[audit] sqlite_path` (and `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem`) in the config with a `[store]` section ([High availability](high-availability.md#set-it-up-step-by-step), step 4). The first node to start leads (no node led the schema before). It ships the newest checkpoint to `[audit.sink]` again, since the delivery record starts empty, and a prune waits for that delivery. Check the log on the new store with `attenuo audit verify` against the server.
 
 ## If the import stops halfway
 
-If the import fails after step 4 (the connection drops, Postgres stops, the file changed meanwhile (`source_changed`), the copy read back differs (`copy_differs`)), it exits 3 and prints `THE IMPORT DID NOT FINISH`. The copy's transaction was rolled back, so the schema holds only the `pending` mark, and no server starts on it: a server says `an attenuo store import into this Postgres schema did not finish`. Run the same import again; it starts over. Or drop the schema and migrate it again. The file was not changed either way.
+If the import fails after step 4 (the connection drops, Postgres stops, the file changed meanwhile (`source_changed`), the copy read back differs (`copy_differs`)), it exits 3 and prints `THE IMPORT DID NOT FINISH`. The copy's transaction was rolled back, so the schema holds only the `pending` mark, and no server starts on it: a server says `an attenuo store import into this Postgres schema did not finish`. Run the same import again; it starts over. Or drop the schema and migrate it again. The file was not changed either way. When the cause is a check that refused during the copy (`source_changed`, `copy_differs`), the message says so: find out why before you run it again, as a new schema would not help.
 
 If the connection drops at the very end, while Postgres commits the copy, or Postgres commits it with the warning that a synchronous standby did not confirm it, the import cannot tell from the answer whether the copy is in. It reads the marker again on a new connection. If the marker says `pending`, it is the case above (exit 3). If it says `done`, the copy is in: the import exits 4 and prints `THE IMPORT'S COMMIT WAS NOT CONFIRMED`. With a standby, check that the standby has the marker as `done` before you start a server; if it does not, drop the schema, migrate it again and run the import again. If the marker cannot be read, it also exits 4: read the marker yourself.
 
@@ -134,7 +134,8 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 | `schema_version` | The file, or the Postgres schema, is not at this build's version. | For the file: start this version's server on it once, stop it, then import. For the schema: run this build's `store migrate`. |
 | `unknown_schema` | A table, a column or an `audit_meta` key this build does not know, in the file or the schema. | Use the attenuo version that wrote the file; import into a schema `store migrate` made. |
 | `latched` | The file holds a single-writer latch marker, or an acknowledgement not in the log yet ([ADR-0038](../decisions/0038-single-writer-latch.md)). | Look into it with `attenuo audit single-writer`, start the server on the file once so it records the acknowledgement, stop it, then import. |
-| `bad_value` | A value Postgres cannot hold: a NUL byte in text, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head. The message names the table and the key. | Such a log cannot be imported as it is. |
+| `bad_value` | A value Postgres cannot hold: a NUL byte in text, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head, a value a `CHECK` of the Postgres table refuses (a negative counter, a span count of 0, a blind key not 32 bytes long). The message names the table, the key and the column. | Such a log cannot be imported as it is. |
+| `tail_ahead` | An entry after the last checkpoint is timed more than 10 minutes ahead of this host's clock. No checkpoint signs it, so nothing vouches for its time, and a prune would wait for it. | Check the clocks of this host and of the server that wrote the file. If the time is right, start the server on the file until it signs a checkpoint past that entry, stop it, then import. |
 | `source_unverified` | The log does not verify with the keys given. | Give the JWKS with every retired key. If it still fails, run `attenuo audit verify` on a backup: the file was changed outside attenuo. |
 | `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
 | `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |

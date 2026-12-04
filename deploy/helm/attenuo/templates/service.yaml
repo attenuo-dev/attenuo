@@ -12,6 +12,11 @@ spec:
   type: {{ .Values.service.type }}
   selector:
     {{- include "attenuo.selectorLabels" . | nindent 4 }}
+    {{- if .Values.store.podLabel.enabled }}
+    # The leader only: the server sets this label on its own pod while it leads
+    # (store.podLabel). A routing hint, not the fence: a standby answers 503 not_leader.
+    attenuo.dev/role: leader
+    {{- end }}
   ports:
     - name: http
       port: {{ .Values.service.port }}

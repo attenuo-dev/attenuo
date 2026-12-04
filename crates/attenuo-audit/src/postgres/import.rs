@@ -481,7 +481,9 @@ pub enum ImportError {
     /// Postgres's warning that the wait for a synchronous standby was cancelled. `committed`
     /// is what the marker read afterwards on a new connection says: `Some(true)` when the
     /// copy is in the target (it may not have reached a standby), `None` when the marker
-    /// could not be read. (When the marker says the copy did not commit, the answer is
+    /// could not be read, or the copy's transaction was still open (a `COMMIT` that waits
+    /// for a synchronous standby), so the copy may still commit. (When the marker, read
+    /// after the copy's transaction ended, says the copy did not commit, the answer is
     /// [`ImportError::Unfinished`].)
     #[error("{}", not_confirmed(*.committed, .detail))]
     NotConfirmed {
@@ -506,10 +508,14 @@ fn not_confirmed(committed: Option<bool>, detail: &str) -> String {
              import again"
         ),
         _ => format!(
-            "the copy's commit did not answer ({detail}), and the marker could not be read \
-             afterwards: the copy may or may not be in the target. Read the marker \
-             `{IMPORT_MARKER_KEY}` in the schema's `audit_meta`: `done` means the copy \
-             committed, `pending` that it did not (run the import again)"
+            "the copy's commit did not answer ({detail}), and its outcome could not be read \
+             afterwards (the marker could not be read, or the copy's transaction was still \
+             open, as a commit that waits for a synchronous standby is): the copy may or may \
+             not be in the target, and may still commit. Do not run the import again, and do \
+             not start a server on it, before you know. Once no session of the import is left \
+             in `pg_stat_activity`, read the marker `{IMPORT_MARKER_KEY}` in the schema's \
+             `audit_meta`: `done` means the copy committed, `pending` that it did not (then \
+             run the import again)"
         ),
     }
 }
@@ -564,6 +570,12 @@ pub struct ImportOptions {
     /// Tests: the fault the copy's `COMMIT` meets.
     #[cfg(any(test, feature = "testing"))]
     commit_fault: Option<super::CommitFault>,
+    /// Tests: the copy's `COMMIT` does not answer and its transaction stays open.
+    #[cfg(any(test, feature = "testing"))]
+    commit_held: bool,
+    /// Tests: reading the source's leases for the report fails.
+    #[cfg(any(test, feature = "testing"))]
+    fail_lease_read: bool,
 }
 
 impl Default for ImportOptions {
@@ -575,6 +587,10 @@ impl Default for ImportOptions {
             hook: None,
             #[cfg(any(test, feature = "testing"))]
             commit_fault: None,
+            #[cfg(any(test, feature = "testing"))]
+            commit_held: false,
+            #[cfg(any(test, feature = "testing"))]
+            fail_lease_read: false,
         }
     }
 }
@@ -619,6 +635,24 @@ impl ImportOptions {
     #[doc(hidden)]
     pub fn fail_commit(mut self, fault: super::CommitFault) -> Self {
         self.commit_fault = Some(fault);
+        self
+    }
+
+    /// Tests: the copy's `COMMIT` does not answer in time, as one that still waits for a
+    /// synchronous standby: its transaction stays open, with its locks, until the import
+    /// returns.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_commit(mut self) -> Self {
+        self.commit_held = true;
+        self
+    }
+
+    /// Tests: reading the source's leases for the report fails.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_lease_read(mut self) -> Self {
+        self.fail_lease_read = true;
         self
     }
 
@@ -950,6 +984,61 @@ fn holds_nul_escape(record_json: &str) -> bool {
 /// store refuses and SQLite let through: a record holding U+0000, an export cursor past the
 /// head (`head_seq`, the newest retained entry, or the prune boundary).
 fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), ImportError> {
+    // A value a `CHECK` of the Postgres table refuses (finding D6): refused here, with its
+    // table, row and column, and not at its insert halfway through the copy.
+    let bad = |row: String, column: &str, value: String, rule: &str| {
+        refuse(
+            "bad_value",
+            format!(
+                "{} {row}: {column} is {value}, which the Postgres store refuses ({rule}); \
+                 this store cannot be imported as it is",
+                spec.name
+            ),
+        )
+    };
+    let column = |name: &str| spec.columns.iter().position(|(c, _)| *c == name);
+    let int_at = |name: &str| {
+        column(name).and_then(|i| match &values[i] {
+            Value::Int(v) => Some(*v),
+            _ => None,
+        })
+    };
+    let key = || match values.first() {
+        Some(Value::Text(t)) => format!("{:?}", t.chars().take(64).collect::<String>()),
+        Some(Value::Int(i)) => i.to_string(),
+        _ => String::new(),
+    };
+    let checks: &[(&str, i64, &str)] = match spec.name {
+        "audit" => &[("seq", 1, "seq > 0")],
+        "checkpoints" => &[("seq", 0, "seq >= 0")],
+        "audit_anchors" => &[("through_seq", 1, "through_seq > 0")],
+        "run_span_counts" => &[("spans", 1, "spans > 0")],
+        "audit_export_cursors" => &[
+            ("delivered_seq", 0, "delivered_seq >= 0"),
+            ("last_sent_seq", 0, "last_sent_seq >= 0"),
+            ("pending_dropped", 0, "pending_dropped >= 0"),
+            ("dropped_total", 0, "dropped_total >= 0"),
+            ("max_lag_records", 0, "max_lag_records >= 0"),
+        ],
+        _ => &[],
+    };
+    for (name, min, rule) in checks {
+        if let Some(v) = int_at(name).filter(|v| v < min) {
+            return Err(bad(key(), name, v.to_string(), rule));
+        }
+    }
+    if spec.name == "audit_export_cursors" {
+        if let Some(Value::Blob(b)) = column("blind_key").map(|i| &values[i]) {
+            if b.len() != 32 {
+                return Err(bad(
+                    key(),
+                    "blind_key",
+                    format!("{} bytes long", b.len()),
+                    "length(blind_key) = 32",
+                ));
+            }
+        }
+    }
     match spec.name {
         "audit" => {
             if let (Value::Int(seq), Value::Text(json)) = (&values[0], &values[16]) {
@@ -987,9 +1076,56 @@ fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), Im
 /// Every row the copy will read, read once before anything is written: a value the Postgres
 /// store cannot hold is refused here, with its table and key, and not halfway through the
 /// copy.
-fn prescan(source: &Source, head_seq: u64) -> Result<(), ImportError> {
+///
+/// An entry of the unsigned tail (after `last_signed`) timed more than [`TAIL_AHEAD`] ahead of
+/// `now` is refused too (`tail_ahead`, finding D7): no checkpoint vouches for its time, and a
+/// prune would wait for it.
+fn prescan(
+    source: &Source,
+    head_seq: u64,
+    last_signed: Option<u64>,
+    now: OffsetDateTime,
+) -> Result<(), ImportError> {
     for spec in TABLES.iter().chain([&AUDIT]) {
-        source.rows(spec, |values| row_check(spec, &values, head_seq))?;
+        source.rows(spec, |values| {
+            row_check(spec, &values, head_seq)?;
+            if spec.name == AUDIT.name {
+                tail_check(&values, last_signed, now)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// How far ahead of the importing host's clock an unsigned entry may be timed.
+const TAIL_AHEAD: Duration = Duration::from_secs(10 * 60);
+
+fn tail_check(
+    values: &[Value],
+    last_signed: Option<u64>,
+    now: OffsetDateTime,
+) -> Result<(), ImportError> {
+    let (Value::Int(seq), Value::Text(at)) = (&values[0], &values[3]) else {
+        return Ok(());
+    };
+    if last_signed.is_some_and(|s| u64::try_from(*seq).is_ok_and(|q| q <= s)) {
+        return Ok(());
+    }
+    let Ok(t) = OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339) else {
+        return Ok(());
+    };
+    if t > now + TAIL_AHEAD {
+        return Err(refuse(
+            "tail_ahead",
+            format!(
+                "audit seq {seq} is timed {at}, more than {} minutes ahead of this host's clock, \
+                 and no checkpoint signs it: check the clocks of this host and of the server \
+                 that wrote the file. Run the server on the file until it signs a checkpoint \
+                 past that entry, then import again",
+                TAIL_AHEAD.as_secs() / 60
+            ),
+        ));
     }
     Ok(())
 }
@@ -1034,7 +1170,12 @@ pub fn import_sqlite(
         ));
     }
     let head = source.head()?;
-    prescan(&source, head.as_ref().map_or(source.floor, |h| h.0))?;
+    prescan(
+        &source,
+        head.as_ref().map_or(source.floor, |h| h.0),
+        report.last_signed_seq,
+        OffsetDateTime::now_utc(),
+    )?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));
@@ -1093,7 +1234,16 @@ pub fn import_sqlite(
         Err(e) if options.dry_run => return Err(e),
         Err(ImportError::NotConfirmed { detail, .. }) => {
             // Settle it from the marker, read on a new connection: `done` is set in the
-            // copy's own transaction.
+            // copy's own transaction. The copy's connection is closed first, so that a
+            // transaction it left open ends with it (a `COMMIT` that still waits on the
+            // server does not end so; the tests' held commit stands for one).
+            #[cfg(any(test, feature = "testing"))]
+            let keep = options.commit_held;
+            #[cfg(not(any(test, feature = "testing")))]
+            let keep = false;
+            if !keep {
+                drop(conn);
+            }
             return Err(match marker_state(&connector, target, budget) {
                 Some(state) if state == "done" => ImportError::NotConfirmed {
                     committed: Some(true),
@@ -1111,12 +1261,19 @@ pub fn import_sqlite(
         Err(e) => return Err(ImportError::Unfinished(Box::new(e))),
     };
     out.copy_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    out.leases = lapse(&source, elapsed)?;
     Ok(out)
 }
 
-/// The `state` of the import marker of `target`, read on a new connection; `None` when it
-/// could not be read.
+/// The `state` of the import marker of `target`, read on a new connection once the copy's
+/// transaction is over; `None` when it could not be read, or when that transaction may still
+/// be open.
+///
+/// A `COMMIT` whose answer did not come in time may still be running on the server: one
+/// that waits for a synchronous standby has its commit record written, but is not visible
+/// to other sessions until the standby answers (or the wait is cancelled), and then commits.
+/// Its marker reads `pending` meanwhile, which would be read as "the copy did not commit".
+/// The copy's transaction holds the `migrate` lock to its end, so the marker is read under
+/// that lock, taken with a short wait; when the lock is not had, the outcome stays open.
 fn marker_state(
     connector: &Connector,
     target: &PostgresConfig,
@@ -1124,6 +1281,16 @@ fn marker_state(
 ) -> Option<String> {
     let mut conn = connector.connect().ok()?;
     let mut tx = begin(&mut conn, &target.schema, budget).ok()?;
+    let locked = tx
+        .batch(&format!(
+            "SET LOCAL lock_timeout = {}",
+            MARKER_LOCK_WAIT.as_millis()
+        ))
+        .and_then(|()| tx.lock_keys([("migrate", Vec::new())]));
+    if locked.is_err() {
+        let _ = end(&mut tx, false);
+        return None;
+    }
     let state = tx
         .query_opt(
             "SELECT value::json ->> 'state' FROM audit_meta WHERE key = $1",
@@ -1139,6 +1306,9 @@ fn marker_state(
     Some(state)
 }
 
+/// How long [`marker_state`] waits for the copy's transaction to end.
+const MARKER_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// `BEGIN` with the import's timeouts: the client's deadline per statement is `budget`, and
 /// so is the server's `statement_timeout`; an idle gap in the transaction (the source read
 /// between two statements) may last a minute; `transaction_timeout` is off for it.
@@ -1150,7 +1320,7 @@ fn begin<'c>(
     let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
     let mut sql = format!(
         "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL client_min_messages = warning; \
-         SET LOCAL statement_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {};",
+         SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {};",
         ms(budget),
         ms(budget.max(Duration::from_secs(60)))
     );
@@ -1343,7 +1513,8 @@ fn copy(
     let mut tx = begin(conn, &target.schema, budget)?;
     let out = (|| -> Result<ImportReport, ImportError> {
         check_target(&mut tx)?;
-        // No node takes the schema over while the copy runs: a takeover updates these rows.
+        // A takeover waits for the copy: it updates these rows, locked here to the copy's end.
+        // (It then refuses the `pending` or imported schema: the marker, the budget keys.)
         tx.execute("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE", &[])?;
         tx.execute("SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE", &[])?;
         let mut digests: Vec<TableDigest> = Vec::new();
@@ -1503,7 +1674,9 @@ fn copy(
         let position = positions
             .unwrap_or(0)
             .max(source.approvals_sequence.unwrap_or(0));
-        if position >= 1 {
+        // `setval` is not rolled back with the transaction: a dry run leaves the sequences as
+        // they were (finding D4).
+        if position >= 1 && !options.dry_run {
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('approvals', 'position'), $1, true)",
                 &[&position],
@@ -1512,7 +1685,7 @@ fn copy(
         let ids: Option<i64> = tx
             .query_one("SELECT max(id) FROM notice_outbox", &[])
             .and_then(|r| get(&r, 0))?;
-        if let Some(id) = ids.filter(|&i| i >= 1) {
+        if let Some(id) = ids.filter(|&i| i >= 1 && !options.dry_run) {
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('notice_outbox', 'id'), $1, true)",
                 &[&id],
@@ -1545,6 +1718,9 @@ fn copy(
             &[&marker],
         )?;
         super::migrations::audit_ready(&mut tx)?;
+        // The leases against the clock, before the commit: a failure to read them fails the
+        // copy, which commits nothing, and never an import that is done (finding D3).
+        let leases = lapse(source, started.elapsed(), options)?;
         options.step(ImportStep::Verified, pid)?;
         Ok(ImportReport {
             source: source.path().to_path_buf(),
@@ -1559,7 +1735,7 @@ fn copy(
             bytes_copied: bytes,
             dpop_max_iat: source.dpop_max_iat.clone(),
             copy_millis: 0,
-            leases: LeaseLapse::default(),
+            leases,
             not_copied: NOT_COPIED.to_vec(),
         })
     })();
@@ -1568,6 +1744,16 @@ fn copy(
     let fault = options.commit_fault.take().filter(|_| commit);
     #[cfg(not(any(test, feature = "testing")))]
     let fault = None;
+    #[cfg(any(test, feature = "testing"))]
+    if commit && options.commit_held {
+        // Neither committed nor rolled back: the server keeps the transaction open until
+        // the connection goes, when the import returns.
+        tx.open = false;
+        return Err(ImportError::NotConfirmed {
+            committed: None,
+            detail: "the commit did not answer in time (test hook)".into(),
+        });
+    }
     let ended = if commit {
         end_copy(&mut tx, fault)
     } else {
@@ -1740,8 +1926,20 @@ fn copy_table(
     Ok(digest.finish())
 }
 
-/// The leases of the source against the clock now, `window` being how long the copy took.
-fn lapse(source: &Source, window: Duration) -> Result<LeaseLapse, ImportError> {
+/// The leases of the source against the clock now, `window` being how long the copy took
+/// (up to its commit).
+#[allow(unused_variables)]
+fn lapse(
+    source: &Source,
+    window: Duration,
+    options: &ImportOptions,
+) -> Result<LeaseLapse, ImportError> {
+    #[cfg(any(test, feature = "testing"))]
+    if options.fail_lease_read {
+        return Err(ImportError::Failed(AuditError::Storage(
+            "the leases could not be read (test hook)".into(),
+        )));
+    }
     let leases = TABLES
         .iter()
         .find(|t| t.name == "leases")
@@ -2012,4 +2210,40 @@ fn check_copy(
         )));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_nul_escape;
+
+    /// The import refuses a record holding the escape of U+0000 exactly when the store's own
+    /// append would (`log::storable`): every text of up to 8 characters over `\`, `u`, `0`
+    /// and `a`, so escaped backslashes, short escapes and longer runs are all there.
+    #[test]
+    fn the_import_and_the_store_agree_on_the_nul_escape() {
+        let alphabet = *b"\\u0a";
+        let mut checked = 0usize;
+        for len in 0..=8u32 {
+            for n in 0..4usize.pow(len) {
+                let mut k = n;
+                let text: String = (0..len)
+                    .map(|_| {
+                        let c = alphabet[k % 4];
+                        k /= 4;
+                        char::from(c)
+                    })
+                    .collect();
+                assert_eq!(
+                    holds_nul_escape(&text),
+                    super::super::log::storable(&text).is_err(),
+                    "{text:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 80_000);
+        assert!(holds_nul_escape(r#"{"a":"\u0000"}"#));
+        assert!(!holds_nul_escape(r#"{"a":"\\u0000"}"#));
+        assert!(holds_nul_escape(r#"{"a":"\\\u0000"}"#));
+    }
 }

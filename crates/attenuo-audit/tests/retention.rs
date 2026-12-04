@@ -680,6 +680,42 @@ fn the_plan_picks_the_largest_allowed_boundary() {
     assert_eq!(plan.anchor.unwrap().anchor.through_seq, 20);
 }
 
+/// A log whose entries are all too young, behind a sink (the SDK's prune walk-through: six
+/// records, a checkpoint every three, asked right after the appends). The plan names
+/// `prune_too_recent` once the sink has delivered any checkpoint, also one below the head; it
+/// names `sink_behind` only while the sink has delivered nothing, because then the sink's
+/// bound (0) is the tightest and no entry is left to judge by age. The server signs and ships
+/// checkpoints after the append returns, so a client that wants the age answer waits for
+/// `sink_delivered_through` first.
+#[test]
+fn a_young_log_behind_a_sink_names_the_sink_only_while_nothing_is_delivered() {
+    let issuer = issuer();
+    let log = log_of(&issuer, 3, 6);
+    let young = |delivered_through| PruneLimits {
+        sink: Some(SinkProgress {
+            degraded: false,
+            delivered_through,
+        }),
+        now: t0(),
+        ..limits()
+    };
+    for (delivered, expected) in [
+        (None, "sink_behind"),
+        (Some(3), "prune_too_recent"),
+        (Some(6), "prune_too_recent"),
+    ] {
+        let plan = log
+            .prune_plan(PlanBound::Through(u64::MAX), &young(delivered))
+            .unwrap();
+        assert_eq!(plan.guards.requested, 6);
+        assert_eq!(
+            (plan.through, plan.guards.limited_by),
+            (None, Some(expected)),
+            "delivered through {delivered:?}"
+        );
+    }
+}
+
 // --- crashes --------------------------------------------------------------------------------
 
 /// A failure at each of the six steps of the transaction rolls it back whole: no record, no

@@ -475,8 +475,9 @@ const _: () = assert!(
 
 /// The lease-store tables the runtime role works on, granted to `attenuo_runtime` by
 /// [`migrate`] when that role exists.
-/// `run_spans` is granted apart, without `UPDATE`.
-const RUNTIME_TABLES: &[&str] = &[
+/// `run_spans` is granted apart, without `UPDATE`. The start-up privilege check refuses a login
+/// with more than these grants (`privileges::granted`, which must change with them).
+pub(super) const RUNTIME_TABLES: &[&str] = &[
     "leases",
     "lease_bindings",
     "lease_subjects",
@@ -737,53 +738,56 @@ pub(crate) fn migrate(
     }
 }
 
-/// The triggers of the audit tables and of the span index, by name, each name used once in
-/// the schema (ADR-0037 section 8): every one must be there and enabled for a store to open.
-const AUDIT_TRIGGERS: &[&str] = &[
-    "audit_no_update",
-    "audit_no_truncate",
-    "audit_delete",
-    "audit_chain",
-    "audit_head_covers",
-    "checkpoints_no_update",
-    "checkpoints_no_truncate",
-    "checkpoints_delete",
-    "checkpoints_insert",
-    "audit_head_no_insert_delete",
-    "audit_head_no_truncate",
-    "audit_head_forward",
-    "audit_head_names_the_top",
-    "audit_pending_insert",
-    "audit_pending_no_update",
-    "audit_pending_no_truncate",
-    "audit_pending_delete",
-    "audit_anchors_insert",
-    "audit_anchors_no_delete",
-    "audit_anchors_no_truncate",
-    "audit_anchors_update",
-    "audit_meta_changes",
-    "audit_meta_no_truncate",
-    "audit_export_cursors_guard",
-    "run_spans_no_update",
-    "cluster_epoch_no_insert_delete",
-    "cluster_epoch_no_truncate",
-    "cluster_epoch_takeover",
-    "cluster_epoch_agrees",
-    "cluster_lease_no_insert_delete",
-    "cluster_lease_no_truncate",
-    "cluster_lease_renew_or_take",
-    "cluster_lease_agrees",
-    "cluster_in_force_insert",
-    "cluster_in_force_no_change",
-    "cluster_in_force_no_truncate",
-    "audit_key_ceilings_insert",
-    "audit_key_ceilings_no_change",
-    "audit_key_ceilings_no_truncate",
-    "cluster_nodes_changes",
-    "cluster_nodes_no_truncate",
-    "checkpoint_deliveries_insert",
-    "checkpoint_deliveries_no_change",
-    "checkpoint_deliveries_no_truncate",
+/// The triggers of the audit tables and of the span index: name, table and function, each
+/// name used once in the schema (ADR-0037 section 8). Every one must be there, enabled, on its
+/// table and calling its function in the schema, and no other trigger may be on a table the
+/// server uses, for a store to open.
+#[rustfmt::skip]
+const AUDIT_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("audit_no_update", "audit", "audit_refuse"),
+    ("audit_no_truncate", "audit", "audit_refuse"),
+    ("audit_delete", "audit", "audit_delete_guard"),
+    ("audit_chain", "audit", "audit_chain_check"),
+    ("audit_head_covers", "audit", "audit_head_check"),
+    ("checkpoints_no_update", "checkpoints", "audit_refuse"),
+    ("checkpoints_no_truncate", "checkpoints", "audit_refuse"),
+    ("checkpoints_delete", "checkpoints", "checkpoint_delete_guard"),
+    ("checkpoints_insert", "checkpoints", "checkpoint_insert_guard"),
+    ("audit_head_no_insert_delete", "audit_head", "audit_refuse"),
+    ("audit_head_no_truncate", "audit_head", "audit_refuse"),
+    ("audit_head_forward", "audit_head", "audit_head_grows"),
+    ("audit_head_names_the_top", "audit_head", "audit_head_check"),
+    ("audit_pending_insert", "audit_pending", "audit_pending_check"),
+    ("audit_pending_no_update", "audit_pending", "audit_refuse"),
+    ("audit_pending_no_truncate", "audit_pending", "audit_refuse"),
+    ("audit_pending_delete", "audit_pending", "audit_pending_delete_guard"),
+    ("audit_anchors_insert", "audit_anchors", "audit_anchor_insert_guard"),
+    ("audit_anchors_no_delete", "audit_anchors", "audit_refuse"),
+    ("audit_anchors_no_truncate", "audit_anchors", "audit_refuse"),
+    ("audit_anchors_update", "audit_anchors", "audit_anchor_update_guard"),
+    ("audit_meta_changes", "audit_meta", "audit_meta_guard"),
+    ("audit_meta_no_truncate", "audit_meta", "audit_refuse"),
+    ("audit_export_cursors_guard", "audit_export_cursors", "audit_export_cursor_guard"),
+    ("run_spans_no_update", "run_spans", "run_spans_no_update"),
+    ("cluster_epoch_no_insert_delete", "cluster_epoch", "cluster_refuse"),
+    ("cluster_epoch_no_truncate", "cluster_epoch", "cluster_refuse"),
+    ("cluster_epoch_takeover", "cluster_epoch", "cluster_epoch_guard"),
+    ("cluster_epoch_agrees", "cluster_epoch", "cluster_agrees"),
+    ("cluster_lease_no_insert_delete", "cluster_lease", "cluster_refuse"),
+    ("cluster_lease_no_truncate", "cluster_lease", "cluster_refuse"),
+    ("cluster_lease_renew_or_take", "cluster_lease", "cluster_lease_guard"),
+    ("cluster_lease_agrees", "cluster_lease", "cluster_agrees"),
+    ("cluster_in_force_insert", "cluster_in_force", "cluster_in_force_guard"),
+    ("cluster_in_force_no_change", "cluster_in_force", "audit_refuse"),
+    ("cluster_in_force_no_truncate", "cluster_in_force", "audit_refuse"),
+    ("audit_key_ceilings_insert", "audit_key_ceilings", "audit_key_ceiling_guard"),
+    ("audit_key_ceilings_no_change", "audit_key_ceilings", "audit_refuse"),
+    ("audit_key_ceilings_no_truncate", "audit_key_ceilings", "audit_refuse"),
+    ("cluster_nodes_changes", "cluster_nodes", "cluster_nodes_guard"),
+    ("cluster_nodes_no_truncate", "cluster_nodes", "cluster_refuse"),
+    ("checkpoint_deliveries_insert", "checkpoint_deliveries", "checkpoint_delivery_guard"),
+    ("checkpoint_deliveries_no_change", "checkpoint_deliveries", "audit_refuse"),
+    ("checkpoint_deliveries_no_truncate", "checkpoint_deliveries", "audit_refuse"),
 ];
 
 /// Refuse a schema at the current version that is not one this build made: one a build of
@@ -845,22 +849,69 @@ pub(super) fn audit_ready(tx: &mut Tx<'_>) -> Result<(), AuditError> {
             )));
         }
     }
+    // Every trigger on a table of the schema but the ones Postgres makes for its own
+    // constraints, with its table, its function and whether it fires.
     let rows = tx.query(
-        "SELECT t.tgname::text FROM pg_catalog.pg_trigger t \
+        "SELECT t.tgname::text, c.relname::text, p.proname::text, \
+         p.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()), \
+         t.tgenabled IN ('O', 'A') \
+         FROM pg_catalog.pg_trigger t \
          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
          WHERE c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
-           AND t.tgenabled IN ('O', 'A')",
+           AND NOT t.tgisinternal",
         &[],
     )?;
-    let mut enabled = std::collections::BTreeSet::new();
+    let mut found = Vec::with_capacity(rows.len());
     for r in &rows {
-        let name: String = get(r, 0)?;
-        enabled.insert(name);
+        let row: (String, String, String, bool, bool) =
+            (get(r, 0)?, get(r, 1)?, get(r, 2)?, get(r, 3)?, get(r, 4)?);
+        found.push(row);
+    }
+    triggers_verdict(&found)
+}
+
+/// The verdict on the triggers found on the schema's tables: `(name, table, function,
+/// function in the schema, enabled)` each.
+fn triggers_verdict(found: &[(String, String, String, bool, bool)]) -> Result<(), AuditError> {
+    let expected = |name: &str, table: &str, function: &str, own: bool| {
+        own && AUDIT_TRIGGERS
+            .iter()
+            .any(|(n, t, f)| *n == name && *t == table && *f == function)
+    };
+    // The tables the server uses: those of the expected triggers and those the migration
+    // grants its logins. A table of the schema that is none of these is not read or written
+    // by the server, so a trigger on it changes nothing the server relies on.
+    let grants = super::privileges::granted(true, true);
+    let store_table = |table: &str| {
+        AUDIT_TRIGGERS.iter().any(|(_, t, _)| *t == table)
+            || grants.iter().any(|g| {
+                g.split_once(' ')
+                    .is_some_and(|(_, on)| on.split('(').next() == Some(table))
+            })
+    };
+    let unexpected: Vec<String> = found
+        .iter()
+        .filter(|(n, t, f, own, _)| store_table(t) && !expected(n, t, f, *own))
+        .map(|(n, t, f, _, _)| format!("{n} on {t} calling {f}"))
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(AuditError::Storage(format!(
+            "the Postgres schema has triggers this build did not make, or made on another \
+             table or with another function ({}): a trigger can change or hide what is \
+             written to the audit tables; drop them (or restore the schema from a migration) \
+             and run `attenuo store migrate`",
+            unexpected.join(", ")
+        )));
     }
     let missing: Vec<&str> = AUDIT_TRIGGERS
         .iter()
-        .copied()
-        .filter(|n| !enabled.contains(*n))
+        .filter(|(n, t, f)| {
+            !found
+                .iter()
+                .any(|(fn_, ft, ff, own, on)| fn_ == n && ft == t && ff == f && *own && *on)
+        })
+        .map(|(n, _, _)| *n)
         .collect();
     if !missing.is_empty() {
         return Err(AuditError::Storage(format!(

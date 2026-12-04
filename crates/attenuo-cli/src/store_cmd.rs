@@ -188,17 +188,13 @@ mod imp {
                 Ok(Outcome::No)
             }
             Err(e @ ImportError::Unfinished(_)) => {
-                let text = render::escape_controls(&e.to_string());
+                let (v, lines) = unfinished(&e, &c.schema);
                 if json {
-                    print_json(&json!({"ok": false, "unfinished": text, "code": e.code()}))?;
+                    print_json(&v)?;
                 } else {
-                    errln!("THE IMPORT DID NOT FINISH: {text}");
-                    errln!(
-                        "The Postgres schema {} holds only the import's marker (pending): no \
-                         server opens it. Run the import again (it starts over), or drop the \
-                         schema and migrate it again. The SQLite file was not changed.",
-                        c.schema
-                    );
+                    for l in lines {
+                        errln!("{l}");
+                    }
                 }
                 Ok(Outcome::Exit(UNFINISHED))
             }
@@ -263,6 +259,14 @@ mod imp {
                 .map_or_else(|| "none".to_string(), |s| s.to_string()),
             v.unsigned_tail
         ));
+        if v.unsigned_tail > 0 {
+            out.push(format!(
+                "warning:       the {} newest entries are not signed by a checkpoint: they are \
+                 copied as they are, and the first leader signs them in its first checkpoint. \
+                 Their times were checked against this host's clock only",
+                v.unsigned_tail
+            ));
+        }
         out.push(format!(
             "copied:        {} bytes of values in {} ms (with the check after it)",
             r.bytes_copied, r.copy_millis
@@ -284,5 +288,104 @@ mod imp {
             out.push(format!("  - {n}"));
         }
         out
+    }
+
+    /// What an import that failed after it marked the schema prints: the JSON answer and the
+    /// lines for a person. A check that refused inside the copy (finding D5) keeps exit 3,
+    /// as the marker is `pending`, but gives the refusal's advice: a new schema would not help.
+    pub(super) fn unfinished(e: &ImportError, schema: &str) -> (Value, Vec<String>) {
+        let ImportError::Unfinished(inner) = e else {
+            unreachable!("only an unfinished import is printed so")
+        };
+        if let ImportError::Refused { .. } = **inner {
+            let code = inner.code().unwrap_or_default();
+            let text = render::escape_controls(&inner.to_string());
+            let v = json!({"ok": false, "code": code,
+                           "unfinished": format!("a check refused during the copy: {text}"),
+                           "refused": {"code": code, "detail": text}});
+            return (
+                v,
+                vec![
+                    format!("THE IMPORT DID NOT FINISH, a check refused during the copy: {text}"),
+                    format!(
+                        "This run's copy was rolled back and wrote nothing to the Postgres \
+                         schema {schema} but the import's marker, which no server opens while \
+                         it is pending. Fix what the refusal names, then run the import again \
+                         (it starts over). The SQLite file was not changed."
+                    ),
+                ],
+            );
+        }
+        let text = render::escape_controls(&e.to_string());
+        (
+            json!({"ok": false, "unfinished": text, "code": e.code()}),
+            vec![
+                format!("THE IMPORT DID NOT FINISH: {text}"),
+                format!(
+                    "The Postgres schema {schema} holds only the import's marker (pending): no \
+                     server opens it. Run the import again (it starts over), or drop the \
+                     schema and migrate it again. The SQLite file was not changed."
+                ),
+            ],
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_refusal_inside_the_copy_gives_its_own_advice_not_a_new_schema() {
+            let refused = ImportError::Unfinished(Box::new(ImportError::Refused {
+                code: "copy_differs",
+                detail: "the copy read back differs".into(),
+            }));
+            let (v, lines) = unfinished(&refused, "s1");
+            assert_eq!(v["refused"]["code"], "copy_differs");
+            assert_eq!(v["code"], "copy_differs");
+            let all = lines.join("\n");
+            assert!(all.contains("Fix what the refusal names"), "{all}");
+            assert!(!all.contains("drop the schema"), "{all}");
+
+            let failed = ImportError::Unfinished(Box::new(ImportError::Failed(
+                attenuo_audit::AuditError::Storage("gone".into()),
+            )));
+            let (v, lines) = unfinished(&failed, "s1");
+            assert!(v.get("refused").is_none());
+            assert!(lines.join("\n").contains("drop the schema"));
+        }
+
+        #[test]
+        fn an_import_with_an_unsigned_tail_warns() {
+            let verify = |tail: u64| -> attenuo_audit::SignedVerifyReport {
+                serde_json::from_value(json!({"entries": 5, "ok": true, "first_bad_seq": null,
+                    "checkpoints": 1, "last_signed_seq": 5 - tail, "unsigned_tail": tail,
+                    "bad_checkpoints": [], "pruned_through": null}))
+                .unwrap()
+            };
+            let report = |tail| ImportReport {
+                source: "a.db".into(),
+                source_bytes: 1,
+                dry_run: false,
+                schema: "s1".into(),
+                schema_version: 1,
+                head: None,
+                pruned_through: None,
+                verify: verify(tail),
+                tables: Vec::new(),
+                bytes_copied: 0,
+                dpop_max_iat: None,
+                copy_millis: 0,
+                leases: Default::default(),
+                not_copied: Vec::new(),
+            };
+            let warned = |tail| {
+                report_lines(&report(tail))
+                    .iter()
+                    .any(|l| l.starts_with("warning:"))
+            };
+            assert!(warned(2));
+            assert!(!warned(0));
+        }
     }
 }

@@ -185,7 +185,9 @@ pub enum AuditError {
     /// first record id up before it answered. With `found`, the lookup found it: the batch
     /// committed and this record is in the log. Without, the lookup gave no answer, or found
     /// no row after the database ended the transaction itself (on SQLite, WAL recovery may
-    /// still replay it): the record may be in the log, now or later. Either way the caller denies, and must not undo what the decision
+    /// still replay it): the record may be in the log, now or later. A plain write of the
+    /// Postgres store (no record) whose `COMMIT` came with the not-replicated warning answers
+    /// it too, without `found`: the change is in the primary, but a failover may lose it. Either way the caller denies, and must not undo what the decision
     /// charged or give an approval back ([`AuditError::may_be_in_log`]). The batch is never
     /// written again, so no record id is stored twice.
     #[error(
@@ -257,6 +259,11 @@ pub enum AuditError {
     /// the operator attested (ADR-0037 section 7): the node does not lead while they hold.
     #[error("the Postgres replication settings are refused: {0}")]
     ReplicationRefused(String),
+    /// A record the store cannot hold as it is: on Postgres, one with the character U+0000 in
+    /// a string. Nothing was written. The record's content is at fault, not the store, so a
+    /// server does not count it as a failing audit log (`/readyz`).
+    #[error("audit record not storable: {0}")]
+    Unstorable(String),
 }
 
 impl AuditError {
@@ -266,6 +273,12 @@ impl AuditError {
     /// that is confirmed absent, which every other append error means (ADR-0037 section 10).
     pub fn may_be_in_log(&self) -> bool {
         matches!(self, AuditError::OutcomeUnknown { .. })
+    }
+
+    /// Whether the store refused the record for its content before writing anything
+    /// ([`AuditError::Unstorable`]): the store itself is fine.
+    pub fn is_unstorable(&self) -> bool {
+        matches!(self, AuditError::Unstorable(_))
     }
 }
 

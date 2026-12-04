@@ -316,6 +316,13 @@ impl ServerTls {
         Ok(material)
     }
 
+    /// Put `old` (a material [`current`](Self::current) gave) back in force for every
+    /// connection accepted from now on: a refused takeover puts back the certificate its
+    /// reload put in force.
+    pub(crate) fn put_back(&self, old: Arc<Material>, changing: &crate::in_force::Changing<'_>) {
+        let _ = self.current.replace(changing, old);
+    }
+
     /// Put `new` in force for every connection accepted from now on, and return the material it
     /// replaces.
     pub(crate) fn swap(
