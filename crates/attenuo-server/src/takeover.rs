@@ -10,9 +10,11 @@
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
 //! after, are signed with the key the file names, and so that the node trusts the keys the
 //! file lists (current and previous), and no others (a key the file dropped vouches only for
-//! the rows it signed before the drop), before it checks a checkpoint another node signed; the stores' checkpoint signer
-//! does not run at the new epoch before that
-//! ([`crate::cluster::Leadership::keys_in_force`]). A set that is not configured
+//! the rows it signed before the drop), before it checks a checkpoint another node signed.
+//! The stores' checkpoint signer and drain do not run at the new epoch until the takeover's
+//! digest check passed ([`crate::cluster::Leadership::keys_in_force`], called by the
+//! promotion): a standby whose keys file is stale must not sign with a key the cluster
+//! dropped before its takeover is refused. A set that is not configured
 //! (`reload_unavailable`) is skipped.
 //!
 //! **What the takeover trusts.** It enforces the files on this node's own disk, and on
@@ -262,8 +264,6 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
         )
         .await,
     )?;
-    // Also when there was no key file to reload: the keys in force are the file's.
-    state.leadership.keys_in_force();
     outcome(
         "policies",
         admin::reload_policies(State(state.clone()), Extension(who())).await,

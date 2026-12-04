@@ -2475,8 +2475,10 @@ async fn a_node_held_off_gives_the_lease_up_with_no_caller() {
     let term = b.state().leadership.state().term;
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
     let caller = tokio::spawn(async move { l.ensure_ready().await });
-    // The keys step is done (the stores' own threads may act), the policies step waits.
-    assert!(eventually(|| b.fence().background_allowed()).await);
+    // The keys step is done, the policies step waits. The stores' own threads may not act
+    // yet: the digest check has not run (finding A3).
+    assert!(eventually(|| b.state().leadership.takeover_records_held() == 1).await);
+    assert!(!b.fence().background_allowed());
     // Stepped down and back during the reload: a new term, at a new epoch.
     let state = b.state.clone().unwrap();
     tokio::task::spawn_blocking(move || {
@@ -2702,9 +2704,12 @@ async fn a_takeover_that_fails_past_the_self_fence_gives_the_lease_up() {
     drop(held);
 }
 
-/// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named
-/// signed a checkpoint during the reload (at `checkpoint_every` 1 the next record waits for
-/// it), and is not trusted after the put back (round four of the PR 7b-1 review, L5).
+/// A refused takeover puts back the trusted checkpoint keys exactly: the key its file named is
+/// not trusted after the put back (round four of the PR 7b-1 review, L5). And it signed
+/// nothing meanwhile: the stores' checkpoint signer may act at the new epoch only once the
+/// takeover's digest check passed, so a standby whose keys file names a key the cluster does
+/// not use never signs with it (finding A3; at `checkpoint_every` 1 every record is owed a
+/// checkpoint at once, the refusal record too).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_takeover_trusts_no_key_its_file_added() {
     let Some(db) = Db::new("a_refused_takeover_trusts_no_key_its_file_added").await else {
@@ -2745,7 +2750,7 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
             ))
         })
         .unwrap();
-    assert!(signed > 0, "the refused reload's key signed nothing");
+    assert_eq!(signed, 0, "the refused takeover's key signed a checkpoint");
     assert_eq!(
         b.state().audit.checkpoint_trust(),
         before,
@@ -2792,7 +2797,8 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let stalled_b = b.stall();
     let l = Arc::clone(&b.state.as_ref().unwrap().leadership);
     let first = tokio::spawn(async move { l.ensure_ready().await });
-    assert!(eventually(|| b.fence().background_allowed()).await);
+    assert!(eventually(|| b.state().leadership.takeover_records_held() == 1).await);
+    assert!(!b.fence().background_allowed());
     // The database is slow: appends wait for the head.
     let (unlock, wait) = std::sync::mpsc::channel::<()>();
     let (locked, has) = std::sync::mpsc::channel::<()>();

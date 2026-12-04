@@ -672,10 +672,10 @@ impl Leadership {
         Some(put_back(&Changing::new()))
     }
 
-    /// The takeover reload on this thread ([`Scope::Takeover`]) has put the file's keys in
-    /// force (the verifying set, the trusted checkpoint keys and the audit signer): the
-    /// stores' own threads (the checkpoint signer, the drain) may act from now on. Nothing
-    /// outside a takeover.
+    /// The takeover on this thread ([`Scope::Takeover`]) has put the file's keys in force
+    /// (the verifying set, the trusted checkpoint keys and the audit signer) and its digest
+    /// check passed: the stores' own threads (the checkpoint signer, the drain) may act from
+    /// now on. Nothing outside a takeover.
     pub fn keys_in_force(&self) {
         let Some(Scope::Takeover {
             term,
@@ -697,6 +697,17 @@ impl Leadership {
             }
         }
         let _ = (term, epoch, attempt);
+    }
+
+    /// Tests: how many reload records the takeover that runs now holds back (the reloads
+    /// done so far); 0 outside a takeover.
+    #[doc(hidden)]
+    pub fn takeover_records_held(&self) -> usize {
+        self.held_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |(_, list)| list.len())
     }
 
     /// Tests: the longest a takeover reload may run from now on.

@@ -443,9 +443,6 @@ pub async fn reload_keys(
             if let Some(w) = in_force {
                 w.done();
             }
-            // In a takeover, the stores' checkpoint signer may run from here: it signs with
-            // the key the file names.
-            state.leadership.keys_in_force();
             let (new_signing, old_signing, added, removed) = logged;
             tracing::info!(
                 signing_kid = %new_signing,

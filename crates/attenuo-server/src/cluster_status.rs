@@ -647,6 +647,7 @@ pub(crate) async fn promote(
         return promote_on_postgres(state, (term, epoch), held, rollback_check).await;
     }
     let _ = (term, epoch, rollback_check);
+    state.leadership.keys_in_force();
     write_held(state, held, true).await
 }
 
@@ -768,6 +769,10 @@ async fn promote_on_postgres(
              {sets}"
         ));
     }
+    // The digest check passed: the keys the reload put in force are the cluster's, so the
+    // stores' own threads (the checkpoint signer, the drain) may act at the new epoch, before
+    // the promotion record (which may need a checkpoint at the bound of unsigned entries).
+    state.leadership.keys_in_force();
     // The promotion record: the first record of the term. With no digest differing it may
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
     // first leader, or files an operator accepted) it is written first, or the node does not
