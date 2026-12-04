@@ -247,3 +247,24 @@ fn a_transaction_pooler_is_refused_and_a_session_pooler_passes() {
     PostgresLeaseStore::open(&session, &schema.fence).expect("a session-mode pooler is kept");
     check_backend_pid(&session).expect("a session-mode pooler keeps its backend");
 }
+
+/// A role default of `synchronous_commit = local` (the runtime login may `ALTER ROLE` itself)
+/// does not reach a write transaction of the pool: each one sets it back to `on`, so its
+/// commit waits for the synchronous standby (finding C1).
+#[test]
+fn a_role_default_of_synchronous_commit_local_does_not_reach_a_write() {
+    let Some(schema) = ready("a_role_default_of_synchronous_commit_local_does_not_reach_a_write")
+    else {
+        return;
+    };
+    let runtime = TestLogin::new(
+        &schema,
+        "IN ROLE attenuo_runtime",
+        &["ALTER ROLE {r} SET synchronous_commit = local"],
+    );
+    let store = PostgresLeaseStore::open(&runtime.config, &schema.fence).expect("open the store");
+    let setting = store
+        .with_write_tx(|_, tx| tx.value_text("SELECT current_setting('synchronous_commit')"))
+        .unwrap();
+    assert_eq!(setting, "on");
+}

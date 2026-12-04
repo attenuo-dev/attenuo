@@ -21,6 +21,8 @@ The mode is required with Postgres; the server does not start without one.
 
 `synchronous_commit = off` is refused in every mode: a commit would be acknowledged before it is on disk anywhere.
 
+Each write transaction of the server sets `synchronous_commit = on` for itself. So a role or database default of `local` or `off` (set by an operator, or by the runtime login on itself) does not make a write return before the synchronous standby has it.
+
 ### Postgres settings for `synchronous`
 
 On the primary:

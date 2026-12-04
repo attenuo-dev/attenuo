@@ -1150,7 +1150,7 @@ fn begin<'c>(
     let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
     let mut sql = format!(
         "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL client_min_messages = warning; \
-         SET LOCAL statement_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {};",
+         SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {};",
         ms(budget),
         ms(budget.max(Duration::from_secs(60)))
     );

@@ -1047,9 +1047,13 @@ impl PostgresLeaseStore {
         let c = &self.pool.manager().config;
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
         // `client_min_messages` so that a role or database set to `error` cannot hide the
-        // warning of a commit that was not replicated (`finish`).
+        // warning of a commit that was not replicated (`finish`). `synchronous_commit = on`
+        // so that a role or database default of `local` or `off` (the runtime login may
+        // `ALTER ROLE` itself) cannot make a commit return before the synchronous standby
+        // has it.
         let mut sql = format!(
             "BEGIN {mode}; SET LOCAL client_min_messages = warning; \
+             SET LOCAL synchronous_commit = on; \
              SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {};",
             ms(c.lock_timeout),
