@@ -48,6 +48,7 @@
 - [Cedar-aware list filtering (built, opt-in)](design/cedar-aware-list-filtering.md)
 - [Multi-replica readiness (proposed)](design/multi-replica.md)
 - [Postgres and high availability plan (proposed)](design/postgres-ha-plan.md)
+- [Multi-tenancy and console SSO plan (proposed)](design/multi-tenancy-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -122,6 +123,7 @@
   - [ADR-0036: Audit records to a SIEM](decisions/0036-audit-export-to-siem.md)
   - [ADR-0037: Postgres and high availability](decisions/0037-postgres-and-high-availability.md)
   - [ADR-0038: Single-writer latch](decisions/0038-single-writer-latch.md)
+  - [ADR-0039: Multi-tenancy and console SSO](decisions/0039-multi-tenancy-and-console-sso.md)
 
 # Research
 
