@@ -1,0 +1,249 @@
+# Multi-tenancy and console SSO: plan
+
+- Status: proposed, with [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md). Nothing here is built.
+- Date: 2026-12-04. Base: `main` at 7a0fd9d0.
+- Shape: tenants in one process and one database, a tenant id on every row, one audit chain and one signing key per tenant, tenant config in files, OIDC login for the console. Tenancy is off by default.
+- Builds on: [ADR-0037](../decisions/0037-postgres-and-high-availability.md) and the [Postgres and HA plan](postgres-ha-plan.md).
+
+Section 1 lists what holds tenant-relevant state today, read from the code. Section 2 lists the checks every PR must keep. Section 3 is the plan: PRs another engineer can take one at a time. The reasons are in the ADR. The plan assumes the ADR's recommended answer to each Owner decision (M1, C1, A2); a different answer changes PRs 3 to 6.
+
+## 1. Inventory
+
+**Where today**: the structure or table and its file. **Tenancy**: what it becomes, and the PR.
+
+### 1.1 Process state
+
+| State | Where today | Tenancy |
+|---|---|---|
+| Issuer keys, verifier, JWKS, checkpoint keys | `IssuerKeys` (`issuer_keys.rs` lines 36 to 51), one `SharedKeys` in `AppState` | One per tenant in `TenantState`; the default tenant keeps `[issuer]` (PR 7) |
+| DPoP nonce key, subject digest key | derived at start (`issuer_keys.rs` lines 20 to 24) | Platform-wide, unchanged |
+| Policy engine | one `SharedPolicy` (`authz/shared_policy.rs`) | One per tenant, plus the guard engine (PR 9) |
+| Operators | one `SharedAdminCredentials` (`operators.rs` lines 550 to 576) | Platform set and one set per tenant, each with scope (PR 10) |
+| Agents and PEPs | `SharedClients` in `AppState` (`state.rs` line 107) | One per tenant (PR 6, PR 8) |
+| IdPs, actor trust, root grants | `IdpRegistry`, `ActorTrustRegistry`, `Vec<RootGrant>` (`state.rs` lines 99 to 118) | One per tenant; `IdpRegistry::our_issuer` becomes the tenant issuer (PR 7, PR 8) |
+| Upstreams, upstream credentials, proxy sessions | one proxy router built in `router` (`lib.rs` lines 610 to 636) | One proxy router per tenant under `/t/{tenant}` (PR 8) |
+| Approval and lease notifiers | one each (`state.rs` lines 156 to 159) | One each per tenant (PR 12) |
+| Audit export sinks | `[[audit.export]]`, one `AuditExport` | Per tenant, cursors by `(sink, tenant)` (PR 12) |
+| Checkpoint sink | `[audit.sink]`, one queue | One queue, a prefix per chain (PR 5) |
+| Rate limits, in-flight cap | `limits.rs` tables and one semaphore | Tables per tenant, a per-tenant cap (PR 11) |
+| Run and user lock stripes | `Pipeline::run_locks`, `user_locks` (`authz/pipeline.rs` lines 140 to 143) | Shared stripes; keys hashed with the tenant (PR 3) |
+| Annotation narrowing, policy caches | in each engine | Per engine, so per tenant (PR 9) |
+| Cluster digests of files | `cluster_nodes`, `cluster_status.rs` | Digests per tenant directory (PR 6) |
+
+### 1.2 Tables
+
+| Table | Key today | Tenancy (PR 3 unless said) |
+|---|---|---|
+| `leases`, `lease_bindings`, `lease_subjects`, `lease_resources`, `lease_cnf`, `hop_limits` | lease UUID | `tenant` column; every statement filters on it |
+| `lease_sessions` | `(session, server)` | rebuilt with `(tenant, session, server)` |
+| `run_labels`, `run_spans`, `run_span_counts` | chain UUID | `tenant` column |
+| `approvals` | approval UUID | `tenant` column |
+| `budget_counters`, `budget_charges` | lease UUID, decision UUID | `tenant` column |
+| `user_windows`, `user_window_charges` | HMAC of `[issuer, subject]` (`sqlite/schema.rs` lines 189 to 200) | `tenant` column; HMAC of `[tenant, issuer, subject]` for tenants other than `default` |
+| `budget_meta` | key name | unchanged (platform keys) |
+| `used_credentials` | credential digest | key unchanged (used once anywhere); `tenant` column for the capacity count (PR 11) |
+| `notice_outbox` | event id, prefix | `tenant` column; prefixes per tenant (PR 12) |
+| `lease_prune_state`, `lease_prune_runs` (Postgres) | run id | `tenant` column |
+| `audit`, `checkpoints`, `audit_anchors`, `audit_head` | `seq` (`audit_head` is `id = 1`) | unchanged: the default chain (PR 5) |
+| `tenant_audit`, `tenant_checkpoints`, `tenant_audit_anchors`, `tenant_audit_heads`, `chain_meta` | new | the other chains (PR 5) |
+| `checkpoint_deliveries`, `audit_export_cursors` | sink and seq | chain added to the key (PR 5, PR 12) |
+| `console_sessions`, `console_logins` | new | SSO sessions and pending logins (PR 14) |
+| `cluster_epoch`, `cluster_lease`, `cluster_nodes` | `id = 1`, node id | unchanged, platform-wide |
+
+## 2. Rules for every PR
+
+- Independently mergeable. With `[tenancy]` absent, behaviour is unchanged, and the existing suites pass without edits other than added cases.
+- The tenancy config is refused at start until PR 13 accepts it, so nothing half built is reachable. The SSO PRs (PR 14 to PR 16) are reachable only with `[admin_ui.oidc]` set. Tests turn it on through a test-only constructor.
+- `Refs: ADR-0039` in each commit.
+- **Cross-tenant negative tests.** Every PR that adds a path where tenant state is read or written adds a test that tenant A cannot read, change or detect B's state through it. These tests always set up two tenants with the same agent id, the same user subject, the same IdP issuer and the same upstream name, so that a key collision would show.
+- **Mutation checks.** Each PR lists hand-made mutations. For each one, the PR description names the test that fails when it is applied. The mutations are applied and reverted locally; they are not committed. The standard set, used wherever it fits:
+  1. drop the `tenant` condition from one statement;
+  2. pass the `default` tenant where the request's tenant belongs;
+  3. take the tenant from the path where it must come from the credential, and the reverse;
+  4. skip the `SET LOCAL attenuo.tenant` (Postgres);
+  5. use the platform key or chain where the tenant's belongs;
+  6. answer `403` where `404 tenant_unknown` is required.
+- **Golden default.** A golden SQLite log written by the current release must verify, read and export byte for byte after every PR.
+- Security-critical PRs (marked below) get their own review pass, written up under `docs/research/` and linked from `docs/status.md`, as earlier passes are.
+
+## 3. Phased plan
+
+Order and parallel work (an arrow means "needs"):
+
+```
+PR 1 --> PR 2 --> PR 3 --+--> PR 4
+                         +--> PR 5 --+
+PR 1 --> PR 6 ---------------------+-+--> PR 7 --> PR 8 --+--> PR 9
+                                                          +--> PR 10 --> PR 13 --> PR 17
+                                                          +--> PR 11 --+
+                                                          +--> PR 12 --+
+PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
+```
+
+1. PR 0 is independent and can start at once.
+2. PR 2 and PR 6 start after PR 1.
+3. PR 4 and PR 5 need PR 3. PR 7 needs PR 5 and PR 6.
+4. PR 9 to PR 12 need PR 8 and run in parallel.
+5. PR 13 needs PR 9 to PR 12. PR 16 needs PR 10 and PR 15. PR 17 is last.
+
+### PR 0. TLS on the console listener
+
+- **Scope.** `[admin_ui.tls]` with a certificate and key, reloaded with `/admin/tls/reload`. Today the listener is always plain (`lib.rs` line 1299). Off by default.
+- **Tests.** The console over TLS; the reload; the security headers on every answer; plain HTTP refused when TLS is set.
+- **Must not break.** The console on loopback without TLS; `scripts/console-smoke.sh`.
+
+### PR 1. Split `AppState` into platform state and tenant state (refactor)
+
+- **Scope.** Move every per-tenant field of `AppState` (`state.rs` lines 23 to 163: keys, policy, clients, IdPs, actor trust, root grants, notifiers, approval settings, resource indicators, discovery) into `TenantState`. `AppState` keeps a tenant registry with one entry, `default`. Handlers take a `TenantCtx` extractor that resolves to it. No route changes.
+- **Tests.** The existing suite. A test that lists every handler and fails when one reads a moved field from `AppState`.
+- **Must not break.** Every route, answer and record.
+
+### PR 2. Tenant-scoped store handles (refactor)
+
+- **Scope.** `TenantId` in `attenuo-core` with the naming rules (ADR-0039 section 1). A `TenantScoped` wrapper that implements the store traits for one tenant. `TenantCtx` holds it; the unscoped store moves to the platform jobs only. All calls still go to `default`.
+- **Tests.** A test that no request handler module names the unscoped store type. Name rules: length, characters, reserved names.
+- **Must not break.** Store behaviour; the conformance suite.
+- **Mutations.** Hand the unscoped store to one handler: the module test fails.
+
+### PR 3. A tenant column on the lease-store tables (both stores). Security review.
+
+- **Scope.** Migration on SQLite and Postgres: `tenant TEXT NOT NULL DEFAULT 'default'` on the tables of section 1.2, `lease_sessions` rebuilt, the user-window HMAC with the tenant, run and user lock keys hashed with the tenant. Every statement takes the tenant from the scoped handle. Selector revocations (`revoke_selected`, `preview_selected`) stay inside one tenant.
+- **Tests.** The conformance suite runs every case for two tenants. A new cross-tenant case for every method of `LeaseRegistry`, `RunState`, `ApprovalStore`, `RunLimits`, `StoreRetention`, `LeaseTree` and `NoticeOutbox`: a lease, approval, counter, window, session or label of A is unknown to B, and B's writes never change it. Same user and issuer in two tenants: separate windows. Same session hash and server: separate bindings. Retention passes of one tenant never delete another's rows. Migration of a large SQLite file finishes in time that does not grow with the audit table.
+- **Mutations.** Standard 1 and 2 on each store file. Revoke by subject without the tenant: the selector case fails.
+- **Must not break.** Single-tenant stores: same answers, same window counts (the default keeps its HMAC input), same lease trees.
+
+### PR 4. Row-level security on Postgres. Security review.
+
+- **Scope.** A policy on every tenant table (ADR-0039 section 7). `SET LOCAL attenuo.tenant` and `attenuo.scope` as the first statements after the fence in every scoped transaction. Review every `SECURITY DEFINER` function in `triggers.sql` for rows it could return across tenants. The start-up privilege check keeps refusing `BYPASSRLS`, and now also refuses a runtime login that owns a tenant table or a table with `FORCE ROW LEVEL SECURITY` off where it must be on.
+- **Tests.** A statement with no tenant condition returns only the tenant's rows. With no setting it returns nothing. Platform scope sees all. A pooled connection reused by another tenant's transaction sees nothing of the first.
+- **Mutations.** Standard 4: the scoped tests fail. Drop one policy: a test per table fails.
+- **Must not break.** The Postgres fault suite; the lock tests of the HA plan.
+
+### PR 5. One audit chain per tenant. Security review.
+
+- **Scope.** ADR-0039 section 6, points 1 to 15: the tenant tables; the chain engine over a chain reference with two fixed table sets; genesis v2; the `tenant` record field; checkpoint and anchor payload v2; writer batches round-robin and moving several heads in one transaction; the signer per chain, round-robin; the per-chain bound; sink prefixes per chain; per-chain rollback references; per-chain prune and anchors; `chain_meta`; Postgres triggers for the tenant tables from one template; matching SQLite guards; verify and export per chain.
+- **Tests.**
+  1. The golden default log is byte for byte the same, and new default records have no `tenant` field.
+  2. An entry copied from chain A into chain B, at the same seq, is refused by the trigger and by verify.
+  3. A chain relabelled from A to B fails at seq 1 (genesis).
+  4. A v1 checkpoint presented for a tenant chain, and a v2 for the default chain, are refused.
+  5. A checkpoint of A signed with A's key does not verify for B, even at equal seq and hash.
+  6. Rollback of one chain while the others stay is detected at start and at takeover.
+  7. A flood in A does not delay B's checkpoints past one signer round.
+  8. A down signer stops each chain at its own bound; B keeps appending until B's bound.
+  9. Prune of A leaves B's rows and anchors untouched.
+  10. Export of A never yields a row of B.
+- **Mutations.** Use the default genesis for a tenant chain (test 3 fails). Drop the tenant from the checkpoint payload (test 5 fails). Move one head for a mixed batch (test 2 or the head trigger fails). Read the sink reference of the wrong chain (test 6 fails).
+- **Must not break.** ADR-0038's latch, ADR-0037's outcome-unknown rule, the fault suite, `attenuo audit verify` on a default log.
+
+### PR 6. Tenant registry from files
+
+- **Scope.** `[tenancy]` (`enabled`, `directory`, `guard_policies`, `egress_allow`, the caps of section 8) and the `tenant.toml` schema: which sections it may hold and which it may not (ADR-0039 section 2). Loading, validation, digests per tenant in `cluster_nodes`, `POST /admin/tenants/reload` and `GET /admin/tenants` (platform admin), disable. The egress check at load and at connect, after DNS. Not yet routed: tenants other than `default` exist in the registry only.
+- **Tests.** A tenant file with a platform-only section is refused. A reserved or malformed name is refused. A URL outside `egress_allow` is refused at load, and a name that resolves outside it is refused at connect. A reload that breaks one tenant keeps the others and reports which one failed. Standbys publish per-tenant digests.
+- **Must not break.** A deployment with no `[tenancy]`.
+
+### PR 7. Per-tenant issuer and keys. Security review.
+
+- **Scope.** Each tenant's issuer URL and key (file or Vault), its JWKS, verifier, approval-token signer and checkpoint keys. ID-JAG `aud` is the tenant issuer. `POST /t/{tenant}/admin/keys/reload` (route mounted in PR 10; the function lands here).
+- **Tests.** A's token is refused by B's verifier (both by `iss` and by signature, each checked alone). A's approval token is refused at B. B's JWKS holds none of A's keys. An ID-JAG for A's issuer is refused at B's intake. Key reload in A leaves B's tokens verifying.
+- **Mutations.** Standard 5. Compare `iss` to the default issuer instead of the tenant's.
+- **Must not break.** Default tokens, JWKS and Vault signing.
+
+### PR 8. Tenant routes on the main listener. Security review.
+
+- **Scope.** `/t/{tenant}/` for token, renew, MCP, AuthZEN, approvals, JWKS, discovery and `[[ext_authz]]`. The tenant middleware with `404 tenant_unknown` before any credential is read. Per-tenant proxy routers and session tables. RFC 8707 canonical URLs with the prefix. `context.attenuo_tenant` in the Cedar context.
+- **Tests (cross-tenant, one per route).** A's token at B's `/mcp` is `401`. A's PEP with an unsigned chain naming A's leases at B's AuthZEN is denied as unknown leases. A's approval id at B's `/approvals/{id}` is `404`, with A's user's ID token too. A's agent credentials at B's `/token` are `401`. A token bound to A's resource is refused at B's. A's MCP session id at B is unknown. An unknown tenant and a disabled tenant answer the same. Discovery documents of A name no URL of B.
+- **Mutations.** Standard 2, 3 and 6.
+- **Must not break.** Every unprefixed route for the default tenant; `/t/default/` gives the same answers.
+
+### PR 9. Per-tenant policy sets and the platform guard. Security review.
+
+- **Scope.** ADR-0039 section 5: one engine per tenant; the guard (forbid only, no obligation, evaluated apart, `platform:` ids, validated against each tenant's schema); `POST /t/{tenant}/admin/policies/reload` and `POST /admin/guard/reload`; `max_policy_bytes`.
+- **Tests.** A guard forbid denies a call that the tenant permits. A guard `permit` and a guard `@obligation` are refused at load. A guard error denies. A guard that does not validate against tenant B stops only B. A's reload never changes B's decisions. Policy ids of the guard carry the prefix in records.
+- **Mutations.** Evaluate the guard inside the tenant's set (the permit test fails, because a tenant permit can no longer be overridden by order alone). Allow when the guard errors.
+- **Must not break.** Single-tenant decisions, reasons and policy ids.
+
+### PR 10. Tenant and platform admin scopes. Security review.
+
+- **Scope.** ADR-0039 section 4: scope in `AdminIdentity`, a scope kind per `ROUTE_ROLES` entry, tenant admin routes under `/t/{tenant}/admin/`, the platform routes, `[[operators]]` in `tenant.toml`, the new subjects, `POST /admin/tenants/{tenant}/access` with its records in both chains, and the start-up refusal of unscoped `[[admin.operators]]` when tenancy is on.
+- **Tests.** For every admin route: A's viewer, operator and admin get `404` on B's path; the platform viewer gets `404` on tenant routes; the platform admin gets in only after `platform.access`, which is in B's chain; the access ends after its hour. `[admin] token` with tenancy off reaches every route as today. A tenant file cannot define a platform operator. The test that every mounted route is in `ROUTE_ROLES` now also checks its scope kind.
+- **Mutations.** Standard 3 and 6. Treat a missing scope as platform.
+- **Must not break.** ADR-0016 behaviour with tenancy off.
+
+### PR 11. Per-tenant limits and fair shares
+
+- **Scope.** ADR-0039 section 8: the per-tenant in-flight cap, rate tables per tenant, replay capacity per tenant, the writer queue cap and round-robin batches, the lease and approval quotas, the `tenant` metric label.
+- **Tests (noisy neighbour).** A fills its rate table: B's new callers are admitted. A fills its replay capacity: B's intake works. A floods the writer: B's appends finish within one round. A uses its in-flight share: B is still served. A hits `max_live_leases`: B can still issue.
+- **Mutations.** Share one rate table: the first test fails.
+- **Must not break.** Limits with tenancy off, and the `table_full` metric.
+
+### PR 12. Per-tenant notifiers and export sinks
+
+- **Scope.** `[approvals.notify]`, `[leases.notify]` and `[[audit.export]]` per tenant; outbox prefixes and export cursors by tenant.
+- **Tests.** A's approval and revocation notices never reach B's endpoints. A's export never yields B's records. Recovery after takeover keeps the tenant of each open outbox row.
+- **Must not break.** Notifiers and exports with tenancy off.
+
+### PR 13. Turn tenancy on: `store enable-tenancy`, `tenant import`, and config accepted
+
+- **Scope.** `attenuo store enable-tenancy` (platform chain, `tenancy.enable` record, record format gate). `attenuo tenant import --from --as` (ADR-0039 section 7), with a dry run. The server accepts `[tenancy] enabled = true`.
+- **Tests.** Enable on a pruned log; an older binary refuses afterwards. Import of a pruned single-tenant store verifies under its original key; a UUID collision is refused; the dry run writes nothing. Import into Postgres and into SQLite.
+- **Must not break.** `store import` of ADR-0037.
+
+### PR 14. Console OIDC login and sessions. Security review.
+
+- **Scope.** ADR-0039 section 9 without step-up: `[admin_ui.oidc]`, role mappings in the platform config and `[[console_roles]]` in `tenant.toml`; `/admin/ui/login`, `/admin/ui/callback`, `/admin/ui/logout`; the login and session cookies; `console_sessions` and `console_logins`; the `Origin`, CSRF header and JSON checks; `whoami` with scopes, roles and the CSRF token; the start-up refusal without loopback, TLS or a TLS proxy; break-glass token login; `console_token_logins_total`. The page's `api()` wrapper gains a cookie mode.
+- **Tests.**
+  1. Login with a test IdP: state, nonce and PKCE checked; a wrong state, a reused code, a wrong nonce, a wrong `aud` and an expired ID token are each refused.
+  2. A login cookie from another browser does not complete the callback (login CSRF).
+  3. From the main listener's origin, on the same host: a `POST` with the cookie and no CSRF header is refused; with a wrong `Origin`, refused; the browser test shows the preflight blocks it.
+  4. The main and admin listeners ignore the cookie.
+  5. Idle and absolute timeouts end the session; logout deletes it.
+  6. A role mapping in tenant A's file cannot grant a role in B or the platform.
+  7. Reloading the mappings narrows live sessions at once.
+  8. With `allow_token_login = false`, the token form is refused.
+- **Mutations.** Accept a session cookie on the main listener (test 4 fails). Skip the `Origin` check (test 3 fails). Map a tenant file's role to the platform (test 6 fails).
+- **Must not break.** The token console with no `[admin_ui.oidc]`: no cookie is set, `scripts/console-smoke.sh` passes as is.
+
+### PR 15. Step-up and session revocation. Security review.
+
+- **Scope.** The step-up list, `401 step_up_required`, `prompt=login` and `max_age=0`, optional `step_up_acr`; `POST /admin/console/sessions/revoke`.
+- **Tests.** Each listed action refused with an old `auth_time` and allowed after step-up. An IdP without `auth_time`: listed actions refused for SSO. Revocation ends every session of a subject. A step-up callback cannot attach to another user's session.
+- **Mutations.** Read `iat` instead of `auth_time`.
+
+### PR 16. Tenant views in the console
+
+- **Scope.** A tenant picker built from `whoami`; every view calls the tenant's routes; the platform views (tenants, platform chain, access). The console never shows a tenant it got no role for.
+- **Tests.** The browser test logs in with roles in two tenants and checks each view shows only that tenant's data; dark and light themes as today.
+
+### PR 17. Docs and threat model
+
+- **Scope.** A multi-tenancy guide (when to use M3 instead), the SSO guide per IdP, `docs/reference/config.md` (`[tenancy]`, `tenant.toml`, `[admin_ui.oidc]`, `[admin_ui.tls]`), `docs/reference/http-api.md` (the `/t/{tenant}` routes, new codes `tenant_unknown`, `tenant_quota_exceeded`, `audit_busy`, `step_up_required`), the threat model (A9, A10, the N tamper bounds, what platform operators can do), CHANGELOG entries with the BREAKING items of ADR-0039 section 10 and the matching lines in `docs/guides/upgrading.md`, Helm values. ADR-0039 moves to `accepted` once the owner decisions are confirmed.
+
+## 4. Security review points
+
+These are the places where a mistake lets one tenant reach another, or an outsider reach the admin API. Each PR marked "Security review" covers the ones it touches.
+
+1. **Every store statement names the tenant** (PR 3), and Postgres row-level security catches the ones that do not (PR 4). Check selectors, retention passes and maintenance in particular: they read many rows.
+2. **The tenant of a request comes from one place.** The path decides the tenant; the credential must belong to it. Check that no handler reads the tenant from a body, a header or a token claim instead (PR 8, PR 10).
+3. **Signatures bind the tenant.** Tokens by issuer and key, checkpoints and anchors by payload v2 and key, chains by genesis (PR 5, PR 7).
+4. **Unknown and forbidden look the same.** `404 tenant_unknown` for an unknown tenant, a disabled tenant and a tenant the credential does not cover (PR 8, PR 10).
+5. **The guard only takes away** (PR 9).
+6. **Platform access is recorded in the tenant's chain** before it is granted, and expires (PR 10).
+7. **Tenant files cannot reach the platform**: no platform sections, no platform roles, URLs inside `egress_allow` after DNS (PR 6, PR 14).
+8. **Cookies work only on the console listener**, and every write needs `Origin`, the CSRF header and JSON, because the main listener on the same host is the same site (PR 14).
+9. **The OIDC callback** checks state against the login cookie, nonce, PKCE, `aud`, `azp` and expiry, and redeems a code once (PR 14).
+10. **Step-up reads `auth_time`**, never `iat` (PR 15).
+11. **Shared tables are shared only on purpose**: `used_credentials` keys, `budget_meta`, the epoch. Everything else that one tenant can fill has a per-tenant count (PR 11).
+
+## 5. What each PR leaves true
+
+| After | Single-tenant users | Tenancy |
+|---|---|---|
+| PR 0 | The console can serve TLS; nothing else changes | n/a |
+| PR 1, PR 2 | Same behaviour | Internal only |
+| PR 3, PR 4 | Same answers; the schema has `tenant` columns; an older binary refuses the store | Store isolation built and tested |
+| PR 5 | Same chain, byte for byte | Chains per tenant built and tested |
+| PR 6 to PR 12 | Same behaviour | Built and tested, not reachable from config |
+| PR 13 | Same, until `store enable-tenancy` is run | Opt in with `[tenancy] enabled = true` |
+| PR 14 to PR 16 | Token console as today unless `[admin_ui.oidc]` is set | SSO, step-up, tenant views |
+| PR 17 | Documented | Documented; ADR accepted |
