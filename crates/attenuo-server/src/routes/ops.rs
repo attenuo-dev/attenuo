@@ -70,7 +70,9 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// fenced), so there `checks.audit` and `checks.leases` say `"standby"` and the database's health is
 /// whether a tick of the leader lease got an answer within the TTL (`checks.database`, `"ok"`
 /// or `"error"`). `checks.leader` says `"leader"` or `"standby"`. Neither member is present on
-/// SQLite. Whether the node serves is [`leaderz`].
+/// SQLite. Whether the node serves is [`leaderz`]. A leader that has just taken over shows
+/// `checks.dpop_restart_fence` = `"fenced"` while its DPoP fence refuses every proof made now,
+/// and is still ready: there the fence holds [`leaderz`] instead.
 pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     let leadership = &state.leadership;
     if leadership.has_lease() && !leadership.is_serving() {
@@ -111,10 +113,12 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         .metrics
         .audit_append_stats()
         .is_some_and(|s| s.single_writer_latched.is_some());
+    // With a leader lease the fence holds `/leaderz` instead (see there): `/readyz` stays
+    // "healthy" on Postgres.
     let mut ready = audit.is_ok()
         && leases.is_ok()
         && !appends_failing
-        && fenced.is_none()
+        && (fenced.is_none() || leadership.has_lease())
         && !single_writer_latched;
     let mut body = json!({
         "ready": ready,
@@ -148,7 +152,8 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         body["checks"]["audit_single_writer"] = json!("latched");
     }
     if fenced.is_some() {
-        // Moments after a restart, every DPoP proof made now is refused: keep traffic away.
+        // Moments after a restart or a takeover, every DPoP proof made now is refused: keep
+        // traffic away.
         body["checks"]["dpop_restart_fence"] = json!("fenced");
     }
     if let Some(sink) = &state.checkpoint_sink {
@@ -278,10 +283,16 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
 /// the leader's name.
 ///
 /// A node that has just taken the lease runs its takeover reload first ([`crate::takeover`]):
-/// `/leaderz` starts it when no request has, and is 200 only once it is done.
+/// `/leaderz` starts it when no request has, and is 200 only once it is done. With DPoP on
+/// (`[token] dpop` not `"off"`), it is 503 too while the takeover's DPoP fence refuses every
+/// proof made now (some seconds, as after a quick restart on SQLite), so a load balancer
+/// sends no DPoP traffic to the new leader that it would only refuse.
 pub async fn leaderz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     state.leadership.ensure_ready().await;
-    if state.leadership.is_serving() {
+    let fenced = state.leadership.has_lease()
+        && state.dpop.mode() != crate::config::DpopMode::Off
+        && state.dpop_fenced_until().is_some();
+    if state.leadership.is_serving() && !fenced {
         (StatusCode::OK, Json(json!({ "leader": true })))
     } else {
         (

@@ -221,6 +221,11 @@ impl Prepared {
     /// one thread per sink. `None` when no sink is configured; the rows of earlier sinks are
     /// still marked inactive then, so they hold back no prune.
     ///
+    /// With a `gate` (ADR-0037 section 2; plan PR 7b-2b) each sink acts only while the node
+    /// serves, every step in the term it began in, and registers the cursors again at the
+    /// start of each new term. With `register_now` false nothing is read or written now (a
+    /// node on Postgres may not lead yet): the first term registers them.
+    ///
     /// # Errors
     ///
     /// The cursors cannot be registered, or a thread cannot be started.
@@ -229,6 +234,8 @@ impl Prepared {
         audit: &Arc<dyn AuditStore>,
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
+        register_now: bool,
     ) -> anyhow::Result<Option<AuditExport>> {
         let specs: Vec<ExportSinkSpec> = self
             .sinks
@@ -242,6 +249,28 @@ impl Prepared {
                 },
             })
             .collect();
+        if !register_now {
+            if self.sinks.is_empty() {
+                return Ok(None);
+            }
+            let specs = Arc::new(specs);
+            let mut handles = Vec::new();
+            for s in self.sinks {
+                handles.push(SinkHandle::spawn(
+                    s,
+                    Arc::downgrade(audit),
+                    metrics.clone(),
+                    clock.clone(),
+                    None,
+                    Gated {
+                        gate: gate.clone(),
+                        specs: specs.clone(),
+                        registered: None,
+                    },
+                )?);
+            }
+            return Ok(Some(AuditExport { sinks: handles }));
+        }
         let rows = audit.export_register(&specs, clock.now_utc())?;
         for r in rows.iter().filter(|r| !r.active) {
             tracing::info!(
@@ -254,6 +283,8 @@ impl Prepared {
         if self.sinks.is_empty() {
             return Ok(None);
         }
+        let registered = gate.as_ref().and_then(crate::cluster::Workers::term);
+        let specs = Arc::new(specs);
         let mut handles = Vec::new();
         for mut s in self.sinks {
             let cursor = rows.iter().find(|r| r.name == s.cfg.name).cloned();
@@ -269,6 +300,11 @@ impl Prepared {
                 metrics.clone(),
                 clock.clone(),
                 cursor,
+                Gated {
+                    gate: gate.clone(),
+                    specs: specs.clone(),
+                    registered,
+                },
             )?);
         }
         Ok(Some(AuditExport { sinks: handles }))
@@ -431,6 +467,44 @@ struct SinkHandle {
     done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
+/// The terms a sink acts in (see [`Prepared::start`]).
+struct Gated {
+    /// The node's terms; `None` (tests) acts as the only node always did.
+    gate: Option<crate::cluster::Workers>,
+    /// Every configured sink, registered again at each new term.
+    specs: Arc<Vec<ExportSinkSpec>>,
+    /// The term whose start registered the cursors.
+    registered: Option<(u64, u64)>,
+}
+
+/// How often a gated sink looks again at whether the node serves, while it does not.
+const GATE_POLL: Duration = Duration::from_millis(200);
+
+/// Note a batch the cursor says may have been in flight before a stop or a failover, and set
+/// the counters from the cursor.
+fn note_cursor(name: &str, counters: &ExportCounters, cursor: &ExportCursor) -> Option<u64> {
+    let possible = cursor
+        .inflight_through
+        .filter(|t| *t > cursor.delivered_seq);
+    if let Some(t) = possible {
+        tracing::warn!(
+            sink = %name,
+            from = cursor.delivered_seq + 1,
+            through = t,
+            "[[audit.export]]: a batch was in flight when the last server that delivered it \
+             stopped or lost the lead; its records are sent again and the receiver may see them \
+             twice (it drops a seq it has)"
+        );
+    }
+    counters
+        .dropped
+        .store(cursor.dropped_total, Ordering::Relaxed);
+    counters
+        .delivered_seq
+        .store(cursor.delivered_seq, Ordering::Relaxed);
+    possible
+}
+
 impl SinkHandle {
     fn spawn(
         s: PreparedSink,
@@ -438,27 +512,13 @@ impl SinkHandle {
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
         cursor: Option<ExportCursor>,
+        gated: Gated,
     ) -> anyhow::Result<Self> {
         let name = s.cfg.name.clone();
         let counters = metrics.audit_export_sink(&name);
         let possible = cursor
             .as_ref()
-            .and_then(|c| c.inflight_through.filter(|t| *t > c.delivered_seq));
-        if let (Some(c), Some(t)) = (&cursor, possible) {
-            tracing::warn!(
-                sink = %name,
-                from = c.delivered_seq + 1,
-                through = t,
-                "[[audit.export]]: the server stopped while a batch was in flight; its records \
-                 are sent again and the receiver may see them twice (it drops a seq it has)"
-            );
-        }
-        if let Some(c) = &cursor {
-            counters.dropped.store(c.dropped_total, Ordering::Relaxed);
-            counters
-                .delivered_seq
-                .store(c.delivered_seq, Ordering::Relaxed);
-        }
+            .and_then(|c| note_cursor(&name, &counters, c));
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             flush_until: Mutex::new(None),
@@ -489,6 +549,7 @@ impl SinkHandle {
             clock,
             shared: shared.clone(),
             jitter: Jitter::new(),
+            gated,
         };
         std::thread::Builder::new()
             .name(format!("audit-export-{name}"))
@@ -498,13 +559,9 @@ impl SinkHandle {
                     .build()
                 {
                     Ok(rt) => {
-                        // The server's own thread: it reads the log and moves its cursor
-                        // while the node serves a term whose takeover is done.
-                        let run = std::panic::AssertUnwindSafe(|| {
-                            crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
-                                rt.block_on(worker.run())
-                            })
-                        });
+                        // The server's own thread: gated, each step reads the log and moves
+                        // its cursor in the term it began in (`Worker::run`).
+                        let run = std::panic::AssertUnwindSafe(|| rt.block_on(worker.run()));
                         if std::panic::catch_unwind(run).is_err() {
                             tracing::error!(
                                 sink = %watch.snapshot().name,
@@ -640,6 +697,8 @@ struct Worker {
     jitter: Jitter,
     /// `dropped_total` as last reported.
     seen_dropped: u64,
+    /// The terms it acts in.
+    gated: Gated,
 }
 
 fn unix_now() -> u64 {
@@ -670,6 +729,53 @@ impl Worker {
         }
     }
 
+    /// The scope of the next step: [`crate::cluster::Scope::Term`] of the term served now
+    /// (gated), after the cursors were registered in it; `Err(())` while the node does not
+    /// serve, or the registration failed (`Err(Some)`).
+    fn admit(&mut self) -> Result<Option<crate::cluster::Scope>, Option<String>> {
+        let Some(gate) = self.gated.gate.clone() else {
+            return Ok(None);
+        };
+        let scope = gate.scope().ok_or(None)?;
+        let term = crate::cluster::term_of(Some(scope));
+        // Registering again at each new term does not keep delivery right: every batch reads
+        // its cursor from the database (`step`), and no cursor row is ever deleted. It
+        // refreshes what this sink keeps in memory from its row, the drop count last reported
+        // and the possible duplicates note, so drops another leader reported in between are
+        // not counted again here. A sink that skipped it would only miscount those.
+        if self.gated.registered != term {
+            crate::cluster::Scope::run(Some(scope), || self.register())?;
+            self.gated.registered = term;
+        }
+        Ok(Some(scope))
+    }
+
+    /// Register every configured sink's cursor (a new term: this node may not have led
+    /// before, or another node led in between), and read this sink's cursor and blind key.
+    fn register(&mut self) -> Result<(), Option<String>> {
+        let Some(audit) = self.audit.upgrade() else {
+            return Err(Some("the audit store is closed".into()));
+        };
+        let rows = audit
+            .export_register(&self.gated.specs, self.clock.now_utc())
+            .map_err(|e| Some(e.to_string()))?;
+        let Some(cursor) = rows.iter().find(|r| r.name == self.sink.cfg.name) else {
+            return Err(Some("the sink has no cursor row".into()));
+        };
+        if self.sink.cfg.omit_arguments {
+            let key = audit
+                .export_blind_key(&self.sink.cfg.name)
+                .map_err(|e| Some(e.to_string()))?
+                .ok_or_else(|| Some("the sink has no cursor row".to_owned()))?;
+            self.sink.blind = Some(Blind::new(key));
+        }
+        let possible = note_cursor(&self.sink.cfg.name, &self.counters, cursor);
+        self.seen_dropped = cursor.dropped_total;
+        self.shared
+            .update(|s| s.possible_duplicates_through = possible);
+        Ok(())
+    }
+
     async fn run(mut self) {
         let poll = Duration::from_millis(self.sink.cfg.poll_interval_ms);
         let mut halted_logged: Option<String> = None;
@@ -678,7 +784,18 @@ impl Worker {
             if self.shared.left().is_some_and(|l| l.is_zero()) {
                 break;
             }
-            let step = self.step().await;
+            let step = match self.admit() {
+                Ok(scope) => crate::cluster::scoped(scope, self.step(scope)).await,
+                Err(None) => {
+                    // Not serving: nothing is read, sent or committed by this node.
+                    if self.shared.stopping() {
+                        break;
+                    }
+                    self.shared.pause(GATE_POLL).await;
+                    continue;
+                }
+                Err(Some(e)) => Step::Store(e),
+            };
             if !matches!(step, Step::Store(_)) {
                 store_failures = 0;
             }
@@ -760,7 +877,7 @@ impl Worker {
         );
     }
 
-    async fn step(&mut self) -> Step {
+    async fn step(&mut self, scope: Option<crate::cluster::Scope>) -> Step {
         let Some(audit) = self.audit.upgrade() else {
             return Step::Stopped;
         };
@@ -846,7 +963,11 @@ impl Worker {
         }
         // Not held across the network: a stopped server's store closes meanwhile.
         drop(audit);
-        match self.deliver(&batch, progress.after, first.record.at).await {
+        let term = crate::cluster::term_of(scope);
+        match self
+            .deliver(&batch, progress.after, first.record.at, term)
+            .await
+        {
             Delivery::Accepted => {}
             Delivery::Superseded => return Step::Progress,
             Delivery::Stopped => return Step::Stopped,
@@ -884,13 +1005,35 @@ impl Worker {
     /// flight and is sent again after the next start); [`Delivery::Superseded`] when, between
     /// two attempts, a prune moved the cursor past `after` (the batch holds pruned records, so
     /// the next one is built from the new cursor and carries `stream.dropped`).
-    async fn deliver(&mut self, batch: &Batch, after: u64, oldest: OffsetDateTime) -> Delivery {
+    ///
+    /// Gated, each attempt is made only while `term` is still served: once it is not, the
+    /// batch is given up ([`Delivery::Superseded`]) and the next step, in the term served
+    /// then, builds it again from the cursor in the database.
+    async fn deliver(
+        &mut self,
+        batch: &Batch,
+        after: u64,
+        oldest: OffsetDateTime,
+        term: Option<(u64, u64)>,
+    ) -> Delivery {
         let backoff = self.backoff();
         let cfg = &self.sink.cfg;
         let mut attempt: u32 = 0;
         loop {
             if self.shared.left().is_some_and(|l| l.is_zero()) {
                 return Delivery::Stopped;
+            }
+            if let (Some(g), Some(t)) = (&self.gated.gate, term) {
+                if !g.still(t) {
+                    tracing::info!(
+                        sink = %cfg.name,
+                        first_seq = batch.first_seq,
+                        last_seq = batch.last_seq,
+                        "[[audit.export]]: the term this batch was built in is over: not sent \
+                         by this node"
+                    );
+                    return Delivery::Superseded;
+                }
             }
             // A shutdown that begins while the request is in flight cuts it at its deadline.
             let result = tokio::select! {

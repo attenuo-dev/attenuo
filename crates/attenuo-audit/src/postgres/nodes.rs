@@ -273,6 +273,33 @@ pub(super) fn verified_ceilings(
     Ok(out)
 }
 
+/// Whether this build may lead on a schema at `version` (its version and the newest step's
+/// `compatible_from`) whose `audit_meta` holds `meta` (see [`ClusterStore::check_versions`]).
+fn versions_verdict(
+    version: Option<(u32, u32)>,
+    meta: &BTreeMap<String, String>,
+) -> Result<(), AuditError> {
+    use super::migrations::{runs_on, POSTGRES_SCHEMA_VERSION};
+    let Some((found, compatible_from)) = version else {
+        return Err(AuditError::Storage(
+            "the Postgres schema has no version: this node does not lead on it".into(),
+        ));
+    };
+    if !runs_on(POSTGRES_SCHEMA_VERSION, found, compatible_from) {
+        if found > POSTGRES_SCHEMA_VERSION {
+            return Err(AuditError::SchemaTooNew {
+                found,
+                supported: POSTGRES_SCHEMA_VERSION,
+            });
+        }
+        return Err(AuditError::Storage(format!(
+            "the Postgres schema is at version {found}, this build needs \
+             {POSTGRES_SCHEMA_VERSION}: this node does not lead on it"
+        )));
+    }
+    super::log::format_verdict(meta)
+}
+
 impl ClusterStore {
     /// The cluster tables of `config`, for the node `node_id` (its lease's id), with the
     /// node's `fence`. A new random nonce binds this process to its row.
@@ -293,6 +320,26 @@ impl ClusterStore {
             node_id: node_id.to_owned(),
             nonce,
         })
+    }
+
+    /// The takeover's schema and record-format gates (ADR-0037 sections 2 and 9; plan PR
+    /// 7b-2b): a fenced read, at the node's epoch, of the schema's version and the newest
+    /// step's `compatible_from`, the entry hash construction and `min_reader_version`. A node
+    /// that takes over checks them again, since `attenuo store migrate` or
+    /// `attenuo store activate-format` may have run while it waited as a standby.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SchemaTooNew`] for a schema newer than this build runs on;
+    /// [`AuditError::Storage`] for an older schema, another entry hash construction, or a
+    /// `min_reader_version` above [`super::READER_VERSION`] (or missing); the fence's
+    /// refusals; a store fault.
+    pub fn check_versions(&self) -> Result<(), AuditError> {
+        let (version, meta) = self.store.fenced_snapshot(|tx| {
+            let version = super::migrations::current(tx)?;
+            Ok((version, super::log::format_meta(tx)?))
+        })?;
+        versions_verdict(version, &meta)
     }
 
     /// This node's id.
@@ -557,5 +604,40 @@ impl ClusterStore {
             )?;
             Ok(CeilingWrite::Present(ceiling_of(&row)?))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(hash: &str, min: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("entry_hash".to_owned(), hash.to_owned()),
+            ("min_reader_version".to_owned(), min.to_owned()),
+        ])
+    }
+
+    /// The takeover's gates: the schema version as at open, then the record format.
+    #[test]
+    fn a_takeover_leads_only_on_a_schema_and_format_this_build_runs_on() {
+        use super::super::migrations::POSTGRES_SCHEMA_VERSION as V;
+        let ok = meta(crate::log::ENTRY_HASH_VERSION, "1");
+        assert!(versions_verdict(Some((V, V)), &ok).is_ok());
+        // A newer schema that still runs this build, and one that does not.
+        assert!(versions_verdict(Some((V + 1, V)), &ok).is_ok());
+        assert!(matches!(
+            versions_verdict(Some((V + 1, V + 1)), &ok),
+            Err(AuditError::SchemaTooNew { .. })
+        ));
+        assert!(versions_verdict(Some((V - 1, V - 1)), &ok).is_err());
+        assert!(versions_verdict(None, &ok).is_err());
+        // Another entry hash construction, a newer reader version, none at all.
+        assert!(versions_verdict(Some((V, V)), &meta("attenuo-audit-entry-v9", "1")).is_err());
+        let newer = (super::super::READER_VERSION + 1).to_string();
+        assert!(
+            versions_verdict(Some((V, V)), &meta(crate::log::ENTRY_HASH_VERSION, &newer)).is_err()
+        );
+        assert!(versions_verdict(Some((V, V)), &BTreeMap::new()).is_err());
     }
 }

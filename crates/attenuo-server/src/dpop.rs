@@ -116,6 +116,20 @@
 //! unless an operator deletes the row while the server is stopped, which gives up the fence
 //! for that one start. Server nonces do not replace the fence: they are derived from the
 //! issuer key and the time, so they stay valid across a restart.
+//!
+//! **On Postgres** (ADR-0037 section 2, step 5; plan PR 7b-2b) the marker is the same row of
+//! `audit_meta`, shared by every node, and a failover is the restart. A node starts with no
+//! marker of its own and accepts no proof. Each time it takes over it reads the marker at the
+//! new epoch (the old leader's writes are refused from then on, so it can raise it no more),
+//! refuses every proof with `iat` at or before it, and writes its own before it serves
+//! (`crate::takeover`). Its heartbeat writes only while it serves, each write admitted in its
+//! term. So a proof any earlier leader accepted is refused by the next, whatever their replay
+//! caches held, and the cost is the one above: up to about `F + 10` seconds of refused proofs
+//! after a failover, during which `/leaderz` answers 503 when DPoP is on. Nonces need nothing
+//! more: each node derives them from the issuer key it started with, so nodes started from
+//! the same keys file accept each other's nonces; when the keys differ (a rotation between
+//! the two starts) the next leader answers `use_dpop_nonce` with its own nonce once, and the
+//! client retries with it, as after a restart.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -153,6 +167,12 @@ pub const DPOP_REPLAY_CACHE_FULL: &str = "dpop_replay_cache_full";
 /// not move its liveness marker ahead of its clock, so it may not accept proofs (see
 /// "Restart fence" in the module docs).
 pub const DPOP_LIVENESS_STALE: &str = "dpop_liveness_stale";
+/// The value of [`Dpop`]'s fence when there is none.
+const NO_FENCE: i64 = i64::MIN;
+/// The text of `invalid_dpop_proof` for a proof the takeover's fence refuses
+/// ([`Dpop::raise_fence`]): the last leader could have accepted it, so this node does not.
+pub const BEFORE_TAKEOVER: &str =
+    "DPoP proof iat is from before this server took over as leader; make a new proof";
 /// Seconds between two writes of the liveness marker ([`Liveness::extend`]).
 pub const LIVENESS_HEARTBEAT_SECONDS: i64 = 5;
 /// How far ahead of the clock a marker write reaches: two heartbeats, so one late or failed
@@ -265,16 +285,24 @@ impl Liveness {
     ///
     /// The write's error: the server does not start without a marker.
     pub fn start(write: MarkerWrite, future_skew_seconds: u64, now: i64) -> Result<Self, String> {
-        let live = Self {
+        let live = Self::unwritten(write, future_skew_seconds);
+        live.extend(now)?;
+        Ok(live)
+    }
+
+    /// A marker this process has not written yet: no proof is accepted until a first
+    /// [`extend`](Self::extend) succeeds. A node on Postgres starts so, since it may not lead:
+    /// it writes the marker when it takes over, and only while it serves
+    /// ([`LivenessHeartbeat::spawn`] with a gate).
+    pub fn unwritten(write: MarkerWrite, future_skew_seconds: u64) -> Self {
+        Self {
             write,
             future_skew: i64::try_from(future_skew_seconds).unwrap_or(i64::MAX),
             alive_until: AtomicI64::new(i64::MIN),
             closed: AtomicBool::new(false),
             wake: Mutex::new(false),
             woken: Condvar::new(),
-        };
-        live.extend(now)?;
-        Ok(live)
+        }
     }
 
     /// Move the marker to `now + LIVENESS_LEAD_SECONDS + future_skew`, and once that is on
@@ -364,7 +392,10 @@ pub struct LivenessHeartbeat {
 }
 
 impl LivenessHeartbeat {
-    /// Start the thread, reading the time from `clock`.
+    /// Start the thread, reading the time from `clock`. With a `gate` (a node on Postgres,
+    /// ADR-0037 section 2; plan PR 7b-2b) it writes only while the node serves, each write
+    /// under [`crate::cluster::Scope::Term`] of the term served, so a node that does not lead
+    /// writes nothing (its store would refuse it) and logs nothing for it.
     ///
     /// # Errors
     ///
@@ -373,6 +404,7 @@ impl LivenessHeartbeat {
         live: Arc<Liveness>,
         clock: Arc<dyn attenuo_core::Clock>,
         period: std::time::Duration,
+        gate: Option<crate::cluster::Workers>,
     ) -> std::io::Result<Self> {
         let beat = live.clone();
         let thread = std::thread::Builder::new()
@@ -390,7 +422,19 @@ impl LivenessHeartbeat {
                     if beat.is_closed() {
                         return;
                     }
-                    match beat.extend(clock.now_utc().unix_timestamp()) {
+                    let scope = match &gate {
+                        None => None,
+                        Some(g) => match g.scope() {
+                            Some(s) => Some(s),
+                            // Not serving: nothing to keep ahead, and nothing to log.
+                            None => {
+                                failing = false;
+                                continue;
+                            }
+                        },
+                    };
+                    let now = clock.now_utc().unix_timestamp();
+                    match crate::cluster::Scope::run(scope, || beat.extend(now)) {
                         Ok(()) if failing => {
                             failing = false;
                             tracing::info!("the DPoP liveness marker is written again");
@@ -439,9 +483,13 @@ pub struct Dpop {
     public_url: Option<String>,
     replay: ProofReplayCache,
     nonces: Option<Nonces>,
-    /// The previous process's liveness marker: a proof with `iat` at or before it is refused.
-    /// `None` without a previous process (or without a marker at all).
-    fence: Option<i64>,
+    /// The previous process's liveness marker, or on Postgres the marker the last leader left
+    /// when this node took over (the highest so far): a proof with `iat` at or before it is
+    /// refused. [`NO_FENCE`] without one.
+    fence: AtomicI64,
+    /// Whether a takeover set the fence in force ([`Self::raise_fence`]), not the start: only
+    /// the text of the refusal depends on it.
+    fence_by_takeover: AtomicBool,
     /// This process's marker; `None` with no database file (`:memory:`).
     liveness: Option<Arc<Liveness>>,
 }
@@ -472,7 +520,8 @@ impl Dpop {
             public_url: public_url.map(|u| u.trim_end_matches('/').to_owned()),
             replay: ProofReplayCache::new(replay_capacity, secs),
             nonces: None,
-            fence: None,
+            fence: AtomicI64::new(NO_FENCE),
+            fence_by_takeover: AtomicBool::new(false),
             liveness: None,
         }
     }
@@ -489,9 +538,23 @@ impl Dpop {
     /// process on this database left, `None` when there was none), and accept a proof only
     /// while `liveness` is ahead of the clock. See "Restart fence" in the module docs.
     pub fn with_restart_fence(mut self, previous: Option<i64>, liveness: Arc<Liveness>) -> Self {
-        self.fence = previous;
+        self.fence = AtomicI64::new(previous.unwrap_or(NO_FENCE));
         self.liveness = Some(liveness);
         self
+    }
+
+    /// The takeover's DPoP fence (ADR-0037 section 2, step 5; plan PR 7b-2b): from now on
+    /// refuse every proof with `iat <= marker` too, `marker` being the liveness marker the
+    /// last leader left, read at the new epoch. The fence only rises.
+    pub fn raise_fence(&self, marker: i64) {
+        if self.fence.fetch_max(marker, Ordering::SeqCst) < marker {
+            self.fence_by_takeover.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// This process's liveness marker, if it keeps one.
+    pub fn liveness(&self) -> Option<&Arc<Liveness>> {
+        self.liveness.as_ref()
     }
 
     /// `[token] dpop_future_skew_seconds`, as applied.
@@ -629,7 +692,10 @@ impl Dpop {
         // least `alive_until + future_skew`, so every proof it could have accepted has
         // `iat <= marker`: refuse exactly those. `iat = marker + 1` could not have been
         // accepted there, and is accepted here.
-        if self.fence.is_some_and(|marker| verified.iat <= marker) {
+        if self.fence().is_some_and(|marker| verified.iat <= marker) {
+            if self.fence_by_takeover.load(Ordering::SeqCst) {
+                return Err(DpopFailure::Invalid(BEFORE_TAKEOVER.to_owned()));
+            }
             return Err(DpopError::BeforeRestart.into());
         }
         Ok(verified)
@@ -766,7 +832,7 @@ impl Dpop {
     /// The previous process's liveness marker this checker fences on: proofs with `iat` at or
     /// before it are refused. `None` without a previous marker.
     pub fn fence(&self) -> Option<i64> {
-        self.fence
+        Some(self.fence.load(Ordering::SeqCst)).filter(|&f| f != NO_FENCE)
     }
 
     /// The binding of a child token in an exchange for `actor`, and whether the requester
@@ -1453,6 +1519,41 @@ mod tests {
             .is_some());
     }
 
+    /// A node on Postgres (plan PR 7b-2b): it starts with no marker of its own and accepts no
+    /// proof; each takeover raises the fence to the marker the last leader left (never lowers
+    /// it) and writes its own marker, after which a proof past the fence is accepted.
+    #[test]
+    fn a_takeover_raises_the_fence_and_accepts_only_after_its_own_write() {
+        let marker = Marker::new(None);
+        let d = Dpop::new(DpopMode::Optional, 300, 100, None).with_future_skew(10);
+        let live = Arc::new(Liveness::unwritten(marker.write(), d.future_skew_seconds()));
+        let d = d.with_restart_fence(None, live.clone());
+        let key = DpopKey::generate().unwrap();
+        let url = d.expected_url(None, "/token");
+        let bind = |iat: i64, now: i64| {
+            d.bind_new(
+                Some(&key.proof("POST", &url, None, t(iat))),
+                "POST",
+                &url,
+                t(now),
+            )
+        };
+        // Not written yet: no proof (503 dpop_liveness_stale), and no marker on disk.
+        assert_eq!(bind(1_000_000, 1_000_000), Err(DpopFailure::LivenessStale));
+        assert_eq!((d.fence(), marker.stored()), (None, None));
+        // The takeover: the last leader's marker, then this node's write.
+        d.raise_fence(1_000_020);
+        live.extend(1_000_012).unwrap();
+        // Its own text: this node did not restart, it took over.
+        let before = DpopFailure::Invalid(BEFORE_TAKEOVER.to_owned());
+        assert_eq!(bind(1_000_020, 1_000_015), Err(before.clone()));
+        assert!(bind(1_000_021, 1_000_015).unwrap().is_some());
+        // A later takeover with an older marker (it cannot be, but) never lowers the fence.
+        d.raise_fence(1_000_000);
+        assert_eq!(d.fence(), Some(1_000_020));
+        assert_eq!(bind(1_000_019, 1_000_015), Err(before));
+    }
+
     /// No marker (a new database): nothing is fenced, even a proof made before the start.
     #[test]
     fn no_previous_marker_no_fence() {
@@ -1541,6 +1642,7 @@ mod tests {
             live.clone(),
             clock.clone(),
             std::time::Duration::from_secs(3600),
+            None,
         )
         .unwrap();
         clock.advance(std::time::Duration::from_secs(60));
@@ -1568,10 +1670,47 @@ mod tests {
             live.clone(),
             clock.clone(),
             std::time::Duration::from_millis(10),
+            None,
         )
         .unwrap();
         clock.advance(std::time::Duration::from_secs(30));
         eventually("a periodic write", || live.alive_until() >= first + 30);
+    }
+
+    /// A gated heartbeat (a node on Postgres, plan PR 7b-2b) writes only while the node
+    /// serves, and each write runs under the term served, so a store that fences by term
+    /// refuses a write of a node that no longer leads.
+    #[test]
+    fn a_gated_heartbeat_writes_only_under_the_term_served() {
+        let clock = attenuo_core::ManualClock::new();
+        let scopes: Arc<Mutex<Vec<Option<crate::cluster::Scope>>>> = Arc::default();
+        let seen = scopes.clone();
+        let write: MarkerWrite = Box::new(move |until| {
+            seen.lock().unwrap().push(crate::cluster::Scope::current());
+            Ok(until)
+        });
+        let live = Arc::new(Liveness::unwritten(write, 10));
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(2)));
+        let gate = crate::cluster::Workers::of(&l);
+        let _beat = LivenessHeartbeat::spawn(
+            live.clone(),
+            clock.clone(),
+            std::time::Duration::from_millis(1),
+            Some(gate.clone()),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(l.ensure_ready());
+        let served = gate.scope().expect("serves");
+        eventually("writes in the term", || scopes.lock().unwrap().len() >= 3);
+        let got = scopes.lock().unwrap().clone();
+        assert!(
+            got.iter().all(|s| *s == Some(served)),
+            "every write under the term served: {got:?}"
+        );
     }
 
     /// A failing write is retried soon (not after a whole period) and the marker is written
@@ -1586,6 +1725,7 @@ mod tests {
             live.clone(),
             clock.clone(),
             std::time::Duration::from_secs(3600),
+            None,
         )
         .unwrap();
         marker.fail.store(true, Ordering::SeqCst);

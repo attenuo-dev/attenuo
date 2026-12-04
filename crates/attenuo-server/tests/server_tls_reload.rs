@@ -1069,3 +1069,56 @@ async fn a_reloaded_configuration_resumes_no_session() {
     );
     s.stop().await;
 }
+
+/// `GET /admin/cluster` (plan PR 7b-2b): the `tls` digest is the `[server.tls]` settings, which
+/// a reload does not change, so a node's own certificate never counts as drift; the
+/// certificate's SHA-256 is reported beside it (`tls_certificate`), in memory and on disk.
+#[tokio::test]
+async fn the_cluster_report_compares_the_tls_settings_and_reports_the_certificate() {
+    let s = Server::start(ClientCertificates::Optional, 10).await;
+    let cluster = || async {
+        let resp =
+            s.ca.reqwest_client(None)
+                .get(s.running.https_url("/admin/cluster"))
+                .bearer_auth(ADMIN)
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json::<Value>().await.unwrap()
+    };
+    let hex = |c: &CertificateDer| {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(c.as_ref()))
+    };
+    let old = file_leaf(&s.cert_path());
+    let before = cluster().await;
+    let digest = before["in_memory"]["digests"]["tls"].clone();
+    assert!(digest.as_str().is_some_and(|d| d.len() == 64), "{before}");
+    assert_ne!(
+        digest,
+        json!(hex(&old)),
+        "the certificate is not the digest"
+    );
+    assert_eq!(
+        before["in_memory"]["tls_certificate"],
+        hex(&old),
+        "{before}"
+    );
+    assert_eq!(before["files"]["digests"]["tls"], digest, "{before}");
+    // A new certificate on disk: reported there, not a change of the digest.
+    let new = s.renew(|_| {});
+    let on_disk = cluster().await;
+    assert_eq!(on_disk["files"]["tls_certificate"], hex(&new), "{on_disk}");
+    assert_eq!(on_disk["files"]["digests"]["tls"], digest, "{on_disk}");
+    let (status, v) = s.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let after = cluster().await;
+    assert_eq!(after["in_memory"]["tls_certificate"], hex(&new), "{after}");
+    assert_eq!(after["in_memory"]["digests"]["tls"], digest, "{after}");
+    assert_eq!(
+        after["in_memory"]["combined"], before["in_memory"]["combined"],
+        "{after}"
+    );
+    s.stop().await;
+}

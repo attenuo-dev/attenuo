@@ -133,9 +133,8 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
     // No record for work whose term is not the one served (see `Leadership::may_change`);
     // checked again at the swap.
     state.leadership.may_change()?;
-    // On a leader on Postgres, the digests in force first.
-    let in_force =
-        crate::cluster_status::record_change(state, "tls", certificate_sha256.clone(), None)?;
+    // The certificate is this node's own: it is not one of the digests in force, which a
+    // reload of it does not change (`crate::cluster_status`, the `tls` set).
     // Audit first: no record, no swap.
     let audit_id = audit_admin(
         state,
@@ -158,9 +157,6 @@ fn reload(state: &AppState, tls: &ServerTls, who: &AdminIdentity) -> Result<Json
     let not_after_unix = new.not_after_unix();
     // Only while the request's term is the one served (see `change_memory`).
     state.leadership.change_memory(|c| tls.swap(new, c))?;
-    if let Some(w) = in_force {
-        w.done();
-    }
     state.metrics.tls_certificate_not_after(not_after_unix);
     state.metrics.tls_reload(true);
     tracing::info!(

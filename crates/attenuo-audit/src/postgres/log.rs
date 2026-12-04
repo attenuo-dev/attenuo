@@ -276,6 +276,40 @@ impl std::fmt::Debug for PostgresAudit {
 /// this often while any exist, with no append (ADR-0037 section 5, rule 4).
 pub const DEFAULT_DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The record format keys of `audit_meta`: the entry hash construction and
+/// `min_reader_version`.
+pub(super) fn format_meta(tx: &mut Tx<'_>) -> Result<BTreeMap<String, String>, AuditError> {
+    tx.query(
+        "SELECT key, value FROM audit_meta WHERE key IN ('entry_hash', 'min_reader_version')",
+        &[],
+    )?
+    .iter()
+    .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
+    .collect()
+}
+
+/// Refuse a record format this build cannot write or read: an entry hash construction other
+/// than [`ENTRY_HASH_VERSION`], or a `min_reader_version` above [`READER_VERSION`] (or none).
+pub(super) fn format_verdict(meta: &BTreeMap<String, String>) -> Result<(), AuditError> {
+    match meta.get("entry_hash").map(String::as_str) {
+        Some(ENTRY_HASH_VERSION) => {}
+        other => {
+            return Err(AuditError::Storage(format!(
+                "audit_meta entry_hash is {other:?}, this build writes \
+                 {ENTRY_HASH_VERSION:?}: the database was written by another construction"
+            )))
+        }
+    }
+    let min: Option<u32> = meta.get("min_reader_version").and_then(|v| v.parse().ok());
+    match min {
+        Some(v) if v <= READER_VERSION => Ok(()),
+        other => Err(AuditError::Storage(format!(
+            "audit_meta min_reader_version is {other:?}, this build reads records of \
+             version {READER_VERSION}: upgrade attenuo before it runs on this database"
+        ))),
+    }
+}
+
 impl PostgresAudit {
     /// Open the audit log on a schema [`PostgresLeaseStore::migrate`] brought to the current
     /// version, fenced by `fence`, the [`Fence`](super::Fence) of this node's
@@ -289,35 +323,8 @@ impl PostgresAudit {
     /// build cannot read.
     pub fn open(config: &PostgresConfig, fence: &super::Fence) -> Result<Self, AuditError> {
         let store = PostgresLeaseStore::open(config, fence)?;
-        let meta: BTreeMap<String, String> = store.read(|tx| {
-            tx.query(
-                "SELECT key, value FROM audit_meta WHERE key IN ('entry_hash', \
-                 'min_reader_version')",
-                &[],
-            )?
-            .iter()
-            .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
-            .collect()
-        })?;
-        match meta.get("entry_hash").map(String::as_str) {
-            Some(ENTRY_HASH_VERSION) => {}
-            other => {
-                return Err(AuditError::Storage(format!(
-                    "audit_meta entry_hash is {other:?}, this build writes \
-                     {ENTRY_HASH_VERSION:?}: the database was written by another construction"
-                )))
-            }
-        }
-        let min: Option<u32> = meta.get("min_reader_version").and_then(|v| v.parse().ok());
-        match min {
-            Some(v) if v <= READER_VERSION => {}
-            other => {
-                return Err(AuditError::Storage(format!(
-                    "audit_meta min_reader_version is {other:?}, this build reads records of \
-                     version {READER_VERSION}: upgrade attenuo before it runs on this database"
-                )))
-            }
-        }
+        let meta = store.read(format_meta)?;
+        format_verdict(&meta)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 store,

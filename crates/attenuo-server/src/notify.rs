@@ -359,10 +359,26 @@ pub struct OutboxSettle {
 /// delivered, which stays open (so unpruned) until that batch is through; the next read
 /// follows as soon as the queue runs empty. The other notifier's rows in the same table do
 /// not change this: they only take ids in between, which this notifier's reads skip.
+///
+/// **Terms** (a gated notifier, ADR-0037 section 2; plan PR 7b-2b). The cursor also names the
+/// term whose notices the queue holds. At each new term the delivery thread drops the notices
+/// an earlier term queued, and reads every open row again from the start
+/// ([`OutboxSettle::begin_term`]): rows another leader stored, or this node stored and did not
+/// deliver before it lost the lead, are delivered by whichever node leads now. A notice is
+/// queued only by a request of the term the queue holds; any other is left in the outbox,
+/// where the drain of its term reads it. Both decide with the cursor locked.
 #[derive(Debug, Default)]
 struct Backlog {
-    after: Mutex<i64>,
+    cursor: Mutex<Cursor>,
     draining: AtomicBool,
+}
+
+/// Where the backlog's reads are, and the term of the queue (`None` ungated, or before the
+/// first term).
+#[derive(Debug, Default)]
+struct Cursor {
+    after: i64,
+    term: Option<(u64, u64)>,
 }
 
 impl Backlog {
@@ -370,8 +386,8 @@ impl Backlog {
         self.draining.load(Ordering::Acquire)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, i64> {
-        self.after.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cursor> {
+        self.cursor.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -382,11 +398,11 @@ impl OutboxSettle {
     fn next_backlog(&self, room: usize) -> Vec<Notice> {
         let section = self.stream.section();
         let prefix = self.stream.kind_prefix();
-        let mut after = self.backlog.lock();
+        let mut cursor = self.backlog.lock();
         while self.backlog.is_draining() && room > 0 {
             let rows = match self
                 .store
-                .outbox_open_between_of(prefix, *after, i64::MAX, room)
+                .outbox_open_between_of(prefix, cursor.after, i64::MAX, room)
             {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -399,7 +415,7 @@ impl OutboxSettle {
                 self.backlog.draining.store(false, Ordering::Release);
                 break;
             };
-            *after = last.id;
+            cursor.after = last.id;
             let notices: Vec<Notice> = rows
                 .into_iter()
                 .filter_map(|row| {
@@ -448,6 +464,33 @@ impl Settle<Notice> for OutboxSettle {
     fn refill(&self, room: usize) -> Vec<Notice> {
         self.next_backlog(room)
     }
+
+    /// A new term: drop what an earlier term queued, and read every open row again, oldest
+    /// first, with new notices waiting behind them (`Backlog`).
+    fn begin_term(&self, term: (u64, u64), clear: &dyn Fn()) -> Vec<Notice> {
+        let mut cursor = self.backlog.lock();
+        clear();
+        cursor.term = Some(term);
+        cursor.after = 0;
+        self.backlog.draining.store(true, Ordering::Release);
+        drop(cursor);
+        let section = self.stream.section();
+        match self.store.outbox_open_count_of(self.stream.kind_prefix()) {
+            Ok(n) => {
+                self.stream.counters(&self.metrics).outbox_rows(n);
+                if n > 0 {
+                    tracing::info!(
+                        notices = n,
+                        term = term.0,
+                        epoch = term.1,
+                        "{section} this node leads a new term: delivering the notices still open"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "{section} could not count the outbox"),
+        }
+        Vec::new()
+    }
 }
 
 /// Stores a notice in the outbox, then queues it (or, while a restart's backlog drains, leaves
@@ -461,29 +504,60 @@ struct Emitter {
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
     backlog: Arc<Backlog>,
+    /// Delivered per term ([`Backlog`], "Terms").
+    gated: bool,
 }
 
 impl Emitter {
     fn emit(&self, mut n: Notice) {
-        if self.backlog.is_draining() {
-            let after = self.backlog.lock();
-            // Looked at again with the backlog locked: the drain may have ended meanwhile.
-            if self.backlog.is_draining() {
-                if !self.store(&mut n) {
-                    return;
-                }
-                if n.row.is_some() {
-                    // Stored: the delivery thread reads it behind the rows before it.
-                    return;
-                }
-                // Not stored, so the backlog cannot read it: queued now, in memory only.
-                drop(after);
-                self.queue.push(n);
+        // Gated, a notice belongs to the term of the request that made it.
+        let term = if self.gated {
+            crate::cluster::admitted_term()
+        } else {
+            None
+        };
+        if self.gated || self.backlog.is_draining() {
+            let cursor = self.backlog.lock();
+            // Decided with the cursor locked: the drain may have ended meanwhile, and a new
+            // term may have begun.
+            let queue_now = !self.backlog.is_draining()
+                && cursor.term == term
+                && (!self.gated || term.is_some());
+            if !self.store(&mut n) {
                 return;
             }
+            if n.row.is_some() {
+                if queue_now {
+                    self.queue.push_in(n, term);
+                } else if self.gated && term.is_none() {
+                    tracing::warn!(
+                        notice = %n.log_id(),
+                        "{} a notice made outside a request's term waits in the outbox for the \
+                         next term",
+                        self.stream.section()
+                    );
+                }
+                // Otherwise stored: the delivery thread reads it behind the rows before it.
+                return;
+            }
+            // Not stored, so no drain can read it.
+            if self.gated && !(term.is_some() && cursor.term == term) {
+                // Of no term this queue holds: a node that does not lead it keeps nothing.
+                self.counters().dropped();
+                tracing::warn!(
+                    notice = %n.log_id(),
+                    "{} a notice that could not be stored is not of the term this node \
+                     delivers: dropped",
+                    self.stream.section()
+                );
+                return;
+            }
+            // Queued now, in memory only.
+            self.queue.push_in(n, term);
+            return;
         }
         if self.store(&mut n) {
-            self.queue.push(n);
+            self.queue.push_in(n, None);
         }
     }
 
@@ -984,6 +1058,7 @@ struct Channel {
 }
 
 impl Channel {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         stream: NoticeStream,
         deliver: Box<dyn Deliver<Notice>>,
@@ -992,8 +1067,14 @@ impl Channel {
         metrics: Arc<Metrics>,
         store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
+        gate: Option<&crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
-        let backlog = Arc::new(backlog_at_start(stream, &*store));
+        // Gated, nothing is read now (the node may not lead): each term reads the outbox when
+        // it begins (`OutboxSettle::begin_term`).
+        let backlog = Arc::new(match gate {
+            Some(_) => Backlog::default(),
+            None => backlog_at_start(stream, &*store),
+        });
         let settle = OutboxSettle {
             stream,
             store: store.clone(),
@@ -1008,6 +1089,9 @@ impl Channel {
             metrics.clone(),
             Some(Box::new(settle)),
         )?;
+        if let Some(g) = gate {
+            queue.gate(g.clone());
+        }
         let emit = Emitter {
             stream,
             queue: queue.handle(),
@@ -1015,8 +1099,11 @@ impl Channel {
             metrics,
             clock,
             backlog,
+            gated: gate.is_some(),
         };
-        count_open(&emit);
+        if gate.is_none() {
+            count_open(&emit);
+        }
         Ok(Self { queue, emit })
     }
 }
@@ -1086,6 +1173,26 @@ impl Watch {
     fn stop(&self) {
         self.st.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         self.wake.notify_all();
+    }
+
+    /// Forget every watched id (a new term reads the pending approvals again).
+    fn clear(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.due.clear();
+        st.at.clear();
+    }
+
+    /// Wait up to `d` (real time) or until stopped; true when stopped.
+    fn idle(&self, d: Duration) -> bool {
+        let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stop {
+            return true;
+        }
+        self.wake
+            .wait_timeout(st, d)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .stop
     }
 
     /// Wait for the next due id, or until `until`.
@@ -1178,6 +1285,7 @@ impl ApprovalNotifier {
         metrics: Arc<Metrics>,
         leases: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
         let (deliver, limits) = webhook_from_config(NoticeStream::Approvals, cfg)?;
         let host = deliver.host.clone();
@@ -1190,17 +1298,21 @@ impl ApprovalNotifier {
             metrics,
             leases,
             clock,
+            gate,
         )?;
         tracing::info!(host = %host, capacity = cfg.queue_capacity, "[approvals.notify] notifying a webhook of approvals");
         Ok(n)
     }
 
     /// Start with any deliverer (tests). Hands the delivery thread the outbox rows still open
-    /// and watches the approvals still pending (see the module docs), then returns.
+    /// and watches the approvals still pending (see the module docs), then returns. With a
+    /// `gate`, nothing is read now: each term the node leads reads them when it begins, and
+    /// work queued in one term is never done in another ([`crate::cluster::Workers`]).
     ///
     /// # Errors
     ///
     /// When the delivery thread or the expiry watcher thread cannot be spawned.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_deliver(
         deliver: Box<dyn Deliver<Notice>>,
         limits: SinkLimits,
@@ -1209,6 +1321,7 @@ impl ApprovalNotifier {
         metrics: Arc<Metrics>,
         store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
             NoticeStream::Approvals,
@@ -1218,18 +1331,29 @@ impl ApprovalNotifier {
             metrics,
             store,
             clock.clone(),
+            gate.as_ref(),
         )?;
         let watch = Arc::new(Watch::new(clock));
-        watch_pending(&emit, &watch, outbox_retention);
+        if gate.is_none() {
+            watch_pending(&emit, &watch, outbox_retention);
+        }
         let (w, e) = (watch.clone(), emit.clone());
         let watcher = std::thread::Builder::new()
             .name("attenuo-approval-expiry".into())
-            // The server's own thread: it acts while the node serves a term whose takeover is
-            // done (`crate::cluster::Scope::Serving`).
+            // The server's own thread: gated, each step runs in the term it began in, and a
+            // new term reads the pending approvals again (`maintain`).
             .spawn(move || {
-                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
-                    maintain(&w, &e, outbox_retention, expire_if_pending);
-                })
+                maintain(
+                    &w,
+                    &e,
+                    outbox_retention,
+                    gate.as_ref(),
+                    |w, e| {
+                        w.clear();
+                        watch_pending(e, w, outbox_retention);
+                    },
+                    expire_if_pending,
+                );
             })?;
         Ok(Self {
             queue,
@@ -1304,6 +1428,7 @@ impl LeaseNotifier {
         metrics: Arc<Metrics>,
         leases: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
         let (deliver, limits) = webhook_from_config(NoticeStream::Leases, cfg)?;
         let host = deliver.host.clone();
@@ -1316,17 +1441,20 @@ impl LeaseNotifier {
             metrics,
             leases,
             clock,
+            gate,
         )?;
         tracing::info!(host = %host, capacity = cfg.queue_capacity, "[leases.notify] notifying a webhook of lease revocations");
         Ok(n)
     }
 
     /// Start with any deliverer (tests). Hands the delivery thread the outbox rows of this
-    /// notifier still open, then returns.
+    /// notifier still open, then returns; with a `gate`, as
+    /// [`ApprovalNotifier::with_deliver`].
     ///
     /// # Errors
     ///
     /// When the delivery thread or the pruning thread cannot be spawned.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_deliver(
         deliver: Box<dyn Deliver<Notice>>,
         limits: SinkLimits,
@@ -1335,6 +1463,7 @@ impl LeaseNotifier {
         metrics: Arc<Metrics>,
         store: Arc<dyn ServerStore>,
         clock: Arc<dyn Clock>,
+        gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
         let Channel { queue, emit } = Channel::start(
             NoticeStream::Leases,
@@ -1344,16 +1473,22 @@ impl LeaseNotifier {
             metrics,
             store,
             clock.clone(),
+            gate.as_ref(),
         )?;
         let watch = Arc::new(Watch::new(clock));
         let (w, e) = (watch.clone(), emit.clone());
         let pruner = std::thread::Builder::new()
             .name("attenuo-lease-notify-prune".into())
-            // As the approval watcher: `crate::cluster::Scope::Serving`.
+            // As the approval watcher: gated, each step in the term it began in.
             .spawn(move || {
-                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
-                    maintain(&w, &e, outbox_retention, |_, _, _| {});
-                })
+                maintain(
+                    &w,
+                    &e,
+                    outbox_retention,
+                    gate.as_ref(),
+                    |_, _| {},
+                    |_, _, _| {},
+                );
             })?;
         Ok(Self {
             queue,
@@ -1407,7 +1542,7 @@ fn backlog_at_start(stream: NoticeStream, store: &dyn ServerStore) -> Backlog {
         }
     };
     Backlog {
-        after: Mutex::new(0),
+        cursor: Mutex::new(Cursor::default()),
         draining: AtomicBool::new(draining),
     }
 }
@@ -1460,23 +1595,68 @@ fn prune_outbox(emit: &Emitter, retention: Duration) {
     }
 }
 
+/// How often a gated notifier's background loop looks again at the node's term.
+const WORKER_POLL: Duration = Duration::from_millis(250);
+
 /// A notifier's background loop: prune its outbox every [`OUTBOX_PRUNE_PERIOD`] (and once at
 /// start), and hand each id of `watch` that comes due to `on_due`, until stopped.
+///
+/// With a `gate` (ADR-0037 section 2; plan PR 7b-2b) it does nothing while the node does not
+/// serve; each step runs under the scope of the term it began in; at each new term it runs
+/// `on_term` first (the approval notifier forgets what it watched and reads the pending
+/// approvals again) and prunes; and an id that comes due once its term is over is left to
+/// the next term, which reads it again from the store.
 fn maintain(
     watch: &Watch,
     emit: &Emitter,
     retention: Duration,
+    gate: Option<&crate::cluster::Workers>,
+    on_term: impl Fn(&Watch, &Emitter),
     on_due: impl Fn(&Watch, &Emitter, String),
 ) {
+    use crate::cluster::Scope;
     let clock = &emit.clock;
     let mut prune_at = clock.now();
+    let mut term = None;
     loop {
-        if clock.now() >= prune_at {
-            prune_outbox(emit, retention);
-            prune_at = clock.now() + OUTBOX_PRUNE_PERIOD;
-        }
-        match watch.next_due(prune_at) {
-            Next::Due(id) => on_due(watch, emit, id),
+        let scope = match gate {
+            None => None,
+            Some(g) => match g.scope() {
+                Some(s) => Some(s),
+                None => {
+                    if watch.idle(WORKER_POLL) {
+                        return;
+                    }
+                    continue;
+                }
+            },
+        };
+        let now_term = crate::cluster::term_of(scope);
+        Scope::run(scope, || {
+            if gate.is_some() && now_term != term {
+                term = now_term;
+                on_term(watch, emit);
+                prune_at = clock.now();
+            }
+            if clock.now() >= prune_at {
+                prune_outbox(emit, retention);
+                prune_at = clock.now() + OUTBOX_PRUNE_PERIOD;
+            }
+        });
+        let until = match gate {
+            Some(_) => prune_at.min(clock.now() + WORKER_POLL),
+            None => prune_at,
+        };
+        match watch.next_due(until) {
+            Next::Due(id) => {
+                if let (Some(g), Some(t)) = (gate, now_term) {
+                    if !g.still(t) {
+                        // The next term reads the pending approvals again.
+                        continue;
+                    }
+                }
+                Scope::run(scope, || on_due(watch, emit, id));
+            }
             Next::Timeout => {}
             Next::Stop => return,
         }
@@ -1855,6 +2035,7 @@ mod tests {
             metrics.clone(),
             store.clone(),
             attenuo_core::clock::system_clock(),
+            None,
         )
         .unwrap();
         (n, metrics)
@@ -2029,6 +2210,71 @@ mod tests {
         assert!(metrics
             .render()
             .contains("attenuo_approval_notify_dropped_total 0\n"));
+    }
+
+    /// A gated notifier (plan PR 7b-2b): it reads and sends nothing before the node serves;
+    /// each term it serves begins by reading every open outbox row again, so a row stored
+    /// while it did not serve (by another leader, say) is delivered by the next term, and a
+    /// row delivered before is not sent again.
+    #[test]
+    fn a_gated_notifier_reads_the_outbox_again_at_each_term() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (store, mut events) = store_with_open_rows(3);
+        let recorder = Arc::new(Recorder::default());
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        let limits = SinkLimits {
+            capacity: 4,
+            max_lag: Duration::from_secs(3600),
+            backoff: Backoff {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(5),
+            },
+        };
+        let n = ApprovalNotifier::with_deliver(
+            Box::new(RecorderRef(recorder.clone())),
+            limits,
+            3,
+            Duration::from_secs(3600),
+            Metrics::new(),
+            store.clone(),
+            attenuo_core::clock::system_clock(),
+            Some(crate::cluster::Workers::of(&l)),
+        )
+        .unwrap();
+        // The takeover has not run: the node does not serve, nothing is read or sent. The
+        // first term then delivers every open row.
+        assert!(recorder.got.lock().unwrap().is_empty());
+        rt.block_on(l.ensure_ready());
+        wait_until(|| recorder.got.lock().unwrap().len() >= events.len());
+        assert_eq!(*recorder.got.lock().unwrap(), events);
+        // The node loses the lead; meanwhile a row is stored by another path.
+        l.set_serving(None);
+        let mut a = approval(ApprovalState::Pending);
+        a.id = "00000000-0000-4000-8000-999999999999".into();
+        let notice = Notice::new(NoticeKind::Pending, &a);
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: &notice.event_id,
+                    kind: notice.kind.as_str(),
+                    approval_id: &notice.about,
+                    body: &notice.body,
+                },
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+            .unwrap();
+        events.push(notice.event_id);
+        // The next term reads the outbox again: the new row only.
+        l.set_serving(Some(1));
+        rt.block_on(l.ensure_ready());
+        wait_until(|| recorder.got.lock().unwrap().len() >= events.len());
+        n.shutdown(Duration::from_secs(5));
+        assert_eq!(*recorder.got.lock().unwrap(), events);
+        assert_eq!(store.outbox_open_count().unwrap(), 0);
     }
 
     #[test]
@@ -2406,6 +2652,7 @@ mod tests {
             metrics.clone(),
             store.clone(),
             attenuo_core::clock::system_clock(),
+            None,
         )
         .unwrap();
         wait_until(|| !leases_got.got.lock().unwrap().is_empty());

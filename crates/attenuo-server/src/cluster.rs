@@ -45,8 +45,10 @@ use axum::response::Response;
 use tokio::sync::watch;
 
 mod scope;
+mod workers;
 
 pub use scope::{admitted_term, scoped, Scope, ScopedBody};
+pub use workers::{term_of, Workers};
 
 /// The `error_description` (and code) of the answer of a node that does not lead.
 pub const NOT_LEADER: &str = "not_leader";
@@ -518,7 +520,6 @@ impl Leadership {
                     && self.held_epoch() == Some(epoch)
                     && self.state().term == term
             }
-            Some(Scope::Serving) => self.is_serving(),
             None => false,
         }
     }
@@ -527,7 +528,8 @@ impl Leadership {
     /// policies, operators, agents and peps, keys and the audit signer, the TLS
     /// certificate), only when the work on this thread may still act: a request in the
     /// (term, epoch) it was admitted in, while the node serves that very pair; the takeover
-    /// reload of its own pair while it runs; the server's own threads while the node serves.
+    /// reload of its own pair while it runs. The server's own threads act in a term too
+    /// ([`Workers`]).
     /// Otherwise `503 not_leader`, and nothing changes. The caller holds the set's reload
     /// lock: a takeover reloads every set under the same locks, so a change that passed the
     /// check just before the node left its term is reloaded over by the next takeover.
@@ -2232,7 +2234,6 @@ mod tests {
         );
         let this = Some(Scope::Term { term, epoch });
         assert!(change(this).await);
-        assert!(change(Some(Scope::Serving)).await);
         assert!(!change(None).await);
         // The takeover is over: its scope changes nothing more.
         assert!(
@@ -2250,10 +2251,6 @@ mod tests {
             "once it no longer serves"
         );
         assert!(!change(this).await);
-        assert!(
-            !change(Some(Scope::Serving)).await,
-            "work of whoever serves, while no one here serves (mutant M5)"
-        );
         l.set_serving(Some(epoch));
         l.ensure_ready().await;
         assert_eq!(l.serving(), Some((term + 1, epoch)));
@@ -2576,10 +2573,10 @@ mod tests {
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
             ("lib.rs", 17, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), sink shutdown waits; no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node)"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
-            ("notify.rs", 2, "the approval expiry and outbox prune threads: Scope::Serving"),
-            ("sink.rs", 1, "the delivery thread: Scope::Serving"),
-            ("audit_export/mod.rs", 1, "the export thread: Scope::Serving around its runtime"),
-            ("dpop.rs", 1, "the DPoP liveness beat: a file on disk, no store"),
+            ("notify.rs", 2, "the approval expiry and outbox prune threads: with a gate (Workers), each step under Scope::Term of the term it began in, nothing while the node does not serve"),
+            ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
+            ("audit_export/mod.rs", 1, "the export thread: with a gate (Workers), each step under Scope::Term of the term it began in, its cursors registered again at each new term"),
+            ("dpop.rs", 1, "the DPoP liveness beat: on SQLite a write to its file; with a gate (Workers), each write under Scope::Term, none while the node does not serve"),
             ("vault_signer.rs", 2, "the Vault client thread: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
@@ -2758,14 +2755,14 @@ mod tests {
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
             ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
             ("authz/shared_policy.rs", 1, "the policy set in force: changed through change_memory"),
-            ("audit_export/mod.rs", 5, "the export thread's state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
+            ("audit_export/mod.rs", 5, "the export thread's state: each step acts in one term (Workers), and a batch of an earlier term is never sent"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 36, "the leadership's own state: its role, counters and gauges, the clock gap, the in-force lock, the accepted digests and the records a takeover holds back (none of them a set in force)"),
-            ("dpop.rs", 8, "proof jtis seen (only refuses more) and the liveness beat"),
+            ("dpop.rs", 12, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), and whether a takeover set it (the refusal text only)"),
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
@@ -2773,9 +2770,9 @@ mod tests {
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
             ("metrics.rs", 109, "metrics, read by no decision"),
-            ("notify.rs", 8, "the notifier threads' state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
+            ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
-            ("sink.rs", 11, "the delivery thread's state (Scope::Serving; queued work per term is owed in PR 7b-2b)"),
+            ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
             ("state.rs", 5, "the loaded policies' digest (changed through change_memory) and the reload locks"),
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),

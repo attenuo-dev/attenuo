@@ -25,6 +25,13 @@
 //! list) are waived here, as less trust is the safe side; the check that the file is this
 //! server's at all (`config_file_mismatch`) is not waived.
 //!
+//! **Before the reload** (plan PR 7b-2b) the takeover checks that this build may lead on the
+//! schema and record format the database holds now (ADR-0037 section 9; a migration may
+//! have run while the node waited), and takes the DPoP fence (section 2, step 5): it reads the
+//! liveness marker the last leader left, refuses every proof with `iat` at or before it, and
+//! writes its own marker. Either failing fails the takeover before anything is written. A
+//! DPoP fence raised by a takeover that fails later stays raised: it only refuses more.
+//!
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so
 //! do a panic and a reload cut off at its time limit: the stores' admission is withdrawn,
 //! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
@@ -69,6 +76,10 @@ pub(crate) fn install(state: &Arc<AppState>) {
             let Some(state) = weak.upgrade() else {
                 return Err("the server is stopping".to_owned());
             };
+            // Before anything is written or changed: a schema or record format this build
+            // may not lead on (ADR-0037 section 9), then the DPoP fence (section 2, step 5).
+            crate::cluster_status::check_versions(&state).await?;
+            take_dpop_fence(&state).await?;
             *kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
@@ -95,6 +106,51 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 before.restore(&state);
             }
         }));
+}
+
+/// The takeover's DPoP fence (ADR-0037 section 2, step 5; plan PR 7b-2b): read the liveness
+/// marker the last leader left (at the new epoch, so the old leader can no longer raise it),
+/// refuse from now on every proof with `iat` at or before it, and write this node's marker
+/// ahead of the clock before the node serves. Every proof the old leader accepted had its
+/// `iat` at or before a marker it had committed, so none of them is accepted here again,
+/// whatever the replay caches of the two nodes held. Without a marker kept (no liveness on
+/// this node), nothing. Nothing either on a SQLite file (a test leadership there): the file's
+/// single-writer lock lets no other process write in, and the restart fence taken at start
+/// already covers the process before this one, while the marker in the file is this
+/// process's own, which would only fence this node against itself.
+///
+/// # Errors
+///
+/// The marker cannot be read or written: the takeover fails, and the node does not serve.
+async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
+    if state.dpop.liveness().is_none() || state.store_fence().is_some() {
+        return Ok(());
+    }
+    state
+        .blocking(|s| {
+            let marker = s
+                .leases
+                .dpop_max_iat()
+                .map_err(|e| format!("the DPoP liveness marker could not be read: {e}"))?;
+            if let Some(b) = marker {
+                s.dpop.raise_fence(b);
+            }
+            let now = s.now().unix_timestamp();
+            if let Some(live) = s.dpop.liveness() {
+                live.extend(now)
+                    .map_err(|e| format!("the DPoP liveness marker could not be written: {e}"))?;
+            }
+            if let Some(b) = marker.filter(|&b| b >= now) {
+                tracing::info!(
+                    marker = b,
+                    seconds = b.saturating_add(1).saturating_sub(now),
+                    "takeover: DPoP proofs with iat at or before `marker` are refused \
+                     (invalid_dpop_proof), since the last leader may have accepted them"
+                );
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// The identity the takeover's records carry (operator [`TAKEOVER_OPERATOR`]).

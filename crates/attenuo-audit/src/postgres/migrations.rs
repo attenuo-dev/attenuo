@@ -508,7 +508,7 @@ pub(super) fn key_hex() -> Result<String, AuditError> {
 
 /// The schema's version and the newest step's `compatible_from`, or `None` when
 /// `schema_migrations` is missing or empty.
-fn current(tx: &mut Tx<'_>) -> Result<Option<(u32, u32)>, AuditError> {
+pub(crate) fn current(tx: &mut Tx<'_>) -> Result<Option<(u32, u32)>, AuditError> {
     let exists: bool = get(
         &tx.query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])?,
         0,

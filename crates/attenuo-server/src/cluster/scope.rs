@@ -4,7 +4,9 @@
 //! The gate admits a request in the (term, epoch) the node serves and runs the handler, and
 //! the body of its answer, inside [`Scope::Term`] of that pair; a job timer does the same for
 //! each run; the takeover reload runs inside [`Scope::Takeover`]; the server's own threads
-//! (notice delivery, approval expiry, audit export) inside [`Scope::Serving`]. The scope goes
+//! (notice delivery, approval expiry, the checkpoint sink, the audit export, the DPoP
+//! liveness beat) run each unit of their work inside [`Scope::Term`] of the term it began in
+//! ([`super::Workers`]), as a request does. The scope goes
 //! with the work onto the blocking pool ([`crate::telemetry::Carry`]).
 //!
 //! On Postgres the stores check it before every write and fenced read
@@ -39,8 +41,6 @@ pub enum Scope {
         /// The attempt (each takeover reload has its own number).
         attempt: u64,
     },
-    /// The server's own threads: they act while the node serves a term whose reload is done.
-    Serving,
 }
 
 thread_local! {
@@ -76,7 +76,6 @@ impl Scope {
                     epoch,
                     attempt,
                 },
-                Scope::Serving => attenuo_audit::FenceScope::Serving,
             });
             match fence {
                 Some(fs) => fs.run(f),
@@ -168,7 +167,9 @@ mod tests {
             assert_eq!(admitted_term(), Some((2, 5)));
             Scope::run(None, || assert_eq!(Scope::current(), None));
             assert_eq!(Scope::current(), Some(t));
-            let r = std::panic::catch_unwind(|| Scope::run(Some(Scope::Serving), || panic!("x")));
+            let r = std::panic::catch_unwind(|| {
+                Scope::run(Some(Scope::Term { term: 9, epoch: 9 }), || panic!("x"))
+            });
             assert!(r.is_err());
             assert_eq!(Scope::current(), Some(t));
         });

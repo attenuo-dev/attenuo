@@ -58,6 +58,9 @@ use sha2::{Digest, Sha256};
 use crate::config::{SinkKind, SinkSection, SINK_TOKEN_ENV};
 use crate::metrics::Metrics;
 
+/// A (term, epoch) pair the node served (`crate::cluster::Workers`).
+type Term = (u64, u64);
+
 /// What the checkpoint sink ships: a signed checkpoint, or the signed anchor of a prune.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shipped {
@@ -156,6 +159,18 @@ pub trait Settle<T>: Send + Sync + std::fmt::Debug {
     /// none.
     fn refill(&self, room: usize) -> Vec<T> {
         let _ = room;
+        Vec::new()
+    }
+
+    /// A gated queue ([`Queue::gate`]) entered the term `term`: the items queued in an earlier
+    /// term are no longer this node's to deliver. `clear` drops them from the queue, and the
+    /// hook rebuilds what is owed from where it keeps the items (the outbox, the log), under
+    /// [`crate::cluster::Scope::Term`] of `term`. The items it returns go at the front, oldest
+    /// first. A hook that holds its own lock while it queues takes that lock around `clear`,
+    /// so nothing of the new term is queued twice. Default: `clear`, nothing rebuilt.
+    fn begin_term(&self, term: (u64, u64), clear: &dyn Fn()) -> Vec<T> {
+        let _ = term;
+        clear();
         Vec::new()
     }
 }
@@ -340,6 +355,8 @@ struct Queued<T> {
     item: T,
     since: Instant,
     since_wall: SystemTime,
+    /// The term the item was queued in (a gated queue); `None` otherwise.
+    term: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -352,6 +369,9 @@ struct State<T> {
     last_error: Option<String>,
     /// Shutting down: deliver what is queued until this deadline, then stop.
     stop_at: Option<Instant>,
+    /// A gated queue: the term its items belong to, set by the delivery thread when it enters
+    /// a term ([`Settle::begin_term`]); `None` before the first.
+    term: Option<(u64, u64)>,
 }
 
 impl<T> Default for State<T> {
@@ -362,6 +382,7 @@ impl<T> Default for State<T> {
             failing_since: None,
             last_error: None,
             stop_at: None,
+            term: None,
         }
     }
 }
@@ -377,6 +398,9 @@ struct Shared<T> {
     settle: Option<Box<dyn Settle<T>>>,
     /// Test hook: delivered items, by count.
     delivered: AtomicU64,
+    /// The node's terms, for a gated queue ([`Queue::gate`]): each item is delivered only in
+    /// the term it was queued in, under that term's scope.
+    gate: std::sync::OnceLock<crate::cluster::Workers>,
 }
 
 impl<T> Shared<T> {
@@ -446,6 +470,17 @@ impl<T: QueueItem> QueueHandle<T> {
     /// full the oldest queued item that is not [kept](QueueItem::keep) is dropped and
     /// counted.
     pub fn push(&self, item: T) {
+        let term = self
+            .shared
+            .gate
+            .get()
+            .and_then(crate::cluster::Workers::term);
+        self.push_in(item, term);
+    }
+
+    /// [`push`](Self::push) for an item of `term`: a gated queue delivers it only in that
+    /// term, and drops it at the next one (the hook then rebuilds what is owed).
+    pub(crate) fn push_in(&self, item: T, term: Option<(u64, u64)>) {
         let Ok(mut st) = self.shared.state.lock() else {
             return;
         };
@@ -467,6 +502,7 @@ impl<T: QueueItem> QueueHandle<T> {
             item,
             since: Instant::now(),
             since_wall: SystemTime::now(),
+            term,
         });
         self.shared.gauges(&st);
         drop(st);
@@ -549,17 +585,14 @@ impl<T: QueueItem> Queue<T> {
             metrics,
             settle,
             delivered: AtomicU64::new(0),
+            gate: std::sync::OnceLock::new(),
         });
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name(role.thread_name().into())
-            // The server's own thread: what it settles in a store (a notice outbox) it settles
-            // while the node serves a term whose takeover is done.
-            .spawn(move || {
-                crate::cluster::Scope::run(Some(crate::cluster::Scope::Serving), || {
-                    run(worker, deliver)
-                })
-            })?;
+            // The server's own thread: once gated, each delivery and what it settles in a
+            // store runs in the term its item was queued in (`crate::cluster::Workers`).
+            .spawn(move || run(worker, deliver))?;
         Ok(Self {
             handle: QueueHandle { shared },
             thread: Mutex::new(Some(thread)),
@@ -569,6 +602,17 @@ impl<T: QueueItem> Queue<T> {
     /// A producer end of this queue.
     pub fn handle(&self) -> QueueHandle<T> {
         self.handle.clone()
+    }
+
+    /// Deliver only in the terms `gate` admits (ADR-0037 section 2; plan PR 7b-2b): while the
+    /// node does not serve, nothing is delivered; at each new term the items queued in an
+    /// earlier one are dropped and the hook rebuilds what is owed ([`Settle::begin_term`]);
+    /// each delivery, and what it settles, runs under [`crate::cluster::Scope::Term`] of its
+    /// term, and none is tried once that term is not served. Without a gate (tests) the queue
+    /// delivers as it always did. The first call wins.
+    pub fn gate(&self, gate: crate::cluster::Workers) {
+        let _ = self.handle.shared.gate.set(gate);
+        self.handle.shared.wake.notify_all();
     }
 
     /// How the queue is keeping up now.
@@ -734,6 +778,49 @@ pub struct CheckpointSink {
     kind: SinkKind,
     delivered_through: Arc<AtomicU64>,
     anchors: Arc<AnchorTracking>,
+    term: Arc<SinkTerm>,
+}
+
+/// What the sink owes at the start of each term ([`CheckpointSink::on_new_term`]).
+type Rebuild = Box<dyn Fn() -> Vec<Shipped> + Send + Sync>;
+
+/// The sink's hook at a new term (a gated sink, [`CheckpointSink::gate`]): the checkpoints
+/// and anchors queued in an earlier term are dropped, the anchors no longer count as queued,
+/// and what the server says is owed (`on_new_term`) is queued first.
+#[derive(Default)]
+struct SinkTerm {
+    anchors: Arc<AnchorTracking>,
+    rebuild: std::sync::OnceLock<Rebuild>,
+}
+
+impl std::fmt::Debug for SinkTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkTerm").finish_non_exhaustive()
+    }
+}
+
+impl Settle<Shipped> for Arc<SinkTerm> {
+    fn settled(&self, _item: &Shipped, _how: Settled) {}
+
+    fn begin_term(&self, _term: (u64, u64), clear: &dyn Fn()) -> Vec<Shipped> {
+        clear();
+        // An anchor dropped above is queued again by the rebuild, which reads which anchors
+        // were not delivered yet; one of the new term still queued may go twice (harmless).
+        self.anchors.lock().pending.clear();
+        let items = self.rebuild.get().map_or_else(Vec::new, |f| f());
+        let mut sets = self.anchors.lock();
+        items
+            .into_iter()
+            .filter(|s| match s {
+                // Delivered by this process already (its record may not be written): not again.
+                Shipped::Anchor(a) => {
+                    let seq = a.anchor.through_seq;
+                    !sets.delivered.contains(&seq) && sets.pending.insert(seq)
+                }
+                Shipped::Checkpoint(_) => true,
+            })
+            .collect()
+    }
 }
 
 /// Wraps the configured deliverer to keep the highest checkpoint seq delivered, and to tell
@@ -814,13 +901,43 @@ impl CheckpointSink {
             delivered_through: delivered_through.clone(),
             anchors: anchors.clone(),
         });
+        let term = Arc::new(SinkTerm {
+            anchors: anchors.clone(),
+            rebuild: std::sync::OnceLock::new(),
+        });
         Ok(Self {
-            queue: Queue::start(deliver, limits, QueueRole::Checkpoints, metrics)?,
+            queue: Queue::start_with(
+                deliver,
+                limits,
+                QueueRole::Checkpoints,
+                metrics,
+                Some(Box::new(term.clone())),
+            )?,
             public_url,
             kind: SinkKind::Webhook,
             delivered_through,
             anchors,
+            term,
         })
+    }
+
+    /// Deliver only in the terms `gate` admits ([`Queue::gate`]): at each new term what an
+    /// earlier term queued is dropped from memory and [`on_new_term`](Self::on_new_term)
+    /// says what to ship first. The first call wins.
+    pub fn gate(&self, gate: crate::cluster::Workers) {
+        self.queue.gate(gate);
+    }
+
+    /// What the sink ships first in each new term of a gated sink, read from the log under
+    /// that term's scope (the anchors not delivered yet; on Postgres, the newest checkpoint
+    /// again, since another node may have queued and not delivered it). Set once.
+    pub fn on_new_term(&self, f: impl Fn() -> Vec<Shipped> + Send + Sync + 'static) {
+        let _ = self.term.rebuild.set(Box::new(f));
+    }
+
+    /// `[server] public_url`, as each shipped item names it.
+    pub fn public_url(&self) -> Option<String> {
+        self.public_url.clone()
     }
 
     /// A producer end for the audit log's checkpoint hook.
@@ -875,6 +992,10 @@ fn refill_room(capacity: usize) -> usize {
     (capacity / 2).max(1)
 }
 
+/// How often a gated delivery thread looks again at whether the node serves, while it does
+/// not (or while an item waits for its retry).
+const GATE_POLL: Duration = Duration::from_millis(100);
+
 /// The delivery thread.
 fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
     let section = shared.role.section();
@@ -891,57 +1012,32 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
     let mut jitter = Jitter::new();
     loop {
         // Next item, or stop.
-        let item = {
-            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            // Asked the hook for waiting items since the last wake-up.
-            let mut refilled = false;
-            loop {
-                let stopping = st.stop_at.is_some_and(|t| Instant::now() >= t);
-                if stopping {
-                    if !st.queue.is_empty() {
-                        tracing::error!(
-                            undelivered = st.queue.len(),
-                            "{section} stopping with items not delivered"
-                        );
-                    }
-                    return;
-                }
-                if let Some(q) = st.queue.pop_front() {
-                    st.in_flight = Some((q.since, q.since_wall));
-                    break q;
-                }
-                if st.stop_at.is_some() {
-                    return; // stopping and nothing left
-                }
-                if !refilled {
-                    // Empty: take the next items waiting elsewhere, if any (SR-93). Outside
-                    // the lock, since the hook may read from disk.
-                    refilled = true;
-                    drop(st);
-                    let more = shared.refill();
-                    st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !more.is_empty() {
-                        let (since, since_wall) = (Instant::now(), SystemTime::now());
-                        for item in more.into_iter().rev() {
-                            st.queue.push_front(Queued {
-                                item,
-                                since,
-                                since_wall,
-                            });
-                        }
-                        shared.gauges(&st);
-                    }
-                    continue;
-                }
-                st = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
-                refilled = false;
-            }
+        let Some((item, term)) = next_item(&shared) else {
+            return;
         };
+        let scope = term.map(|(term, epoch)| crate::cluster::Scope::Term { term, epoch });
+        let gate = shared.gate.get();
         let mut attempt = item.item.attempts();
         loop {
-            let result = rt.block_on(deliver.deliver(&item.item));
+            // A gated item is delivered only while its term is served: the node that queued
+            // it may have lost the lead, and the next leader delivers what is owed.
+            if let (Some(g), Some(t)) = (gate, term) {
+                if !g.still(t) {
+                    tracing::info!(
+                        item = %item.item.log_id(),
+                        "{section} the term this item was queued in is over: not delivered by \
+                         this node (the leader delivers what is owed)"
+                    );
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = None;
+                    shared.gauges(&st);
+                    break;
+                }
+            }
+            let result =
+                crate::cluster::Scope::run(scope, || rt.block_on(deliver.deliver(&item.item)));
             // Tell the hook first, outside the lock: it may write to disk.
-            let wait = match &result {
+            let wait = crate::cluster::Scope::run(scope, || match &result {
                 Ok(()) => {
                     shared.settled(&item.item, Settled::Delivered);
                     Duration::ZERO
@@ -957,7 +1053,7 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
                         wait
                     }
                 }
-            };
+            });
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(()) => {
@@ -996,7 +1092,8 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
                     );
                     st.last_error = Some(e);
                     let until = Instant::now() + wait;
-                    // Sleep, but wake for a shutdown whose deadline has passed.
+                    // Sleep, but wake for a shutdown whose deadline has passed, and (gated)
+                    // look at the term again now and then.
                     loop {
                         let now = Instant::now();
                         if st.stop_at.is_some_and(|t| now >= t) {
@@ -1010,9 +1107,17 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
                         if now >= until {
                             break;
                         }
+                        if let (Some(g), Some(t)) = (gate, term) {
+                            if !g.still(t) {
+                                break;
+                            }
+                        }
                         let mut d = until - now;
                         if let Some(t) = st.stop_at {
                             d = d.min(t.saturating_duration_since(now));
+                        }
+                        if gate.is_some() {
+                            d = d.min(GATE_POLL);
                         }
                         st = shared
                             .wake
@@ -1024,6 +1129,158 @@ fn run<T: QueueItem>(shared: Arc<Shared<T>>, deliver: Box<dyn Deliver<T>>) {
             }
         }
     }
+}
+
+/// The next item to deliver, with the term it belongs to (`None` ungated); `None` when the
+/// queue stops. Gated, it waits while the node does not serve, and enters each new term
+/// first ([`enter_term`]); an item of another term than the queue's is dropped unsent.
+fn next_item<T: QueueItem>(shared: &Shared<T>) -> Option<(Queued<T>, Option<Term>)> {
+    let section = shared.role.section();
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked the hook for waiting items since the last wake-up.
+    let mut refilled = false;
+    loop {
+        let stopping = st.stop_at.is_some_and(|t| Instant::now() >= t);
+        if stopping {
+            if !st.queue.is_empty() {
+                tracing::error!(
+                    undelivered = st.queue.len(),
+                    "{section} stopping with items not delivered"
+                );
+            }
+            return None;
+        }
+        if let Some(gate) = shared.gate.get() {
+            match gate.term() {
+                None => {
+                    // Not serving: deliver nothing, look again soon (or at a stop).
+                    if st.stop_at.is_some() {
+                        return None;
+                    }
+                    st = shared
+                        .wake
+                        .wait_timeout(st, GATE_POLL)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                Some(t) if st.term != Some(t) => {
+                    drop(st);
+                    enter_term(shared, t);
+                    st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    refilled = false;
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(q) = st.queue.pop_front() {
+            if shared.gate.get().is_some() && q.term != st.term {
+                // Queued in a term that is over: the leader of the next delivers what is owed.
+                tracing::info!(
+                    item = %q.item.log_id(),
+                    "{section} an item of an earlier term is not delivered by this node"
+                );
+                shared.gauges(&st);
+                continue;
+            }
+            st.in_flight = Some((q.since, q.since_wall));
+            let term = st.term;
+            return Some((q, term));
+        }
+        if st.stop_at.is_some() {
+            return None; // stopping and nothing left
+        }
+        if !refilled {
+            // Empty: take the next items waiting elsewhere, if any (SR-93). Outside the
+            // lock, since the hook may read from disk; gated, under the term's scope.
+            refilled = true;
+            let term = st.term;
+            drop(st);
+            let scope = term.map(|(term, epoch)| crate::cluster::Scope::Term { term, epoch });
+            let more = crate::cluster::Scope::run(scope, || shared.refill());
+            st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !more.is_empty() {
+                let (since, since_wall) = (Instant::now(), SystemTime::now());
+                for item in more.into_iter().rev() {
+                    st.queue.push_front(Queued {
+                        item,
+                        since,
+                        since_wall,
+                        term,
+                    });
+                }
+                shared.gauges(&st);
+            }
+            continue;
+        }
+        st = if shared.gate.get().is_some() {
+            // Gated: wake now and then to see a new term even with nothing pushed.
+            let (st, timeout) = shared
+                .wake
+                .wait_timeout(st, GATE_POLL)
+                .unwrap_or_else(|e| e.into_inner());
+            if timeout.timed_out() {
+                // Nothing new: no need to ask the hook again before something is pushed.
+                st
+            } else {
+                refilled = false;
+                st
+            }
+        } else {
+            let st = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+            refilled = false;
+            st
+        };
+    }
+}
+
+/// A gated queue enters the term `term`: the items of earlier terms are dropped (the hook's
+/// `clear`), and what the hook rebuilds goes at the front, all under the term's scope.
+fn enter_term<T: QueueItem>(shared: &Shared<T>, term: (u64, u64)) {
+    let section = shared.role.section();
+    let clear = || {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = st.queue.len();
+        st.queue.retain(|q| q.term == Some(term));
+        let dropped = before - st.queue.len();
+        st.term = Some(term);
+        shared.gauges(&st);
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                term = term.0,
+                epoch = term.1,
+                "{section} a new term: items queued in an earlier one are dropped from memory, \
+                 and what is owed is read again"
+            );
+        }
+    };
+    let scope = Some(crate::cluster::Scope::Term {
+        term: term.0,
+        epoch: term.1,
+    });
+    let front = crate::cluster::Scope::run(scope, || match &shared.settle {
+        Some(s) => s.begin_term(term, &clear),
+        None => {
+            clear();
+            Vec::new()
+        }
+    });
+    if !front.is_empty() {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, since_wall) = (Instant::now(), SystemTime::now());
+        for item in front.into_iter().rev() {
+            st.queue.push_front(Queued {
+                item,
+                since,
+                since_wall,
+                term: Some(term),
+            });
+        }
+        shared.gauges(&st);
+    }
+    shared.wake.notify_all();
 }
 
 /// The extra CA certificates of `[audit.sink] ca_pem_path` (none when unset), read once.
@@ -1723,6 +1980,46 @@ mod tests {
         assert!(text.contains("attenuo_audit_sink_delivered_total 3\n"));
         assert!(!text.contains("attenuo_audit_sink_failures_total 0\n"));
         assert!(text.contains("attenuo_audit_sink_queue_depth 0\n"));
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A gated sink (plan PR 7b-2b): it delivers only while the node serves, an item queued
+    /// in one term is never delivered in another, and at each new term what the rebuild says
+    /// is owed goes first.
+    #[test]
+    fn a_gated_sink_delivers_only_in_the_term_its_items_were_queued_in() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        rt.block_on(l.ensure_ready());
+        let fake = Arc::new(Fake::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(fake.clone())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        // What the log says is owed at a new term: here, checkpoint 100.
+        sink.on_new_term(|| vec![Shipped::Checkpoint(ShippedCheckpoint::new(&cp(100), None))]);
+        sink.gate(crate::cluster::Workers::of(&l));
+        let h = sink.handle();
+        wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
+        h.push(&cp(1));
+        // The node loses the lead, the receiver comes back: nothing of term 1 goes out.
+        l.set_serving(None);
+        fake.fail.store(false, Ordering::SeqCst);
+        assert_eq!(h.status().queued, 1, "checkpoint 1 waits, undelivered");
+        // A new term: checkpoint 1 is dropped from memory, the rebuild ships 100 first.
+        l.set_serving(Some(1));
+        rt.block_on(l.ensure_ready());
+        wait_until(|| h.delivered() == 1);
+        h.push(&cp(2));
+        wait_until(|| h.delivered() == 2);
+        assert_eq!(*fake.got.lock().unwrap(), vec![100, 2]);
         sink.shutdown(Duration::from_secs(1));
     }
 
