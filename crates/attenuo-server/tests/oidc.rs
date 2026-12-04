@@ -645,6 +645,45 @@ async fn no_agents_configured_rejects_all_intake() {
     );
 }
 
+/// Finding E2, the rest: a hop-0 request whose `may_act` names an agent id with a control
+/// character is refused with its own code, before the ID token is used up.
+#[tokio::test]
+async fn a_may_act_entry_with_a_control_character_is_refused_at_intake() {
+    let h = Harness::start().await;
+    let id_token = h.idp.id_token("alice");
+    let ask = |may_act: String| {
+        let id_token = id_token.clone();
+        let h = &h;
+        async move {
+            h.post_form(
+                &[
+                    ("grant_type", EXCHANGE),
+                    ("subject_token", &id_token),
+                    ("subject_token_type", ID_TOKEN),
+                    ("actor", "planner"),
+                    ("client_id", "planner"),
+                    ("client_secret", PLANNER_SECRET),
+                    ("scope", "github:read_file"),
+                    ("may_act", &may_act),
+                ],
+                None,
+            )
+            .await
+        }
+    };
+    let got = ask(format!("reviewer coder{}", '\u{7}')).await;
+    assert_error(
+        &got,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "may_act_control_character",
+    );
+    assert_eq!(got.1["code"], "may_act_control_character", "{}", got.1);
+    // Nothing was used up: the same ID token still mints.
+    let got = ask("reviewer".into()).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+}
+
 #[tokio::test]
 async fn capabilities_are_capped_by_root_grants() {
     let h = Harness::start_with(|cfg| {

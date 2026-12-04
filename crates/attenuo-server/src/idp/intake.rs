@@ -145,6 +145,9 @@ pub(crate) async fn handle(
     };
     let req: IntakeRequest = serde_json::from_value(body)
         .map_err(|e| invalid_request("malformed_request", e.to_string()))?;
+    // A requested `may_act` entry with a control character is refused before anything is
+    // verified or used up: no exchange could ever name it as `actor` (finding E2).
+    crate::routes::check_may_act_text(req.may_act.as_ref())?;
     let (kind, credential) = credential_of(&req)?;
     // RFC 8707 `resource` (ADR-0032): before anything is verified or used up, as a malformed
     // request is refused.

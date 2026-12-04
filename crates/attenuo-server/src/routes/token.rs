@@ -386,12 +386,14 @@ fn exchange_sync(
     // An agent id with a control character (U+0000 among them) is refused before anything
     // else: the id goes into the child token and its records, and a record with U+0000 is
     // one the Postgres store cannot write.
-    if req.actor.0.chars().any(char::is_control) {
+    if super::has_control_character(&req.actor.0) {
         return Err(clientauth::invalid_request(
             "actor_control_character",
             "the `actor` holds a control character; an agent id may not",
         ));
     }
+    // So is a `may_act` entry with one: no exchange could ever name it as `actor`.
+    super::check_may_act_text(req.may_act.as_ref())?;
     let presented = clientauth::presented(
         headers,
         client_id.as_deref(),

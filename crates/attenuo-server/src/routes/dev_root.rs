@@ -108,6 +108,17 @@ fn mint_root_sync(
         )
         .with_description("reserved_agent"));
     }
+    // The agent id goes into the token and into the `agents` of its records: no control
+    // character (U+0000 among them, which a record on Postgres cannot hold). Nor in a
+    // `may_act` entry, which no exchange could ever name as `actor` (finding E2).
+    if super::has_control_character(&req.agent) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "the `agent` holds a control character; an agent id may not",
+        )
+        .with_description("agent_control_character"));
+    }
+    super::check_may_act_text(req.may_act.as_ref())?;
     let (capabilities, grant_attributes, may_act) = resolve_grant(&state.root_grants, &req)?;
     let attributes = merge_attributes(grant_attributes, &req.attributes)?;
 

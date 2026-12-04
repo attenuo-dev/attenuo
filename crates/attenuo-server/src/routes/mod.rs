@@ -273,6 +273,33 @@ pub(crate) fn check_subject_text(
     Ok(())
 }
 
+/// Does `id` hold a control character (U+0000 to U+001F, U+007F to U+009F)? No agent id
+/// may: an agent id goes into tokens and into the `agents` of records, and a record with
+/// U+0000 is one the Postgres store cannot write (finding E2).
+pub(crate) fn has_control_character(id: &str) -> bool {
+    id.chars().any(char::is_control)
+}
+
+/// Refuse a requested `may_act` that names an agent id with a control character, as
+/// `400 invalid_request` with code `may_act_control_character`. Such an id can never act (an
+/// exchange refuses it as `actor`), so a token that names it is refused where it is minted.
+///
+/// # Errors
+///
+/// The refusal above.
+pub(crate) fn check_may_act_text(
+    may_act: Option<&attenuo_token::MayAct>,
+) -> Result<(), crate::error::ApiError> {
+    if may_act.is_some_and(|m| m.sub.iter().any(|id| has_control_character(id))) {
+        return Err(crate::error::ApiError::bad_request(
+            "invalid_request",
+            "a `may_act` entry holds a control character; an agent id may not",
+        )
+        .with_description("may_act_control_character"));
+    }
+    Ok(())
+}
+
 /// Is `subject` reserved for the server's own records ([`RESERVED_SUBJECT_PREFIX`])?
 pub fn is_reserved_subject(subject: &str) -> bool {
     subject
