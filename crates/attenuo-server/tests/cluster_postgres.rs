@@ -85,6 +85,9 @@ impl Db {
             config.password = PasswordSource::Env("PGPASSWORD".into());
         }
         config.schema = format!("pgserver_{}", uuid::Uuid::new_v4().simple());
+        // The tests' throwaway cluster has no standby; the rollback tests set a reference.
+        config.replication = Some(attenuo_audit::ReplicationMode::Storage);
+        config.rollback_reference = attenuo_audit::RollbackReference::NoneAttested;
         let admin = tokio::task::spawn_blocking({
             let config = config.clone();
             move || {
@@ -175,6 +178,35 @@ impl Db {
     /// Start a node named `name` from the shared files, as they are now.
     async fn node(&self, name: &str) -> Node {
         self.node_with(name, TTL, MARGIN).await
+    }
+
+    /// Start a node named `name`, or say why it did not start.
+    async fn try_node(&self, name: &str) -> Result<Node, String> {
+        let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
+        let mut leader = LeaderConfig::new(name);
+        leader.ttl = TTL;
+        leader.renew_every = RENEW_EVERY;
+        leader.margin = MARGIN;
+        let pg = self.config.clone();
+        let build = cfg.clone();
+        let state = tokio::task::spawn_blocking(move || {
+            AppState::from_config_on_postgres(
+                &build,
+                attenuo_core::clock::system_clock(),
+                &pg,
+                leader,
+            )
+            .map(Arc::new)
+        })
+        .await
+        .unwrap()
+        .map_err(|e| format!("{e:#}"))?;
+        let main = attenuo_server::router(state.clone(), cfg.upstreams.clone(), &cfg);
+        Ok(Node {
+            main: spawn_router(main).await.unwrap(),
+            state: Some(state),
+            client: reqwest::Client::new(),
+        })
     }
 
     /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
@@ -3435,6 +3467,8 @@ struct Hook {
     failing: std::sync::atomic::AtomicBool,
     seen: std::sync::atomic::AtomicUsize,
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
+    /// What `GET` answers in place of the newest checkpoint accepted ([`Hook::plant`]).
+    planted: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl Hook {
@@ -3452,10 +3486,38 @@ impl Hook {
             h.got.lock().unwrap().push(body);
             axum::http::StatusCode::OK
         }
+        // `reference_url`: the newest checkpoint taken, as the sink posted it; 404 for none.
+        async fn newest(
+            axum::extract::State(h): axum::extract::State<Arc<Hook>>,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            if let Some(body) = h.planted.lock().unwrap().clone() {
+                return body.into_response();
+            }
+            let got = h.got.lock().unwrap().clone();
+            let newest = got
+                .iter()
+                .flat_map(|b| {
+                    std::str::from_utf8(b)
+                        .unwrap()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter_map(|l| {
+                    let v: Value = serde_json::from_str(&l).ok()?;
+                    Some((v["checkpoint"]["seq"].as_u64()?, l))
+                })
+                .max_by_key(|(seq, _)| *seq);
+            match newest {
+                Some((_, line)) => line.into_response(),
+                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
         let hook = Arc::new(Self::default());
         hook.failing.store(true, Ordering::SeqCst);
         let app = axum::Router::new()
-            .route("/hook", axum::routing::post(receive))
+            .route("/hook", axum::routing::post(receive).get(newest))
             .with_state(hook.clone());
         let spawned = spawn_router(app).await.unwrap();
         let url = spawned.url("/hook");
@@ -3465,6 +3527,12 @@ impl Hook {
     fn accept(&self) {
         self.failing
             .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Answer `GET` with `shipped` from now on, as a sink that holds a checkpoint the
+    /// database lost.
+    fn plant(&self, shipped: &attenuo_audit::ShippedCheckpoint) {
+        *self.planted.lock().unwrap() = Some(shipped.to_canonical_json());
     }
 
     /// Requests that arrived, accepted or not.
@@ -4557,4 +4625,433 @@ async fn a_server_that_stops_gives_its_lease_up() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     drop(a);
     drop(state);
+}
+
+/// A webhook `[audit.sink]` that is also the rollback reference (`reference_url`), accepting
+/// from the start; `checkpoint_every = 1`, and the reference required.
+async fn with_reference(db: &mut Db) -> (Arc<Hook>, Spawned) {
+    with_reference_every(db, 1).await
+}
+
+/// [`with_reference`] with `checkpoint_every = every`.
+async fn with_reference_every(db: &mut Db, every: u64) -> (Arc<Hook>, Spawned) {
+    let (hook, receiver, url) = Hook::start().await;
+    hook.accept();
+    let extra = format!(
+        "[audit.sink]\nkind = \"webhook\"\nurl = {url:?}\nreference_url = {url:?}\n\
+         initial_backoff_ms = 20\nmax_backoff_seconds = 1\n"
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    checkpoint_every(db, every);
+    db.config.rollback_reference = attenuo_audit::RollbackReference::Required;
+    (hook, receiver)
+}
+
+/// The highest checkpoint seq whose delivery the database records, 0 for none.
+fn delivered_in_db(db: &Db) -> u64 {
+    let mut n = 0;
+    db.admin
+        .with_raw_tx(|tx| {
+            n = u64::try_from(tx.value_i64(
+                "SELECT coalesce(max(seq), 0) FROM checkpoint_deliveries WHERE kind = 'checkpoint'",
+            )?)
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    n
+}
+
+/// A checkpoint signed with the deployment's key at `seq`, over a hash no row has: what the
+/// sink holds when the database lost the entries it covers (the database is behind it).
+fn shipped_ahead(db: &Db, seq: u64) -> attenuo_audit::ShippedCheckpoint {
+    shipped_ahead_by(db, "k1.pem", seq)
+}
+
+/// [`shipped_ahead`], signed with the key in `file`.
+fn shipped_ahead_by(db: &Db, file: &str, seq: u64) -> attenuo_audit::ShippedCheckpoint {
+    let cp = attenuo_audit::Checkpoint::sign(
+        &signer_of(db, file),
+        seq,
+        &"ab".repeat(32),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    attenuo_audit::ShippedCheckpoint::new(&cp, None)
+}
+
+/// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again
+/// only the newest checkpoint no node delivered, not every checkpoint at each term. `a`'s
+/// deliveries are recorded; `b` takes over (its promotion record signs no checkpoint, at
+/// `checkpoint_every` 1000) and ships nothing `a` delivered; `b`'s own deliveries are
+/// recorded under its node id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered() {
+    let Some(mut db) =
+        Db::new("a_new_leader_ships_again_only_a_checkpoint_not_yet_delivered").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference_every(&mut db, 1000).await;
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let newest_of_a = checkpoint_kids(&a).await.last().unwrap().0;
+    assert!(
+        eventually(|| delivered_in_db(&db) >= newest_of_a).await,
+        "a's delivery of {newest_of_a} was not recorded"
+    );
+    let shipped = |from: usize| -> Vec<u64> {
+        hook.accepted()[from..]
+            .iter()
+            .filter_map(|b| b[0]["checkpoint"]["seq"].as_u64())
+            .collect()
+    };
+    let recorded = delivered_in_db(&db);
+    let before = hook.accepted().len();
+    fail_over(&a, &b, 2).await;
+    // `b` signs a checkpoint of its own and it is shipped; the newest checkpoint of `a`,
+    // shipped again at the start of `b`'s term, would have come first. (Whether the sink
+    // starts `b`'s term before or after this checkpoint is up to its thread, so the rule
+    // itself is tested in `state::tests`.)
+    let (status, v) = b.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(eventually(|| shipped(before).iter().any(|&s| s > recorded)).await);
+    let again: Vec<u64> = shipped(before)
+        .into_iter()
+        .filter(|&s| s <= recorded)
+        .collect();
+    assert!(
+        again.is_empty(),
+        "shipped again: {again:?} (recorded through {recorded})"
+    );
+    let newest_of_b = checkpoint_kids(&b).await.last().unwrap().0;
+    assert!(eventually(|| delivered_in_db(&db) >= newest_of_b).await);
+    let mut by_b = 0;
+    db.admin
+        .with_raw_tx(|tx| {
+            by_b = tx.value_i64(
+                "SELECT count(*) FROM checkpoint_deliveries WHERE node_id LIKE 'b/%' AND epoch = 2",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    if by_b == 0 {
+        let mut rows = String::new();
+        db.admin
+            .with_raw_tx(|tx| {
+                rows = tx.value_text(
+                    "SELECT string_agg(kind || ':' || seq || ':' || node_id || ':' || epoch, ' ') \
+                     FROM checkpoint_deliveries",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        panic!("b's deliveries are not recorded: {rows}");
+    }
+    // The takeover's check passed (the promotion record keeps only a digest of its
+    // arguments, which name it).
+    let v = cluster(&b).await;
+    assert_eq!(v["replication"]["mode"], "storage", "{v}");
+    assert_eq!(v["replication"]["rollback_reference"], "required", "{v}");
+    assert_eq!(v["replication"]["reference"], "webhook", "{v}");
+    assert_eq!(
+        v["replication"]["last_full_check"]["when"], "takeover",
+        "{v}"
+    );
+    assert_eq!(v["replication"]["last_full_check"]["result"], "ok", "{v}");
+    assert_eq!(v["replication"]["rollback_detected"], false, "{v}");
+}
+
+/// Plan PR 8: the sink holds a checkpoint the database does not (it lost the entries, as a
+/// failover to a standby that was behind does). A standby that takes over runs the full check
+/// and refuses: it never leads, and answers `503 audit_rollback_detected`; a node that starts
+/// against that database does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_behind_the_sink_refuses_the_takeover_and_the_start() {
+    let Some(mut db) =
+        Db::new("a_database_behind_the_sink_refuses_the_takeover_and_the_start").await
+    else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    assert!(
+        eventually(|| delivered_in_db(&db) > 0).await,
+        "no delivery recorded"
+    );
+    // First the sink holds a checkpoint under a key no node trusts: it is no reference, so
+    // the takeover cannot be checked (a delivery is recorded) and is refused, with no
+    // rollback found.
+    hook.plant(&shipped_ahead_by(&db, "k2.pem", head + 10));
+    b.state().leadership.pause_ticks(false);
+    a.state().leadership.pause_ticks(true);
+    assert!(eventually(|| a.serving().is_none()).await);
+    let checks = || metric(&b, "cluster_rollback_checks_total");
+    let before = checks();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while checks() == before && Instant::now() < deadline {
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let v = cluster(&b).await;
+    assert_eq!(
+        v["replication"]["last_full_check"]["result"], "unavailable",
+        "{v}"
+    );
+    assert!(
+        v["replication"]["last_full_check"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("does not verify")),
+        "{v}"
+    );
+    assert!(b.state().leadership.rollback_detected().is_none());
+    assert_eq!(b.serving(), None);
+    // Then a checkpoint the node's key signed: the database is behind it.
+    hook.plant(&shipped_ahead(&db, head + 10));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
+        // A request would run the owed takeover; so does this.
+        let _ = b.ready().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        b.state().leadership.rollback_detected().is_some(),
+        "the takeover's check found nothing: {}",
+        cluster(&b).await
+    );
+    let why = b.state().leadership.rollback_detected().unwrap();
+    assert!(why.contains("below the checkpoint"), "{why}");
+    assert_eq!(b.ready().await, None, "b serves");
+    let (status, v) = b.get("/admin/audit").await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("audit_rollback_detected")
+        ),
+        "{v}"
+    );
+    assert_eq!(metric(&b, "cluster_rollback_detected"), 1);
+    let (status, v) = b.get("/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["checks"]["rollback"], "detected", "{v}");
+    let v = cluster(&b).await;
+    assert_eq!(v["replication"]["rollback_detected"], true, "{v}");
+    assert_eq!(
+        v["replication"]["last_full_check"]["result"], "rollback",
+        "{v}"
+    );
+    // For good: it never leads again in this process.
+    for _ in 0..3 {
+        let _ = b.try_tick().await;
+        assert_eq!(b.serving(), None);
+    }
+    // A node started now does not start.
+    let err = db.try_node("c").await.err().expect("c must not start");
+    assert!(err.contains("audit_rollback_detected"), "{err}");
+    assert_eq!(metric(&a, "cluster_rollback_detected"), 0);
+}
+
+/// Plan PR 8: a node stops serving the moment it finds a rollback, before its lease thread
+/// steps down. Here the lease thread is stalled, so the fence still admits the term; the
+/// node serves nothing all the same and answers `503 audit_rollback_detected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_stops_serving_before_the_lease_steps_down() {
+    let Some(db) = Db::new("a_rollback_stops_serving_before_the_lease_steps_down").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let stall = a.stall();
+    a.state()
+        .leadership
+        .found_rollback("the head is behind the sink");
+    assert!(
+        a.fence().admitted().is_some(),
+        "the lease has not stepped down"
+    );
+    assert_eq!(a.serving(), None);
+    let (status, v) = a.get("/admin/audit/checkpoint").await;
+    assert_eq!(
+        (status, code_of(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("audit_rollback_detected")
+        ),
+        "{v}"
+    );
+    drop(stall);
+}
+
+/// Plan PR 8, the cheap check: the database loses its newest entries (made here by the
+/// schema's owner with the triggers off). The leader and a running standby that saw the head
+/// find it at their next tick, with no reference; neither leads again in this process, and
+/// both answer `503 audit_rollback_detected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_that_moved_back_stops_the_leader_and_a_running_standby() {
+    let Some(db) = Db::new("a_head_that_moved_back_stops_the_leader_and_a_running_standby").await
+    else {
+        return;
+    };
+    checkpoint_every(&db, 1);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    a.mint_root().await;
+    let head = head_of(&a).await;
+    assert!(head > 2);
+    // Both nodes see the head.
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    let keep = head - 2;
+    db.admin
+        .execute_batch(&format!(
+            "SET session_replication_role = replica; \
+             DELETE FROM checkpoints WHERE seq > {keep}; DELETE FROM audit WHERE seq > {keep}; \
+             UPDATE audit_head SET seq = {keep}, \
+             entry_hash = (SELECT entry_hash FROM audit WHERE seq = {keep}); \
+             SET session_replication_role = origin"
+        ))
+        .unwrap();
+    let out = a.try_tick().await;
+    assert!(out.is_err(), "{out:?}");
+    assert!(b.try_tick().await.is_err());
+    for node in [&a, &b] {
+        assert!(node.state().leadership.rollback_detected().is_some());
+        assert_eq!(node.serving(), None);
+        let (status, v) = node.get("/admin/audit").await;
+        assert_eq!(
+            (status, code_of(&v)),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("audit_rollback_detected")
+            ),
+            "{v}"
+        );
+        assert_eq!(metric(node, "cluster_rollback_detected"), 1);
+    }
+    db.run_out();
+    assert!(b.try_tick().await.is_err());
+    assert_eq!(b.serving(), None, "the standby took over");
+}
+
+/// Plan PR 8: `[store] replication = "synchronous"` is checked at every tick. Settings that do
+/// not give it keep the node from leading; once they do, it leads; when they change back, the
+/// leader steps down at its next tick and says why in `GET /admin/cluster` and the metrics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_leader_steps_down_when_the_replication_settings_change() {
+    let Some(mut db) = Db::new("the_leader_steps_down_when_the_replication_settings_change").await
+    else {
+        return;
+    };
+    db.config.replication = Some(attenuo_audit::ReplicationMode::Synchronous);
+    let a = db.node("a").await;
+    let set = |node: &Node, names: &str| {
+        let names = names.to_owned();
+        node.state()
+            .leadership
+            .with_lease_for_tests(move |l| {
+                l.override_settings_for_tests(Some(("on".into(), names)));
+            })
+            .unwrap();
+    };
+    set(&a, "");
+    assert!(a.try_tick().await.is_err());
+    assert_eq!(a.serving(), None);
+    assert_eq!(metric(&a, "cluster_replication_refused"), 1);
+    let (_, v) = a.get("/readyz").await;
+    assert_eq!(v["checks"]["replication"], "refused", "{v}");
+    let v = cluster(&a).await;
+    assert_eq!(v["replication"]["mode"], "synchronous", "{v}");
+    assert_eq!(v["replication"]["ok"], false, "{v}");
+    assert!(v["replication"]["refused"].is_string(), "{v}");
+    set(&a, "FIRST 1 (s1)");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(metric(&a, "cluster_replication_refused"), 0);
+    let v = cluster(&a).await;
+    assert_eq!(v["replication"]["ok"], true, "{v}");
+    assert_eq!(
+        v["replication"]["settings"]["synchronous_commit"], "on",
+        "{v}"
+    );
+    set(&a, "");
+    assert!(a.try_tick().await.is_err());
+    assert_eq!(a.serving(), None, "the leader did not step down");
+    let mut given_up = 0;
+    db.admin
+        .with_raw_tx(|tx| {
+            given_up =
+                tx.value_i64("SELECT (lease_until = '-infinity')::int::bigint FROM cluster_lease")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(given_up, 1, "the lease was not given up");
+    assert_eq!(metric(&a, "cluster_replication_refused"), 1);
+}
+
+/// Plan PR 8: after the leader's lease connection was opened again, the full check runs
+/// before the new connection is used: a database now behind the sink stops the node for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_connection_opened_again_runs_the_full_check() {
+    let Some(mut db) = Db::new("a_lease_connection_opened_again_runs_the_full_check").await else {
+        return;
+    };
+    let (hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let checks = |node: &Node| metric(node, "cluster_rollback_checks_total");
+    let before = checks(&a);
+    let la = a.state.clone().unwrap();
+    let pid = tokio::task::spawn_blocking(move || {
+        la.leadership.pause_ticks(true);
+        la.leadership
+            .with_lease_for_tests(|l| l.backend_pid())
+            .unwrap()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let head = head_of(&a).await;
+    hook.plant(&shipped_ahead(&db, head + 10));
+    db.admin
+        .execute_batch(&format!("SELECT pg_terminate_backend({pid})"))
+        .unwrap();
+    // The tick that meets the dead connection fails; the next opens a new one and checks.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.state().leadership.rollback_detected().is_none() && Instant::now() < deadline {
+        let _ = a.try_tick().await;
+    }
+    assert!(
+        a.state().leadership.rollback_detected().is_some(),
+        "no check found it"
+    );
+    assert!(checks(&a) > before);
+    assert_eq!(a.serving(), None);
+    let v = cluster(&a).await;
+    assert_eq!(
+        v["replication"]["last_full_check"]["when"], "reconnect",
+        "{v}"
+    );
 }

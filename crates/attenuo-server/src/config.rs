@@ -1424,6 +1424,12 @@ pub struct SinkSection {
     /// [`SINK_TOKEN_ENV`].
     #[serde(default)]
     pub bearer_token: Option<String>,
+    /// webhook: a URL that answers, on `GET` (with the same bearer token), the newest
+    /// checkpoint the receiver took, as the body the sink posted, or 404 or 204 when it holds
+    /// none. With the Postgres store it is the rollback reference (ADR-0037 section 7); with
+    /// SQLite it is not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_url: Option<String>,
     /// file: the JSON Lines file to append to (created if missing, synced after each line).
     /// Put it on another mount than the SQLite file, ideally append-only (`chattr +a`) and
     /// shipped by the operator's own agent.
@@ -1508,6 +1514,7 @@ impl SinkSection {
             kind,
             url: None,
             bearer_token: None,
+            reference_url: None,
             path: None,
             endpoint: None,
             bucket: None,
@@ -1539,6 +1546,7 @@ impl SinkSection {
         let webhook = [
             set("url", self.url.is_some()),
             set("bearer_token", self.bearer_token.is_some()),
+            set("reference_url", self.reference_url.is_some()),
         ];
         let file = [set("path", self.path.is_some())];
         let https = [set("ca_pem_path", self.ca_pem_path.is_some())];
@@ -1591,6 +1599,9 @@ impl SinkSection {
             SinkKind::Webhook => {
                 need("url", self.url.is_some())?;
                 http_url("url", self.url.as_deref().unwrap_or_default())?;
+                if let Some(r) = &self.reference_url {
+                    http_url("reference_url", r)?;
+                }
             }
             SinkKind::File => need("path", self.path.is_some())?,
             SinkKind::S3 => {

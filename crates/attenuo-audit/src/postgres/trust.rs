@@ -220,6 +220,18 @@ impl Trust {
             && self.verifies(&a.kid, ANCHOR_CONTEXT, &a.signing_payload(), &a.signature)
     }
 
+    /// Whether the delivery row `d` carries a valid signature by a trusted key, its seq at
+    /// or below that key's ceiling (plan PR 8).
+    pub(super) fn delivery(&self, d: &super::deliveries::Delivery) -> bool {
+        !self.above_ceiling(&d.kid, d.seq)
+            && self.verifies(
+                &d.kid,
+                super::deliveries::DELIVERY_CONTEXT,
+                &super::deliveries::Delivery::signing_payload(d.kind, d.seq, &d.digest, &d.sink),
+                &d.signature,
+            )
+    }
+
     /// Whether `a` counts for a read: it verifies, or the prune role marked it done (only it
     /// may, after it checked the anchor under its keys).
     fn anchor_trusted(&self, a: &StoredAnchor) -> bool {

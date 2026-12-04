@@ -131,6 +131,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `SharedPolicy::swap`, `SharedKeys::swap`, `SharedAdminCredentials::swap` and `SharedClients::swap` are no longer public, and `AppState::loaded_policies` is an `InForce<LoadedPolicies>` (read it with `snapshot`): reload the file through the admin route instead of swapping a set in a running server.
 - `AuditError::LeaderFenced` and `AuditError::NotLeader`: new variants, returned only by the experimental Postgres store on a node that does not lead; add the arms to a `match` without a wildcard. With the `postgres` feature, `PostgresLeaseStore::open` and `PostgresAudit::open` take a `&Fence` (from `LeaderLease::fence`) as a second argument.
 
+- `AuditError::RollbackDetected` and `AuditError::ReplicationRefused`: new variants, returned only by the experimental Postgres store (a node that found the database rolled back, or whose leader lease refuses the replication settings); add the arms to a `match` without a wildcard. `SinkSection` has a new field, `reference_url` (`SinkSection::new` sets it unset). With the `postgres` feature, `PostgresConfig` has two new fields, `replication` and `rollback_reference`, and `AppState::from_config_on_postgres` refuses a config without `replication` (see [Postgres durability](postgres-durability.md)).
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

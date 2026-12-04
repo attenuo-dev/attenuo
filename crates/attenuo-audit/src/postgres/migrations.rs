@@ -705,6 +705,9 @@ const AUDIT_TRIGGERS: &[&str] = &[
     "audit_key_ceilings_no_truncate",
     "cluster_nodes_changes",
     "cluster_nodes_no_truncate",
+    "checkpoint_deliveries_insert",
+    "checkpoint_deliveries_no_change",
+    "checkpoint_deliveries_no_truncate",
 ];
 
 /// Refuse a schema at the current version that is not one this build made: one a build of
@@ -837,7 +840,9 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  TO attenuo_runtime;
              GRANT SELECT, INSERT ON cluster_in_force, audit_key_ceilings TO attenuo_runtime;
              REVOKE UPDATE, DELETE, TRUNCATE ON cluster_in_force, audit_key_ceilings \
-                 FROM attenuo_runtime;"
+                 FROM attenuo_runtime;
+             GRANT SELECT, INSERT ON checkpoint_deliveries TO attenuo_runtime;
+             REVOKE UPDATE, DELETE, TRUNCATE ON checkpoint_deliveries FROM attenuo_runtime;"
         ))?;
     }
     if role_exists(tx, "attenuo_prune")? {

@@ -86,7 +86,8 @@ pub use pending::{
 pub use postgres::{
     CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
     KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
+    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
+    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
     IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT,
 };
 pub use prune::{

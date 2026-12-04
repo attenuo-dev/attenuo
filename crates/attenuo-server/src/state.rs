@@ -240,9 +240,14 @@ impl AppState {
     /// a thread ticks it ([`crate::cluster`]). Not reachable from the config until plan PR 11;
     /// the tests use it.
     ///
-    /// A file `[audit.sink]` is refused (each node would write its own file; plan PR 8). The
-    /// server's own threads act only while the node serves, and rebuild what they owe at each
-    /// new term (`crate::cluster::Workers`).
+    /// `postgres.replication` must be set, and a file `[audit.sink]` is refused (each node
+    /// would write its own file, and it cannot be read back). A rollback reference is required
+    /// (an S3 sink, or a webhook sink with `reference_url`) unless
+    /// `postgres.rollback_reference` is `none_attested`, and always with `async_accepted`
+    /// (ADR-0037 section 7). The full rollback check runs before the lease is first ticked:
+    /// a database behind the sink's newest checkpoint refuses the start. The server's own
+    /// threads act only while the node serves, and rebuild what they owe at each new term
+    /// (`crate::cluster::Workers`).
     ///
     /// # Errors
     ///
@@ -255,7 +260,7 @@ impl AppState {
         postgres: &attenuo_audit::PostgresConfig,
         leader: attenuo_audit::LeaderConfig,
     ) -> anyhow::Result<Self> {
-        check_postgres_seam(config)?;
+        check_postgres_seam(config, postgres)?;
         Self::from_config_with(
             config,
             clock,
@@ -416,7 +421,13 @@ impl AppState {
             .then(|| crate::cluster::Workers::of(&leadership));
         if let Some(sink) = &checkpoint_sink {
             match &workers {
-                Some(gate) => gate_checkpoint_sink(sink, &audit, gate, clock.clone()),
+                Some(gate) => {
+                    #[cfg(feature = "postgres")]
+                    let durable = record_deliveries(sink, &leadership);
+                    #[cfg(not(feature = "postgres"))]
+                    let durable = None;
+                    gate_checkpoint_sink(sink, &audit, gate, clock.clone(), durable);
+                }
                 None => ship_unshipped_anchors(sink, &audit, clock.clone())?,
             }
         }
@@ -1106,6 +1117,7 @@ fn gate_checkpoint_sink(
     audit: &Arc<dyn AuditStore>,
     gate: &crate::cluster::Workers,
     clock: Arc<dyn attenuo_core::Clock>,
+    durable: Option<DeliveredThrough>,
 ) {
     use attenuo_audit::{ShippedAnchor, ShippedCheckpoint};
     let public_url = sink.public_url();
@@ -1123,10 +1135,20 @@ fn gate_checkpoint_sink(
                 tracing::error!(error = %e, "[audit.sink] the prune anchors not yet shipped could not be read");
             }
         }
+        // The newest checkpoint, unless a delivery of it (or of a later one) is recorded: then
+        // the sink holds it already, and it is not shipped at every term (plan PR 8).
+        let delivered = durable.as_ref().and_then(|d| d());
         match audit.checkpoints_before(u64::MAX, 1) {
-            Ok(cps) => owed.extend(cps.iter().map(|cp| {
-                crate::sink::Shipped::Checkpoint(ShippedCheckpoint::new(cp, public_url.clone()))
-            })),
+            Ok(cps) => owed.extend(
+                cps.iter()
+                    .filter(|cp| not_delivered(cp.seq, delivered))
+                    .map(|cp| {
+                        crate::sink::Shipped::Checkpoint(ShippedCheckpoint::new(
+                            cp,
+                            public_url.clone(),
+                        ))
+                    }),
+            ),
             Err(e) => {
                 tracing::error!(error = %e, "[audit.sink] the newest checkpoint could not be read");
             }
@@ -1148,6 +1170,60 @@ fn gate_checkpoint_sink(
         }
     });
     sink.gate(gate.clone());
+}
+
+/// The highest checkpoint seq whose delivery the database records (Postgres), when it can be
+/// read.
+type DeliveredThrough = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether the checkpoint at `seq` is shipped again at a new term: no delivery of it, or of a
+/// later one, is recorded (`delivered`, the highest recorded seq).
+fn not_delivered(seq: u64, delivered: Option<u64>) -> bool {
+    delivered.is_none_or(|d| d < seq)
+}
+
+/// Record each item the sink delivers in `checkpoint_deliveries` (Postgres, plan PR 8), so
+/// that every node reads it: the prune guard, the anchors shipped, the rollback check, and
+/// what a new leader ships again. Answers how to read the newest recorded delivery back. Weak,
+/// so the sink's thread does not keep the store alive.
+#[cfg(feature = "postgres")]
+fn record_deliveries(
+    sink: &crate::sink::CheckpointSink,
+    leadership: &crate::cluster::Leadership,
+) -> Option<DeliveredThrough> {
+    use attenuo_audit::postgres::DeliveryKind;
+    let audit = leadership.cluster_store()?.audit()?;
+    let weak = Arc::downgrade(audit);
+    sink.on_delivered(move |item| {
+        let Some(audit) = weak.upgrade() else { return };
+        let (kind, seq, digest) = match item {
+            crate::sink::Shipped::Checkpoint(c) => (
+                DeliveryKind::Checkpoint,
+                c.checkpoint.seq,
+                c.checkpoint.head_hash.as_str(),
+            ),
+            crate::sink::Shipped::Anchor(a) => (
+                DeliveryKind::Anchor,
+                a.anchor.through_seq,
+                a.anchor.through_hash.as_str(),
+            ),
+        };
+        if let Err(e) = audit.record_delivery(kind, seq, digest) {
+            // Not recorded: the prune guard waits for a later delivery, and a new leader
+            // ships it again; a second copy is harmless.
+            tracing::warn!(error = %e, seq, "recording a delivery of the checkpoint sink failed");
+        }
+    });
+    let weak = Arc::downgrade(audit);
+    Some(Arc::new(move || {
+        weak.upgrade()?
+            .delivered_through()
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "the deliveries recorded could not be read");
+            })
+            .ok()
+            .flatten()
+    }))
 }
 
 /// Record each anchor `[audit.sink]` delivers (`shipped_at`, ADR-0015), and queue again every
@@ -1223,23 +1299,76 @@ pub(crate) enum Storage {
     },
 }
 
-/// What [`AppState::from_config_on_postgres`] refuses: a file `[audit.sink]`. The file is on
-/// each node's own disk, so after a failover the checkpoints are split across the nodes' files
-/// and no one file is the off-host copy the sink is for; checking the shipped copy against the
-/// log across nodes is plan PR 8 (ADR-0037 section 7). A webhook or S3 sink is one place every
-/// leader ships to. Fail closed: no start, rather than a node whose copy would have gaps.
+/// What [`AppState::from_config_on_postgres`] refuses (ADR-0037 section 7, plan PR 8), and
+/// what it logs at start:
+///
+/// - no replication mode: the operator must say how a commit survives the loss of the
+///   primary;
+/// - a file `[audit.sink]`: the file is on one node's disk, so after a failover the
+///   checkpoints are split across the nodes' files, and no node can read the others' back as
+///   the rollback reference;
+/// - with `async_accepted`, no sink that can be read back (S3, or a webhook with
+///   `reference_url`), or `rollback_reference = "none_attested"`;
+/// - with the other modes, no sink that can be read back unless `none_attested`.
+///
+/// Fail closed: no start.
 #[cfg(feature = "postgres")]
-fn check_postgres_seam(config: &Config) -> anyhow::Result<()> {
-    if config
-        .audit
-        .sink
-        .as_ref()
-        .is_some_and(|s| s.kind == crate::config::SinkKind::File)
-    {
+fn check_postgres_seam(config: &Config, pg: &attenuo_audit::PostgresConfig) -> anyhow::Result<()> {
+    use crate::config::SinkKind;
+    use attenuo_audit::{ReplicationMode, RollbackReference};
+    let Some(mode) = pg.replication else {
         anyhow::bail!(
-            "[audit.sink] kind = \"file\" is not supported with the Postgres store yet: each \
-             node would write its own file, so no one file holds every checkpoint; use kind = \
-             \"webhook\" or \"s3\" (ADR-0037 section 7, plan PR 8)"
+            "the Postgres store needs [store] replication: \"synchronous\", \"storage\" or \
+             \"async_accepted\" (ADR-0037 section 7)"
+        );
+    };
+    let sink = config.audit.sink.as_ref();
+    if sink.is_some_and(|s| s.kind == SinkKind::File) {
+        anyhow::bail!(
+            "[audit.sink] kind = \"file\" is refused with the Postgres store: the file is on \
+             one node's disk, so after a failover no one file holds every checkpoint and no \
+             node can read it back to check the database for a rollback; use kind = \"s3\", or \
+             kind = \"webhook\" with reference_url (ADR-0037 section 7)"
+        );
+    }
+    let readable = sink.is_some_and(|s| {
+        s.kind == SinkKind::S3 || (s.kind == SinkKind::Webhook && s.reference_url.is_some())
+    });
+    match (mode, pg.rollback_reference, readable) {
+        (ReplicationMode::AsyncAccepted, RollbackReference::NoneAttested, _) => anyhow::bail!(
+            "[store] replication = \"async_accepted\" needs a rollback reference: \
+             rollback_reference = \"none_attested\" is refused with it (ADR-0037 section 7)"
+        ),
+        (_, RollbackReference::Required, false) => anyhow::bail!(
+            "the Postgres store needs a rollback reference: an [audit.sink] it can read the \
+             newest checkpoint back from (kind = \"s3\", or kind = \"webhook\" with \
+             reference_url){}",
+            if mode == ReplicationMode::AsyncAccepted {
+                ""
+            } else {
+                "; or set [store] rollback_reference = \"none_attested\" to run without one"
+            }
+        ),
+        _ => {}
+    }
+    match mode {
+        ReplicationMode::Synchronous => tracing::info!(
+            "[store] replication = \"synchronous\": checked at every tick of the leader lease"
+        ),
+        ReplicationMode::Storage => tracing::info!(
+            "[store] replication = \"storage\": the operator attests that the storage below \
+             Postgres loses no acknowledged commit; this cannot be checked from Postgres"
+        ),
+        ReplicationMode::AsyncAccepted => tracing::warn!(
+            "[store] replication = \"async_accepted\": a failover can lose acknowledged \
+             commits, revocations included; the rollback checks find it after the fact"
+        ),
+    }
+    if pg.rollback_reference == RollbackReference::NoneAttested {
+        tracing::warn!(
+            "[store] rollback_reference = \"none_attested\": no reference outside the database \
+             is read, so a rollback that also lost what this node last saw is not found; every \
+             promotion record says so"
         );
     }
     Ok(())
@@ -1401,18 +1530,59 @@ fn open_postgres(
     // Opened before the first tick: a node that cannot open its stores never takes the lease.
     let leases =
         PostgresLeaseStore::open(pg, &fence).context("opening the Postgres lease store")?;
-    let audit = PostgresAudit::open(pg, &fence)
+    let mut audit = PostgresAudit::open(pg, &fence)
         .context("opening the Postgres audit log")?
         // Every handle on one database gets every key, retired ones too (plan PR 6, note 14).
         .with_trusted_keys(checkpoint_keys)
         .with_checkpointing(signer, cfg.checkpoint_every)
         .with_checkpoint_hook(count)
         .with_anchor_hook(ship_anchor);
+    // What the sink delivers is kept in the database, under the sink's id, and the prune
+    // guard reads it (plan PR 8).
+    if let Some(sink) = &cfg.sink {
+        audit = audit.with_delivery_sink(crate::sink::reference::sink_id(sink));
+    }
     // The signer and the drain stay quiet while the node does not lead (ADR-0037 section 2).
     audit.start();
     let audit = Arc::new(audit);
+    // The full rollback check, before the lease is first ticked: a database behind the
+    // sink's newest checkpoint never gets a leader from this node (plan PR 8).
+    let reference = match &cfg.sink {
+        Some(sink) => crate::sink::reference::from_config(sink)?,
+        None => None,
+    };
+    let reference_kind = reference.as_ref().map(|r| r.kind());
+    let facts = crate::rollback::SharedFacts::default();
+    let start_check = crate::rollback::FullCheck::new(
+        Arc::clone(&audit),
+        reference,
+        checkpoint_keys.clone(),
+        pg.rollback_reference == attenuo_audit::RollbackReference::Required,
+        facts,
+    );
+    match start_check.run(crate::rollback::When::Start) {
+        Ok(seq) => tracing::info!(
+            reference = reference_kind.unwrap_or("none"),
+            reference_seq = seq,
+            "the full rollback check passed at start"
+        ),
+        Err(attenuo_audit::RollbackVerdict::Rollback(why)) => anyhow::bail!(
+            "{}: {why}; the server does not start. Follow the recovery steps in the Postgres \
+             durability guide",
+            crate::rollback::ROLLBACK_DETECTED
+        ),
+        Err(attenuo_audit::RollbackVerdict::Unavailable(why)) => anyhow::bail!(
+            "the full rollback check could not be made at start ({why}); the server does not \
+             start without it"
+        ),
+    }
     let leadership =
         crate::cluster::Leadership::with_lease(lease).context("starting the leader lease")?;
+    leadership.note_reference(pg.rollback_reference, reference_kind);
+    // The same check on the node's facts, with the start's run: at each takeover and when
+    // the lease's connection was opened again.
+    leadership
+        .set_full_check(start_check.with_facts(leadership.shared_facts().unwrap_or_default()));
     // The rows of the digests in force and of the key ceilings commit with the records of the
     // reload or promotion that writes them (plan PR 7b-2c).
     leadership.set_cluster_store(cluster.with_records(Arc::clone(&audit)));
@@ -1502,15 +1672,46 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 mod tests {
     use super::*;
 
+    /// A new term ships the newest checkpoint again unless a delivery of it, or of a later
+    /// one, is recorded (plan PR 8).
+    #[test]
+    fn a_new_term_ships_again_only_a_checkpoint_not_delivered() {
+        assert!(not_delivered(7, None));
+        assert!(not_delivered(7, Some(6)));
+        assert!(!not_delivered(7, Some(7)));
+        assert!(!not_delivered(7, Some(8)));
+    }
+
+    #[cfg(feature = "postgres")]
+    fn pg(
+        mode: Option<attenuo_audit::ReplicationMode>,
+        reference: attenuo_audit::RollbackReference,
+    ) -> attenuo_audit::PostgresConfig {
+        let mut pg = attenuo_audit::PostgresConfig::new("postgres://attenuo@127.0.0.1/attenuo");
+        pg.replication = mode;
+        pg.rollback_reference = reference;
+        pg
+    }
+
+    #[cfg(feature = "postgres")]
+    const S3_SINK: &str = "[audit.sink]\nkind = \"s3\"\nendpoint = \"https://s3.example.com\"\n\
+                           bucket = \"b\"\n";
+    #[cfg(feature = "postgres")]
+    const WEBHOOK_SINK: &str =
+        "[audit.sink]\nkind = \"webhook\"\nurl = \"https://sink.example.com/a\"\n";
+
     /// On Postgres every section a new leader takes over starts (plan PR 7b-2b), but a file
-    /// `[audit.sink]`, which would split the shipped copy across the nodes' disks (plan PR 8).
+    /// `[audit.sink]`: it would split the shipped copy across the nodes' disks, and no node
+    /// could read it back as the rollback reference (plan PR 8).
     #[cfg(feature = "postgres")]
     #[test]
-    fn the_postgres_store_refuses_only_a_file_sink() {
+    fn the_postgres_store_refuses_a_file_sink() {
+        use attenuo_audit::{ReplicationMode as M, RollbackReference as R};
         let ok = [
             "[token]\ndpop = \"off\"\n".to_owned(),
             "[token]\ndpop = \"required\"\ndpop_nonce = \"required\"\n".to_owned(),
-            "[audit.sink]\nkind = \"webhook\"\nurl = \"https://sink.example.com/a\"\n".to_owned(),
+            WEBHOOK_SINK.to_owned(),
+            S3_SINK.to_owned(),
             "[[audit.export]]\nname = \"p\"\nformat = \"webhook\"\n\
              url = \"https://logs.example.com/a\"\ntoken_env = \"P\"\n"
                 .to_owned(),
@@ -1519,14 +1720,65 @@ mod tests {
         ];
         for text in ok {
             let cfg = Config::from_toml(&text).unwrap();
-            assert!(check_postgres_seam(&cfg).is_ok(), "{text}");
+            assert!(
+                check_postgres_seam(&cfg, &pg(Some(M::Storage), R::NoneAttested)).is_ok(),
+                "{text}"
+            );
         }
         let file = "[audit.sink]\nkind = \"file\"\npath = \"/var/lib/a.jsonl\"\n";
-        let err = check_postgres_seam(&Config::from_toml(file).unwrap())
+        for reference in [R::NoneAttested, R::Required] {
+            let err = check_postgres_seam(
+                &Config::from_toml(file).unwrap(),
+                &pg(Some(M::Synchronous), reference),
+            )
             .expect_err("a file sink")
             .to_string();
-        assert!(err.starts_with("[audit.sink] kind = \"file\""), "{err}");
-        assert!(err.contains("plan PR 8"), "{err}");
+            assert!(
+                err.starts_with("[audit.sink] kind = \"file\" is refused"),
+                "{err}"
+            );
+            assert!(!err.contains("plan PR"), "{err}");
+        }
+    }
+
+    /// The Postgres store needs a replication mode (ADR-0037 section 7).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_postgres_store_needs_a_replication_mode() {
+        let cfg = Config::from_toml(S3_SINK).unwrap();
+        let err = check_postgres_seam(&cfg, &pg(None, attenuo_audit::RollbackReference::Required))
+            .expect_err("no mode")
+            .to_string();
+        assert!(err.contains("[store] replication"), "{err}");
+    }
+
+    /// A rollback reference is required unless `none_attested`, and always with
+    /// `async_accepted`; a webhook sink is a reference only with `reference_url`.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_postgres_store_needs_a_reference_unless_none_is_attested() {
+        use attenuo_audit::{ReplicationMode as M, RollbackReference as R};
+        let with_reference =
+            format!("{WEBHOOK_SINK}reference_url = \"https://sink.example.com/n\"\n");
+        let none = "[token]\ndpop = \"off\"\n";
+        let cases: &[(&str, M, R, bool)] = &[
+            (S3_SINK, M::Synchronous, R::Required, true),
+            (&with_reference, M::Storage, R::Required, true),
+            (&with_reference, M::AsyncAccepted, R::Required, true),
+            (S3_SINK, M::AsyncAccepted, R::Required, true),
+            (WEBHOOK_SINK, M::Synchronous, R::Required, false),
+            (none, M::Storage, R::Required, false),
+            (none, M::Storage, R::NoneAttested, true),
+            (WEBHOOK_SINK, M::Synchronous, R::NoneAttested, true),
+            (WEBHOOK_SINK, M::AsyncAccepted, R::Required, false),
+            (none, M::AsyncAccepted, R::NoneAttested, false),
+            (S3_SINK, M::AsyncAccepted, R::NoneAttested, false),
+        ];
+        for (text, mode, reference, ok) in cases {
+            let cfg = Config::from_toml(text).unwrap();
+            let got = check_postgres_seam(&cfg, &pg(Some(*mode), *reference));
+            assert_eq!(got.is_ok(), *ok, "{text} {mode} {reference:?}: {got:?}");
+        }
     }
 
     /// The shipped example config and policy file load together (the policy validates against

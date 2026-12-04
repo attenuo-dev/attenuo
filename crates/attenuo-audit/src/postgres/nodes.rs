@@ -335,6 +335,11 @@ impl ClusterStore {
         self
     }
 
+    /// The audit log given to [`ClusterStore::with_records`], if any.
+    pub fn audit(&self) -> Option<&std::sync::Arc<PostgresAudit>> {
+        self.records.as_ref()
+    }
+
     /// A change unit of the audit log given to [`ClusterStore::with_records`] that also
     /// writes this node's rows of the digests in force and of the key ceilings: those rows
     /// and the unit's records commit in one transaction, or none of them does (plan PR

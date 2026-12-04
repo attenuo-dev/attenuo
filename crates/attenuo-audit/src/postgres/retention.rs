@@ -274,10 +274,22 @@ impl AuditRetention for PostgresAudit {
         })
     }
 
-    /// The trusted ones only: an anchor nobody signed is never shipped.
+    /// The trusted ones only: an anchor nobody signed is never shipped. With a delivery sink,
+    /// one a verified delivery row names left the host already, whichever node shipped it,
+    /// and is not listed (plan PR 8).
     fn unshipped_anchors(&self) -> Result<Vec<StoredAnchor>, AuditError> {
+        let sink = self.inner.delivery_sink.as_deref();
         self.inner.store.fenced_snapshot(|tx| {
-            trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped)
+            let mut out = Vec::new();
+            for mut a in trust::listed_anchors(tx, &self.inner.trust, AnchorList::Unshipped)? {
+                if let Some(id) = sink {
+                    super::deliveries::mark_shipped(tx, &self.inner.trust, id, &mut a)?;
+                }
+                if a.shipped_at.is_none() {
+                    out.push(a);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -495,7 +507,13 @@ impl PostgresAudit {
             };
             let cutoff = age_cutoff(limits);
             let live = live_run_seq(tx)?;
-            let sink = limits.sink;
+            let delivery_sink = self.inner.delivery_sink.as_deref();
+            let durable = super::deliveries::durable_limits(tx, keys, delivery_sink, limits)?;
+            let sink = durable.sink;
+            let mut anchor = anchor;
+            if let (Some(id), Some(a)) = (delivery_sink, anchor.as_mut()) {
+                super::deliveries::mark_shipped(tx, keys, id, a)?;
+            }
             let anchor_undelivered =
                 sink.is_some() && anchor.as_ref().is_some_and(|a| a.shipped_at.is_none());
             let mut guards = PlanGuards {
@@ -635,16 +653,19 @@ impl PostgresAudit {
             .prune_fail_at
             .load(std::sync::atomic::Ordering::SeqCst);
         // 1. The guards and what is signed, in one snapshot.
+        let sink = inner.delivery_sink.as_deref();
         let start = inner.store.fenced_snapshot(|tx| {
+            let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
             let mut ctx = PgChainTx::new(tx, false, &inner.trust);
             ctx.walk = inner.walk;
+            ctx.deliveries = sink;
             inner.check_handed_off(&mut ctx)?;
             chain_engine::prune_prepare(
                 &mut ctx,
                 through,
                 archive_sha256.clone(),
                 expect,
-                limits,
+                &limits,
                 record,
             )
         })?;
@@ -667,8 +688,10 @@ impl PostgresAudit {
         // server rolled the attempt back, and the next one checks everything again.
         let done = inner.store.write_with(|tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
+            let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
             let mut ctx = PgChainTx::new(tx, true, &inner.trust);
             ctx.walk = inner.walk;
+            ctx.deliveries = sink;
             #[cfg(any(test, feature = "testing"))]
             {
                 ctx.fail_at = fail_at;
@@ -676,7 +699,7 @@ impl PostgresAudit {
             ctx.head_link()?;
             inner.check_handed_off(&mut ctx)?;
             let pruned =
-                chain_engine::prune_commit(&mut ctx, &prepared, &signed, expect, limits, &kid)?;
+                chain_engine::prune_commit(&mut ctx, &prepared, &signed, expect, &limits, &kid)?;
             ctx.flush()?;
             // A repeat only read: it rolls back.
             Ok(if pruned.wrote() {

@@ -1681,6 +1681,47 @@ impl Metrics {
         );
         let n = counters.map_or(0, |c| c.key_ceiling_conflicts.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_key_ceiling_conflicts_total {n}");
+        for (name, help, read) in [
+            (
+                "cluster_replication_refused",
+                "1 while the last tick of the leader lease found that the Postgres replication \
+                 settings do not give what [store] replication attests (the node does not lead), \
+                 0 otherwise. Always 0 on SQLite.",
+                (|c: &crate::cluster::ClusterCounters| &c.replication_refused)
+                    as fn(&crate::cluster::ClusterCounters) -> &std::sync::atomic::AtomicU64,
+            ),
+            (
+                "cluster_replication_warning",
+                "1 while the last tick of the leader lease found a replication warning (no \
+                 standby in sync, or async_accepted), 0 otherwise. Always 0 on SQLite.",
+                |c| &c.replication_warning,
+            ),
+            (
+                "cluster_rollback_detected",
+                "1 once this node found that the database lost audit entries it had seen or \
+                 shipped (audit_rollback_detected): it does not lead again until it restarts. \
+                 Always 0 on SQLite.",
+                |c| &c.rollback_detected,
+            ),
+        ] {
+            header_lines(out, name, help, "gauge");
+            let n = counters.map_or(0, |c| read(c).load(Ordering::Relaxed));
+            let _ = writeln!(out, "{PREFIX}_{name} {n}");
+        }
+        header_lines(
+            out,
+            "cluster_rollback_checks_total",
+            "Runs of the full rollback check (at start, takeover and reconnect; Postgres), by \
+             result: ok, rollback or unavailable. Always 0 on SQLite.",
+            "counter",
+        );
+        for (i, result) in ["ok", "rollback", "unavailable"].iter().enumerate() {
+            let n = counters.map_or(0, |c| c.full_checks[i].load(Ordering::Relaxed));
+            let _ = writeln!(
+                out,
+                "{PREFIX}_cluster_rollback_checks_total{{result=\"{result}\"}} {n}"
+            );
+        }
     }
 
     fn render_tls(&self, out: &mut String) {

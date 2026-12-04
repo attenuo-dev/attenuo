@@ -33,6 +33,7 @@ mod cluster_tables;
 mod connection;
 mod locks;
 mod recorded;
+mod replication;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

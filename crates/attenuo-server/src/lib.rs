@@ -127,6 +127,9 @@ pub mod notify;
 pub mod operators;
 pub(crate) mod replay;
 pub(crate) mod resources;
+// The rollback checks on Postgres (plan PR 8); used by the integration tests.
+#[cfg(feature = "postgres")]
+pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
 // Used by the integration tests.

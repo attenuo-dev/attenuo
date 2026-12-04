@@ -275,13 +275,43 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     })
 }
 
-/// The seam of plan PR 8's rollback checks (ADR-0037 section 7): a takeover runs them after
-/// the digest check and before the promotion record. Not built: always `Ok`, and every
-/// promotion record says so (`rollback_check`).
-#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-#[allow(clippy::unnecessary_wraps)]
-fn rollback_checks(_state: &AppState) -> Result<(), String> {
-    Ok(())
+/// The rollback checks of a takeover (ADR-0037 section 7, plan PR 8), after the digest check
+/// and before the promotion record: the full check against the sink's newest checkpoint and
+/// the export cursors. `Ok` with what the promotion record says of them (`rollback_check`).
+/// A rollback is kept for good (the node never leads again in this process); a check that
+/// could not be made refuses this takeover only. No record is written on a refusal: the
+/// database is behind what was attested, and the record would be chained onto it.
+///
+/// # Errors
+///
+/// Why the takeover may not go on, as text.
+#[cfg(feature = "postgres")]
+async fn rollback_checks(state: &Arc<AppState>) -> Result<Value, String> {
+    use attenuo_audit::RollbackVerdict;
+    let facts = state.leadership.replication_facts().unwrap_or_default();
+    let Some(check) = state.leadership.full_check().cloned() else {
+        // Fail closed: a node on Postgres always has one (`AppState::from_config_on_postgres`).
+        return Err("the full rollback check is not set: the takeover is refused".into());
+    };
+    let out = state
+        .blocking(move |_| check.run(crate::rollback::When::Takeover))
+        .await;
+    match out {
+        Ok(seq) => Ok(json!({
+            "result": "ok",
+            "replication": facts.mode.map(attenuo_audit::ReplicationMode::as_str),
+            "rollback_reference": facts.reference.as_str(),
+            "reference": facts.reference_kind,
+            "reference_seq": seq,
+        })),
+        Err(RollbackVerdict::Rollback(why)) => {
+            state.leadership.found_rollback(&why);
+            Err(format!("{}: {why}", crate::rollback::ROLLBACK_DETECTED))
+        }
+        Err(RollbackVerdict::Unavailable(why)) => Err(format!(
+            "the rollback check could not be made, so the takeover is refused: {why}"
+        )),
+    }
 }
 
 /// How a record held back during a takeover is written once the promotion record is in.
@@ -577,7 +607,7 @@ async fn promote_on_postgres(
              {sets}"
         ));
     }
-    rollback_checks(state)?;
+    let rollback_check = rollback_checks(state).await?;
     // The promotion record: the first record of the term. With no digest differing it may
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
     // first leader, or files an operator accepted) it is written first, or the node does not
@@ -597,7 +627,7 @@ async fn promote_on_postgres(
         "differing": differs,
         "first_leader": found.is_none(),
         "accepted_digests": accepted,
-        "rollback_check": "not built (plan PR 8)",
+        "rollback_check": rollback_check,
     });
     let json = memory.json();
     state
@@ -1238,6 +1268,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         "accepted_digests": leadership.accepted_digests(),
         "lease": Value::Null,
         "clock": Value::Null,
+        "replication": Value::Null,
         "in_force": Value::Null,
         "drift": Vec::<&str>::new(),
         "nodes": Vec::<Value>::new(),
@@ -1246,6 +1277,9 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
     #[cfg(feature = "postgres")]
     if leadership.cluster_store().is_some() {
         body["node"]["id"] = json!(leadership.node_id());
+        if let Some(facts) = leadership.replication_facts() {
+            body["replication"] = facts.json();
+        }
         if let Some((skew, bound)) = leadership.clock_skew() {
             body["clock"] = json!({
                 "skew_seconds": skew.map(|s| s.seconds()),
