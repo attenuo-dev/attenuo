@@ -26,8 +26,10 @@
 //! **The promotion record** (`cluster.promote`, operator `cluster.takeover`) is the first
 //! record of a new term. The takeover reloads the files first (ADR-0037 section 2, step 2),
 //! with the records of its reloads held back (`hold`); it compares the digests of what the
-//! reload put in force, then writes the promotion record with the digests in force, then the
-//! held records. It may use the checkpoint slack only when no digest differs.
+//! reload put in force, then writes the promotion record with the digests in force, in one
+//! transaction. The reloads are not records of their own on Postgres: the promotion record
+//! lists them in `reloads` (`{tool, decision, reason, arguments}` each), and so does a
+//! refusal record. It may use the checkpoint slack only when no digest differs.
 //!
 //! On SQLite, and with a test leadership that has no database, none of this runs: the
 //! single node needs no check, and `GET /admin/cluster` shows that node only.
@@ -386,10 +388,14 @@ async fn rollback_checks(state: &Arc<AppState>) -> Result<Value, String> {
     }
 }
 
-/// How a record held back during a takeover is written once the promotion record is in.
+/// How a record held back during a takeover is written once the promotion record is in,
+/// where the takeover has no cluster tables (on Postgres it goes into the promotion record).
 pub(crate) enum Held {
     /// As [`crate::routes::audit_admin`] writes it: a failure to write it fails the takeover.
-    Strict,
+    Strict {
+        /// The record's arguments (the record keeps only their digest).
+        arguments: Value,
+    },
     /// As [`crate::routes::audit_taken_action`] writes it: a failure is logged and counted.
     Taken {
         slack: crate::routes::Slack,
@@ -403,6 +409,30 @@ pub(crate) enum Held {
 pub(crate) struct Pending {
     record: attenuo_core::DecisionRecord,
     held: Held,
+}
+
+impl Pending {
+    /// What the promotion record (or the refusal record) says of this reload: its tool,
+    /// decision, reason and arguments.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn entry(&self) -> Value {
+        let arguments = match &self.held {
+            Held::Strict { arguments } | Held::Taken { arguments, .. } => arguments.clone(),
+        };
+        json!({
+            "tool": self.record.tool,
+            "decision": self.record.decision,
+            "reason": self.record.reason,
+            "arguments": arguments,
+        })
+    }
+}
+
+/// The reloads of a takeover, as its promotion record (or refusal record) lists them in
+/// `reloads`, in the order they ran.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn reloads(held: &[Pending]) -> Value {
+    Value::Array(held.iter().map(Pending::entry).collect())
 }
 
 /// The records of the takeover attempt that runs now, held back until its promotion record
@@ -487,7 +517,7 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
         .blocking(move |s| {
             for p in held {
                 match p.held {
-                    Held::Strict => {
+                    Held::Strict { .. } => {
                         let tool = p.record.tool.clone();
                         let r = s.metrics.time_audit_append(|| {
                             attenuo_audit::AuditSink::append(s.audit.as_ref(), p.record)
@@ -519,10 +549,47 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
         .await
 }
 
-/// The end of a takeover whose reload failed: its held records are written as they can be,
-/// so the log shows what it reloaded before the refusal, then the refusal.
-pub(crate) async fn reload_failed(state: &Arc<AppState>) {
+/// The end of a takeover whose reload failed. On Postgres one refusal record
+/// (`cluster.promote`, decision `deny`) lists in `reloads` what the takeover reloaded, the
+/// refused reload last; its reason is that reload's (or `takeover_reload_failed`). Elsewhere
+/// the held records are written as they can be, then the refusal. Best effort: the node does
+/// not serve either way.
+pub(crate) async fn reload_failed(state: &Arc<AppState>, (term, epoch): (u64, u64), why: &str) {
     let held = end_holding(state);
+    #[cfg(feature = "postgres")]
+    if state.leadership.cluster_store().is_some() {
+        let reason = held
+            .iter()
+            .rev()
+            .find(|p| p.record.decision == attenuo_core::Decision::Deny)
+            .map_or_else(|| "takeover_reload_failed".to_owned(), |p| p.record.reason.clone());
+        let args = json!({
+            "new_epoch": epoch,
+            "term": term,
+            "node_id": state.leadership.node_id().unwrap_or_default(),
+            "refused": why,
+            "reloads": reloads(&held),
+        });
+        let _ = state
+            .blocking(move |s| {
+                crate::routes::audit_admin(
+                    s,
+                    &crate::takeover::who(),
+                    attenuo_audit::PROMOTE_TOOL,
+                    attenuo_core::Decision::Deny,
+                    &reason,
+                    Vec::new(),
+                    args,
+                    s.now(),
+                )
+            })
+            .await
+            .inspect_err(|e| {
+                tracing::error!(error = ?e.detail, "the refused takeover was not audited");
+            });
+        return;
+    }
+    let _ = (term, epoch, why);
     let _ = write_held(state, held, false).await;
 }
 
@@ -677,8 +744,8 @@ async fn promote_on_postgres(
             "digests": memory.0,
             "in_force_digests": old_digests.as_ref().map(|d| d.0.clone()),
             "differing": differs,
+            "reloads": reloads(&held),
         });
-        let _ = write_held(state, held, false).await;
         let _ = state
             .blocking(move |s| {
                 crate::routes::audit_admin(
@@ -705,10 +772,9 @@ async fn promote_on_postgres(
     // use the checkpoint slack (the node enforces what the old leader did); otherwise (the
     // first leader, or files an operator accepted) it is written first, or the node does not
     // serve. It and the record of the digests now in force commit in one transaction (plan PR
-    // 7b-2c): a failure leaves neither, and the node does not serve. The held records follow
-    // in transactions of their own: a unit's records go in whole, and at a small
-    // `checkpoint_every` the bound of unsigned entries does not take the promotion and every
-    // held record at once (the signer signs only committed rows).
+    // 7b-2c): a failure leaves neither, and the node does not serve. The takeover's reloads
+    // are not records of their own: the promotion record lists them (`reloads`), so the
+    // promotion, the digests in force and what was reloaded commit together or not at all.
     let no_drift = found.is_some() && differs.is_empty();
     let args = json!({
         "old_epoch": old_epoch,
@@ -721,7 +787,9 @@ async fn promote_on_postgres(
         "first_leader": found.is_none(),
         "accepted_digests": accepted,
         "rollback_check": rollback_check,
+        "reloads": reloads(&held),
     });
+    let reloaded: Vec<String> = held.iter().map(|p| p.record.tool.clone()).collect();
     let json = memory.json();
     state
         .blocking(move |s| {
@@ -775,7 +843,6 @@ async fn promote_on_postgres(
             })
         })
         .await?;
-    write_held(state, held, true).await?;
     let counters = state.leadership.counters();
     for d in &counters.digest_drift {
         d.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -790,6 +857,7 @@ async fn promote_on_postgres(
         old_epoch,
         first_leader = found.is_none(),
         accepted = accepted.is_some(),
+        reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );
     Ok(())

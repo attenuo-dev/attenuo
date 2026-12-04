@@ -301,12 +301,14 @@ pub(crate) fn audit_admin(
     arguments: Value,
     now: OffsetDateTime,
 ) -> Result<uuid::Uuid, ApiError> {
-    let record = admin_record(actor, tool, decision, reason, leases, arguments, now);
+    let record = admin_record(actor, tool, decision, reason, leases, arguments.clone(), now);
     let id = record.id;
     // A takeover's record waits for its promotion record (`crate::cluster_status::hold`).
-    let Some(record) =
-        crate::cluster_status::hold(state, record, crate::cluster_status::Held::Strict)
-    else {
+    let Some(record) = crate::cluster_status::hold(
+        state,
+        record,
+        crate::cluster_status::Held::Strict { arguments },
+    ) else {
         return Ok(id);
     };
     state

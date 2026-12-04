@@ -178,7 +178,6 @@ A runtime login that is also a member of `attenuo_prune` starts with a warning: 
 | `cluster_key_ceiling_conflicts_total` rises | A row for a dropped key's ceiling was planted, or written twice. | Someone with a database credential wrote to `audit_key_ceilings`: treat it as a leaked credential (below). |
 | `cluster_pod_label_patches_total{result="failed"}` rises | The leader cannot set its pod label. | Check the Role, the token mount and egress to the API server. Traffic may still go to the old pod, which answers `503 not_leader`. |
 | An admin revocation answers `"audit_pending": true` | The revocation stands; its record is in the database and not yet in the chain. | Nothing; it is chained when the log takes it. If it stays pending, the audit log is failing: see `audit_append_errors_total`. |
-| The log shows a `cluster.promote` record with no reload records after it | A takeover wrote its promotion record and then could not write its held reload records; it did not serve. | Nothing to repair: the next takeover writes its own promotion and reload records. See [Limits](#limits). |
 
 ## Upgrades and rollback with two nodes
 
@@ -225,7 +224,6 @@ So the database, its owner and its superusers, and every holder of the runtime l
 ## Limits
 
 - **Experimental for one release.** Settings and behaviour may change.
-- **The takeover's held records are not in the promotion's transaction.** A takeover writes its promotion record, then the records of its reloads, each in its own transaction. If one of these fails, the node does not serve that term, but the log keeps that attempt's promotion record with only some (or none) of its reload records after it. The next attempt writes a promotion record of its own and all of its reload records before it serves, and the chain verifies. The log then shows a `cluster.promote` record for a term that never served.
 - **No fork acknowledgement** (`audit.fork_ack`). After a database failover that lost commits, a node refuses to lead until the database holds what the sink shipped. Recovery is a restore, or setting the newer checkpoints aside on purpose ([runbook](postgres-durability.md#when-a-rollback-is-detected)).
 - **Not run on a managed database or a real S3.** The failover times above are from one machine; the rollback reference was tested against a fake S3 bucket and a webhook.
 - **The pod label is a hint.** A leader cut off from the Kubernetes API keeps its last label; a node that does not lead answers `503 not_leader` whatever its label says.

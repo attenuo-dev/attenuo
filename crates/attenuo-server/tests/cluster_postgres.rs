@@ -1659,7 +1659,9 @@ async fn a_config_file_of_another_server_fails_the_takeover() {
         .filter(|e| e.contains("config_file_mismatch"))
         .collect();
     assert_eq!(refusals.len(), 1, "{v}");
-    assert!(refusals[0].contains("admin.keys.reload"), "{}", refusals[0]);
+    // One refusal record of the takeover, which lists the reloads (the keys reload's refusal
+    // among them) in its arguments.
+    assert!(refusals[0].contains("cluster.promote"), "{}", refusals[0]);
     assert!(refusals[0].contains("cluster.takeover"), "{}", refusals[0]);
 }
 
@@ -1720,25 +1722,36 @@ async fn a_refused_takeover_puts_every_set_back() {
     eventually_serving(&b)
         .await
         .expect("b serves once the files are fixed");
-    // The refusal was the agents reload's, after the keys, policies and operators were
-    // reloaded (their records are in the log, before it).
+    // The refusal was the agents reload's: one `cluster.promote` deny record with its
+    // reason, which lists the keys, policies and operators reloads before it in its
+    // arguments; no reload is a record of its own.
     let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
-    let tools: Vec<String> = v["entries"]
+    let takeover: Vec<&Value> = v["entries"]
         .as_array()
         .unwrap_or_else(|| panic!("{v}"))
         .iter()
-        .map(Value::to_string)
-        .filter(|e| e.contains("cluster.takeover"))
+        .filter(|e| e.to_string().contains("cluster.takeover"))
         .collect();
-    let at = |what: &str| tools.iter().position(|e| e.contains(what));
-    let refused = at("agents_invalid").unwrap_or_else(|| panic!("{tools:#?}"));
-    for done in [
-        "admin.keys.reload",
-        "admin.policies.reload",
-        "admin.operators.reload",
-    ] {
-        assert!(at(done).is_some_and(|i| i < refused), "{done}: {tools:#?}");
-    }
+    let refusal = takeover
+        .iter()
+        .find(|e| e["record"]["reason"] == "agents_invalid")
+        .unwrap_or_else(|| panic!("{takeover:#?}"));
+    assert_eq!(refusal["record"]["tool"], PROMOTE, "{refusal}");
+    assert_eq!(refusal["record"]["decision"], "deny", "{refusal}");
+    assert!(
+        takeover
+            .iter()
+            .all(|e| !e["record"]["tool"].as_str().unwrap_or_default().ends_with(".reload")),
+        "{takeover:#?}"
+    );
+}
+
+/// No record of a takeover's own reloads: the promotion (or refusal) record lists them.
+fn assert_no_reload_record(records: &[(String, String, String)]) {
+    assert!(
+        records.iter().all(|r| !r.0.ends_with(".reload")),
+        "a takeover's reload is a record of its own: {records:#?}"
+    );
 }
 
 /// The checkpoint interval of the shared config file, set to `every`.
@@ -2831,34 +2844,18 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(b.state().leadership.state().term, term + 1);
     assert_eq!(b.ready().await, Some(2));
-    // Every reload record after the failed takeover's is the new term's, the keys first: no
-    // record of the step cut off.
+    // Two promotion records, a's takeover's and b's good one, and no reload record: b's
+    // attempt cut off at its time limit (whose changes were put back) wrote nothing, and a
+    // takeover's reloads are listed in its promotion record, not written on their own.
     let (_, v) = b.get("/admin/audit?order=asc&limit=200").await;
     let tools: Vec<String> = v["entries"]
         .as_array()
         .unwrap_or_else(|| panic!("{v}"))
         .iter()
         .map(|e| e["record"]["tool"].as_str().unwrap_or_default().to_owned())
-        .filter(|t| t.ends_with(".reload") || t.contains("takeover"))
+        .filter(|t| t.ends_with(".reload") || t == PROMOTE)
         .collect();
-    let keys_at: Vec<usize> = tools
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| *t == "admin.keys.reload")
-        .map(|(i, _)| i)
-        .collect();
-    // a's takeover and b's good one. b's failed attempt wrote none: a takeover holds its
-    // reloads' records back until its promotion record, and an attempt cut off at its time
-    // limit (whose changes were put back) never writes them.
-    assert_eq!(keys_at.len(), 2, "{tools:#?}");
-    assert_eq!(
-        tools[keys_at[0]..keys_at[1]]
-            .iter()
-            .filter(|t| t.ends_with(".reload"))
-            .count(),
-        4,
-        "a record of the attempt cut off: {tools:#?}"
-    );
+    assert_eq!(tools, [PROMOTE, PROMOTE], "a record of the attempt cut off");
 }
 
 /// No run of this test binary hangs forever: the first test that starts a node (or a
@@ -2966,7 +2963,7 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         (PROMOTE.into(), "admin_action".into(), "allow".into()),
         "{records:#?}"
     );
-    assert_eq!(records[1].0, "admin.keys.reload", "{records:#?}");
+    assert_no_reload_record(&records);
     let row = newest_in_force(&db).await.expect("the digests in force");
     assert_eq!((row.epoch, row.seq), (1, 1));
     assert_eq!(Some(row.node_id.as_str()), a.state().leadership.node_id());
@@ -3022,7 +3019,7 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         (PROMOTE.into(), NO_DRIFT.into(), "allow".into()),
         "{records:#?}"
     );
-    assert_eq!(records[1].0, "admin.keys.reload", "{records:#?}");
+    assert_no_reload_record(&records);
     let row = newest_in_force(&db).await.unwrap();
     assert_eq!((row.epoch, row.seq), (2, 1));
     assert_eq!(Some(row.node_id.as_str()), b.state().leadership.node_id());
@@ -3101,8 +3098,8 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
         .unwrap_or_else(|| panic!("{records:#?}"));
     assert!(deny < allow, "{records:#?}");
     assert_eq!(records[allow].1, NO_DRIFT, "{records:#?}");
-    // Nothing of the new term comes before its promotion record.
-    assert_eq!(records[allow + 1].0, "admin.keys.reload", "{records:#?}");
+    // The takeover's reloads are in its promotion record, not records of their own.
+    assert_no_reload_record(&records[allow..]);
     assert_eq!(gauge(&b, 1), 0);
 }
 
@@ -3222,7 +3219,8 @@ async fn a_planted_record_of_the_digests_in_force_refuses_the_takeover() {
 }
 
 /// A takeover that cannot write its promotion record does not serve: it steps down and waits,
-/// as for a refused reload, and writes nothing of the new term. Once the record can be written
+/// as for a refused reload, and writes nothing of the new term: no record of the digests in
+/// force, no reload record, no other record. Once the record can be written
 /// it takes over, with the promotion record first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_that_cannot_write_its_promotion_record_does_not_serve() {
@@ -3256,6 +3254,18 @@ async fn a_takeover_that_cannot_write_its_promotion_record_does_not_serve() {
         Some(1),
         "the failed takeover recorded digests in force"
     );
+    // Nor any reload record, nor anything else of it (the node does not serve, so the log
+    // is read in the database).
+    let mut after = 0;
+    db.admin
+        .with_raw_tx(|tx| {
+            after = tx.value_i64(&format!(
+                "SELECT count(*) FROM audit WHERE seq > {head} AND epoch = 2"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(after, 0, "the failed promotion left records of its term");
     db.admin
         .execute_batch(
             "DROP TRIGGER test_refuse_promote ON audit; DROP FUNCTION test_refuse_promote();",
@@ -5762,18 +5772,15 @@ async fn a_checkpoint_delivered_but_not_recorded_is_shipped_again_by_the_next_le
     assert_eq!(by_b, 1, "b did not record the delivery");
 }
 
-/// A known limit (plan PR 7b-2c, still owed; ADR-0037 note "PR 7b-2c as built"): the
-/// takeover's held records are not in the promotion's transaction. When they cannot be
-/// written, the promotion record of that attempt stays in the log with none of the reload
-/// records after it, and the node does not serve. The log then shows a promotion for a term
-/// that never served; the next attempt writes a promotion record of its own, then the reload
-/// records, and the chain verifies. What the limit does not allow is checked too: no record of
-/// the failed attempt other than its promotion, and nothing served in it.
+/// A takeover writes one record (finding L2): its reloads are listed in its promotion record,
+/// not written as records of their own. A database that refuses every reload record (a
+/// trigger) does not stop the takeover, and the term's log starts with its promotion and
+/// holds no reload record of it. (Before, each held reload record was written after the
+/// promotion in its own transaction, and a failure left the promotion record with only some
+/// reload records after it, in a term that never served.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_record() {
-    let Some(db) =
-        Db::new("known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_record").await
-    else {
+async fn a_takeover_writes_its_reloads_in_its_promotion_record() {
+    let Some(db) = Db::new("a_takeover_writes_its_reloads_in_its_promotion_record").await else {
         return;
     };
     let (a, b) = two_paused(&db).await;
@@ -5781,7 +5788,7 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     db.admin
         .execute_batch(
             "CREATE FUNCTION test_refuse_held() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN RAISE EXCEPTION 'test: no held record'; END $$; \
+             BEGIN RAISE EXCEPTION 'test: no reload record'; END $$; \
              CREATE TRIGGER test_refuse_held BEFORE INSERT ON audit FOR EACH ROW \
              WHEN (NEW.tool LIKE 'admin.%.reload') EXECUTE FUNCTION test_refuse_held();",
         )
@@ -5789,108 +5796,19 @@ async fn known_limit_a_takeover_whose_held_records_fail_leaves_its_promotion_rec
     drop(a);
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    assert_eq!(b.ready().await, None, "served without its held records");
-    assert_eq!(takeover_count(&b, false), 1);
-    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
-    db.admin
-        .execute_batch("DROP TRIGGER test_refuse_held ON audit; DROP FUNCTION test_refuse_held();")
-        .unwrap();
-    b.state().leadership.pause_ticks(false);
-    eventually_serving(&b)
-        .await
-        .expect("b serves after the wait");
-    let records = records_after(&b, head).await;
-    let promotions: Vec<usize> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.0 == PROMOTE && r.2 == "allow")
-        .map(|(i, _)| i)
-        .collect();
-    // The limit: two promotion records, the first with nothing after it but the second.
-    assert_eq!(promotions.len(), 2, "{records:#?}");
-    assert_eq!(promotions[0], 0, "{records:#?}");
-    assert!(
-        records[1..promotions[1]]
-            .iter()
-            .all(|r| !r.0.starts_with("admin.")),
-        "the failed attempt wrote a reload record: {records:#?}"
-    );
-    // The attempt that served wrote its reload records after its own promotion.
-    assert!(
-        records[promotions[1]..]
-            .iter()
-            .any(|r| r.0 == "admin.keys.reload"),
-        "{records:#?}"
-    );
-    let (status, v) = b.get("/admin/audit/verify").await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["ok"], json!(true), "{v}");
-}
-
-/// The same limit when only a later held record fails (open item (a) of plan PR 11): the
-/// keys reload's record is written after the promotion, the policies reload's is refused, and
-/// the node does not serve that term. It serves only a later term whose held records were all
-/// written.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_takeover_whose_later_held_record_fails_does_not_serve() {
-    let Some(db) = Db::new("a_takeover_whose_later_held_record_fails_does_not_serve").await else {
-        return;
-    };
-    let (a, b) = two_paused(&db).await;
-    let head = head_of(&a).await;
-    db.admin
-        .execute_batch(
-            "CREATE FUNCTION test_refuse_held() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN RAISE EXCEPTION 'test: no held record'; END $$; \
-             CREATE TRIGGER test_refuse_held BEFORE INSERT ON audit FOR EACH ROW \
-             WHEN (NEW.tool = 'admin.policies.reload') EXECUTE FUNCTION test_refuse_held();",
-        )
-        .unwrap();
-    drop(a);
-    db.run_out();
-    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
-    assert_eq!(b.ready().await, None, "served without all its held records");
-    assert_eq!(takeover_count(&b, false), 1);
-    assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
-    // The node does not serve, so the log is read in the database.
-    let mut failed = String::new();
-    db.admin
-        .with_raw_tx(|tx| {
-            failed = tx.value_text(&format!(
-                "SELECT coalesce(string_agg(tool, ' ' ORDER BY seq), '') FROM audit \
-                 WHERE seq > {head}"
-            ))?;
-            Ok(())
-        })
-        .unwrap();
-    let tools: Vec<&str> = failed.split(' ').collect();
     assert_eq!(
-        tools.first().copied(),
-        Some(PROMOTE),
-        "the failed attempt's promotion is first: {failed}"
+        eventually_serving(&b).await,
+        Some(2),
+        "a takeover wrote a reload record of its own"
     );
-    assert!(tools.contains(&"admin.keys.reload"), "{failed}");
-    assert!(!tools.contains(&"admin.policies.reload"), "{failed}");
+    assert_eq!(takeover_count(&b, false), 0);
     db.admin
         .execute_batch("DROP TRIGGER test_refuse_held ON audit; DROP FUNCTION test_refuse_held();")
         .unwrap();
-    b.state().leadership.pause_ticks(false);
-    eventually_serving(&b)
-        .await
-        .expect("b serves after the wait");
     let records = records_after(&b, head).await;
-    let last_promotion = records
-        .iter()
-        .rposition(|r| r.0 == PROMOTE && r.2 == "allow")
-        .expect("a promotion record");
-    assert!(last_promotion > 0, "{records:#?}");
-    // The term that serves has every reload record after its promotion.
-    for tool in ["admin.keys.reload", "admin.policies.reload"] {
-        assert!(
-            records[last_promotion..].iter().any(|r| r.0 == tool),
-            "{tool}: {records:#?}"
-        );
-    }
+    assert_eq!(records[0].0, PROMOTE, "{records:#?}");
+    assert_eq!(records[0].2, "allow", "{records:#?}");
+    assert_no_reload_record(&records);
     let (status, v) = b.get("/admin/audit/verify").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["ok"], json!(true), "{v}");

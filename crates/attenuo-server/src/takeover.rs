@@ -19,9 +19,9 @@
 //! Postgres only when their digests are the ones the last leader recorded as in force
 //! (`crate::cluster_status`, plan PR 7b-2a): a node whose disk is behind does not serve.
 //! The records of the reloads are held back; once the digests of what the reload put in
-//! force are checked, the promotion record (`cluster.promote`) is written first, in one
-//! transaction with those digests as the ones in force at the new epoch, then the held
-//! records. The checks of a reload that guard against a file
+//! force are checked, the promotion record (`cluster.promote`) is written, in one
+//! transaction with those digests as the ones in force at the new epoch, and it lists the
+//! reloads (`reloads`) in place of records of their own. The checks of a reload that guard against a file
 //! that lowers trust by mistake (a dropped signing key, a dropped audit key, an empty agent
 //! list) are waived here, as less trust is the safe side; the check that the file is this
 //! server's at all (`config_file_mismatch`) is not waived.
@@ -40,8 +40,9 @@
 //! then what the sets reloaded before put in force is put back (the trusted checkpoint keys
 //! too, exactly), so the node holds what it held before; it does not serve, steps down, and tries
 //! again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
-//! blocking pool (setting the audit signer waits for a checkpoint transaction). The records
-//! of the sets reloaded before the refusal stay in the log, followed by the refusal. A
+//! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres
+//! one refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the
+//! refusal and the refused one. A
 //! reload cut off while its last step runs on the blocking pool cannot swap that set after
 //! the put back: each swap is checked by `Leadership::change_memory`,
 //! which refuses the takeover's own work once the takeover ended.
@@ -89,12 +90,12 @@ pub(crate) fn install(state: &Arc<AppState>) {
             *kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InForce::take(&state));
-            // The reload's records are held back, so the promotion record comes first: after
-            // the reload, the digest check, the promotion record with the record of the
-            // digests in force, then the held records (`crate::cluster_status`).
+            // The reload's records are held back: after the reload, the digest check, then the
+            // promotion record, which lists them, with the record of the digests in force
+            // (`crate::cluster_status`).
             crate::cluster_status::begin_holding(&state);
             if let Err(e) = reload_files(&state).await {
-                crate::cluster_status::reload_failed(&state).await;
+                crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
             crate::cluster_status::promote(&state, pair, rollback_check).await
