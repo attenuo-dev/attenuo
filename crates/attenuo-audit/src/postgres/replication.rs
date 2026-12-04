@@ -120,7 +120,8 @@ pub struct ReplicationReport {
     pub synchronous_standby_names: String,
     /// The standbys `pg_stat_replication` shows.
     pub standbys: Vec<StandbyState>,
-    /// The Postgres timeline, when this login may read it (`pg_control_checkpoint()`).
+    /// The Postgres timeline, when this login may read it (from the name of the WAL file
+    /// written now, else `pg_control_checkpoint()`).
     pub timeline: Option<i64>,
     /// Why the settings are refused in this mode: the node does not lead while this is set.
     pub refusal: Option<String>,

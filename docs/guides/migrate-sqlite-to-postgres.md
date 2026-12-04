@@ -102,6 +102,8 @@ The first node to start leads (no node led the schema before). It ships the newe
 
 If the import fails after step 4 (the connection drops, Postgres stops, the file changed meanwhile (`source_changed`), the copy read back differs (`copy_differs`)), it exits 3 and prints `THE IMPORT DID NOT FINISH`. The copy's transaction was rolled back, so the schema holds only the `pending` mark, and no server starts on it: a server says `an attenuo store import into this Postgres schema did not finish`. Run the same import again; it starts over. Or drop the schema and migrate it again. The file was not changed either way.
 
+If the connection drops at the very end, while Postgres commits the copy, or Postgres commits it with the warning that a synchronous standby did not confirm it, the import cannot tell from the answer whether the copy is in. It reads the marker again on a new connection. If the marker says `pending`, it is the case above (exit 3). If it says `done`, the copy is in: the import exits 4 and prints `THE IMPORT'S COMMIT WAS NOT CONFIRMED`. With a standby, check that the standby has the marker as `done` before you start a server; if it does not, drop the schema, migrate it again and run the import again. If the marker cannot be read, it also exits 4: read the marker yourself.
+
 ## Going back to SQLite
 
 There is no tool to copy Postgres back into SQLite. Going back means starting the server on the SQLite file again:

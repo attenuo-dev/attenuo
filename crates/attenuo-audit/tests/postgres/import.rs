@@ -1151,3 +1151,44 @@ fn peak_rss_kib() -> Option<u64> {
 /// The lease reads the round trip compares.
 trait ServerReads: LeaseRegistry {}
 impl<T: LeaseRegistry> ServerReads for T {}
+
+/// The copy's `COMMIT` whose answer is not clear (plan PR 10): the answer lost after the
+/// commit, or the commit back with the not-replicated warning (a synchronous standby did not
+/// confirm it). The copy is in the target then, and the import must not say it holds only the
+/// `pending` marker (which would send the operator to run it again, into a target now
+/// refused as not empty, or to start a server believing nothing was copied): it says the
+/// commit was not confirmed and that the copy is there. A connection lost before the
+/// `COMMIT` was sent leaves only the marker, and says so, as before.
+#[test]
+fn an_import_whose_commit_is_not_confirmed_says_what_the_target_holds() {
+    use attenuo_audit::postgres::CommitFault;
+    const TEST: &str = "an_import_whose_commit_is_not_confirmed_says_what_the_target_holds";
+    let Some((config, issuer, dir)) = setup(TEST) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 0);
+    for fault in [CommitFault::ErrorAfterCommit, CommitFault::NotReplicated] {
+        let target = Target::new(&config);
+        let options = ImportOptions::default().fail_commit(fault);
+        let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::NotConfirmed {
+                    committed: Some(true),
+                    ..
+                }
+            ),
+            "{fault:?}: {err:?}"
+        );
+        assert!(err.to_string().contains("committed"), "{err}");
+        assert_eq!(target.marker(), "done", "{fault:?}");
+        assert!(target.rows() > 0, "{fault:?}");
+    }
+    let target = Target::new(&config);
+    let options = ImportOptions::default().fail_commit(CommitFault::LostBeforeCommit);
+    let err = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap_err();
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+    assert_eq!(target.marker(), "pending");
+    assert_eq!(target.rows(), 0);
+}

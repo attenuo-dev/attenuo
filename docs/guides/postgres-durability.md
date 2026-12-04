@@ -30,7 +30,7 @@ synchronous_commit = on                       # or remote_apply
 synchronous_standby_names = 'FIRST 1 (s1, s2)' # the application_name of your standbys
 ```
 
-To see the standbys' states, the runtime login needs `pg_read_all_stats` (or `pg_monitor`). Without it, the states are hidden and only the settings are checked. To see the Postgres timeline, the login needs to be able to run `pg_control_checkpoint()` (a superuser, or a grant to `pg_monitor` on some servers). Without it the timeline check does not run; the other checks still do.
+To see the standbys' states, the runtime login needs `pg_read_all_stats` (or `pg_monitor`). Without it, the states are hidden and only the settings are checked. The Postgres timeline is read from the name of the WAL file the primary writes now (`pg_walfile_name(pg_current_wal_lsn())`), which changes at the moment a standby is promoted; where that is not allowed, from `pg_control_checkpoint()`, which names the new timeline only after the first checkpoint past the promotion. Without either the timeline check does not run; the other checks still do, and a connection opened again always runs the full check.
 
 Attenuo connects only to the primary. A standby is refused at connect. With several hosts in the URL over TLS, set `target_session_attrs=read-write`; without it the URL is refused. Use an HA manager that fences the old primary before it promotes a standby.
 

@@ -408,20 +408,34 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     // Renewals on the same connection: no check.
     assert_eq!(lease.tick().unwrap(), leader(1));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // End the lease's backend and wait until it is gone. The next tick sees the connection
+    // closed and opens a new one; if the close has not reached the client yet, that tick
+    // fails on the old connection and the one after opens a new one.
     let kill = |lease: &mut attenuo_audit::LeaderLease| {
         let pid = lease.backend_pid().unwrap();
         db.sql(&format!("SELECT pg_terminate_backend({pid})"))
             .unwrap();
-        // The tick that meets the dead connection fails; the next one opens a new one.
-        let _ = lease.tick();
+        assert!(crate::eventually(|| db.value(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}"
+        )) == 0));
+    };
+    // Tick until a new connection was checked; every tick until then fails. The last answer.
+    let tick_to_check = |lease: &mut attenuo_audit::LeaderLease| {
+        let before = calls.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            let out = lease.tick();
+            if calls.load(Ordering::SeqCst) > before {
+                return out;
+            }
+            assert!(out.is_err(), "{out:?}");
+        }
+        panic!("no new connection was checked");
     };
     kill(&mut lease);
     answer.store(1, Ordering::SeqCst);
-    let before = calls.load(Ordering::SeqCst);
     let opened = lease.connections_opened();
-    let out = lease.tick();
+    let out = tick_to_check(&mut lease);
     assert!(out.is_err(), "{out:?}");
-    assert!(calls.load(Ordering::SeqCst) > before);
     assert_eq!(
         lease.connections_opened(),
         opened,
@@ -433,7 +447,10 @@ fn the_full_check_runs_before_a_new_lease_connection_is_used() {
     // Again, and this time the check finds a rollback: down for good.
     kill(&mut lease);
     answer.store(2, Ordering::SeqCst);
-    assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
+    assert!(matches!(
+        tick_to_check(&mut lease),
+        Err(AuditError::RollbackDetected(_))
+    ));
     answer.store(0, Ordering::SeqCst);
     assert!(matches!(lease.tick(), Err(AuditError::RollbackDetected(_))));
     assert!(lease.fence().epoch().is_none());

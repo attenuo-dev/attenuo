@@ -831,6 +831,11 @@ struct TestCounters {
     fenced_reads: std::sync::atomic::AtomicU64,
     /// Run once, right after the next fenced read's fence statement passed.
     after_fenced_read: Hook,
+    /// The fault the next write transaction's `COMMIT` meets (`fail_next_write_commit`).
+    write_commit_fault: std::sync::Mutex<Option<log::CommitFault>>,
+    /// Run once in the next write transaction, after its statements, before its admission
+    /// check and its `COMMIT`.
+    before_write_commit: Hook,
 }
 
 impl std::fmt::Debug for PostgresLeaseStore {
@@ -1140,6 +1145,8 @@ impl PostgresLeaseStore {
             let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
             match out {
                 Ok(End::Commit(r)) => {
+                    #[cfg(any(test, feature = "testing"))]
+                    self.run_before_write_commit();
                     // Work whose admission was withdrawn meanwhile (another term, another
                     // takeover attempt) commits nothing.
                     if !self.fence.admitted_here() {
@@ -1148,6 +1155,8 @@ impl PostgresLeaseStore {
                             epoch: self.fence.held_epoch(),
                         });
                     }
+                    #[cfg(any(test, feature = "testing"))]
+                    Self::commit_fault(&mut tx, self.take_write_commit_fault())?;
                     // A failed COMMIT is not retried: it may have committed.
                     Self::finish(&mut tx, "COMMIT")?;
                     return Ok(r);
@@ -1192,6 +1201,11 @@ impl PostgresLeaseStore {
         let mut tx = self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED")?;
         match f(&mut tx) {
             Ok(r) => {
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    self.run_before_write_commit();
+                    Self::commit_fault(&mut tx, self.take_write_commit_fault())?;
+                }
                 Self::finish(&mut tx, "COMMIT")?;
                 Ok(r)
             }
@@ -1419,6 +1433,98 @@ impl PostgresLeaseStore {
             self.counters.fenced.load(SeqCst),
             self.counters.attempts.load(SeqCst),
         )
+    }
+
+    /// Tests: make the `COMMIT` of the next write transaction of this handle (a write method
+    /// that is not a change unit or an append: an export cursor, a delivery, a node's report,
+    /// a pending record, a lease-store method) meet `fault`, as `PostgresAudit::fail_next_commit`
+    /// does for an append.
+    #[doc(hidden)]
+    pub fn fail_next_write_commit(&self, fault: log::CommitFault) {
+        *self
+            .counters
+            .write_commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Tests: run `f` once in the next write transaction of this handle (as for
+    /// [`fail_next_write_commit`](Self::fail_next_write_commit)), after its statements and
+    /// before its admission check and its `COMMIT`: it holds the fence's share lock then.
+    #[doc(hidden)]
+    pub fn before_next_write_commit(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .counters
+            .before_write_commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    fn run_before_write_commit(&self) {
+        let hook = self
+            .counters
+            .before_write_commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn take_write_commit_fault(&self) -> Option<log::CommitFault> {
+        self.counters
+            .write_commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Tests: what `fault` does just before a write transaction's `COMMIT`: an error here
+    /// ends the method with it (the `COMMIT` sent or not, as the fault says).
+    fn commit_fault(tx: &mut Tx<'_>, fault: Option<log::CommitFault>) -> Result<(), AuditError> {
+        let lost = |what: &str| {
+            pool::db_error(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                format!("the connection was lost {what} (test hook)"),
+            ))
+        };
+        match fault {
+            None => Ok(()),
+            // The deferred head trigger refuses the `COMMIT`: the head names a seq no row has.
+            Some(log::CommitFault::ServerRefused) => {
+                let out = tx.batch("UPDATE audit_head SET seq = seq + 1 WHERE id = 1");
+                if out.is_err() {
+                    tx.conn.poison();
+                }
+                out
+            }
+            Some(log::CommitFault::LostBeforeCommit) => {
+                tx.conn.poison();
+                tx.open = false;
+                Err(lost("before its commit"))
+            }
+            Some(log::CommitFault::ErrorAfterCommit) => {
+                Self::finish(tx, "COMMIT")?;
+                tx.conn.poison();
+                Err(lost("after its commit"))
+            }
+            // A warning just before the `COMMIT`, counted with it, as `finish` counts the one
+            // that comes with a `COMMIT` whose wait for a standby was cancelled.
+            Some(log::CommitFault::NotReplicated) => {
+                let before = tx.conn.warnings();
+                tx.batch(
+                    "DO $w$ BEGIN RAISE WARNING 'attenuo test: committed locally, but might \
+                     not have been replicated'; END $w$",
+                )?;
+                Self::finish(tx, "COMMIT")?;
+                if tx.conn.warnings() > before {
+                    tx.conn.poison();
+                    return Err(not_replicated());
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Tests: run `f` once, right after the fence statement of the next fenced read on this

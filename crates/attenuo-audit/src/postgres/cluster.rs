@@ -19,7 +19,9 @@
 //! 2. *Take over.* Once `lease_until < now()` (the database's clock), in one transaction: the
 //!    lease is read without a lock (a live lease: nothing more, so a standby's tick never
 //!    holds up a renewal), locked and read again, given to this node with the epoch one more,
-//!    then `cluster_epoch` is raised to it. The second statement waits for every write that holds the share lock, so a write
+//!    then `cluster_epoch` is raised to it, after an `EXCLUSIVE` lock on that table. The lock
+//!    waits for every write that holds the share lock, and a write that comes after it queues
+//!    behind it (a share lock on a row is otherwise granted ahead of a waiting update), so a write
 //!    of the old epoch commits before the takeover or is refused after it.
 //! 3. *Fence every write.* The first statement of every write transaction of the stores is
 //!    `SELECT cluster_fence($mine)`, which reads `cluster_epoch` at that epoch `FOR SHARE` as
@@ -636,6 +638,11 @@ pub struct LeaderLease {
 /// lease to run before it uses a connection opened again ([`LeaderLease::set_reconnect_check`]).
 pub type ReconnectCheck = Box<dyn FnMut() -> Result<(), super::RollbackVerdict> + Send>;
 
+/// The timeline of the WAL being written now: the first 8 hex digits of the current WAL
+/// file's name.
+const TIMELINE_NOW_SQL: &str =
+    "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint";
+
 /// What a tick's probe read before its own `SET LOCAL`s.
 struct Probe {
     synchronous_commit: String,
@@ -886,18 +893,25 @@ impl LeaderLease {
         if self.conn.is_none() {
             let mut conn = self.connector.connect()?;
             self.opened += 1;
-            // The timeline, where this login may read it (a superuser, or `pg_monitor` on
-            // some servers): a promoted standby is on a new one. An error here (no right)
+            // The timeline: a promoted standby is on a new one. It is read from the name of
+            // the WAL file being written now, which moves to the new timeline at the
+            // promotion; `pg_control_checkpoint()` names it only after the first checkpoint
+            // past the promotion, which Postgres does not wait for, so right after a failover
+            // it still names the old one. That is the fallback where the first read is not
+            // allowed (a managed service may restrict either). An error here (no right)
             // leaves the connection usable.
             let deadline = Deadline::after(self.config.budget());
-            let timeline: Option<i64> = conn
-                .query(
+            let read = |conn: &mut PgConn, sql: &'static str| -> Option<i64> {
+                conn.query(sql, &[], deadline)
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r.try_get(0).ok()))
+            };
+            let timeline: Option<i64> = read(&mut conn, TIMELINE_NOW_SQL).or_else(|| {
+                read(
+                    &mut conn,
                     "SELECT timeline_id::bigint FROM pg_control_checkpoint()",
-                    &[],
-                    deadline,
                 )
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get(0).ok()));
+            });
             if let (Some(old), Some(new)) = (self.timeline, timeline) {
                 if old != new {
                     tracing::warn!(
@@ -1270,7 +1284,13 @@ impl LeaderLease {
                 )?,
                 0,
             )?;
-            // Waits for every write that holds the epoch `FOR SHARE`.
+            // Waits for every write that holds the epoch `FOR SHARE`. The table lock first:
+            // a `FOR SHARE` request on a row that only share lockers hold is granted at once,
+            // ahead of a waiting `UPDATE`, so writes that kept overlapping would hold the
+            // takeover off. `EXCLUSIVE` conflicts with the `ROW SHARE` lock that every write's
+            // `cluster_fence` takes, and a write that comes after it queues behind it (then
+            // finds the epoch moved). Plain reads of the table (`ACCESS SHARE`) go on.
+            tx.batch("LOCK TABLE cluster_epoch IN EXCLUSIVE MODE")?;
             let n = tx.execute(
                 "UPDATE cluster_epoch SET epoch = $1::bigint, node_id = $2 \
                  WHERE id = 1 AND epoch = $1::bigint - 1",

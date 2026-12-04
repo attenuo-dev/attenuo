@@ -5,7 +5,9 @@
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
-//! an import finishes; run it again), 1 on any other error. Nothing printed holds a password:
+//! an import finishes; run it again), 4 when the copy's commit was not confirmed (its answer
+//! lost, or Postgres's not-replicated warning: the copy may be in the target), 1 on any
+//! other error. Nothing printed holds a password:
 //! the URL is refused when it carries one, and errors keep only Postgres's code and message.
 
 use crate::cli::StoreCmd;
@@ -14,6 +16,10 @@ use crate::Outcome;
 /// The exit status of an import that failed after it marked the schema `pending`.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) const UNFINISHED: u8 = 3;
+
+/// The exit status of an import whose commit was not confirmed.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) const NOT_CONFIRMED: u8 = 4;
 
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
 pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
@@ -46,7 +52,7 @@ mod imp {
     };
     use serde_json::{json, Value};
 
-    use super::UNFINISHED;
+    use super::{NOT_CONFIRMED, UNFINISHED};
     use crate::cli::{PostgresArgs, StoreCmd};
     use crate::{print_json, render, Outcome};
 
@@ -195,6 +201,16 @@ mod imp {
                     );
                 }
                 Ok(Outcome::Exit(UNFINISHED))
+            }
+            Err(e @ ImportError::NotConfirmed { committed, .. }) => {
+                let text = render::escape_controls(&e.to_string());
+                if json {
+                    print_json(&json!({"ok": false, "not_confirmed": text,
+                                       "committed": committed}))?;
+                } else {
+                    errln!("THE IMPORT'S COMMIT WAS NOT CONFIRMED: {text}");
+                }
+                Ok(Outcome::Exit(NOT_CONFIRMED))
             }
             Err(ImportError::Failed(e)) => Err(anyhow::Error::new(e).context(format!(
                 "importing {} into {}",
