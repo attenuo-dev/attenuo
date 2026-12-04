@@ -548,6 +548,31 @@ fn a_new_timeline_found_by_a_new_connection_is_checked_before_it_is_used() {
     assert!(lease.fence().epoch().is_none());
 }
 
+/// Finding C5: a plain write of the store (here a delivery row) whose `COMMIT` came with the
+/// not-replicated warning answers `OutcomeUnknown`, as an append does: the row is in the
+/// primary and a caller must keep what the write did. Before, it was a plain storage error,
+/// which reads as "nothing written".
+#[test]
+fn a_plain_write_not_replicated_is_outcome_unknown() {
+    let Some(db) = Bare::new("a_plain_write_not_replicated_is_outcome_unknown") else {
+        return;
+    };
+    let key = issuer();
+    let (_lease, log) = led_log(&db, "sink-a", &key);
+    let (seq, hash) = checkpointed(&log, 4);
+    log.store()
+        .fail_next_write_commit(CommitFault::NotReplicated);
+    match log.record_delivery(DeliveryKind::Checkpoint, seq, &hash) {
+        Err(AuditError::OutcomeUnknown { found: false }) => {}
+        other => panic!("outcome unknown expected: {other:?}"),
+    }
+    assert_eq!(
+        log.delivered_through().unwrap(),
+        Some(seq),
+        "the row landed"
+    );
+}
+
 /// A `COMMIT` that came with a warning (Postgres sends one when it stopped waiting for a
 /// synchronous standby) is outcome-unknown: the record is in the log, the caller is denied.
 #[test]

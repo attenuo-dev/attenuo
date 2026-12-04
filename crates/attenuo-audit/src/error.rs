@@ -185,7 +185,9 @@ pub enum AuditError {
     /// first record id up before it answered. With `found`, the lookup found it: the batch
     /// committed and this record is in the log. Without, the lookup gave no answer, or found
     /// no row after the database ended the transaction itself (on SQLite, WAL recovery may
-    /// still replay it): the record may be in the log, now or later. Either way the caller denies, and must not undo what the decision
+    /// still replay it): the record may be in the log, now or later. A plain write of the
+    /// Postgres store (no record) whose `COMMIT` came with the not-replicated warning answers
+    /// it too, without `found`: the change is in the primary, but a failover may lose it. Either way the caller denies, and must not undo what the decision
     /// charged or give an approval back ([`AuditError::may_be_in_log`]). The batch is never
     /// written again, so no record id is stored twice.
     #[error(

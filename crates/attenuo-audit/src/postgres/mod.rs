@@ -1158,6 +1158,11 @@ impl PostgresLeaseStore {
 
     fn finish(tx: &mut Tx<'_>, sql: &str) -> Result<(), AuditError> {
         let before = tx.conn.warnings();
+        Self::finish_counted(tx, sql, before)
+    }
+
+    /// [`finish`](Self::finish), counting the warnings the server sent since `before`.
+    fn finish_counted(tx: &mut Tx<'_>, sql: &str, before: u64) -> Result<(), AuditError> {
         let out = tx.batch(sql);
         tx.open = false;
         if out.is_err() {
@@ -1165,10 +1170,11 @@ impl PostgresLeaseStore {
             return out;
         }
         // A `COMMIT` with a warning (the not-replicated one): committed here, maybe lost at a
-        // failover. Not a success: the caller is told it failed (ADR-0037 section 7).
+        // failover. Not a success, and not a failure either: its outcome is not known
+        // (ADR-0037 sections 7 and 10), so a caller keeps what the write may have done.
         if sql == "COMMIT" && tx.conn.warnings() > before {
             tx.conn.poison();
-            return Err(not_replicated());
+            return Err(AuditError::OutcomeUnknown { found: false });
         }
         out
     }
@@ -1630,12 +1636,7 @@ impl PostgresLeaseStore {
                     "DO $w$ BEGIN RAISE WARNING 'attenuo test: committed locally, but might \
                      not have been replicated'; END $w$",
                 )?;
-                Self::finish(tx, "COMMIT")?;
-                if tx.conn.warnings() > before {
-                    tx.conn.poison();
-                    return Err(not_replicated());
-                }
-                Ok(())
+                Self::finish_counted(tx, "COMMIT", before)
             }
         }
     }
