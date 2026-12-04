@@ -1076,9 +1076,56 @@ fn row_check(spec: &TableSpec, values: &[Value], head_seq: u64) -> Result<(), Im
 /// Every row the copy will read, read once before anything is written: a value the Postgres
 /// store cannot hold is refused here, with its table and key, and not halfway through the
 /// copy.
-fn prescan(source: &Source, head_seq: u64) -> Result<(), ImportError> {
+///
+/// An entry of the unsigned tail (after `last_signed`) timed more than [`TAIL_AHEAD`] ahead of
+/// `now` is refused too (`tail_ahead`, finding D7): no checkpoint vouches for its time, and a
+/// prune would wait for it.
+fn prescan(
+    source: &Source,
+    head_seq: u64,
+    last_signed: Option<u64>,
+    now: OffsetDateTime,
+) -> Result<(), ImportError> {
     for spec in TABLES.iter().chain([&AUDIT]) {
-        source.rows(spec, |values| row_check(spec, &values, head_seq))?;
+        source.rows(spec, |values| {
+            row_check(spec, &values, head_seq)?;
+            if spec.name == AUDIT.name {
+                tail_check(&values, last_signed, now)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// How far ahead of the importing host's clock an unsigned entry may be timed.
+pub const TAIL_AHEAD: Duration = Duration::from_secs(10 * 60);
+
+fn tail_check(
+    values: &[Value],
+    last_signed: Option<u64>,
+    now: OffsetDateTime,
+) -> Result<(), ImportError> {
+    let (Value::Int(seq), Value::Text(at)) = (&values[0], &values[3]) else {
+        return Ok(());
+    };
+    if last_signed.is_some_and(|s| u64::try_from(*seq).is_ok_and(|q| q <= s)) {
+        return Ok(());
+    }
+    let Ok(t) = OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339) else {
+        return Ok(());
+    };
+    if t > now + TAIL_AHEAD {
+        return Err(refuse(
+            "tail_ahead",
+            format!(
+                "audit seq {seq} is timed {at}, more than {} minutes ahead of this host's clock, \
+                 and no checkpoint signs it: check the clocks of this host and of the server \
+                 that wrote the file. Run the server on the file until it signs a checkpoint \
+                 past that entry, then import again",
+                TAIL_AHEAD.as_secs() / 60
+            ),
+        ));
     }
     Ok(())
 }
@@ -1123,7 +1170,12 @@ pub fn import_sqlite(
         ));
     }
     let head = source.head()?;
-    prescan(&source, head.as_ref().map_or(source.floor, |h| h.0))?;
+    prescan(
+        &source,
+        head.as_ref().map_or(source.floor, |h| h.0),
+        report.last_signed_seq,
+        OffsetDateTime::now_utc(),
+    )?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));

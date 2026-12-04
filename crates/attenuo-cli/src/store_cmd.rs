@@ -259,6 +259,14 @@ mod imp {
                 .map_or_else(|| "none".to_string(), |s| s.to_string()),
             v.unsigned_tail
         ));
+        if v.unsigned_tail > 0 {
+            out.push(format!(
+                "warning:       the {} newest entries are not signed by a checkpoint: they are \
+                 copied as they are, and the first leader signs them in its first checkpoint. \
+                 Their times were checked against this host's clock only",
+                v.unsigned_tail
+            ));
+        }
         out.push(format!(
             "copied:        {} bytes of values in {} ms (with the check after it)",
             r.bytes_copied, r.copy_millis
@@ -345,6 +353,39 @@ mod imp {
             let (v, lines) = unfinished(&failed, "s1");
             assert!(v.get("refused").is_none());
             assert!(lines.join("\n").contains("drop the schema"));
+        }
+
+        #[test]
+        fn an_import_with_an_unsigned_tail_warns() {
+            let verify = |tail: u64| -> attenuo_audit::SignedVerifyReport {
+                serde_json::from_value(json!({"entries": 5, "ok": true, "first_bad_seq": null,
+                    "checkpoints": 1, "last_signed_seq": 5 - tail, "unsigned_tail": tail,
+                    "bad_checkpoints": [], "pruned_through": null}))
+                .unwrap()
+            };
+            let report = |tail| ImportReport {
+                source: "a.db".into(),
+                source_bytes: 1,
+                dry_run: false,
+                schema: "s1".into(),
+                schema_version: 1,
+                head: None,
+                pruned_through: None,
+                verify: verify(tail),
+                tables: Vec::new(),
+                bytes_copied: 0,
+                dpop_max_iat: None,
+                copy_millis: 0,
+                leases: Default::default(),
+                not_copied: Vec::new(),
+            };
+            let warned = |tail| {
+                report_lines(&report(tail))
+                    .iter()
+                    .any(|l| l.starts_with("warning:"))
+            };
+            assert!(warned(2));
+            assert!(!warned(0));
         }
     }
 }

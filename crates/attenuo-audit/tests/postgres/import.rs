@@ -634,6 +634,48 @@ fn issuer_other() -> Issuer {
     issuer()
 }
 
+/// An entry after the last checkpoint timed far ahead of the clock (finding D7) is refused
+/// before anything is written: no checkpoint vouches for its time. One a little ahead, within
+/// the bound, is copied.
+#[test]
+fn an_unsigned_entry_timed_far_ahead_is_refused() {
+    let Some((config, issuer, dir)) = setup("an_unsigned_entry_timed_far_ahead_is_refused") else {
+        return;
+    };
+    let file = populated(dir.path(), &issuer, 30, 0);
+    let ahead = |path: &Path, by: Duration| {
+        let log = SqliteAudit::open_with(path, Durability::Normal).unwrap();
+        let mut r = record(1_000);
+        r.at = time::OffsetDateTime::now_utc() + by;
+        log.append(r).unwrap();
+    };
+    let far = dir.path().join("far.db");
+    std::fs::copy(&file, &far).unwrap();
+    ahead(&far, Duration::days(3));
+    let target = Target::new(&config);
+    let why = refused(
+        import_sqlite(
+            &far,
+            &target.config,
+            &keys(&issuer),
+            ImportOptions::default(),
+        ),
+        "tail_ahead",
+    );
+    assert!(why.contains("no checkpoint signs it"), "{why}");
+    assert_eq!(target.marker(), "none");
+
+    ahead(&file, Duration::minutes(2));
+    let report = import_sqlite(
+        &file,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    )
+    .expect("an entry a little ahead is copied");
+    assert_eq!(report.verify.unsigned_tail, 1);
+}
+
 /// The source's own refusals: a file a server holds, one with a table or an `audit_meta` key
 /// this build does not know, one at another schema version, one with a single-writer latch
 /// marker, one that is not a database.
