@@ -257,6 +257,11 @@ pub enum AuditError {
     /// the operator attested (ADR-0037 section 7): the node does not lead while they hold.
     #[error("the Postgres replication settings are refused: {0}")]
     ReplicationRefused(String),
+    /// A record the store cannot hold as it is: on Postgres, one with the character U+0000 in
+    /// a string. Nothing was written. The record's content is at fault, not the store, so a
+    /// server does not count it as a failing audit log (`/readyz`).
+    #[error("audit record not storable: {0}")]
+    Unstorable(String),
 }
 
 impl AuditError {
@@ -266,6 +271,12 @@ impl AuditError {
     /// that is confirmed absent, which every other append error means (ADR-0037 section 10).
     pub fn may_be_in_log(&self) -> bool {
         matches!(self, AuditError::OutcomeUnknown { .. })
+    }
+
+    /// Whether the store refused the record for its content before writing anything
+    /// ([`AuditError::Unstorable`]): the store itself is fine.
+    pub fn is_unstorable(&self) -> bool {
+        matches!(self, AuditError::Unstorable(_))
     }
 }
 

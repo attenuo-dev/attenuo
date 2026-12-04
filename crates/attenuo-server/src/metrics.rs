@@ -777,7 +777,7 @@ impl Metrics {
         let started = std::time::Instant::now();
         let out = append();
         self.observe_audit_append(started.elapsed());
-        self.audit_append_result(out.is_ok());
+        self.note_audit_append(&out);
         if out
             .as_ref()
             .is_err_and(attenuo_audit::AuditError::may_be_in_log)
@@ -805,6 +805,21 @@ impl Metrics {
                 .saturating_add(1)
         };
         self.audit_append_failed_at.store(at, Ordering::Relaxed);
+    }
+
+    /// [`audit_append_result`](Self::audit_append_result) for how `out` ended, except that a
+    /// record the store refused for its content ([`attenuo_audit::AuditError::is_unstorable`],
+    /// nothing written) changes nothing: the store is fine, and a caller who can put a
+    /// character Postgres cannot store into a record must not take the server out of
+    /// rotation with it.
+    pub fn note_audit_append<T>(&self, out: &Result<T, attenuo_audit::AuditError>) {
+        if out
+            .as_ref()
+            .is_err_and(attenuo_audit::AuditError::is_unstorable)
+        {
+            return;
+        }
+        self.audit_append_result(out.is_ok());
     }
 
     /// Whether the most recent audit append failed, less than `hold` ago. `/readyz` reports
@@ -2926,5 +2941,22 @@ mod tests {
         assert!(m
             .render()
             .contains("attenuo_audit_append_outcome_unknown_total 1\n"));
+    }
+
+    /// A record the store refused for its content (U+0000 on Postgres) does not mark the
+    /// audit log failing, nor clear a failure before it (finding E2).
+    #[test]
+    fn an_unstorable_record_does_not_mark_the_audit_log_failing() {
+        let m = Metrics::new();
+        let hold = Duration::from_secs(30);
+        let unstorable =
+            || Err::<(), _>(attenuo_audit::AuditError::Unstorable("U+0000".into()));
+        assert!(m.time_audit_append(unstorable).is_err());
+        assert!(!m.audit_append_failing(hold));
+        m.note_audit_append(&unstorable());
+        assert!(!m.audit_append_failing(hold));
+        m.audit_append_result(false);
+        m.note_audit_append(&unstorable());
+        assert!(m.audit_append_failing(hold), "an earlier failure stays");
     }
 }

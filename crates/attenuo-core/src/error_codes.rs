@@ -122,6 +122,7 @@ const NO_RPC: &[JsonRpc] = &[];
 /// Every stable error code, sorted by code.
 #[rustfmt::skip]
 pub const ERROR_CODES: &[ErrorCode] = &[
+    e("actor_control_character", BAD_REQUEST, NO_RPC, "The exchange's `actor` holds a control character (U+0000 to U+001F, U+007F to U+009F)."),
     e("actor_mismatch", BAD_REQUEST, NO_RPC, "The authenticated agent or actor token is not the request's `actor`."),
     e("actor_not_permitted", BAD_REQUEST, NO_RPC, "The actor is not in the parent token's `may_act`."),
     e("actor_token_audience_mismatch", BAD_REQUEST, NO_RPC, "The actor token's audience is not this server."),

@@ -383,6 +383,15 @@ fn exchange_sync(
         assertion = clientauth::take_client_assertion(obj)?;
     }
     let mut req = parse_request(value)?;
+    // An agent id with a control character (U+0000 among them) is refused before anything
+    // else: the id goes into the child token and its records, and a record with U+0000 is
+    // one the Postgres store cannot write.
+    if req.actor.0.chars().any(char::is_control) {
+        return Err(clientauth::invalid_request(
+            "actor_control_character",
+            "the `actor` holds a control character; an agent id may not",
+        ));
+    }
     let presented = clientauth::presented(
         headers,
         client_id.as_deref(),
