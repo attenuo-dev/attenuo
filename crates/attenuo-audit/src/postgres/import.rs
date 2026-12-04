@@ -573,6 +573,9 @@ pub struct ImportOptions {
     /// Tests: the copy's `COMMIT` does not answer and its transaction stays open.
     #[cfg(any(test, feature = "testing"))]
     commit_held: bool,
+    /// Tests: reading the source's leases for the report fails.
+    #[cfg(any(test, feature = "testing"))]
+    fail_lease_read: bool,
 }
 
 impl Default for ImportOptions {
@@ -586,6 +589,8 @@ impl Default for ImportOptions {
             commit_fault: None,
             #[cfg(any(test, feature = "testing"))]
             commit_held: false,
+            #[cfg(any(test, feature = "testing"))]
+            fail_lease_read: false,
         }
     }
 }
@@ -640,6 +645,14 @@ impl ImportOptions {
     #[doc(hidden)]
     pub fn hold_commit(mut self) -> Self {
         self.commit_held = true;
+        self
+    }
+
+    /// Tests: reading the source's leases for the report fails.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_lease_read(mut self) -> Self {
+        self.fail_lease_read = true;
         self
     }
 
@@ -1141,7 +1154,6 @@ pub fn import_sqlite(
         Err(e) => return Err(ImportError::Unfinished(Box::new(e))),
     };
     out.copy_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    out.leases = lapse(&source, elapsed)?;
     Ok(out)
 }
 
@@ -1596,6 +1608,9 @@ fn copy(
             &[&marker],
         )?;
         super::migrations::audit_ready(&mut tx)?;
+        // The leases against the clock, before the commit: a failure to read them fails the
+        // copy, which commits nothing, and never an import that is done (finding D3).
+        let leases = lapse(source, started.elapsed(), options)?;
         options.step(ImportStep::Verified, pid)?;
         Ok(ImportReport {
             source: source.path().to_path_buf(),
@@ -1610,7 +1625,7 @@ fn copy(
             bytes_copied: bytes,
             dpop_max_iat: source.dpop_max_iat.clone(),
             copy_millis: 0,
-            leases: LeaseLapse::default(),
+            leases,
             not_copied: NOT_COPIED.to_vec(),
         })
     })();
@@ -1801,8 +1816,20 @@ fn copy_table(
     Ok(digest.finish())
 }
 
-/// The leases of the source against the clock now, `window` being how long the copy took.
-fn lapse(source: &Source, window: Duration) -> Result<LeaseLapse, ImportError> {
+/// The leases of the source against the clock now, `window` being how long the copy took
+/// (up to its commit).
+#[allow(unused_variables)]
+fn lapse(
+    source: &Source,
+    window: Duration,
+    options: &ImportOptions,
+) -> Result<LeaseLapse, ImportError> {
+    #[cfg(any(test, feature = "testing"))]
+    if options.fail_lease_read {
+        return Err(ImportError::Failed(AuditError::Storage(
+            "the leases could not be read (test hook)".into(),
+        )));
+    }
     let leases = TABLES
         .iter()
         .find(|t| t.name == "leases")

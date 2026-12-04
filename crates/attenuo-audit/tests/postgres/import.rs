@@ -549,6 +549,29 @@ fn a_dry_run_changes_nothing() {
     .expect("the import after a dry run");
 }
 
+/// Finding D3: the leases are read for the report before the copy commits, so a failure to
+/// read them fails a copy that committed nothing (unfinished, the marker `pending`), and never
+/// an import that is done.
+#[test]
+fn a_failed_lease_read_fails_the_copy_before_its_commit() {
+    let Some((config, issuer, dir)) = setup("a_failed_lease_read_fails_the_copy_before_its_commit")
+    else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 60, 30);
+    let target = Target::new(&config);
+    let err = import_sqlite(
+        &path,
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default().fail_lease_read(),
+    )
+    .expect_err("the lease read fails");
+    assert!(matches!(err, ImportError::Unfinished(_)), "{err}");
+    assert_eq!(target.rows(), 0);
+    assert_eq!(target.marker(), "pending");
+}
+
 /// A source that does not verify is refused before anything is written: an entry changed, a
 /// checkpoint's signature changed, an anchor changed, or the keys given are not the
 /// signer's.
