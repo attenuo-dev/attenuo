@@ -10,14 +10,18 @@
 //!    as the loopback addresses, since the key-fetch clients connect them there themselves.
 //! 2. **At connect** ([`Egress::apply`] and [`Egress::check_target`]): a tenant's HTTP client
 //!    resolves names through [`EgressResolver`], which refuses a name the list does not allow
-//!    and keeps only the addresses inside its CIDR ranges, so a name that resolves elsewhere
-//!    (DNS rebinding, or a record changed after load) is refused before any connection. A
-//!    literal IP in a URL is never handed to a resolver, so [`Egress::check_target`] checks it
-//!    before each request. The client follows no redirect and uses no proxy from the
+//!    and, of the addresses a listed name resolves to, keeps each one that is inside a listed
+//!    CIDR range **or** is a public address ([`is_public`]). A name that resolves to an
+//!    internal address (DNS rebinding, or a record changed after load) is refused before any
+//!    connection, unless the operator listed that range. A literal IP in a URL is never handed
+//!    to a resolver, so [`Egress::check_target`] checks it before each request: it needs a
+//!    listed range, public or not. The client follows no redirect and uses no proxy from the
 //!    environment (the resolver would then check the proxy's name, not the target's).
 //!
-//! So a host name is reachable only when the list names it **and** a CIDR range holds the
-//! addresses it resolves to.
+//! So a listed name reaches the public internet without its provider's address ranges being
+//! listed (nobody can keep those right), and reaches a private, loopback, link-local or other
+//! non-public address only through a listed range. `localhost` and names under `.localhost`
+//! always need a listed range.
 //!
 //! The default tenant is not subject to any of this: its config is the platform's.
 //!
@@ -110,6 +114,78 @@ fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
             IpAddr::V6((bits & m).into())
         }
     }
+}
+
+/// Whether `ip` is a public address: one a listed name may resolve to without a listed range.
+/// Everything is public except an explicit deny set. IPv4: `0.0.0.0/8` (unspecified, "this
+/// network"), loopback `127.0.0.0/8`, the RFC 1918 ranges, link-local `169.254.0.0/16` (the
+/// cloud metadata address included), CGNAT `100.64.0.0/10`, `192.0.0.0/24`, the documentation
+/// ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), benchmarking
+/// `198.18.0.0/15`, multicast `224.0.0.0/4`, and `240.0.0.0/4` with the broadcast address.
+/// IPv6: unspecified and loopback, the IPv4-compatible `::/96`, discard-only `100::/64`,
+/// unique local `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, multicast
+/// `ff00::/8`, documentation `2001:db8::/32`, benchmarking `2001:2::/48`, Teredo `2001::/32`
+/// (its client address is hidden) and the local-use NAT64 `64:ff9b:1::/48`. An IPv6 address
+/// that carries an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4
+/// `2002::/16`) is public only when the IPv4 address is.
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let seg = v6.segments();
+            let embedded = |b: u128| std::net::Ipv4Addr::from((b & 0xffff_ffff) as u32);
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            // NAT64 well-known prefix 64:ff9b::/96: the low 32 bits.
+            if bits >> 32 == 0x0064_ff9b_0000_0000_0000_0000 {
+                return is_public_v4(embedded(bits));
+            }
+            // 6to4 2002::/16: bits 16 to 48.
+            if seg[0] == 0x2002 {
+                return is_public_v4(embedded(bits >> 80));
+            }
+            let denied: &[(u128, u8)] = &[
+                (0, 96),                                         // ::/96, :: and ::1 included
+                (0x0100_0000_0000_0000_0000_0000_0000_0000, 64), // discard-only 100::/64
+                (0x0064_ff9b_0001_0000_0000_0000_0000_0000, 48), // local-use NAT64
+                (0xfc00_0000_0000_0000_0000_0000_0000_0000, 7),  // unique local
+                (0xfe80_0000_0000_0000_0000_0000_0000_0000, 10), // link-local
+                (0xfec0_0000_0000_0000_0000_0000_0000_0000, 10), // site-local
+                (0xff00_0000_0000_0000_0000_0000_0000_0000, 8),  // multicast
+                (0x2001_0db8_0000_0000_0000_0000_0000_0000, 32), // documentation
+                (0x2001_0002_0000_0000_0000_0000_0000_0000, 48), // benchmarking
+                (0x2001_0000_0000_0000_0000_0000_0000_0000, 32), // Teredo
+            ];
+            !denied.iter().any(|(net, prefix)| {
+                bits >> (128 - u32::from(*prefix)) == net >> (128 - u32::from(*prefix))
+            })
+        }
+    }
+}
+
+fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let bits = u32::from(v4);
+    let denied: &[(u32, u8)] = &[
+        (0x0000_0000, 8),  // 0.0.0.0/8: unspecified, "this network"
+        (0x7f00_0000, 8),  // loopback
+        (0x0a00_0000, 8),  // RFC 1918
+        (0xac10_0000, 12), // RFC 1918
+        (0xc0a8_0000, 16), // RFC 1918
+        (0xa9fe_0000, 16), // link-local, the metadata address 169.254.169.254 included
+        (0x6440_0000, 10), // CGNAT
+        (0xc000_0000, 24), // IETF protocol assignments
+        (0xc000_0200, 24), // documentation TEST-NET-1
+        (0xc633_6400, 24), // documentation TEST-NET-2
+        (0xcb00_7100, 24), // documentation TEST-NET-3
+        (0xc612_0000, 15), // benchmarking
+        (0xe000_0000, 4),  // multicast
+        (0xf000_0000, 4),  // 240/4, the broadcast address included
+    ];
+    !denied
+        .iter()
+        .any(|(net, prefix)| bits >> (32 - u32::from(*prefix)) == net >> (32 - u32::from(*prefix)))
 }
 
 /// Whether `name` is a host name: labels of `a-z`, `0-9` and `-`, 1 to 63 each, not starting
@@ -272,8 +348,9 @@ impl Resolve for SystemResolver {
 }
 
 /// The resolver of a tenant's HTTP client: a name the list does not allow is refused, and of
-/// the addresses `inner` gives only those inside the list's ranges are kept; none left is a
-/// refusal. So the client connects only where the list allows, whatever DNS says at connect.
+/// the addresses `inner` gives only those inside the list's ranges, or public ([`is_public`])
+/// for a name the list names, are kept; none left is a refusal. A `localhost` name needs a
+/// range. So the client connects only where the list allows, whatever DNS says at connect.
 pub struct EgressResolver {
     allow: Arc<EgressAllow>,
     inner: Arc<dyn Resolve>,
@@ -289,7 +366,8 @@ impl EgressResolver {
 impl Resolve for EgressResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
-        if !self.allow.allows_name(&host) && !is_localhost(&host) {
+        let named = self.allow.allows_name(&host) && !is_localhost(&host);
+        if !named && !is_localhost(&host) {
             let refused = EgressRefused(format!("the host `{host}` is not listed"));
             return Box::pin(std::future::ready(Err(refused.into())));
         }
@@ -298,11 +376,11 @@ impl Resolve for EgressResolver {
         Box::pin(async move {
             let kept: Vec<SocketAddr> = pending
                 .await?
-                .filter(|a| allow.allows_address(a.ip()))
+                .filter(|a| allow.allows_address(a.ip()) || (named && is_public(a.ip())))
                 .collect();
             if kept.is_empty() {
                 return Err(EgressRefused(format!(
-                    "the host `{host}` resolves to no address inside its ranges"
+                    "the host `{host}` resolves to no public address and none inside its ranges"
                 ))
                 .into());
             }
@@ -538,7 +616,7 @@ mod tests {
         let e = client(&rebound).get(&url).send().await.unwrap_err();
         let chain = crate::idp::jwks::error_chain(&e);
         assert!(
-            chain.contains("resolves to no address inside its ranges"),
+            chain.contains("resolves to no public address and none inside its ranges"),
             "{chain}"
         );
         assert_eq!(lookups.1.load(Ordering::SeqCst), 1);
@@ -562,6 +640,165 @@ mod tests {
         assert!(crate::idp::jwks::error_chain(&e).contains("is not listed"));
         assert_eq!(lookups.1.load(Ordering::SeqCst), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// The public rule, one row per class: each denied class refused (an IPv6 form carrying
+    /// an IPv4 address is judged by that address), and public addresses accepted.
+    #[test]
+    fn only_public_addresses_pass_without_a_range() {
+        let denied = [
+            ("unspecified", "0.0.0.0"),
+            ("this network", "0.1.2.3"),
+            ("loopback", "127.0.0.1"),
+            ("loopback", "127.255.0.9"),
+            ("RFC 1918 10/8", "10.1.2.3"),
+            ("RFC 1918 172.16/12", "172.16.0.1"),
+            ("RFC 1918 172.16/12", "172.31.255.254"),
+            ("RFC 1918 192.168/16", "192.168.1.1"),
+            ("link-local", "169.254.1.1"),
+            ("metadata", "169.254.169.254"),
+            ("CGNAT", "100.64.0.1"),
+            ("CGNAT", "100.127.255.254"),
+            ("IETF 192.0.0/24", "192.0.0.8"),
+            ("documentation", "192.0.2.10"),
+            ("documentation", "198.51.100.10"),
+            ("documentation", "203.0.113.10"),
+            ("benchmarking", "198.18.0.1"),
+            ("benchmarking", "198.19.255.1"),
+            ("multicast", "224.0.0.1"),
+            ("multicast", "239.255.255.250"),
+            ("240/4", "240.0.0.1"),
+            ("broadcast", "255.255.255.255"),
+            ("v6 unspecified", "::"),
+            ("v6 loopback", "::1"),
+            ("v6 IPv4-compatible", "::10.0.0.1"),
+            ("v6 discard-only", "100::1"),
+            ("v6 unique local", "fc00::1"),
+            ("v6 unique local", "fd12:3456::1"),
+            ("v6 link-local", "fe80::1"),
+            ("v6 site-local", "fec0::1"),
+            ("v6 multicast", "ff02::1"),
+            ("v6 documentation", "2001:db8::1"),
+            ("v6 benchmarking", "2001:2::1"),
+            ("v6 Teredo", "2001:0:4136:e378::1"),
+            ("v6 local-use NAT64", "64:ff9b:1::a00:1"),
+            ("IPv4-mapped private", "::ffff:10.0.0.1"),
+            ("IPv4-mapped metadata", "::ffff:169.254.169.254"),
+            ("IPv4-mapped loopback", "::ffff:127.0.0.1"),
+            ("NAT64 private", "64:ff9b::10.0.0.1"),
+            ("NAT64 metadata", "64:ff9b::169.254.169.254"),
+            ("6to4 private", "2002:0a00:0001::1"),
+            ("6to4 loopback", "2002:7f00:0001::"),
+        ];
+        for (class, ip) in denied {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!is_public(ip), "{class}: {ip} counted as public");
+        }
+        let public = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "169.253.255.255",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.254",
+            "2606:4700::1111",
+            "2a00:1450::1",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2002:0808:0808::1",
+        ];
+        for ip in public {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_public(ip), "{ip} counted as not public");
+        }
+    }
+
+    /// What the tenant resolver answers for `name` when the system would give `ips`.
+    async fn resolved(entries: &[&str], name: &str, ips: &[&str]) -> Result<Vec<IpAddr>, String> {
+        let table: Vec<(&str, IpAddr)> = ips.iter().map(|ip| (name, ip.parse().unwrap())).collect();
+        let (e, inner) = egress(entries, &table);
+        let r = EgressResolver::new(Arc::clone(&e.allow), inner);
+        match r.resolve(name.parse::<Name>().unwrap()).await {
+            Ok(addrs) => Ok(addrs.map(|a| a.ip()).collect()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// A listed name may resolve to a public address with no range listed; each non-public
+    /// class is refused unless a listed range holds it; of mixed answers only the allowed
+    /// addresses are kept; `localhost` still needs a range.
+    #[tokio::test]
+    async fn a_listed_name_reaches_public_addresses_and_listed_ranges_only() {
+        assert_eq!(
+            resolved(&["idp.test"], "idp.test", &["8.8.8.8"])
+                .await
+                .unwrap(),
+            ["8.8.8.8".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolved(&["idp.test"], "idp.test", &["2606:4700::1111"])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        for internal in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.9.9",
+            "192.168.0.1",
+            "169.254.169.254",
+            "100.64.1.1",
+            "fd00::1",
+            "fe80::1",
+            "::1",
+            "::ffff:10.0.0.5",
+            "64:ff9b::a9fe:a9fe",
+            "2002:c0a8:0001::1",
+        ] {
+            let e = resolved(&["idp.test"], "idp.test", &[internal])
+                .await
+                .unwrap_err();
+            assert!(e.contains("no public address"), "{internal}: {e}");
+        }
+        // Mixed: the public and the listed are kept, the rest dropped.
+        let kept = resolved(
+            &["idp.test", "10.1.0.0/16"],
+            "idp.test",
+            &["10.2.0.1", "8.8.4.4", "169.254.169.254", "10.1.0.7"],
+        )
+        .await
+        .unwrap();
+        let want: Vec<IpAddr> = ["8.8.4.4", "10.1.0.7"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(kept, want);
+        // A listed range still admits a private address.
+        assert_eq!(
+            resolved(&["idp.test", "10.0.0.0/8"], "idp.test", &["10.0.0.5"])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // `localhost` needs a range even though it is a name.
+        assert!(resolved(&["localhost"], "localhost", &["8.8.8.8"])
+            .await
+            .is_err());
+        assert!(resolved(&["127.0.0.0/8"], "localhost", &["127.0.0.1"])
+            .await
+            .is_ok());
+        // A literal public address in a URL still needs a range.
+        let (e, _) = egress(&["idp.test"], &[]);
+        assert!(e
+            .check_target(&reqwest::Url::parse("http://8.8.8.8/").unwrap())
+            .is_err());
     }
 
     /// A literal address never reaches a resolver, so `check_target` refuses it before the
