@@ -231,6 +231,7 @@ Deferred:
 - Rotation to a file per period (option (b) of the ADR).
 - The admin console showing the anchor and the first retained seq.
 - SDK support: the Python and TypeScript verifiers learning the anchor, the header member and the multi-file link.
+- Prunes and anchors of a tenant's chain (schema 14, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 6). The tables exist (`tenant_audit_anchors`), but no anchor is written there and every delete is refused, so a tenant's chain is never pruned; a call to prune one is refused with `ChainNotServed`. `attenuo audit compact` keeps the tenant rows but verifies only the default chain. Owed by part 5c of PR 5 of the [multi-tenancy plan](multi-tenancy-plan.md#pr-5-one-audit-chain-per-tenant-security-review).
 
 Open questions for the owner:
 
