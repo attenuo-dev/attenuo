@@ -985,6 +985,8 @@ impl Harness {
         let root = mint_root(&self.client, &self.server).await;
         let chain = self
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(&root, time::OffsetDateTime::now_utc())

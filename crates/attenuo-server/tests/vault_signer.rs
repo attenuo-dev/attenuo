@@ -867,6 +867,8 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
     }
     let lease_of = |token: &str| {
         h.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, time::OffsetDateTime::now_utc())
@@ -933,6 +935,8 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
 /// The lease id of a token the harness minted.
 fn lease_of(h: &Harness, token: &str) -> String {
     h.state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(token, time::OffsetDateTime::now_utc())
@@ -1430,12 +1434,29 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
     let (status, v) = h.post("/admin/operators/reload", json!({})).await;
     assert_not_audited(status, &v);
     assert_eq!(authenticates(&t[4]), None);
-    let agents_before = h.state.clients.snapshot().sha256().0.to_string();
+    let agents_before = h
+        .state
+        .tenants()
+        .default_tenant()
+        .clients
+        .snapshot()
+        .sha256()
+        .0
+        .to_string();
     // A new agent in place of a removed one is not a removal.
     rewrite(&file(&[("alice", 0, "viewer")], &[("a3", 5)]));
     let (status, v) = h.post("/admin/agents/reload", json!({})).await;
     assert_not_audited(status, &v);
-    assert_eq!(h.state.clients.snapshot().sha256().0, agents_before);
+    assert_eq!(
+        h.state
+            .tenants()
+            .default_tenant()
+            .clients
+            .snapshot()
+            .sha256()
+            .0,
+        agents_before
+    );
     // Nothing changed is no narrowing either: refused, not recorded in the slack.
     rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2)]));
     let (status, v) = h.post("/admin/operators/reload", json!({})).await;
@@ -1530,7 +1551,15 @@ async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
     ] {
         to_the_bound(&h);
         let head = h.state.audit.len().unwrap();
-        let agents_before = h.state.clients.snapshot().sha256().0.to_string();
+        let agents_before = h
+            .state
+            .tenants()
+            .default_tenant()
+            .clients
+            .snapshot()
+            .sha256()
+            .0
+            .to_string();
         rewrite(&end);
         let sent = impatient
             .post(h.url(route))
@@ -1561,7 +1590,16 @@ async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
                 .authenticate(&t[2], time::OffsetDateTime::now_utc())
                 .is_ok());
         } else {
-            assert_ne!(h.state.clients.snapshot().sha256().0, agents_before);
+            assert_ne!(
+                h.state
+                    .tenants()
+                    .default_tenant()
+                    .clients
+                    .snapshot()
+                    .sha256()
+                    .0,
+                agents_before
+            );
         }
     }
 }
@@ -1582,7 +1620,14 @@ async fn an_approval_token_is_signed_by_vault() {
     let h = Harness::start().await;
     let token = h.token().await;
     let now = time::OffsetDateTime::now_utc();
-    let verified = h.state.keys().verifier.verify(&token, now).unwrap();
+    let verified = h
+        .state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .verifier
+        .verify(&token, now)
+        .unwrap();
     let lease = verified.chain.hops[0].lease.clone();
     let a = Approval {
         id: uuid::Uuid::new_v4().to_string(),

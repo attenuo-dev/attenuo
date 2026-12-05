@@ -264,7 +264,9 @@ impl Harness {
     async fn quiesce(&self) {
         let s = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            s.lease_notifier
+            s.tenants()
+                .default_tenant()
+                .lease_notifier
                 .as_ref()
                 .unwrap()
                 .shutdown(Duration::from_secs(10))
@@ -286,10 +288,10 @@ impl Harness {
         drop(client);
         let s = state.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(n) = &s.lease_notifier {
+            if let Some(n) = &s.tenants().default_tenant().lease_notifier {
                 n.shutdown(Duration::ZERO);
             }
-            if let Some(n) = &s.approval_notifier {
+            if let Some(n) = &s.tenants().default_tenant().approval_notifier {
                 n.shutdown(Duration::ZERO);
             }
         })
@@ -692,7 +694,7 @@ async fn a_restart_delivers_an_undelivered_notice_once_and_not_a_delivered_one()
 #[tokio::test]
 async fn nothing_is_stored_or_sent_when_the_section_is_unset() {
     let h = Harness::start(None, "ATTENUO_TEST_LEASE_NOTIFY_SECRET_5", |_| {}).await;
-    assert!(h.state.lease_notifier.is_none());
+    assert!(h.state.tenants().default_tenant().lease_notifier.is_none());
     let root = h.mint_root("erin").await;
     let child = h.exchange(&root, "coder").await;
     let (status, resp) = h.revoke(&root.lease, "unset").await;
@@ -989,7 +991,14 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
         approvals_to(approval_dead),
     )
     .await;
-    assert!(h.state.approval_notifier.is_some() && h.state.lease_notifier.is_some());
+    assert!(
+        h.state
+            .tenants()
+            .default_tenant()
+            .approval_notifier
+            .is_some()
+            && h.state.tenants().default_tenant().lease_notifier.is_some()
+    );
     let approval_row = |i: usize| {
         let event_id = format!("00000000-0000-4000-8000-{i:012}");
         let body = json!({"type": "approval.pending", "event_id": event_id, "n": i}).to_string();
@@ -1035,7 +1044,9 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
     h.quiesce().await;
     let s = h.state.clone();
     tokio::task::spawn_blocking(move || {
-        s.approval_notifier
+        s.tenants()
+            .default_tenant()
+            .approval_notifier
             .as_ref()
             .unwrap()
             .shutdown(Duration::from_secs(10))
@@ -1089,7 +1100,14 @@ async fn one_secret_for_both_notifiers_starts_with_a_warning() {
         },
     )
     .await;
-    assert!(h.state.approval_notifier.is_some() && h.state.lease_notifier.is_some());
+    assert!(
+        h.state
+            .tenants()
+            .default_tenant()
+            .approval_notifier
+            .is_some()
+            && h.state.tenants().default_tenant().lease_notifier.is_some()
+    );
     let text = logs();
     assert!(
         text.contains(&format!(

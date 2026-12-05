@@ -712,6 +712,8 @@ async fn revoked_lease_kills_pending_and_granted_approvals() {
     let pending = h.gated(&token, "alice/other").await;
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&token, OffsetDateTime::now_utc())
@@ -916,6 +918,8 @@ async fn operator_grant_on_the_admin_listener() {
     let g = h.gated(&token, "alice/site").await;
     let chain_id = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&token, OffsetDateTime::now_utc())
@@ -1205,6 +1209,8 @@ impl Harness {
     fn run_of(&self, token: &str) -> (String, String) {
         let chain = self
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, OffsetDateTime::now_utc())
@@ -1264,7 +1270,15 @@ async fn approval_token_is_issued_with_the_grant_and_used_once() {
     assert_eq!(header.typ.as_deref(), Some("attenuo-approval+jwt"));
     assert_eq!(
         header.kid.as_deref(),
-        Some(h.state.keys().issuer.key_id().as_str())
+        Some(
+            h.state
+                .tenants()
+                .default_tenant()
+                .keys()
+                .issuer
+                .key_id()
+                .as_str()
+        )
     );
     let jwks: Value = h
         .client
@@ -1277,10 +1291,18 @@ async fn approval_token_is_issued_with_the_grant_and_used_once() {
         .unwrap();
     assert_eq!(
         jwks["keys"][0]["kid"],
-        h.state.keys().issuer.key_id().as_str()
+        h.state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .issuer
+            .key_id()
+            .as_str()
     );
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_approval(approval_token, OffsetDateTime::now_utc())
@@ -1291,8 +1313,26 @@ async fn approval_token_is_issued_with_the_grant_and_used_once() {
     assert_eq!(claims.lease, lease);
     assert_eq!(claims.sub, "alice");
     assert_eq!(claims.by, "user");
-    assert_eq!(claims.iss, h.state.keys().issuer.config().issuer);
-    assert_eq!(claims.aud, h.state.keys().issuer.config().audience);
+    assert_eq!(
+        claims.iss,
+        h.state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .issuer
+            .config()
+            .issuer
+    );
+    assert_eq!(
+        claims.aud,
+        h.state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .issuer
+            .config()
+            .audience
+    );
     assert!(claims.cnf.is_none());
     let expires = OffsetDateTime::parse(
         &g.expires_at,
@@ -1414,6 +1454,8 @@ async fn approval_token_for_a_declined_approval_is_refused() {
     let now = OffsetDateTime::now_utc();
     let forged = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .issuer
         .issue_approval(&attenuo_token::ApprovalGrant {
@@ -1451,6 +1493,8 @@ async fn approval_token_of_a_sibling_hop_is_refused() {
     let (_, coder_lease) = h.run_of(&coder);
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_approval(approval_token, OffsetDateTime::now_utc())
@@ -1488,6 +1532,8 @@ async fn approval_token_of_a_dpop_bound_hop_is_bound_to_its_key() {
     let approval_token = granted["approval_token"].as_str().unwrap();
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_approval(approval_token, OffsetDateTime::now_utc())
@@ -1500,6 +1546,8 @@ async fn approval_token_of_a_dpop_bound_hop_is_bound_to_its_key() {
     let now = OffsetDateTime::now_utc();
     let mint = |jkt: Option<&str>| {
         h.state
+            .tenants()
+            .default_tenant()
             .keys()
             .issuer
             .issue_approval(&attenuo_token::ApprovalGrant {

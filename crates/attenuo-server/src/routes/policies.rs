@@ -27,6 +27,7 @@ use super::parse_json;
 use crate::authz::{CounterSource, StatedBudget, StatedLimit, MAX_STATED_LIMITS};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// `lease_check` of every dry run: the lease stage is never run.
 pub const LEASE_CHECK_SKIPPED: &str = "skipped";
@@ -49,12 +50,12 @@ fn lock_poisoned() -> ApiError {
 /// # Errors
 ///
 /// 500 `server_error` when the loaded-policy info lock is poisoned (a reload panicked).
-pub async fn get_policies(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
     // The snapshot is taken while the loaded-policy info is held for reading, and a reload
     // swaps the engine while holding it for writing, so the pair describes one policy set.
-    let (engine, loaded) = state
+    let (engine, loaded) = tenant
         .loaded_policies
-        .read(|loaded| (state.pipeline.policy_snapshot(), loaded.clone()))
+        .read(|loaded| (tenant.pipeline.policy_snapshot(), loaded.clone()))
         .map_err(|_| lock_poisoned())?;
     let policies: Vec<Value> = engine
         .policy_texts()
@@ -62,7 +63,7 @@ pub async fn get_policies(State(state): State<Arc<AppState>>) -> Result<Json<Val
         .map(|(id, text)| json!({ "id": id, "text": text }))
         .collect();
     Ok(Json(json!({
-        "path": state.policies_path,
+        "path": tenant.policies_path,
         "sha256": loaded.sha256,
         "loaded_at": loaded.loaded_at.format(&Rfc3339).map_err(ApiError::internal)?,
         "policy_ids": engine.policy_ids(),
@@ -86,8 +87,8 @@ pub async fn get_policies(State(state): State<Arc<AppState>>) -> Result<Json<Val
 /// 409 when no `policy.policies_path` is configured, and 500 `server_error` when the file cannot be
 /// read or the loaded policy info lock is poisoned. A file that does not lint is not an error
 /// but `ok: false`.
-pub async fn check_policies(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let path = state.policies_path.as_ref().ok_or_else(|| {
+pub async fn check_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
+    let path = tenant.policies_path.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "check_unavailable",
@@ -99,7 +100,7 @@ pub async fn check_policies(State(state): State<Arc<AppState>>) -> Result<Json<V
         .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
     let report = {
-        let engine = state.pipeline.policy_snapshot();
+        let engine = tenant.pipeline.policy_snapshot();
         attenuo_policy::lint_with_options(
             &text,
             engine.schema_text(),
@@ -110,7 +111,7 @@ pub async fn check_policies(State(state): State<Arc<AppState>>) -> Result<Json<V
             },
         )
     };
-    let loaded = state
+    let loaded = tenant
         .loaded_policies
         .read(|loaded| loaded.sha256.clone())
         .map_err(|_| lock_poisoned())?;
@@ -171,6 +172,7 @@ pub async fn check_policies(State(state): State<Arc<AppState>>) -> Result<Json<V
 /// expiring); 400 `invalid_chain` for a body chain that fails `validate_at`.
 pub async fn evaluate_policies(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
     let now = state.now();
@@ -221,7 +223,7 @@ pub async fn evaluate_policies(
     let mut resources: Option<Vec<String>> = None;
     let (chain, call, source, token_expired) = match token {
         Some(token) => {
-            let (v, expired) = verify_allowing_expiry(&state.keys().verifier, &token, now)
+            let (v, expired) = verify_allowing_expiry(&tenant.keys().verifier, &token, now)
                 .map_err(|e| ApiError::bad_request("invalid_token", e.to_string()))?;
             super::authzen::attach_chain(&mut req, &v.chain)?;
             let (chain, call) = chain_and_call(&req)?;
@@ -235,14 +237,14 @@ pub async fn evaluate_policies(
         None => {
             let (chain, call) = chain_and_call(&req)?;
             chain
-                .validate_at(now, state.keys().verifier.max_depth())
+                .validate_at(now, tenant.keys().verifier.max_depth())
                 .map_err(|e| ApiError::bad_request("invalid_chain", e.to_string()))?;
             (chain, call, CHAIN_SOURCE_ADMIN, false)
         }
     };
 
     // One policy set for every stage of the dry run, as for a decision.
-    let engine = state.pipeline.policy_snapshot();
+    let engine = tenant.pipeline.policy_snapshot();
     let engine = engine.as_ref();
     // Output labels (ADR-0009): as given, or else the run's current taint state and, on a
     // tainted run, the arguments that match its span index now (for every call when a policy
@@ -250,8 +252,8 @@ pub async fn evaluate_policies(
     let (session, args, session_source) = match session {
         Some((s, args)) => (s, args, "request"),
         None => {
-            let s = state.pipeline.run_labels(&chain).session;
-            let args = state.pipeline.arg_taint(engine, &chain, &call, &s).context;
+            let s = tenant.pipeline.run_labels(&chain).session;
+            let args = tenant.pipeline.arg_taint(engine, &chain, &call, &s).context;
             (s, args, "store")
         }
     };
@@ -259,16 +261,16 @@ pub async fn evaluate_policies(
     // Read, never charged.
     let (budget, budget_source) = match &stated {
         None => {
-            let mut view = state.pipeline.budget_view(engine, &chain, &call);
+            let mut view = tenant.pipeline.budget_view(engine, &chain, &call);
             // Per-user windows (run limits phase 3) are read with the run's usage.
-            state
+            tenant
                 .pipeline
                 .add_user_windows(engine, &mut view, &chain, &call, now);
             (view, "store")
         }
         Some(s) => {
             let mut view =
-                state
+                tenant
                     .pipeline
                     .budget_view_from(engine, &chain, &call, CounterSource::Stated(s));
             let arg_invalid = view
@@ -307,12 +309,12 @@ pub async fn evaluate_policies(
         budget: budget.context.clone(),
         usage,
     };
-    let mut o = state
+    let mut o = tenant
         .pipeline
         .evaluate_policy(engine, &chain, &call, &labels, now);
     if let Some(Err(reason)) = resources
         .as_ref()
-        .map(|r| state.resource_indicators.binding().check(&call.server, r))
+        .map(|r| tenant.resource_indicators.binding().check(&call.server, r))
     {
         // What the real request would answer: refused before any policy runs.
         o.decision = attenuo_core::Decision::Deny;

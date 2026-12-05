@@ -46,7 +46,10 @@ async fn an_env_key_path_wins_and_is_named() {
     cfg.apply_env();
     assert_eq!(overridden.len(), 1, "{overridden:?}");
     let (router, state) = attenuo_server::build(&cfg).unwrap();
-    assert_eq!(state.keys().issuer.key_id(), from_env.key_id());
+    assert_eq!(
+        state.tenants().default_tenant().keys().issuer.key_id(),
+        from_env.key_id()
+    );
     let server = spawn_router(router).await.unwrap();
     let reload = || async {
         let resp = reqwest::Client::new()

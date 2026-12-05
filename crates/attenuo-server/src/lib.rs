@@ -136,8 +136,10 @@ pub mod routes;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
+// The tenant state and the `TenantCtx` extractor (ADR-0039, PR 1 of the multi-tenancy plan).
 pub mod takeover;
 pub mod telemetry;
+pub mod tenant;
 pub(crate) mod tls;
 // Used by the integration tests.
 pub mod upstream_credentials;
@@ -503,6 +505,7 @@ pub use authz::{Pipeline, PipelineDecision, ServerAuthorizer, SharedPolicy};
 pub use auto_prune::auto_prune_once;
 pub use config::Config;
 pub use state::AppState;
+pub use tenant::{TenantCtx, TenantRegistry, TenantState};
 
 /// Build the state and the full router from a config.
 ///
@@ -574,7 +577,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             get(approvals::user_get).post(approvals::user_decide),
         )
         .merge(authzen_routes);
-    if state.oauth_discovery.is_some() {
+    // The default tenant, the only one: its routes have no prefix (ADR-0039 section 3). The
+    // handlers reach it through `TenantCtx`; the router is built from it once.
+    let tenant = state.tenants().default_tenant();
+    if tenant.oauth_discovery.is_some() {
         // `[oauth_discovery]`: only when on; otherwise the paths are unknown.
         api = api
             .route(
@@ -600,11 +606,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
 
     let authorizer = Arc::new(
-        ServerAuthorizer::new(state.keys.clone(), state.pipeline.clone())
+        ServerAuthorizer::new(tenant.keys.clone(), tenant.pipeline.clone())
             .with_dpop(state.dpop.clone())
             .with_trace(state.trace.clone())
             .with_limits(state.limits.clone())
-            .with_clients(state.clone())
+            .with_clients(tenant.clone())
             .with_leadership(state.leadership.clone()),
     );
     let proxy = attenuo_proxy::router_with_clock(
@@ -616,7 +622,7 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             // RFC 9728 §5.1 `resource_metadata`, and RFC 9449 §7.2 `DPoP` beside `Bearer`
             // on a request with no token whenever new tokens can be bound to a DPoP key.
             .with_challenges(
-                state
+                tenant
                     .oauth_discovery
                     .as_ref()
                     .map(|d| d.metadata_urls())
@@ -625,9 +631,9 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
             )
             .expect("`Discovery::from_config` checked every metadata URL")
             // RFC 8707 (ADR-0032): a token bound to resources only at its endpoints.
-            .with_resource_binding(state.resource_indicators.binding().clone())
+            .with_resource_binding(tenant.resource_indicators.binding().clone())
             // Read at start (`AppState::from_config`); each is used only for its own URL.
-            .with_credentials(state.upstream_credentials.clone()),
+            .with_credentials(tenant.upstream_credentials.clone()),
         authorizer,
         state.clock.clone(),
     )
@@ -1348,31 +1354,34 @@ pub async fn run(
             }
         }));
     }
-    if state.approval_notifier.is_some() {
-        let s = state.clone();
-        stopping.push(tokio::task::spawn_blocking(move || {
-            if let Some(n) = &s.approval_notifier {
-                n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
-            }
-        }));
-    }
-    if state.lease_notifier.is_some() {
-        let s = state.clone();
-        stopping.push(tokio::task::spawn_blocking(move || {
-            if let Some(n) = &s.lease_notifier {
-                n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
-            }
-        }));
-    }
-    // `[[audit.export]]`: each sink delivers what was committed before the signal, by the
-    // same deadline; what it does not reach goes out from its cursor after the next start.
-    if state.audit_export.is_some() {
-        let s = state.clone();
-        stopping.push(tokio::task::spawn_blocking(move || {
-            if let Some(e) = &s.audit_export {
-                e.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
-            }
-        }));
+    // Each tenant's notifiers and export sinks, by the same deadline.
+    for tenant in state.tenants().all() {
+        if tenant.approval_notifier.is_some() {
+            let t = tenant.clone();
+            stopping.push(tokio::task::spawn_blocking(move || {
+                if let Some(n) = &t.approval_notifier {
+                    n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+                }
+            }));
+        }
+        if tenant.lease_notifier.is_some() {
+            let t = tenant.clone();
+            stopping.push(tokio::task::spawn_blocking(move || {
+                if let Some(n) = &t.lease_notifier {
+                    n.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+                }
+            }));
+        }
+        // `[[audit.export]]`: each sink delivers what was committed before the signal, by the
+        // same deadline; what it does not reach goes out from its cursor after the next start.
+        if tenant.audit_export.is_some() {
+            let t = tenant.clone();
+            stopping.push(tokio::task::spawn_blocking(move || {
+                if let Some(e) = &t.audit_export {
+                    e.shutdown(deadline.saturating_duration_since(std::time::Instant::now()));
+                }
+            }));
+        }
     }
     for task in stopping {
         let _ = task.await;

@@ -595,8 +595,8 @@ async fn other_sections_are_named_not_applied() {
     // Checked against the `[[idps]]` in force (none), so no IdP warning.
     assert_eq!(v["warnings"], json!([]), "{v}");
     // Neither the grants, the IdP nor the token were applied.
-    assert!(h.state.root_grants.is_empty());
-    assert!(h.state.idps.is_empty());
+    assert!(h.state.tenants().default_tenant().root_grants.is_empty());
+    assert!(h.state.tenants().default_tenant().idps.is_empty());
     let whoami = |t: &'static str| h.client.get(h.url("/admin/whoami")).bearer_auth(t).send();
     assert_eq!(whoami(LEGACY).await.unwrap().status(), StatusCode::OK);
     assert_eq!(
@@ -1315,6 +1315,8 @@ async fn the_unsigned_chain_path_follows_the_peps() {
     let (token, _) = h.root().await;
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&token, time::OffsetDateTime::now_utc())
@@ -1470,7 +1472,7 @@ async fn two_reloads_at_once_are_serialized() {
     let pair_b = digests(&h.reload().await);
     assert_ne!(pair_a, pair_b);
     let in_force = || {
-        let s = h.state.clients.snapshot();
+        let s = h.state.tenants().default_tenant().clients.snapshot();
         let (x, y) = s.sha256();
         (x.to_string(), y.to_string())
     };

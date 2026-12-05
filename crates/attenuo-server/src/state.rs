@@ -14,29 +14,26 @@ use time::{Duration, OffsetDateTime};
 use crate::actor::ActorTrustRegistry;
 use crate::authz::Pipeline;
 use crate::clientauth::{ClientRules, SharedClients};
-use crate::config::{ActorAuth, Config, RootGrant};
+use crate::config::{ActorAuth, Config};
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::Metrics;
+use crate::tenant::{TenantParts, TenantRegistry, TenantState, DEFAULT_TENANT};
 
-/// Everything the handlers share.
+/// What the whole server shares: the platform (listeners and TLS, the store, the leadership,
+/// metrics, the DPoP nonce key and subject digests, limits, the operators) and the tenant
+/// registry. What each tenant holds is in [`TenantState`]; a request handler reaches it
+/// through [`crate::tenant::TenantCtx`] (ADR-0039, PR 1 of the multi-tenancy plan).
 pub struct AppState {
-    /// The issuer's keys in force: the signing key, the verifier of the current and retired
-    /// keys, the JWKS and the keys audit checkpoints are checked with. `POST /admin/keys/reload`
-    /// swaps them in whole; a request takes one snapshot ([`AppState::keys`]).
-    pub keys: SharedKeys,
-    /// Held by `POST /admin/keys/reload` from reading the files to the swap and its audit
-    /// record, so two reloads cannot cross. Shared so that the reload can move its guard into
-    /// the blocking task that swaps: a dropped request does not free it before that task ends.
-    pub keys_reload: Arc<tokio::sync::Mutex<()>>,
+    /// The tenants, each with its keys, policy, clients, IdPs and the rest
+    /// ([`crate::tenant`]). Private: platform code reads it through [`AppState::tenants`].
+    tenants: TenantRegistry,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
     pub startup_kid: String,
     /// What is keyed by the startup key and does not follow a key reload: `[token]
     /// dpop_nonce` and the subject digests, each when it is on.
     pub startup_key_uses: Vec<&'static str>,
-    /// The decision pipeline the proxy and the AuthZEN endpoints share.
-    pub pipeline: Arc<Pipeline>,
     /// The hash-chained audit log.
     pub audit: Arc<dyn AuditStore>,
     /// `[audit] checkpoint_interval_seconds`; zero means no timer.
@@ -63,19 +60,6 @@ pub struct AppState {
     /// `[leases] maintenance_*`: how often the maintenance task runs, the rows of one
     /// pruning pass and the most passes of each kind per run.
     pub lease_maintenance: crate::config::LeaseMaintenance,
-    /// Policy file to re-read on reload; `None` when no policy file is configured.
-    pub policies_path: Option<PathBuf>,
-    /// Digest and load time of the policy set in force, for `GET /admin/policies`. The engine
-    /// does not keep them, so they live here: set at startup and on every successful reload
-    /// (the engine is swapped while this lock is held for writing, and `GET /admin/policies`
-    /// takes its snapshot while holding it for reading, so the two never disagree), and left
-    /// alone by a failed one.
-    pub loaded_policies: crate::in_force::InForce<LoadedPolicies>,
-    /// Held by `POST /admin/policies/reload` from reading the file to the swap, so two
-    /// reloads cannot cross (the one that read the older text swapping last). Taken owned and
-    /// handed to the blocking task that records and swaps, so a reload whose client went away
-    /// still ends before the next starts.
-    pub policy_reload: Arc<tokio::sync::Mutex<()>>,
     /// The admin credentials in force (`[admin] token` and `[[admin.operators]]`, by digest);
     /// none answers every admin call 403 `admin_disabled`. `POST /admin/operators/reload`
     /// swaps the operators in whole.
@@ -87,24 +71,9 @@ pub struct AppState {
     /// `POST /admin/operators/reload` and `POST /admin/agents/reload` re-read; `None` when the
     /// config was not read from a file.
     pub config_path: Option<PathBuf>,
-    /// Held by `POST /admin/agents/reload` from reading the file to the swap, so two reloads
-    /// cannot cross. Taken owned, as `policy_reload`.
-    pub agents_reload: Arc<tokio::sync::Mutex<()>>,
-    /// What the check of `[[agents]]` and `[[peps]]` reads from the rest of the config in
-    /// force: startup and `POST /admin/agents/reload` check the lists with it.
-    pub(crate) client_rules: ClientRules,
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
-    /// `[[root_grants]]`, the ceilings of root tokens.
-    pub root_grants: Vec<RootGrant>,
-    /// Trusted IdPs for hop-0 intake.
-    pub idps: IdpRegistry,
-    /// The agents allowed to authenticate at `POST /token` (`[[agents]]`) and the PEPs allowed
-    /// to send unsigned chains or see diagnostics at AuthZEN (`[[peps]]`), validated, with
-    /// their `private_key_jwt` keys. `POST /admin/agents/reload` swaps both at once; a request
-    /// takes one snapshot.
-    pub clients: SharedClients,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
@@ -114,8 +83,6 @@ pub struct AppState {
     /// `[token] tls_client_certificate_bound_access_tokens`: bind tokens issued to agents that
     /// authenticated with a TLS client certificate to it (`crate::cert_binding`).
     pub cert_bound_tokens: bool,
-    /// Issuers of actor tokens (`[[actor_trust]]`).
-    pub actor_trust: ActorTrustRegistry,
     /// `[authzen] allow_unsigned_chain`.
     pub authzen_allow_unsigned_chain: bool,
     /// `[authzen] max_batch`.
@@ -124,14 +91,6 @@ pub struct AppState {
     pub authzen_diagnostics: crate::config::AuthzenDiagnostics,
     /// `[server] public_url`.
     pub public_url: Option<String>,
-    /// `[oauth_discovery]`: the RFC 9728 and RFC 8414 documents, built at startup; `None`
-    /// when off ([`crate::discovery`]).
-    pub(crate) oauth_discovery: Option<Arc<crate::discovery::Discovery>>,
-    /// `[token] resource_indicators` and each MCP endpoint's canonical URL (ADR-0032,
-    /// [`crate::resources`]).
-    pub(crate) resource_indicators: crate::resources::ResourceIndicators,
-    /// `[issuer] lease_interval_seconds`: lifetime of a lease after issuance or renewal.
-    pub lease_interval: Duration,
     /// The server's metrics, served on the `[metrics]` listener.
     pub metrics: Arc<Metrics>,
     /// One-time use of IdP credentials and of (parent token, actor) exchanges.
@@ -142,21 +101,12 @@ pub struct AppState {
     pub checkpoint_sink: Option<crate::sink::CheckpointSink>,
     /// `[audit.sink] fail_readiness`.
     pub sink_fails_readiness: bool,
-    /// `[[audit.export]]`: the sinks that stream records to a SIEM (ADR-0036); `None` when
-    /// none is configured.
-    pub audit_export: Option<crate::audit_export::AuditExport>,
     /// `[audit.retention]`: whether the admin may prune the log, the age floor and the rows
     /// of one delete batch (ADR-0015).
     pub retention: crate::config::RetentionSection,
     /// The last run of the automatic prune (`[audit.retention] prune = "auto"`), for
     /// `GET /admin/audit/prune/plan`.
     pub auto_prune: crate::auto_prune::AutoPruneStatus,
-    /// `[approvals] client_id`: the `aud` of approval ID tokens, when set.
-    pub approvals_client_id: Option<String>,
-    /// `[approvals.notify]`: the approval notifier; `None` when unset.
-    pub approval_notifier: Option<crate::notify::ApprovalNotifier>,
-    /// `[leases.notify]`: the revocation notifier; `None` when unset.
-    pub lease_notifier: Option<crate::notify::LeaseNotifier>,
     /// The time of every request check (token, lease and approval expiry, the embedded
     /// proxy's session TTL and record windows): the system clock, except in tests that step
     /// past a TTL with a [`attenuo_core::ManualClock`] ([`crate::build_with_clock`]).
@@ -174,11 +124,6 @@ pub struct AppState {
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
     pub(crate) forwarded: Option<crate::forwarded::Settings>,
-    /// `[upstreams.credential]`: the secret of each upstream that has one, read once at
-    /// start ([`crate::upstream_credentials::resolve`], ADR-0030). The proxy adds it to the
-    /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
-    /// value. A new secret takes a restart.
-    pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
     /// Whether this node leads ([`crate::cluster`]): the only node, for good, on SQLite; the
     /// holder of the leader lease, or a standby, on Postgres. Every router's self-fence, the
     /// background jobs, the stream re-check and the probes read it.
@@ -634,12 +579,33 @@ impl AppState {
         }
         metrics.watch_cluster(leadership.counters());
 
+        let default_tenant = TenantState::new(
+            DEFAULT_TENANT,
+            TenantParts {
+                keys,
+                pipeline,
+                policies_path: config.policy.policies_path.clone(),
+                loaded_policies,
+                client_rules,
+                root_grants: config.root_grants.clone(),
+                idps,
+                clients: SharedClients::new(clients),
+                actor_trust,
+                oauth_discovery,
+                resource_indicators,
+                lease_interval: lease_interval(config)?,
+                audit_export,
+                approvals_client_id: config.approvals.client_id.clone(),
+                approval_notifier,
+                lease_notifier,
+                upstream_credentials,
+            },
+        );
+
         Ok(Self {
-            keys,
-            keys_reload: Arc::new(tokio::sync::Mutex::new(())),
+            tenants: TenantRegistry::with_default(default_tenant),
             startup_kid,
             startup_key_uses,
-            pipeline,
             audit,
             checkpoint_interval: std::time::Duration::from_secs(
                 config.audit.checkpoint_interval_seconds,
@@ -652,18 +618,10 @@ impl AppState {
             run_state_retention: config.leases.run_state_retention(),
             user_window_retention,
             lease_maintenance,
-            policies_path: config.policy.policies_path.clone(),
-            loaded_policies,
-            policy_reload: Arc::new(tokio::sync::Mutex::new(())),
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
             operators_reload: Arc::new(tokio::sync::Mutex::new(())),
             config_path: config.source_path.clone(),
-            agents_reload: Arc::new(tokio::sync::Mutex::new(())),
-            client_rules,
             config_sections,
-            root_grants: config.root_grants.clone(),
-            idps,
-            clients: SharedClients::new(clients),
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
@@ -671,22 +629,14 @@ impl AppState {
             require_actor_auth: config.token.require_actor_auth,
             actor_auth,
             cert_bound_tokens: config.token.tls_client_certificate_bound_access_tokens,
-            actor_trust,
             public_url: config.server.public_url.clone(),
-            oauth_discovery,
-            resource_indicators,
-            lease_interval: lease_interval(config)?,
             metrics,
             replay,
             dpop,
             checkpoint_sink,
             sink_fails_readiness: config.audit.sink.as_ref().is_some_and(|s| s.fail_readiness),
-            audit_export,
             retention: config.audit.retention.clone(),
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
-            approvals_client_id: config.approvals.client_id.clone(),
-            approval_notifier,
-            lease_notifier,
             clock,
             trace,
             limits: Arc::new(crate::limits::Limits::new(
@@ -695,7 +645,6 @@ impl AppState {
             )),
             main_tls,
             forwarded,
-            upstream_credentials,
             leadership,
             dpop_heartbeat,
             store_fence,
@@ -750,10 +699,11 @@ impl AppState {
         }
     }
 
-    /// The issuer's keys in force now. A request takes them once and uses them throughout, so
-    /// a key reload meanwhile does not split it between two sets.
-    pub fn keys(&self) -> Arc<IssuerKeys> {
-        self.keys.snapshot()
+    /// The tenants ([`crate::tenant`]). For platform jobs (the takeover, the cluster digests,
+    /// start-up and shutdown) and tests: a request handler takes a
+    /// [`crate::tenant::TenantCtx`] instead, and a test checks that none reaches this.
+    pub fn tenants(&self) -> &TenantRegistry {
+        &self.tenants
     }
 
     /// Whether the store refuses a record that holds the character U+0000: Postgres (whose
@@ -788,15 +738,6 @@ impl AppState {
             Ok(r) => r,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         }
-    }
-
-    /// Expiry to register for a freshly issued lease: `min(now + lease_interval, token_exp)`.
-    pub fn initial_lease_expiry(
-        &self,
-        now: OffsetDateTime,
-        token_exp: OffsetDateTime,
-    ) -> OffsetDateTime {
-        (now + self.lease_interval).min(token_exp)
     }
 }
 
@@ -2041,7 +1982,13 @@ mod tests {
         cfg.issuer.private_key_pem_path = None;
         cfg.audit.sqlite_path = ":memory:".into();
         let state = AppState::from_config(&cfg).unwrap();
-        let ids = state.pipeline.policy().snapshot().policy_ids();
+        let ids = state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot()
+            .policy_ids();
         assert!(ids.contains(&"permit_readonly_tools".to_string()));
         assert!(state.admin_credentials.snapshot().is_empty());
     }
@@ -2075,7 +2022,13 @@ mod tests {
             cfg
         };
         let state = AppState::from_config(&config("127.0.0.1:8080", &asks, None, false)).unwrap();
-        assert!(state.pipeline.policy().snapshot().asks_for_approval());
+        assert!(state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot()
+            .asks_for_approval());
         // Loopback: starts, and the check says to warn.
         let cfg = config("127.0.0.1:8080", &asks, None, false);
         assert!(cfg
@@ -2106,7 +2059,13 @@ mod tests {
             .unwrap());
         let cfg = config("0.0.0.0:8080", &plain, None, false);
         let state = AppState::from_config(&cfg).unwrap();
-        assert!(!state.pipeline.policy().snapshot().asks_for_approval());
+        assert!(!state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot()
+            .asks_for_approval());
         assert!(!cfg
             .approvals
             .audience_check(false, cfg.server.listen)
@@ -2186,14 +2145,26 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(cfg.issuer.lease_interval_seconds, 300);
         let state = AppState::from_config(&cfg).unwrap();
-        assert_eq!(state.lease_interval, Duration::seconds(300));
+        assert_eq!(
+            state.tenants().default_tenant().lease_interval,
+            Duration::seconds(300)
+        );
         let now = OffsetDateTime::now_utc();
         // The token's expiry wins when it is sooner than one interval.
         let soon = now + Duration::seconds(10);
-        assert_eq!(state.initial_lease_expiry(now, soon), soon);
+        assert_eq!(
+            state
+                .tenants()
+                .default_tenant()
+                .initial_lease_expiry(now, soon),
+            soon
+        );
         let late = now + Duration::hours(1);
         assert_eq!(
-            state.initial_lease_expiry(now, late),
+            state
+                .tenants()
+                .default_tenant()
+                .initial_lease_expiry(now, late),
             now + Duration::seconds(300)
         );
         cfg.issuer.lease_interval_seconds = 0;
@@ -2245,7 +2216,12 @@ mod tests {
 
         let warnings = |cfg: &Config| {
             let state = AppState::from_config(cfg).unwrap();
-            let engine = state.pipeline.policy().snapshot();
+            let engine = state
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .policy()
+                .snapshot();
             engine.validation_warnings().to_vec()
         };
         assert!(!warnings(&cfg).is_empty(), "undeclared attributes warn");
@@ -2257,7 +2233,14 @@ mod tests {
         .into();
         assert!(warnings(&cfg).is_empty());
         let state = AppState::from_config(&cfg).unwrap();
-        let schema = state.pipeline.policy().snapshot().schema_text().to_string();
+        let schema = state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot()
+            .schema_text()
+            .to_string();
         assert!(schema.contains("\"groups\"?: Set<String>"), "{schema}");
         assert!(schema.contains("\"department\"?: String"), "{schema}");
 
@@ -2288,6 +2271,8 @@ mod tests {
         // Against the default base the policy reads an undeclared attribute: impossible.
         let state = AppState::from_config(&cfg).unwrap();
         let warned = !state
+            .tenants()
+            .default_tenant()
             .pipeline
             .policy()
             .snapshot()
@@ -2297,7 +2282,12 @@ mod tests {
 
         cfg.policy.schema_path = Some(schema.clone());
         let state = AppState::from_config(&cfg).unwrap();
-        let engine = state.pipeline.policy().snapshot();
+        let engine = state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot();
         assert!(engine.validation_warnings().is_empty());
         assert!(engine.schema_text().contains("owner?: String"));
         drop(engine);
@@ -2485,8 +2475,8 @@ mod tests {
         let a = AppState::from_config(&cfg).unwrap();
         let b = AppState::from_config(&cfg).unwrap();
         assert_eq!(
-            a.keys().issuer.public_key_pem(),
-            b.keys().issuer.public_key_pem()
+            a.tenants().default_tenant().keys().issuer.public_key_pem(),
+            b.tenants().default_tenant().keys().issuer.public_key_pem()
         );
         #[cfg(unix)]
         {

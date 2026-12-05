@@ -80,6 +80,7 @@ use crate::error::{
 use crate::routes::token::take_actor_token;
 use crate::routes::{issuance_record, no_store, register_issued, IssueError};
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// Does this `/token` request carry an IdP credential (rather than an attenuo token)?
 pub(crate) fn is_intake(body: &Value) -> bool {
@@ -131,6 +132,7 @@ fn invalid_scope(description: &'static str, detail: impl Into<String>) -> ApiErr
 /// Handle an intake request whose body has already been parsed to JSON.
 pub(crate) async fn handle(
     state: &Arc<AppState>,
+    tenant: &TenantCtx,
     headers: &HeaderMap,
     body: Value,
     cert: Option<&ClientCertificate>,
@@ -151,18 +153,18 @@ pub(crate) async fn handle(
     let (kind, credential) = credential_of(&req)?;
     // RFC 8707 `resource` (ADR-0032): before anything is verified or used up, as a malformed
     // request is refused.
-    state.resource_indicators.check_request(&req.resource)?;
+    tenant.resource_indicators.check_request(&req.resource)?;
 
     // The actor token is verified before anything else touches the request: it may need a
     // JWKS fetch, and it decides which agent this is.
     let actor = match actor_token {
-        Some(token) => Some((state.actor_trust.verify(&token, now).await?, token)),
+        Some(token) => Some((tenant.actor_trust.verify(&token, now).await?, token)),
         None => None,
     };
     // A client assertion's key, for an agent with `jwks_url`, is fetched before the check,
     // which uses the same snapshot of the lists. Not when client credentials are refused
     // anyway.
-    let clients = state.clients.snapshot();
+    let clients = tenant.clients.snapshot();
     let fetched = match state.actor_auth {
         ActorAuth::ActorToken => FetchedKey::none(),
         _ => {
@@ -309,7 +311,7 @@ pub(crate) async fn handle(
         ));
     }
 
-    let verified = state.idps.verify(credential, kind, &agent, now).await?;
+    let verified = tenant.idps.verify(credential, kind, &agent, now).await?;
     // An ID-JAG bound to the certificate the root token is bound to: the record's `id_jag_cnf`.
     let mut id_jag_cert_bound = false;
     if kind == CredentialKind::IdJag {
@@ -345,7 +347,7 @@ pub(crate) async fn handle(
     }
 
     let grant = RootGrant::find(
-        &state.root_grants,
+        &tenant.root_grants,
         &verified.issuer,
         &agent,
         &verified.subject,
@@ -365,9 +367,10 @@ pub(crate) async fn handle(
     // blocking pool, as the exchange runs its own. The credential goes there and comes back.
     let (verified, narrowed) = {
         let agent = agent.clone();
+        let tenant = Arc::clone(tenant.state());
         state
-            .blocking(move |s| {
-                let narrowed = narrow(s, kind, &agent, &verified, &granted, &requested);
+            .blocking(move |_| {
+                let narrowed = narrow(&tenant, kind, &agent, &verified, &granted, &requested);
                 (verified, narrowed)
             })
             .await
@@ -382,7 +385,7 @@ pub(crate) async fn handle(
         .may_act_for(req.may_act.clone())
         .map_err(|e| invalid_request("may_act_exceeds_grant", e))?;
     // Each resource's server is one the root token holds a capability for.
-    state
+    tenant
         .resource_indicators
         .check_capabilities(&req.resource, &capabilities)?;
     let resources = req.resource.clone();
@@ -391,7 +394,7 @@ pub(crate) async fn handle(
     let requested_ttl = req
         .requested_ttl_seconds
         .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
-        .unwrap_or(state.keys().issuer.config().default_ttl);
+        .unwrap_or(tenant.keys().issuer.config().default_ttl);
     let remaining = Duration::seconds(verified.expires_at - now.unix_timestamp());
     if remaining < Duration::seconds(1) {
         return Err(ApiError::bad_request(
@@ -426,10 +429,12 @@ pub(crate) async fn handle(
         .map(|(v, _)| (v.subject.clone(), v.trust.clone()));
     let (agent_id, idp, kind_str) = (agent.clone(), verified.issuer.clone(), kind.as_str());
     // Everything from here on touches SQLite; run it on the blocking pool.
+    let in_tenant = Arc::clone(tenant.state());
     let issued = state
         .blocking(move |state| {
+            let tenant = &*in_tenant;
             // One snapshot of the issuer's keys to sign and register the token with.
-            let issuer_keys = state.keys();
+            let issuer_keys = tenant.keys();
             let issued = issuer_keys
                 .issuer
                 .issue_root_with(
@@ -458,7 +463,7 @@ pub(crate) async fn handle(
             // The lease and its record commit together (one transaction on Postgres).
             let unit = state.recorded.begin_change();
             register_issued(
-                state,
+                tenant,
                 &*unit,
                 &issuer_keys.verifier,
                 &issued.token,
@@ -513,6 +518,7 @@ pub(crate) async fn handle(
             );
             crate::routes::commit_issuance(
                 state,
+                tenant,
                 unit,
                 vec![record],
                 &issued.lease,
@@ -524,7 +530,7 @@ pub(crate) async fn handle(
         .await?;
     tracing::info!(
         // Caller-controlled strings are Debug-formatted (SR-18).
-        subject = ?state.pipeline.subject_log().show(&verified.subject),
+        subject = ?tenant.pipeline.subject_log().show(&verified.subject),
         idp = ?verified.issuer,
         credential = kind.as_str(),
         agent = ?agent,
@@ -572,7 +578,7 @@ pub(crate) struct Narrowed {
 /// (`limit_conflict_at_root` when one capability cannot carry them all, SR-128). CPU work on the
 /// request: run it on the blocking pool ([`AppState::blocking`]).
 fn narrow(
-    state: &AppState,
+    tenant: &TenantState,
     kind: CredentialKind,
     agent: &str,
     verified: &super::VerifiedAssertion,
@@ -580,7 +586,7 @@ fn narrow(
     requested: &CapabilitySet,
 ) -> Result<Narrowed, ApiError> {
     let ceiling = match kind {
-        CredentialKind::IdJag => state.idps.id_jag_ceiling(&verified.issuer),
+        CredentialKind::IdJag => tenant.idps.id_jag_ceiling(&verified.issuer),
         _ => None,
     };
     narrow_with(

@@ -1038,7 +1038,7 @@ async fn tokens_during_reloads_never_fail() {
         };
         assert_eq!(h.jwks_kids().await, json_strings(&later["verifying_kids"]));
         assert_eq!(
-            h.state.keys().issuer.key_id(),
+            h.state.tenants().default_tenant().keys().issuer.key_id(),
             later["signing_kid"].as_str().unwrap()
         );
     }

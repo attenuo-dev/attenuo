@@ -263,6 +263,7 @@ pub fn read_routes() -> Router<Arc<AppState>> {
 /// would change. A revocation is answered 404, as the write routes are when not mounted.
 async fn selector_preview_only(
     state: State<Arc<AppState>>,
+    tenant: crate::tenant::TenantCtx,
     who: axum::Extension<crate::operators::AdminIdentity>,
     q: Query<admin::SelectorRevokeQuery>,
     Body(body): Body,
@@ -272,7 +273,7 @@ async fn selector_preview_only(
             "writes are disabled on the console listener; only `?preview=true` is served",
         ));
     }
-    admin::revoke_by_selector(state, who, q, Body(body)).await
+    admin::revoke_by_selector(state, tenant, who, q, Body(body)).await
 }
 
 /// `POST /admin/approvals/{id}` on a console listener without `allow_write`: answered 404, as

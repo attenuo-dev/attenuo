@@ -28,6 +28,7 @@ use crate::error::{ApiError, REASON_INVALID_TOKEN};
 use crate::metrics::TokenKind;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenant::TenantState;
 
 /// Logical server name used in audit records for events the server itself performs.
 pub const AUDIT_SERVER: &str = "attenuo";
@@ -120,7 +121,7 @@ impl From<attenuo_audit::AuditError> for IssueError {
 
 /// Register the lease of a token this server just minted, with everything recorded with it,
 /// in one store transaction (`LeaseRegistry::register_issued`). `verifier` is that of the keys
-/// the token was signed with (the request's snapshot, [`AppState::keys`]), so a key reload
+/// the token was signed with (the request's snapshot, [`TenantState::keys`]), so a key reload
 /// meanwhile cannot make it fail. Every mint path (token exchange, dev root, IdP intake) comes
 /// through here.
 ///
@@ -128,7 +129,7 @@ impl From<attenuo_audit::AuditError> for IssueError {
 /// ([`commit_issuance`]): on Postgres the lease, everything recorded with it, its hop limits
 /// and the record commit together (plan PR 7b-2c).
 ///
-/// The lease expiry is [`AppState::initial_lease_expiry`]. What goes with the lease: the
+/// The lease expiry is [`TenantState::initial_lease_expiry`]. What goes with the lease: the
 /// binding, the digest of the chain exactly as the signed token carries it
 /// (`LeaseRegistry::bind`), so an AuthZEN body chain can later be matched against what was
 /// issued (SR-08); the token's resources (`LeaseRegistry::record_resources`), so such a chain
@@ -141,7 +142,7 @@ impl From<attenuo_audit::AuditError> for IssueError {
 /// and its subject and miss a token that is then handed out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_issued(
-    state: &AppState,
+    tenant: &TenantState,
     unit: &dyn attenuo_audit::ChangeUnit,
     verifier: &attenuo_token::Verifier,
     token: &str,
@@ -157,7 +158,7 @@ pub(crate) fn register_issued(
     let issued = attenuo_audit::IssuedLease::new(
         lease.clone(),
         parent.cloned(),
-        state.initial_lease_expiry(now, token_exp),
+        tenant.initial_lease_expiry(now, token_exp),
         chain.digest(),
         chain.originating_user.issuer.clone(),
         chain.originating_user.subject.clone(),
@@ -209,6 +210,7 @@ pub(crate) fn register_issued(
 /// (`undo_failed_total{kind="lease_issue"}`). An unknown lease needs no revocation.
 pub(crate) fn undo_issuance(
     state: &AppState,
+    tenant: &TenantState,
     lease: &LeaseId,
     token_exp: OffsetDateTime,
     now: OffsetDateTime,
@@ -220,7 +222,7 @@ pub(crate) fn undo_issuance(
         }
     });
     if let Err((e, tries)) = undone {
-        state
+        tenant
             .pipeline
             .quarantine()
             .hold_unrevoked(lease, token_exp, now);
@@ -698,6 +700,7 @@ pub(crate) fn issuance_record(
 /// unknown. Counted in `tokens_issued_total` once written.
 pub(crate) fn commit_issuance(
     state: &AppState,
+    tenant: &TenantState,
     unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
     records: Vec<DecisionRecord>,
     lease: &LeaseId,
@@ -710,7 +713,7 @@ pub(crate) fn commit_issuance(
     {
         state.metrics.audit_append_error();
         if failed.applied {
-            undo_issuance(state, lease, token_exp, now);
+            undo_issuance(state, tenant, lease, token_exp, now);
         }
         return Err(failed.error.into());
     }

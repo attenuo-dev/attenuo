@@ -326,9 +326,11 @@ fn a_newline_in_a_tool_name_stays_on_one_log_line() {
     let call = ToolCall::new("github", "read_file\nFORGED level=INFO decision", json!({}));
     CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
     // The lease is unknown, so this is a deny; it is logged either way.
-    let d = state
-        .pipeline
-        .decide(&chain, &call, time::OffsetDateTime::now_utc());
+    let d = state.tenants().default_tenant().pipeline.decide(
+        &chain,
+        &call,
+        time::OffsetDateTime::now_utc(),
+    );
     let captured = CAPTURE.with(|c| c.borrow_mut().take()).unwrap();
     assert!(!d.is_allow());
     let text = String::from_utf8(captured).unwrap();

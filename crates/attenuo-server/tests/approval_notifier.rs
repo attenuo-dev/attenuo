@@ -227,7 +227,12 @@ impl Harness {
     }
 
     fn notifier(&self) -> &attenuo_server::notify::ApprovalNotifier {
-        self.state.approval_notifier.as_ref().unwrap()
+        self.state
+            .tenants()
+            .default_tenant()
+            .approval_notifier
+            .as_ref()
+            .unwrap()
     }
 
     /// Step the clock past the expiry of approval `id`.
@@ -242,7 +247,9 @@ impl Harness {
     async fn quiesce(&self) {
         let s = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            s.approval_notifier
+            s.tenants()
+                .default_tenant()
+                .approval_notifier
                 .as_ref()
                 .unwrap()
                 .shutdown(Duration::from_secs(10))
@@ -268,7 +275,9 @@ impl Harness {
         // `run` gives the notifier its grace after the drain; it finds it already stopped.
         let s = state.clone();
         tokio::task::spawn_blocking(move || {
-            s.approval_notifier
+            s.tenants()
+                .default_tenant()
+                .approval_notifier
                 .as_ref()
                 .unwrap()
                 .shutdown(Duration::ZERO)

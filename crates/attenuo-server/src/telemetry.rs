@@ -703,6 +703,7 @@ impl attenuo_proxy::TraceHook for ServerTrace {
 /// (`inbound_authzen`); everything else gets `inbound_mcp`. Mounted only when tracing is on.
 pub async fn trace_route(
     axum::extract::State(state): axum::extract::State<Arc<crate::AppState>>,
+    tenant: crate::tenant::TenantCtx,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -736,7 +737,7 @@ pub async fn trace_route(
         // HTTP Basic only: a client assertion is in the body, which is not read here (and
         // would be used up by checking it), and so is the `pep_id` a TLS client certificate
         // needs: a PEP that authenticates with a certificate is not recognised here.
-        && state
+        && tenant
             .clients
             .snapshot()
             .peps

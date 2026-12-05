@@ -18,6 +18,7 @@ use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// The audit record's tool.
 const TOOL: &str = "admin.keys.reload";
@@ -77,6 +78,7 @@ pub struct KeysReloadBody {
 /// in force (not expected). The 422s are audited as a `deny`; the 400, 409 and 500s are not.
 pub async fn reload_keys(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -95,7 +97,9 @@ pub async fn reload_keys(
     // One reload at a time, from reading the file to the swap and its audit record. An owned
     // guard, moved into the blocking task below: it is freed when that task ends, even when
     // this request is dropped while the task runs.
-    let reloading = std::sync::Arc::clone(&state.keys_reload).lock_owned().await;
+    let reloading = std::sync::Arc::clone(&tenant.keys_reload)
+        .lock_owned()
+        .await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -164,7 +168,7 @@ pub async fn reload_keys(
         return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
     }
 
-    let current = state.keys();
+    let current = tenant.keys();
     // The `iss`, `aud` and lifetimes in force: only the keys change.
     let read = match source {
         Source::Vault(vault) => {
@@ -360,6 +364,7 @@ pub async fn reload_keys(
             .collect::<Vec<String>>(),
     );
     let restart = restart_needed.clone();
+    let in_tenant = tenant.clone();
     let (audit_signing_kid, audit_id) = state
         .blocking(move |state| {
             let _reloading = reloading;
@@ -422,12 +427,12 @@ pub async fn reload_keys(
                 if !changed && !reconnected && other_paths {
                     // The same keys from other files: only what an agents reload compares
                     // changes.
-                    state.keys.swap(new, c);
+                    in_tenant.keys.swap(new, c);
                 } else if changed || reconnected {
                     // The verifying set first, then the audit signer: a checkpoint signed with
                     // the new key is never checked against a set without it. A request in
                     // flight finishes with the snapshot it took.
-                    state.keys.swap(new, c);
+                    in_tenant.keys.swap(new, c);
                     if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
                         tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                     }

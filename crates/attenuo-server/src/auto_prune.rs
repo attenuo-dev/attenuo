@@ -250,6 +250,12 @@ pub async fn hold_auto_prune_runs(state: &AppState) -> tokio::sync::OwnedMutexGu
     state.auto_prune.running.clone().lock_owned().await
 }
 
+/// [`crate::audit_export::note_prune_held`] for the default chain, whose sinks are the default
+/// tenant's.
+fn note_prune_held(s: &AppState) {
+    crate::audit_export::note_prune_held(s, s.tenants().default_tenant());
+}
+
 fn rfc3339(t: OffsetDateTime) -> String {
     t.to_offset(time::UtcOffset::UTC)
         .replace_nanosecond(0)
@@ -513,7 +519,7 @@ async fn prepare(
     if plan.through.is_none() {
         let reason = plan.guards.limited_by.unwrap_or(RUN_NOTHING_TO_PRUNE);
         if reason == PruneGuard::ExportBehind.code() {
-            state.blocking(crate::audit_export::note_prune_held).await;
+            state.blocking(note_prune_held).await;
         }
         return Err(run(OUTCOME_SKIPPED, reason, None, None));
     }
@@ -548,13 +554,15 @@ async fn prepare(
     // 2. The prefix verifies, from the same boundary the plan saw.
     let verified = state
         .blocking(move |s| {
-            let keys = s.keys();
+            // The default chain, checked with the default tenant's keys.
+            let tenant = s.tenants().default_tenant();
+            let keys = tenant.keys();
             let report = s
                 .audit
                 .verify_retained_through(through, &keys.checkpoint_keys)?;
             // A key reload meanwhile: check once more with the keys in force, as
             // `GET /admin/audit/verify` does.
-            let now = s.keys();
+            let now = tenant.keys();
             let report = if report.ok || now.generation() == keys.generation() {
                 report
             } else {
@@ -742,7 +750,7 @@ async fn attempt(state: &Arc<AppState>, started: OffsetDateTime) -> AutoPruneRun
                 ),
                 AuditError::PruneRefused { guard, detail } => {
                     if guard == PruneGuard::ExportBehind {
-                        state.blocking(crate::audit_export::note_prune_held).await;
+                        state.blocking(note_prune_held).await;
                     }
                     run(OUTCOME_SKIPPED, guard.code(), Some(detail))
                 }
@@ -1084,7 +1092,7 @@ impl ArchiveJob {
         written: Option<&str>,
     ) -> Result<(String, String), String> {
         let through = self.cp.seq;
-        let keys = s.keys();
+        let keys = s.tenants().default_tenant().keys();
         let got = attenuo_audit::verify_export_file(
             target,
             &keys.checkpoint_keys,

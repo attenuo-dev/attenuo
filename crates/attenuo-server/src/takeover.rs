@@ -56,6 +56,7 @@ use crate::error::ApiError;
 use crate::operators::{AdminIdentity, AdminRole};
 use crate::routes::extract::Body;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// The operator name the takeover reload's audit records carry
 /// (`urn:attenuo:admin:cluster.takeover`).
@@ -194,12 +195,14 @@ struct InForce {
 
 impl InForce {
     fn take(state: &AppState) -> Self {
+        // The default tenant's sets: the reloads of `reload_files` change only its.
+        let tenant = state.tenants().default_tenant();
         Self {
-            policy: state.pipeline.policy().snapshot(),
-            loaded: state.loaded_policies.snapshot(),
+            policy: tenant.pipeline.policy().snapshot(),
+            loaded: tenant.loaded_policies.snapshot(),
             operators: state.admin_credentials.snapshot(),
-            clients: state.clients.snapshot(),
-            keys: state.keys.snapshot(),
+            clients: tenant.clients.snapshot(),
+            keys: tenant.keys.snapshot(),
             trust: state.audit.checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
         }
@@ -226,12 +229,13 @@ impl InForce {
                 }
             }
         };
+        let tenant = state.tenants().default_tenant();
         let put_back = state.leadership.put_back_memory(|c| {
-            state.pipeline.policy().swap(self.policy, c);
-            state.loaded_policies.replace(c, self.loaded);
+            tenant.pipeline.policy().swap(self.policy, c);
+            tenant.loaded_policies.replace(c, self.loaded);
             state.admin_credentials.swap(self.operators, c);
-            state.clients.swap(self.clients, c);
-            state.keys.put_back(self.keys, c);
+            tenant.clients.swap(self.clients, c);
+            tenant.keys.put_back(self.keys, c);
             if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
                 tracing::error!(error = %e, "the audit checkpoint signer was not put back");
             }
@@ -261,10 +265,14 @@ impl InForce {
 pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     use crate::routes::{admin, keys, tls_reload};
     let body = |json: &'static [u8]| Body(Bytes::from_static(json));
+    // The default tenant's files, the only tenant's: each reload reaches its state through
+    // the context its route would give it.
+    let tenant = || TenantCtx::of(Arc::clone(state.tenants().default_tenant()));
     outcome(
         "keys",
         keys::reload_keys(
             State(state.clone()),
+            tenant(),
             Extension(who()),
             body(br#"{"allow_drop_current": true, "allow_drop_audit_key": true}"#),
         )
@@ -272,7 +280,7 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     outcome(
         "policies",
-        admin::reload_policies(State(state.clone()), Extension(who())).await,
+        admin::reload_policies(State(state.clone()), tenant(), Extension(who())).await,
     )?;
     outcome(
         "operators",
@@ -282,6 +290,7 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
         "agents",
         admin::reload_agents(
             State(state.clone()),
+            tenant(),
             Extension(who()),
             body(br#"{"allow_empty": true}"#),
         )

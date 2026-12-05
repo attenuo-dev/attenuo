@@ -31,6 +31,7 @@ use crate::metrics::RefundSource;
 use crate::notify::LeaseRevocation;
 use crate::operators::{required_role, AdminIdentity, AuthFailure};
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
 use attenuo_proxy::session::{session_digest, session_tag};
 use sha2::Digest;
@@ -165,6 +166,7 @@ pub struct RevokeBody {
 /// write the audit record is not an error (`audit_id` is null).
 pub async fn revoke_lease(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Path(lease_id): Path<String>,
     Body(body): Body,
@@ -208,6 +210,7 @@ pub async fn revoke_lease(
             let named = std::slice::from_ref(&lease);
             notify_revoked(
                 state,
+                &tenant,
                 &who,
                 named,
                 &[],
@@ -238,6 +241,7 @@ pub async fn revoke_lease(
 #[allow(clippy::too_many_arguments)]
 fn notify_revoked(
     state: &AppState,
+    tenant: &TenantState,
     who: &AdminIdentity,
     matched: &[LeaseId],
     revoked_ids: &[LeaseId],
@@ -247,7 +251,7 @@ fn notify_revoked(
     now: OffsetDateTime,
     audit_id: Option<uuid::Uuid>,
 ) {
-    let Some(n) = &state.lease_notifier else {
+    let Some(n) = &tenant.lease_notifier else {
         return;
     };
     if revoked == 0 {
@@ -441,6 +445,7 @@ fn selector_response(
 /// errors.
 pub async fn revoke_by_selector(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Query(q): Query<SelectorRevokeQuery>,
     Body(body): Body,
@@ -507,6 +512,7 @@ pub async fn revoke_by_selector(
             );
             notify_revoked(
                 state,
+                &tenant,
                 &who,
                 &out.matched,
                 &out.revoked,
@@ -771,6 +777,7 @@ pub const CHARGE_PRUNED: &str = "charge_pruned";
 /// fails.
 pub async fn lease_status(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(lease_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let lease = LeaseId::new(lease_id);
@@ -784,7 +791,7 @@ pub async fn lease_status(
             // The store's answer, and the hold this server keeps after an undo that failed
             // (`authz::quarantine`): together they are what the lease check sees.
             let now = state.now();
-            let held = state.pipeline.quarantine().lease_held(&lease, now);
+            let held = tenant.pipeline.quarantine().lease_held(&lease, now);
             let active = state.leases.is_active(&lease, now)? && !held;
             Ok(Json(json!({
                 "lease_id": lease,
@@ -841,6 +848,7 @@ pub struct TreeQuery {
 /// or the audit log fails.
 pub async fn lease_tree(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(lease_id): Path<String>,
     Query(q): Query<TreeQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -883,7 +891,7 @@ pub async fn lease_tree(
                 .collect::<Result<_, ApiError>>()?;
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
-                let held = state.pipeline.quarantine().lease_held(&n.id, now);
+                let held = tenant.pipeline.quarantine().lease_held(&n.id, now);
                 json!({
                     "budget": budgets.get(&n.id).cloned().unwrap_or(Value::Null),
                     "lease_id": n.id,
@@ -900,7 +908,7 @@ pub async fn lease_tree(
                     "issued_seq": issuance.map(|e| e.seq),
                 })
             };
-            let engine = state.pipeline.policy_snapshot();
+            let engine = tenant.pipeline.policy_snapshot();
             let user_windows = run_user_windows(
                 state.leases.as_ref(),
                 engine.user_window_kinds(),
@@ -1379,15 +1387,16 @@ pub struct VerifyAnswer {
 /// a broken chain: a break, a bad checkpoint or a wrong span count is reported in the answer).
 pub async fn audit_verify(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
 ) -> Result<Json<VerifyAnswer>, ApiError> {
     let answer = state
-        .blocking(|s| {
-            let keys = s.keys();
+        .blocking(move |s| {
+            let keys = tenant.keys();
             let mut report = s.audit.verify_chain_signed(&keys.checkpoint_keys)?;
             // A key reload between taking the keys and reading the log can leave a checkpoint
             // signed by a key the snapshot does not hold yet: check once more with the keys
             // in force.
-            let now = s.keys();
+            let now = tenant.keys();
             if !report.ok && now.generation() != keys.generation() {
                 report = s.audit.verify_chain_signed(&now.checkpoint_keys)?;
             }
@@ -1429,7 +1438,11 @@ pub async fn audit_checkpoint(State(state): State<Arc<AppState>>) -> Result<Json
 const POLICY_RELOAD_TOOL: &str = "admin.policies.reload";
 
 /// The body of the single-entry routes; the shape is described on [`audit_entry`].
-fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
+fn entry_view(
+    state: &AppState,
+    tenant: &TenantState,
+    entry: AuditEntry,
+) -> Result<Value, ApiError> {
     let fmt = |t: time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let now = state.now();
     let mut lease_states = Vec::with_capacity(entry.record.leases.len());
@@ -1449,8 +1462,8 @@ fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
                 "lease_id": lease,
                 "known": true,
                 "active": state.leases.is_active(lease, now)?
-                    && !state.pipeline.quarantine().lease_held(lease, now),
-                "held": state.pipeline.quarantine().lease_held(lease, now),
+                    && !tenant.pipeline.quarantine().lease_held(lease, now),
+                "held": tenant.pipeline.quarantine().lease_held(lease, now),
                 "parent": row.parent,
                 "expires_at": fmt(row.expires_at),
                 "revoked_at": row.revoked_at.map(fmt),
@@ -1498,6 +1511,7 @@ fn entry_view(state: &AppState, entry: AuditEntry) -> Result<Value, ApiError> {
 /// and 500 `server_error` when the audit log or the lease store fails.
 pub async fn audit_entry(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(seq): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
     state
@@ -1517,7 +1531,7 @@ pub async fn audit_entry(
                     _ => ApiError::not_found(format!("no audit entry at seq {seq}")),
                 });
             };
-            entry_view(s, entry).map(Json)
+            entry_view(s, &tenant, entry).map(Json)
         })
         .await
 }
@@ -1533,6 +1547,7 @@ pub async fn audit_entry(
 /// id is not told apart), and 500 `server_error` when the audit log or the lease store fails.
 pub async fn audit_record(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = uuid::Uuid::parse_str(&id)
@@ -1552,7 +1567,7 @@ pub async fn audit_record(
                     None => ApiError::not_found(format!("no audit record with id {id}")),
                 });
             };
-            entry_view(s, entry).map(Json)
+            entry_view(s, &tenant, entry).map(Json)
         })
         .await
 }
@@ -1841,9 +1856,10 @@ pub async fn audit_export(
 /// validate (the previous set stays in force).
 pub async fn reload_policies(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = state.policies_path.as_ref().ok_or_else(|| {
+    let path = tenant.policies_path.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "reload_unavailable",
@@ -1853,7 +1869,7 @@ pub async fn reload_policies(
     // One reload at a time, from reading the file to the swap. The guard is handed to the
     // blocking task that records and swaps, so a reload whose client went away still ends
     // before the next one starts.
-    let reloading = Arc::clone(&state.policy_reload).lock_owned().await;
+    let reloading = Arc::clone(&tenant.policy_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| ApiError::internal(format!("reading {}: {e}", path.display())))?;
@@ -1861,8 +1877,14 @@ pub async fn reload_policies(
     let now = state.now();
     // Compile the new set on the blocking pool from a snapshot of the engine in force, with no
     // lock held: decisions go on with the old engine meanwhile (A-7). Then swap it in whole.
+    let compiling = tenant.clone();
     let compiled = state
-        .blocking(move |s| s.pipeline.policy_snapshot().with_policies_reloaded(&text))
+        .blocking(move |_| {
+            compiling
+                .pipeline
+                .policy_snapshot()
+                .with_policies_reloaded(&text)
+        })
         .await;
     let reloaded = match compiled {
         Err(e) => Err(e.to_string()),
@@ -1882,6 +1904,7 @@ pub async fn reload_policies(
             // loaded-policy info's write lock is taken only for the swap, after the append, so
             // that readers do not wait on the signer: `GET /admin/policies` still never pairs
             // the new policies with the old digest. A failed reload leaves both as they were.
+            let swapping = tenant.clone();
             let audit_id = state
                 .blocking(move |state| {
                     let _reloading = reloading;
@@ -1908,8 +1931,8 @@ pub async fn reload_policies(
                     state.leadership.change_memory(|c| {
                         // The engine is swapped while the loaded-policy info is held, so
                         // `GET /admin/policies` never pairs one with the other's set.
-                        state.loaded_policies.update(c, |loaded| {
-                            state.pipeline.policy().swap(e, c);
+                        swapping.loaded_policies.update(c, |loaded| {
+                            swapping.pipeline.policy().swap(e, c);
                             *loaded = Arc::new(crate::state::LoadedPolicies {
                                 sha256: Some(d),
                                 loaded_at: now,
@@ -1926,7 +1949,7 @@ pub async fn reload_policies(
                 run_usage = ?engine.usage_tracking_reasons(),
                 "policies reloaded; run usage kept for these reasons (none: not kept)"
             );
-            if engine.asks_for_approval() && state.approvals_client_id.is_none() {
+            if engine.asks_for_approval() && tenant.approvals_client_id.is_none() {
                 tracing::warn!("{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
             }
             Ok((
@@ -2217,6 +2240,7 @@ pub(super) const IDENTITY_SECTIONS: [&str; 2] = ["[audit]", "[issuer]"];
 /// audited as a `deny`; the 400, 409 and 500s are not.
 pub async fn reload_agents(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -2235,7 +2259,7 @@ pub async fn reload_agents(
     })?;
     // One reload at a time, from reading the file to the swap. The guard is handed to the
     // blocking task that records and swaps (below).
-    let reloading = Arc::clone(&state.agents_reload).lock_owned().await;
+    let reloading = Arc::clone(&tenant.agents_reload).lock_owned().await;
     let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
         ApiError::internal(format!("reading {}: {e}", path.display()))
             .with_code("config_unreadable")
@@ -2254,7 +2278,7 @@ pub async fn reload_agents(
         }
     };
     // An empty or cut-off file parses, with no entries: refuse emptying a list unasked.
-    let current = state.clients.snapshot();
+    let current = tenant.clients.snapshot();
     if !opts.allow_empty {
         let emptied: Vec<&str> = [
             (
@@ -2311,12 +2335,16 @@ pub async fn reload_agents(
     // checks read each `ca_pem_path` file, so they run off the async workers.
     let own_rules = crate::clientauth::ClientRules::from_config(&file);
     let (agents_in, peps_in) = (file.agents.clone(), file.peps.clone());
+    let rules = tenant.clone();
     let (own_check, checked) = state
         .blocking(move |s| {
             let now = s.now();
-            let own_check = (own_rules != s.client_rules)
+            let own_check = (own_rules != rules.client_rules)
                 .then(|| own_rules.check(&agents_in, &peps_in, now).map(|_| ()));
-            (own_check, s.client_rules.check(&agents_in, &peps_in, now))
+            (
+                own_check,
+                rules.client_rules.check(&agents_in, &peps_in, now),
+            )
         })
         .await;
     let (new, mut warnings) = match checked {
@@ -2358,9 +2386,16 @@ pub async fn reload_agents(
     let new = Arc::new(new);
     // Under the reload lock, the lists in force are still `current`.
     let (agents_c, peps_c) = current.changes_to(&new);
-    warnings.extend(state.client_rules.removed_agent_warnings(&agents_c.removed));
+    warnings.extend(
+        tenant
+            .client_rules
+            .removed_agent_warnings(&agents_c.removed),
+    );
     // `restart_needed` leaves the key files out, as a keys reload applies them.
-    let (in_file, in_force) = (crate::issuer_keys::KeyPaths::of(&file.issuer), state.keys());
+    let (in_file, in_force) = (
+        crate::issuer_keys::KeyPaths::of(&file.issuer),
+        tenant.keys(),
+    );
     let in_force = in_force.paths();
     if (&in_file.signing, &in_file.previous) != (&in_force.signing, &in_force.previous) {
         warnings.push(
@@ -2400,6 +2435,7 @@ pub async fn reload_agents(
         current.only_removes(&new) && !(agents_c.removed.is_empty() && peps_c.removed.is_empty());
     let swapped = Arc::clone(&new);
     let digest = crate::cluster_status::agents_digest(&new);
+    let swapping = tenant.clone();
     let audit_id = state
         .blocking(move |state| {
             let _reloading = reloading;
@@ -2424,7 +2460,7 @@ pub async fn reload_agents(
             // Only while the request's term is the one served (see `change_memory`).
             state
                 .leadership
-                .change_memory(|c| state.clients.swap(swapped, c))?;
+                .change_memory(|c| swapping.clients.swap(swapped, c))?;
             if let Some(w) = in_force {
                 w.done();
             }
@@ -2466,11 +2502,12 @@ pub async fn reload_agents(
 /// 500 `server_error` when the cursors or the head cannot be read.
 pub async fn audit_export_sinks(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
 ) -> Result<Json<Value>, ApiError> {
     let (head, cursors) = state
         .blocking(|s| Ok::<_, AuditError>((s.audit.export_head()?, s.audit.export_cursors()?)))
         .await?;
-    let live = state
+    let live = tenant
         .audit_export
         .as_ref()
         .map(crate::audit_export::AuditExport::status)

@@ -1090,8 +1090,9 @@ impl Worker {
 /// A prune (manual or automatic) was refused or skipped with `export_behind`: find the sink
 /// that holds it back now, count it (`audit_export_prune_holds_total{sink}`) and show it on
 /// the sink's status (`prune_held_at`), so an operator sees which sink blocks retention.
-/// Reads the cursors; never fails (a store error leaves the count as it is).
-pub fn note_prune_held(state: &crate::AppState) {
+/// Reads the cursors; never fails (a store error leaves the count as it is). The status shown is
+/// that of `tenant`'s sinks.
+pub fn note_prune_held(state: &crate::AppState, tenant: &crate::tenant::TenantState) {
     let Ok(Some((_, name))) = state.audit.export_prune_hold() else {
         return;
     };
@@ -1104,7 +1105,7 @@ pub fn note_prune_held(state: &crate::AppState) {
         .now()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    if let Some(e) = &state.audit_export {
+    if let Some(e) = &tenant.audit_export {
         e.prune_held(&name, at);
     }
     tracing::warn!(

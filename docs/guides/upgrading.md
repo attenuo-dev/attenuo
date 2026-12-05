@@ -136,6 +136,7 @@ For programs that link the Rust crates (`BREAKING (Rust API)`); each is one entr
 - `AuditError::RollbackDetected` and `AuditError::ReplicationRefused`: new variants, returned only by the experimental Postgres store (a node that found the database rolled back, or whose leader lease refuses the replication settings); add the arms to a `match` without a wildcard. `SinkSection` has a new field, `reference_url` (`SinkSection::new` sets it unset). With the `postgres` feature, `PostgresConfig` has two new fields, `replication` and `rollback_reference`, and `AppState::from_config_on_postgres` refuses a config without `replication` (see [Postgres durability](postgres-durability.md)).
 - `AuditError::Unstorable` (and `AuditError::is_unstorable`): a new variant, returned only by the experimental Postgres store for a record with the character U+0000, which it cannot store; add the arm to a `match` without a wildcard.
 - `Config::store` (`StoreSection`) and `AppState::append_timeout`: new fields; `StoreSection::default()` is SQLite.
+- `AppState`'s tenant fields (`keys`, `pipeline`, `clients`, `idps`, the notifiers and the rest) and its methods `keys` and `initial_lease_expiry` moved to `TenantState`: read them through `state.tenants().default_tenant()`. The public route handlers take a `TenantCtx` after their `State`, and `audit_export::note_prune_held` takes the tenant.
 Code that builds these structs literally, matches these enums exhaustively, or implements these traits must add the new fields, arms and methods.
 
 ### Other changes to know about

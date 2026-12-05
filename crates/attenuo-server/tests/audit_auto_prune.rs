@@ -167,7 +167,7 @@ impl Harness {
         let r = self
             .state
             .audit
-            .verify_chain_signed(&self.state.keys().checkpoint_keys)
+            .verify_chain_signed(&self.state.tenants().default_tenant().keys().checkpoint_keys)
             .unwrap();
         assert!(r.ok, "{r:?}");
     }
@@ -641,7 +641,13 @@ async fn with_archive_dir_each_prune_keeps_a_verified_copy_and_signs_its_digest(
     let dir = tempfile::tempdir().unwrap();
     let (cfg, archive) = with_archive(&dir);
     let h = start(dir, cfg).await;
-    let keys = h.state.keys().checkpoint_keys.clone();
+    let keys = h
+        .state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .checkpoint_keys
+        .clone();
     fill(&h.state, 25, old()).await;
 
     let run = auto_prune_once(&h.state).await;
@@ -825,7 +831,7 @@ async fn a_crash_between_the_archive_and_the_prune_recovers() {
     assert_eq!(sha256_hex(&written.path), written.sha256);
     let r = state
         .audit
-        .verify_chain_signed(&state.keys().checkpoint_keys)
+        .verify_chain_signed(&state.tenants().default_tenant().keys().checkpoint_keys)
         .unwrap();
     assert!(r.ok, "{r:?}");
 }

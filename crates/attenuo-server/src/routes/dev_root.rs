@@ -36,6 +36,7 @@ use crate::error::{
     LIMIT_CONFLICT_AT_ROOT, LIMIT_SPLIT_AT_ROOT,
 };
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 use attenuo_core::Decision;
 
 /// Body of `POST /admin/root-token` (see the module docs).
@@ -76,18 +77,20 @@ pub struct RootTokenRequest {
 /// registered or audited.
 pub async fn mint_root(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     axum::Extension(who): axum::Extension<crate::operators::AdminIdentity>,
     headers: axum::http::HeaderMap,
     Body(body): Body,
 ) -> Result<Response, ApiError> {
     let req: RootTokenRequest = parse_json(&body)?;
     state
-        .blocking(move |s| mint_root_sync(s, &who, &headers, req))
+        .blocking(move |s| mint_root_sync(s, &tenant, &who, &headers, req))
         .await
 }
 
 fn mint_root_sync(
     state: &AppState,
+    tenant: &TenantState,
     who: &crate::operators::AdminIdentity,
     headers: &axum::http::HeaderMap,
     req: RootTokenRequest,
@@ -119,7 +122,7 @@ fn mint_root_sync(
         .with_description("agent_control_character"));
     }
     super::check_may_act_text(req.may_act.as_ref())?;
-    let (capabilities, grant_attributes, may_act) = resolve_grant(&state.root_grants, &req)?;
+    let (capabilities, grant_attributes, may_act) = resolve_grant(&tenant.root_grants, &req)?;
     let attributes = merge_attributes(grant_attributes, &req.attributes)?;
 
     let now = state.now();
@@ -141,7 +144,7 @@ fn mint_root_sync(
         attributes,
     };
     // One snapshot of the issuer's keys to sign and register the token with.
-    let keys = state.keys();
+    let keys = tenant.keys();
     let issued = keys
         .issuer
         .issue_root_with(
@@ -162,7 +165,7 @@ fn mint_root_sync(
     // The lease and its issuance record commit together (one transaction on Postgres).
     let unit = state.recorded.begin_change();
     register_issued(
-        state,
+        tenant,
         &*unit,
         &keys.verifier,
         &issued.token,
@@ -183,6 +186,7 @@ fn mint_root_sync(
     let record = issuance_record("token.root", &issued.chain, args, binding, None, now);
     super::commit_issuance(
         state,
+        tenant,
         unit,
         vec![record],
         &issued.lease,
@@ -201,11 +205,11 @@ fn mint_root_sync(
         admin_args,
         now,
     ) {
-        super::undo_issuance(state, &issued.lease, issued.expires_at, now);
+        super::undo_issuance(state, tenant, &issued.lease, issued.expires_at, now);
         return Err(e);
     }
     tracing::warn!(
-        subject = ?state.pipeline.subject_log().show(&req.subject),
+        subject = ?tenant.pipeline.subject_log().show(&req.subject),
         agent = ?req.agent,
         lease = %issued.lease.0,
         "dev root token minted (no user credential verified)"

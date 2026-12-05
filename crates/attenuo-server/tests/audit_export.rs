@@ -313,7 +313,14 @@ impl Server {
     }
 
     fn status(&self) -> attenuo_server::audit_export::SinkStatus {
-        self.state.audit_export.as_ref().unwrap().status()[0].clone()
+        self.state
+            .tenants()
+            .default_tenant()
+            .audit_export
+            .as_ref()
+            .unwrap()
+            .status()[0]
+            .clone()
     }
 
     fn metrics(&self) -> String {
@@ -964,7 +971,11 @@ async fn secrets_and_the_url_query_never_reach_logs_status_or_metrics() {
     let head = srv.head();
     wait_for(|| c.lines().len() as u64 >= head).await;
     let ok = (srv.sinks().await, srv.readyz().await.1, srv.metrics());
-    let debug = format!("{:?} {:?}", cfg.audit.export, srv.state.audit_export);
+    let debug = format!(
+        "{:?} {:?}",
+        cfg.audit.export,
+        srv.state.tenants().default_tenant().audit_export
+    );
     let serialized = toml::to_string(&cfg.audit).unwrap();
     assert!(serialized.contains("[redacted]"), "{serialized}");
     srv.down().await;

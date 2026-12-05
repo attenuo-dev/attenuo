@@ -106,6 +106,7 @@ use crate::error::{mint_refusal, ApiError, INVALID_CAPABILITY};
 use crate::limits::CallerMark;
 use crate::replay::ReplayRefusal;
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// `POST /token`: RFC 8693 exchange from hop n to n+1, or hop-0 IdP intake (see the module
 /// docs).
@@ -121,6 +122,7 @@ use crate::state::AppState;
 /// describes.
 pub async fn exchange(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
     Body(body): Body,
@@ -161,6 +163,7 @@ pub async fn exchange(
         crate::telemetry::rename_current_span("attenuo.token.root");
         return crate::idp::intake::handle(
             &state,
+            &tenant,
             &headers,
             value,
             cert.as_ref(),
@@ -172,13 +175,13 @@ pub async fn exchange(
     let mut value = value;
     // The actor token is verified here, on the async side: it may need a JWKS fetch.
     let actor = match take_actor_token(&mut value, state.actor_auth)? {
-        Some(token) => Some((state.actor_trust.verify(&token, now).await?, token)),
+        Some(token) => Some((tenant.actor_trust.verify(&token, now).await?, token)),
         None => None,
     };
     // A client assertion's key, for an agent with `jwks_url`, is fetched here too; the
     // request is checked against the same snapshot of the lists. Not when client credentials
     // are refused anyway.
-    let clients = state.clients.snapshot();
+    let clients = tenant.clients.snapshot();
     let assertion = value
         .get("client_assertion")
         .and_then(Value::as_str)
@@ -205,7 +208,16 @@ pub async fn exchange(
     state
         .blocking(move |s| {
             let client_keys = (&clients.agents, &fetched, cert.as_ref());
-            exchange_sync(s, &headers, value, actor, client_keys, mark.as_ref(), now)
+            exchange_sync(
+                s,
+                &tenant,
+                &headers,
+                value,
+                actor,
+                client_keys,
+                mark.as_ref(),
+                now,
+            )
         })
         .await
 }
@@ -358,8 +370,10 @@ fn refusal_reason(e: &attenuo_token::TokenError) -> Option<&'static str> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exchange_sync(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     value: Value,
     actor: Option<(VerifiedActor, String)>,
@@ -460,7 +474,7 @@ fn exchange_sync(
         // So do the refusals of a certificate-bound subject token, which the client can
         // correct (`crate::cert_binding::check_exchange_of_cert_bound`). A subject token that
         // does not verify is refused below, in its usual place.
-        if let Ok(parent) = state
+        if let Ok(parent) = tenant
             .keys()
             .verifier
             .verify_ignoring_resources(&req.subject_token, now)
@@ -477,7 +491,7 @@ fn exchange_sync(
                     cert.map(ClientCertificate::sha256),
                 )
                 .and_then(|()| {
-                    crate::cert_binding::check_revocation(&state.clients, &parent.chain, cert, now)
+                    crate::cert_binding::check_revocation(&tenant.clients, &parent.chain, cert, now)
                 });
                 if let Err(refused) = checked {
                     // Counted by `[limits] token_requests_per_minute` as the refusals after
@@ -531,15 +545,15 @@ fn exchange_sync(
     // RFC 8707 `resource` (ADR-0032): each one an MCP endpoint of this server whose server
     // the child holds a capability for. Checked before the subject token, as a malformed
     // request is, so it is not audited; one the parent is not bound to is, below.
-    state.resource_indicators.check_request(&req.resources)?;
-    state
+    tenant.resource_indicators.check_request(&req.resources)?;
+    tenant
         .resource_indicators
         .check_capabilities(&req.resources, &req.requested)?;
     // A subject token that does not verify, or whose DPoP proof does not, is refused with a
     // server log line only, so an anonymous caller cannot write to the audit log (SR-18).
     // One snapshot of the issuer's keys for the whole exchange: the parent is verified, the
     // child signed and read back with the same keys, whatever a key reload does meanwhile.
-    let issuer_keys = state.keys();
+    let issuer_keys = tenant.keys();
     let parent = issuer_keys
         .verifier
         .verify_ignoring_resources(&req.subject_token, now)?;
@@ -563,7 +577,7 @@ fn exchange_sync(
     // The bound certificate passes its entry's CRL check (`crate::cert_binding`), whoever
     // authenticated the request.
     if crate::cert_binding::Binding::of(parent.claims.cnf.as_ref()).cert() {
-        crate::cert_binding::check_revocation(&state.clients, &parent.chain, cert, now)?;
+        crate::cert_binding::check_revocation(&tenant.clients, &parent.chain, cert, now)?;
     }
     let asked = req.requested.clone();
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
@@ -579,7 +593,7 @@ fn exchange_sync(
         cnf,
         cert_not_after,
     };
-    match exchange_verified(state, &mut req, verified, actor.as_ref(), now) {
+    match exchange_verified(state, tenant, &mut req, verified, actor.as_ref(), now) {
         Ok(resp) => Ok(resp),
         Err(Failure::Other(e)) => Err(e),
         Err(Failure::Refused(reason, e)) => {
@@ -603,7 +617,7 @@ fn exchange_sync(
             let call = ToolCall::new(super::AUDIT_SERVER, EXCHANGE_TOOL, args)
                 .with_dpop_bound(dpop_bound)
                 .with_cert_bound(binding.cert());
-            let id = state
+            let id = tenant
                 .pipeline
                 .record_rejection(&parent.chain, &call, reason, now);
             Err(e.with_decision_id(id))
@@ -631,6 +645,7 @@ struct Verified<'a> {
 /// caller caused from here on is a [`Failure::Refused`].
 fn exchange_verified(
     state: &AppState,
+    tenant: &TenantState,
     req: &mut ExchangeRequest,
     verified: Verified<'_>,
     actor: Option<&(VerifiedActor, String)>,
@@ -648,7 +663,7 @@ fn exchange_verified(
     if let Some(e) = mismatch {
         return Err(Failure::Refused(REASON_EXCHANGE_ACTOR_MISMATCH, e));
     }
-    if let Err((reason, detail)) = state.pipeline.check_leases(&parent.chain, now) {
+    if let Err((reason, detail)) = tenant.pipeline.check_leases(&parent.chain, now) {
         if reason == crate::authz::REASON_LEASE_ERROR {
             // The detail is the lease store's error text: logged by `internal`, not returned
             // (SR-43). A storage failure is the server's, not the grant's.
@@ -755,7 +770,7 @@ fn exchange_verified(
     // The lease and its record commit together (one transaction on Postgres).
     let unit = state.recorded.begin_change();
     register_issued(
-        state,
+        tenant,
         &*unit,
         &issuer_keys.verifier,
         &resp.access_token,
@@ -802,10 +817,18 @@ fn exchange_verified(
     }
     // An issuance we cannot record must not be usable.
     let record = issuance_record(EXCHANGE_TOOL, &issued.chain, args, binding, None, now);
-    super::commit_issuance(state, unit, vec![record], &resp.lease, hop.expires_at, now)?;
+    super::commit_issuance(
+        state,
+        tenant,
+        unit,
+        vec![record],
+        &resp.lease,
+        hop.expires_at,
+        now,
+    )?;
     tracing::info!(
         // Caller-controlled strings are Debug-formatted (SR-18).
-        subject = ?state
+        subject = ?tenant
             .pipeline
             .subject_log()
             .show(&issued.chain.originating_user.subject),

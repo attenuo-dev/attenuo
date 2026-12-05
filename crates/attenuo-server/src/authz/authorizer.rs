@@ -31,9 +31,9 @@ pub struct ServerAuthorizer {
     dpop: Option<Arc<crate::dpop::Dpop>>,
     trace: Option<Arc<crate::telemetry::ServerTrace>>,
     limits: Option<Arc<crate::limits::Limits>>,
-    /// The server, for the `[[agents]]` in force: the revocation check of a token bound to a
+    /// The tenant, for the `[[agents]]` in force: the revocation check of a token bound to a
     /// certificate (`crate::cert_binding::check_revocation`).
-    clients: Option<Arc<crate::state::AppState>>,
+    clients: Option<Arc<crate::tenant::TenantState>>,
     /// Whether this node leads ([`crate::cluster`]): a node that does not answers every lease
     /// check `not_leader`, so an open stream ends at its next re-check. `None` leads.
     leadership: Option<Arc<crate::cluster::Leadership>>,
@@ -68,10 +68,10 @@ impl ServerAuthorizer {
     }
 
     /// Check a certificate-bound token's certificate against the CRLs of its agents' entries
-    /// in `state`'s `[[agents]]` (`crate::cert_binding::check_revocation`). Without this, the
+    /// in `tenant`'s `[[agents]]` (`crate::cert_binding::check_revocation`). Without this, the
     /// thumbprint alone decides.
-    pub(crate) fn with_clients(mut self, state: Arc<crate::state::AppState>) -> Self {
-        self.clients = Some(state);
+    pub(crate) fn with_clients(mut self, tenant: Arc<crate::tenant::TenantState>) -> Self {
+        self.clients = Some(tenant);
         self
     }
 
@@ -323,10 +323,10 @@ impl Authorizer for ServerAuthorizer {
         // A token bound to the request's certificate: that certificate still passes the check
         // of its agents' entries with CRLs. Only for such a token: nothing more for others.
         if binding.cert() {
-            if let Some(state) = &self.clients {
+            if let Some(tenant) = &self.clients {
                 let cert = crate::cert_binding::request_certificate();
                 crate::cert_binding::check_revocation(
-                    &state.clients,
+                    &tenant.clients,
                     &v.claims.chain,
                     cert.as_ref(),
                     now,
