@@ -1057,6 +1057,8 @@ async fn authzen_matches_proxy_decisions() {
     // Without a bearer the endpoint refuses by default, even for a genuine chain (SR-08).
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&child.token, time::OffsetDateTime::now_utc())
@@ -1129,6 +1131,8 @@ async fn unsigned_authzen_chains_need_a_pep_and_an_issued_chain() {
         .await;
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&child.token, time::OffsetDateTime::now_utc())
@@ -1270,6 +1274,8 @@ async fn unsigned_authzen_chains_can_search_actions_from_a_pep() {
         .await;
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&child.token, time::OffsetDateTime::now_utc())
@@ -2460,6 +2466,8 @@ async fn may_act_on_the_parent_limits_who_may_exchange_it() {
     let root = root["access_token"].as_str().unwrap();
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(root, time::OffsetDateTime::now_utc())
@@ -2751,6 +2759,8 @@ async fn root_mint_with_an_empty_may_act_is_exchangeable_by_nobody() {
         let root = root["access_token"].as_str().unwrap();
         let claims = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(root, time::OffsetDateTime::now_utc())
@@ -4285,6 +4295,8 @@ async fn grant_and_body_chain_refusals_name_their_reason_in_code() {
     let root = h.mint_root("alice", "planner", &["github:read_file"]).await;
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&root.token, time::OffsetDateTime::now_utc())

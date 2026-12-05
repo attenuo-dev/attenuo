@@ -200,6 +200,8 @@ impl Harness {
 
     fn chain_of(&self, token: &str) -> attenuo_core::DelegationChain {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, OffsetDateTime::now_utc())
@@ -478,6 +480,8 @@ fn old_token(h: &Harness) -> (String, attenuo_core::DelegationChain) {
         .collect::<CapabilitySet>();
     let issued = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .issuer
         .issue_root(
@@ -490,6 +494,8 @@ fn old_token(h: &Harness) -> (String, attenuo_core::DelegationChain) {
         .unwrap();
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&issued.token, then + Duration::minutes(1))
@@ -579,7 +585,14 @@ async fn policy_routes_need_the_admin_token() {
 #[tokio::test]
 async fn dry_run_says_untracked_when_the_engine_keeps_no_usage() {
     let h = Harness::start().await;
-    assert!(!h.state.pipeline.policy().snapshot().tracks_usage());
+    assert!(!h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .policy()
+        .snapshot()
+        .tracks_usage());
     let root = h.mint_root(&["github:*"]).await;
     let body = with_token(
         call_body("create_issue", json!({"repo": "alice/public-site"})),

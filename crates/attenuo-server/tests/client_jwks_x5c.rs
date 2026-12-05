@@ -476,6 +476,8 @@ impl Harness {
 
     fn x5t(&self, token: &str) -> Option<String> {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, now())
@@ -488,6 +490,8 @@ impl Harness {
     /// The `exp` of a token this server issued.
     fn exp(&self, token: &str) -> i64 {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, now())
@@ -628,6 +632,8 @@ async fn request_on<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 fn root_digest(h: &Harness, root: &str, agent: &str, client_cert: Value) -> String {
     let requested = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(root, now())

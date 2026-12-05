@@ -241,6 +241,17 @@ async fn push_one(cfg: &SinkSection) -> CheckpointSink {
     panic!("neither delivered nor failed: {:?}", sink.status());
 }
 
+/// Wait until the receiver has counted at least one failed TLS handshake.
+async fn wait_for_handshake_failure(store: &TlsReceiver) {
+    for _ in 0..200 {
+        if store.handshakes_failed.load(Ordering::SeqCst) >= 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the receiver counted no failed handshake");
+}
+
 fn last_error(sink: &CheckpointSink) -> String {
     sink.status().last_error.unwrap_or_default()
 }
@@ -263,7 +274,9 @@ async fn an_s3_store_behind_a_private_ca_needs_the_sinks_ca() {
     assert!(e.contains("invalid peer certificate"), "{e}");
     assert!(e.contains("UnknownIssuer"), "{e}");
     assert!(store.got().is_empty());
-    assert!(store.handshakes_failed.load(Ordering::SeqCst) >= 1);
+    // The client gives up as soon as it rejects the certificate; the receiver counts the
+    // failed handshake on its own task, which can run a little later.
+    wait_for_handshake_failure(&store).await;
     drop(sink);
 
     // With another CA: refused the same way.

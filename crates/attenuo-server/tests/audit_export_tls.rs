@@ -215,7 +215,13 @@ fn start(
 }
 
 fn last_error(state: &AppState) -> String {
-    state.audit_export.as_ref().unwrap().status()[0]
+    state
+        .tenants()
+        .default_tenant()
+        .audit_export
+        .as_ref()
+        .unwrap()
+        .status()[0]
         .last_error
         .clone()
         .unwrap_or_default()
@@ -292,8 +298,17 @@ async fn the_collector_is_refused_without_its_ca_with_another_ca_or_another_name
         let dir = tempfile::tempdir().unwrap();
         let state = start(&dir, collector.url(), case.trust, None);
         let s = state.clone();
-        wait_for(move || s.audit_export.as_ref().unwrap().status()[0].consecutive_failures >= 2)
-            .await;
+        wait_for(move || {
+            s.tenants()
+                .default_tenant()
+                .audit_export
+                .as_ref()
+                .unwrap()
+                .status()[0]
+                .consecutive_failures
+                >= 2
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(collector.lines(), 0, "{}: nothing is delivered", case.what);
         let e = last_error(&state);

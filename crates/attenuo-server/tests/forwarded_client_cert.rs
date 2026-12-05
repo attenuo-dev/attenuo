@@ -502,6 +502,8 @@ impl Harness {
         let (root, _) = self.root().await;
         let chain = self
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(&root, now())
@@ -519,6 +521,8 @@ impl Harness {
 
     fn lease_of(&self, token: &str) -> String {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, now())
@@ -734,7 +738,14 @@ async fn agents_authenticate_with_forwarded_certificates() {
             .await;
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
         let root = a.body["access_token"].as_str().unwrap();
-        let verified = h.state.keys().verifier.verify(root, now()).unwrap();
+        let verified = h
+            .state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .verifier
+            .verify(root, now())
+            .unwrap();
         assert_eq!(verified.chain.hops[0].agent.0, "planner");
         let requested = verified.chain.hops[0].capabilities.clone();
         let digest = |source: Option<&str>| {

@@ -570,13 +570,17 @@ impl Server {
     fn revoke_at_decision(&self, n: usize, lease: &str) {
         let (leases, lease) = (self.state.leases.clone(), LeaseId::new(lease));
         let seen = AtomicUsize::new(0);
-        self.state.pipeline.set_after_append_hook(move |_| {
-            if seen.fetch_add(1, Ordering::SeqCst) + 1 == n {
-                leases
-                    .revoke(&lease, "test", OffsetDateTime::now_utc())
-                    .unwrap();
-            }
-        });
+        self.state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .set_after_append_hook(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) + 1 == n {
+                    leases
+                        .revoke(&lease, "test", OffsetDateTime::now_utc())
+                        .unwrap();
+                }
+            });
     }
 
     /// Move the server's clock forward by `by` once the `n`th decision (counting from 1) is
@@ -584,11 +588,15 @@ impl Server {
     fn advance_at_decision(&self, n: usize, by: std::time::Duration) {
         let clock = self.clock.clone();
         let seen = AtomicUsize::new(0);
-        self.state.pipeline.set_after_append_hook(move |_| {
-            if seen.fetch_add(1, Ordering::SeqCst) + 1 == n {
-                clock.advance(by);
-            }
-        });
+        self.state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .set_after_append_hook(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) + 1 == n {
+                    clock.advance(by);
+                }
+            });
     }
 
     /// `POST /mcp/github`: the status, the decision ids header and the JSON body (or the

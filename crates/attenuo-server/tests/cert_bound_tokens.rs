@@ -594,6 +594,8 @@ impl Harness {
 
     fn cnf(&self, token: &str) -> Option<attenuo_token::Confirmation> {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify_ignoring_resources(token, now())
@@ -840,6 +842,8 @@ async fn tokens_are_bound_to_the_certificate_that_authenticated() {
         assert_ne!(r["dpop_bound"], true, "{r}");
         let requested = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(root, now())
@@ -2152,6 +2156,8 @@ async fn a_certificate_bound_id_jag_is_accepted_with_its_certificate() {
         assert_eq!(r["cert_bound"], true, "{r}");
         let requested = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(root, now())
@@ -2729,6 +2735,8 @@ impl Harness {
     /// The verified `exp` of `token`.
     fn exp(&self, token: &str) -> i64 {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, self.state.now())
@@ -2743,6 +2751,8 @@ impl Harness {
         let now = self.state.now();
         let issued = self
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .issuer
             .issue_root_with(
@@ -3099,6 +3109,8 @@ impl Hop<'_> {
 impl Harness {
     fn chain(&self, token: &str) -> attenuo_core::DelegationChain {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, now())
@@ -3276,6 +3288,8 @@ async fn a_peps_unsigned_chain_cannot_use_the_approval_of(
     let (id, approval) = h.granted(hop).await;
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_approval(&approval, now())
@@ -3397,6 +3411,8 @@ async fn an_approval_the_pep_asked_for_is_the_peps() {
         let approval = h.grant(&id).await;
         let claims = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify_approval(&approval, now())
@@ -3482,6 +3498,8 @@ async fn the_approval_route_answers_a_certificate_bound_approval_token() {
     let approval = a.body["approval_token"].as_str().unwrap();
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_approval(approval, now())
@@ -3965,6 +3983,8 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
     assert_eq!(h.x5t(&root), Some(c.planner.x5t_s256()));
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_ignoring_resources(&root, now())
@@ -4010,6 +4030,8 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
     assert_eq!(h.x5t(&child), Some(c.planner.x5t_s256()));
     let claims = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_ignoring_resources(&child, now())

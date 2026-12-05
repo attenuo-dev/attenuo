@@ -50,6 +50,7 @@ use super::{bearer_of, commit_recorded, event_record, no_store};
 use crate::client_cert::ClientCertificate;
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// `POST /token/renew`: extend the lease of the bearer token's last hop (see the module
 /// docs).
@@ -62,17 +63,19 @@ use crate::state::AppState;
 /// the renewal cannot be audited.
 pub async fn renew(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
 ) -> Result<Response, ApiError> {
     // Lease and audit I/O is SQLite: keep it off the async workers.
     state
-        .blocking(move |s| renew_sync(s, &headers, &extensions))
+        .blocking(move |s| renew_sync(s, &tenant, &headers, &extensions))
         .await
 }
 
 fn renew_sync(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
 ) -> Result<Response, ApiError> {
@@ -83,7 +86,7 @@ fn renew_sync(
         )
     })?;
     let now = state.now();
-    let verified = state
+    let verified = tenant
         .keys()
         .verifier
         .verify_ignoring_resources(bearer, now)
@@ -105,11 +108,11 @@ fn renew_sync(
         now,
     )?;
     if binding.cert() {
-        crate::cert_binding::check_revocation(&state.clients, &verified.chain, cert, now)?;
+        crate::cert_binding::check_revocation(&tenant.clients, &verified.chain, cert, now)?;
     }
     let dpop_bound = binding.dpop();
     let chain = verified.chain;
-    match renew_verified(state, &chain, binding, now) {
+    match renew_verified(state, tenant, &chain, binding, now) {
         Ok(resp) => Ok(resp),
         Err(Failure::Other(e)) => Err(e),
         Err(Failure::Refused {
@@ -128,7 +131,7 @@ fn renew_sync(
             let call = ToolCall::new(super::AUDIT_SERVER, RENEW_TOOL, args)
                 .with_dpop_bound(dpop_bound)
                 .with_cert_bound(binding.cert());
-            let id = state.pipeline.record_rejection(&chain, &call, reason, now);
+            let id = tenant.pipeline.record_rejection(&chain, &call, reason, now);
             Err(error.with_decision_id(id))
         }
     }
@@ -186,6 +189,7 @@ fn own_lease_refused(reason: &'static str) -> Failure {
 /// the caller caused is a [`Failure::Refused`].
 fn renew_verified(
     state: &AppState,
+    tenant: &TenantState,
     chain: &DelegationChain,
     binding: crate::cert_binding::Binding,
     now: OffsetDateTime,
@@ -222,7 +226,7 @@ fn renew_verified(
     // Held in memory after an undo that failed (`authz::quarantine`): an ancestor held for
     // any reason refuses as the store would; the token's own lease only when it is held as
     // revoked, since renewing a lease whose expiry has passed is what renewal is for.
-    let quarantine = state.pipeline.quarantine();
+    let quarantine = tenant.pipeline.quarantine();
     // Renewals of one lease run one at a time from here (on this blocking thread), so that
     // one renewal's hold is never released or put back by another's, and each reads the
     // expiry the one before it recorded. The wait is bounded like a stalled append's, and
@@ -257,7 +261,7 @@ fn renew_verified(
     };
     #[cfg(test)]
     tests::after_read(&hop.lease, now);
-    let mut new_expiry = state.initial_lease_expiry(now, hop.expires_at);
+    let mut new_expiry = tenant.initial_lease_expiry(now, hop.expires_at);
     if chain.hops.len() >= 2 {
         let parent_lease = &chain.hops[chain.hops.len() - 2].lease;
         if let Some(parent) = state.leases.get(parent_lease)? {
@@ -457,6 +461,7 @@ mod tests {
         fn renew(&self, secs: f64) -> bool {
             renew_verified(
                 &self.state,
+                self.state.tenants().default_tenant(),
                 &self.chain,
                 crate::cert_binding::Binding::None,
                 self.at(secs),
@@ -466,6 +471,8 @@ mod tests {
 
         fn live_at(&self, secs: f64) -> Result<(), &'static str> {
             self.state
+                .tenants()
+                .default_tenant()
                 .pipeline
                 .check_leases(&self.chain, self.at(secs))
                 .map_err(|(r, _)| r)
@@ -539,7 +546,13 @@ mod tests {
                 // waits for R2 to finish, so that without the lock R2 is undone (or not)
                 // before R1's record.
                 wait_for("R2 to wait for the lock, or for R1, or to finish", || {
-                    run1.state.pipeline.quarantine().renewals_waiting() > 0
+                    run1.state
+                        .tenants()
+                        .default_tenant()
+                        .pipeline
+                        .quarantine()
+                        .renewals_waiting()
+                        > 0
                         || (r2_after_r1 && r2_stopped.load(Ordering::SeqCst))
                         || r2_done.load(Ordering::SeqCst)
                 });
@@ -572,7 +585,13 @@ mod tests {
         // The store holds R2's expiry (302 s) with no record for the part past R1's (301 s).
         assert_eq!(run.live_at(300.5), Ok(()));
         assert_eq!(run.live_at(301.5), Err(REASON_LEASE_EXPIRED));
-        assert!(run.state.pipeline.quarantine().undo_failed(run.at(3.0)));
+        assert!(run
+            .state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .quarantine()
+            .undo_failed(run.at(3.0)));
     }
 
     /// R1 is recorded, then R2 is undone: R2 must not put R1's hold back, so R1's recorded
@@ -588,7 +607,13 @@ mod tests {
         assert!(r1 && !r2, "R1 recorded, R2 undone: {r1} {r2}");
         assert_eq!(run.live_at(300.5), Ok(()));
         assert_eq!(run.live_at(301.5), Err(REASON_LEASE_EXPIRED));
-        assert!(!run.state.pipeline.quarantine().undo_failed(run.at(3.0)));
+        assert!(!run
+            .state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .quarantine()
+            .undo_failed(run.at(3.0)));
     }
 
     /// R1 stops right after it read the lease, before its hold and store write, and starts
@@ -615,7 +640,13 @@ mod tests {
                     // R2 waits for the lock (it read nothing yet), or, with no lock, reads
                     // and waits for nothing: let it get past its read first.
                     wait_for("R2 to wait for the lock or finish", || {
-                        run1.state.pipeline.quarantine().renewals_waiting() > 0
+                        run1.state
+                            .tenants()
+                            .default_tenant()
+                            .pipeline
+                            .quarantine()
+                            .renewals_waiting()
+                            > 0
                             || done.load(Ordering::SeqCst)
                     });
                 }),
@@ -659,6 +690,8 @@ mod tests {
         let run = Run::with_config("lock-wait", |c| c.audit.append_timeout_seconds = 1);
         let stuck = run
             .state
+            .tenants()
+            .default_tenant()
             .pipeline
             .quarantine()
             .renewal_lock(&run.lease)
@@ -666,6 +699,7 @@ mod tests {
         let started = std::time::Instant::now();
         let r = renew_verified(
             &run.state,
+            run.state.tenants().default_tenant(),
             &run.chain,
             crate::cert_binding::Binding::None,
             run.at(1.0),
@@ -737,13 +771,14 @@ mod tests {
     #[test]
     fn a_held_lease_refuses_renewal_as_the_store_would() {
         let run = Run::new("own");
-        let q = run.state.pipeline.quarantine();
+        let q = run.state.tenants().default_tenant().pipeline.quarantine();
         // The token's own lease held as revoked.
         q.hold_unrevoked(&run.lease, run.at(3600.0), run.t0);
         let Err(Failure::Refused {
             reason, ancestor, ..
         }) = renew_verified(
             &run.state,
+            run.state.tenants().default_tenant(),
             &run.chain,
             crate::cert_binding::Binding::None,
             run.at(1.0),
@@ -768,17 +803,24 @@ mod tests {
         chain.hops.push(hop);
         assert!(renew_verified(
             &parent.state,
+            parent.state.tenants().default_tenant(),
             &chain,
             crate::cert_binding::Binding::None,
             parent.at(1.0)
         )
         .is_ok());
-        let p = parent.state.pipeline.quarantine();
+        let p = parent
+            .state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .quarantine();
         let _ = p.hold_renewal(&parent.lease, parent.at(2.0), parent.at(400.0), parent.t0);
         let Err(Failure::Refused {
             reason, ancestor, ..
         }) = renew_verified(
             &parent.state,
+            parent.state.tenants().default_tenant(),
             &chain,
             crate::cert_binding::Binding::None,
             parent.at(3.0),

@@ -98,6 +98,8 @@ fn build() -> Server {
         distinct: Some(ArgLimit::new("url", 1_000_000).derived(Derive::Host)),
     };
     let issued = state
+        .tenants()
+        .default_tenant()
         .keys()
         .issuer
         .issue_root(
@@ -290,6 +292,8 @@ fn approval_token_for<'a>(state: &'a AppState, chain: &Value) -> impl Fn(&str) -
     move |id: &str| {
         let now = OffsetDateTime::now_utc();
         state
+            .tenants()
+            .default_tenant()
             .keys()
             .issuer
             .issue_approval(&ApprovalGrant {

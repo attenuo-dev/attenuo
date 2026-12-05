@@ -645,7 +645,7 @@ async fn a_reload_admitted_in_a_term_that_ended_writes_no_record() {
         (
             "/admin/policies/reload",
             "admin.policies.reload",
-            &h.state.policy_reload,
+            &h.state.tenants().default_tenant().policy_reload,
         ),
         (
             "/admin/operators/reload",
@@ -655,7 +655,7 @@ async fn a_reload_admitted_in_a_term_that_ended_writes_no_record() {
         (
             "/admin/agents/reload",
             "admin.agents.reload",
-            &h.state.agents_reload,
+            &h.state.tenants().default_tenant().agents_reload,
         ),
     ];
     let records = |tool: &str| {

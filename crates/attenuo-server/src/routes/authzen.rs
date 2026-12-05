@@ -64,6 +64,7 @@ use crate::client_cert::ClientCertificate;
 use crate::clientauth;
 use crate::error::{ApiError, REASON_INVALID_TOKEN, REASON_MISSING_TOKEN};
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// Error code when a body chain does not match what this server issued.
 pub const CHAIN_NOT_ISSUED: &str = "chain_not_issued";
@@ -86,6 +87,7 @@ pub const INVALID_CHAIN: &str = "invalid_chain";
 #[allow(clippy::result_large_err)]
 pub async fn evaluation(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
     Body(body): Body,
@@ -94,6 +96,7 @@ pub async fn evaluation(
     // async workers.
     in_two_steps(
         state,
+        tenant,
         headers,
         cert(&extensions),
         body,
@@ -113,13 +116,14 @@ fn cert(extensions: &axum::http::Extensions) -> Option<ClientCertificate> {
 /// The first step of an AuthZEN request: what it read, and the bearer, checked.
 type FirstStep<P> = fn(
     &AppState,
+    &TenantState,
     &HeaderMap,
     Option<&ClientCertificate>,
     &Bytes,
 ) -> Result<(P, Option<Bearer>), ApiError>;
 /// The second step: the PEP's authentication and the decision.
 type SecondStep<P, R> =
-    fn(&AppState, &HeaderMap, P, Option<Bearer>, &PepKeys) -> Result<R, ApiError>;
+    fn(&AppState, &TenantState, &HeaderMap, P, Option<Bearer>, &PepKeys) -> Result<R, ApiError>;
 
 /// Run an AuthZEN request on the blocking pool in two steps around the fetch of a PEP's
 /// `jwks_url` keys, which is async: `first` parses the request and checks the bearer; only
@@ -128,8 +132,10 @@ type SecondStep<P, R> =
 /// bad bearer, or with none while `[authzen] allow_unsigned_chain` is off, makes no fetch.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 async fn in_two_steps<P, R>(
     state: Arc<AppState>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     cert: Option<ClientCertificate>,
     body: Bytes,
@@ -142,9 +148,9 @@ where
     R: Send + 'static,
 {
     let refused = |e: ApiError| with_challenge(e.into_response());
-    let (h, b, c) = (headers.clone(), body.clone(), cert.clone());
+    let (h, b, c, t) = (headers.clone(), body.clone(), cert.clone(), tenant.clone());
     let (prepared, bearer) = state
-        .blocking(move |s| first(s, &h, c.as_ref(), &b))
+        .blocking(move |s| first(s, &t, &h, c.as_ref(), &b))
         .await
         .map_err(refused)?;
     // Between the bearer check and the decision there can now be a key fetch for an
@@ -153,9 +159,9 @@ where
     // the decision in `second` looks up the chain's leases and their expiry again, as of its
     // own time (a lease never outlives its token).
     let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
-    let peps = PepKeys::fetch(&state, &headers, &body, wanted, batch, cert).await;
+    let peps = PepKeys::fetch(&state, &tenant, &headers, &body, wanted, batch, cert).await;
     state
-        .blocking(move |s| second(s, &headers, prepared, bearer, &peps))
+        .blocking(move |s| second(s, &tenant, &headers, prepared, bearer, &peps))
         .await
         .map(Json)
         .map_err(refused)
@@ -201,12 +207,14 @@ fn missing_bearer() -> ApiError {
 #[allow(clippy::result_large_err)]
 pub async fn evaluations(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
     Body(body): Body,
 ) -> Result<Json<Value>, Response> {
     in_two_steps(
         state,
+        tenant,
         headers,
         cert(&extensions),
         body,
@@ -232,6 +240,7 @@ pub const BATCH_TOO_LARGE: &str = "batch_too_large";
 /// The first step of a batch: parse it, check its size and semantic, and check the bearer.
 fn batch_bearer(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     cert: Option<&ClientCertificate>,
     body: &Bytes,
@@ -257,7 +266,7 @@ fn batch_bearer(
         // AuthZEN 1.0 section 7.1: without `evaluations` (absent or empty) the request behaves
         // as a single Access Evaluation request, and so does its answer.
         obj.remove("options");
-        let bearer = bearer_auth(state, headers, cert, "/access/v1/evaluations")?;
+        let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluations")?;
         return Ok((
             Batch {
                 raw,
@@ -280,7 +289,7 @@ fn batch_bearer(
     }
     let semantic = Semantic::from_options(obj.get("options"))?;
     obj.remove("options");
-    let bearer = bearer_auth(state, headers, cert, "/access/v1/evaluations")?;
+    let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluations")?;
     Ok((
         Batch {
             raw,
@@ -293,6 +302,7 @@ fn batch_bearer(
 
 fn evaluate_batch(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     batch: Batch,
     bearer: Option<Bearer>,
@@ -318,6 +328,7 @@ fn evaluate_batch(
         )?;
         let r = evaluate_value(
             state,
+            tenant,
             &clients.peps,
             headers,
             &peps.cert,
@@ -362,6 +373,7 @@ fn evaluate_batch(
         }
         let decision = match evaluate_kept(
             state,
+            tenant,
             &clients.peps,
             headers,
             &peps.cert,
@@ -396,7 +408,7 @@ fn evaluate_batch(
     for (i, a) in kept.into_iter().filter(|(i, _)| *i < last) {
         let now = state.clock.now_utc();
         if let Err(mut stops) =
-            state
+            tenant
                 .pipeline
                 .recheck_allowed(&a.chain, &[(a.call.clone(), a.decision_id)], now)
         {
@@ -477,12 +489,14 @@ pub const SEARCH_AUDIT_TOOL: &str = "authzen.search";
 #[allow(clippy::result_large_err)]
 pub async fn search_action(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
     Body(body): Body,
 ) -> Result<Json<Value>, Response> {
     in_two_steps(
         state,
+        tenant,
         headers,
         cert(&extensions),
         body,
@@ -595,6 +609,7 @@ fn search_server(resource: Option<&Value>) -> Result<String, ApiError> {
 /// The first step of a search: parse it, read its page and server, and check the bearer.
 fn search_bearer(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     cert: Option<&ClientCertificate>,
     body: &Bytes,
@@ -615,12 +630,13 @@ fn search_bearer(
         "action".into(),
         json!({ "name": "", "properties": { "server": server } }),
     );
-    let bearer = bearer_auth(state, headers, cert, SEARCH_ACTION_PATH)?;
+    let bearer = bearer_auth(state, tenant, headers, cert, SEARCH_ACTION_PATH)?;
     Ok((Search { raw, page, server }, bearer))
 }
 
 fn search_actions(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     search: Search,
     bearer: Option<Bearer>,
@@ -643,6 +659,7 @@ fn search_actions(
     )?;
     let a = admit(
         state,
+        tenant,
         &clients.peps,
         headers,
         &peps.cert,
@@ -676,14 +693,14 @@ fn search_actions(
     let binding = super::page::SearchBinding::new(&a.chain, &server, a.req.context.as_ref());
     let page_start = page.start(&binding)?;
 
-    let engine = state.pipeline.policy_snapshot();
+    let engine = tenant.pipeline.policy_snapshot();
     // Only the catalogued tools the chain's capabilities could permit, the proxy's `tools/list`
     // filter: no other tool can be a result (the capability stage denies it), and paging over
     // them would count the catalog for the caller (SR-116).
     let caps = a.chain.effective_capabilities();
     // A chain whose resources do not allow this server (ADR-0032): every evaluation would be
     // refused, so nothing is a candidate.
-    let resource_ok = state
+    let resource_ok = tenant
         .resource_indicators
         .binding()
         .check(&server, &a.resources)
@@ -700,7 +717,7 @@ fn search_actions(
     let start = page_start.min(candidates.len());
     let end = start.saturating_add(page.limit).min(candidates.len());
     let window = &candidates[start..end];
-    let allowed = state
+    let allowed = tenant
         .pipeline
         .would_allow(&engine, &a.chain, &a.call, window, a.now);
     let results: Vec<Value> = window
@@ -860,17 +877,19 @@ fn authorization(headers: &HeaderMap) -> Result<Option<(String, &str)>, ApiError
 /// The first step of an evaluation: parse it and check the bearer.
 fn evaluate_bearer(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     cert: Option<&ClientCertificate>,
     body: &Bytes,
 ) -> Result<(Value, Option<Bearer>), ApiError> {
     let value = parse_json(body)?;
-    let bearer = bearer_auth(state, headers, cert, "/access/v1/evaluation")?;
+    let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluation")?;
     Ok((value, bearer))
 }
 
 fn evaluate(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     mut value: Value,
     bearer: Option<Bearer>,
@@ -888,6 +907,7 @@ fn evaluate(
     )?;
     evaluate_value(
         state,
+        tenant,
         &clients.peps,
         headers,
         &peps.cert,
@@ -1003,13 +1023,14 @@ impl PepKeys {
     /// The lists in force, and the key of the body's assertion, fetched only when `wanted`.
     async fn fetch(
         state: &AppState,
+        tenant: &TenantState,
         headers: &HeaderMap,
         body: &Bytes,
         wanted: bool,
         batch: bool,
         cert: Option<ClientCertificate>,
     ) -> Self {
-        let clients = state.clients.snapshot();
+        let clients = tenant.clients.snapshot();
         // The body as the check reads it: a JSON object whose member written last wins when
         // one is written twice, so this view and the check agree. The top-level
         // `client_assertion` (the only place it may be), `pep_id`, `pep_secret` and
@@ -1124,6 +1145,7 @@ struct Bearer {
 /// header, or HTTP Basic for a PEP).
 fn bearer_auth(
     state: &AppState,
+    tenant: &TenantState,
     headers: &HeaderMap,
     cert: Option<&ClientCertificate>,
     path: &str,
@@ -1141,7 +1163,7 @@ fn bearer_auth(
         None => return Ok(None),
     };
     let now = state.now();
-    let v = state
+    let v = tenant
         .keys()
         .verifier
         .verify_ignoring_resources(token, now)
@@ -1160,7 +1182,7 @@ fn bearer_auth(
         now,
     )?;
     if binding.cert() {
-        crate::cert_binding::check_revocation(&state.clients, &v.chain, cert, now)?;
+        crate::cert_binding::check_revocation(&tenant.clients, &v.chain, cert, now)?;
     }
     let dpop_bound = binding.dpop();
     let jkt = dpop_bound
@@ -1216,6 +1238,7 @@ struct Admitted {
 #[allow(clippy::too_many_arguments)]
 fn admit(
     state: &AppState,
+    tenant: &TenantState,
     peps: &clientauth::Clients,
     headers: &HeaderMap,
     conn: &ConnCert,
@@ -1297,7 +1320,7 @@ fn admit(
         .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
     if let Some(pep) = body_chain_pep {
         chain_value
-            .validate_at(now, state.keys().verifier.max_depth())
+            .validate_at(now, tenant.keys().verifier.max_depth())
             .map_err(|e| {
                 // The code `POST /admin/policies/check` answers a chain that does not validate.
                 ApiError::bad_request("invalid_request", e.to_string()).with_code(INVALID_CHAIN)
@@ -1361,8 +1384,10 @@ fn by_certificate(
 }
 
 /// Decide one evaluation: [`admit`], then the pipeline's decision.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_value(
     state: &AppState,
+    tenant: &TenantState,
     peps: &clientauth::Clients,
     headers: &HeaderMap,
     cert: &ConnCert,
@@ -1370,7 +1395,17 @@ fn evaluate_value(
     pep_by_assertion: Option<&str>,
     raw: Value,
 ) -> Result<EvaluationResponse, ApiError> {
-    evaluate_kept(state, peps, headers, cert, bearer, pep_by_assertion, raw).map(|(r, _)| r)
+    evaluate_kept(
+        state,
+        tenant,
+        peps,
+        headers,
+        cert,
+        bearer,
+        pep_by_assertion,
+        raw,
+    )
+    .map(|(r, _)| r)
 }
 
 /// An allowed evaluation of a batch, kept for the re-check before the batch is answered
@@ -1383,8 +1418,10 @@ struct KeptAllow {
 }
 
 /// [`evaluate_value`], also returning what the re-check of an allowed evaluation needs.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_kept(
     state: &AppState,
+    tenant: &TenantState,
     peps: &clientauth::Clients,
     headers: &HeaderMap,
     cert: &ConnCert,
@@ -1399,7 +1436,16 @@ fn evaluate_kept(
         pep_authenticated,
         resources,
         now,
-    } = admit(state, peps, headers, cert, bearer, pep_by_assertion, raw)?;
+    } = admit(
+        state,
+        tenant,
+        peps,
+        headers,
+        cert,
+        bearer,
+        pep_by_assertion,
+        raw,
+    )?;
     let approval_token = match req.context.as_ref().and_then(|c| c.get("approval_token")) {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) => Some(t.clone()),
@@ -1414,12 +1460,12 @@ fn evaluate_kept(
     // chain's last lease) allow this server, as the proxy checks them on `/mcp/{server}`. A
     // refusal is a `deny` record and `decision: false`, before the pipeline: nothing is
     // charged and no approval is asked for.
-    if let Err(reason) = state
+    if let Err(reason) = tenant
         .resource_indicators
         .binding()
         .check(&call.server, &resources)
     {
-        let decision_id = state
+        let decision_id = tenant
             .pipeline
             .record_rejection(&chain_value, &call, reason, now);
         return Ok((
@@ -1443,7 +1489,7 @@ fn evaluate_kept(
         // PEP's body chain (ADR-0033).
         token_presented: bearer.is_some(),
     };
-    let d = state.pipeline.decide_with(&chain_value, &call, &ctx, now);
+    let d = tenant.pipeline.decide_with(&chain_value, &call, &ctx, now);
     let kept = d.is_allow().then(|| KeptAllow {
         chain: chain_value,
         call: call.clone(),

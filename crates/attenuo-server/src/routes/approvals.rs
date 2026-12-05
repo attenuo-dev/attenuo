@@ -59,6 +59,7 @@ use crate::authz::quarantine::{retry_undo, UndoKind};
 use crate::error::{ApiError, REASON_MISSING_TOKEN};
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// Most approvals one `GET /admin/approvals` page returns; a larger `limit` is a 400.
 pub const MAX_LIST: usize = 500;
@@ -211,11 +212,13 @@ fn with_twins(
 /// [`approval_body`] with [`with_twins`], read off the async runtime.
 async fn user_body(
     state: &Arc<AppState>,
+    tenant: &TenantCtx,
     a: Approval,
     now: OffsetDateTime,
 ) -> Result<Value, ApiError> {
+    let tenant = tenant.clone();
     state
-        .blocking(move |s| Ok(with_twins(s, approval_body(s, &a, now), &a, now)?))
+        .blocking(move |s| Ok(with_twins(s, approval_body(&tenant, &a, now), &a, now)?))
         .await
 }
 
@@ -252,14 +255,14 @@ pub fn approval_token(
 }
 
 /// [`approval_json`] plus `approval_token` while the approval is granted and unexpired.
-fn approval_body(state: &AppState, a: &Approval, now: OffsetDateTime) -> Value {
+fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Value {
     let mut v = approval_json(a, now);
     // An approval held after a change to it was not recorded gets no token: no call could
     // use it.
-    if state.pipeline.quarantine().approval_held(&a.id, now) {
+    if tenant.pipeline.quarantine().approval_held(&a.id, now) {
         return v;
     }
-    if let Some(t) = approval_token(&state.keys().issuer, a, now) {
+    if let Some(t) = approval_token(&tenant.keys().issuer, a, now) {
         v["approval_token"] = json!(t);
     }
     v
@@ -281,12 +284,13 @@ fn load(state: &AppState, id: &str) -> Result<Approval, ApiError> {
 /// Grant or decline `id` as `approver`, then record it. See the module docs for the order.
 fn decide(
     state: &AppState,
+    tenant: &TenantState,
     id: &str,
     grant: bool,
     approver: Approver,
     now: OffsetDateTime,
 ) -> Result<Approval, ApiError> {
-    let quarantine = state.pipeline.quarantine();
+    let quarantine = tenant.pipeline.quarantine();
     if quarantine.approval_held(id, now) {
         // Its request, or an earlier grant of it, was not recorded: it is refused to every
         // call, so a decision would mean nothing.
@@ -342,7 +346,7 @@ fn decide(
             // No grant the log does not show: drop the approval; the agent's retry asks
             // again. Also when the record may be in the log (ADR-0037 section 10): a grant
             // record with no grant behind it lets nothing through.
-            drop_unrecorded_grant(state, &a, grant, now);
+            drop_unrecorded_grant(state, tenant, &a, grant, now);
         }
         // Else nothing was written (Postgres): the approval stays pending, to be decided
         // again.
@@ -360,7 +364,7 @@ fn decide(
         d.recorded();
     }
     state.metrics.approval_decided(grant, approver.method.by());
-    if let Some(n) = &state.approval_notifier {
+    if let Some(n) = &tenant.approval_notifier {
         // Only queues: the answer does not wait for the webhook.
         n.handle().decided(&a);
     }
@@ -369,7 +373,7 @@ fn decide(
         approval = %a.id,
         outcome = if grant { "grant" } else { "decline" },
         by = approver.method.by(),
-        approver = ?state.pipeline.subject_log().show(&approver.subject),
+        approver = ?tenant.pipeline.subject_log().show(&approver.subject),
         tool = ?a.tool,
         "approval decided"
     );
@@ -384,10 +388,16 @@ fn decide(
 /// counted (`undo_failed_total{kind="approval_decision"}`), and for a grant the hold keeps it
 /// from being used until it expires or the server restarts. A decline grants nothing, so a
 /// decline left in the store needs no hold.
-fn drop_unrecorded_grant(state: &AppState, a: &Approval, grant: bool, now: OffsetDateTime) {
+fn drop_unrecorded_grant(
+    state: &AppState,
+    tenant: &TenantState,
+    a: &Approval,
+    grant: bool,
+    now: OffsetDateTime,
+) {
     let removed = retry_undo(|| state.leases.remove_approval(&a.id));
     if grant {
-        state
+        tenant
             .pipeline
             .quarantine()
             .hold_approval(&a.id, a.expires_at, removed.is_err(), now);
@@ -413,15 +423,15 @@ fn required_bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
 }
 
 /// Is `token` one of this server's delegation tokens (by its unverified `iss`)?
-fn is_delegation_token(state: &AppState, token: &str) -> bool {
+fn is_delegation_token(tenant: &TenantState, token: &str) -> bool {
     crate::idp::unverified_issuer(token).as_deref()
-        == Some(state.keys().issuer.config().issuer.as_str())
+        == Some(tenant.keys().issuer.config().issuer.as_str())
 }
 
 /// Check that `id_token` is an ID token of the originating user of `a`'s run. Returns the
 /// verified assertion; does not use the token up.
 async fn verify_user(
-    state: &AppState,
+    tenant: &TenantState,
     a: &Approval,
     id_token: &str,
     now: OffsetDateTime,
@@ -432,11 +442,11 @@ async fn verify_user(
         .first()
         .map(|h| h.agent.0.clone())
         .unwrap_or_default();
-    let verified = state
+    let verified = tenant
         .idps
         .verify_approval(
             id_token,
-            state.approvals_client_id.as_deref(),
+            tenant.approvals_client_id.as_deref(),
             &root_agent,
             now,
         )
@@ -475,6 +485,7 @@ async fn verify_user(
 /// then dropped).
 pub async fn user_decide(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(id): Path<String>,
     headers: HeaderMap,
     Body(body): Body,
@@ -482,7 +493,7 @@ pub async fn user_decide(
     let body: DecideBody = parse_json(&body)?;
     let grant = body.grant()?;
     let token = required_bearer(&headers)?.to_owned();
-    if is_delegation_token(&state, &token) {
+    if is_delegation_token(&tenant, &token) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "agent_token_refused",
@@ -492,7 +503,7 @@ pub async fn user_decide(
     let now = state.now();
     let id2 = id.clone();
     let a = state.blocking(move |s| load(s, &id2)).await?;
-    let verified = verify_user(&state, &a, &token, now).await?;
+    let verified = verify_user(&tenant, &a, &token, now).await?;
     let replay_key = verified.replay_key(&token);
     let replay_until = verified
         .expires_at
@@ -501,15 +512,16 @@ pub async fn user_decide(
         subject: verified.subject.clone(),
         method: ApprovalMethod::IdToken,
     };
+    let deciding = tenant.clone();
     let a = state
         .blocking(move |s| {
             // Used once, like an intake credential: a token the agent saw cannot approve.
             s.replay.use_once(&replay_key, replay_until, now)?;
-            decide(s, &id, grant, approver, now)
+            decide(s, &deciding, &id, grant, approver, now)
         })
         .await?;
     // Only an ID token decides here, so the user sees a twin of another holder.
-    Ok(Json(user_body(&state, a, now).await?))
+    Ok(Json(user_body(&state, &tenant, a, now).await?))
 }
 
 /// `GET /approvals/{id}`: the approval, for its originating user (ID token, not used up) or
@@ -526,6 +538,7 @@ pub async fn user_decide(
 /// with a dead lease; 500 `server_error` when the store fails.
 pub async fn user_get(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(id): Path<String>,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
@@ -534,8 +547,8 @@ pub async fn user_get(
     let now = state.now();
     let id2 = id.clone();
     let a = state.blocking(move |s| load(s, &id2)).await?;
-    if is_delegation_token(&state, &token) {
-        let verified = state
+    if is_delegation_token(&tenant, &token) {
+        let verified = tenant
             .keys()
             .verifier
             .verify_ignoring_resources(&token, now)
@@ -564,18 +577,20 @@ pub async fn user_get(
         }
         // After the run check, so that another run's token learns nothing of the approval.
         if binding.cert() {
-            crate::cert_binding::check_revocation(&state.clients, &verified.chain, cert, now)?;
+            crate::cert_binding::check_revocation(&tenant.clients, &verified.chain, cert, now)?;
         }
         // A token whose lease (or an ancestor's) was revoked or has expired speaks for no
         // agent any more, though its signature still verifies (SR-60): answer it as one of
         // another run.
         let chain = verified.chain.clone();
+        let held = tenant.clone();
         let live = state
             .blocking(move |s| {
                 // A lease held after an undo that failed is not live either.
                 s.leases.check_all(&chain.leases(), now).map(|st| {
                     st.active
-                        && s.pipeline
+                        && held
+                            .pipeline
                             .quarantine()
                             .lease_refusal(&chain.leases(), now)
                             .is_none()
@@ -589,11 +604,13 @@ pub async fn user_get(
         // approvals other holders asked for. On the blocking pool: signing the approval token
         // may wait for an external signer (ADR-0035).
         return Ok(Json(
-            state.blocking(move |s| approval_body(s, &a, now)).await,
+            state
+                .blocking(move |_| approval_body(&tenant, &a, now))
+                .await,
         ));
     }
-    verify_user(&state, &a, &token, now).await?;
-    Ok(Json(user_body(&state, a, now).await?))
+    verify_user(&tenant, &a, &token, now).await?;
+    Ok(Json(user_body(&state, &tenant, a, now).await?))
 }
 
 /// `POST /admin/approvals/{id}` with `{"decision": "grant" | "decline"}`: an operator decides
@@ -611,6 +628,7 @@ pub async fn user_get(
 /// dropped).
 pub async fn admin_decide(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Path(id): Path<String>,
     Body(body): Body,
@@ -624,8 +642,13 @@ pub async fn admin_decide(
                 subject: who.subject(),
                 method: ApprovalMethod::AdminToken,
             };
-            let a = decide(s, &id, grant, approver, now)?;
-            Ok(Json(with_twins(s, approval_body(s, &a, now), &a, now)?))
+            let a = decide(s, &tenant, &id, grant, approver, now)?;
+            Ok(Json(with_twins(
+                s,
+                approval_body(&tenant, &a, now),
+                &a,
+                now,
+            )?))
         })
         .await
 }
@@ -637,13 +660,19 @@ pub async fn admin_decide(
 /// 404 `not_found` for an unknown approval, and 500 `server_error` when the store fails.
 pub async fn admin_get(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let now = state.now();
     state
         .blocking(move |s| {
             let a = load(s, &id)?;
-            Ok(Json(with_twins(s, approval_body(s, &a, now), &a, now)?))
+            Ok(Json(with_twins(
+                s,
+                approval_body(&tenant, &a, now),
+                &a,
+                now,
+            )?))
         })
         .await
 }
@@ -820,7 +849,11 @@ mod tests {
                 ..Default::default()
             };
             let now = state.now();
-            let asked = state.pipeline.decide_with(&chain, &call, &ctx, now);
+            let asked = state
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .decide_with(&chain, &call, &ctx, now);
             let id = asked
                 .approval
                 .expect("an approval is opened")
@@ -836,14 +869,24 @@ mod tests {
                     let (done_tx, done_rx) = std::sync::mpsc::channel();
                     let caller = hook_state.clone();
                     let worker = std::thread::spawn(move || {
-                        let d = caller.pipeline.decide_with(&chain, &call, &ctx, now);
+                        let d = caller
+                            .tenants()
+                            .default_tenant()
+                            .pipeline
+                            .decide_with(&chain, &call, &ctx, now);
                         // The hook may be gone by then.
                         let _ = done_tx.send(());
                         d
                     });
                     // Until the call waits for this record, or (were there no wait) is done.
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while hook_state.pipeline.quarantine().waiting() == 0
+                    while hook_state
+                        .tenants()
+                        .default_tenant()
+                        .pipeline
+                        .quarantine()
+                        .waiting()
+                        == 0
                         && done_rx.try_recv().is_err()
                     {
                         assert!(
@@ -864,7 +907,14 @@ mod tests {
                 subject: "urn:attenuo:admin".into(),
                 method: ApprovalMethod::AdminToken,
             };
-            let decided = decide(&state, &id, true, operator, now);
+            let decided = decide(
+                &state,
+                state.tenants().default_tenant(),
+                &id,
+                true,
+                operator,
+                now,
+            );
             assert_eq!(decided.is_err(), record_fails, "{:?}", decided.err());
             let worker = slot.lock().unwrap().take().expect("the hook ran");
             let d = worker.join().unwrap();
@@ -904,6 +954,8 @@ mod tests {
         };
         let now = state.now();
         let id = state
+            .tenants()
+            .default_tenant()
             .pipeline
             .decide_with(&chain, &call, &ctx, now)
             .approval
@@ -918,12 +970,23 @@ mod tests {
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let caller = hook_state.clone();
                 let worker = std::thread::spawn(move || {
-                    let d = caller.pipeline.decide_with(&chain, &call, &ctx, now);
+                    let d = caller
+                        .tenants()
+                        .default_tenant()
+                        .pipeline
+                        .decide_with(&chain, &call, &ctx, now);
                     let _ = done_tx.send(());
                     d
                 });
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while hook_state.pipeline.quarantine().waiting() == 0 && done_rx.try_recv().is_err()
+                while hook_state
+                    .tenants()
+                    .default_tenant()
+                    .pipeline
+                    .quarantine()
+                    .waiting()
+                    == 0
+                    && done_rx.try_recv().is_err()
                 {
                     assert!(
                         std::time::Instant::now() < deadline,
@@ -940,7 +1003,14 @@ mod tests {
             method: ApprovalMethod::AdminToken,
         };
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decide(&state, &id, true, operator, now)
+            decide(
+                &state,
+                state.tenants().default_tenant(),
+                &id,
+                true,
+                operator,
+                now,
+            )
         }));
         assert!(stopped.is_err());
         let d = slot
@@ -952,14 +1022,24 @@ mod tests {
             .unwrap();
         assert!(!d.is_allow(), "{d:#?}");
         assert_eq!(d.reason, attenuo_core::REASON_APPROVAL_INVALID, "{d:#?}");
-        assert!(state.pipeline.quarantine().approval_held(&id, now));
+        assert!(state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .quarantine()
+            .approval_held(&id, now));
         // Seen like a failed undo: counted, and on `/readyz`.
         let metrics = state.metrics.render();
         assert!(
             metrics.contains("attenuo_undo_failed_total{kind=\"approval_decision\"} 1\n"),
             "{metrics}"
         );
-        assert!(state.pipeline.quarantine().undo_failed(now));
+        assert!(state
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .quarantine()
+            .undo_failed(now));
     }
 
     /// A finished approval (consumed, declined, or expired) looks nothing up, so a page of

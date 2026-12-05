@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::config::is_loopback_host;
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// `GET /healthz`
 ///
@@ -34,8 +35,8 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> (axum::http::StatusC
 
 /// `GET /.well-known/jwks.json`: the issuer's Ed25519 public key, so other verifiers can check
 /// attenuo tokens without sharing a PEM out of band.
-pub async fn jwks(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(state.keys().jwks.clone())
+pub async fn jwks(tenant: TenantCtx) -> Json<Value> {
+    Json(tenant.keys().jwks.clone())
 }
 
 /// `GET /.well-known/authzen-configuration`: AuthZEN 1.0 PDP metadata (sections 9.1.1 and 9.2).

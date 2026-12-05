@@ -913,6 +913,8 @@ impl Server {
     /// The delegation chain of `token`, as a PEP that verified it would send it.
     fn chain_of(&self, token: &str) -> attenuo_core::DelegationChain {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify_ignoring_resources(token, OffsetDateTime::now_utc())

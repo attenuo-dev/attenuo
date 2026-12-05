@@ -1689,9 +1689,15 @@ async fn a_refused_takeover_puts_every_set_back() {
         return;
     };
     let (a, b) = two_paused(&db).await;
-    let policy = b.state().pipeline.policy().snapshot();
+    let policy = b
+        .state()
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .policy()
+        .snapshot();
     let operators = b.state().admin_credentials.snapshot();
-    let keys = b.state().keys.snapshot();
+    let keys = b.state().tenants().default_tenant().keys.snapshot();
     let kid = b.state().audit.checkpoint_signer_kid();
     // New keys, a new policy and a new operator, then agents that fail the reload: the agents
     // reload comes after the keys, policies and operators.
@@ -1716,7 +1722,15 @@ async fn a_refused_takeover_puts_every_set_back() {
     assert_eq!(b.ready().await, None, "served after a refused reload");
     let state = b.state();
     assert!(
-        Arc::ptr_eq(&state.pipeline.policy().snapshot(), &policy),
+        Arc::ptr_eq(
+            &state
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .policy()
+                .snapshot(),
+            &policy
+        ),
         "the policy stayed"
     );
     assert!(
@@ -1724,7 +1738,7 @@ async fn a_refused_takeover_puts_every_set_back() {
         "the operators stayed"
     );
     assert!(
-        Arc::ptr_eq(&state.keys.snapshot(), &keys),
+        Arc::ptr_eq(&state.tenants().default_tenant().keys.snapshot(), &keys),
         "the keys stayed"
     );
     assert_eq!(
@@ -2140,9 +2154,9 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         &["agent-a"],
     );
     let (in_force, signer, clients, trust) = (
-        a.state().keys.snapshot(),
+        a.state().tenants().default_tenant().keys.snapshot(),
         a.state().audit.checkpoint_signer_kid(),
-        a.state().clients.snapshot(),
+        a.state().tenants().default_tenant().clients.snapshot(),
         a.state().audit.checkpoint_trust(),
     );
     for (what, held) in [("keys", keys), ("agents", agents)] {
@@ -2154,7 +2168,10 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         );
     }
     assert!(
-        Arc::ptr_eq(&a.state().keys.snapshot(), &in_force),
+        Arc::ptr_eq(
+            &a.state().tenants().default_tenant().keys.snapshot(),
+            &in_force
+        ),
         "keys swapped"
     );
     assert_eq!(
@@ -2168,7 +2185,10 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         "the trusted checkpoint keys changed"
     );
     assert!(
-        Arc::ptr_eq(&a.state().clients.snapshot(), &clients),
+        Arc::ptr_eq(
+            &a.state().tenants().default_tenant().clients.snapshot(),
+            &clients
+        ),
         "agents swapped"
     );
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
@@ -2177,7 +2197,9 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     // takes the lease back in term 5; they reach their swap before term 5's takeover reload.
     let (_, before) = a.get("/admin/audit?order=desc&limit=1").await;
     let head = before["entries"][0]["seq"].as_u64().unwrap();
-    let policy_lock = Arc::clone(&a.state().policy_reload).lock_owned().await;
+    let policy_lock = Arc::clone(&a.state().tenants().default_tenant().policy_reload)
+        .lock_owned()
+        .await;
     let operators_lock = Arc::clone(&a.state().operators_reload).lock_owned().await;
     let policies = Held::start(&a, "POST", "/admin/policies/reload", ADMIN, &[], &json!({})).await;
     let operators = Held::start(
@@ -2205,7 +2227,12 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         &["agent-a"],
     );
     let (policy, operators_in_force) = (
-        a.state().pipeline.policy().snapshot(),
+        a.state()
+            .tenants()
+            .default_tenant()
+            .pipeline
+            .policy()
+            .snapshot(),
         a.state().admin_credentials.snapshot(),
     );
     drop(policy_lock);
@@ -2220,7 +2247,15 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     }
     // Nothing swapped (term 5's takeover reload has not run: no request asked for it).
     assert!(
-        Arc::ptr_eq(&a.state().pipeline.policy().snapshot(), &policy),
+        Arc::ptr_eq(
+            &a.state()
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .policy()
+                .snapshot(),
+            &policy
+        ),
         "policies swapped"
     );
     assert!(
@@ -2396,7 +2431,7 @@ async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
     });
     checkpoint_every(&db, 1000);
     let (keys, signer, trust) = (
-        a.state().keys.snapshot(),
+        a.state().tenants().default_tenant().keys.snapshot(),
         a.state().audit.checkpoint_signer_kid(),
         a.state().audit.checkpoint_trust(),
     );
@@ -2422,7 +2457,7 @@ async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
         "{v}"
     );
     assert!(
-        Arc::ptr_eq(&a.state().keys.snapshot(), &keys),
+        Arc::ptr_eq(&a.state().tenants().default_tenant().keys.snapshot(), &keys),
         "keys swapped"
     );
     assert_eq!(a.state().audit.checkpoint_signer_kid(), signer);
@@ -2516,7 +2551,7 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
         b"permit(principal, action, resource);",
     );
     let (keys, signer) = (
-        b.state().keys.snapshot(),
+        b.state().tenants().default_tenant().keys.snapshot(),
         b.state().audit.checkpoint_signer_kid(),
     );
     let stalled = a.stall();
@@ -2549,7 +2584,7 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
     assert_eq!(b.fence().admitted(), None);
     assert!(!b.fence().background_allowed());
     assert!(
-        Arc::ptr_eq(&b.state().keys.snapshot(), &keys),
+        Arc::ptr_eq(&b.state().tenants().default_tenant().keys.snapshot(), &keys),
         "the keys were not put back"
     );
     assert_eq!(b.state().audit.checkpoint_signer_kid(), signer);
@@ -2917,7 +2952,13 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     });
     has.recv_timeout(Duration::from_secs(30)).unwrap();
     // The policies step reads its file, then waits for the head on the blocking pool.
-    let policy = b.state().pipeline.policy().snapshot();
+    let policy = b
+        .state()
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .policy()
+        .snapshot();
     drop(held);
     tokio::time::timeout(Duration::from_secs(30), first)
         .await
@@ -2943,7 +2984,15 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
     let _ = unlock.send(());
     locker.join().unwrap();
     assert!(
-        Arc::ptr_eq(&b.state().pipeline.policy().snapshot(), &policy),
+        Arc::ptr_eq(
+            &b.state()
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .policy()
+                .snapshot(),
+            &policy
+        ),
         "the step cut off swapped the policies"
     );
     // The step down is carried out; the next takeover is a new term.
@@ -3066,7 +3115,8 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
     let row = newest_in_force(&db).await.expect("the digests in force");
     assert_eq!((row.epoch, row.seq), (1, 1));
     assert_eq!(Some(row.node_id.as_str()), a.state().leadership.node_id());
-    row.verify(&a.state().keys().checkpoint_keys).unwrap();
+    row.verify(&a.state().tenants().default_tenant().keys().checkpoint_keys)
+        .unwrap();
     let mine = cluster(&a).await;
     assert_eq!(
         serde_json::from_str::<Value>(&row.digests).unwrap(),
@@ -3166,7 +3216,13 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
     assert_eq!(gauge(&b, 0), 0);
 
     let head = head_of(&a).await;
-    let policy = b.state().pipeline.policy().snapshot();
+    let policy = b
+        .state()
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .policy()
+        .snapshot();
     let stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
@@ -3178,7 +3234,15 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
     assert_eq!(mismatches(&b, 0), 0);
     assert_eq!(takeover_count(&b, false), 1);
     assert!(
-        Arc::ptr_eq(&b.state().pipeline.policy().snapshot(), &policy),
+        Arc::ptr_eq(
+            &b.state()
+                .tenants()
+                .default_tenant()
+                .pipeline
+                .policy()
+                .snapshot(),
+            &policy
+        ),
         "the reloaded policy was not put back"
     );
     // The leader's file reaches the standby's disk: it takes over at its next try.

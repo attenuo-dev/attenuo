@@ -470,6 +470,8 @@ impl Harness {
 
     fn claims(&self, token: &str) -> attenuo_token::Claims {
         self.state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(token, self.now())
@@ -630,6 +632,8 @@ async fn an_svid_from_the_bundle_authenticates_its_agent() {
         let r = h.last("token.root").await;
         let requested = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(a.access_token(), h.now())

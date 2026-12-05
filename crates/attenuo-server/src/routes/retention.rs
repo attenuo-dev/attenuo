@@ -29,6 +29,7 @@ use crate::config::PruneMode;
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// Default page of `GET /admin/audit/anchors`.
 const DEFAULT_ANCHOR_PAGE: usize = 50;
@@ -180,6 +181,7 @@ pub struct PruneBody {
 /// `server_error` when the audit log fails (nothing is written).
 pub async fn prune(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -245,7 +247,7 @@ pub async fn prune(
                     ..
                 })
             ) {
-                crate::audit_export::note_prune_held(s);
+                crate::audit_export::note_prune_held(s, &tenant);
             }
             // Below the boundary: answer with it, as every other 410 `audit_pruned` does.
             Ok::<_, AuditError>(match done {

@@ -189,11 +189,14 @@ pub(crate) fn agents_digest(clients: &crate::clientauth::ClientSets) -> String {
 
 /// The digests of what this node enforces now, from memory.
 pub fn in_memory(state: &AppState) -> Digests {
+    // The default tenant's sets: the only tenant (PR 6 of the multi-tenancy plan adds the
+    // digests of the others).
+    let tenant = state.tenants().default_tenant();
     let mut d = Digests::default();
-    d.set("keys", keys_digest(&state.keys()));
+    d.set("keys", keys_digest(&tenant.keys()));
     d.set(
         "policies",
-        state
+        tenant
             .loaded_policies
             .snapshot()
             .sha256
@@ -204,7 +207,7 @@ pub fn in_memory(state: &AppState) -> Digests {
         "operators",
         state.admin_credentials.snapshot().fingerprint(),
     );
-    d.set("agents", agents_digest(&state.clients.snapshot()));
+    d.set("agents", agents_digest(&tenant.clients.snapshot()));
     d.set("tls", tls_digest(state));
     d
 }
@@ -265,8 +268,9 @@ impl OnDisk {
 /// A file that cannot be read or that a reload would refuse, as text.
 pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     let mut d = in_memory(state);
-    let mut keys = Some(state.keys().checkpoint_keys.clone());
-    if let Some(path) = state.policies_path.clone() {
+    let tenant = state.tenants().default_tenant();
+    let mut keys = Some(tenant.keys().checkpoint_keys.clone());
+    if let Some(path) = tenant.policies_path.clone() {
         let text = tokio::fs::read_to_string(&path)
             .await
             .map_err(|e| format!("policies: reading {}: {e}", path.display()))?;
@@ -279,7 +283,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
             .map_err(|e| format!("keys: {e:#}"))?;
         // Keys: as the keys reload reads them.
-        let current = state.keys();
+        let current = tenant.keys();
         let issuer = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
             // Reading the keys of a Vault issuer connects to Vault: not between takeovers.
             (Some(_), _) => None,
@@ -315,8 +319,9 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         d.set("operators", operators.fingerprint());
         // Agents and PEPs: as the agents reload checks them (it reads the CA files and CRLs).
         let (agents, peps) = (file.agents.clone(), file.peps.clone());
+        let rules = Arc::clone(tenant);
         let clients = state
-            .blocking(move |s| s.client_rules.check(&agents, &peps, s.now()))
+            .blocking(move |s| rules.client_rules.check(&agents, &peps, s.now()))
             .await
             .map_err(|e| format!("agents: {e:#}"))?
             .0;
@@ -676,7 +681,12 @@ async fn promote_on_postgres(
         .map_err(|e| format!("the digests in force could not be read: {e}"))?
         .flatten();
     let node = state.leadership.node_id().unwrap_or_default().to_owned();
-    let keys = state.keys().checkpoint_keys.clone();
+    let keys = state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .checkpoint_keys
+        .clone();
     // What differs from the digests in force: every set when their record does not verify
     // under a key the file lists, or does not parse.
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<&str>) = match &found
@@ -825,7 +835,7 @@ async fn promote_on_postgres(
                 .begin_change()
                 .map_err(|e| format!("the promotion could not begin ({e}): the node does not serve"))?;
             if let Err(e) =
-                change.record_in_force(epoch, &json, &s.keys().issuer.detached_signer())
+                change.record_in_force(epoch, &json, &s.tenants().default_tenant().keys().issuer.detached_signer())
             {
                 let why = format!("the digests in force could not be recorded: {e}");
                 let _ = change.abandon(e);
@@ -902,7 +912,13 @@ impl Drop for InForceWrite<'_> {
             if let Err(e) = store.record_in_force(
                 self.epoch,
                 &digests.json(),
-                &self.state.keys().issuer.detached_signer(),
+                &self
+                    .state
+                    .tenants()
+                    .default_tenant()
+                    .keys()
+                    .issuer
+                    .detached_signer(),
             ) {
                 tracing::error!(
                     error = %e,
@@ -1045,7 +1061,12 @@ impl<'a> Reload<'a> {
         let signer = match signer {
             Some(s) => s,
             None => {
-                own = state.keys().issuer.detached_signer();
+                own = state
+                    .tenants()
+                    .default_tenant()
+                    .keys()
+                    .issuer
+                    .detached_signer();
                 &own
             }
         };

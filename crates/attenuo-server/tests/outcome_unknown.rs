@@ -390,7 +390,15 @@ async fn a_renewal_whose_record_may_be_in_the_log_is_undone() {
 #[tokio::test]
 async fn a_policy_reload_whose_record_may_be_in_the_log_is_not_applied() {
     let h = Harness::start().await;
-    let loaded = || h.state.loaded_policies.snapshot().sha256.clone();
+    let loaded = || {
+        h.state
+            .tenants()
+            .default_tenant()
+            .loaded_policies
+            .snapshot()
+            .sha256
+            .clone()
+    };
     let before = loaded();
     std::fs::write(h.dir.path().join("policies.cedar"), POLICY_V2).unwrap();
     for fault in [CommitFault::ErrorAfterCommit, CommitFault::AutoRolledBack] {
@@ -686,6 +694,8 @@ fn assert_issued_lease_refused(h: &Harness, tool: &str) -> LeaseId {
     assert!(row.is_active(now));
     let (reason, _) = h
         .state
+        .tenants()
+        .default_tenant()
         .pipeline
         .check_leases(&chain_over(&lease, now), now)
         .unwrap_err();
@@ -726,6 +736,8 @@ async fn a_root_mint_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
     let now = h.state.now();
     assert!(h
         .state
+        .tenants()
+        .default_tenant()
         .pipeline
         .check_leases(&chain_over(&LeaseId::new(other), now), now)
         .is_ok());
@@ -751,6 +763,8 @@ async fn an_exchange_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
     let now = h.state.now();
     assert!(h
         .state
+        .tenants()
+        .default_tenant()
         .pipeline
         .check_leases(&chain_over(&LeaseId::new(root_lease), now), now)
         .is_ok());
@@ -843,8 +857,20 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
     // Before the old expiry the lease is live; from it on the added time is refused, though
     // the store holds the new expiry.
     let inside = previous - time::Duration::seconds(1);
-    assert!(h.state.pipeline.check_leases(&chain, inside).is_ok());
-    let (reason, _) = h.state.pipeline.check_leases(&chain, previous).unwrap_err();
+    assert!(h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .check_leases(&chain, inside)
+        .is_ok());
+    let (reason, _) = h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .check_leases(&chain, previous)
+        .unwrap_err();
     assert_eq!(reason, "lease_expired");
     let between = previous + (renewed - previous) / 2;
     assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
@@ -853,6 +879,8 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
         .is_active(between));
     assert_eq!(
         h.state
+            .tenants()
+            .default_tenant()
             .pipeline
             .check_leases(&chain, between)
             .unwrap_err()
@@ -862,7 +890,13 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
     // A renewal that is recorded covers the store's expiry again: the hold goes.
     let (status, v) = h.send("/token/renew", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert!(h.state.pipeline.check_leases(&chain, between).is_ok());
+    assert!(h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .check_leases(&chain, between)
+        .is_ok());
     let r = h.readyz().await;
     assert!(r["checks"].get("undo").is_none(), "{r}");
 }
@@ -878,7 +912,12 @@ fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
         .unwrap();
     let chain = chain_over(&lease, now);
     let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
-    let d = h.state.pipeline.decide_with(&chain, &call, &ctx(), now);
+    let d = h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .decide_with(&chain, &call, &ctx(), now);
     let id = d
         .approval
         .as_ref()
@@ -941,7 +980,12 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
     // The agent's identical retry finds the grant and is refused, and the approval is
     // consumed by that refusal, so it is gone for good.
     let now = h.state.now();
-    let d = h.state.pipeline.decide_with(&chain, &call, &ctx(), now);
+    let d = h
+        .state
+        .tenants()
+        .default_tenant()
+        .pipeline
+        .decide_with(&chain, &call, &ctx(), now);
     assert!(!d.is_allow(), "{d:#?}");
     assert_eq!(d.reason, "approval_invalid", "{d:#?}");
     assert_eq!(
@@ -1079,6 +1123,8 @@ async fn a_held_approval_or_lease_shows_no_approval_token() {
     let now = h.state.now();
     let chain = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify_ignoring_resources(&token, now)
@@ -1086,10 +1132,12 @@ async fn a_held_approval_or_lease_shows_no_approval_token() {
         .chain;
     let call = attenuo_core::ToolCall::new("github", "delete_repo", json!({"repo": "x"}));
     let ask = |chain: &DelegationChain| {
-        let d = h
-            .state
-            .pipeline
-            .decide_with(chain, &call, &ctx(), h.state.now());
+        let d = h.state.tenants().default_tenant().pipeline.decide_with(
+            chain,
+            &call,
+            &ctx(),
+            h.state.now(),
+        );
         d.approval
             .as_ref()
             .unwrap_or_else(|| panic!("an approval is opened: {d:#?}"))
@@ -1109,10 +1157,12 @@ async fn a_held_approval_or_lease_shows_no_approval_token() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert!(v.get("approval_token").is_some(), "{v}");
     // Use it, so that the next ask opens a new approval.
-    let d = h
-        .state
-        .pipeline
-        .decide_with(&chain, &call, &ctx(), h.state.now());
+    let d = h.state.tenants().default_tenant().pipeline.decide_with(
+        &chain,
+        &call,
+        &ctx(),
+        h.state.now(),
+    );
     assert!(d.is_allow(), "{d:#?}");
 
     // A grant that is neither recorded nor removed: no approval token.

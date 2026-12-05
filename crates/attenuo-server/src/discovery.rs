@@ -45,7 +45,7 @@ use std::sync::Arc;
 use attenuo_token::{AUTHORIZATION_DETAILS_TYPE, TOKEN_EXCHANGE_GRANT_TYPE};
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
@@ -55,7 +55,7 @@ use crate::config::{
     CLIENT_ASSERTION_ALGS,
 };
 use crate::idp::JWT_BEARER_GRANT_TYPE;
-use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 
 /// Path of the Protected Resource Metadata of the base URL (RFC 9728 §3); the metadata of
 /// `/mcp/{server}` is at this path followed by `/mcp/{server}` (§3.1).
@@ -447,13 +447,13 @@ fn not_found() -> Response {
 }
 
 /// The documents, when on.
-fn discovery(state: &AppState) -> Option<&Arc<Discovery>> {
-    state.oauth_discovery.as_ref()
+fn discovery(tenant: &TenantState) -> Option<&Arc<Discovery>> {
+    tenant.oauth_discovery.as_ref()
 }
 
 /// `GET /.well-known/oauth-protected-resource`: the RFC 9728 metadata of the base URL.
-pub async fn protected_resource_root(State(state): State<Arc<AppState>>) -> Response {
-    match discovery(&state) {
+pub async fn protected_resource_root(tenant: TenantCtx) -> Response {
+    match discovery(&tenant) {
         Some(d) => document(&d.root),
         None => not_found(),
     }
@@ -463,10 +463,10 @@ pub async fn protected_resource_root(State(state): State<Arc<AppState>>) -> Resp
 /// `/mcp/{server}`. A name that is not an `[[upstreams]]` entry, or not UTF-8, is `404` with
 /// an empty body, as an unknown path; the name is not logged or echoed.
 pub async fn protected_resource_server(
-    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     server: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let doc = discovery(&state)
+    let doc = discovery(&tenant)
         .zip(server.ok())
         .and_then(|(d, Path(name))| d.servers.get(&name));
     match doc {
@@ -476,8 +476,8 @@ pub async fn protected_resource_server(
 }
 
 /// `GET /.well-known/oauth-authorization-server`: the RFC 8414 metadata of the issuer.
-pub async fn authorization_server_metadata(State(state): State<Arc<AppState>>) -> Response {
-    match discovery(&state) {
+pub async fn authorization_server_metadata(tenant: TenantCtx) -> Response {
+    match discovery(&tenant) {
         Some(d) => document(&d.authorization_server),
         None => not_found(),
     }

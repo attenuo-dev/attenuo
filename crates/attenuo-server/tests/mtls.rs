@@ -400,6 +400,8 @@ impl Harness {
         let (root, _) = self.root().await;
         let chain = self
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(&root, now())
@@ -602,7 +604,14 @@ async fn an_agent_authenticates_with_its_certificate() {
         .await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     let root = a.body["access_token"].as_str().unwrap();
-    let verified = h.state.keys().verifier.verify(root, now()).unwrap();
+    let verified = h
+        .state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .verifier
+        .verify(root, now())
+        .unwrap();
     assert_eq!(verified.chain.hops[0].agent.0, "planner");
     let requested = verified.chain.hops[0].capabilities.clone();
     let digest = |how: &str, cert: Option<&ClientCert>| {
@@ -630,6 +639,8 @@ async fn an_agent_authenticates_with_its_certificate() {
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
         let child = h
             .state
+            .tenants()
+            .default_tenant()
             .keys()
             .verifier
             .verify(a.body["access_token"].as_str().unwrap(), now())
@@ -998,6 +1009,8 @@ async fn a_body_credential_decides_over_the_certificate() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     let lease = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(&root, now())
@@ -1772,6 +1785,8 @@ async fn pki_agents_and_peps_authenticate_by_name() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     let verified = h
         .state
+        .tenants()
+        .default_tenant()
         .keys()
         .verifier
         .verify(a.body["access_token"].as_str().unwrap(), now())

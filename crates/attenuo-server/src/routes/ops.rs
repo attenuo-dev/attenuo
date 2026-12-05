@@ -9,6 +9,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// How long a failed audit append keeps `/readyz` failing when no append succeeds after it
 /// (see [`readyz`]).
@@ -76,7 +77,10 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// not lead). A leader that has just taken over shows
 /// `checks.dpop_restart_fence` = `"fenced"` while its DPoP fence refuses every proof made now,
 /// and is still ready: there the fence holds [`leaderz`] instead.
-pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+pub async fn readyz(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> (StatusCode, Json<Value>) {
     let leadership = &state.leadership;
     if leadership.has_lease() && !leadership.is_serving() {
         return standby_readyz(&state);
@@ -181,12 +185,12 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
         (
             "approval_notifier",
             "[approvals.notify]",
-            state.approval_notifier.as_ref().map(|n| n.status()),
+            tenant.approval_notifier.as_ref().map(|n| n.status()),
         ),
         (
             "lease_notifier",
             "[leases.notify]",
-            state.lease_notifier.as_ref().map(|n| n.status()),
+            tenant.lease_notifier.as_ref().map(|n| n.status()),
         ),
     ];
     for (check, section, status) in notifiers {
@@ -209,7 +213,7 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
     // The probe is not authenticated, so it says no more than that; each sink's state and
     // lag are on `GET /admin/audit/export/sinks`, and a change of state is logged by the
     // sink itself, not on each probe.
-    if let Some(export) = &state.audit_export {
+    if let Some(export) = &tenant.audit_export {
         let any = export.status().iter().any(|s| s.degraded);
         let degraded = any || body["degraded"].as_bool().unwrap_or(false);
         body["degraded"] = json!(degraded);
@@ -230,7 +234,7 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Val
     // in memory (`authz::quarantine`) until it expires or the server restarts. Degraded,
     // never not ready: a restart would drop the hold. The member is absent otherwise; the
     // error log names each lease or approval.
-    if state.pipeline.quarantine().undo_failed(state.now()) {
+    if tenant.pipeline.quarantine().undo_failed(state.now()) {
         body["degraded"] = json!(true);
         body["checks"]["undo"] = json!("failed");
     }
