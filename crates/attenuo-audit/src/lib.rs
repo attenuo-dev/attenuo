@@ -30,6 +30,7 @@ pub mod audit_store;
 pub mod budget;
 mod chain_engine;
 pub mod checkpoint;
+pub mod console;
 pub mod error;
 pub mod export;
 pub mod fsutil;
@@ -60,6 +61,10 @@ pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use checkpoint::{
     verify_with_checkpoints, Anchor, BadAnchor, BadCheckpoint, Checkpoint, CheckpointKeys,
     CheckpointTrust, SignedVerifyReport, Start, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT, PRUNE_TOOL,
+};
+pub use console::{
+    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
+    CONSOLE_PRUNE_BATCH,
 };
 pub use error::{AuditError, DatabaseError};
 pub use export::{

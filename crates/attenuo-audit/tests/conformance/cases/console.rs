@@ -1,0 +1,578 @@
+//! The console's sign-ins in progress and sessions (`ConsoleSessionStore`, schema 12): a
+//! sign-in is taken once and not after it ends; one client address keeps at most its share and
+//! a full table makes room from the address that holds the most; a session ends by idle time,
+//! by its absolute end and when the clock went back; the per-account cap ends the least
+//! recently used session and the total cap refuses with nothing changed; a delete, the live
+//! count and the bounded prune. The concurrent cases start their threads on a barrier: two
+//! callbacks with one `state` (exactly one has it), creates of one account at once (never more
+//! than its cap, never past the total), a touch racing a delete (gone once both returned).
+//!
+//! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
+//! second run for another tenant.
+
+use std::sync::Barrier;
+
+use attenuo_audit::{
+    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleSession, ConsoleSessionStore, SessionPut,
+};
+use serde_json::{json, Map};
+
+use crate::factory::{Db, Factory};
+use crate::harness::other_handle;
+
+const NOW: i64 = 1_800_000_000;
+
+const LIMITS: ConsoleLimits = ConsoleLimits {
+    idle_seconds: 900,
+    touch_every_seconds: 60,
+    clock_step_seconds: 60,
+    max_sessions: 6,
+    max_sessions_per_subject: 3,
+    max_pending_logins: 8,
+    max_pending_logins_per_client: 3,
+};
+
+fn key(tag: u8, n: u32) -> [u8; 32] {
+    let mut k = [tag; 32];
+    k[..4].copy_from_slice(&n.to_be_bytes());
+    k
+}
+
+fn login(n: u32, client: &str, at: i64) -> ConsoleLogin {
+    ConsoleLogin {
+        state_sha256: key(0x51, n),
+        binding_sha256: key(0xb1, n),
+        client: client.into(),
+        created_at: at,
+        expires_at: at + 600,
+    }
+}
+
+fn session(n: u32, subject: &str, at: i64) -> ConsoleSession {
+    let mut claims = Map::new();
+    claims.insert("groups".into(), json!(["staff", "attenuo-admins"]));
+    ConsoleSession {
+        id_sha256: key(0x5e, n),
+        issuer: "https://idp.example".into(),
+        subject: subject.into(),
+        display: format!("{subject} example"),
+        claims,
+        role: "admin".into(),
+        csrf_sha256: key(0xc5, n),
+        auth_time: Some(at - 5),
+        acr: Some("urn:test:mfa".into()),
+        created_at: at,
+        last_seen: at,
+        expires_at: at + 8 * 3600,
+    }
+}
+
+fn s(db: &Db) -> &dyn ConsoleSessionStore {
+    &*db.raw
+}
+
+/// Whether the sign-in `n` is still there: taking it says so (and uses it up).
+fn taken(db: &Db, n: u32, now: i64) -> bool {
+    s(db)
+        .console_take_login(&key(0x51, n), &LIMITS, now)
+        .unwrap()
+        .is_some()
+}
+
+pub fn logins_are_taken_once(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let l = login(1, "192.0.2.1", NOW);
+    assert_eq!(s(&db).console_put_login(&l, &LIMITS, NOW).unwrap(), 0);
+    // The same state twice is a fault, never a second sign-in.
+    assert!(
+        s(&db).console_put_login(&l, &LIMITS, NOW).is_err(),
+        "{name}"
+    );
+    let got = s(&db)
+        .console_take_login(&l.state_sha256, &LIMITS, NOW + 10)
+        .unwrap();
+    assert_eq!(got.as_ref(), Some(&l), "{name}: every field read back");
+    assert!(!taken(&db, 1, NOW + 10), "{name}: used once");
+    assert!(!taken(&db, 99, NOW), "{name}: unknown");
+    // At its end it cannot be completed, and the take removes it all the same.
+    s(&db)
+        .console_put_login(&login(2, "192.0.2.1", NOW), &LIMITS, NOW)
+        .unwrap();
+    assert!(!taken(&db, 2, NOW + 600), "{name}: ended");
+    s(&db)
+        .console_put_login(&login(2, "192.0.2.1", NOW + 600), &LIMITS, NOW + 600)
+        .unwrap();
+    assert!(
+        taken(&db, 2, NOW + 1199),
+        "{name}: the take removed the ended row"
+    );
+    // Made more than the clock step after now (the clock went back): refused.
+    s(&db)
+        .console_put_login(&login(3, "192.0.2.1", NOW), &LIMITS, NOW)
+        .unwrap();
+    assert!(
+        !taken(&db, 3, NOW - 61),
+        "{name}: the clock went back a minute"
+    );
+    s(&db)
+        .console_put_login(&login(4, "192.0.2.1", NOW), &LIMITS, NOW)
+        .unwrap();
+    assert!(taken(&db, 4, NOW - 60), "{name}: within the step");
+}
+
+pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let a = "198.51.100.7";
+    // One client: its fourth sign-in makes its oldest give way, and only its own.
+    s(&db)
+        .console_put_login(&login(100, "203.0.113.9", NOW), &LIMITS, NOW)
+        .unwrap();
+    for n in 1..=3 {
+        let t = NOW + i64::from(n);
+        assert_eq!(
+            s(&db)
+                .console_put_login(&login(n, a, t), &LIMITS, t)
+                .unwrap(),
+            0,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(4, a, NOW + 4), &LIMITS, NOW + 4)
+            .unwrap(),
+        1,
+        "{name}"
+    );
+    assert!(
+        !taken(&db, 1, NOW + 5),
+        "{name}: the client's oldest gave way"
+    );
+    for n in [2, 3, 4, 100] {
+        assert!(taken(&db, n, NOW + 5), "{name}: {n} kept");
+    }
+
+    // A full table: eight sign-ins from three clients (3, 3, 2).
+    let db = f.open();
+    let clients = ["192.0.2.10", "192.0.2.11", "192.0.2.12"];
+    let mut n = 0;
+    for (c, count) in clients.iter().zip([3, 3, 2]) {
+        for _ in 0..count {
+            n += 1;
+            let t = NOW + i64::from(n);
+            s(&db)
+                .console_put_login(&login(n, c, t), &LIMITS, t)
+                .unwrap();
+        }
+    }
+    // A new client is let in: the oldest sign-in of a client holding the most (the first,
+    // whose oldest is oldest) gives way.
+    let t = NOW + 20;
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(50, "192.0.2.99", t), &LIMITS, t)
+            .unwrap(),
+        1,
+        "{name}"
+    );
+    assert!(
+        !taken(&db, 1, t),
+        "{name}: the heaviest client's oldest gave way"
+    );
+    // Next: the second client now holds the most.
+    let t = NOW + 21;
+    s(&db)
+        .console_put_login(&login(51, "192.0.2.98", t), &LIMITS, t)
+        .unwrap();
+    assert!(!taken(&db, 4, t), "{name}");
+    for kept in [2, 3, 5, 6, 7, 8, 50, 51] {
+        assert!(taken(&db, kept, t), "{name}: {kept} kept");
+    }
+
+    // Ended sign-ins are dropped before anything live gives way.
+    let db = f.open();
+    for n in 1..=8 {
+        let c = format!("192.0.2.{n}");
+        s(&db)
+            .console_put_login(&login(n, &c, NOW), &LIMITS, NOW)
+            .unwrap();
+    }
+    let later = NOW + 600;
+    assert_eq!(
+        s(&db)
+            .console_put_login(&login(9, "192.0.2.1", later), &LIMITS, later)
+            .unwrap(),
+        0,
+        "{name}: every old one ended, nothing live gave way"
+    );
+    assert!(taken(&db, 9, later), "{name}");
+}
+
+pub fn sessions_end_by_idle_absolute_and_a_clock_step(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let id = key(0x5e, 1);
+    assert_eq!(
+        s(&db)
+            .console_create_session(&session(1, "alice", NOW), &LIMITS, NOW)
+            .unwrap(),
+        SessionPut::Created { ended: 0 },
+        "{name}"
+    );
+    let got = s(&db).console_touch_session(&id, &LIMITS, NOW).unwrap();
+    assert_eq!(
+        got,
+        Some(session(1, "alice", NOW)),
+        "{name}: every field read back"
+    );
+    // Within the minute, last_seen is not written; at it, it is.
+    let got = s(&db)
+        .console_touch_session(&id, &LIMITS, NOW + 59)
+        .unwrap();
+    assert_eq!(got.unwrap().last_seen, NOW, "{name}");
+    let got = s(&db)
+        .console_touch_session(&id, &LIMITS, NOW + 60)
+        .unwrap();
+    assert_eq!(got.unwrap().last_seen, NOW + 60, "{name}");
+    // Idle: 900 s after the last written last_seen.
+    assert!(s(&db)
+        .console_touch_session(&id, &LIMITS, NOW + 959)
+        .unwrap()
+        .is_some());
+    assert!(
+        s(&db)
+            .console_touch_session(&id, &LIMITS, NOW + 959 + 900)
+            .unwrap()
+            .is_none(),
+        "{name}: idle"
+    );
+    assert!(
+        s(&db)
+            .console_touch_session(&id, &LIMITS, NOW)
+            .unwrap()
+            .is_none(),
+        "{name}: an ended session was deleted"
+    );
+    // Absolute: at expires_at, however recently used.
+    let id2 = key(0x5e, 2);
+    s(&db)
+        .console_create_session(&session(2, "alice", NOW), &LIMITS, NOW)
+        .unwrap();
+    let end = NOW + 8 * 3600;
+    let mut t = NOW;
+    while t < end {
+        assert!(
+            s(&db)
+                .console_touch_session(&id2, &LIMITS, t)
+                .unwrap()
+                .is_some(),
+            "{name}: {t}"
+        );
+        t += 600;
+    }
+    assert!(
+        s(&db)
+            .console_touch_session(&id2, &LIMITS, end)
+            .unwrap()
+            .is_none(),
+        "{name}: absolute end"
+    );
+    // The clock goes back more than the step: the session ends, it does not live longer.
+    let id3 = key(0x5e, 3);
+    s(&db)
+        .console_create_session(&session(3, "alice", NOW), &LIMITS, NOW)
+        .unwrap();
+    assert!(s(&db)
+        .console_touch_session(&id3, &LIMITS, NOW - 60)
+        .unwrap()
+        .is_some());
+    assert!(
+        s(&db)
+            .console_touch_session(&id3, &LIMITS, NOW - 61)
+            .unwrap()
+            .is_none(),
+        "{name}: the clock went back"
+    );
+    assert!(s(&db)
+        .console_touch_session(&id3, &LIMITS, NOW)
+        .unwrap()
+        .is_none());
+}
+
+pub fn the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    for n in 1..=3 {
+        let t = NOW + i64::from(n) * 100;
+        s(&db)
+            .console_create_session(&session(n, "alice", t), &LIMITS, t)
+            .unwrap();
+    }
+    // Session 1 is used again, so 2 is the least recently used.
+    let t = NOW + 400;
+    s(&db)
+        .console_touch_session(&key(0x5e, 1), &LIMITS, t)
+        .unwrap();
+    let t = NOW + 500;
+    assert_eq!(
+        s(&db)
+            .console_create_session(&session(4, "alice", t), &LIMITS, t)
+            .unwrap(),
+        SessionPut::Created { ended: 1 },
+        "{name}"
+    );
+    let alive = |n: u32, t: i64| {
+        s(&db)
+            .console_touch_session(&key(0x5e, n), &LIMITS, t)
+            .unwrap()
+            .is_some()
+    };
+    assert!(!alive(2, t), "{name}: the least recently used ended");
+    for n in [1, 3, 4] {
+        assert!(alive(n, t), "{name}: {n}");
+    }
+    // Another account is not touched by alice's cap.
+    for n in 10..=12 {
+        s(&db)
+            .console_create_session(&session(n, "bob", t), &LIMITS, t)
+            .unwrap();
+    }
+    assert_eq!(s(&db).console_live_sessions(&LIMITS, t).unwrap(), 6);
+    // The total cap: a seventh account is refused and nothing changes.
+    assert_eq!(
+        s(&db)
+            .console_create_session(&session(20, "carol", t), &LIMITS, t)
+            .unwrap(),
+        SessionPut::Full,
+        "{name}"
+    );
+    assert!(!alive(20, t), "{name}");
+    assert_eq!(s(&db).console_live_sessions(&LIMITS, t).unwrap(), 6);
+    // An account at its own cap still signs in: its least recently used gives way.
+    assert_eq!(
+        s(&db)
+            .console_create_session(&session(13, "bob", t + 1), &LIMITS, t + 1)
+            .unwrap(),
+        SessionPut::Created { ended: 1 },
+        "{name}"
+    );
+    // A session that ended frees its place.
+    assert!(s(&db).console_delete_session(&key(0x5e, 13)).unwrap());
+    assert!(
+        !s(&db).console_delete_session(&key(0x5e, 13)).unwrap(),
+        "{name}"
+    );
+    s(&db)
+        .console_create_session(&session(20, "carol", t + 2), &LIMITS, t + 2)
+        .unwrap();
+    assert!(alive(20, t + 2), "{name}");
+    // Ended sessions are left out of the count and do not hold places.
+    let later = t + 2 + 900;
+    assert_eq!(s(&db).console_live_sessions(&LIMITS, later).unwrap(), 0);
+    s(&db)
+        .console_create_session(&session(30, "dave", later), &LIMITS, later)
+        .unwrap();
+    assert_eq!(s(&db).console_live_sessions(&LIMITS, later).unwrap(), 1);
+}
+
+pub fn the_prune_is_bounded(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let big = ConsoleLimits {
+        max_sessions: 100,
+        max_sessions_per_subject: 100,
+        max_pending_logins: 100,
+        max_pending_logins_per_client: 100,
+        ..LIMITS
+    };
+    for n in 1..=5 {
+        s(&db)
+            .console_put_login(&login(n, "192.0.2.1", NOW), &big, NOW)
+            .unwrap();
+        s(&db)
+            .console_create_session(&session(n, "alice", NOW), &big, NOW)
+            .unwrap();
+    }
+    // Nothing ended yet.
+    assert_eq!(
+        s(&db).console_prune(&big, NOW, 2).unwrap(),
+        ConsolePrune::default(),
+        "{name}"
+    );
+    let later = NOW + 900;
+    assert_eq!(
+        s(&db).console_prune(&big, later, 2).unwrap(),
+        ConsolePrune {
+            logins: 2,
+            sessions: 2
+        },
+        "{name}"
+    );
+    assert_eq!(
+        s(&db).console_prune(&big, later, 10).unwrap(),
+        ConsolePrune {
+            logins: 3,
+            sessions: 3
+        },
+        "{name}"
+    );
+    assert_eq!(
+        s(&db).console_prune(&big, later, 10).unwrap(),
+        ConsolePrune::default(),
+        "{name}"
+    );
+    // A live session and sign-in are never pruned.
+    s(&db)
+        .console_put_login(&login(9, "192.0.2.1", later), &big, later)
+        .unwrap();
+    s(&db)
+        .console_create_session(&session(9, "alice", later), &big, later)
+        .unwrap();
+    assert_eq!(
+        s(&db).console_prune(&big, later, 10).unwrap(),
+        ConsolePrune::default()
+    );
+    assert!(taken(&db, 9, later), "{name}");
+}
+
+/// Run `side` on `a` and `b` at once, released by a barrier.
+fn race<A: Send>(a: &Db, b: &Db, side: impl Fn(&Db) -> A + Sync) -> (A, A) {
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let x = scope.spawn(|| {
+            barrier.wait();
+            side(a)
+        });
+        let y = scope.spawn(|| {
+            barrier.wait();
+            side(b)
+        });
+        (x.join().unwrap(), y.join().unwrap())
+    })
+}
+
+pub fn two_callbacks_with_one_state_have_one_winner(f: &dyn Factory) {
+    let a = f.open();
+    let b = other_handle(f, &a);
+    for round in 0..20 {
+        s(&a)
+            .console_put_login(&login(round, "192.0.2.1", NOW), &LIMITS, NOW)
+            .unwrap();
+        let (x, y) = race(&a, &b, |db| {
+            s(db)
+                .console_take_login(&key(0x51, round), &LIMITS, NOW + 1)
+                .unwrap()
+        });
+        assert_eq!(
+            usize::from(x.is_some()) + usize::from(y.is_some()),
+            1,
+            "{} round {round}: {x:?} {y:?}",
+            f.name()
+        );
+    }
+}
+
+pub fn parallel_creates_keep_the_account_cap(f: &dyn Factory) {
+    let a = f.open();
+    let b = other_handle(f, &a);
+    for round in 0..10u32 {
+        let subject = format!("user-{round}");
+        // Two sessions already: room for one more under the cap of three.
+        for n in 0..2 {
+            s(&a)
+                .console_create_session(&session(round * 10 + n, &subject, NOW), &LIMITS, NOW)
+                .unwrap();
+        }
+        let next = std::sync::atomic::AtomicU32::new(round * 10 + 2);
+        let (x, y) = race(&a, &b, |db| {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            s(db)
+                .console_create_session(&session(n, &subject, NOW + 1), &LIMITS, NOW + 1)
+                .unwrap()
+        });
+        // One of the two found room, the other ended one session; or each ended one.
+        let ended = |p: SessionPut| match p {
+            SessionPut::Created { ended } => ended,
+            SessionPut::Full => panic!("round {round}: refused"),
+        };
+        assert!(ended(x) + ended(y) >= 1, "{} round {round}", f.name());
+        let mine = (0..4)
+            .filter(|n| {
+                s(&a)
+                    .console_touch_session(&key(0x5e, round * 10 + n), &LIMITS, NOW + 1)
+                    .unwrap()
+                    .is_some()
+            })
+            .count();
+        assert_eq!(mine, 3, "{} round {round}: never over the cap", f.name());
+        // Clean up for the total cap of six.
+        for n in 0..4 {
+            s(&a)
+                .console_delete_session(&key(0x5e, round * 10 + n))
+                .unwrap();
+        }
+    }
+    // The total cap under parallel creates of different accounts: never past it.
+    for n in 0..5u32 {
+        s(&a)
+            .console_create_session(&session(500 + n, &format!("t{n}"), NOW), &LIMITS, NOW)
+            .unwrap();
+    }
+    let next = std::sync::atomic::AtomicU32::new(600);
+    let (x, y) = race(&a, &b, |db| {
+        let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        s(db)
+            .console_create_session(&session(n, &format!("u{n}"), NOW), &LIMITS, NOW)
+            .unwrap()
+    });
+    let created = [x, y]
+        .iter()
+        .filter(|p| matches!(p, SessionPut::Created { .. }))
+        .count();
+    assert_eq!(created, 1, "{}: {x:?} {y:?}", f.name());
+    assert_eq!(s(&a).console_live_sessions(&LIMITS, NOW).unwrap(), 6);
+}
+
+pub fn a_touch_racing_a_delete_leaves_no_session(f: &dyn Factory) {
+    let a = f.open();
+    let b = other_handle(f, &a);
+    for round in 0..20u32 {
+        let id = key(0x5e, round);
+        s(&a)
+            .console_create_session(&session(round, "alice", NOW), &LIMITS, NOW)
+            .unwrap();
+        let barrier = Barrier::new(2);
+        let (touched, deleted) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                s(&a)
+                    .console_touch_session(&id, &LIMITS, NOW + 120)
+                    .unwrap()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                s(&b).console_delete_session(&id).unwrap()
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert!(
+            deleted,
+            "{} round {round}: the delete found the session",
+            f.name()
+        );
+        if let Some(t) = touched {
+            assert_eq!(t.last_seen, NOW + 120);
+        }
+        assert!(
+            s(&a)
+                .console_touch_session(&id, &LIMITS, NOW + 121)
+                .unwrap()
+                .is_none(),
+            "{} round {round}: gone once both returned",
+            f.name()
+        );
+        assert!(!s(&b).console_delete_session(&id).unwrap());
+    }
+}

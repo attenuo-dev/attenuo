@@ -395,34 +395,11 @@ pub fn write_routes() -> Router<Arc<AppState>> {
 }
 
 /// The console listener's router over an existing state. See the module docs for what it
-/// mounts; `config.admin_ui.allow_write` decides whether [`write_routes`] are included.
-///
-/// `[admin_ui.oidc]` is not read here: a real start refuses it, and console sign-in is turned
-/// on only by the tests' constructor (`router_with_oidc_for_tests`).
+/// mounts; `config.admin_ui.allow_write` decides whether [`write_routes`] are included. With
+/// `[admin_ui.oidc]` (the state's [`AppState::console_oidc`]), console sign-in is on.
 pub fn router(state: Arc<AppState>, config: &Config) -> Router {
-    router_with(state, config, None)
-}
-
-/// Tests: [`router`] with console sign-in built from `config`'s `[admin_ui.oidc]`, as the
-/// server will at start once sessions are stored in the database. `state` is built from a
-/// config without the section (a real start refuses it).
-///
-/// Compiled into the crate's own unit tests, and into builds with the `testing` feature only,
-/// which the console browser test's server (`examples/console_sso.rs`) needs. No release build
-/// turns that feature on, so a released server can never serve sign-in this way.
-///
-/// # Errors
-///
-/// As [`crate::console_oidc::ConsoleOidc::from_config`], or no `[admin_ui.oidc]`.
-#[cfg(any(test, feature = "testing"))]
-pub fn router_with_oidc_for_tests(
-    state: Arc<AppState>,
-    config: &Config,
-) -> anyhow::Result<(Router, Arc<crate::console_oidc::ConsoleOidc>)> {
-    let oidc = crate::console_oidc::ConsoleOidc::from_config(config, state.metrics.clone())?
-        .ok_or_else(|| anyhow::anyhow!("the test config has no [admin_ui.oidc]"))?;
-    let oidc = Arc::new(oidc);
-    Ok((router_with(state, config, Some(oidc.clone())), oidc))
+    let oidc = state.console_oidc().cloned();
+    router_with(state, config, oidc)
 }
 
 fn router_with(

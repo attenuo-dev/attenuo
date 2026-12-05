@@ -2125,11 +2125,18 @@ pub(super) async fn audited_refusal_with(
     refusal
 }
 
-/// `POST /admin/operators/reload`: re-read the `[[admin.operators]]` array, and nothing else,
-/// from the config file the server was started with, check it as at startup (against the
-/// `[admin] token` in force, which is not reloaded) and swap the operators in force for it in
-/// one step. Answers the names of the operators `added`, `removed` and `changed` (role,
-/// `token_sha256` or `expires_at`), never a digest, and the id of the audit record.
+/// `POST /admin/operators/reload`: re-read the `[[admin.operators]]` array from the config file
+/// the server was started with, check it as at startup (against the `[admin] token` in force,
+/// which is not reloaded) and swap the operators in force for it in one step. Answers the
+/// names of the operators `added`, `removed` and `changed` (role, `token_sha256` or
+/// `expires_at`), never a digest, and the id of the audit record.
+///
+/// With console sign-in on, the same reload re-reads `[[admin_ui.oidc.roles]]` (and no other key
+/// of the section) and puts the mappings in force in the same step: from the next request on,
+/// every live session's role is worked out from the claims kept with it, and a session that
+/// maps to no role ends. `console_roles` in the answer and the record is `changed` or
+/// `unchanged`, or `restart_needed` when the file has no `[admin_ui.oidc]` (turning sign-in on
+/// or off takes a restart; the mappings in force stay). Absent without sign-in.
 ///
 /// A reload may remove or demote the operator who sent it; that request still completes, and
 /// the next one is checked against the new set. Requests admitted before the swap complete as
@@ -2142,8 +2149,8 @@ pub(super) async fn audited_refusal_with(
 /// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 422 `operators_invalid` when the file is not TOML or the list breaks a startup
-/// rule; 422 `operators_no_admin` for the lock-out above. The two 422s are audited as a
-/// `deny`.
+/// rule, or its `[[admin_ui.oidc.roles]]` break a startup rule; 422 `operators_no_admin` for
+/// the lock-out above. The two 422s are audited as a `deny`.
 ///
 /// Its records go to the chain of `tenant`, the default tenant: with tenancy off, platform
 /// records stay in the default chain (ADR-0039 section 6).
@@ -2168,9 +2175,17 @@ pub async fn reload_operators(
     })?;
     let now = state.now();
     let current = state.admin_credentials.snapshot();
-    let checked =
-        crate::operators::operators_from_toml(&text).and_then(|ops| current.with_operators(&ops));
-    let new = match checked {
+    // With console sign-in on: the role mappings of the file, checked as at start.
+    let console_roles = match state.console_oidc() {
+        None => Ok(None),
+        Some(oidc) => crate::config::roles_from_toml(&text).map(|r| Some((oidc.clone(), r))),
+    };
+    let checked = console_roles.and_then(|roles| {
+        crate::operators::operators_from_toml(&text)
+            .and_then(|ops| current.with_operators(&ops))
+            .map(|new| (new, roles))
+    });
+    let (new, console_roles) = match checked {
         Ok(new) => new,
         Err(e) => {
             let refusal = ApiError::new(
@@ -2190,6 +2205,25 @@ pub async fn reload_operators(
             .await);
         }
     };
+    // `(sign-in, the file's mappings when it has the section, whether they differ)`.
+    let console_roles = console_roles.map(|(oidc, roles)| {
+        let changed = roles.as_ref().is_some_and(|r| *oidc.roles() != *r);
+        (oidc, roles, changed)
+    });
+    let roles_note = console_roles
+        .as_ref()
+        .map(|(_, roles, changed)| match (roles, changed) {
+            (None, _) => "restart_needed",
+            (Some(_), true) => "changed",
+            (Some(_), false) => "unchanged",
+        });
+    if roles_note == Some("restart_needed") {
+        tracing::warn!(
+            "operators reload: the config file has no [admin_ui.oidc] while console sign-in is \
+             on; the role mappings in force stay, and turning sign-in off takes a restart"
+        );
+    }
+    let roles_changed = console_roles.as_ref().is_some_and(|(_, _, c)| *c);
     if !new.has_live_admin(now) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2209,18 +2243,23 @@ pub async fn reload_operators(
         .await);
     }
     let changes = current.changes_to(&new);
-    let args = json!({
+    let mut args = json!({
         "path": path,
         "added": changes.added,
         "removed": changes.removed,
         "changed": changes.changed,
     });
+    if let Some(note) = roles_note {
+        args["console_roles"] = json!(note);
+    }
     // A reload that only takes away (removes operators, lowers a role, brings an expiry
     // forward) is a defensive action, as a revocation is: it is applied, and its record uses
     // the checkpoint slack, so a leaked credential can be removed while the external signer
     // is down. Any other reload is applied only once its record is written (fail closed).
     // A reload that changes nothing is not one: it is not applied without its record.
+    // A change of the console's role mappings is not counted as one that only takes away.
     let narrows = current.only_narrows(&new)
+        && !roles_changed
         && !(changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty());
     let new = Arc::new(new);
     let digest = new.fingerprint();
@@ -2253,6 +2292,9 @@ pub async fn reload_operators(
             state.leadership.change_memory(|c| {
                 new.warn_expired(now, "by the reload");
                 state.admin_credentials.swap(new, c);
+                if let Some((oidc, Some(roles), _)) = console_roles {
+                    oidc.set_roles(roles);
+                }
             })?;
             if let Some(w) = in_force {
                 w.done();
@@ -2266,12 +2308,16 @@ pub async fn reload_operators(
         changed = ?changes.changed,
         "admin operators reloaded"
     );
-    Ok(Json(json!({
+    let mut answer = json!({
         "added": changes.added,
         "removed": changes.removed,
         "changed": changes.changed,
         "audit_id": audit_id,
-    })))
+    });
+    if let Some(note) = roles_note {
+        answer["console_roles"] = json!(note);
+    }
+    Ok(Json(answer))
 }
 
 /// One list's part of the answer and of the audit record of an agents reload: how many

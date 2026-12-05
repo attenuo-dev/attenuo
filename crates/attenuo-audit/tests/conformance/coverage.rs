@@ -1,6 +1,6 @@
 //! Every method a backend implements is exercised by a case, or owed with a reason. The
 //! method names are read from the trait sources (`src/store.rs`, `src/replay.rs`,
-//! `src/pending.rs`, `src/log.rs`, `src/audit_store.rs`), and a method counts as called when a case file
+//! `src/console.rs`, `src/pending.rs`, `src/log.rs`, `src/audit_store.rs`), and a method counts as called when a case file
 //! (`cases/*.rs`) calls it (`.name(`). A new trait method with no case and no [`OWED`] entry
 //! fails here, and so does an [`OWED`] entry a case now calls.
 //!
@@ -30,6 +30,7 @@ const TRAITS: &[(&str, &[&str])] = &[
         ],
     ),
     ("replay.rs", &["ReplayStore"]),
+    ("console.rs", &["ConsoleSessionStore"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],

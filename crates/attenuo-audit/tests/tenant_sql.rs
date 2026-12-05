@@ -45,6 +45,20 @@ const TABLES: &[&str] = &[
     "lease_prune_runs",
 ];
 
+/// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
+/// A statement on one of them is not checked here.
+const PLATFORM_TABLES: &[(&str, &str)] = &[
+    (
+        "console_logins",
+        "console sign-ins in progress (schema 12): console operators are platform operators \
+         (a role mapping's scope is `platform` or absent), so a sign-in belongs to no tenant",
+    ),
+    (
+        "console_sessions",
+        "console sessions (schema 12): the same; tenant-scoped console roles are a later item",
+    ),
+];
+
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
@@ -367,4 +381,17 @@ fn the_postgres_scan_reads_the_postgres_store_only() {
         .any(|n| n == "attenuo-audit/src/postgres/import.rs"));
     assert!(!names.iter().any(|n| n.ends_with("postgres/migrations.rs")));
     assert!(!names.iter().any(|n| n.contains("/sqlite")));
+}
+
+/// The platform tables are not lease-store tables: a statement on one is not reported, and
+/// none of them is in [`TABLES`].
+#[test]
+fn platform_tables_are_left_out_on_purpose() {
+    for (table, why) in PLATFORM_TABLES {
+        assert!(!why.is_empty());
+        assert!(!TABLES.contains(table), "{table}");
+        assert!(!names_table(&format!(
+            "DELETE FROM {table} WHERE id_sha256 = $1"
+        )));
+    }
 }

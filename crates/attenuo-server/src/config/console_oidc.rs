@@ -1,11 +1,13 @@
 //! `[admin_ui.oidc]`: console sign-in through an OpenID Connect provider (ADR-0039 section 9,
 //! PR 14 of the multi-tenancy plan).
 //!
-//! **Not accepted at start yet.** The section is refused when the server starts
-//! ([`ConsoleOidcSection::refuse_at_start`]): this release keeps console sessions in memory,
-//! so they would not survive a restart or a failover. The next release stores them in the
-//! database and lifts the refusal. The section is parsed and checked here so that the code and
-//! the tests (through a test-only constructor) share one definition.
+//! **Experimental.** The section is accepted at start, with a warning in the log. Sign-ins and
+//! sessions are kept in the server's store (schema 12), so they survive a restart and a
+//! failover. It has been tried only against the test providers of this repository.
+//!
+//! **Reload.** `POST /admin/operators/reload` re-reads `[[admin_ui.oidc.roles]]` (checked by
+//! [`check_roles`]) and puts the mappings in force for every live session at once. Every other
+//! key of the section, and turning the section on or off, takes a restart.
 //!
 //! [`ConsoleOidcSection::check`] holds every start-up rule: the issuer is a URL the key
 //! fetches accept, one client credential (`client_secret_file`; `client_key_path` is refused
@@ -106,6 +108,70 @@ fn default_true() -> bool {
     true
 }
 
+/// The rules of `[[admin_ui.oidc.roles]]`, at start and on a reload: at least one entry, each
+/// with a claim and a value, and a scope that is `"platform"` or absent.
+///
+/// # Errors
+///
+/// The first rule broken.
+pub fn check_roles(roles: &[ConsoleRoleMapping]) -> anyhow::Result<()> {
+    if roles.is_empty() {
+        anyhow::bail!(
+            "[admin_ui.oidc] has no [[admin_ui.oidc.roles]]: nobody could sign in; map a \
+             claim value to a role"
+        );
+    }
+    for (i, m) in roles.iter().enumerate() {
+        let at = format!("[[admin_ui.oidc.roles]] entry {}", i + 1);
+        if m.claim.is_empty() || m.value.is_empty() {
+            anyhow::bail!("{at}: claim and value must not be empty");
+        }
+        if let Some(scope) = &m.scope {
+            if scope != "platform" {
+                anyhow::bail!(
+                    "{at}: scope must be \"platform\" or absent (tenant scopes come with \
+                     tenancy)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `[[admin_ui.oidc.roles]]` as a config file's text has them, for
+/// `POST /admin/operators/reload`: `Ok(None)` when the file has no `[admin_ui.oidc]`. Only the
+/// role mappings are read; the other keys are not looked at (they take a restart).
+///
+/// # Errors
+///
+/// The text is not TOML, or the mappings are not well formed or break [`check_roles`].
+pub fn roles_from_toml(text: &str) -> anyhow::Result<Option<Vec<ConsoleRoleMapping>>> {
+    #[derive(Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        admin_ui: Option<Ui>,
+    }
+    #[derive(Deserialize)]
+    struct Ui {
+        #[serde(default)]
+        oidc: Option<Oidc>,
+    }
+    #[derive(Deserialize)]
+    struct Oidc {
+        #[serde(default)]
+        roles: Vec<ConsoleRoleMapping>,
+    }
+    // As the operators reload reads the file: an error names the line and key and quotes no
+    // value, since the line can hold a secret.
+    let doc: Doc = toml::from_str(text)
+        .map_err(|e| anyhow::anyhow!(crate::config::toml_error_text(text, &e)))?;
+    let Some(oidc) = doc.admin_ui.and_then(|u| u.oidc) else {
+        return Ok(None);
+    };
+    check_roles(&oidc.roles)?;
+    Ok(Some(oidc.roles))
+}
+
 /// What [`ConsoleOidcSection::check`] derives from the section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedOidc {
@@ -118,21 +184,6 @@ pub struct CheckedOidc {
 }
 
 impl ConsoleOidcSection {
-    /// The start-up refusal: this release keeps console sessions in memory, so the section is
-    /// not accepted from a config file.
-    ///
-    /// # Errors
-    ///
-    /// Always.
-    pub fn refuse_at_start(&self) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "[admin_ui.oidc] is not accepted yet: console sign-in is being built (ADR-0039) and \
-             this release keeps console sessions in memory, where they would not survive a \
-             restart or a failover. A later release stores them in the database and accepts \
-             the section. Remove it and log in to the console with an admin token"
-        )
-    }
-
     /// Every start-up rule of the section, with the console listener's `listen` and whether it
     /// has `[admin_ui.tls]`. See the module docs.
     ///
@@ -190,26 +241,7 @@ impl ConsoleOidcSection {
                 "[admin_ui.oidc] step_up_max_age_seconds must be 1 to {MAX_STEP_UP_SECONDS}"
             );
         }
-        if self.roles.is_empty() {
-            anyhow::bail!(
-                "[admin_ui.oidc] has no [[admin_ui.oidc.roles]]: nobody could sign in; map a \
-                 claim value to a role"
-            );
-        }
-        for (i, m) in self.roles.iter().enumerate() {
-            let at = format!("[[admin_ui.oidc.roles]] entry {}", i + 1);
-            if m.claim.is_empty() || m.value.is_empty() {
-                anyhow::bail!("{at}: claim and value must not be empty");
-            }
-            if let Some(scope) = &m.scope {
-                if scope != "platform" {
-                    anyhow::bail!(
-                        "{at}: scope must be \"platform\" or absent (tenant scopes come with \
-                         tenancy)"
-                    );
-                }
-            }
-        }
+        check_roles(&self.roles)?;
         self.check_transport(listen, console_tls)
     }
 
@@ -317,10 +349,38 @@ mod tests {
         assert_eq!(c.ui_path, "/attenuo/admin/ui/");
     }
 
+    /// A reload reads the role mappings only, under the start-up rules: none without the
+    /// section, the other keys not looked at, a bad entry refused.
     #[test]
-    fn the_section_is_refused_at_start() {
-        let e = section().refuse_at_start().unwrap_err().to_string();
-        assert!(e.contains("[admin_ui.oidc] is not accepted yet"), "{e}");
+    fn a_reload_reads_the_role_mappings_and_their_rules() {
+        assert_eq!(
+            roles_from_toml("[admin]\ntoken_file = \"x\"\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            roles_from_toml("[admin_ui]\nenabled = true\n").unwrap(),
+            None
+        );
+        let text = r#"
+            [admin_ui.oidc]
+            issuer = "https://idp.example.com"
+            some_later_key = 1
+            [[admin_ui.oidc.roles]]
+            claim = "groups"
+            value = "admins"
+            role = "operator"
+        "#;
+        let roles = roles_from_toml(text).unwrap().unwrap();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].role, AdminRole::Operator);
+        let none = "[admin_ui.oidc]\nissuer = \"https://idp.example.com\"\n";
+        let e = roles_from_toml(none).unwrap_err().to_string();
+        assert!(e.contains("nobody could sign in"), "{e}");
+        let tenant = text.replace("role = \"operator\"", "role = \"operator\"\nscope = \"t1\"");
+        let e = roles_from_toml(&tenant).unwrap_err().to_string();
+        assert!(e.contains("scope must be"), "{e}");
+        let unknown = text.replace("role = \"operator\"", "role = \"operator\"\nwho = 1");
+        assert!(roles_from_toml(&unknown).is_err());
     }
 
     /// The transport rule: https redirect (TLS at the listener or a proxy), or loopback over

@@ -946,6 +946,8 @@ pub struct MemoryLeaseStore {
     value_key: Mutex<Option<ValueKey>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
+    /// Console sign-ins and sessions ([`crate::console`]), platform rows.
+    console: crate::console::MemoryConsole,
 }
 
 impl MemoryLeaseStore {
@@ -2786,6 +2788,65 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
 
     fn is_used(&self, key: &str, now: i64) -> Result<bool, AuditError> {
         self.used_credentials.is_used(key, now)
+    }
+}
+
+impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
+    fn console_put_login(
+        &self,
+        login: &crate::console::ConsoleLogin,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        self.console.put_login(login, limits, now)
+    }
+
+    fn console_take_login(
+        &self,
+        state_sha256: &[u8; 32],
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<crate::console::ConsoleLogin>, AuditError> {
+        self.console.take_login(state_sha256, limits, now)
+    }
+
+    fn console_create_session(
+        &self,
+        session: &crate::console::ConsoleSession,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::SessionPut, AuditError> {
+        self.console.create_session(session, limits, now)
+    }
+
+    fn console_touch_session(
+        &self,
+        id_sha256: &[u8; 32],
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<crate::console::ConsoleSession>, AuditError> {
+        self.console.touch_session(id_sha256, limits, now)
+    }
+
+    fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
+        self.console.delete_session(id_sha256)
+    }
+
+    fn console_live_sessions(
+        &self,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<usize, AuditError> {
+        self.console.live_sessions(limits, now)
+    }
+
+    fn console_prune(
+        &self,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+        max_rows: usize,
+    ) -> Result<crate::console::ConsolePrune, AuditError> {
+        self.console.prune(limits, now, max_rows)
     }
 }
 

@@ -44,6 +44,7 @@
 mod approvals;
 mod budgets;
 mod cluster;
+mod console;
 mod deliveries;
 pub(crate) mod digest;
 mod export_cursor;

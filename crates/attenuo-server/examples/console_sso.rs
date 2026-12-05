@@ -1,33 +1,25 @@
-//! The console browser test's server with console sign-in on (`scripts/console-smoke.sh`,
-//! `tests/console/signin.test.cjs`). **For tests only**: its identity provider signs in one
-//! fixed user for anyone who asks, with no login at all.
+//! The fake identity provider of the console browser test (`scripts/console-smoke.sh`,
+//! `tests/console/signin.test.cjs`). **For tests only**: it signs in one fixed user for anyone
+//! who asks, with no login at all.
 //!
 //! ```sh
-//! cargo run -p attenuo-server --features testing --example console_sso -- \
+//! cargo run -p attenuo-server --example console_sso -- \
 //!     --config console-sso.toml --idp-port 18555
 //! ```
 //!
-//! `[admin_ui.oidc]` is refused when a real server starts (sessions are still kept in memory),
-//! so this example builds the console listener the way the crate's own tests do: the state from
-//! the config without the section, and the router from
-//! `attenuo_server::admin_ui::router_with_oidc_for_tests`, which exists only with the `testing`
-//! feature. No release build turns that feature on, and an example is never part of a release
-//! build or the image, so nothing here weakens the refusal.
-//!
-//! It serves two listeners, both on `127.0.0.1`:
-//!
-//! - the console listener at `[admin_ui] listen`, with sign-in from the config's
-//!   `[admin_ui.oidc]`, whose `issuer` must be `http://127.0.0.1:<--idp-port>`;
-//! - a fake identity provider on `--idp-port`, which plays a provider the way a browser meets
-//!   one: discovery, `GET /authorize` (no login page: it redirects straight back to
-//!   `redirect_uri` with a fresh code, `state` and `iss`), `POST /token` (checks the client
-//!   secret from `client_secret_file`, the code's single use, the redirect URI and PKCE
-//!   `S256`, and answers an EdDSA ID token with the `nonce`), `GET /jwks` (an Ed25519 key made
-//!   at start), and `GET /logout` (its `end_session_endpoint`: redirects to a
-//!   `post_logout_redirect_uri` on the console's origin).
+//! The console itself is a real `attenuo-server` started from the same config file: this
+//! program reads the file's `[admin_ui.oidc]` only to play the provider it names (the issuer,
+//! the client and its secret, the redirect URI). It serves one listener, the provider, on
+//! `127.0.0.1:<--idp-port>`, which must be the port of the section's `issuer`. It plays a
+//! provider the way a browser meets one: discovery, `GET /authorize` (no login page: it
+//! redirects straight back to `redirect_uri` with a fresh code, `state` and `iss`),
+//! `POST /token` (checks the client secret from `client_secret_file`, the code's single use,
+//! the redirect URI and PKCE `S256`, and answers an EdDSA ID token with the `nonce`),
+//! `GET /jwks` (an Ed25519 key made at start), and `GET /logout` (its `end_session_endpoint`:
+//! redirects to a `post_logout_redirect_uri` on the console's origin).
 //!
 //! The ID token's `sub` is `--subject`, its `name` is `--name` and its `groups` claim holds
-//! each `--group`. It prints `listening` once both listeners are bound.
+//! each `--group`. It prints `listening` once its listener is bound.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,7 +39,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use attenuo_server::{AppState, Config};
+use attenuo_server::Config;
 
 const KID: &str = "console-sso-test-key";
 
@@ -280,21 +272,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(idp);
     let idp_listener = tokio::net::TcpListener::bind(("127.0.0.1", args.idp_port)).await?;
 
-    // The state from the config without the section, as the crate's tests build it: a real
-    // start refuses `[admin_ui.oidc]`.
-    let mut base = config.clone();
-    base.admin_ui.oidc = None;
-    let state = Arc::new(AppState::from_config(&base)?);
-    let (console, _oidc) =
-        attenuo_server::admin_ui::router_with_oidc_for_tests(state.clone(), &config)?;
-    let console_listener = tokio::net::TcpListener::bind(config.admin_ui.listen).await?;
-
     println!("listening");
-    let idp_task = tokio::spawn(async move { axum::serve(idp_listener, idp_app).await });
-    let console_task = tokio::spawn(async move { axum::serve(console_listener, console).await });
-    tokio::select! {
-        r = idp_task => r??,
-        r = console_task => r??,
-    }
+    axum::serve(idp_listener, idp_app).await?;
     Ok(())
 }

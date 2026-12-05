@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
-    AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit, EntryFilter,
-    ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
-    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice,
-    NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore,
-    RecordFilter, RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention,
-    GENESIS_HASH,
+    AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
+    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, EntryFilter, ExportProgress,
+    ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease, LeaderConfig, LeaderLease,
+    LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox,
+    Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter,
+    RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention, GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -769,6 +769,13 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ReplayStore", "use_all_once", Write),
         ("ReplayStore", "replay_markers", Read),
         ("ReplayStore", "is_used", Read),
+        ("ConsoleSessionStore", "console_put_login", Write),
+        ("ConsoleSessionStore", "console_take_login", Write),
+        ("ConsoleSessionStore", "console_create_session", Write),
+        ("ConsoleSessionStore", "console_touch_session", Write),
+        ("ConsoleSessionStore", "console_delete_session", Write),
+        ("ConsoleSessionStore", "console_live_sessions", Read),
+        ("ConsoleSessionStore", "console_prune", Write),
         ("PendingRecords", "revoke_recorded", Write),
         ("PendingRecords", "revoke_selected_recorded", Write),
         ("PendingRecords", "refund_recorded", Write),
@@ -931,6 +938,7 @@ const TRAITS: &[(&str, &[&str])] = &[
         ],
     ),
     ("replay.rs", &["ReplayStore"]),
+    ("console.rs", &["ConsoleSessionStore"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],
@@ -1030,6 +1038,43 @@ fn approver() -> Approver {
     Approver {
         subject: "alice".into(),
         method: ApprovalMethod::IdToken,
+    }
+}
+
+const CONSOLE_LIMITS: ConsoleLimits = ConsoleLimits {
+    idle_seconds: 900,
+    touch_every_seconds: 60,
+    clock_step_seconds: 60,
+    max_sessions: 10,
+    max_sessions_per_subject: 2,
+    max_pending_logins: 10,
+    max_pending_logins_per_client: 2,
+};
+
+fn console_login() -> ConsoleLogin {
+    ConsoleLogin {
+        state_sha256: [1; 32],
+        binding_sha256: [2; 32],
+        client: "192.0.2.1".into(),
+        created_at: 1,
+        expires_at: 601,
+    }
+}
+
+fn console_session() -> ConsoleSession {
+    ConsoleSession {
+        id_sha256: [1; 32],
+        issuer: "https://idp.example".into(),
+        subject: "alice".into(),
+        display: "alice".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [3; 32],
+        auth_time: None,
+        acr: None,
+        created_at: 1,
+        last_seen: 1,
+        expires_at: 3601,
     }
 }
 
@@ -1188,6 +1233,25 @@ fn call(
         ("ReplayStore", "use_all_once") => unit(s.use_all_once(&[("k", 10)], 1, 100)),
         ("ReplayStore", "replay_markers") => unit(s.replay_markers()),
         ("ReplayStore", "is_used") => unit(s.is_used("k", 1)),
+        ("ConsoleSessionStore", "console_put_login") => {
+            unit(s.console_put_login(&console_login(), &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_take_login") => {
+            unit(s.console_take_login(&[1; 32], &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_create_session") => {
+            unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_touch_session") => {
+            unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_delete_session") => {
+            unit(s.console_delete_session(&[1; 32]))
+        }
+        ("ConsoleSessionStore", "console_live_sessions") => {
+            unit(s.console_live_sessions(&CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_prune") => unit(s.console_prune(&CONSOLE_LIMITS, 1, 10)),
         ("PendingRecords", "revoke_recorded") => {
             unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
         }

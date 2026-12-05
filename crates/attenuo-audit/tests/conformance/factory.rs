@@ -15,10 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, AuditLog, AuditSink, AuditStore, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn,
-    MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, PendingRecords, RecordedChanges,
-    RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit,
-    SqliteLeaseStore, StoreRetention, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    AuditError, AuditLog, AuditSink, AuditStore, ConsoleSessionStore, LeasePrune, LeaseStore,
+    LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
+    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
+    SessionPrune, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantLeaseStore, TenantScoped,
+    TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -81,10 +82,13 @@ impl Cap {
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
-/// tenant, and the replay markers.
-pub trait RawLeases: LeaseStore + ReplayStore + LeaseTreeIn + Debug {}
+/// tenant, the replay markers, and the console's sign-ins and sessions (platform rows).
+pub trait RawLeases: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug {}
 
-impl<T: LeaseStore + ReplayStore + LeaseTreeIn + Debug + ?Sized> RawLeases for T {}
+impl<T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug + ?Sized> RawLeases
+    for T
+{
+}
 
 /// What a handle of one tenant forwards that has no scoped twin in the crate: the retention
 /// passes (a platform job names its tenant on each call), for the handle's tenant, and the

@@ -334,6 +334,46 @@ fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathB
     path
 }
 
+/// A sign-in in progress and a session in the SQLite file at `path`.
+fn console_rows(path: &Path) {
+    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore};
+    let store = SqliteLeaseStore::open(path).unwrap();
+    let limits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 4,
+        max_sessions_per_subject: 2,
+        max_pending_logins: 4,
+        max_pending_logins_per_client: 2,
+    };
+    let login = ConsoleLogin {
+        state_sha256: [1; 32],
+        binding_sha256: [2; 32],
+        client: "192.0.2.1".into(),
+        created_at: 1_000,
+        expires_at: 1_600,
+    };
+    store.console_put_login(&login, &limits, 1_000).unwrap();
+    let session = ConsoleSession {
+        id_sha256: [3; 32],
+        issuer: "https://idp.example".into(),
+        subject: "s".into(),
+        display: "S".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [4; 32],
+        auth_time: None,
+        acr: None,
+        created_at: 1_000,
+        last_seen: 1_000,
+        expires_at: 9_000,
+    };
+    store
+        .console_create_session(&session, &limits, 1_000)
+        .unwrap();
+}
+
 fn file_digest(path: &Path) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(std::fs::read(path).unwrap());
@@ -377,6 +417,7 @@ fn a_pruned_store_round_trips() {
         return;
     };
     let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
+    console_rows(&path);
     let before = file_digest(&path);
     let source_report = {
         let log = SqliteAudit::open(&path).unwrap();
@@ -414,6 +455,19 @@ fn a_pruned_store_round_trips() {
         head.1
     );
     target.assert_anchor_rule_holds();
+    // The console's sign-ins and sessions are not copied: operators sign in again.
+    for t in ["console_logins", "console_sessions"] {
+        assert_eq!(target.int(&format!("SELECT count(*) FROM {t}")), 0, "{t}");
+        assert!(!report.tables.iter().any(|d| d.table == t), "{t}");
+    }
+    assert!(
+        report
+            .not_copied
+            .iter()
+            .any(|n| n.contains("console_sessions")),
+        "{:?}",
+        report.not_copied
+    );
 
     // A node leads it; the log reads back as the source's and takes the next entry.
     let fence = lead_for_tests(&target.config).expect("a node leads the imported schema");
@@ -1049,6 +1103,18 @@ fn a_target_that_is_not_empty_is_refused() {
     let why = refused(import(&leased), "not_empty");
     assert!(why.contains("leases"), "{why}");
 
+    let signed_in = Target::new(&config);
+    signed_in
+        .batch(
+            "INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
+             csrf_sha256, auth_time, acr, created_at, last_seen, expires_at) VALUES \
+             (decode(repeat('01', 32), 'hex'), 'https://idp.example', 's', 'S', '{}', \
+             'viewer', decode(repeat('02', 32), 'hex'), NULL, NULL, 1, 1, 2)",
+        )
+        .unwrap();
+    let why = refused(import(&signed_in), "not_empty");
+    assert!(why.contains("console_sessions"), "{why}");
+
     let logged = Target::new(&config);
     {
         let fence = lead_for_tests(&logged.config).unwrap();
@@ -1070,7 +1136,7 @@ fn a_target_that_is_not_empty_is_refused() {
         import_sqlite(&path, &bare, &keys(&issuer), ImportOptions::default()),
         "schema_version",
     );
-    for t in [&led, &leased, &logged, &odd] {
+    for t in [&led, &leased, &signed_in, &logged, &odd] {
         assert_ne!(t.marker(), "pending");
     }
 }

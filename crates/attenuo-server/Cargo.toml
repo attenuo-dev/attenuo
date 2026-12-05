@@ -36,9 +36,6 @@ fuzzing = []
 # "postgres"`. Off in a default build (which refuses that config); the release binaries and
 # the image are built with it.
 postgres = ["attenuo-audit/postgres"]
-# Test-only entry points: `admin_ui::router_with_oidc_for_tests`, for the console browser
-# test's server (`examples/console_sso.rs`). Never on in a release build or the image.
-testing = []
 
 [dependencies]
 attenuo-core = { workspace = true }
@@ -107,12 +104,6 @@ tempfile = { workspace = true }
 rcgen = { workspace = true }
 # Paused time (`tokio::time::pause`) for the stream re-check test in `tests/e2e.rs`.
 tokio = { workspace = true, features = ["test-util"] }
-
-# The console browser test's server with console sign-in on and a fake identity provider
-# (scripts/console-smoke.sh). An example, so never part of a release build.
-[[example]]
-name = "console_sso"
-required-features = ["testing"]
 
 [[bench]]
 name = "decide"

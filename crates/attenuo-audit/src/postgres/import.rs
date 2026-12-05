@@ -50,7 +50,8 @@
 //! record) and are verified again on the copy before the commit. No other trigger is touched,
 //! and `session_replication_role` is never set.
 //!
-//! **Not copied.** `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
+//! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
+//! operators sign in again. `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
 //! memory): the first leader ships the newest checkpoint again, and a prune waits for a
 //! delivery after the import. The leader rows stay at epoch 0, so the first node to start
 //! is the first leader. Rows below the newest anchor that a prune had not deleted yet are not
@@ -484,6 +485,13 @@ const POSTGRES_ONLY: &[&str] = &[
     "checkpoint_deliveries",
 ];
 
+/// The tables both stores have that the import leaves empty on purpose, with no row copied:
+/// the console's sign-ins in progress and sessions (schema 12). A session is a few hours of an
+/// operator's sign-in, not history: after an import the operators sign in again. Copying them
+/// would also carry sessions from a file that may have been copied or kept elsewhere into the
+/// new store. The target must hold none, as every other table.
+pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_logins", "console_sessions"];
+
 /// Why an import did not happen.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
@@ -744,6 +752,8 @@ const NOT_COPIED: &[&str] = &[
     "the leader rows start at epoch 0: the first node to start becomes the first leader",
     "rows below the newest prune anchor that the prune had not deleted yet",
     "the SQLite file's single-writer lock and schema history (Postgres keeps its own)",
+    "console sign-ins in progress and console sessions (console_logins, console_sessions): \
+     operators sign in to the console again after the import",
 ];
 
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
@@ -849,7 +859,9 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM user_window_charges) THEN 'user_window_charges' END, \
      CASE WHEN EXISTS (SELECT 1 FROM used_credentials) THEN 'used_credentials' END, \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END \
+     CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -1448,6 +1460,7 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
         .chain([&AUDIT, &CHECKPOINTS, &ANCHORS])
         .map(|t| t.name)
         .chain(POSTGRES_ONLY.iter().copied())
+        .chain(NOT_COPIED_TABLES.iter().copied())
         .collect();
     let unknown: Vec<&str> = tables
         .iter()

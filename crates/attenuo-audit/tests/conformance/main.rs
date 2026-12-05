@@ -209,6 +209,16 @@ macro_rules! with_cases {
             // Two tenants of one store (multi-tenancy plan PR 3): every method keeps to its
             // tenant (on Postgres: a tenant other than the default one is refused).
             tenants_each_method_keeps_to_its_tenant => cases::tenants::each_method_keeps_to_its_tenant, [];
+            // The console's sign-ins in progress and sessions (multi-tenancy plan PR 14,
+            // schema 12): platform rows, the same on every tenant's run.
+            console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
+            console_one_client_keeps_its_share => cases::console::one_client_keeps_its_share_and_a_full_table_makes_room, [];
+            console_sessions_end_by_idle_absolute_and_a_clock_step => cases::console::sessions_end_by_idle_absolute_and_a_clock_step, [];
+            console_account_and_total_caps => cases::console::the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses, [];
+            console_the_prune_is_bounded => cases::console::the_prune_is_bounded, [];
+            console_two_callbacks_with_one_state_have_one_winner => cases::console::two_callbacks_with_one_state_have_one_winner, [];
+            console_parallel_creates_keep_the_caps => cases::console::parallel_creates_keep_the_account_cap, [];
+            console_a_touch_racing_a_delete_leaves_no_session => cases::console::a_touch_racing_a_delete_leaves_no_session, [];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];
