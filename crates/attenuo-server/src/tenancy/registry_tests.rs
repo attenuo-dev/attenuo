@@ -1,0 +1,925 @@
+//! Tests of the tenant registry: loading, the `tenant.toml` rules, the reload and its routes.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::Value;
+
+use super::*;
+use crate::config::{Config, TenancySection, TenancyVaultSection};
+
+/// A tenants directory, a platform config with tenancy on over it, and helpers.
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    config: Config,
+}
+
+/// The admin token of the fixture's server, made at run time.
+fn admin_token() -> String {
+    format!("fixture-admin-{}", "0123456789".repeat(4))
+}
+
+/// A digest-shaped value made at run time, for `secret_sha256`.
+fn hex64(c: char) -> String {
+    std::iter::repeat_n(c, 64).collect()
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap().join("tenants");
+        std::fs::create_dir(&dir).unwrap();
+        let mut config = Config::from_toml(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ntoken = \"{}\"\n",
+            admin_token()
+        ))
+        .unwrap();
+        config.tenancy = Some(TenancySection {
+            enabled: true,
+            directory: Some(dir.clone()),
+            egress_allow: vec![
+                "mcp.example.com".into(),
+                "idp.example.com".into(),
+                "hooks.example.com".into(),
+                "10.0.0.0/8".into(),
+            ],
+            vault: Some(TenancyVaultSection {
+                key_prefix: "tenant-".into(),
+            }),
+            max_live_leases: Some(1000),
+            ..TenancySection::default()
+        });
+        Self {
+            _tmp: tmp,
+            dir,
+            config,
+        }
+    }
+
+    fn root(&self, tenant: &str) -> PathBuf {
+        self.dir.join(tenant)
+    }
+
+    /// Write `tenant`'s `tenant.toml` (and its directory).
+    fn write(&self, tenant: &str, toml: &str) -> PathBuf {
+        let root = self.root(tenant);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(spec::TENANT_FILE), toml).unwrap();
+        root
+    }
+
+    fn file(&self, tenant: &str, name: &str, content: &str) -> PathBuf {
+        let p = self.root(tenant).join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    /// A secret file, readable by its owner only (as the credential check requires).
+    fn secret(&self, tenant: &str, name: &str, content: &str) -> PathBuf {
+        let p = self.file(tenant, name, content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        p
+    }
+
+    fn tenancy(&self) -> Tenancy {
+        Tenancy::from_config(&self.config).unwrap().unwrap()
+    }
+
+    fn scan(&self) -> Scan {
+        self.tenancy()
+            .scan(time::OffsetDateTime::now_utc())
+            .unwrap()
+    }
+
+    /// Load one tenant: its spec, or why it is refused.
+    fn load(&self, tenant: &str) -> Result<spec::TenantSpec, String> {
+        self.scan()
+            .tenants
+            .remove(tenant)
+            .unwrap_or_else(|| panic!("`{tenant}` was not read as a tenant"))
+    }
+
+    fn refused(&self, tenant: &str) -> String {
+        match self.load(tenant) {
+            Ok(_) => panic!("`{tenant}` loaded"),
+            Err(e) => e,
+        }
+    }
+}
+
+const POLICY: &str = "permit(principal, action, resource);";
+
+/// A tenant file that uses most sections, with its files.
+fn full_tenant(f: &Fixture, tenant: &str) {
+    f.file(tenant, "policy.cedar", POLICY);
+    f.secret(
+        tenant,
+        "secrets/upstream.secret",
+        "upstream-credential-value\n",
+    );
+    f.write(
+        tenant,
+        &format!(
+            r#"
+display_name = "Acme Corp"
+
+[issuer]
+default_ttl_seconds = 600
+lease_interval_seconds = 120
+
+[policy]
+policies_path = "policy.cedar"
+
+[[idps]]
+issuer = "https://idp.example.com"
+jwks_url = "https://idp.example.com/jwks"
+
+[[agents]]
+id = "coder"
+secret_sha256 = "{agent}"
+
+[[root_grants]]
+issuer = "https://idp.example.com"
+agent = "coder"
+capabilities = ["github:*"]
+
+[[upstreams]]
+name = "github"
+url = "https://mcp.example.com/mcp"
+
+[upstreams.credential]
+kind = "bearer"
+secret_path = "secrets/upstream.secret"
+
+[approvals]
+ttl_seconds = 60
+
+[limits]
+max_in_flight = 4
+max_live_leases = 10
+"#,
+            agent = hex64('a'),
+        ),
+    );
+}
+
+#[test]
+fn a_tenant_file_with_every_allowed_section_loads() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let spec = f.load("acme").unwrap();
+    assert!(spec.enabled);
+    assert_eq!(spec.file.display_name.as_deref(), Some("Acme Corp"));
+    // Every path is now the canonical path inside the tenant directory.
+    assert_eq!(
+        spec.file.policy.policies_path.as_deref(),
+        Some(f.root("acme").join("policy.cedar").as_path())
+    );
+    // The digest covers the file and every file it names, the file first.
+    let names: Vec<&str> = spec.files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        ["tenant.toml", "policy.cedar", "secrets/upstream.secret"]
+    );
+    assert_eq!(spec.digest, spec::digest(&spec.files));
+    // The caps: the platform's, lowered by the file.
+    assert_eq!(spec.caps.max_in_flight, 4);
+    assert_eq!(spec.caps.max_live_leases, Some(10));
+    // A change of a named file changes the digest.
+    f.file(
+        "acme",
+        "policy.cedar",
+        "forbid(principal, action, resource);",
+    );
+    assert_ne!(f.load("acme").unwrap().digest, spec.digest);
+}
+
+/// A tenant file that sets a platform-only section is refused, naming the tenant, the section
+/// and the rule.
+#[test]
+fn a_platform_only_section_is_refused() {
+    let f = Fixture::new();
+    for section in spec::PLATFORM_ONLY {
+        f.write("acme", &format!("[{section}]\n"));
+        let e = f.refused("acme");
+        assert!(
+            e.starts_with("tenant `acme`: ")
+                && e.contains(&format!("[{section}] is platform-only"))
+                && e.contains("ADR-0039 section 2"),
+            "{section}: {e}"
+        );
+    }
+    // The platform keys of the two sections a tenant shares.
+    for (toml, key) in [
+        (
+            "[leases]\nretention_seconds = 5\n",
+            "[leases] retention_seconds is platform-only",
+        ),
+        (
+            "[audit]\nsqlite_path = \"x.db\"\n",
+            "[audit] sqlite_path is platform-only",
+        ),
+        (
+            "[audit.sink]\nkind = \"file\"\n",
+            "[audit] sink is platform-only",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(key), "{e}");
+    }
+}
+
+/// An unknown section, and an unknown key in an allowed one, are refused, not ignored.
+#[test]
+fn an_unknown_section_or_key_is_refused() {
+    let f = Fixture::new();
+    f.write("acme", "[surprise]\nx = 1\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("`surprise` is not a section a tenant.toml may hold"),
+        "{e}"
+    );
+    f.write("acme", "enable = false\n");
+    let e = f.refused("acme");
+    assert!(e.contains("`enable` is not a section"), "{e}");
+    f.write("acme", "[policy]\npolicies_paht = \"p.cedar\"\n");
+    let e = f.refused("acme");
+    assert!(e.starts_with("tenant `acme`: tenant.toml: "), "{e}");
+    assert!(e.contains("policies_paht"), "{e}");
+    f.write("acme", "[limits]\nmax_in_flight = 1\nmax_inflight = 2\n");
+    assert!(f.refused("acme").contains("max_inflight"));
+    // Sections the ADR lists that no release defines yet.
+    for (toml, what) in [
+        ("[[operators]]\nname = \"x\"\n", "[[operators]]"),
+        (
+            "[[console_roles]]\nclaim = \"groups\"\n",
+            "[[console_roles]]",
+        ),
+        ("[audit.retention]\nprune = \"off\"\n", "[audit.retention]"),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(what) && e.contains("not accepted"), "{e}");
+    }
+}
+
+/// `[issuer]` holds lifetimes only: no issuer, audience or key location.
+#[test]
+fn a_tenant_file_naming_a_key_location_is_refused() {
+    let f = Fixture::new();
+    f.file("acme", "key.pem", "");
+    for (toml, needle) in [
+        ("[issuer]\nprivate_key_pem_path = \"key.pem\"\n", "cannot say where its signing key is"),
+        ("[issuer]\nprevious_key_paths = [\"key.pem\"]\n", "cannot say where its signing key is"),
+        (
+            "[issuer.vault]\naddress = \"https://vault.example\"\nkey = \"k\"\nkey_version = 1\nexpected_kids = []\n",
+            "cannot say where its signing key is",
+        ),
+        ("[issuer]\nissuer = \"https://other\"\n", "derived from its name"),
+        ("[issuer]\naudience = \"x\"\n", "derived from its name"),
+        ("[issuer]\nmax_depth = 3\n", "holds lifetimes only"),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains("[issuer]") && e.contains(needle), "{toml}: {e}");
+    }
+    f.write("acme", "[issuer]\ndefault_ttl_seconds = 0\n");
+    assert!(f
+        .refused("acme")
+        .contains("default_ttl_seconds must be positive"));
+    f.write("acme", "[issuer]\ndefault_ttl_seconds = 60\n");
+    f.load("acme").unwrap();
+}
+
+/// A tenant file may not read the platform's environment.
+#[test]
+fn a_key_naming_an_environment_variable_is_refused() {
+    let f = Fixture::new();
+    for (toml, needle) in [
+        (
+            "[[upstreams]]\nname = \"g\"\nurl = \"https://mcp.example.com\"\n[upstreams.credential]\nkind = \"bearer\"\nsecret_env = \"ATTENUO_ADMIN_TOKEN\"\n",
+            "secret_env is refused",
+        ),
+        (
+            "[[audit.export]]\nname = \"s\"\nformat = \"webhook\"\nurl = \"https://hooks.example.com\"\ntoken_env = \"X\"\n",
+            "token_env is refused",
+        ),
+        (
+            "[approvals.notify]\nurl = \"https://hooks.example.com\"\nsecret_env = \"X\"\n",
+            "[approvals.notify] secret_env is refused",
+        ),
+        (
+            "[leases.notify]\nurl = \"https://hooks.example.com\"\n[leases.notify.headers]\nauthorization = \"ATTENUO_ADMIN_TOKEN\"\n",
+            "[leases.notify] headers is refused",
+        ),
+    ] {
+        f.write("acme", toml);
+        let e = f.refused("acme");
+        assert!(e.contains(needle), "{e}");
+    }
+}
+
+/// Every entry of the directory is a tenant directory with a valid name, or starts with `.`:
+/// reserved and malformed names, files and links are refused by name; the others load.
+#[test]
+fn reserved_and_malformed_names_are_refused() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    for name in [
+        "default",
+        "platform",
+        "attenuo-x",
+        "Acme",
+        "1abc",
+        "a_b",
+        "-a",
+    ] {
+        f.write(name, "");
+    }
+    std::fs::write(f.dir.join("README"), "notes").unwrap();
+    std::fs::create_dir(f.dir.join(".git")).unwrap();
+    let scan = f.scan();
+    assert_eq!(scan.tenants.keys().collect::<Vec<_>>(), ["acme"]);
+    assert!(scan.tenants["acme"].is_ok());
+    let refused: Vec<&str> = scan.refused.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        refused,
+        [
+            "-a",
+            "1abc",
+            "Acme",
+            "README",
+            "a_b",
+            "attenuo-x",
+            "default",
+            "platform"
+        ]
+    );
+    let why = |n: &str| scan.refused.iter().find(|(x, _)| x == n).unwrap().1.clone();
+    assert!(why("default").contains("reserved"), "{}", why("default"));
+    assert!(why("attenuo-x").contains("reserved"));
+    assert!(why("Acme").contains("not a tenant name"));
+    // A file with a valid name is read as a tenant, and refused there.
+    std::fs::write(f.dir.join("notes"), "x").unwrap();
+    assert!(f.refused("notes").contains("not a directory"));
+}
+
+/// The path rule through a `tenant.toml`: absolute, `..` and links out of the tenant's
+/// directory (at file and at directory level) are refused; a link inside is fine.
+#[cfg(unix)]
+#[test]
+fn paths_outside_the_tenant_directory_are_refused() {
+    let f = Fixture::new();
+    f.write("other", "");
+    let theirs = f.file("other", "policy.cedar", POLICY);
+    f.file("acme", "policy.cedar", POLICY);
+    let cases = [
+        (format!("{}", theirs.display()), "is absolute"),
+        ("../other/policy.cedar".to_owned(), "holds `..`"),
+        (
+            "link.cedar".to_owned(),
+            "resolves outside the tenant's directory",
+        ),
+        (
+            "shared/policy.cedar".to_owned(),
+            "resolves outside the tenant's directory",
+        ),
+    ];
+    std::os::unix::fs::symlink(&theirs, f.root("acme").join("link.cedar")).unwrap();
+    std::os::unix::fs::symlink(f.root("other"), f.root("acme").join("shared")).unwrap();
+    for (path, needle) in cases {
+        f.write("acme", &format!("[policy]\npolicies_path = \"{path}\"\n"));
+        let e = f.refused("acme");
+        assert!(
+            e.starts_with("tenant `acme`: [policy] policies_path") && e.contains(needle),
+            "{path}: {e}"
+        );
+    }
+    // The same rule for every path field, a CA file of an agent here.
+    f.write(
+        "acme",
+        &format!(
+            "[[agents]]\nid = \"coder\"\njwks_url = \"https://idp.example.com/k\"\nca_pem_path = \"link.cedar\"\nsecret_sha256 = \"{}\"\n",
+            hex64('b')
+        ),
+    );
+    let e = f.refused("acme");
+    assert!(e.contains("[[agents]] `coder` ca_pem_path"), "{e}");
+    // A link that stays inside is followed: the rule is where the path ends.
+    std::os::unix::fs::symlink(
+        f.root("acme").join("policy.cedar"),
+        f.root("acme").join("alias.cedar"),
+    )
+    .unwrap();
+    f.write("acme", "[policy]\npolicies_path = \"alias.cedar\"\n");
+    let spec = f.load("acme").unwrap();
+    assert_eq!(
+        spec.file.policy.policies_path.as_deref(),
+        Some(f.root("acme").join("policy.cedar").as_path())
+    );
+    // tenant.toml itself may not be a link, even to a file of its own directory.
+    f.file("acme", "real.toml", "");
+    std::fs::remove_file(f.root("acme").join("tenant.toml")).unwrap();
+    std::os::unix::fs::symlink(
+        f.root("acme").join("real.toml"),
+        f.root("acme").join("tenant.toml"),
+    )
+    .unwrap();
+    assert!(f.refused("acme").contains("tenant.toml is a symbolic link"));
+    // Nor may the tenant's directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("tenant.toml"), "").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), f.dir.join("linked")).unwrap();
+    assert!(f
+        .refused("linked")
+        .contains("its directory is a symbolic link"));
+}
+
+/// Every URL a tenant file names is checked against `egress_allow` at load.
+#[test]
+fn a_url_outside_egress_allow_is_refused_at_load() {
+    let f = Fixture::new();
+    for (toml, field) in [
+        (
+            "[[upstreams]]\nname = \"g\"\nurl = \"https://internal.corp/mcp\"\n".to_owned(),
+            "[[upstreams]] `g` url",
+        ),
+        (
+            "[[upstreams]]\nname = \"g\"\nurl = \"http://192.168.1.10/mcp\"\n".to_owned(),
+            "[[upstreams]] `g` url",
+        ),
+        (
+            "[[idps]]\nissuer = \"https://idp.example.com\"\njwks_url = \"https://metadata.internal/jwks\"\n".to_owned(),
+            "[[idps]] `https://idp.example.com` jwks_url",
+        ),
+        (
+            "[[idps]]\nissuer = \"https://login.other.example\"\n".to_owned(),
+            "issuer (its discovery document)",
+        ),
+        (
+            format!("[[agents]]\nid = \"c\"\njwks_url = \"https://keys.other.example/k\"\nsecret_sha256 = \"{}\"\n", hex64('c')),
+            "[[agents]] `c` jwks_url",
+        ),
+        (
+            "[[actor_trust]]\nspiffe_trust_domain = \"example.org\"\nspiffe_bundle_url = \"https://spire.other.example/b\"\naudience = \"x\"\n".to_owned(),
+            "[[actor_trust]] `example.org` spiffe_bundle_url",
+        ),
+        (
+            "[approvals.notify]\nurl = \"https://hooks.other.example/x\"\n".to_owned(),
+            "[approvals.notify] url",
+        ),
+        (
+            "[leases.notify]\nurl = \"http://localhost:9000/x\"\n".to_owned(),
+            "[leases.notify] url",
+        ),
+        (
+            "[[audit.export]]\nname = \"s\"\nformat = \"webhook\"\nurl = \"https://siem.other.example/in\"\n".to_owned(),
+            "[[audit.export]] `s` url",
+        ),
+    ] {
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(
+            e.contains(field) && e.contains("the URL is refused") && e.contains("egress_allow"),
+            "{toml}: {e}"
+        );
+    }
+    // Inside the list: by name, or by a literal address in a range.
+    f.write(
+        "acme",
+        "[[upstreams]]\nname = \"g\"\nurl = \"https://mcp.example.com/mcp\"\n\n[[upstreams]]\nname = \"h\"\nurl = \"http://10.1.2.3:8080/mcp\"\n",
+    );
+    f.load("acme").unwrap();
+}
+
+/// A tenant's `[limits]` may only lower the platform's caps.
+#[test]
+fn a_tenant_may_only_lower_its_caps() {
+    let f = Fixture::new();
+    f.write("acme", "[limits]\nmax_live_leases = 1001\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("[limits] max_live_leases = 1001 is above the platform's cap"),
+        "{e}"
+    );
+    f.write("acme", "[limits]\nmax_in_flight = 100000000\n");
+    assert!(f.refused("acme").contains("may only lower"));
+    f.write("acme", "[limits]\nmax_pending_approvals = 0\n");
+    assert!(f.refused("acme").contains("at least 1"));
+    f.write(
+        "acme",
+        "[limits]\nmax_pending_approvals = 5\nmax_live_leases = 3\n",
+    );
+    let spec = f.load("acme").unwrap();
+    assert_eq!(spec.caps.max_pending_approvals, Some(5));
+    assert_eq!(spec.caps.max_live_leases, Some(3));
+}
+
+/// The sections are checked by the platform's own code: a policy that does not parse, an
+/// agent with a bad digest and a capability that does not parse each refuse the tenant.
+#[test]
+fn the_sections_are_checked_as_the_platform_checks_its_own() {
+    let f = Fixture::new();
+    f.file(
+        "acme",
+        "policy.cedar",
+        "permit(principal, action, resource) when {",
+    );
+    f.write("acme", "[policy]\npolicies_path = \"policy.cedar\"\n");
+    assert!(f.load("acme").is_err());
+    f.write("acme", "[[agents]]\nid = \"c\"\nsecret_sha256 = \"zz\"\n");
+    assert!(f.refused("acme").contains("[[agents]]"));
+    f.write(
+        "acme",
+        "[[root_grants]]\nissuer = \"https://idp.example.com\"\nagent = \"c\"\ncapabilities = [\"no-colon\"]\n",
+    );
+    assert!(f.refused("acme").contains("[[root_grants]]"));
+    f.write("acme", "display_name = \"\"\n");
+    assert!(f.refused("acme").contains("display_name"));
+}
+
+/// `merge`: a tenant whose files are refused keeps its old spec; the others load; a removed
+/// directory removes the tenant; `enabled = false` is recorded.
+#[test]
+fn a_refused_tenant_keeps_its_old_state() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    f.write("beta", "");
+    let now = time::OffsetDateTime::now_utc();
+    let (first, changes) = merge(&Tenants::default(), f.scan(), now);
+    assert_eq!(changes.added, ["acme", "beta"]);
+    assert!(changes.complete());
+    let beta_digest = first.entries["beta"].spec.as_ref().unwrap().digest.clone();
+
+    // Break beta, change acme, add gamma.
+    f.write("beta", "[server]\nlisten = \"0.0.0.0:1\"\n");
+    f.file(
+        "acme",
+        "policy.cedar",
+        "forbid(principal, action, resource);",
+    );
+    f.write("gamma", "");
+    let (second, changes) = merge(&first, f.scan(), now);
+    assert_eq!(changes.changed, ["acme"]);
+    assert_eq!(changes.added, ["gamma"]);
+    assert_eq!(changes.refused.len(), 1);
+    assert_eq!(changes.refused[0].name, "beta");
+    assert!(changes.refused[0].kept_previous);
+    assert!(changes.refused[0]
+        .reason
+        .contains("[server] is platform-only"));
+    let beta = &second.entries["beta"];
+    assert_eq!(
+        beta.spec.as_ref().unwrap().digest,
+        beta_digest,
+        "the old state stays"
+    );
+    assert!(beta
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("platform-only"));
+    assert!(beta.enabled());
+
+    // Disable acme, remove gamma, fix beta.
+    let toml = std::fs::read_to_string(f.root("acme").join("tenant.toml")).unwrap();
+    f.write("acme", &format!("enabled = false\n{toml}"));
+    std::fs::remove_dir_all(f.root("gamma")).unwrap();
+    f.write("beta", "");
+    let (third, changes) = merge(&second, f.scan(), now);
+    assert_eq!(changes.disabled, ["acme"]);
+    assert_eq!(changes.removed, ["gamma"]);
+    assert_eq!(changes.unchanged, ["beta"]);
+    assert!(changes.complete());
+    assert!(!third.entries["acme"].enabled());
+    assert!(
+        third.entries["acme"].spec.is_some(),
+        "a disabled tenant stays recorded"
+    );
+    assert!(!third.entries.contains_key("gamma"));
+    assert!(third.entries["beta"].last_error.is_none());
+
+    // A tenant refused on its first reading is recorded without a spec.
+    f.write("delta", "[store]\n");
+    let (fourth, changes) = merge(&third, f.scan(), now);
+    let delta = changes.refused.iter().find(|r| r.name == "delta").unwrap();
+    assert!(!delta.kept_previous);
+    assert!(fourth.entries["delta"].spec.is_none());
+    assert!(!fourth.entries["delta"].enabled());
+}
+
+// ---- The routes ----
+
+async fn send(app: &axum::Router, method: &str, path: &str, token: &str) -> (StatusCode, Value) {
+    use tower::ServiceExt as _;
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(if method == "POST" { "{}" } else { "" }))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn server(f: &Fixture) -> (axum::Router, Arc<crate::AppState>) {
+    let state = Arc::new(crate::AppState::from_config_with_tenancy_for_tests(&f.config).unwrap());
+    let mut plain = f.config.clone();
+    plain.tenancy = None;
+    (crate::router(state.clone(), Vec::new(), &plain), state)
+}
+
+fn tenant<'a>(body: &'a Value, name: &str) -> &'a Value {
+    body["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("{name} in {body}"))
+}
+
+/// The two routes with tenancy on: the list, and a reload that breaks one tenant, keeps the
+/// others, names the failed one, and records itself before the swap.
+#[tokio::test]
+async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    f.write("beta", "");
+    f.write("Bad", "");
+    let (app, state) = server(&f);
+    let token = admin_token();
+
+    let (status, body) = send(&app, "GET", "/admin/tenants", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let acme = tenant(&body, "acme");
+    assert_eq!(acme["loaded"], true);
+    assert_eq!(acme["enabled"], true);
+    assert_eq!(acme["display_name"], "Acme Corp");
+    let acme_digest = acme["digest"].as_str().unwrap().to_owned();
+    let beta_digest = tenant(&body, "beta")["digest"].as_str().unwrap().to_owned();
+    assert_eq!(acme["files"][0]["name"], "tenant.toml");
+    assert_eq!(body["refused_entries"][0]["name"], "Bad");
+    // No contents and no path outside the tenants directory: not even the directory's own.
+    let text = body.to_string();
+    assert!(!text.contains(POLICY), "{text}");
+    assert!(!text.contains(&f.dir.display().to_string()), "{text}");
+
+    // Break beta, change acme, add gamma, then reload.
+    f.write("beta", "[admin]\ntoken = \"x\"\n");
+    f.file(
+        "acme",
+        "policy.cedar",
+        "forbid(principal, action, resource);",
+    );
+    f.write("gamma", "");
+    let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["changes"]["changed"], serde_json::json!(["acme"]));
+    assert_eq!(body["changes"]["added"], serde_json::json!(["gamma"]));
+    let refused = body["changes"]["refused"].as_array().unwrap();
+    let beta = refused.iter().find(|r| r["name"] == "beta").unwrap();
+    assert_eq!(beta["kept_previous"], true);
+    assert!(beta["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tenant `beta`: [admin] is platform-only"));
+    assert!(refused.iter().any(|r| r["name"] == "Bad"));
+    // beta keeps its old files' state; acme has its new one.
+    assert_eq!(tenant(&body, "beta")["digest"], beta_digest.as_str());
+    assert!(tenant(&body, "beta")["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("platform-only"));
+    assert_ne!(tenant(&body, "acme")["digest"], acme_digest.as_str());
+    // The record was written, in the default tenant's chain.
+    let audit_id = body["audit_id"].as_str().unwrap().to_owned();
+    let (status, record) = send(
+        &app,
+        "GET",
+        &format!("/admin/audit/records/{audit_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert!(record.to_string().contains(admin::RELOAD_TOOL), "{record}");
+    // What the registry holds is what was answered.
+    let others = state.tenants().others();
+    assert_eq!(
+        others.entries["beta"].spec.as_ref().unwrap().digest,
+        beta_digest
+    );
+    // Requests still resolve to the default tenant only.
+    assert_eq!(state.tenants().all().len(), 1);
+
+    // Disable acme, remove gamma, fix beta.
+    let toml = std::fs::read_to_string(f.root("acme").join("tenant.toml")).unwrap();
+    f.write("acme", &format!("enabled = false\n{toml}"));
+    std::fs::remove_dir_all(f.root("gamma")).unwrap();
+    f.write("beta", "");
+    std::fs::remove_dir_all(f.root("Bad")).unwrap();
+    let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], true);
+    assert_eq!(body["changes"]["disabled"], serde_json::json!(["acme"]));
+    assert_eq!(body["changes"]["removed"], serde_json::json!(["gamma"]));
+    assert_eq!(tenant(&body, "acme")["enabled"], false);
+    assert_eq!(tenant(&body, "acme")["loaded"], true);
+    assert!(body["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "gamma"));
+
+    // The directory gone: nothing changes, and the answer says why.
+    let before = state.tenants().others();
+    std::fs::remove_dir_all(&f.dir).unwrap();
+    let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "tenants_directory_unreadable");
+    assert_eq!(state.tenants().others().entries.len(), before.entries.len());
+}
+
+/// The routes need the `admin` role.
+#[tokio::test]
+async fn the_routes_need_the_admin_role() {
+    let mut f = Fixture::new();
+    f.write("acme", "");
+    let viewer = format!("viewer-{}", "abcdefghij".repeat(4));
+    f.config.admin.operators.push(crate::config::AdminOperator {
+        name: "ann".into(),
+        token_sha256: crate::operators::token_sha256_hex(&viewer),
+        role: crate::operators::AdminRole::Viewer,
+        expires_at: None,
+    });
+    let (app, _) = server(&f);
+    for (method, path) in [("GET", "/admin/tenants"), ("POST", "/admin/tenants/reload")] {
+        let (status, body) = send(&app, method, path, &viewer).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert_eq!(body["code"], "admin_role_insufficient");
+    }
+}
+
+/// With no `[tenancy]` nothing changes: the routes are not mounted, so they answer as any
+/// unknown path, and `GET /admin/cluster` shows the sets it always did.
+#[tokio::test]
+async fn without_tenancy_the_routes_are_absent() {
+    let f = Fixture::new();
+    let mut plain = f.config.clone();
+    plain.tenancy = None;
+    let (app, state) = crate::build(&plain).unwrap();
+    assert!(state.tenancy().is_none());
+    let token = admin_token();
+    for (method, path) in [("GET", "/admin/tenants"), ("POST", "/admin/tenants/reload")] {
+        let (status, _) = send(&app, method, path, &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    let (status, unknown) = send(&app, "GET", "/admin/no-such-route", &token).await;
+    let (_, tenants) = send(&app, "GET", "/admin/tenants", &token).await;
+    assert_eq!(unknown, tenants, "{status}");
+    let (status, cluster) = send(&app, "GET", "/admin/cluster", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let sets: Vec<&String> = cluster["in_memory"]["digests"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    let mut expected = crate::cluster_status::SETS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(sets, expected);
+    // `[tenancy] enabled = false` is the same as no section.
+    let mut off = f.config.clone();
+    off.tenancy.as_mut().unwrap().enabled = false;
+    let (app, state) = crate::build(&off).unwrap();
+    assert!(state.tenancy().is_none());
+    assert_eq!(
+        send(&app, "GET", "/admin/tenants", &token).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// `[tenancy] enabled = true` in a real config refuses to start.
+#[test]
+fn tenancy_on_in_a_real_config_refuses_start() {
+    let f = Fixture::new();
+    let Err(e) = crate::build(&f.config) else {
+        panic!("a server started with [tenancy] enabled = true");
+    };
+    let e = e.to_string();
+    assert!(
+        e.contains("[tenancy] enabled = true is not accepted yet"),
+        "{e}"
+    );
+    // From the file too.
+    let text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ntoken = \"{}\"\n[tenancy]\nenabled = true\ndirectory = \"{}\"\negress_allow = [\"10.0.0.0/8\"]\n",
+        admin_token(),
+        f.dir.display()
+    );
+    let cfg = Config::from_toml(&text).unwrap();
+    assert!(crate::build(&cfg).is_err());
+}
+
+/// A path in a tenant file is never followed through a link it wrote: what the loaded config
+/// holds is the canonical file that was checked.
+#[cfg(unix)]
+#[test]
+fn the_loaded_config_holds_the_checked_path() {
+    let f = Fixture::new();
+    f.file("acme", "real/policy.cedar", POLICY);
+    std::os::unix::fs::symlink(f.root("acme").join("real"), f.root("acme").join("via")).unwrap();
+    f.write("acme", "[policy]\npolicies_path = \"via/policy.cedar\"\n");
+    let spec = f.load("acme").unwrap();
+    let p: &Path = spec.file.policy.policies_path.as_deref().unwrap();
+    assert_eq!(p, f.root("acme").join("real/policy.cedar"));
+    assert_eq!(spec.files[1].0, "real/policy.cedar");
+}
+
+/// Each loaded tenant has a digest next to the sets (`tenant:<name>`), in memory and on disk:
+/// a changed tenant file shows as that tenant differing; a tenant whose files the reload
+/// would refuse keeps its digest in force; the takeover's reload puts the files in force.
+#[tokio::test]
+async fn the_digests_name_each_loaded_tenant() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    f.write("beta", "");
+    let (_, state) = server(&f);
+    let memory = crate::cluster_status::in_memory(&state);
+    let others = state.tenants().others();
+    for name in ["acme", "beta"] {
+        assert_eq!(
+            memory.0.get(&format!("tenant:{name}")),
+            Some(&others.entries[name].spec.as_ref().unwrap().digest),
+            "{memory:?}"
+        );
+    }
+    let disk = crate::cluster_status::on_disk(&state).await.unwrap();
+    assert_eq!(disk.digests, memory);
+
+    // acme's policy changes, gamma's policy no longer parses as Cedar, and beta names a file
+    // outside its directory, on disk only. The report digests bytes: acme and gamma have
+    // their new digests (nothing is validated, so gamma's bad policy is just bytes), and
+    // beta, whose files cannot be found through the path rule, is `unreadable` with why.
+    f.file(
+        "acme",
+        "policy.cedar",
+        "forbid(principal, action, resource);",
+    );
+    f.file("gamma", "policy.cedar", POLICY);
+    f.write("gamma", "[policy]\npolicies_path = \"policy.cedar\"\n");
+    let state = {
+        // gamma joins with a valid policy first.
+        let (_, s) = server(&f);
+        s
+    };
+    let memory = crate::cluster_status::in_memory(&state);
+    f.file("gamma", "policy.cedar", "this is not cedar (");
+    f.write(
+        "beta",
+        "[policy]\npolicies_path = \"../acme/policy.cedar\"\n",
+    );
+    let disk = crate::cluster_status::on_disk(&state).await.unwrap();
+    assert_eq!(
+        memory.differing(&disk.digests),
+        ["tenant:beta", "tenant:gamma"]
+    );
+    assert_eq!(
+        disk.digests.0["tenant:beta"],
+        crate::cluster_status::UNREADABLE
+    );
+    let why = &disk.tenant_errors["beta"];
+    assert!(why.contains("tenant `beta`"), "{why}");
+    assert!(!why.contains(&f.dir.display().to_string()), "{why}");
+    let gamma = &disk.digests.0["tenant:gamma"];
+    assert_ne!(gamma, crate::cluster_status::UNREADABLE);
+    assert_eq!(
+        gamma,
+        &spec::files_digest(&f.dir, &attenuo_core::TenantId::parse("gamma").unwrap()).unwrap()
+    );
+
+    // The report's digest of unchanged files is the load's: after the takeover's reload
+    // (which keeps beta's and gamma's old versions, refused) only those two differ.
+    f.file("gamma", "policy.cedar", POLICY);
+    crate::takeover::reload_files(&state).await.unwrap();
+    let after = crate::cluster_status::in_memory(&state);
+    let disk = crate::cluster_status::on_disk(&state).await.unwrap();
+    assert_eq!(after.differing(&disk.digests), ["tenant:beta"]);
+    assert!(state.tenants().others().entries["beta"]
+        .last_error
+        .is_some());
+}

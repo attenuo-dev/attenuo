@@ -20,11 +20,16 @@ use serde_json::Value;
 
 mod overrides;
 mod store;
+mod tenancy;
 
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
+};
+pub use tenancy::{
+    TenancySection, TenancyVaultSection, TenantCaps, DEFAULT_MAX_POLICY_BYTES, MAX_KEY_PREFIX,
+    MAX_POLICY_BYTES,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -141,6 +146,12 @@ pub struct Config {
     /// listener. See [`LimitsSection`].
     #[serde(default)]
     pub limits: LimitsSection,
+    /// `[tenancy]`: many tenants in one deployment (ADR-0039). Absent by default, and then
+    /// nothing changes; `enabled = true` is refused at start until a later release accepts it
+    /// ([`TenancySection::refuse_at_start`]). Never serialized when absent, so the section
+    /// digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenancy: Option<TenancySection>,
     /// The file this configuration was read from: set by [`Config::load`] and
     /// [`Config::load_with_env`], `None` for a configuration built in code or parsed from text.
     /// Not a key of the file. `POST /admin/operators/reload` re-reads `[[admin.operators]]`
