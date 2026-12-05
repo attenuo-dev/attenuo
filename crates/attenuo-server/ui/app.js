@@ -1,5 +1,10 @@
 // Entry point: the shell, login, idle lock, theme toggle and the hash router.
 //
+// With console sign-in on (the server says so in the page, see api.js SIGN_IN), the login
+// screen offers "Sign in" (the identity provider) and, only while token login is allowed, the
+// token form as break-glass; at load the page asks `GET /admin/whoami` whether the browser
+// already has a session. Without sign-in the page behaves as it always did.
+//
 // Routes: #/audit[?filters], #/entry/{seq}, #/record/{id}, #/lease/{id}, #/policy, #/reload,
 // #/verify, #/approvals[?filters], #/approval/{id}.
 // Each view is a function (main, params) => Promise that fills `main` and may return a cleanup
@@ -10,7 +15,7 @@
 import { h, replace } from './dom.js';
 import {
   api, setToken, forgetToken, hasToken, setUnauthorizedHandler, clearStatus, showError,
-  setIdentity, getIdentity,
+  setIdentity, getIdentity, SIGN_IN, LOGIN_PATH, setSession, inSession, signOut,
 } from './api.js';
 import { approvalsView, approvalView } from './view-approvals.js';
 import { auditView } from './view-audit.js';
@@ -92,7 +97,12 @@ function lock(message) {
 function resetIdle() {
   if (!hasToken()) return;
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => lock('Locked after 15 minutes without activity.'), IDLE_MS);
+  idleTimer = setTimeout(() => {
+    // A session is ended on the server too, but the provider's own sign-out is not followed:
+    // nobody is at the keyboard to see it.
+    if (inSession()) endSession('Signed out after 15 minutes without activity.', false);
+    else lock('Locked after 15 minutes without activity.');
+  }, IDLE_MS);
 }
 
 // Any user input counts as activity. Background polling does not, on purpose.
@@ -100,12 +110,81 @@ for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove'])
   window.addEventListener(ev, resetIdle, { passive: true });
 }
 
-lockBtn.addEventListener('click', () => lock('Locked. The token was forgotten.'));
+lockBtn.addEventListener('click', () => {
+  if (inSession()) endSession('Signed out.', true);
+  else lock('Locked. The token was forgotten.');
+});
+
+/**
+ * Cookie mode: end the session on the server, forget the CSRF token, then follow the
+ * provider's sign-out page when it has one and `follow` is true, else show the login screen.
+ */
+async function endSession(message, follow) {
+  generation++;
+  stopView();
+  lockBtn.disabled = true;
+  const next = await signOut();
+  lockBtn.disabled = false;
+  if (follow && next !== null) {
+    location.assign(next);
+    return;
+  }
+  lock(message);
+}
 setUnauthorizedHandler((msg) => lock(msg));
 
 // ---- login --------------------------------------------------------------------------------
 
 function showLogin(message) {
+  if (SIGN_IN !== null) {
+    showSignIn(message);
+    return;
+  }
+  replace(main, loginCard(message, tokenForm()));
+  document.getElementById('admin-token').focus();
+}
+
+/**
+ * With console sign-in: "Sign in" goes to the identity provider (a top-level navigation to
+ * `GET /admin/ui/login`). The token form is shown under it only when `allow_token_login` is
+ * true, as break-glass for when the provider is down; otherwise it is not in the page at all.
+ */
+function showSignIn(message) {
+  const signIn = h('button', {
+    type: 'button', class: 'primary', id: 'sign-in',
+    on: { click: () => location.assign(LOGIN_PATH) },
+  }, 'Sign in');
+  const card = h('section', { class: 'login', 'aria-labelledby': 'login-title' },
+    h('h1', { id: 'login-title' }, 'Sign in'),
+    message ? h('p', { class: 'callout' }, message) : null,
+    h('p', null, signIn),
+    h('p', { class: 'note' },
+      'Sign in through your identity provider. The session is kept in a cookie that ',
+      'scripts cannot read; Sign out, or 15 minutes without activity, ends it.'));
+  if (SIGN_IN.tokenLogin) {
+    card.append(h('section', { class: 'break-glass', id: 'break-glass', 'aria-labelledby': 'break-glass-title' },
+      h('h2', { id: 'break-glass-title' }, 'Break-glass: log in with an admin token'),
+      h('p', { class: 'note' }, 'For when the identity provider cannot be reached. Each token login is logged and counted.'),
+      tokenForm()));
+  }
+  replace(main, card);
+  signIn.focus();
+}
+
+/** The login card of token mode: the form, and the note on where the token lives. */
+function loginCard(message, form) {
+  return h('section', { class: 'login', 'aria-labelledby': 'login-title' },
+    h('h1', { id: 'login-title' }, 'Log in'),
+    message ? h('p', { class: 'callout' }, message) : null,
+    form,
+    h('p', { class: 'note' },
+      'The token is the server’s [admin] token or an operator’s token ([[admin.operators]]). ',
+      'It stays in this tab’s memory only: ',
+      'reloading, Lock, or 15 minutes without activity forget it.'));
+}
+
+/** The token form: checks a token with `GET /admin/whoami` and enters the console. */
+function tokenForm() {
   const input = h('input', {
     type: 'password', id: 'admin-token', name: 'admin-token', autocomplete: 'off',
     spellcheck: 'false', required: true, autofocus: true,
@@ -134,17 +213,7 @@ function showLogin(message) {
   h('div', { class: 'field' }, h('label', { for: 'admin-token' }, 'Admin token'), input),
   error,
   submit);
-
-  const card = h('section', { class: 'login', 'aria-labelledby': 'login-title' },
-    h('h1', { id: 'login-title' }, 'Log in'),
-    message ? h('p', { class: 'callout' }, message) : null,
-    form,
-    h('p', { class: 'note' },
-      'The token is the server’s [admin] token or an operator’s token ([[admin.operators]]). ',
-      'It stays in this tab’s memory only: ',
-      'reloading, Lock, or 15 minutes without activity forget it.'));
-  replace(main, card);
-  input.focus();
+  return form;
 }
 
 /** Check a token with `GET /admin/whoami`; keep it, and who it is, only if the server accepts it. */
@@ -158,10 +227,30 @@ async function tryLogin(candidate, errorEl) {
     forgetToken();
     errorEl.textContent = e.status === 401
       ? (e.code === 'admin_credential_expired' ? 'That token has expired.' : 'That token was refused.')
-      : e.status === 403
-        ? 'The server has no admin credential configured ([admin] token or [[admin.operators]]), so the admin API is disabled.'
-        : `Could not log in: ${e.message}`;
+      : e.status === 403 && e.code === 'console_token_login_disabled'
+        ? 'Token login is off on this console. Sign in instead.'
+        : e.status === 403
+          ? 'The server has no admin credential configured ([admin] token or [[admin.operators]]), so the admin API is disabled.'
+          : `Could not log in: ${e.message}`;
     errorEl.hidden = false;
+    return false;
+  }
+}
+
+/**
+ * With console sign-in: whether the browser already has a session. `GET /admin/whoami` with
+ * the cookie and no CSRF header (the one request that needs none) answers the identity, the
+ * role and the CSRF token; the token is kept in memory only. False on a 401 (no session).
+ */
+async function trySession() {
+  try {
+    const who = await api('/admin/whoami', { loginCheck: true, quiet: [401] });
+    if (!who || who.auth !== 'session' || typeof who.csrf_token !== 'string' || !who.csrf_token) return false;
+    setSession(who.csrf_token);
+    setIdentity(who);
+    return true;
+  } catch {
+    forgetToken();
     return false;
   }
 }
@@ -169,8 +258,17 @@ async function tryLogin(candidate, errorEl) {
 function enterConsole() {
   nav.hidden = false;
   lockBtn.hidden = false;
+  lockBtn.textContent = inSession() ? 'Sign out' : 'Lock';
   const who = getIdentity();
-  if (who) {
+  if (who && inSession()) {
+    // Every part is text: the display name comes from the identity provider's claims.
+    const sso = who.sso && typeof who.sso === 'object' ? who.sso : {};
+    whoEl.textContent = `${who.name} · ${who.role}`;
+    whoEl.title = `Signed in as ${who.name}`
+      + (typeof sso.sub === 'string' && typeof sso.issuer === 'string' ? ` (${sso.sub} at ${sso.issuer})` : '')
+      + `, role ${who.role}`;
+    whoEl.hidden = false;
+  } else if (who) {
     // `expires_at` is RFC 3339 or null (ADR-0016): show its date, and the full time on hover.
     const expires = typeof who.expires_at === 'string' ? who.expires_at : null;
     whoEl.textContent = expires
@@ -251,4 +349,9 @@ async function route() {
 }
 
 window.addEventListener('hashchange', route);
-showLogin();
+if (SIGN_IN !== null) {
+  // A session may already be there (the provider just sent the browser back, or a reload).
+  trySession().then((ok) => (ok ? enterConsole() : showLogin()));
+} else {
+  showLogin();
+}

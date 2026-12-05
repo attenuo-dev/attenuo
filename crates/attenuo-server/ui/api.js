@@ -1,18 +1,42 @@
-// The one fetch wrapper the console uses, and the admin token it carries.
+// The one fetch wrapper the console uses, and the credential it carries.
 //
-// The token lives in a module-scoped variable and nowhere else: not in localStorage,
-// sessionStorage, a cookie or the URL. Reloading the page, pressing Lock or 15 minutes without
-// user input forget it. Every request is same-origin (the console listener serves both the page
-// and the API), so the browser never sends the token anywhere else.
+// Two modes. Token mode (always, without console sign-in): the admin token lives in a
+// module-scoped variable and nowhere else: not in localStorage, sessionStorage, a cookie or the
+// URL. Reloading the page, pressing Lock or 15 minutes without user input forget it. Cookie
+// mode (console sign-in, `[admin_ui.oidc]`): the browser holds the session in an HttpOnly
+// cookie that no script can read, and this module holds only the session's CSRF token, in a
+// module-scoped variable as well, learnt from `GET /admin/whoami`. Every request is
+// same-origin (the console listener serves both the page and the API), so the browser never
+// sends either anywhere else.
 'use strict';
 
 import { h, replace } from './dom.js';
 
 let token = null;
+// Cookie mode: the session's CSRF token, sent in X-Attenuo-CSRF. Never stored anywhere else.
+let csrf = null;
 // `GET /admin/whoami` of the token: {name, role, expires_at}. The server enforces roles (ADR-0016); the
 // console only uses this to name the operator and to disable buttons the role cannot use.
 let identity = null;
 let onUnauthorized = () => {};
+
+/** Where the browser starts a sign-in, and where a session ends. */
+export const LOGIN_PATH = '/admin/ui/login';
+const LOGOUT_PATH = '/admin/ui/logout';
+
+/**
+ * Console sign-in, from the `<meta name="attenuo-console-sign-in">` the server puts in the
+ * page when `[admin_ui.oidc]` is on: null without it (token mode only, as always), else
+ * `{tokenLogin: bool}`, whether the token form is offered as break-glass.
+ */
+export const SIGN_IN = (() => {
+  const meta = document.querySelector('meta[name="attenuo-console-sign-in"]');
+  if (!meta) return null;
+  const v = meta.getAttribute('content');
+  if (v === 'token-login-allowed') return { tokenLogin: true };
+  // Any other value: sign-in on, no token form.
+  return { tokenLogin: false };
+})();
 
 const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 };
 
@@ -23,14 +47,30 @@ export function setUnauthorizedHandler(fn) {
 
 export function setToken(t) {
   token = t;
+  csrf = null;
 }
 
+/** Cookie mode: keep the session's CSRF token (from `GET /admin/whoami`), in memory only. */
+export function setSession(csrfToken) {
+  token = null;
+  csrf = csrfToken;
+}
+
+/** Whether the page holds a credential: an admin token, or a session's CSRF token. */
 export function hasToken() {
-  return token !== null;
+  return token !== null || csrf !== null;
 }
 
+/** Whether the page is signed in with a console session (cookie mode). */
+export function inSession() {
+  return csrf !== null;
+}
+
+/** Forget the token or the CSRF token, and who they were. The session cookie stays until
+ * signOut() or the server ends it. */
 export function forgetToken() {
   token = null;
+  csrf = null;
   identity = null;
 }
 
@@ -99,7 +139,26 @@ export class ApiError extends Error {
 function headers(extra = {}) {
   const hdrs = { Accept: 'application/json', ...extra };
   if (token !== null) hdrs.Authorization = `Bearer ${token}`;
+  else if (csrf !== null) hdrs['X-Attenuo-CSRF'] = csrf;
   return hdrs;
+}
+
+// The session cookie goes only with requests of cookie mode: with console sign-in on and no
+// token. A token request never carries the cookie, and without sign-in no request does.
+function credentials() {
+  return SIGN_IN !== null && token === null ? 'same-origin' : 'omit';
+}
+
+/**
+ * The text shown when the server refuses the credential (any 401). In cookie mode it is one
+ * text whatever the code: the first refusal (`console_session_invalid`) also clears the
+ * cookie, so requests in flight at the same time are refused without one, and the text the
+ * operator reads must not depend on which answer came last.
+ */
+function refusedText() {
+  return SIGN_IN !== null && token === null
+    ? 'Your console session has ended. Sign in again.'
+    : 'The server refused the admin token. Log in again.';
 }
 
 async function errorFrom(resp) {
@@ -124,15 +183,17 @@ async function errorFrom(resp) {
 /**
  * api(path, {method, body, quiet}): call the admin API and return the parsed JSON.
  *
- * - Adds the bearer, `Accept: application/json`, and `Content-Type: application/json` on POST
- *   (the console listener refuses a POST without it, which is what stops cross-site forms).
- * - 401: forgets the token, shows the login screen, throws.
+ * - Adds the bearer (token mode) or the session's CSRF token in `X-Attenuo-CSRF` and no
+ *   bearer (cookie mode), `Accept: application/json`, and `Content-Type: application/json` on
+ *   POST (the console listener refuses a POST without it, which is what stops cross-site
+ *   forms).
+ * - 401: forgets the token or the CSRF token, shows the login screen, throws.
  * - Any other error: shown in the status line unless its status is in `quiet`, then thrown as
  *   an ApiError so the caller can render it in place too.
  */
 export async function api(path, opts = {}) {
   const method = opts.method || 'GET';
-  const init = { method, headers: headers(), cache: 'no-store', credentials: 'omit' };
+  const init = { method, headers: headers(), cache: 'no-store', credentials: credentials() };
   if (method === 'POST') {
     init.headers = headers({ 'Content-Type': 'application/json' });
     init.body = JSON.stringify(opts.body ?? {});
@@ -146,8 +207,9 @@ export async function api(path, opts = {}) {
     throw err;
   }
   if (resp.status === 401 && !opts.loginCheck) {
+    const text = refusedText();
     forgetToken();
-    onUnauthorized('The server refused the admin token. Log in again.');
+    onUnauthorized(text);
     throw new ApiError(401, 'unauthorized', 'admin token refused');
   }
   if (!resp.ok) {
@@ -164,10 +226,11 @@ export async function api(path, opts = {}) {
  * blob: link with a `download` name.
  */
 export async function download(path, filename) {
-  const resp = await fetch(path, { headers: headers({ Accept: 'application/x-ndjson' }), cache: 'no-store', credentials: 'omit' });
+  const resp = await fetch(path, { headers: headers({ Accept: 'application/x-ndjson' }), cache: 'no-store', credentials: credentials() });
   if (resp.status === 401) {
+    const text = refusedText();
     forgetToken();
-    onUnauthorized('The server refused the admin token. Log in again.');
+    onUnauthorized(text);
     return;
   }
   if (!resp.ok) {
@@ -185,6 +248,38 @@ export async function download(path, filename) {
   a.remove();
   // Give the browser a moment to start the download before the URL is released.
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * Cookie mode: end the console session with `POST /admin/ui/logout` (the browser adds
+ * `Origin`; the CSRF header and the JSON type are the server's rules for it), then forget the
+ * CSRF token whatever the answer. Returns the provider's `end_session_url` to follow, or null
+ * when it has none, when the answer is not an `http(s)` URL, or when the request failed.
+ */
+export async function signOut() {
+  const hdrs = headers({ 'Content-Type': 'application/json' });
+  let url = null;
+  try {
+    const resp = await fetch(LOGOUT_PATH, {
+      method: 'POST', headers: hdrs, body: '{}', cache: 'no-store', credentials: 'same-origin',
+    });
+    if (resp.ok) {
+      const body = await resp.json();
+      url = body && typeof body.end_session_url === 'string' ? body.end_session_url : null;
+    }
+  } catch {
+    // The server is gone or refused: the page forgets the session anyway.
+  }
+  forgetToken();
+  if (url !== null) {
+    try {
+      const u = new URL(url);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') url = null;
+    } catch {
+      url = null;
+    }
+  }
+  return url;
 }
 
 // ---- audit retention -----------------------------------------------------------------

@@ -1388,6 +1388,62 @@ async fn token_login_is_counted_or_refused() {
     assert_eq!(v["console"]["sso"]["allow_token_login"], false);
 }
 
+/// With sign-in on, the page served without any credential carries the sign-in signal with
+/// `allow_token_login`, and nothing from the provider or the section's strings; its `ETag` is
+/// that of the bytes served, so a browser that cached the page without sign-in fetches it again.
+/// The scripts are unchanged.
+#[tokio::test]
+async fn the_page_says_sign_in_is_on_and_nothing_else() {
+    use crate::admin_ui::{
+        ASSETS, SIGN_IN_META, SIGN_IN_TOKEN_LOGIN_ALLOWED, SIGN_IN_TOKEN_LOGIN_OFF,
+    };
+    let index = ASSETS.iter().find(|a| a.path == "index.html").unwrap();
+    let plain_etag = format!("\"{}\"", hex::encode(Sha256::digest(index.bytes)));
+    for (allow, value) in [
+        (true, SIGN_IN_TOKEN_LOGIN_ALLOWED),
+        (false, SIGN_IN_TOKEN_LOGIN_OFF),
+    ] {
+        let h = H::start_with(|o| o.allow_token_login = allow).await;
+        for path in ["/admin/ui/", "/admin/ui/index.html"] {
+            let r = client().get(h.url(path)).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert!(r.headers().get("set-cookie").is_none());
+            let etag = r.headers()["etag"].to_str().unwrap().to_owned();
+            let body = r.text().await.unwrap();
+            let meta = format!("<meta name=\"{SIGN_IN_META}\" content=\"{value}\">");
+            assert_eq!(body.matches(SIGN_IN_META).count(), 1, "{body}");
+            assert!(body.contains(&meta), "{body}");
+            assert_eq!(
+                etag,
+                format!("\"{}\"", hex::encode(Sha256::digest(body.as_bytes())))
+            );
+            assert_ne!(etag, plain_etag);
+            // The signal is all that differs from the page as compiled in: nothing from the
+            // provider, the section's strings or the request is in the page.
+            assert_eq!(
+                body.replacen(&format!("{meta}\n"), "", 1).as_bytes(),
+                index.bytes
+            );
+            assert!(!body.contains(&h.idp.issuer) && !body.contains(ADMINS));
+            let again = client()
+                .get(h.url(path))
+                .header("if-none-match", &etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        }
+        for a in ASSETS.iter().filter(|a| a.path != "index.html") {
+            let r = client()
+                .get(h.url(&format!("/admin/ui/{}", a.path)))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(&r.bytes().await.unwrap()[..], a.bytes, "{}", a.path);
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_cors_headers_even_on_options() {
     let h = H::start().await;

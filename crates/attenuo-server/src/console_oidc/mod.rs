@@ -6,7 +6,9 @@
 //! **Not reachable from a real config yet.** `[admin_ui.oidc]` is refused at start
 //! ([`crate::config::ConsoleOidcSection::refuse_at_start`]) because the sessions of this release
 //! are in memory ([`sessions::MemorySessions`]). The tests turn it on through a test-only
-//! constructor of the console router.
+//! constructor of the console router (`admin_ui::router_with_oidc_for_tests`, built for the
+//! unit tests and with the `testing` feature, which the console browser test's
+//! `examples/console_sso.rs` needs).
 //!
 //! # Routes (console listener only)
 //!
