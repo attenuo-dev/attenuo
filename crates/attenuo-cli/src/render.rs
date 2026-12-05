@@ -1082,23 +1082,37 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
 /// The answer of `POST /admin/tls/reload` (`attenuo admin tls reload`): the SHA-256 of the
 /// certificate before and after, its validity dates and the length of its chain.
 pub(crate) fn render_tls_reload(v: &Value) -> String {
+    // The main listener's certificate (`[server.tls]`) at the top level, when the server has
+    // one; the console's (`[admin_ui.tls]`) under `admin_ui`, when it has one.
+    let mut out = String::new();
+    if v.get("certificate_sha256").is_some() {
+        out.push_str(&render_one_certificate(v, ""));
+    }
+    if let Some(console) = v.get("admin_ui").filter(|c| c.is_object()) {
+        out.push_str(&render_one_certificate(console, "console "));
+    }
+    out
+}
+
+/// The lines of one listener's reloaded certificate, each line starting with `prefix`.
+fn render_one_certificate(v: &Value, prefix: &str) -> String {
     let one = |key: &str| escape_controls(v[key].as_str().unwrap_or("-"));
     let (now, before) = (
         one("certificate_sha256"),
         one("previous_certificate_sha256"),
     );
     let mut out = if v["changed"].as_bool() == Some(false) {
-        format!("certificate (sha256): {now} (unchanged)\n")
+        format!("{prefix}certificate (sha256): {now} (unchanged)\n")
     } else {
-        format!("certificate (sha256): {before} -> {now}\n")
+        format!("{prefix}certificate (sha256): {before} -> {now}\n")
     };
     out.push_str(&format!(
-        "valid from {} until {}\n",
+        "{prefix}valid from {} until {}\n",
         one("not_before"),
         one("not_after")
     ));
     out.push_str(&format!(
-        "chain: {} certificate(s); new connections use it, open ones keep the old one\n",
+        "{prefix}chain: {} certificate(s); new connections use it, open ones keep the old one\n",
         v["chain_length"].as_u64().unwrap_or_default()
     ));
     out
@@ -1155,6 +1169,48 @@ mod tests {
         json!({"seq": seq, "record": record})
     }
 
+    /// Without `admin_ui` the reload renders as it always did; with it, the console's lines
+    /// follow, each marked `console`; with the console alone, only its lines.
+    #[test]
+    fn tls_reload_renders_each_listener() {
+        let cert = |sha: &str| {
+            serde_json::json!({
+                "changed": true,
+                "certificate_sha256": sha,
+                "previous_certificate_sha256": "old",
+                "not_before": "2026-01-01T00:00:00Z",
+                "not_after": "2027-01-01T00:00:00Z",
+                "chain_length": 2,
+            })
+        };
+        let main = cert("new");
+        let text = render_tls_reload(&main);
+        assert_eq!(
+            text,
+            "certificate (sha256): old -> new\nvalid from 2026-01-01T00:00:00Z until \
+             2027-01-01T00:00:00Z\nchain: 2 certificate(s); new connections use it, open ones \
+             keep the old one\n"
+        );
+        let mut both = main.clone();
+        both["admin_ui"] = cert("console-new");
+        let text = render_tls_reload(&both);
+        assert!(
+            text.starts_with("certificate (sha256): old -> new\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nconsole certificate (sha256): old -> console-new\n"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 6, "{text}");
+        let alone = serde_json::json!({"admin_ui": cert("c"), "audit_id": "x"});
+        let text = render_tls_reload(&alone);
+        assert!(
+            text.starts_with("console certificate (sha256): old -> c\n"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
+    }
     #[test]
     fn decision_line_is_unchanged_with_or_without_a_kind() {
         let want = "#4    2026-10-24T10:00:00Z  ALLOW github/read_file  planner > coder for alice  reason=policy_allow  id=rec1";

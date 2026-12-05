@@ -190,6 +190,8 @@ struct InForce {
     /// The `[server.tls]` certificate in force (the TLS reload is the last step, but the
     /// digest check after it can still refuse the takeover).
     tls: Option<Arc<crate::tls::Material>>,
+    /// The `[admin_ui.tls]` certificate in force (the same TLS reload swaps it).
+    console_tls: Option<Arc<crate::tls::Material>>,
 }
 
 impl InForce {
@@ -202,10 +204,11 @@ impl InForce {
             keys: state.keys.snapshot(),
             trust: state.audit.checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
+            console_tls: state.console_tls.as_ref().map(|t| t.current()),
         }
     }
 
-    /// Put every set back as it was, the TLS certificate too, and the trusted checkpoint keys
+    /// Put every set back as it was, the TLS certificates too, and the trusted checkpoint keys
     /// exactly as they were: a key the failed reload's file added is not trusted after, even
     /// if it signed a row meanwhile.
     fn restore(self, state: &AppState) {
@@ -242,6 +245,9 @@ impl InForce {
                 let not_after = material.not_after_unix();
                 tls.put_back(material, c);
                 state.metrics.tls_certificate_not_after(not_after);
+            }
+            if let (Some(tls), Some(material)) = (&state.console_tls, self.console_tls) {
+                tls.put_back(material, c);
             }
         });
         if put_back.is_some() {

@@ -64,6 +64,11 @@ cert_pem_path = "server.crt"
 key_pem_path = "server.key"
 client_certificates = "optional"
 
+[admin_ui.tls]
+cert_pem_path = "console.crt"
+key_pem_path = "console.key"
+client_certificates = "off"
+
 [server.forwarded_client_cert]
 listen = "127.0.0.1:8444"
 trusted_peers = ["127.0.0.1/32"]

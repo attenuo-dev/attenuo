@@ -355,7 +355,7 @@ A refusal exits 1 with the server's code, and the keys in force stay as they wer
 
 ### `admin tls reload`
 
-Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
+Ask the server to put a renewed TLS certificate in force without a restart (`POST /admin/tls/reload`, role `admin`). The server reads the `[server.tls]` and `[admin_ui.tls]` certificate and key files again, from the paths it was started with, and uses them for new connections. With `[admin_ui.tls]` the console's three lines follow, each starting with `console`. Open connections keep the old certificate. Prints the SHA-256 of the certificate before and after, its validity dates and the length of its chain; `--json` prints the server's answer. No key and no file content is printed. The steps are in [Deploying](../guides/deploying.md#renewing-the-certificate).
 
 ```console
 $ attenuo admin tls reload
@@ -364,7 +364,7 @@ valid from 2026-11-25T00:00:00Z until 2027-02-23T00:00:00Z
 chain: 2 certificate(s); new connections use it, open ones keep the old one
 ```
 
-A refusal exits 1 with the server's code, and the certificate in force keeps serving: `tls_file_unreadable`, `tls_file_invalid`, `tls_key_mismatch`, `tls_certificate_expired` or `tls_certificate_not_yet_valid` ([TLS certificate reload](http-api.md#tls-certificate-reload)), `reload_unavailable` (the server has no `[server.tls]`), or `admin_role_insufficient` (the token's role is below `admin`).
+A refusal exits 1 with the server's code, and the certificate in force keeps serving: `tls_file_unreadable`, `tls_file_invalid`, `tls_key_mismatch`, `tls_certificate_expired` or `tls_certificate_not_yet_valid` ([TLS certificate reload](http-api.md#tls-certificate-reload)), `reload_unavailable` (the server has neither `[server.tls]` nor `[admin_ui.tls]`), or `admin_role_insufficient` (the token's role is below `admin`).
 
 ### `token inspect <JWT>`
 
