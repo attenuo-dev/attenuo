@@ -74,11 +74,14 @@ async fn a_latched_file_is_shown_and_acknowledged_only_with_the_head_seq() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
-    let mine = state.audit.append(audit_common::record(0)).unwrap();
+    let mine = state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
     let other = attenuo_audit::SqliteAudit::open(&db).unwrap();
     let foreign = other.append(audit_common::record(1)).unwrap();
     assert!(matches!(
-        state.audit.append(audit_common::record(2)),
+        state.unscoped_audit().append(audit_common::record(2)),
         Err(attenuo_audit::AuditError::SingleWriterLatched { .. })
     ));
     // The other writer goes on after the latch: the head moves past the marker's found seq.
@@ -140,10 +143,13 @@ async fn a_latched_file_is_shown_and_acknowledged_only_with_the_head_seq() {
 
     // The next server writes the acknowledgement first, then goes on.
     let (server, state) = start(dir.path()).await;
-    let ack = state.audit.head().unwrap().unwrap();
+    let ack = state.unscoped_audit().head().unwrap().unwrap();
     assert_eq!(ack.seq, later.seq + 1);
     assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
-    let next = state.audit.append(audit_common::record(4)).unwrap();
+    let next = state
+        .unscoped_audit()
+        .append(audit_common::record(4))
+        .unwrap();
     assert_eq!(next.seq, ack.seq + 1);
     stop(server, state).await;
     let t = assert_exit(&single_writer(&db, false, &[]).await, 0);
@@ -157,7 +163,10 @@ async fn a_planted_marker_is_printed_escaped_and_removed_only_when_named() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
-    state.audit.append(audit_common::record(0)).unwrap();
+    state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
     stop(server, state).await;
     let c = rusqlite::Connection::open(&db).unwrap();
     let marker = serde_json::json!({
@@ -206,7 +215,7 @@ async fn a_planted_marker_is_printed_escaped_and_removed_only_when_named() {
     );
     // The next server starts, and writes the acknowledgement first.
     let (server, state) = start(dir.path()).await;
-    let ack = state.audit.head().unwrap().unwrap();
+    let ack = state.unscoped_audit().head().unwrap().unwrap();
     assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
     assert!(ack
         .record

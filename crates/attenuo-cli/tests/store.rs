@@ -107,7 +107,7 @@ fn id(s: &str) -> LeaseId {
 
 /// Rows in the tables no CLI command writes, through the running server's stores.
 fn fill(state: &AppState, root: &str, child: &str) {
-    let s = &state.leases;
+    let s = &state.unscoped_leases();
     let now = OffsetDateTime::now_utc();
     s.record_resources(&id(root), &["https://api.example/".to_string()])
         .unwrap();
@@ -209,7 +209,7 @@ fn fill(state: &AppState, root: &str, child: &str) {
 fn export_cursor(state: &AppState) {
     let now = OffsetDateTime::now_utc();
     state
-        .audit
+        .unscoped_audit()
         .export_register(
             &[ExportSinkSpec {
                 name: "siem".into(),
@@ -285,7 +285,7 @@ async fn a_real_servers_store_is_imported() {
     for i in 0..120 {
         let mut r = audit_common::record(i);
         r.at = OffsetDateTime::now_utc() - Duration::days(200);
-        state.audit.append(r).unwrap();
+        state.unscoped_audit().append(r).unwrap();
     }
     let mut leases = Vec::new();
     for subject in ["alice", "bob"] {
@@ -310,9 +310,9 @@ async fn a_real_servers_store_is_imported() {
     fill(&state, &leases[0].0, &leases[0].1);
     // A prune through the CLI, its deletes done, the anchor shipped.
     let sink = state.checkpoint_sink.as_ref().unwrap();
-    let head = state.audit.head().unwrap().unwrap().seq;
+    let head = state.unscoped_audit().head().unwrap().unwrap().seq;
     state
-        .audit
+        .unscoped_audit()
         .checkpoint_signed(OffsetDateTime::now_utc())
         .unwrap();
     wait_for(|| sink.delivered_through() >= Some(head)).await;
@@ -322,7 +322,12 @@ async fn a_real_servers_store_is_imported() {
     assert_exit(&run(c).await, 0);
     assert_eq!(attenuo_server::prune_audit_log(&state).await, 100);
     let s = state.clone();
-    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
+    wait_for(move || {
+        s.unscoped_audit()
+            .unshipped_anchors()
+            .is_ok_and(|u| u.is_empty())
+    })
+    .await;
     export_cursor(&state);
     let jwks = reqwest::get(format!("{url}/.well-known/jwks.json"))
         .await

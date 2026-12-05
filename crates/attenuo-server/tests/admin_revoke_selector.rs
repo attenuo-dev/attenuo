@@ -113,13 +113,13 @@ impl Harness {
 
     fn active(&self, lease: &str) -> bool {
         self.state
-            .leases
+            .unscoped_leases()
             .is_active(&LeaseId::new(lease), time::OffsetDateTime::now_utc())
             .unwrap()
     }
 
     fn audit_len(&self) -> u64 {
-        self.state.audit.len().unwrap()
+        self.state.unscoped_audit().len().unwrap()
     }
 }
 
@@ -180,7 +180,11 @@ async fn issued_leases_record_their_originating_user() {
         (&f.reviewer, "alice"),
         (&f.bcoder, "bob"),
     ] {
-        let got = h.state.leases.subject(&LeaseId::new(&lease.lease)).unwrap();
+        let got = h
+            .state
+            .unscoped_leases()
+            .subject(&LeaseId::new(&lease.lease))
+            .unwrap();
         assert_eq!(got.as_deref(), Some(sub));
     }
 }
@@ -212,7 +216,12 @@ async fn revoke_by_user_revokes_every_chain_of_that_user_only() {
 
     // The audit record.
     let id = v["audit_id"].as_str().unwrap();
-    let entry = h.state.audit.entry_by_record_id(id).unwrap().unwrap();
+    let entry = h
+        .state
+        .unscoped_audit()
+        .entry_by_record_id(id)
+        .unwrap()
+        .unwrap();
     let r = &entry.record;
     assert_eq!(r.kind, RecordKind::LeaseRevoke);
     assert_eq!(r.tool, "admin.lease.revoke");
@@ -275,7 +284,7 @@ async fn revoke_by_chain_revokes_that_chain_only() {
     }
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(v["audit_id"].as_str().unwrap())
         .unwrap()
         .unwrap();
@@ -392,8 +401,11 @@ async fn the_audit_record_lists_at_most_256_leases() {
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     for i in 0..300 {
         let l = LeaseId::new(format!("bulk-{i:03}"));
-        h.state.leases.register(&l, None, exp).unwrap();
-        h.state.leases.record_subject(&l, "carol").unwrap();
+        h.state.unscoped_leases().register(&l, None, exp).unwrap();
+        h.state
+            .unscoped_leases()
+            .record_subject(&l, "carol")
+            .unwrap();
     }
     let v = h.revoke("", json!({"user": "carol"})).await;
     assert_eq!(v["revoked_count"], 300);
@@ -401,7 +413,7 @@ async fn the_audit_record_lists_at_most_256_leases() {
     assert_eq!(v["truncated"], false);
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(v["audit_id"].as_str().unwrap())
         .unwrap()
         .unwrap();

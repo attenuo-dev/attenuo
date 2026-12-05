@@ -11,7 +11,8 @@
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, PlanBound, PruneGuard, PruneLimits, SinkProgress, StoredAnchor, PRUNE_TOOL,
+    AuditError, AuditRetention, PlanBound, PruneGuard, PruneLimits, SinkProgress, StoredAnchor,
+    PRUNE_TOOL,
 };
 use attenuo_core::Decision;
 use axum::extract::State;
@@ -88,6 +89,7 @@ pub struct PlanQuery {
 /// when the audit log fails.
 pub async fn prune_plan(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<PlanQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_enabled(&state)?;
@@ -105,8 +107,10 @@ pub async fn prune_plan(
         (None, None) => PlanBound::Through(u64::MAX),
     };
     let limits = limits(&state, state.retention.min_age());
-    let plan = state
-        .blocking(move |s| s.audit.prune_plan(bound, &limits))
+    let plan = tenant
+        .blocking(&state, move |_, tenant| {
+            tenant.stores.audit.prune_plan(bound, &limits)
+        })
         .await?;
     let mut body = serde_json::to_value(plan).map_err(ApiError::internal)?;
     body["auto"] = auto_state(&state);
@@ -221,9 +225,9 @@ pub async fn prune(
     };
     let limits = limits(&state, state.retention.min_age());
     let now = limits.now;
-    let out = state
-        .blocking(move |s| {
-            let done = s.audit.prune_through_expecting(
+    let out = tenant
+        .blocking(&state, move |s, tenant| {
+            let done = tenant.stores.audit.prune_through_expecting(
                 body.through,
                 body.archive_sha256,
                 &expect,
@@ -247,14 +251,14 @@ pub async fn prune(
                     ..
                 })
             ) {
-                crate::audit_export::note_prune_held(s, &tenant);
+                crate::audit_export::note_prune_held(s, tenant);
             }
             // Below the boundary: answer with it, as every other 410 `audit_pruned` does.
             Ok::<_, AuditError>(match done {
                 Err(AuditError::PruneRefused {
                     guard: PruneGuard::AlreadyPruned,
                     detail,
-                }) => Err((detail, s.audit.newest_anchor()?)),
+                }) => Err((detail, tenant.stores.audit.newest_anchor()?)),
                 other => Ok(other?),
             })
         })
@@ -290,12 +294,14 @@ pub async fn prune(
         queued = handle.push_anchor(a);
         if !queued && handle.anchor_delivered(a.through_seq) {
             let through = a.through_seq;
-            shipped_at = state
-                .blocking(move |s| {
-                    s.audit.mark_anchor_shipped(through, now)?;
+            shipped_at = tenant
+                .blocking(&state, move |_, tenant| {
+                    tenant.stores.audit.mark_anchor_shipped(through, now)?;
                     // A repeat is always of the newest prune (an older one is 410).
                     Ok::<_, ApiError>(
-                        s.audit
+                        tenant
+                            .stores
+                            .audit
                             .newest_anchor()?
                             .filter(|n| n.anchor.through_seq == through)
                             .and_then(|n| n.shipped_at),
@@ -346,14 +352,17 @@ pub struct AnchorsQuery {
 /// log fails.
 pub async fn anchors(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<AnchorsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let dir = page::Direction::Descending;
     let limit = page::limit(q.limit, DEFAULT_ANCHOR_PAGE, MAX_ANCHOR_PAGE)?;
     let before = page::decode(q.cursor.as_deref(), page::List::Anchors, dir)?;
-    let mut anchors: Vec<StoredAnchor> = state
-        .blocking(move |s| {
-            s.audit
+    let mut anchors: Vec<StoredAnchor> = tenant
+        .blocking(&state, move |_, tenant| {
+            tenant
+                .stores
+                .audit
                 .anchors_before(before.unwrap_or(u64::MAX), limit + 1)
         })
         .await?;

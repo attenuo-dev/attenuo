@@ -568,7 +568,7 @@ impl Server {
 
     /// Revoke `lease` once the `n`th decision (counting from 1) is written.
     fn revoke_at_decision(&self, n: usize, lease: &str) {
-        let (leases, lease) = (self.state.leases.clone(), LeaseId::new(lease));
+        let (leases, lease) = (self.state.unscoped_leases().clone(), LeaseId::new(lease));
         let seen = AtomicUsize::new(0);
         self.state
             .tenants()
@@ -693,7 +693,7 @@ impl Server {
     fn expire_in_a_minute(&self, lease: &str) {
         let now = self.clock.now_utc();
         self.state
-            .leases
+            .unscoped_leases()
             .renew(&LeaseId::new(lease), now + Duration::minutes(1), now)
             .unwrap();
     }
@@ -701,7 +701,7 @@ impl Server {
     /// Every decision record of `github`, in log order.
     fn decisions(&self) -> Vec<DecisionRecord> {
         self.state
-            .audit
+            .unscoped_audit()
             .range(1, 1000)
             .unwrap()
             .into_iter()
@@ -768,7 +768,7 @@ async fn a_single_proxied_call_is_stopped_before_the_upstream() {
     assert_lease_denial(&body, follow[0].id);
     assert_eq!(ids.as_deref(), Some(follow[0].id.to_string().as_str()));
     s.upstream_saw_nothing();
-    assert!(s.state.audit.verify_chain().unwrap().ok);
+    assert!(s.state.unscoped_audit().verify_chain().unwrap().ok);
 }
 
 /// The same with an upstream that answers with an SSE stream: the stream is never opened.
@@ -826,7 +826,7 @@ async fn a_batch_is_rechecked_just_before_the_forward() {
         assert!(header.contains(&f.id.to_string()), "{header}");
     }
     s.upstream_saw_nothing();
-    assert!(s.state.audit.verify_chain().unwrap().ok);
+    assert!(s.state.unscoped_audit().verify_chain().unwrap().ok);
 }
 
 /// A batch whose allowed call comes before a `ping` and a call the policy denies: the
@@ -930,7 +930,7 @@ async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
     let (status, answer) = s
         .paced("GET", "/mcp/github", &auth, "{}", || {
             s.state
-                .leases
+                .unscoped_leases()
                 .revoke(&LeaseId::new(&lease), "test", OffsetDateTime::now_utc())
                 .unwrap();
         })
@@ -1111,7 +1111,7 @@ async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
     assert!(body.get("result").is_some(), "{body}");
     let result = s
         .state
-        .audit
+        .unscoped_audit()
         .range(1, 1000)
         .unwrap()
         .into_iter()
@@ -1138,7 +1138,7 @@ async fn a_refund_by_the_follow_up_id_refunds_the_allow() {
     let audit_id = v["audit_id"].as_str().unwrap();
     let record = s
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(audit_id)
         .unwrap()
         .unwrap()

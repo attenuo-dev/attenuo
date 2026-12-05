@@ -527,7 +527,7 @@ async fn dry_run_with_a_stated_budget_decides_soft_limits_on_the_stated_usage() 
             resp.json::<Value>().await.unwrap()
         }
     };
-    let audit_before = h.state.audit.len().unwrap();
+    let audit_before = h.state.unscoped_audit().len().unwrap();
 
     let v = ask(json!({})).await;
     assert_eq!(v["reason"], "approval_required", "{v}");
@@ -554,6 +554,6 @@ async fn dry_run_with_a_stated_budget_decides_soft_limits_on_the_stated_usage() 
     assert_eq!(v["decision"], "allow", "{v}");
 
     // Read-only: the run still holds one payment, and nothing was audited.
-    assert_eq!(h.state.audit.len().unwrap(), audit_before);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), audit_before);
     assert_eq!(h.dry_run_usage(&root.token).await["calls"], 1);
 }

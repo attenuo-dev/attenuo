@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use attenuo_audit::{AuditLog, AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
+use attenuo_core::TenantId;
 use attenuo_policy::{PolicyEngine, PolicyEngineBuilder};
 use attenuo_token::{Issuer, IssuerConfig};
 use sha2::Digest;
@@ -18,7 +19,7 @@ use crate::config::{ActorAuth, Config};
 use crate::idp::IdpRegistry;
 use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::metrics::Metrics;
-use crate::tenant::{TenantParts, TenantRegistry, TenantState, DEFAULT_TENANT};
+use crate::tenant::{TenantParts, TenantRegistry, TenantState, TenantStores};
 
 /// What the whole server shares: the platform (listeners and TLS, the store, the leadership,
 /// metrics, the DPoP nonce key and subject digests, limits, the operators) and the tenant
@@ -34,19 +35,23 @@ pub struct AppState {
     /// What is keyed by the startup key and does not follow a key reload: `[token]
     /// dpop_nonce` and the subject digests, each when it is on.
     pub startup_key_uses: Vec<&'static str>,
-    /// The hash-chained audit log.
-    pub audit: Arc<dyn AuditStore>,
+    /// The hash-chained audit log, unscoped. Private: platform jobs read it through
+    /// [`AppState::unscoped_audit`]; a request handler takes its tenant's scoped handle
+    /// ([`TenantStores::audit`]).
+    audit: Arc<dyn AuditStore>,
     /// `[audit] checkpoint_interval_seconds`; zero means no timer.
     pub checkpoint_interval: std::time::Duration,
     /// `[audit] append_timeout_seconds`: how long an append waits in the writer's queue, and
     /// how long an admin revocation whose record is pending waits for it to be chained.
     pub append_timeout: std::time::Duration,
-    /// The lease registry. It shares the audit log's SQLite file unless that is `:memory:`.
-    pub leases: Arc<dyn ServerStore>,
+    /// The lease registry, unscoped. It shares the audit log's SQLite file unless that is
+    /// `:memory:`. Private: platform jobs read it through [`AppState::unscoped_leases`]; a
+    /// request handler takes its tenant's scoped handle ([`TenantStores::leases`]).
+    leases: Arc<dyn ServerStore>,
     /// Change units over [`leases`](Self::leases) and [`audit`](Self::audit): a change and
     /// its audit records commit together on Postgres, and one after the other on SQLite
-    /// (plan PR 7b-2c).
-    pub recorded: Arc<dyn attenuo_audit::RecordedChanges>,
+    /// (plan PR 7b-2c). Unscoped and private, as those two: [`AppState::unscoped_recorded`].
+    recorded: Arc<dyn attenuo_audit::RecordedChanges>,
     /// `[leases] session_retention_seconds`; `None` when session bindings are never pruned.
     pub session_retention: Option<Duration>,
     /// `[leases] retention_seconds`; `None` when lease trees are never pruned.
@@ -487,11 +492,19 @@ impl AppState {
         // Single use of credentials, in the same file as the leases it guards (`crate::replay`).
         let replay =
             crate::replay::ReplayCache::new(leases.clone(), crate::replay::DEFAULT_REPLAY_CAPACITY);
+        // The default tenant's handles on the stores: its requests, its pipeline and its
+        // notifiers reach the stores only through them (ADR-0039 section 7).
+        let stores = TenantStores::new(
+            TenantId::default_tenant(),
+            leases.clone(),
+            audit.clone(),
+            recorded.clone(),
+        );
         let approval_notifier = match &config.approvals.notify {
             Some(cfg) => Some(crate::notify::ApprovalNotifier::start(
                 cfg,
                 metrics.clone(),
-                leases.clone(),
+                stores.leases.clone(),
                 clock.clone(),
                 workers.clone(),
             )?),
@@ -501,14 +514,14 @@ impl AppState {
             Some(cfg) => Some(crate::notify::LeaseNotifier::start(
                 cfg,
                 metrics.clone(),
-                leases.clone(),
+                stores.leases.clone(),
                 clock.clone(),
                 workers.clone(),
             )?),
             None => None,
         };
-        let mut pipeline = Pipeline::new(policy, leases.clone(), audit.clone())
-            .with_recorded(recorded.clone())
+        let mut pipeline = Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
+            .with_recorded(stores.recorded.clone())
             // Postgres cannot record U+0000: a rejection record names the caller's text
             // without it (the request is refused either way).
             .with_nul_free_rejections(leadership.has_lease())
@@ -593,28 +606,26 @@ impl AppState {
         }
         metrics.watch_cluster(leadership.counters());
 
-        let default_tenant = TenantState::new(
-            DEFAULT_TENANT,
-            TenantParts {
-                keys,
-                pipeline,
-                policies_path: config.policy.policies_path.clone(),
-                loaded_policies,
-                client_rules,
-                root_grants: config.root_grants.clone(),
-                idps,
-                clients: SharedClients::new(clients),
-                actor_trust,
-                oauth_discovery,
-                resource_indicators,
-                lease_interval: lease_interval(config)?,
-                audit_export,
-                approvals_client_id: config.approvals.client_id.clone(),
-                approval_notifier,
-                lease_notifier,
-                upstream_credentials,
-            },
-        );
+        let default_tenant = TenantState::new(TenantParts {
+            stores,
+            keys,
+            pipeline,
+            policies_path: config.policy.policies_path.clone(),
+            loaded_policies,
+            client_rules,
+            root_grants: config.root_grants.clone(),
+            idps,
+            clients: SharedClients::new(clients),
+            actor_trust,
+            oauth_discovery,
+            resource_indicators,
+            lease_interval: lease_interval(config)?,
+            audit_export,
+            approvals_client_id: config.approvals.client_id.clone(),
+            approval_notifier,
+            lease_notifier,
+            upstream_credentials,
+        });
 
         Ok(Self {
             tenants: TenantRegistry::with_default(default_tenant),
@@ -712,6 +723,30 @@ impl AppState {
             // is dropped.
             while rx.changed().await.is_ok() {}
         }
+    }
+
+    /// The unscoped audit log: the chain every tenant's records go to until each tenant has a
+    /// chain of its own (plan PR 5). For platform jobs only (the checkpoint timer, the
+    /// automatic prune, the takeover, shutdown) and tests. A request handler takes its
+    /// tenant's scoped handle, [`TenantStores::audit`], from its
+    /// [`crate::tenant::TenantCtx`]; a test checks that no request handler module names this,
+    /// and that no module but the platform jobs does.
+    pub fn unscoped_audit(&self) -> &Arc<dyn AuditStore> {
+        &self.audit
+    }
+
+    /// The unscoped lease store, every tenant's rows. For platform jobs only (as
+    /// [`AppState::unscoped_audit`]: the maintenance passes, the takeover's DPoP fence) and
+    /// tests; a request handler takes [`TenantStores::leases`].
+    pub fn unscoped_leases(&self) -> &Arc<dyn ServerStore> {
+        &self.leases
+    }
+
+    /// The unscoped change units over [`AppState::unscoped_leases`] and
+    /// [`AppState::unscoped_audit`]. For platform jobs and tests; a request handler takes
+    /// [`TenantStores::recorded`].
+    pub fn unscoped_recorded(&self) -> &Arc<dyn attenuo_audit::RecordedChanges> {
+        &self.recorded
     }
 
     /// The tenants ([`crate::tenant`]). For platform jobs (the takeover, the cluster digests,

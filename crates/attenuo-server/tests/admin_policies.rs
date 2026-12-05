@@ -446,7 +446,7 @@ async fn dry_run_writes_no_audit_counts_no_decision_and_skips_revoked_leases() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!h
         .state
-        .leases
+        .unscoped_leases()
         .is_active(&LeaseId::new(&root.lease), OffsetDateTime::now_utc())
         .unwrap());
     let az = h

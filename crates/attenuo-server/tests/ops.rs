@@ -79,7 +79,7 @@ async fn readyz_ok_when_stores_answer() {
 async fn readyz_503_when_audit_store_fails_but_healthz_stays_ok() {
     let h = Harness::start().await;
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch("DROP TABLE audit")?;
             Ok(())
@@ -100,7 +100,7 @@ async fn readyz_503_when_audit_store_fails_but_healthz_stays_ok() {
 async fn readyz_503_when_lease_store_fails() {
     let h = Harness::start().await;
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch("DROP TABLE leases")?;
             Ok(())
@@ -122,7 +122,7 @@ async fn readyz_503_while_audit_appends_fail_and_ok_after_the_next_success() {
     let h = Harness::start().await;
     // Every insert into the log fails, as on a full disk; the log still reads.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(
                 "CREATE TRIGGER full_disk BEFORE INSERT ON audit \
@@ -157,7 +157,7 @@ async fn readyz_503_while_audit_appends_fail_and_ok_after_the_next_success() {
     );
     // Space is freed: the next append succeeds and readiness comes back with it.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch("DROP TRIGGER full_disk")?;
             Ok(())
@@ -270,7 +270,7 @@ async fn metrics_endpoint_reports_pipeline_and_token_activity() {
 
     // A failing audit store is counted, and the call is denied with audit_error.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch("DROP TABLE audit")?;
             Ok(())
@@ -642,7 +642,7 @@ async fn a_latched_checkpoint_signer_answers_its_code_and_degrades_readyz() {
     // The head this server wrote, changed behind it.
     let changed = "0".repeat(64);
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute(
                 "UPDATE audit SET entry_hash = ?1 WHERE seq = (SELECT MAX(seq) FROM audit)",
@@ -711,7 +711,7 @@ async fn a_route_refused_at_the_bound_while_latched_answers_the_code() {
     assert!(mint().await.status().is_success());
     let changed = "0".repeat(64);
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute(
                 "UPDATE audit SET entry_hash = ?1 WHERE seq = (SELECT MAX(seq) FROM audit)",
@@ -792,7 +792,7 @@ async fn a_foreign_append_latches_the_server_and_fails_readyz() {
         .contains("attenuo_audit_single_writer_latched 0\n"));
 
     // The other writer: a copy of the head's record under a new id, chained by its own store.
-    let head = h.state.audit.head().unwrap().unwrap();
+    let head = h.state.unscoped_audit().head().unwrap().unwrap();
     let mut record = head.record.clone();
     record.id = uuid::Uuid::new_v4();
     let other = attenuo_audit::SqliteAudit::open(h._dir.path().join("audit.sqlite")).unwrap();
@@ -846,7 +846,7 @@ async fn a_foreign_append_latches_the_server_and_fails_readyz() {
         "{v}"
     );
     // Nothing of this server after the other writer's record, and that record as it was.
-    let now_head = h.state.audit.head().unwrap().unwrap();
+    let now_head = h.state.unscoped_audit().head().unwrap().unwrap();
     assert_eq!(now_head.seq, foreign.seq);
     assert_eq!(now_head.entry_hash, foreign.entry_hash);
 
@@ -883,7 +883,7 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
                       "capabilities": ["github:*"]});
     h.admin_post("/admin/root-token", root.clone()).await;
     let db = h._dir.path().join("audit.sqlite");
-    let head = h.state.audit.head().unwrap().unwrap();
+    let head = h.state.unscoped_audit().head().unwrap().unwrap();
     let mut record = head.record.clone();
     record.id = uuid::Uuid::new_v4();
     let foreign = attenuo_audit::SqliteAudit::open(&db)
@@ -925,14 +925,14 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
     assert_eq!(v["code"], "audit_single_writer_latched", "{v}");
     assert!(
         h.state
-            .audit
+            .unscoped_audit()
             .checkpoints_between(0, u64::MAX)
             .unwrap()
             .iter()
             .all(|c| c.seq < foreign.seq),
         "nothing signed over the other writer's record"
     );
-    let now_head = h.state.audit.head().unwrap().unwrap();
+    let now_head = h.state.unscoped_audit().head().unwrap().unwrap();
     assert_eq!(
         (now_head.seq, now_head.entry_hash),
         (foreign.seq, foreign.entry_hash.clone())
@@ -960,7 +960,12 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
         .render()
         .contains("attenuo_audit_single_writer_latched 0\n"));
     // Its first record says what the operator accepted, right after the other writer's.
-    let ack = h.state.audit.range(foreign.seq + 1, 1).unwrap().remove(0);
+    let ack = h
+        .state
+        .unscoped_audit()
+        .range(foreign.seq + 1, 1)
+        .unwrap()
+        .remove(0);
     assert_eq!(ack.seq, foreign.seq + 1);
     assert_eq!(ack.record.tool, attenuo_audit::ACKNOWLEDGE_TOOL);
     let info = ack.record.single_writer.unwrap();
@@ -971,14 +976,14 @@ async fn a_latched_server_starts_latched_until_the_operator_clears_it() {
     // No checkpoint was signed at the other writer's record, before the acknowledgement.
     assert!(h
         .state
-        .audit
+        .unscoped_audit()
         .checkpoints_between(0, u64::MAX)
         .unwrap()
         .iter()
         .all(|c| c.seq != foreign.seq));
     h.admin_post("/admin/root-token", root).await;
     // It goes on from the acknowledgement, on one chain.
-    let next = h.state.audit.head().unwrap().unwrap();
+    let next = h.state.unscoped_audit().head().unwrap().unwrap();
     assert!(next.seq > ack.seq, "{} {}", next.seq, ack.seq);
     assert!(
         attenuo_audit::SqliteAudit::open(&db)

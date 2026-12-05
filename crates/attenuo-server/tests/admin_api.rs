@@ -53,7 +53,10 @@ impl Harness {
     async fn with_fixture() -> Self {
         let h = Self::start(Some(ADMIN)).await;
         for (i, row) in FIXTURE.iter().enumerate() {
-            h.state.audit.append(row.record(i as u64 + 1)).unwrap();
+            h.state
+                .unscoped_audit()
+                .append(row.record(i as u64 + 1))
+                .unwrap();
         }
         h
     }
@@ -82,7 +85,7 @@ impl Harness {
 
     fn checkpoint_rows(&self) -> i64 {
         self.state
-            .audit
+            .unscoped_audit()
             .with_connection(|c| {
                 Ok(c.query_row("SELECT COUNT(*) FROM checkpoints", [], |r| r.get(0))?)
             })
@@ -331,7 +334,7 @@ async fn a_page_is_entries_next_cursor_and_head() {
         keys(&body),
         BTreeSet::from(["entries", "next_cursor", "head", "first"])
     );
-    let expected = serde_json::to_value(h.state.audit.range(3, 4).unwrap()).unwrap();
+    let expected = serde_json::to_value(h.state.unscoped_audit().range(3, 4).unwrap()).unwrap();
     assert_eq!(body["entries"], expected);
     assert_eq!(body["head"], 12);
     // A log never pruned starts at 1.
@@ -552,11 +555,14 @@ async fn paging_both_ways_has_no_gaps_or_repeats() {
 #[tokio::test]
 async fn appends_during_paging_cause_no_repeats_or_gaps() {
     let h = Harness::with_fixture().await;
-    let head = |h: &Harness| h.state.audit.head().unwrap().unwrap().seq;
+    let head = |h: &Harness| h.state.unscoped_audit().head().unwrap().unwrap().seq;
     let state = h.state.clone();
     let mut next = 13u64;
     let back = page_through_with(&h, &[], true, || {
-        state.audit.append(FIXTURE[1].record(next)).unwrap();
+        state
+            .unscoped_audit()
+            .append(FIXTURE[1].record(next))
+            .unwrap();
         next += 1;
     })
     .await;
@@ -567,7 +573,10 @@ async fn appends_during_paging_cause_no_repeats_or_gaps() {
     let state = h.state.clone();
     let mut next = before + 1;
     let forward = page_through_with(&h, &[], false, || {
-        state.audit.append(FIXTURE[1].record(next)).unwrap();
+        state
+            .unscoped_audit()
+            .append(FIXTURE[1].record(next))
+            .unwrap();
         next += 1;
     })
     .await;
@@ -589,7 +598,7 @@ async fn a_filtered_page_reads_a_bounded_window() {
     let h = Harness::start_with(Some(ADMIN), |cfg| cfg.audit.checkpoint_every = 0).await;
     let filler = attenuo_server::routes::admin::MAX_AUDIT_SCAN + 5;
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
@@ -602,7 +611,10 @@ async fn a_filtered_page_reads_a_bounded_window() {
         })
         .unwrap();
     // One real entry on top, so the head decodes.
-    h.state.audit.append(FIXTURE[0].record(filler + 1)).unwrap();
+    h.state
+        .unscoped_audit()
+        .append(FIXTURE[0].record(filler + 1))
+        .unwrap();
     let head = filler + 1;
     let (status, body) = h.get("/admin/audit", &[("agent", "l1")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -719,7 +731,7 @@ async fn malformed_or_foreign_cursors_are_400_invalid_cursor() {
 #[tokio::test]
 async fn one_entry_by_seq_or_by_record_id() {
     let h = Harness::with_fixture().await;
-    let leases = &h.state.leases;
+    let leases = &h.state.unscoped_leases();
     let far = datetime!(2099-01-01 00:00 UTC);
     leases.register(&LeaseId::new("ab1"), None, far).unwrap();
     leases
@@ -737,11 +749,11 @@ async fn one_entry_by_seq_or_by_record_id() {
     reload.kind = RecordKind::Admin;
     reload.server = "attenuo".into();
     reload.tool = "admin.policies.reload".into();
-    h.state.audit.append(reload).unwrap();
+    h.state.unscoped_audit().append(reload).unwrap();
 
     let (status, body) = h.get("/admin/audit/entries/2", &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let entry = &h.state.audit.range(2, 1).unwrap()[0];
+    let entry = &h.state.unscoped_audit().range(2, 1).unwrap()[0];
     assert_eq!(body["entry"], serde_json::to_value(entry).unwrap());
     assert_eq!(body["lease_states"][0]["lease_id"], "ab1");
     assert_eq!(body["lease_states"][0]["known"], true);
@@ -771,7 +783,7 @@ async fn one_entry_by_seq_or_by_record_id() {
     // A lease the registry never saw.
     let mut stray = FIXTURE[0].record(14);
     stray.leases = vec![LeaseId::new("nowhere")];
-    h.state.audit.append(stray).unwrap();
+    h.state.unscoped_audit().append(stray).unwrap();
     let (_, s) = h.get("/admin/audit/entries/14", &[]).await;
     assert_eq!(s["lease_states"][0]["known"], false);
     assert_eq!(s["lease_states"][0]["active"], false);
@@ -808,9 +820,15 @@ async fn listing_checkpoints_never_signs_one() {
 
     // Two checkpoints (at 12 and 13), then an unsigned head (14).
     h.get("/admin/audit/checkpoint", &[]).await;
-    h.state.audit.append(FIXTURE[0].record(13)).unwrap();
+    h.state
+        .unscoped_audit()
+        .append(FIXTURE[0].record(13))
+        .unwrap();
     h.get("/admin/audit/checkpoint", &[]).await;
-    h.state.audit.append(FIXTURE[0].record(14)).unwrap();
+    h.state
+        .unscoped_audit()
+        .append(FIXTURE[0].record(14))
+        .unwrap();
     assert_eq!(h.checkpoint_rows(), 2);
 
     let (status, body) = h.get("/admin/audit/checkpoints", &[]).await;
@@ -830,7 +848,10 @@ async fn listing_checkpoints_never_signs_one() {
     assert_eq!(page["checkpoints"][0]["seq"], 13);
     let cursor = page["next_cursor"].as_str().unwrap().to_string();
     // A checkpoint signed while paging sorts above the first page and does not shift it.
-    h.state.audit.append(FIXTURE[0].record(15)).unwrap();
+    h.state
+        .unscoped_audit()
+        .append(FIXTURE[0].record(15))
+        .unwrap();
     h.get("/admin/audit/checkpoint", &[]).await;
     let (_, page) = h
         .get(
@@ -912,7 +933,10 @@ fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec
     for i in first..first + runs * per_run {
         let run = format!("run{}", i % runs);
         let lease = LeaseId::new(&run);
-        h.state.leases.register(&lease, None, far).unwrap();
+        h.state
+            .unscoped_leases()
+            .register(&lease, None, far)
+            .unwrap();
         let chain = DelegationChain::root(
             OriginatingUser {
                 subject: "alice".into(),
@@ -948,14 +972,14 @@ fn seed_approvals(h: &Harness, runs: usize, per_run: usize, first: usize) -> Vec
             jkt: None,
             x5t_s256: None,
         };
-        let (a, created) = h.state.leases.create_approval(&a).unwrap();
+        let (a, created) = h.state.unscoped_leases().create_approval(&a).unwrap();
         assert!(created);
         let approver = Approver {
             subject: "urn:attenuo:admin".into(),
             method: ApprovalMethod::AdminToken,
         };
         h.state
-            .leases
+            .unscoped_leases()
             .decide_approval(&a.id, i.is_multiple_of(2), &approver, now)
             .unwrap();
         ids.push(a.id);
@@ -1072,7 +1096,7 @@ async fn verify_reports_wrong_span_counts_apart_from_the_chain() {
     );
 
     h.state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             c.execute("INSERT INTO run_span_counts VALUES ('run-ghost', 5)", [])?;
             Ok(())
@@ -1093,14 +1117,14 @@ async fn verify_reports_wrong_span_counts_apart_from_the_chain() {
 
     // A broken chain with right counts: `ok` false, `span_counts_ok` true.
     h.state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             c.execute("DELETE FROM run_span_counts", [])?;
             Ok(())
         })
         .unwrap();
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute(
                 "UPDATE audit SET record_json = replace(record_json, 'tool', 'TOOL') \

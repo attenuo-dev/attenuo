@@ -118,7 +118,7 @@ impl Harness {
     }
 
     fn audit_len(&self) -> u64 {
-        self.state.audit.len().unwrap()
+        self.state.unscoped_audit().len().unwrap()
     }
 }
 
@@ -129,7 +129,7 @@ impl Harness {
 async fn a_root_mint_whose_record_may_be_in_the_log_is_refused_and_its_lease_revoked() {
     let h = Harness::start().await;
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h
         .post(
@@ -142,12 +142,12 @@ async fn a_root_mint_whose_record_may_be_in_the_log_is_refused_and_its_lease_rev
     assert_eq!(v["code"], "audit_outcome_unknown", "{v}");
     assert!(v.get("token").is_none(), "{v}");
     // The issuance record is in the log, and the lease it names is revoked.
-    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+    let head = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
         .unwrap()
         .unwrap();
     assert_eq!(head.record.tool, "token.root");
     let lease = head.record.leases.last().unwrap().clone();
-    assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+    assert!(LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap()
         .revoked_at
@@ -176,7 +176,7 @@ async fn a_root_mint_whose_record_may_be_in_the_log_is_refused_and_its_lease_rev
 async fn its_own_unconfirmed_record_does_not_latch_the_single_writer() {
     let h = Harness::start().await;
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, false);
     let (status, v) = h
         .post(
@@ -187,7 +187,7 @@ async fn its_own_unconfirmed_record_does_not_latch_the_single_writer() {
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     assert_eq!(v["code"], "audit_outcome_unknown", "{v}");
-    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+    let head = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
         .unwrap()
         .unwrap();
     assert_eq!(head.record.tool, "token.root", "the record is in the log");
@@ -222,7 +222,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     let now = time::OffsetDateTime::now_utc();
     let lease = LeaseId::new("run0");
     h.state
-        .leases
+        .unscoped_leases()
         .register(&lease, None, now + time::Duration::hours(1))
         .unwrap();
     let chain = DelegationChain::root(
@@ -260,7 +260,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         jkt: None,
         x5t_s256: None,
     };
-    let (a, _) = h.state.leases.create_approval(&a).unwrap();
+    let (a, _) = h.state.unscoped_leases().create_approval(&a).unwrap();
     for (fault, lookup) in [
         (CommitFault::ErrorAfterCommit, true),
         (CommitFault::AutoRolledBack, true),
@@ -268,14 +268,14 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     ] {
         let (a, _) = h
             .state
-            .leases
+            .unscoped_leases()
             .create_approval(&Approval {
                 id: uuid::Uuid::new_v4().to_string(),
                 call_hash: format!("{:064x}", fault as u8),
                 ..a.clone()
             })
             .unwrap();
-        h.state.audit.fail_next_commit(fault, lookup);
+        h.state.unscoped_audit().fail_next_commit(fault, lookup);
         let (status, v) = h
             .post(
                 &format!("/admin/approvals/{}", a.id),
@@ -285,7 +285,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
         assert_eq!(v["code"], "audit_outcome_unknown", "{fault:?}: {v}");
         assert!(
-            h.state.leases.approval(&a.id).unwrap().is_none(),
+            h.state.unscoped_leases().approval(&a.id).unwrap().is_none(),
             "{fault:?}: the approval is removed"
         );
     }
@@ -293,7 +293,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
     // failure, the approval removed.
     let (b, _) = h
         .state
-        .leases
+        .unscoped_leases()
         .create_approval(&Approval {
             id: uuid::Uuid::new_v4().to_string(),
             call_hash: "f".repeat(64),
@@ -301,7 +301,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         })
         .unwrap();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::BusyLeftOpen, true);
     let (status, v) = h
         .post(
@@ -311,7 +311,7 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     assert_ne!(v["code"], "audit_outcome_unknown", "{v}");
-    assert!(h.state.leases.approval(&b.id).unwrap().is_none());
+    assert!(h.state.unscoped_leases().approval(&b.id).unwrap().is_none());
 }
 
 /// `POST /token` (an exchange) whose issuance record may be in the log: no token is answered
@@ -322,19 +322,19 @@ async fn an_exchange_whose_record_may_be_in_the_log_answers_no_token() {
     let h = Harness::start().await;
     let (root, root_lease) = h.mint().await;
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h.exchange(&root).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     assert_eq!(v["code"], "audit_outcome_unknown", "{v}");
     assert!(v.get("access_token").is_none(), "{v}");
     // The issuance record is in the log, and the child lease it names is revoked.
-    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+    let head = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
         .unwrap()
         .unwrap();
     let lease = head.record.leases.last().unwrap().clone();
     assert_ne!(lease.0, root_lease);
-    assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+    assert!(LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap()
         .revoked_at
@@ -344,7 +344,7 @@ async fn an_exchange_whose_record_may_be_in_the_log_answers_no_token() {
     let (root, _) = h.mint().await;
     let before = h.audit_len();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::AutoRolledBack, true);
     let (status, v) = h.exchange(&root).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
@@ -365,14 +365,14 @@ async fn a_renewal_whose_record_may_be_in_the_log_is_undone() {
     let (token, lease) = h.mint().await;
     let lease = LeaseId::new(lease);
     let expiry = || {
-        LeaseTree::get(h.state.leases.as_ref(), &lease)
+        LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
             .unwrap()
             .unwrap()
             .expires_at
     };
     let before = expiry();
     for fault in [CommitFault::ErrorAfterCommit, CommitFault::AutoRolledBack] {
-        h.state.audit.fail_next_commit(fault, true);
+        h.state.unscoped_audit().fail_next_commit(fault, true);
         let (status, v) = h.send("/token/renew", Some(&token), None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
         assert_eq!(v["code"], "audit_outcome_unknown", "{fault:?}: {v}");
@@ -402,7 +402,7 @@ async fn a_policy_reload_whose_record_may_be_in_the_log_is_not_applied() {
     let before = loaded();
     std::fs::write(h.dir.path().join("policies.cedar"), POLICY_V2).unwrap();
     for fault in [CommitFault::ErrorAfterCommit, CommitFault::AutoRolledBack] {
-        h.state.audit.fail_next_commit(fault, true);
+        h.state.unscoped_audit().fail_next_commit(fault, true);
         let (status, v) = h.post("/admin/policies/reload", json!({})).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
         assert_eq!(v["code"], "admin_action_not_audited", "{fault:?}: {v}");
@@ -547,7 +547,7 @@ async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_i
     };
     let live = || {
         h.state
-            .leases
+            .unscoped_leases()
             .preview_selected(&LeaseSelector::Subject("alice".into()))
             .unwrap()
             .matched
@@ -557,7 +557,7 @@ async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_i
         .enumerate()
     {
         let before = h.audit_len();
-        h.state.audit.fail_next_commit(fault, true);
+        h.state.unscoped_audit().fail_next_commit(fault, true);
         let (status, v) = intake(u32::try_from(n).unwrap()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault:?}: {v}");
         assert_eq!(v["code"], "audit_outcome_unknown", "{fault:?}: {v}");
@@ -565,12 +565,12 @@ async fn an_intake_whose_record_may_be_in_the_log_answers_no_token_and_revokes_i
         // No lease of alice's is left live: the one just issued was revoked.
         assert_eq!(live(), Vec::<LeaseId>::new(), "{fault:?}");
         if fault == CommitFault::ErrorAfterCommit {
-            let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+            let head = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
                 .unwrap()
                 .unwrap();
             assert_eq!(head.record.tool, "token.root", "{fault:?}");
             let lease = head.record.leases.last().unwrap().clone();
-            assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+            assert!(LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
                 .unwrap()
                 .unwrap()
                 .revoked_at
@@ -598,7 +598,7 @@ impl Harness {
     /// Run `sql` (triggers that refuse an undo) on the lease store's connection.
     fn lease_sql(&self, sql: &str) {
         self.state
-            .leases
+            .unscoped_leases()
             .with_connection(|c| {
                 c.execute_batch(sql)
                     .map_err(|e| attenuo_audit::AuditError::Storage(e.to_string()))
@@ -681,13 +681,13 @@ fn assert_plain_answer(status: StatusCode, v: &Value, ids: &[&str]) {
 /// The issued lease named by the head record of the log: live in the store (its revocation
 /// failed), refused by the lease check.
 fn assert_issued_lease_refused(h: &Harness, tool: &str) -> LeaseId {
-    let head = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+    let head = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
         .unwrap()
         .unwrap();
     assert_eq!(head.record.tool, tool);
     let lease = head.record.leases.last().unwrap().clone();
     let now = h.state.now();
-    let row = LeaseTree::get(h.state.leases.as_ref(), &lease)
+    let row = LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap();
     assert!(row.revoked_at.is_none(), "the revocation was meant to fail");
@@ -717,7 +717,7 @@ async fn a_root_mint_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
     assert!(r["checks"].get("undo").is_none(), "{r}");
     h.fail_revocations();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h
         .post(
@@ -750,7 +750,7 @@ async fn an_exchange_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check
     let (root, root_lease) = h.mint().await;
     h.fail_revocations();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h.exchange(&root).await;
     assert!(v.get("access_token").is_none(), "{v}");
@@ -777,7 +777,7 @@ async fn an_intake_whose_lease_cannot_be_revoked_is_refused_by_the_lease_check()
     let h = Harness::start_with(|cfg| idp.trust(cfg)).await;
     h.fail_revocations();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let body = serde_urlencoded::to_string([
         (
@@ -821,7 +821,7 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
     let stored = |h: &Harness| {
         let id = lease.0.clone();
         h.state
-            .leases
+            .unscoped_leases()
             .with_connection(move |c| {
                 c.query_row("SELECT expires_at FROM leases WHERE id = ?1", [id], |r| {
                     r.get::<_, String>(0)
@@ -830,7 +830,7 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
             })
             .unwrap()
     };
-    let previous = LeaseTree::get(h.state.leases.as_ref(), &lease)
+    let previous = LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap()
         .expires_at;
@@ -842,11 +842,11 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
          BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
     ));
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::AutoRolledBack, true);
     let (status, v) = h.send("/token/renew", Some(&token), None).await;
     assert_plain_answer(status, &v, &[&lease.0]);
-    let renewed = LeaseTree::get(h.state.leases.as_ref(), &lease)
+    let renewed = LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap()
         .expires_at;
@@ -873,7 +873,7 @@ async fn a_renewal_that_cannot_be_undone_adds_no_usable_time() {
         .unwrap_err();
     assert_eq!(reason, "lease_expired");
     let between = previous + (renewed - previous) / 2;
-    assert!(LeaseTree::get(h.state.leases.as_ref(), &lease)
+    assert!(LeaseTree::get(h.state.unscoped_leases().as_ref(), &lease)
         .unwrap()
         .unwrap()
         .is_active(between));
@@ -907,7 +907,7 @@ fn ask(h: &Harness) -> (DelegationChain, attenuo_core::ToolCall, String) {
     let now = h.state.now();
     let lease = LeaseId::new("run0");
     h.state
-        .leases
+        .unscoped_leases()
         .register(&lease, None, now + time::Duration::hours(1))
         .unwrap();
     let chain = chain_over(&lease, now);
@@ -961,7 +961,7 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
     let (chain, call, id) = ask(&h);
     h.fail_approval_removals();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h
         .post(
@@ -971,7 +971,12 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
         .await;
     assert_plain_answer(status, &v, &[&id]);
     assert_eq!(
-        h.state.leases.approval(&id).unwrap().unwrap().state,
+        h.state
+            .unscoped_leases()
+            .approval(&id)
+            .unwrap()
+            .unwrap()
+            .state,
         ApprovalState::Granted,
         "the removal was meant to fail"
     );
@@ -989,7 +994,12 @@ async fn a_grant_that_cannot_be_removed_lets_no_call_through() {
     assert!(!d.is_allow(), "{d:#?}");
     assert_eq!(d.reason, "approval_invalid", "{d:#?}");
     assert_eq!(
-        h.state.leases.approval(&id).unwrap().unwrap().state,
+        h.state
+            .unscoped_leases()
+            .approval(&id)
+            .unwrap()
+            .unwrap()
+            .state,
         ApprovalState::Consumed
     );
     // It cannot be decided again either.
@@ -1022,7 +1032,7 @@ impl Harness {
         let id = lease.0.clone();
         let before: String = self
             .state
-            .leases
+            .unscoped_leases()
             .with_connection(move |c| {
                 c.query_row("SELECT expires_at FROM leases WHERE id = ?1", [id], |r| {
                     r.get(0)
@@ -1036,7 +1046,7 @@ impl Harness {
              BEGIN SELECT RAISE(ABORT, '{UNDO_FAULT}'); END;"
         ));
         self.state
-            .audit
+            .unscoped_audit()
             .fail_next_commit(CommitFault::AutoRolledBack, true);
         let (status, v) = self.send("/token/renew", Some(token), None).await;
         assert_plain_answer(status, &v, &[&lease.0]);
@@ -1079,7 +1089,7 @@ async fn a_held_parent_refuses_an_exchange_as_the_store_would() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["nodes"][0]["active"], false, "{v}");
     assert_eq!(v["nodes"][0]["held"], true, "{v}");
-    let renewal_record = attenuo_audit::AuditSink::head(h.state.audit.as_ref())
+    let renewal_record = attenuo_audit::AuditSink::head(h.state.unscoped_audit().as_ref())
         .unwrap()
         .unwrap();
     let (status, v) = h
@@ -1169,7 +1179,7 @@ async fn a_held_approval_or_lease_shows_no_approval_token() {
     let id = ask(&chain);
     h.fail_approval_removals();
     h.state
-        .audit
+        .unscoped_audit()
         .fail_next_commit(CommitFault::ErrorAfterCommit, true);
     let (status, v) = h
         .post(

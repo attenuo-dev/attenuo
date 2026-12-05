@@ -47,7 +47,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditEntry, AuditStore, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart,
+    AuditEntry, AuditExportCursors, AuditStore, ExportCursor, ExportProgress, ExportSinkSpec,
+    ExportStart,
 };
 use attenuo_core::{Clock, RecordKind};
 use serde::Serialize;
@@ -1093,7 +1094,7 @@ impl Worker {
 /// Reads the cursors; never fails (a store error leaves the count as it is). The status shown is
 /// that of `tenant`'s sinks.
 pub fn note_prune_held(state: &crate::AppState, tenant: &crate::tenant::TenantState) {
-    let Ok(Some((_, name))) = state.audit.export_prune_hold() else {
+    let Ok(Some((_, name))) = tenant.stores.audit.export_prune_hold() else {
         return;
     };
     state

@@ -341,7 +341,7 @@ async fn tokens_and_checkpoints_are_signed_by_the_vault_key() {
     // ou_sig and the JWS, and the checkpoints the audit records reached: every signature
     // Vault made was counted, and each one verified. Checkpoints are signed after the
     // commit, on the signer's thread: wait for them, so that both counts are read at rest.
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     let made = h.signs();
     assert!(made >= 5, "{made}");
     assert_eq!(h.metric("ok"), u64::try_from(made).unwrap());
@@ -479,14 +479,14 @@ async fn one_failed_request_is_retried() {
     h.token().await;
     // The checkpoint signer's requests are done before each failure is set, so that the
     // mint is the one that meets it.
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     // Two failures exhaust the two attempts.
     h.vault.set_mode(Mode::FailSigns(2, 502));
     let (status, v) = h.mint().await;
     assert_signer_unavailable(status, &v);
     // A refused request (a 400) is not retried.
     std::thread::sleep(PAST_FAIL_FAST);
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     let signs = h.signs();
     h.vault.set_mode(Mode::FailSigns(5, 400));
     let (status, v) = h.mint().await;
@@ -880,7 +880,7 @@ async fn revocation_works_while_vault_is_down_at_the_checkpoint_boundary() {
             .clone()
     };
     // Checkpoints are signed after the commit: the count is taken once they are all in.
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     let checkpoints = h.metric_line("attenuo_audit_checkpoints_total ");
     h.vault.set_mode(Mode::Down);
     let mut unaudited = 0;
@@ -987,7 +987,7 @@ fn old_record(i: usize, days_ago: i64) -> attenuo_core::DecisionRecord {
 /// Seqs of the stored checkpoints.
 async fn checkpoint_seqs(h: &Harness) -> Vec<u64> {
     h.state
-        .audit
+        .unscoped_audit()
         .checkpoints_between(0, u64::MAX)
         .unwrap()
         .iter()
@@ -1018,7 +1018,8 @@ async fn a_slow_vault_cannot_hold_a_prune_past_the_signing_budget() {
     };
     let h = Arc::new(Harness::start_opts(vault, &opts).await);
     for i in 0..10 {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 200)).unwrap();
+        attenuo_audit::AuditSink::append(h.state.unscoped_audit().as_ref(), old_record(i, 200))
+            .unwrap();
     }
     // The prune waits for the sink to have shipped the checkpoint it prunes through.
     let sink = h.state.checkpoint_sink.as_ref().unwrap();
@@ -1097,11 +1098,11 @@ async fn a_batch_across_many_boundaries_signs_once() {
     let token = h.token().await;
     // Start from a checkpoint of the head.
     h.state
-        .audit
+        .unscoped_audit()
         .checkpoint_signed(time::OffsetDateTime::now_utc())
         .unwrap();
     let before = checkpoint_seqs(&h).await.len();
-    let head = h.state.audit.len().unwrap();
+    let head = h.state.unscoped_audit().len().unwrap();
     h.vault
         .set_mode(Mode::SlowSigns(Duration::from_millis(800)));
     let started = Instant::now();
@@ -1109,7 +1110,10 @@ async fn a_batch_across_many_boundaries_signs_once() {
         .map(|i| {
             let h = Arc::clone(&h);
             tokio::task::spawn_blocking(move || {
-                attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1))
+                attenuo_audit::AuditSink::append(
+                    h.state.unscoped_audit().as_ref(),
+                    old_record(i, 1),
+                )
             })
         })
         .collect();
@@ -1133,9 +1137,9 @@ async fn a_batch_across_many_boundaries_signs_once() {
         "{revoked_after:?}"
     );
     assert!(all_after < Duration::from_millis(4_500), "{all_after:?}");
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     let added = checkpoint_seqs(&h).await.len() - before;
-    assert_eq!(h.state.audit.len().unwrap(), head + 9);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), head + 9);
     assert!((1..9).contains(&added), "{added} checkpoints for 9 records");
     h.vault.set_mode(Mode::Normal);
     let (_, report) = h.get("/admin/audit/verify").await;
@@ -1160,14 +1164,15 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     }
     // An even head with its checkpoint, so that the head checkpointed after the outage
     // (head + 5) is no multiple of 2.
-    if h.state.audit.len().unwrap() % 2 == 1 {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(0, 1)).unwrap();
+    if h.state.unscoped_audit().len().unwrap() % 2 == 1 {
+        attenuo_audit::AuditSink::append(h.state.unscoped_audit().as_ref(), old_record(0, 1))
+            .unwrap();
     }
     h.state
-        .audit
+        .unscoped_audit()
         .checkpoint_signed(time::OffsetDateTime::now_utc())
         .unwrap();
-    let head = h.state.audit.len().unwrap() as u64;
+    let head = h.state.unscoped_audit().len().unwrap() as u64;
     assert_eq!(checkpoint_seqs(&h).await.last(), Some(&head));
     let unaudited = |h: &Harness| {
         h.metric_line("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} ")
@@ -1192,11 +1197,11 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     assert!(revoke(tokens[0].clone()).await.is_string());
     assert!(revoke(tokens[1].clone()).await.is_string());
     assert_eq!(h.renew(&live).await, StatusCode::OK);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 3);
     // The ordinary bound: an agent's renewal cannot use the slack. It is refused, and
     // nothing is written.
     assert_ne!(h.renew(&live).await, StatusCode::OK);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 3);
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 3);
     // The slack takes min(64, 2) = 2 revocations, head + 4 and + 5. The next two are not
     // audited.
     for t in &tokens[2..4] {
@@ -1206,7 +1211,7 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
         assert!(revoke(t.clone()).await.is_null());
     }
     assert_eq!(unaudited(&h), 2);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 5);
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 5);
     for t in &tokens {
         assert_ne!(h.renew(t).await, StatusCode::OK, "the lease is revoked");
     }
@@ -1214,8 +1219,8 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
     // Vault is back: the head, head + 5, is checkpointed with no append.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
-    h.state.audit.settle_checkpoints().unwrap();
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 5);
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 5);
     assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 5)));
     // Down again: the bound counts from the checkpoint at head + 5, not from a multiple.
     // Renewals are written up to head + 8 and refused at head + 9.
@@ -1224,16 +1229,16 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
         assert_eq!(h.renew(&live).await, StatusCode::OK);
     }
     assert_ne!(h.renew(&live).await, StatusCode::OK);
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 8);
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 8);
     // Back again: the head, head + 8 (also a multiple of 2), is checkpointed with no append.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 8)));
     // A renewal at head + 9 owes no checkpoint (the multiple at head + 8 has one).
     assert_eq!(h.renew(&live).await, StatusCode::OK);
-    h.state.audit.settle_checkpoints().unwrap();
-    assert_eq!(h.state.audit.len().unwrap() as u64, head + 9);
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
+    assert_eq!(h.state.unscoped_audit().len().unwrap() as u64, head + 9);
     assert_eq!(checkpoint_seqs(&h).await.last(), Some(&(head + 8)));
     // A checkpoint of the head, as the timer would make, so that the export below has no
     // unsigned tail.
@@ -1284,7 +1289,7 @@ async fn a_reload_that_cannot_be_audited_is_not_applied() {
     let (_, before) = h.get("/admin/policies").await;
     h.token().await;
     down_at_the_bound(&h);
-    let head = h.state.audit.len().unwrap();
+    let head = h.state.unscoped_audit().len().unwrap();
     std::fs::write(&policies, POLICY_B).unwrap();
     let (status, v) = h.post("/admin/policies/reload", json!({})).await;
     assert_not_audited(status, &v);
@@ -1294,7 +1299,11 @@ async fn a_reload_that_cannot_be_audited_is_not_applied() {
     assert_not_audited(status, &v);
     let (status, v) = h.post("/admin/agents/reload", json!({})).await;
     assert_not_audited(status, &v);
-    assert_eq!(h.state.audit.len().unwrap(), head, "nothing was written");
+    assert_eq!(
+        h.state.unscoped_audit().len().unwrap(),
+        head,
+        "nothing was written"
+    );
     // Vault is back: the same reload goes through, and is audited.
     h.vault.set_mode(Mode::Normal);
     std::thread::sleep(PAST_FAIL_FAST);
@@ -1330,11 +1339,12 @@ fn agent(id: &str, secret: &str) -> String {
 /// slow Vault (the next record then waits for the pass), or [`down_at_the_bound`].
 fn to_the_bound(h: &Harness) {
     h.state
-        .audit
+        .unscoped_audit()
         .checkpoint_signed(time::OffsetDateTime::now_utc())
         .unwrap();
     for i in 0..3 {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1)).unwrap();
+        attenuo_audit::AuditSink::append(h.state.unscoped_audit().as_ref(), old_record(i, 1))
+            .unwrap();
     }
 }
 
@@ -1342,12 +1352,13 @@ fn to_the_bound(h: &Harness) {
 /// ([`to_the_bound`]) with nothing able to sign meanwhile.
 fn down_at_the_bound(h: &Harness) {
     h.state
-        .audit
+        .unscoped_audit()
         .checkpoint_signed(time::OffsetDateTime::now_utc())
         .unwrap();
     h.vault.set_mode(Mode::Down);
     for i in 0..3 {
-        attenuo_audit::AuditSink::append(h.state.audit.as_ref(), old_record(i, 1)).unwrap();
+        attenuo_audit::AuditSink::append(h.state.unscoped_audit().as_ref(), old_record(i, 1))
+            .unwrap();
     }
 }
 
@@ -1405,7 +1416,7 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
     };
     h.token().await;
     down_at_the_bound(&h);
-    let head = h.state.audit.len().unwrap();
+    let head = h.state.unscoped_audit().len().unwrap();
 
     // Bob is removed: applied, and recorded in the slack.
     rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2), ("a2", 3)]));
@@ -1420,7 +1431,7 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["agents"]["removed"], json!(["a2"]), "{v}");
     assert!(v["audit_id"].is_string(), "{v}");
-    assert_eq!(h.state.audit.len().unwrap(), head + 2);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), head + 2);
 
     // A higher role, a new operator, a new agent: not applied.
     rewrite(&file(&[("alice", 0, "operator")], &[("a1", 2)]));
@@ -1461,7 +1472,7 @@ async fn a_reload_that_only_takes_away_is_applied_while_vault_is_down() {
     rewrite(&file(&[("alice", 0, "viewer")], &[("a1", 2)]));
     let (status, v) = h.post("/admin/operators/reload", json!({})).await;
     assert_not_audited(status, &v);
-    assert_eq!(h.state.audit.len().unwrap(), head + 2);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), head + 2);
     assert_eq!(unaudited(&h, "admin.operators.reload"), 0);
 
     // Vault is back: the log verifies across the gap.
@@ -1481,7 +1492,7 @@ async fn a_revocation_that_revokes_nothing_uses_no_slack() {
     let h = Harness::start().await;
     let token = h.token().await;
     down_at_the_bound(&h);
-    let head = h.state.audit.len().unwrap();
+    let head = h.state.unscoped_audit().len().unwrap();
     let path = format!("/admin/leases/{}/revoke", lease_of(&h, &token));
     let (status, v) = h.post(&path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -1491,7 +1502,7 @@ async fn a_revocation_that_revokes_nothing_uses_no_slack() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["revoked"], 0, "{v}");
     assert!(v["audit_id"].is_null(), "{v}");
-    assert_eq!(h.state.audit.len().unwrap(), head + 1);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), head + 1);
     assert_eq!(
         h.metric_line("attenuo_admin_actions_unaudited_total{tool=\"admin.lease.revoke\"} "),
         1
@@ -1550,7 +1561,7 @@ async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
         ),
     ] {
         to_the_bound(&h);
-        let head = h.state.audit.len().unwrap();
+        let head = h.state.unscoped_audit().len().unwrap();
         let agents_before = h
             .state
             .tenants()
@@ -1570,14 +1581,14 @@ async fn a_reload_whose_client_goes_away_is_recorded_and_applied() {
         assert!(sent.is_err(), "the client gave up before the answer");
         // The reload goes on without its client.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while h.state.audit.len().unwrap() == head && Instant::now() < deadline {
+        while h.state.unscoped_audit().len().unwrap() == head && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Give the swap, which follows the record in the same task, its moment.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let entry = h
             .state
-            .audit
+            .unscoped_audit()
             .entry_at(head + 1)
             .unwrap()
             .expect("the reload was recorded");
@@ -1650,13 +1661,13 @@ async fn an_approval_token_is_signed_by_vault() {
         jkt: None,
         x5t_s256: None,
     };
-    let (a, _) = h.state.leases.create_approval(&a).unwrap();
+    let (a, _) = h.state.unscoped_leases().create_approval(&a).unwrap();
     let approver = Approver {
         subject: "urn:attenuo:admin".into(),
         method: ApprovalMethod::AdminToken,
     };
     h.state
-        .leases
+        .unscoped_leases()
         .decide_approval(&a.id, true, &approver, now)
         .unwrap();
     let (status, v) = h.get_as(&format!("/approvals/{}", a.id), &token).await;

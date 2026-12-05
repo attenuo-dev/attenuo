@@ -14,6 +14,7 @@ use super::{audit_admin, not_audited, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenant::{TenantCtx, TenantState};
 use crate::tls::{LoadError, Material, Problem, ServerTls};
 
 /// The audit record's tool.
@@ -57,8 +58,12 @@ const CONSOLE: &str = "admin_ui";
 /// `failed` in `tls_certificate_reloads_total`; the 409 is neither. When the audit record of
 /// a reload that passed every check cannot be appended, nothing is swapped: 503
 /// `admin_action_not_audited`, counted as `failed`.
+///
+/// Its record goes to the chain of `tenant`, the default tenant: with tenancy off, platform
+/// records stay in the default chain (ADR-0039 section 6).
 pub async fn reload_tls(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
     let main = state.main_tls.clone();
@@ -83,10 +88,10 @@ pub async fn reload_tls(
     // when this handler is dropped (the client went away, the request deadline): a
     // certificate is never put in force without its audit record, and the locks are never
     // released half way.
-    state
-        .blocking(move |state| {
+    tenant
+        .blocking(&state, move |state, tenant| {
             let _reloading = guards;
-            reload(state, main.as_deref(), console.as_deref(), &who)
+            reload(state, tenant, main.as_deref(), console.as_deref(), &who)
         })
         .await
 }
@@ -113,6 +118,7 @@ fn summary(new: &Material, previous_certificate_sha256: &str) -> Value {
 /// cannot be appended, nothing is swapped (fail closed) and the answer is the audit error.
 fn reload(
     state: &AppState,
+    tenant: &TenantState,
     main: Option<&ServerTls>,
     console: Option<&ServerTls>,
     who: &AdminIdentity,
@@ -154,6 +160,7 @@ fn reload(
             args["refused_section"] = json!(e.section);
             let _ = audit_admin(
                 state,
+                tenant,
                 who,
                 TOOL,
                 Decision::Deny,
@@ -194,6 +201,7 @@ fn reload(
     // Audit first: no record, no swap.
     let audit_id = audit_admin(
         state,
+        tenant,
         who,
         TOOL,
         Decision::Allow,

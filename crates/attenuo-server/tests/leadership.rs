@@ -234,7 +234,7 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
         (&[Console], "/admin/ui/{file}"),
     ];
     assert_eq!(allowed, expected);
-    let records = h.state.audit.len().unwrap();
+    let records = h.state.unscoped_audit().len().unwrap();
     // Each entry on each router it names: mounted there (a path the router does not mount
     // is leader-only, so it would answer `not_leader`), and served.
     for (listeners, route, _) in ANY_NODE_ROUTES {
@@ -267,7 +267,7 @@ async fn a_standby_answers_not_leader_on_every_leader_only_route() {
         );
     }
     assert_eq!(
-        h.state.audit.len().unwrap(),
+        h.state.unscoped_audit().len().unwrap(),
         records,
         "a standby wrote a record"
     );
@@ -425,7 +425,7 @@ async fn a_node_that_stops_leading_ends_its_streams() {
             .unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
-    let records = h.state.audit.len().unwrap();
+    let records = h.state.unscoped_audit().len().unwrap();
     h.state.leadership.set_serving(None);
     // The re-check is a tokio interval of `stream_recheck_seconds`: on paused time the
     // runtime jumps to its next tick once every task waits.
@@ -446,7 +446,7 @@ async fn a_node_that_stops_leading_ends_its_streams() {
     )
     .unwrap();
     assert_eq!(last["error"]["data"]["code"], "not_leader", "{last}");
-    assert_eq!(h.state.audit.len().unwrap(), records);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), records);
 }
 
 /// Send `method target` as raw HTTP/1.1 (so the target reaches the server as spelled), with
@@ -493,7 +493,7 @@ async fn raw(on: &Spawned, method: &str, target: &str) -> (u16, String) {
 #[tokio::test]
 async fn no_path_spelling_or_method_passes_the_gate_on_a_standby() {
     let h = Harness::start(None, 2).await;
-    let records = h.state.audit.len().unwrap();
+    let records = h.state.unscoped_audit().len().unwrap();
     let targets = [
         "/admin/audit",
         "//admin/audit",
@@ -558,7 +558,7 @@ async fn no_path_spelling_or_method_passes_the_gate_on_a_standby() {
     }
     assert!(passed.is_empty(), "past the gate on a standby: {passed:#?}");
     assert_eq!(
-        h.state.audit.len().unwrap(),
+        h.state.unscoped_audit().len().unwrap(),
         records,
         "a standby wrote a record"
     );
@@ -660,7 +660,7 @@ async fn a_reload_admitted_in_a_term_that_ended_writes_no_record() {
     ];
     let records = |tool: &str| {
         h.state
-            .audit
+            .unscoped_audit()
             .range(1, 10_000)
             .unwrap()
             .iter()

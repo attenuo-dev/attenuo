@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use attenuo_audit::{AuditSink, LeaseTree};
 use attenuo_core::LeaseId;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -85,10 +86,16 @@ pub async fn readyz(
     if leadership.has_lease() && !leadership.is_serving() {
         return standby_readyz(&state);
     }
-    let (audit, leases) = state
-        .blocking(|s| {
-            let audit = s.audit.head().map(|_| ()).map_err(|e| e.to_string());
-            let leases = s
+    let (audit, leases) = tenant
+        .blocking(&state, move |_, tenant| {
+            let audit = tenant
+                .stores
+                .audit
+                .head()
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let leases = tenant
+                .stores
                 .leases
                 .get(&LeaseId::new("readyz-probe"))
                 .map(|_| ())

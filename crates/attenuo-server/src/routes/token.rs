@@ -86,6 +86,7 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 
+use attenuo_audit::{RecordedChanges, RunLimits};
 use attenuo_core::{CapabilitySet, Charge, Hop, LimitKind, ToolCall};
 use attenuo_token::{ExchangeRequest, AUTHORIZATION_DETAILS_TYPE};
 use axum::body::Bytes;
@@ -729,7 +730,7 @@ fn exchange_verified(
     // parent hop has left now, not only to its static figures. What was asked is audited.
     let asked = req.requested.clone();
     if let Some(parent_hop) = parent.chain.hops.last() {
-        req.requested = clamp_to_remaining(state, parent_hop, &req.requested)?;
+        req.requested = clamp_to_remaining(tenant, parent_hop, &req.requested)?;
     }
     let resp = req
         .execute_with(&issuer_keys.issuer, now, not_after, cnf)
@@ -768,7 +769,7 @@ fn exchange_verified(
     // A revocation of an ancestor that landed after the chain check above is refused here,
     // as that check refuses it: the token just minted is dropped with its lease unregistered.
     // The lease and its record commit together (one transaction on Postgres).
-    let unit = state.recorded.begin_change();
+    let unit = tenant.stores.recorded.begin_change();
     register_issued(
         tenant,
         &*unit,
@@ -854,7 +855,7 @@ fn exchange_verified(
 /// so the exchange refuses it with the usual error. Counters that cannot be read refuse the
 /// exchange (500): a child's figure cannot be made honest without them.
 fn clamp_to_remaining(
-    state: &AppState,
+    tenant: &TenantState,
     parent: &Hop,
     requested: &CapabilitySet,
 ) -> Result<CapabilitySet, ApiError> {
@@ -882,7 +883,8 @@ fn clamp_to_remaining(
     if probes.is_empty() {
         return Ok(requested.clone());
     }
-    let used = state
+    let used = tenant
+        .stores
         .leases
         .budget_used(&probes)
         .map_err(|e| ApiError::internal(format!("budget counters unreadable: {e}")))?;

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChainOptions, ChangeUnit,
-    ChargeOutcome, Holder, LeaseCnf, LeaseStore, RecordedChanges, RunLabel, TwoStep,
+    ChargeOutcome, Holder, LeaseCnf, RecordedChanges, RunLabel, TenantLeaseStore, TwoStep,
 };
 use attenuo_core::fingerprint::{fingerprints, pinned_arguments, Fingerprint};
 use attenuo_core::limits::{
@@ -111,7 +111,7 @@ impl PipelineDecision {
 /// Lease check, policy evaluation and audit, in that order.
 pub struct Pipeline {
     pub(super) policy: Arc<SharedPolicy>,
-    leases: Arc<dyn LeaseStore>,
+    leases: Arc<dyn TenantLeaseStore>,
     audit: Arc<dyn AuditSink>,
     /// Change units over `leases` and `audit`: a decision's charge and the approval it takes,
     /// an approval's creation, and a result's labels commit with their records
@@ -234,7 +234,7 @@ impl Pipeline {
     /// decision's append.
     pub fn new(
         policy: Arc<SharedPolicy>,
-        leases: Arc<dyn LeaseStore>,
+        leases: Arc<dyn TenantLeaseStore>,
         audit: Arc<dyn AuditSink>,
     ) -> Self {
         let charge_sync_on_append = matches!(

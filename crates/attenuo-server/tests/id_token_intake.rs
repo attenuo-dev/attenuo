@@ -377,7 +377,7 @@ async fn start_on(cfg: &Config) -> (common::Running, Arc<attenuo_server::AppStat
 /// How many single-use markers the database file holds.
 fn markers(state: &attenuo_server::AppState) -> i64 {
     state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             Ok(c.query_row("SELECT COUNT(*) FROM used_credentials", [], |r| r.get(0))?)
         })
@@ -458,7 +458,7 @@ async fn an_id_token_whose_use_cannot_be_recorded_is_refused() {
     let (router, state) = attenuo_server::build(&config_trusting(&idp)).unwrap();
     let server = spawn_router(router).await.unwrap();
     state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| Ok(c.execute_batch("DROP TABLE used_credentials")?))
         .unwrap();
     let (status, body) = intake(&server, &idp.id_token("alice")).await;

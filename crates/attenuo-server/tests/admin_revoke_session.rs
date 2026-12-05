@@ -195,13 +195,13 @@ impl Harness {
 
     fn active(&self, lease: &str) -> bool {
         self.state
-            .leases
+            .unscoped_leases()
             .is_active(&LeaseId::new(lease), time::OffsetDateTime::now_utc())
             .unwrap()
     }
 
     fn audit_len(&self) -> u64 {
-        self.state.audit.len().unwrap()
+        self.state.unscoped_audit().len().unwrap()
     }
 }
 
@@ -235,7 +235,11 @@ async fn revoke_by_session_revokes_the_chain_that_opened_it() {
     assert!(h.read_file(&coder.token, &sid).await["result"].is_object());
 
     // Bound as a digest, to the chain id (the root's lease), for the proxied server.
-    let bindings = h.state.leases.sessions(&session_digest(&sid)).unwrap();
+    let bindings = h
+        .state
+        .unscoped_leases()
+        .sessions(&session_digest(&sid))
+        .unwrap();
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].chain_id.0, root.lease);
     assert_eq!(bindings[0].server, "github");
@@ -288,7 +292,7 @@ async fn revoke_by_session_revokes_the_chain_that_opened_it() {
     // The audit record names the leases and digests the selector with the resolved chain.
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(v["audit_id"].as_str().unwrap())
         .unwrap()
         .unwrap();
@@ -329,13 +333,16 @@ async fn the_raw_session_id_is_not_stored() {
     assert_eq!(sid, "raw-session-secret-1");
     assert!(h
         .state
-        .leases
+        .unscoped_leases()
         .sessions(&session_digest("raw-session-secret-2"))
         .unwrap()
         .is_empty());
 
     let digest = session_digest(&sid);
-    assert_eq!(h.state.leases.sessions(&digest).unwrap().len(), 1);
+    assert_eq!(
+        h.state.unscoped_leases().sessions(&digest).unwrap().len(),
+        1
+    );
     let mut bytes = Vec::new();
     for entry in std::fs::read_dir(h.dir.path()).unwrap() {
         let path = entry.unwrap().path();
@@ -389,8 +396,20 @@ async fn bindings_of_revoked_chains_are_pruned() {
         .await;
     assert_eq!(attenuo_server::prune_session_bindings(&h.state).await, 1);
     let digest = |s: &str| session_digest(s);
-    assert!(h.state.leases.sessions(&digest(&sid)).unwrap().is_empty());
-    assert_eq!(h.state.leases.sessions(&digest(&bob_sid)).unwrap().len(), 1);
+    assert!(h
+        .state
+        .unscoped_leases()
+        .sessions(&digest(&sid))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        h.state
+            .unscoped_leases()
+            .sessions(&digest(&bob_sid))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(h
         .state
         .metrics
@@ -440,7 +459,7 @@ async fn lease_trees_of_ended_chains_are_pruned() {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     h.state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             c.execute(
                 "UPDATE leases SET revoked_at = ?1 WHERE revoked_at IS NOT NULL",
@@ -457,13 +476,13 @@ async fn lease_trees_of_ended_chains_are_pruned() {
     );
     for lease in [&root.lease, &coder.lease] {
         let l = LeaseId::new(lease);
-        assert_eq!(h.state.leases.get(&l).unwrap(), None);
-        assert_eq!(h.state.leases.subject(&l).unwrap(), None);
-        assert_eq!(h.state.leases.binding(&l).unwrap(), None);
+        assert_eq!(h.state.unscoped_leases().get(&l).unwrap(), None);
+        assert_eq!(h.state.unscoped_leases().subject(&l).unwrap(), None);
+        assert_eq!(h.state.unscoped_leases().binding(&l).unwrap(), None);
     }
     assert!(h
         .state
-        .leases
+        .unscoped_leases()
         .sessions(&session_digest(&sid))
         .unwrap()
         .is_empty());
@@ -479,7 +498,7 @@ async fn lease_trees_of_ended_chains_are_pruned() {
     assert_eq!(denied["error"]["data"]["reason"], "lease_unknown");
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(denied["error"]["data"]["decision_id"].as_str().unwrap())
         .unwrap()
         .unwrap();
@@ -499,7 +518,7 @@ async fn lease_trees_of_ended_chains_are_pruned() {
     let v: Value = resp.json().await.unwrap();
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(v["decision_id"].as_str().unwrap())
         .unwrap()
         .unwrap();

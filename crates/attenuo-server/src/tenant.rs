@@ -39,11 +39,60 @@
 //!     let _pipeline = &tenant.pipeline;
 //! }
 //! ```
+//!
+//! **One way into the store** (ADR-0039 section 7, PR 2 of the plan). A tenant holds its
+//! handles on the stores, [`TenantState::stores`]: each binds the tenant to every call
+//! ([`attenuo_audit::TenantScoped`]). The unscoped stores are private fields of [`AppState`],
+//! read only through its `unscoped_*` accessors, which platform jobs use; a test checks that
+//! no request handler module names them, and that no module but the platform jobs does
+//! (`tests::only_platform_jobs_name_the_unscoped_stores`). A handle offers only what a
+//! request may do: not the retention passes, the replay markers or the DPoP node marker.
+//!
+//! So none of these builds:
+//!
+//! ```compile_fail
+//! fn read(state: &attenuo_server::AppState) {
+//!     let _leases = &state.leases;
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! fn read(state: &attenuo_server::AppState) {
+//!     let _audit = &state.audit;
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use attenuo_audit::StoreRetention;
+//! fn prune(tenant: &attenuo_server::TenantState, now: time::OffsetDateTime) {
+//!     let _ = tenant.stores.leases.prune_leases(now, time::Duration::ZERO, 1);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use attenuo_audit::NodeMarker;
+//! fn marker(tenant: &attenuo_server::TenantState) {
+//!     let _ = tenant.stores.leases.dpop_max_iat();
+//! }
+//! ```
+//!
+//! while a platform job's way does:
+//!
+//! ```
+//! use attenuo_audit::{NodeMarker, StoreRetention};
+//! fn platform(state: &attenuo_server::AppState, now: time::OffsetDateTime) {
+//!     let _ = state.unscoped_leases().prune_leases(now, time::Duration::ZERO, 1);
+//!     let _ = state.unscoped_leases().dpop_max_iat();
+//!     let _ = state.unscoped_audit();
+//! }
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use attenuo_audit::{AuditStore, RecordedChanges, ServerStore, TenantScoped};
+use attenuo_core::TenantId;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use time::{Duration, OffsetDateTime};
@@ -58,13 +107,49 @@ use crate::issuer_keys::{IssuerKeys, SharedKeys};
 use crate::state::{AppState, LoadedPolicies};
 
 /// The name of the tenant built from the top-level config. Every deployment has it.
-pub const DEFAULT_TENANT: &str = "default";
+pub const DEFAULT_TENANT: &str = attenuo_core::tenant::DEFAULT_TENANT;
+
+/// A tenant's handles on the stores: each binds the tenant to every call made through it
+/// ([`TenantScoped`], ADR-0039 section 7, "One way into the store"). They are the only way a
+/// request reaches the stores; the unscoped stores stay on [`AppState`] for platform jobs.
+/// Today every call reaches the stores as before: PR 3 of the plan passes the tenant on.
+#[derive(Clone)]
+pub struct TenantStores {
+    /// The lease store: leases, run state, approvals, run limits, the lease tree and the
+    /// notifiers' outbox. Not its retention passes, replay markers or node marker, which are
+    /// platform work: the handle does not offer them.
+    pub leases: Arc<TenantScoped<dyn ServerStore>>,
+    /// The audit log: appends, reads, checkpoints, the prune and the export cursors of the
+    /// tenant's chain (the one chain there is, until plan PR 5).
+    pub audit: Arc<TenantScoped<dyn AuditStore>>,
+    /// Change units over the two: a change and its records together.
+    pub recorded: Arc<TenantScoped<dyn RecordedChanges>>,
+}
+
+impl TenantStores {
+    /// The handles of `tenant` on these stores.
+    pub(crate) fn new(
+        tenant: TenantId,
+        leases: Arc<dyn ServerStore>,
+        audit: Arc<dyn AuditStore>,
+        recorded: Arc<dyn RecordedChanges>,
+    ) -> Self {
+        Self {
+            leases: Arc::new(TenantScoped::new(tenant.clone(), leases)),
+            audit: Arc::new(TenantScoped::new(tenant.clone(), audit)),
+            recorded: Arc::new(TenantScoped::new(tenant, recorded)),
+        }
+    }
+}
 
 /// What one tenant holds in memory: its keys, policy, clients, IdPs and the rest that the
 /// handlers of its routes read (ADR-0039 section 1, "What a tenant is").
 pub struct TenantState {
     /// The tenant's name ([`DEFAULT_TENANT`] for now).
-    name: String,
+    id: TenantId,
+    /// The tenant's handles on the lease store, the audit log and their change units: the
+    /// only way its requests reach the stores ([`TenantStores`]).
+    pub stores: TenantStores,
     /// The issuer's keys in force: the signing key, the verifier of the current and retired
     /// keys, the JWKS and the keys audit checkpoints are checked with. `POST /admin/keys/reload`
     /// swaps them in whole; a request takes one snapshot ([`TenantState::keys`]).
@@ -132,6 +217,7 @@ pub struct TenantState {
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
 pub(crate) struct TenantParts {
+    pub(crate) stores: TenantStores,
     pub(crate) keys: SharedKeys,
     pub(crate) pipeline: Arc<Pipeline>,
     pub(crate) policies_path: Option<PathBuf>,
@@ -152,10 +238,11 @@ pub(crate) struct TenantParts {
 }
 
 impl TenantState {
-    /// A tenant named `name` from its parts, with fresh reload locks.
-    pub(crate) fn new(name: &str, p: TenantParts) -> Self {
+    /// A tenant from its parts, named as its store handles are, with fresh reload locks.
+    pub(crate) fn new(p: TenantParts) -> Self {
         Self {
-            name: name.to_owned(),
+            id: p.stores.leases.tenant().clone(),
+            stores: p.stores,
             keys: p.keys,
             keys_reload: Arc::new(tokio::sync::Mutex::new(())),
             pipeline: p.pipeline,
@@ -181,7 +268,12 @@ impl TenantState {
 
     /// The tenant's name.
     pub fn name(&self) -> &str {
-        &self.name
+        self.id.as_str()
+    }
+
+    /// The tenant.
+    pub fn id(&self) -> &TenantId {
+        &self.id
     }
 
     /// The issuer's keys in force now. A request takes them once and uses them throughout, so
@@ -269,6 +361,17 @@ impl TenantCtx {
     pub fn state(&self) -> &Arc<TenantState> {
         &self.0
     }
+
+    /// [`AppState::blocking`] with this tenant: `f` gets the server's state and the tenant's,
+    /// so that its store calls go through the tenant's handles ([`TenantState::stores`]).
+    pub async fn blocking<R, F>(&self, state: &Arc<AppState>, f: F) -> R
+    where
+        F: FnOnce(&AppState, &TenantState) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let tenant = Arc::clone(&self.0);
+        state.blocking(move |s| f(s, &tenant)).await
+    }
 }
 
 impl std::ops::Deref for TenantCtx {
@@ -353,6 +456,30 @@ mod tests {
         "tenant::Tenants",
     ];
 
+    /// What a handler module must not name either: the unscoped stores of [`AppState`], or a
+    /// scoped handle made by hand (which could bind another tenant). A handler reaches the
+    /// stores through its tenant's [`super::TenantStores`] only (ADR-0039 section 7).
+    const UNSCOPED_WAYS: &[&str] = &[
+        "unscoped_audit",
+        "unscoped_leases",
+        "unscoped_recorded",
+        "TenantScoped::new",
+        "TenantStores::new",
+    ];
+
+    /// The only modules whose code (tests apart) may name the unscoped stores: the platform
+    /// jobs (the maintenance passes, the checkpoint timer and shutdown in `lib.rs`, the
+    /// automatic prune, the takeover), the state that builds them and this module. Narrower
+    /// than [`PLATFORM_MODULES`]: the cluster status writes its records through the default
+    /// tenant's handle, and a helper module a handler calls cannot be listed here unseen.
+    const UNSCOPED_MODULES: &[&str] = &[
+        "lib.rs",
+        "auto_prune.rs",
+        "takeover.rs",
+        "state.rs",
+        "tenant.rs",
+    ];
+
     fn src() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
@@ -412,6 +539,51 @@ mod tests {
                      `TenantCtx` extractor only"
                 );
             }
+            for way in UNSCOPED_WAYS {
+                assert!(
+                    !code.contains(way),
+                    "{rel} names `{way}`: a request handler reaches the stores through its \
+                     tenant's scoped handles (`TenantState::stores`) only"
+                );
+            }
+        }
+    }
+
+    /// No module but the platform jobs names the unscoped stores, so a helper that a handler
+    /// calls (and that is not a handler module itself) cannot hand them on either. The
+    /// compiler is the first line: the stores are private fields of `AppState`, so every way
+    /// to them names an `unscoped_*` accessor. Test code (`#[cfg(test)]` modules and the
+    /// `*tests.rs` files) may use them to look at what a handler did.
+    #[test]
+    fn only_platform_jobs_name_the_unscoped_stores() {
+        let mut all = Vec::new();
+        rust_files(&src(), &mut all);
+        let mut naming = Vec::new();
+        for rel in all.iter().filter(|f| !f.ends_with("tests.rs")) {
+            let code = code(rel);
+            if UNSCOPED_WAYS[..3].iter().any(|w| code.contains(w)) {
+                naming.push(rel.as_str());
+            }
+        }
+        naming.sort_unstable();
+        for rel in &naming {
+            assert!(
+                UNSCOPED_MODULES.contains(rel),
+                "{rel} names the unscoped stores: only platform jobs may (UNSCOPED_MODULES); a \
+                 request path takes its tenant's handles from `TenantState::stores`"
+            );
+        }
+        // The check sees what it must: the platform jobs do name them.
+        for rel in ["lib.rs", "auto_prune.rs", "takeover.rs"] {
+            assert!(naming.contains(&rel), "{naming:?}");
+        }
+        // And every listed module is platform code.
+        for rel in UNSCOPED_MODULES {
+            assert!(
+                PLATFORM_MODULES.contains(rel) || ["auto_prune.rs"].contains(rel),
+                "{rel}"
+            );
+            assert!(!handler_modules().iter().any(|h| h == rel), "{rel}");
         }
     }
 

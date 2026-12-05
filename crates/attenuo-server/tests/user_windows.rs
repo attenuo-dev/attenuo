@@ -319,14 +319,17 @@ async fn a_run_without_a_recorded_issuer_shows_no_windows() {
     assert!(allowed(&h.pay(&run.token, 30).await));
     let old = attenuo_core::LeaseId::new("lease-from-before-v4");
     h.state
-        .leases
+        .unscoped_leases()
         .register(
             &old,
             None,
             time::OffsetDateTime::now_utc() + time::Duration::hours(1),
         )
         .unwrap();
-    h.state.leases.record_subject(&old, "alice").unwrap();
+    h.state
+        .unscoped_leases()
+        .record_subject(&old, "alice")
+        .unwrap();
     let (status, tree) = h.tree(&old.0, Some(ADMIN)).await;
     assert_eq!(status, StatusCode::OK, "{tree}");
     assert_eq!(tree["nodes"][0]["subject"], "alice");

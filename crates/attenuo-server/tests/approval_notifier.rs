@@ -237,7 +237,13 @@ impl Harness {
 
     /// Step the clock past the expiry of approval `id`.
     fn advance_past_expiry(&self, id: &str) {
-        let expires_at = self.state.leases.approval(id).unwrap().unwrap().expires_at;
+        let expires_at = self
+            .state
+            .unscoped_leases()
+            .approval(id)
+            .unwrap()
+            .unwrap()
+            .expires_at;
         let left = Duration::try_from(expires_at - self.clock.now_utc()).unwrap_or_default();
         self.advance(left + Duration::from_secs(1));
     }
@@ -383,7 +389,7 @@ async fn pending_and_decided_notices_are_signed_and_carry_no_arguments() {
     let id = h.gated(&token, "alice/secret-repo").await;
 
     let pending = r.wait_for("approval.pending").await;
-    let shown = h.state.leases.approval(&id).unwrap().unwrap();
+    let shown = h.state.unscoped_leases().approval(&id).unwrap().unwrap();
     assert_eq!(pending["approval_id"], id);
     assert_eq!(pending["decision_id"], shown.decision_id);
     assert_eq!(pending["chain_id"], shown.chain_id.0);
@@ -653,7 +659,13 @@ fn hanging(c: &mut Config) {
 /// Wait until the outbox has no open row.
 async fn outbox_drains(h: &Harness) {
     let end = Instant::now() + Duration::from_secs(10);
-    while !h.state.leases.outbox_open(10).unwrap().is_empty() {
+    while !h
+        .state
+        .unscoped_leases()
+        .outbox_open(10)
+        .unwrap()
+        .is_empty()
+    {
         assert!(Instant::now() < end, "outbox rows still open");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -668,7 +680,7 @@ async fn a_notice_queued_at_shutdown_is_delivered_after_a_restart() {
     let h = Harness::start(&url, ENV, hanging).await;
     let token = h.root().await;
     let id = h.gated(&token, "alice/site").await;
-    let open = h.state.leases.outbox_open(10).unwrap();
+    let open = h.state.unscoped_leases().outbox_open(10).unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].approval_id, id);
     assert_eq!(open[0].kind, "approval.pending");
@@ -714,7 +726,13 @@ async fn an_approval_that_expired_while_down_gets_its_notice_on_start_once() {
     .await;
     let token = h.root().await;
     let id = h.gated(&token, "alice/site").await;
-    let expires_at = h.state.leases.approval(&id).unwrap().unwrap().expires_at;
+    let expires_at = h
+        .state
+        .unscoped_leases()
+        .approval(&id)
+        .unwrap()
+        .unwrap()
+        .expires_at;
     hang_up(dead).await;
     let clock = h.clock.clone();
     let dir = h.stop().await;

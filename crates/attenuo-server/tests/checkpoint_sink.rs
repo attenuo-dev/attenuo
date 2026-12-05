@@ -105,7 +105,7 @@ impl Harness {
         // Checkpoints are signed after the commit, by the store's signer thread: wait for the
         // ones this mint's records owe, so that each boundary has its own and has reached the
         // sink's queue.
-        self.state.audit.settle_checkpoints().unwrap();
+        self.state.unscoped_audit().settle_checkpoints().unwrap();
     }
 
     async fn export(&self) -> String {

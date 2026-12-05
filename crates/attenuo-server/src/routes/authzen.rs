@@ -49,6 +49,7 @@
 
 use std::sync::Arc;
 
+use attenuo_audit::LeaseRegistry;
 use attenuo_core::{DelegationChain, ToolCall};
 use attenuo_policy::authzen::{self, EvaluationRequest, EvaluationResponse};
 use axum::body::Bytes;
@@ -751,7 +752,7 @@ fn search_actions(
         evaluated: window.len() as u64,
         permitted: results.len() as u64,
     });
-    super::append_audit(state, record)?;
+    super::append_audit(state, tenant, record)?;
     // The log line says that a search ran, for whom, and how much it looked at. `server` is
     // the caller's: Debug-format it so a newline cannot forge a log line (SR-18, SR-115).
     tracing::info!(
@@ -1325,7 +1326,7 @@ fn admit(
                 // The code `POST /admin/policies/check` answers a chain that does not validate.
                 ApiError::bad_request("invalid_request", e.to_string()).with_code(INVALID_CHAIN)
             })?;
-        check_issued(state, &chain_value).map_err(|detail| {
+        check_issued(tenant, &chain_value).map_err(|detail| {
             tracing::warn!(pep = ?pep, detail = ?detail, "AuthZEN body chain was not issued here");
             ApiError::new(StatusCode::FORBIDDEN, CHAIN_NOT_ISSUED, detail)
         })?;
@@ -1337,7 +1338,7 @@ fn admit(
     // Without a bearer the chain is a PEP's body chain, validated and matched above.
     let resources = match (bearer, chain_value.hops.last()) {
         (Some(b), _) => b.resources.clone(),
-        (None, Some(hop)) => state.leases.resources(&hop.lease)?,
+        (None, Some(hop)) => tenant.stores.leases.resources(&hop.lease)?,
         // `validate_at` refuses a chain with no hops; never read one as unbound.
         (None, None) => {
             return Err(
@@ -1574,12 +1575,13 @@ fn answer(
 }
 
 /// Every hop's lease must be bound to the digest of the chain up to that hop.
-fn check_issued(state: &AppState, chain: &DelegationChain) -> Result<(), String> {
+fn check_issued(tenant: &TenantState, chain: &DelegationChain) -> Result<(), String> {
     for (i, hop) in chain.hops.iter().enumerate() {
         let expected = chain
             .prefix_digest(i)
             .ok_or_else(|| format!("hop {i} is out of range"))?;
-        let bound = state
+        let bound = tenant
+            .stores
             .leases
             .binding(&hop.lease)
             .map_err(|e| format!("lease registry error: {e}"))?;

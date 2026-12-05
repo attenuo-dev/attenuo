@@ -834,7 +834,7 @@ async fn a_reload_that_cannot_be_audited_changes_nothing() {
     });
     // Every insert into the log fails, as on a full disk.
     s.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(
                 "CREATE TRIGGER full_disk BEFORE INSERT ON audit \
@@ -851,7 +851,7 @@ async fn a_reload_that_cannot_be_audited_changes_nothing() {
     assert_eq!(s.metric(&reloads("ok")), 0);
 
     s.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch("DROP TRIGGER full_disk")?;
             Ok(())
@@ -882,7 +882,7 @@ async fn a_reload_finishes_when_the_client_goes_away() {
     let state = s.state.clone();
     let holder = std::thread::spawn(move || {
         state
-            .audit
+            .unscoped_audit()
             .with_connection(|_| {
                 held_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
@@ -933,7 +933,7 @@ async fn reloads_whose_clients_gave_up_while_waiting_never_run() {
     let state = s.state.clone();
     let holder = std::thread::spawn(move || {
         state
-            .audit
+            .unscoped_audit()
             .with_connection(|_| {
                 held_tx.send(()).unwrap();
                 release_rx.recv().unwrap();

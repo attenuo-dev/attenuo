@@ -209,7 +209,7 @@ fn start(
     cfg.audit.export = vec![s];
     let (_router, state) = attenuo_server::build(&cfg).unwrap();
     for i in 0..3 {
-        state.audit.append(record(i)).unwrap();
+        state.unscoped_audit().append(record(i)).unwrap();
     }
     state
 }
@@ -238,7 +238,7 @@ async fn a_private_ca_and_a_client_certificate_reach_the_collector() {
     let collector = TlsCollector::start(&server_ca, &["127.0.0.1"], Some(&client_ca)).await;
     let dir = tempfile::tempdir().unwrap();
     let state = start(&dir, collector.url(), Some(&server_ca), Some(&client));
-    let head = state.audit.export_head().unwrap();
+    let head = state.unscoped_audit().export_head().unwrap();
     wait_for(|| collector.lines() as u64 >= head).await;
     assert!(collector.got.lock().unwrap().iter().all(|(cert, _)| *cert));
     assert_eq!(collector.handshakes_failed.load(Ordering::SeqCst), 0);

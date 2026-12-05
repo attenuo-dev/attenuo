@@ -44,7 +44,7 @@ use crate::budget::{ChargeOutcome, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::{AuditEntry, AuditSink};
-use crate::store::LeaseStore;
+use crate::store::TenantLeaseStore;
 
 /// What a [`PendingRecords`] method did, and the id of the record it wrote with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,7 +409,7 @@ pub trait ChangeUnit {
 /// and the records are appended after it. Not atomic: a crash between the two leaves the
 /// change without its record.
 pub struct TwoStep {
-    leases: Arc<dyn LeaseStore>,
+    leases: Arc<dyn TenantLeaseStore>,
     log: Arc<dyn AuditSink>,
     /// The log, for [`ChainOptions::slack`]; `None` for a log with no bound (the memory log).
     slack_log: Option<Arc<dyn AuditLog>>,
@@ -427,7 +427,7 @@ impl std::fmt::Debug for TwoStep {
 
 impl TwoStep {
     /// Units over `leases` and `log` (the SQLite stores of one file).
-    pub fn new(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditLog>) -> Self {
+    pub fn new(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditLog>) -> Self {
         let sink: Arc<dyn AuditSink> = log.clone();
         Self {
             leases,
@@ -440,7 +440,7 @@ impl TwoStep {
     /// Units over `leases` and a log reached only as a sink (a pipeline built over its own
     /// stores, as the tests and benches build one): no lock, and [`ChainOptions::slack`] is a
     /// plain append.
-    pub fn over_sink(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditSink>) -> Self {
+    pub fn over_sink(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditSink>) -> Self {
         Self {
             leases,
             log,
@@ -452,7 +452,7 @@ impl TwoStep {
     /// Units over `leases` and `log` (the memory stores), one at a time: each holds one lock
     /// from its start to its end, so no other unit's writes or records come between its own.
     /// The log has no bound: [`ChainOptions::slack`] is a plain append.
-    pub fn locked(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditSink>) -> Self {
+    pub fn locked(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditSink>) -> Self {
         Self {
             leases,
             log,

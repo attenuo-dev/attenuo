@@ -1780,7 +1780,7 @@ async fn run_state_of_pruned_runs_is_pruned_past_its_retention() {
     };
     let (month, week) = (back(31), back(8));
     h.state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             c.execute("UPDATE budget_charges SET at = ?1", [&month])?;
             c.execute(
@@ -1797,7 +1797,7 @@ async fn run_state_of_pruned_runs_is_pruned_past_its_retention() {
     // Her lease is pruned (revoked eight days ago, past the week of lease retention); the
     // same maintenance run then prunes her run state, which is past its 30 days.
     h.state
-        .leases
+        .unscoped_leases()
         .with_connection(|c| {
             c.execute(
                 "UPDATE leases SET revoked_at = ?1 WHERE revoked_at IS NOT NULL",

@@ -321,7 +321,7 @@ async fn a_result_that_cannot_be_recorded_is_withheld_with_label_error() {
     let token = h.root().await;
     // Decisions still append; only tool_result records fail.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(
                 "CREATE TRIGGER fail_results BEFORE INSERT ON audit \

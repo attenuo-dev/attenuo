@@ -634,7 +634,7 @@ async fn bad_key_files_change_nothing() {
     let (status, v) = h.exchange(&token).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
-        h.state.audit.checkpoint_signer_kid().as_deref(),
+        h.state.unscoped_audit().checkpoint_signer_kid().as_deref(),
         Some(k.k1.as_str())
     );
     // Every 422 above was audited as a deny with its code; the 400 was not.
@@ -861,7 +861,7 @@ async fn audit_verify_passes_across_a_rotation() {
     // Old entries, then a prune through 10 with the old key: an anchor signed by k1.
     let old = time::OffsetDateTime::now_utc() - time::Duration::days(200);
     for i in 0..12 {
-        h.state.audit.append(record(i, old)).unwrap();
+        h.state.unscoped_audit().append(record(i, old)).unwrap();
     }
     let sink = h.state.checkpoint_sink.as_ref().unwrap();
     common::wait_for(|| sink.delivered_through() >= Some(10)).await;
@@ -890,7 +890,7 @@ async fn audit_verify_passes_across_a_rotation() {
     h.reload().await;
     for i in 0..7 {
         h.state
-            .audit
+            .unscoped_audit()
             .append(record(100 + i, time::OffsetDateTime::now_utc()))
             .unwrap();
     }
@@ -1221,7 +1221,7 @@ async fn a_two_step_rotation_needs_no_override() {
     assert_eq!(h.jwks_kids().await, [k.k1.clone(), k.k2.clone()]);
     assert_eq!(kid_of(&h.root().await), k.k1, "still signed by k1");
     assert_eq!(
-        h.state.audit.checkpoint_signer_kid().as_deref(),
+        h.state.unscoped_audit().checkpoint_signer_kid().as_deref(),
         Some(k.k1.as_str())
     );
 
