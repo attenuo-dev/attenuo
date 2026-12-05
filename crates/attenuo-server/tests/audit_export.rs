@@ -363,6 +363,7 @@ fn record(i: usize, kind: RecordKind, at: OffsetDateTime) -> DecisionRecord {
         id_jag_ceiling: None,
         upstream_credential: None,
         single_writer: None,
+        tenant: None,
     }
 }
 

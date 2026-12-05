@@ -1608,6 +1608,7 @@ impl AuditSink for PostgresAudit {
         match anchor {
             None => crate::log::verify_entries(self.entries_through(None, upper, check)),
             Some(a) => crate::log::walk_entries(
+                &crate::chain::ChainRef::default_chain(),
                 self.entries_through(Some(a.anchor.through_seq), upper, check),
                 Some((
                     a.anchor.through_seq.saturating_add(1),

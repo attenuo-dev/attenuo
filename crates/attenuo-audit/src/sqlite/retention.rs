@@ -73,6 +73,7 @@ fn anchor_from_row(row: &Row<'_>) -> rusqlite::Result<StoredAnchor> {
             at: row.get(6)?,
             kid: row.get(7)?,
             signature: row.get(8)?,
+            tenant: None,
         },
         state: if state == "done" {
             AnchorState::Done

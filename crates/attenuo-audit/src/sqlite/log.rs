@@ -168,6 +168,7 @@ pub(super) fn checkpoint_from_row(row: &Row<'_>) -> rusqlite::Result<Checkpoint>
         at: row.get(2)?,
         kid: row.get(3)?,
         signature: row.get(4)?,
+        tenant: None,
     })
 }
 
@@ -2594,6 +2595,7 @@ impl AuditSink for SqliteAudit {
             // Without keys the anchor's signature cannot be checked: the chain is walked from
             // where it says the log starts. `verify_chain_signed` checks the anchor.
             Some(a) => crate::log::walk_entries(
+                &crate::chain::ChainRef::default_chain(),
                 self.entries_through(Some(a.anchor.through_seq), upper),
                 Some((
                     a.anchor.through_seq.saturating_add(1),

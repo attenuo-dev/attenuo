@@ -3129,6 +3129,7 @@ fn append_synthetic(h: &Harness, n: usize) {
             id_jag_ceiling: None,
             upstream_credential: None,
             single_writer: None,
+            tenant: None,
         };
         h.state.unscoped_audit().append(record).unwrap();
     }

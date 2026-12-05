@@ -539,6 +539,7 @@ impl Source {
                     at: text(&r[6]),
                     kid: text(&r[7]),
                     signature: text(&r[8]),
+                    tenant: None,
                 },
                 state,
                 shipped_at: match &r[10] {
@@ -561,6 +562,7 @@ impl Source {
                 at: text(&r[2]),
                 kid: text(&r[3]),
                 signature: text(&r[4]),
+                tenant: None,
             });
             Ok(())
         })?;

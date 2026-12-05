@@ -327,6 +327,7 @@ fn checkpoint_of(row: &Row) -> Result<Checkpoint, AuditError> {
         at: get(row, 2)?,
         kid: get(row, 3)?,
         signature: get(row, 4)?,
+        tenant: None,
     })
 }
 
@@ -343,6 +344,7 @@ fn anchor_of(row: &Row) -> Result<StoredAnchor, AuditError> {
             at: get(row, 6)?,
             kid: get(row, 7)?,
             signature: get(row, 8)?,
+            tenant: None,
         },
         state: if state == "done" {
             AnchorState::Done

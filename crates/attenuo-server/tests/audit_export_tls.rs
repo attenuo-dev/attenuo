@@ -172,6 +172,7 @@ fn record(i: usize) -> DecisionRecord {
         id_jag_ceiling: None,
         upstream_credential: None,
         single_writer: None,
+        tenant: None,
     }
 }
 

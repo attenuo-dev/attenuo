@@ -755,6 +755,7 @@ fn walk_chain(
         None => crate::log::verify_entries(entries)?,
         Some(a) => {
             let mut r = crate::log::walk_entries(
+                &crate::chain::ChainRef::default_chain(),
                 entries,
                 Some((
                     a.anchor.through_seq.saturating_add(1),
