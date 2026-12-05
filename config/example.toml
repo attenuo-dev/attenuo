@@ -659,3 +659,8 @@ enabled = false
 # Mount POST /admin/leases/{id}/revoke, POST /admin/policies/reload, POST /admin/approvals/{id},
 # POST /admin/budgets/refund and the operators and agents reloads on this listener.
 # allow_write = false
+# HTTPS on the console listener, with a certificate and key of its own (the rules of
+# [server.tls]; no client certificates). Without it the console speaks plain HTTP.
+# [admin_ui.tls]
+# cert_pem_path = "/etc/attenuo/console.crt"
+# key_pem_path = "/etc/attenuo/console.key"

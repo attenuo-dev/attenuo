@@ -120,6 +120,10 @@ pub struct AppState {
     /// by `POST /admin/tls/reload` ([`crate::tls`]); `None` for plain HTTP. [`crate::run`]
     /// serves `[server] listen` with it.
     pub(crate) main_tls: Option<Arc<crate::tls::ServerTls>>,
+    /// `[admin_ui.tls]` of an enabled console: the TLS configuration of the console listener,
+    /// read at startup and swapped by `POST /admin/tls/reload` together with
+    /// [`main_tls`](Self::main_tls); `None` for plain HTTP.
+    pub(crate) console_tls: Option<Arc<crate::tls::ServerTls>>,
     /// `[server.forwarded_client_cert]`, checked at startup ([`crate::forwarded`]); `None`
     /// when the section is absent. [`crate::run`] serves its listener, and every router
     /// refuses the `Client-Cert` headers anywhere else.
@@ -300,9 +304,19 @@ impl AppState {
             .server
             .tls
             .as_ref()
-            .map(crate::tls::ServerTls::load)
+            .map(|t| crate::tls::ServerTls::load(t, crate::tls::SERVER_TLS))
             .transpose()?
             .map(Arc::new);
+        // `[admin_ui.tls]`, read here too when the console is on: a file that cannot be used
+        // stops the server before anything starts, as for `[server.tls]`.
+        config.admin_ui.check_tls()?;
+        let console_tls = match &config.admin_ui.tls {
+            Some(t) if config.admin_ui.enabled => Some(Arc::new(crate::tls::ServerTls::load(
+                t,
+                crate::tls::ADMIN_UI_TLS,
+            )?)),
+            _ => None,
+        };
         config.admin.check_listen(config.server.listen)?;
         let forwarded = crate::forwarded::Settings::from_config(config)?;
         config
@@ -644,6 +658,7 @@ impl AppState {
                 metrics_for_limits,
             )),
             main_tls,
+            console_tls,
             forwarded,
             leadership,
             dpop_heartbeat,

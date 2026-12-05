@@ -20,7 +20,7 @@
 //!   review sees it, or not at all.
 //! - `[server.tls]` keys are refused, also when the file has the section: the certificate, the
 //!   key and whether clients are asked for certificates are set in the file, where a review
-//!   sees them. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
+//!   sees them; `[admin_ui.tls]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
 //!   an unknown key, a value of the wrong type, an empty value, two variables for one key, and
@@ -198,6 +198,16 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[server.tls] keys cannot be set from the environment: the listener's TLS \
              settings are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("admin_ui")
+        && segments[1].eq_ignore_ascii_case("tls")
+    {
+        return Err(
+            "[admin_ui.tls] keys cannot be set from the environment: the console listener's \
+             TLS settings are set in the config file, where a review sees them"
                 .into(),
         );
     }
@@ -825,6 +835,24 @@ mod tests {
                 "{e}"
             );
             assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // `[admin_ui.tls]` the same.
+        const CONSOLE: &str = "[admin_ui]\nenabled = true\n[admin_ui.tls]\n\
+                               cert_pem_path = \"a.crt\"\nkey_pem_path = \"a.key\"\n";
+        for (file, var) in [
+            (CONSOLE, "ATTENUO__ADMIN_UI__TLS__CERT_PEM_PATH"),
+            (CONSOLE, "attenuo__admin_ui__tls__key_pem_path"),
+            (CONSOLE, "ATTENUO__ADMIN_UI__TLS__CLIENT_CERTIFICATES"),
+            ("", "ATTENUO__ADMIN_UI__TLS__CERT_PEM_PATH"),
+        ] {
+            let e = refused(file, &[(var, "/tmp/b.pem")]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [admin_ui.tls] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains("/tmp/b.pem"), "{e}");
         }
         // The other [server] keys still can be.
         let (cfg, _) = load(

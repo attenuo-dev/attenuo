@@ -38,7 +38,7 @@
 //! | `POST /admin/operators/reload` | admin | re-read `[[admin.operators]]` from the config file and swap them in ([`routes::admin::reload_operators`]) |
 //! | `POST /admin/agents/reload` | admin | re-read `[[agents]]` and `[[peps]]` from the config file, check them as startup does and swap both in at once; tokens already issued are not revoked ([`routes::admin::reload_agents`]) |
 //! | `POST /admin/keys/reload` | admin | re-read the `[issuer]` key files named in the config file and swap in the new signing key and verifying keys at once; refuses to drop the current key or a key that signed the audit log unless asked ([`routes::keys::reload_keys`]) |
-//! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]` certificate and key files (the paths read at startup) and put them in force for new connections; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
+//! | `POST /admin/tls/reload` | admin | re-read the `[server.tls]` and `[admin_ui.tls]` certificate and key files (the paths read at startup) and put them in force for new connections, all or none; open connections keep the old ones; refuses files that startup would refuse, and an expired or not yet valid certificate ([`routes::tls_reload::reload_tls`]) |
 //! | `GET /admin/cluster` | admin (role `admin`) | this node's role, the digests of its files and of what it enforces, the lease, the clock gap, the digests in force, each node's report and the stored key ceilings; read-only, served on a standby too, not on the console listener ([`cluster_status::cluster_status`]) |
 //! | `GET /admin/policies` | admin | the policy set in force: ids, text, file digest, load time ([`routes::policies`]) |
 //! | `GET /admin/policies/check` | admin | lint the policy file on disk against the running schema; swaps nothing |
@@ -665,7 +665,10 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     // `[server.tls]`: so nothing runs for a request that did not come over TLS (or from a
     // trusted peer of the forwarding listener, whose proxy ended TLS).
     let app = if state.main_tls.is_some() {
-        app.layer(axum::middleware::from_fn(listen::require_tls))
+        app.layer(axum::middleware::from_fn_with_state(
+            tls::SERVER_TLS,
+            listen::require_tls,
+        ))
     } else {
         app
     };
@@ -1150,7 +1153,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 /// stop. This is [`serve`] without the binding of `[server] listen` and the signal handling,
 /// for an embedder that runs the server in its own process and stops it itself. With
 /// `[server.tls]`, `listener` speaks TLS with the certificate and key `state` read at
-/// startup; the other listeners always speak plain HTTP. With
+/// startup; with `[admin_ui.tls]`, so does the console listener with its own. The other
+/// listeners always speak plain HTTP. With
 /// `[server.forwarded_client_cert]`, `app` is served on that listener too, to its trusted
 /// peers only (the `forwarded` module); it should be the router [`build`] made over `state`, whose
 /// layers read the `Client-Cert` headers there and refuse them on `listener`.
@@ -1220,6 +1224,7 @@ pub async fn run(
         tracing::info!(
             addr = %l.local_addr()?,
             allow_write = config.admin_ui.allow_write,
+            tls = state.console_tls.is_some(),
             "admin console listening at /admin/ui/"
         );
         Some(l)
@@ -1302,7 +1307,20 @@ pub async fn run(
     }
     if let Some(l) = console_listener {
         let app = admin_ui::router(state.clone(), config);
-        let until = serve_and_release(l, app, Plain, stopped(), DRAIN_TIMEOUT, header_read_timeout);
+        // `[admin_ui.tls]`: HTTPS only, as the main listener with `[server.tls]`. A plain
+        // request fails its handshake and gets no answer.
+        let transport = match state.console_tls.clone() {
+            Some(tls) => listen::Transport::Tls(tls, state.metrics.clone()),
+            None => Plain,
+        };
+        let until = serve_and_release(
+            l,
+            app,
+            transport,
+            stopped(),
+            DRAIN_TIMEOUT,
+            header_read_timeout,
+        );
         tasks.push(("admin console listener", tokio::spawn(until)));
     }
     if let Some((l, peers)) = forwarding_listener {

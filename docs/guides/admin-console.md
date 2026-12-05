@@ -31,6 +31,18 @@ $ ssh -N -L 9101:127.0.0.1:9101 you@attenuo-host
 
 Then open `http://127.0.0.1:9101/` on your laptop. The page and the API it calls come from that one address.
 
+## Serve it over TLS
+
+The console listener can also speak HTTPS itself, with a certificate and key of its own:
+
+```toml
+[admin_ui.tls]
+cert_pem_path = "/etc/attenuo/console.crt"
+key_pem_path = "/etc/attenuo/console.key"
+```
+
+The listener then speaks HTTPS only: open `https://<host>:9101/`. A plain `http://` request gets no answer. The files follow the rules of `[server.tls]`, and the server refuses to start when they cannot be used. `POST /admin/tls/reload` (`attenuo admin tls reload`) reads them again together with the main listener's. The console asks for no client certificate. TLS does not replace the loopback rule: a public `listen` still needs `allow_public = true`. See [`[admin_ui.tls]`](../reference/config.md#adminuitls).
+
 ## Log in
 
 The login screen asks for an admin token: the value of `[admin] token`, or an operator's token from `attenuo admin operator new` ([admin operators](deploying.md#admin-operators)). The console checks it with `GET /admin/whoami` and keeps it only if the server accepts it. The header then shows the operator's name and role (`alice · operator`; `admin · admin` for `[admin] token`), followed by `expires <date>` when the token has an `expires_at` (an expired token is refused at login with "That token has expired."), and the buttons the role cannot use are disabled: revoking and deciding approvals need `operator`, every reload needs `admin`. Some parts are not shown at all to a role that cannot read them: the automatic prune on the Verify page is for `admin` only. The server checks the role on every request either way; a disabled button only saves a refused request.

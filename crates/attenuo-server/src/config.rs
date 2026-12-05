@@ -595,8 +595,8 @@ pub struct ServerSection {
     #[serde(default)]
     pub allow_insecure_http: bool,
     /// `[server.tls]`: serve `listen` over TLS with this certificate and key. Unset by default:
-    /// the main listener speaks plain HTTP. The admin, admin console and metrics listeners
-    /// always speak plain HTTP.
+    /// the main listener speaks plain HTTP. The admin and metrics listeners always speak plain
+    /// HTTP; the admin console speaks TLS with `[admin_ui.tls]` only.
     #[serde(default)]
     pub tls: Option<ServerTlsSection>,
     /// `[server.forwarded_client_cert]`: a listener of its own that takes TLS client
@@ -626,6 +626,8 @@ pub struct ForwardedClientCertSection {
 }
 
 /// `[server.tls]`: the certificate and private key of the main listener (`[server] listen`).
+/// `[admin_ui.tls]` has the same keys and checks, for the console listener, with
+/// `client_certificates` refused there unless `"off"` ([`AdminUiSection::check_tls`]).
 ///
 /// The files are read at startup, and again by `POST /admin/tls/reload` from the same paths
 /// (`tls.rs`); a path change takes a restart. The listener
@@ -2701,9 +2703,42 @@ pub struct AdminUiSection {
     /// whatever this says.
     #[serde(default)]
     pub allow_write: bool,
+    /// `[admin_ui.tls]`: serve the console listener over TLS with this certificate and key.
+    /// Unset by default: the console speaks plain HTTP. The keys and their checks are those of
+    /// `[server.tls]`, and `POST /admin/tls/reload` reads the files again. The console asks
+    /// for no client certificate: `client_certificates = "optional"` is refused at start.
+    #[serde(default)]
+    pub tls: Option<ServerTlsSection>,
 }
 
 impl AdminUiSection {
+    /// Startup check of `[admin_ui.tls]`: the console asks for no client certificate, so
+    /// `client_certificates = "optional"` is refused rather than ignored. A section set while
+    /// the console is off gets a warning: its files are not read then.
+    ///
+    /// # Errors
+    ///
+    /// When `client_certificates = "optional"`.
+    pub fn check_tls(&self) -> anyhow::Result<()> {
+        let Some(tls) = &self.tls else {
+            return Ok(());
+        };
+        if tls.client_certificates != ClientCertificates::Off {
+            anyhow::bail!(
+                "[admin_ui.tls] client_certificates = \"optional\" is not supported: the console \
+                 listener asks for no client certificate (operators log in with an admin \
+                 bearer). Remove the key"
+            );
+        }
+        if !self.enabled {
+            tracing::warn!(
+                "[admin_ui.tls] is set but [admin_ui] enabled is false: there is no console \
+                 listener, and its files are not read"
+            );
+        }
+        Ok(())
+    }
+
     /// Startup check, as for `[metrics]` (SR-38): a console listener off loopback needs
     /// `allow_public = true`, and gets a warning when it has it.
     ///
@@ -2737,6 +2772,7 @@ impl Default for AdminUiSection {
             listen: default_admin_ui_listen(),
             allow_public: false,
             allow_write: false,
+            tls: None,
         }
     }
 }
@@ -6040,6 +6076,56 @@ mod tests {
         assert!(Config::from_toml("[admin_ui]\ncors = true\n").is_err());
     }
 
+    /// `[admin_ui.tls]` has the keys of `[server.tls]`, is unset by default, and refuses a
+    /// client certificate setting other than `"off"` at start with a message that says so.
+    #[test]
+    fn admin_ui_tls_parses_and_refuses_client_certificates() {
+        assert_eq!(Config::default().admin_ui.tls, None);
+        Config::default().admin_ui.check_tls().unwrap();
+        let with = |extra: &str| {
+            Config::from_toml(&format!(
+                "[admin_ui]\nenabled = true\n[admin_ui.tls]\ncert_pem_path = \"c.pem\"\n\
+                 key_pem_path = \"k.pem\"\n{extra}"
+            ))
+        };
+        let cfg = with("").unwrap();
+        assert_eq!(
+            cfg.admin_ui.tls,
+            Some(ServerTlsSection {
+                cert_pem_path: "c.pem".into(),
+                key_pem_path: "k.pem".into(),
+                client_certificates: ClientCertificates::Off,
+            })
+        );
+        cfg.admin_ui.check_tls().unwrap();
+        with("client_certificates = \"off\"\n")
+            .unwrap()
+            .admin_ui
+            .check_tls()
+            .unwrap();
+        let err = with("client_certificates = \"optional\"\n")
+            .unwrap()
+            .admin_ui
+            .check_tls()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[admin_ui.tls] client_certificates = \"optional\" is not supported"),
+            "{err}"
+        );
+        // Unknown keys (no client CA for the console) and missing keys are refused.
+        let unknown = format!(
+            "{:#}",
+            with("client_ca_pem_path = \"ca.pem\"\n").unwrap_err()
+        );
+        assert!(unknown.contains("client_ca_pem_path"), "{unknown}");
+        assert!(Config::from_toml("[admin_ui.tls]\ncert_pem_path = \"c\"\n").is_err());
+        // Set while the console is off: only a warning, the files are not read.
+        let mut off = cfg.admin_ui.clone();
+        off.enabled = false;
+        off.check_tls().unwrap();
+    }
+
     #[test]
     fn admin_ui_listener_off_loopback_needs_allow_public() {
         let at = |addr: &str, enabled: bool, allow_public: bool| AdminUiSection {
@@ -6047,6 +6133,7 @@ mod tests {
             listen: addr.parse().unwrap(),
             allow_public,
             allow_write: false,
+            tls: None,
         };
         for ok in [
             at("127.0.0.1:9101", true, false),

@@ -1,4 +1,9 @@
-//! `[server.tls]`: the TLS configuration of the main listener.
+//! `[server.tls]`: the TLS configuration of the main listener, and `[admin_ui.tls]`, the same
+//! for the console listener.
+//!
+//! Each section is one [`ServerTls`], named by [`SERVER_TLS`] or [`ADMIN_UI_TLS`] in every
+//! message. The console's never asks for a client certificate (`client_certificates` other
+//! than `"off"` is refused at start, `crate::config::AdminUiSection::check_tls`).
 //!
 //! [`ServerTls::load`] reads the certificate chain and the private key at startup, and
 //! [`ServerTls::read_new`] reads them again for `POST /admin/tls/reload`. Both refuse anything
@@ -70,6 +75,12 @@ pub(crate) const MAX_RELOAD_CHAIN_CERTS: usize = 10;
 /// Startup only warns above it.
 pub(crate) const MAX_RELOAD_CHAIN_DER_BYTES: usize = 64 * 1024;
 
+/// The name of the main listener's section, as messages give it.
+pub(crate) const SERVER_TLS: &str = "[server.tls]";
+
+/// The name of the console listener's section, as messages give it.
+pub(crate) const ADMIN_UI_TLS: &str = "[admin_ui.tls]";
+
 /// The ALPN protocols the listener offers: HTTP/1.1 only.
 pub(crate) const ALPN: &[&[u8]] = &[b"http/1.1"];
 
@@ -93,7 +104,7 @@ pub(crate) enum Problem {
     NotYetValid,
 }
 
-/// Which setting of `[server.tls]` a [`LoadError`] is about.
+/// Which setting of the section a [`LoadError`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Setting {
     /// `cert_pem_path`.
@@ -104,13 +115,15 @@ pub(crate) enum Setting {
     Both,
 }
 
-/// Why the files of `[server.tls]` cannot be used. `why` is a fixed text (with at most an I/O
+/// Why the files of a TLS section cannot be used. `why` is a fixed text (with at most an I/O
 /// error's own words, a mode or a uid): never a file's content, never a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadError {
     pub(crate) problem: Problem,
     pub(crate) setting: Setting,
     pub(crate) why: String,
+    /// The section whose files these are: [`SERVER_TLS`] or [`ADMIN_UI_TLS`].
+    pub(crate) section: &'static str,
 }
 
 impl LoadError {
@@ -119,17 +132,25 @@ impl LoadError {
             problem,
             setting,
             why: why.into(),
+            section: SERVER_TLS,
         }
+    }
+
+    /// The same error, about the files of `section`.
+    fn in_section(mut self, section: &'static str) -> Self {
+        self.section = section;
+        self
     }
 
     /// The message of a startup refusal: the setting, its path and the problem.
     fn startup_message(&self, tls: &ServerTlsSection) -> String {
         let (cert, key) = (tls.cert_pem_path.display(), tls.key_pem_path.display());
+        let section = self.section;
         match self.setting {
-            Setting::Cert => format!("[server.tls] cert_pem_path {cert}: {}", self.why),
-            Setting::Key => format!("[server.tls] key_pem_path {key}: {}", self.why),
+            Setting::Cert => format!("{section} cert_pem_path {cert}: {}", self.why),
+            Setting::Key => format!("{section} key_pem_path {key}: {}", self.why),
             Setting::Both => format!(
-                "[server.tls] cert_pem_path {cert} and key_pem_path {key}: {}",
+                "{section} cert_pem_path {cert} and key_pem_path {key}: {}",
                 self.why
             ),
         }
@@ -143,7 +164,7 @@ impl LoadError {
             Setting::Key => "key_pem_path",
             Setting::Both => "cert_pem_path and key_pem_path",
         };
-        format!("[server.tls] {setting}: {}", self.why)
+        format!("{} {setting}: {}", self.section, self.why)
     }
 }
 
@@ -180,10 +201,12 @@ impl Material {
     }
 }
 
-/// `[server.tls]` in force: the settings read at startup, and the certificate chain and key in
-/// force now, which `POST /admin/tls/reload` swaps.
+/// `[server.tls]` or `[admin_ui.tls]` in force: the settings read at startup, and the
+/// certificate chain and key in force now, which `POST /admin/tls/reload` swaps.
 #[derive(Debug)]
 pub(crate) struct ServerTls {
+    /// The section's name in messages: [`SERVER_TLS`] or [`ADMIN_UI_TLS`].
+    name: &'static str,
     /// The paths and `client_certificates`, as read at startup; never changed.
     section: ServerTlsSection,
     /// The material in force: only a change checked by the node's term may swap it.
@@ -197,15 +220,16 @@ pub(crate) struct ServerTls {
 }
 
 impl ServerTls {
-    /// Read the files of `tls` at startup, with the checks of the module documentation (the
-    /// dates are not checked).
+    /// Read the files of `tls`, the section `name` ([`SERVER_TLS`] or [`ADMIN_UI_TLS`]), at
+    /// startup, with the checks of the module documentation (the dates are not checked).
     ///
     /// # Errors
     ///
-    /// A message that names the setting and the path, never a file's content, when a file
-    /// cannot be used or rustls refuses the certificate or the key.
-    pub(crate) fn load(tls: &ServerTlsSection) -> anyhow::Result<Self> {
-        let material = load(tls).map_err(|e| anyhow::anyhow!(e.startup_message(tls)))?;
+    /// A message that names the section, the setting and the path, never a file's content,
+    /// when a file cannot be used or rustls refuses the certificate or the key.
+    pub(crate) fn load(tls: &ServerTlsSection, name: &'static str) -> anyhow::Result<Self> {
+        let material =
+            load(tls).map_err(|e| anyhow::anyhow!(e.in_section(name).startup_message(tls)))?;
         // Refused on a reload, accepted at startup so that a server that starts today keeps
         // starting: one warning each.
         if material.chain_len > MAX_RELOAD_CHAIN_CERTS
@@ -216,17 +240,18 @@ impl ServerTls {
                 der_bytes = material.chain_der_bytes,
                 max_certificates = MAX_RELOAD_CHAIN_CERTS,
                 max_der_bytes = MAX_RELOAD_CHAIN_DER_BYTES,
-                "[server.tls] cert_pem_path: the chain is longer than a reload accepts; every \
+                "{name} cert_pem_path: the chain is longer than a reload accepts; every \
                  handshake sends all of it"
             );
         }
         if material.leaf_is_ca {
             tracing::warn!(
-                "[server.tls] cert_pem_path: the first certificate is a CA certificate \
+                "{name} cert_pem_path: the first certificate is a CA certificate \
                  (basicConstraints cA); a reload refuses one"
             );
         }
         Ok(Self {
+            name,
             section: tls.clone(),
             current: crate::in_force::InForce::new(Arc::new(material)),
             reloading: Arc::new(tokio::sync::Mutex::new(())),
@@ -253,6 +278,11 @@ impl ServerTls {
     /// [`MAX_RELOAD_CHAIN_DER_BYTES`]; a CA, expired, not yet valid or undated first
     /// certificate.
     pub(crate) fn read_new(&self, now: OffsetDateTime) -> Result<Material, LoadError> {
+        self.check_new(now).map_err(|e| e.in_section(self.name))
+    }
+
+    /// [`read_new`](Self::read_new), with errors not yet named for the section.
+    fn check_new(&self, now: OffsetDateTime) -> Result<Material, LoadError> {
         let material = load(&self.section)?;
         if material.chain_len > MAX_RELOAD_CHAIN_CERTS {
             return Err(LoadError::new(
@@ -352,7 +382,7 @@ pub(crate) fn rfc3339(t: i64) -> String {
 /// See [`ServerTls::load`].
 #[cfg(test)]
 pub(crate) fn server_config(tls: &ServerTlsSection) -> anyhow::Result<Arc<rustls::ServerConfig>> {
-    Ok(ServerTls::load(tls)?.current().config.clone())
+    Ok(ServerTls::load(tls, SERVER_TLS)?.current().config.clone())
 }
 
 /// Read and check the files of `tls`, and build the configuration: the startup checks.
@@ -1224,7 +1254,7 @@ mod tests {
         let key = write(dir.path(), "server.key", &key_pem, 0o600);
         let mut tls_section = section(&cert, &key);
         tls_section.client_certificates = ClientCertificates::Optional;
-        let tls = ServerTls::load(&tls_section).unwrap();
+        let tls = ServerTls::load(&tls_section, SERVER_TLS).unwrap();
         let first = tls.current();
         assert_eq!(first.chain_len, 1);
         assert_eq!(first.validity, Some((t - DAY, t + DAY)));
@@ -1265,7 +1295,7 @@ mod tests {
         let (cert_pem, key_pem) = dated_cert_and_key(t - DAY, t + DAY);
         let cert = write(dir.path(), "server.crt", &cert_pem, 0o644);
         let key = write(dir.path(), "server.key", &key_pem, 0o600);
-        let tls = ServerTls::load(&section(&cert, &key)).unwrap();
+        let tls = ServerTls::load(&section(&cert, &key), SERVER_TLS).unwrap();
         let (_, other_key) = dated_cert_and_key(t - DAY, t + DAY);
         let refused = |problem: Problem, setting: Setting| {
             let e = tls.read_new(now()).unwrap_err();
@@ -1319,6 +1349,46 @@ mod tests {
         tls.read_new(now()).unwrap();
     }
 
+    /// The console's section is named in its own messages, at start and on a reload (expired
+    /// certificate included), never as `[server.tls]`.
+    #[test]
+    fn the_console_section_names_itself_in_every_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = now().unix_timestamp();
+        let (cert_pem, key_pem) = dated_cert_and_key(t - DAY, t + DAY);
+        let cert = write(dir.path(), "console.crt", &cert_pem, 0o644);
+        let key = write(dir.path(), "console.key", &key_pem, 0o600);
+        let (_, other_key) = dated_cert_and_key(t - DAY, t + DAY);
+        let other = write(dir.path(), "other.key", &other_key, 0o600);
+        let err = format!(
+            "{:#}",
+            ServerTls::load(&section(&cert, &other), ADMIN_UI_TLS).unwrap_err()
+        );
+        assert!(err.starts_with("[admin_ui.tls] cert_pem_path "), "{err}");
+        assert!(err.contains("does not belong"), "{err}");
+        let tls = ServerTls::load(&section(&cert, &key), ADMIN_UI_TLS).unwrap();
+        assert_eq!(tls.name, ADMIN_UI_TLS);
+        write(dir.path(), "console.key", &other_key, 0o600);
+        let e = tls.read_new(now()).unwrap_err();
+        assert_eq!(e.section, ADMIN_UI_TLS);
+        assert!(
+            e.reload_message()
+                .starts_with("[admin_ui.tls] cert_pem_path and key_pem_path: "),
+            "{}",
+            e.reload_message()
+        );
+        let (old_cert, old_key) = dated_cert_and_key(t - 3 * DAY, t - DAY);
+        write(dir.path(), "console.crt", &old_cert, 0o644);
+        write(dir.path(), "console.key", &old_key, 0o600);
+        let e = tls.read_new(now()).unwrap_err();
+        assert_eq!(e.problem, Problem::Expired);
+        assert!(
+            e.reload_message().starts_with("[admin_ui.tls] "),
+            "{}",
+            e.reload_message()
+        );
+    }
+
     /// A reload refuses an expired or not yet valid first certificate, which startup accepts.
     #[test]
     fn a_reload_checks_the_dates_startup_does_not() {
@@ -1337,7 +1407,7 @@ mod tests {
             let cert = write(dir.path(), "server.crt", &cert_pem, 0o644);
             let key = write(dir.path(), "server.key", &key_pem, 0o600);
             // Startup takes it (and the gauge shows its notAfter).
-            let tls = ServerTls::load(&section(&cert, &key)).unwrap();
+            let tls = ServerTls::load(&section(&cert, &key), SERVER_TLS).unwrap();
             assert_eq!(tls.current().validity, Some((from, to)));
             let e = tls.read_new(now()).unwrap_err();
             assert_eq!(e.problem, problem);
@@ -1369,7 +1439,7 @@ mod tests {
         let refused = |cert_text: &str, key_text: &str, word: &str| {
             let cert = write(dir.path(), "server.crt", cert_text, 0o644);
             write(dir.path(), "server.key", key_text, 0o600);
-            let tls = ServerTls::load(&section(&cert, &key)).unwrap();
+            let tls = ServerTls::load(&section(&cert, &key), SERVER_TLS).unwrap();
             let e = tls.read_new(now()).unwrap_err();
             assert_eq!(
                 (e.problem, e.setting),
@@ -1383,7 +1453,7 @@ mod tests {
         // Ten certificates are taken; eleven are refused.
         let ten = cert_pem.repeat(MAX_RELOAD_CHAIN_CERTS);
         let cert = write(dir.path(), "server.crt", &ten, 0o644);
-        let tls = ServerTls::load(&section(&cert, &key)).unwrap();
+        let tls = ServerTls::load(&section(&cert, &key), SERVER_TLS).unwrap();
         assert_eq!(tls.read_new(now()).unwrap().chain_len, 10);
         let eleven = cert_pem.repeat(MAX_RELOAD_CHAIN_CERTS + 1);
         let m = refused(&eleven, &key_pem, "11 certificates");
@@ -1417,7 +1487,7 @@ mod tests {
         write(dir.path(), "server.crt", &cert_pem, 0o644);
         write(dir.path(), "server.key", &key_pem, 0o600);
         assert!(
-            !ServerTls::load(&section(&cert, &key))
+            !ServerTls::load(&section(&cert, &key), SERVER_TLS)
                 .unwrap()
                 .current()
                 .leaf_is_ca
