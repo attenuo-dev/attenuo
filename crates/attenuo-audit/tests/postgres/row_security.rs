@@ -109,6 +109,18 @@ const TABLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The tables of the tenants' audit chains (schema 14). Their triggers keep them append-only
+/// and each row on its own tenant's chain, so the raw-SQL checks of [`TABLES`] do not fit
+/// them; `tenant_chain.rs` checks row-level security on them
+/// (`the_chain_tables_keep_to_their_tenant`).
+const CHAIN_TABLES: &[&str] = &[
+    "chain_meta",
+    "tenant_audit_heads",
+    "tenant_audit",
+    "tenant_checkpoints",
+    "tenant_audit_anchors",
+];
+
 /// The insert of `table`'s row for tenant `t` under key `k`.
 fn insert(table: &str, t: &str, k: &str) -> String {
     let (_, sql) = TABLES.iter().find(|(n, _)| *n == table).expect("listed");
@@ -239,7 +251,7 @@ fn update_all(table: &str, filter: &str) -> String {
     }
 }
 
-/// The tests' list is every tenant table of the schema: each table the store keeps with a
+/// The tests' lists are every tenant table of the schema: each table the store keeps with a
 /// `tenant` column, no more, no fewer.
 #[test]
 fn every_tenant_table_is_checked() {
@@ -258,6 +270,7 @@ fn every_tenant_table_is_checked() {
         })
         .unwrap();
     let mut want: Vec<&str> = TABLES.iter().map(|(t, _)| *t).collect();
+    want.extend(CHAIN_TABLES);
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }

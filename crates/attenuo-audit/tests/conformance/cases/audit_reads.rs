@@ -3,7 +3,7 @@
 //! record of each lease, checkpoints before a seq, the signing keys and a key rotation, the
 //! flush at shutdown, the verify before an automatic prune, and the anchors a sink delivers.
 
-use attenuo_audit::{AuditStore, RecordFilter};
+use attenuo_audit::{RecordFilter, TenantAuditStore};
 use attenuo_core::{Decision, DelegationChain, LeaseId, RecordKind};
 use time::Duration;
 
@@ -19,7 +19,7 @@ fn seqs(entries: &[attenuo_audit::AuditEntry]) -> Vec<u64> {
 }
 
 /// Six records of two chains: an exchange, decisions, a renewal.
-fn kinded(log: &dyn AuditStore) {
+fn kinded(log: &dyn TenantAuditStore) {
     let c1 = chain("user:mudit", ("l1", "l2"));
     let c2 = chain("user:other", ("m1", "m2"));
     let kinds = [

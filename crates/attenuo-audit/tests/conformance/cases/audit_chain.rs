@@ -1,7 +1,8 @@
 //! Plan item 9 (the chain every log keeps): an empty log, append and read back, head and
-//! range. Moved here from `tests/audit.rs`, unchanged but for the log they open.
+//! range. Moved here from `tests/audit.rs`, unchanged but for the log they open and the
+//! genesis of its chain (a tenant's own on the second tenant's run).
 
-use attenuo_audit::{compute_entry_hash, AuditSink, VerifyReport, GENESIS_HASH};
+use attenuo_audit::{compute_entry_hash, AuditSink, VerifyReport};
 
 use crate::common::record;
 use crate::factory::Factory;
@@ -16,7 +17,7 @@ fn fill(sink: &dyn AuditSink, n: usize) {
 pub fn empty_log_verifies_and_checkpoints_at_genesis(f: &dyn Factory) {
     for (name, sink) in sinks(f) {
         assert_eq!(sink.head().unwrap(), None, "{name}");
-        assert_eq!(sink.checkpoint().unwrap(), (0, GENESIS_HASH.to_string()));
+        assert_eq!(sink.checkpoint().unwrap(), (0, sink.genesis()));
         assert_eq!(
             sink.verify_chain().unwrap(),
             VerifyReport {
@@ -33,10 +34,10 @@ pub fn append_links_entries_and_verifies(f: &dyn Factory) {
     for (name, sink) in sinks(f) {
         let e1 = sink.append(record(0)).unwrap();
         assert_eq!(e1.seq, 1, "{name}");
-        assert_eq!(e1.prev_hash, GENESIS_HASH);
+        assert_eq!(e1.prev_hash, sink.genesis());
         assert_eq!(
             e1.entry_hash,
-            compute_entry_hash(1, GENESIS_HASH, &e1.record)
+            compute_entry_hash(1, &sink.genesis(), &e1.record)
         );
         let e2 = sink.append(record(1)).unwrap();
         assert_eq!(e2.seq, 2);

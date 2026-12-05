@@ -271,6 +271,12 @@ pub enum AuditError {
     /// and says nothing about the other tenant.
     #[error("id `{0}` is held by another tenant of the store")]
     HeldByOtherTenant(String),
+    /// What was asked of the audit chain of a tenant other than the default is not served for
+    /// such a chain yet (ADR-0039 section 6; multi-tenancy plan PR 5, the parts after 5a), so
+    /// it is refused rather than answered from the default chain. Nothing was written. Tenancy
+    /// cannot be turned on yet, so no server reaches this from a request.
+    #[error("audit chain: {0}")]
+    ChainNotServed(String),
 }
 
 impl AuditError {

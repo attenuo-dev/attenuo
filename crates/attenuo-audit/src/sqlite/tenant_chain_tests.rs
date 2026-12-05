@@ -1,0 +1,443 @@
+//! One audit chain per tenant on SQLite (ADR-0039 section 6; plan PR 5, part 5a): the default
+//! chain as it was, each guard of migration 14 refusing what it is there for, verify finding
+//! a copied entry and a relabelled chain at their first seq, the version of a checkpoint held
+//! to its chain, and what part 5a refuses (the bound, the latch, an anchor).
+
+use attenuo_core::TenantId;
+use time::macros::datetime;
+
+use super::log::SqliteAudit;
+use super::tests::{checkpoint_keys, issuer, record};
+use crate::audit_store::AuditLog;
+use crate::chain::{genesis_v2, ChainRef};
+use crate::chain_engine::ordinary_tail_limit;
+use crate::chains::AuditChainsIn;
+use crate::checkpoint::Checkpoint;
+use crate::error::AuditError;
+use crate::log::AuditSink;
+use crate::pending::ChainOptions;
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+fn now() -> time::OffsetDateTime {
+    datetime!(2026-10-24 12:00 UTC)
+}
+
+/// Run `sql` on the store's connection; the error text when it fails.
+fn exec(log: &SqliteAudit, sql: &str) -> Result<(), String> {
+    log.with_connection(|c| Ok(c.execute_batch(sql)?))
+        .map_err(|e| e.to_string())
+}
+
+/// `sql` must be refused with a message that contains `text`.
+fn refused(log: &SqliteAudit, sql: &str, text: &str) {
+    let err = exec(log, sql).expect_err(sql);
+    assert!(err.contains(text), "{sql}: {err}");
+}
+
+fn one(log: &SqliteAudit, sql: &str) -> String {
+    log.with_connection(|c| Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?))
+        .unwrap()
+}
+
+fn is_not_served<T: std::fmt::Debug>(r: &Result<T, AuditError>) -> bool {
+    matches!(r, Err(AuditError::ChainNotServed(_)))
+}
+
+/// A row of tenant `to` at `seq` made from the row of `from` at `from_seq`, linking to `prev`
+/// (an SQL expression), its hash and record as stored: what a writer of the file can add.
+fn copy_row(from: &str, from_seq: u64, to: &str, seq: u64, prev: &str) -> String {
+    format!(
+        "INSERT INTO tenant_audit SELECT '{to}', {seq}, {prev}, entry_hash, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id \
+         FROM tenant_audit WHERE tenant = '{from}' AND seq = {from_seq}"
+    )
+}
+
+/// Test 1 of the plan: a default record is stored and hashed as before, with no `tenant`
+/// field; a tenant's record carries its tenant, and the default chain does not see it.
+#[test]
+fn a_default_record_has_no_tenant_field_and_a_tenant_record_does() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let d = log.append(record(0)).unwrap();
+    let a = log.chain_append(&t("chain-a"), record(1), PLAIN).unwrap();
+    let stored = one(&log, "SELECT record_json FROM audit WHERE seq = 1");
+    assert!(!stored.contains("tenant"), "{stored}");
+    assert_eq!(d.prev_hash, crate::log::GENESIS_HASH);
+    assert_eq!(
+        d.entry_hash,
+        crate::log::compute_entry_hash(1, crate::log::GENESIS_HASH, &d.record)
+    );
+    let theirs = one(
+        &log,
+        "SELECT record_json FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 1",
+    );
+    assert!(theirs.contains(r#""tenant":"chain-a""#), "{theirs}");
+    assert_eq!(a.prev_hash, genesis_v2("chain-a"));
+    assert_eq!(log.range(1, usize::MAX).unwrap(), vec![d]);
+    assert_eq!(
+        one(
+            &log,
+            "SELECT genesis_hash FROM chain_meta WHERE tenant = 'chain-a'"
+        ),
+        genesis_v2("chain-a")
+    );
+}
+
+/// Test 2 of the plan: an entry of A copied into B is refused by the guard, whether it keeps
+/// its link or takes B's genesis; with the guard dropped, verify finds it at its seq.
+#[test]
+fn an_entry_copied_to_another_chain_is_refused_and_verify_finds_it() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    log.chain_append(&b, record(2), PLAIN).unwrap();
+    // As stored: linked to A's row 1, which is not B's row 1.
+    refused(
+        &log,
+        &copy_row("chain-a", 2, "chain-b", 2, "prev_hash"),
+        "does not link",
+    );
+    // Linked to B's row 1: still A's record.
+    let b1 = log.chain_head(&b).unwrap().unwrap().entry_hash;
+    refused(
+        &log,
+        &copy_row("chain-a", 2, "chain-b", 2, &format!("'{b1}'")),
+        "names another tenant",
+    );
+    assert_eq!(log.chain_head(&b).unwrap().unwrap().seq, 1);
+
+    exec(&log, "DROP TRIGGER tenant_audit_chain").unwrap();
+    exec(
+        &log,
+        &copy_row("chain-a", 2, "chain-b", 2, &format!("'{b1}'")),
+    )
+    .unwrap();
+    let report = log.chain_verify(&b).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(2));
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
+/// Test 3 of the plan: A's chain relabelled as B's fails at seq 1 (B's genesis, B's name).
+#[test]
+fn a_chain_relabelled_to_another_tenant_fails_at_seq_1() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    for i in 0..3 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    refused(
+        &log,
+        "UPDATE tenant_audit SET tenant = 'chain-b' WHERE tenant = 'chain-a'",
+        "append-only",
+    );
+    exec(
+        &log,
+        &format!(
+            "DROP TRIGGER tenant_audit_no_update; \
+             INSERT INTO chain_meta VALUES ('chain-b', 2, 1, '{}'); \
+             UPDATE tenant_audit SET tenant = 'chain-b' WHERE tenant = 'chain-a';",
+            genesis_v2("chain-b")
+        ),
+    )
+    .unwrap();
+    let report = log.chain_verify(&b).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(1));
+    let empty = log.chain_verify(&a).unwrap();
+    assert!(empty.ok && empty.entries == 0, "{empty:?}");
+}
+
+/// Test 4 of the plan: a version 1 checkpoint is no checkpoint of a tenant's chain, and a
+/// version 2 one is none of the default chain: the store refuses to keep either, and a
+/// signed verify reports one put there by a writer of the file.
+#[test]
+fn a_checkpoint_of_the_wrong_version_is_refused_and_reported() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1000);
+    let keys = checkpoint_keys(&[&issuer]);
+    let a = t("chain-a");
+    let chain = ChainRef::of(&a);
+    let e = log.chain_append(&a, record(0), PLAIN).unwrap();
+    let d = log.append(record(1)).unwrap();
+    let v1 = Checkpoint::sign(&issuer.detached_signer(), 1, &e.entry_hash, now()).unwrap();
+    let v2 =
+        Checkpoint::sign_in(&issuer.detached_signer(), &chain, 1, &d.entry_hash, now()).unwrap();
+
+    // The store keeps neither (the chain engine's insert checks the version first).
+    let r = log.with_connection(|c| {
+        let tx = c.transaction()?;
+        let mut ttx = super::tenant_chain::TenantTx::new(&tx, &chain).unwrap();
+        crate::chain_engine::ChainTx::insert_checkpoint_if_absent(&mut ttx, &v1)
+    });
+    assert!(is_not_served(&r), "{r:?}");
+    let r = log.with_connection(|c| super::log::insert_checkpoint_if_absent(c, &v2));
+    assert!(is_not_served(&r), "{r:?}");
+
+    // Put there behind the store's back, each is reported.
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 1, '{}', '{}', '{}', '{}')",
+            v1.head_hash, v1.at, v1.kid, v1.signature
+        ),
+    )
+    .unwrap();
+    // A row of `tenant_checkpoints` is read as a checkpoint of its tenant, so the version 1
+    // signature does not verify for it.
+    let report = log.chain_verify_signed(&a, &keys).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.bad_checkpoints.len(), 1, "{report:?}");
+    assert_eq!(report.last_signed_seq, None, "{report:?}");
+    exec(
+        &log,
+        &format!(
+            "INSERT INTO checkpoints VALUES (1, '{}', '{}', '{}', '{}')",
+            v2.head_hash, v2.at, v2.kid, v2.signature
+        ),
+    )
+    .unwrap();
+    let report = log.verify_chain_signed(&keys).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.bad_checkpoints.len(), 1, "{report:?}");
+}
+
+/// Test 5 of the plan: a checkpoint of A put in B's chain at the same seq does not verify
+/// there, even when the head hashes were the same (the tenant is in what was signed).
+#[test]
+fn a_checkpoint_of_one_chain_does_not_verify_for_another() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1000);
+    let keys = checkpoint_keys(&[&issuer]);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&b, record(0), PLAIN).unwrap();
+    let cp = log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(cp.tenant.as_deref(), Some("chain-a"));
+    // The guard refuses it in B's chain: B's row 1 has another hash.
+    let copy = "INSERT INTO tenant_checkpoints SELECT 'chain-b', seq, head_hash, at, kid, \
+                signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 1";
+    refused(&log, copy, "another hash");
+    exec(&log, "DROP TRIGGER tenant_checkpoints_insert").unwrap();
+    exec(&log, copy).unwrap();
+    let report = log.chain_verify_signed(&b, &keys).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.bad_checkpoints.len(), 1, "{report:?}");
+    assert!(log.chain_verify_signed(&a, &keys).unwrap().ok);
+}
+
+/// Every guard of migration 14, each refusing what it is there for.
+#[test]
+fn the_guards_refuse_each_change_they_are_for() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let a = t("chain-a");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    let a1 = log.chain_range(&a, 1, 1).unwrap().remove(0).entry_hash;
+    let a2 = log.chain_head(&a).unwrap().unwrap().entry_hash;
+
+    // chain_meta: no second version, no change, no delete; a name that is no tenant's.
+    refused(
+        &log,
+        "UPDATE chain_meta SET genesis_hash = genesis_hash",
+        "never changed",
+    );
+    refused(&log, "DELETE FROM chain_meta", "never deleted");
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO chain_meta VALUES ('default', 2, 1, '{}')",
+            "0".repeat(64)
+        ),
+        "CHECK",
+    );
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO chain_meta VALUES ('chain-x', 1, 1, '{}')",
+            "0".repeat(64)
+        ),
+        "CHECK",
+    );
+    // tenant_audit: a chain with no chain_meta row, a seq that is not next, a row past the
+    // head that links to the head (seq 4), no update, no delete.
+    refused(
+        &log,
+        &copy_row("chain-a", 1, "chain-z", 1, "prev_hash"),
+        "needs its chain_meta row",
+    );
+    refused(
+        &log,
+        &copy_row("chain-a", 2, "chain-a", 4, &format!("'{a2}'")),
+        "not the next seq",
+    );
+    refused(
+        &log,
+        &copy_row("chain-a", 2, "chain-a", 3, &format!("'{a1}'")),
+        "does not link",
+    );
+    refused(
+        &log,
+        "UPDATE tenant_audit SET tool = 'x' WHERE tenant = 'chain-a'",
+        "append-only",
+    );
+    refused(&log, "DELETE FROM tenant_audit", "not pruned");
+    // A record that is not JSON, or names no tenant.
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO tenant_audit SELECT tenant, 3, '{a2}', '{}', at, decision, reason, \
+             originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+             arguments_digest, session_id, policy_ids, '{{\"id\":1}}', kind, chain_id \
+             FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 2",
+            "1".repeat(64)
+        ),
+        "names another tenant",
+    );
+    // tenant_checkpoints: a hash not the row's, a seq past the head, no update, no delete.
+    refused(
+        &log,
+        &format!("INSERT INTO tenant_checkpoints VALUES ('chain-a', 2, '{a1}', 'at', 'k', 's')"),
+        "another hash",
+    );
+    refused(
+        &log,
+        &format!("INSERT INTO tenant_checkpoints VALUES ('chain-a', 3, '{a2}', 'at', 'k', 's')"),
+        "another hash",
+    );
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 0, '{}', 'at', 'k', 's')",
+            genesis_v2("chain-a")
+        ),
+        "another hash",
+    );
+    exec(
+        &log,
+        &format!("INSERT INTO tenant_checkpoints VALUES ('chain-a', 2, '{a2}', 'at', 'k', 's')"),
+    )
+    .unwrap();
+    refused(
+        &log,
+        "UPDATE tenant_checkpoints SET kid = 'x'",
+        "append-only",
+    );
+    refused(&log, "DELETE FROM tenant_checkpoints", "not pruned");
+    // tenant_audit_anchors: nothing written, changed or removed.
+    refused(
+        &log,
+        &format!(
+            "INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, '{a1}', 2, '{a2}', NULL, \
+             NULL, 'at', 'k', 's', 'done', NULL)"
+        ),
+        "no anchor is written",
+    );
+}
+
+/// The genesis checkpoint of a chain never written: the guard takes it at seq 0, at the
+/// chain's genesis only.
+#[test]
+fn a_chain_never_written_is_checkpointed_at_its_genesis() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1000);
+    let a = t("chain-a");
+    let cp = log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!((cp.seq, cp.head_hash.clone()), (0, genesis_v2("chain-a")));
+    assert_eq!(log.chain_checkpoints_between(&a, 0, 0).unwrap(), vec![cp]);
+    let report = log
+        .chain_verify_signed(&a, &checkpoint_keys(&[&issuer]))
+        .unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
+/// What part 5a refuses on a tenant's chain: the wait at the bound (no signer of its own
+/// yet), until a checkpoint of its head is asked for; an anchor (none is written) found by
+/// verify.
+#[test]
+fn a_tenant_chain_is_refused_at_its_bound_until_its_head_is_checkpointed() {
+    let issuer = issuer();
+    let every = 4;
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), every);
+    let a = t("chain-a");
+    // The most entries past the newest checkpoint an ordinary append leaves.
+    let limit = ordinary_tail_limit(every) - 1;
+    for i in 0..limit {
+        log.chain_append(&a, record(i64::try_from(i).unwrap()), PLAIN)
+            .unwrap();
+    }
+    let r = log.chain_append(&a, record(99), PLAIN);
+    assert!(is_not_served(&r), "{r:?}");
+    assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, limit);
+    // The default chain is not held back by it.
+    log.append(record(100)).unwrap();
+    let cp = log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(cp.seq, limit);
+    assert_eq!(
+        log.chain_append(&a, record(99), PLAIN).unwrap().seq,
+        limit + 1
+    );
+
+    // An anchor row, which the guard keeps out, put there behind the store's back.
+    exec(
+        &log,
+        &format!(
+            "DROP TRIGGER tenant_audit_anchors_no_insert; \
+             INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, '{}', 2, 'h', NULL, NULL, \
+             'at', 'k', 's', 'done', NULL)",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let r = log.chain_verify(&a);
+    assert!(matches!(r, Err(AuditError::Corrupt { .. })), "{r:?}");
+}
+
+/// The single-writer latch (ADR-0038) watches the default chain's head only: a store that
+/// keeps it refuses a tenant's append rather than write past it (part 5b).
+#[test]
+fn a_store_with_the_single_writer_latch_refuses_a_tenant_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    log.append(record(0)).unwrap();
+    let r = log.chain_append(&t("chain-a"), record(1), PLAIN);
+    assert!(is_not_served(&r), "{r:?}");
+    assert_eq!(log.chain_head(&t("chain-a")).unwrap(), None);
+}
+
+/// Each method refuses the default tenant: its chain is the log itself.
+#[test]
+fn the_default_tenant_has_no_tenant_chain() {
+    let log = SqliteAudit::open_in_memory().unwrap();
+    let d = TenantId::default_tenant();
+    assert!(is_not_served(&log.chain_append(&d, record(0), PLAIN)));
+    assert!(is_not_served(&log.chain_head(&d)));
+    assert!(is_not_served(&log.chain_verify(&d)));
+    assert_eq!(log.head().unwrap(), None);
+    assert_eq!(
+        one(&log, "SELECT CAST(count(*) AS TEXT) FROM chain_meta"),
+        "0"
+    );
+}

@@ -172,11 +172,18 @@ pub(super) fn checkpoint_from_row(row: &Row<'_>) -> rusqlite::Result<Checkpoint>
     })
 }
 
-/// Insert `cp` unless a checkpoint at its seq is stored already: whether this inserted it.
+/// Insert `cp` unless a checkpoint at its seq is stored already: whether this inserted it. A
+/// version 2 checkpoint (of a tenant's chain) is refused before anything is written.
 pub(super) fn insert_checkpoint_if_absent(
     conn: &Connection,
     cp: &Checkpoint,
 ) -> Result<bool, AuditError> {
+    if let Some(problem) = crate::checkpoint::version_problem(
+        &crate::chain::ChainRef::default_chain(),
+        cp.tenant.as_deref(),
+    ) {
+        return Err(AuditError::ChainNotServed(problem));
+    }
     let n = conn
         .prepare_cached(
             "INSERT OR IGNORE INTO checkpoints (seq, head_hash, at, kid, signature) \
@@ -1149,7 +1156,7 @@ impl Inner {
     /// the drop is told to do nothing and the `COMMIT` is sent as a statement.
     ///
     /// Tests can make it fail ([`SqliteAudit::fail_next_commit`]).
-    fn send_commit(&self, mut tx: Transaction<'_>) -> Result<(), (AuditError, bool)> {
+    pub(super) fn send_commit(&self, mut tx: Transaction<'_>) -> Result<(), (AuditError, bool)> {
         tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
         #[cfg(any(test, feature = "testing"))]
         let result = match self.take_commit_fault() {
@@ -1214,7 +1221,7 @@ impl Inner {
     /// with `SQLITE_BUSY` leaves it open), and fail when it is still open afterwards: nothing
     /// may run inside it, a lookup would read its uncommitted rows and a new batch would
     /// commit them. Nothing to do on a connection in autocommit mode.
-    fn end_open_transaction(&self, conn: &Connection) -> Result<(), AuditError> {
+    pub(super) fn end_open_transaction(&self, conn: &Connection) -> Result<(), AuditError> {
         if conn.is_autocommit() {
             return Ok(());
         }

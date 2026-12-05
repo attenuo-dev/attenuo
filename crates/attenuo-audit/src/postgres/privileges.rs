@@ -360,8 +360,8 @@ pub fn check_login(config: &PostgresConfig, login: Login) -> Result<PrivilegeRep
         };
         // An older schema is refused at open, with the step to take; its tables have no
         // row-level security to judge yet.
-        if super::migrations::current(&mut tx)?.is_some_and(|(v, _)| v >= 13) {
-            facts.row_security = super::migrations::row_security_problems(&mut tx)?;
+        if let Some((v, _)) = super::migrations::current(&mut tx)?.filter(|(v, _)| *v >= 13) {
+            facts.row_security = super::migrations::row_security_problems(&mut tx, v)?;
         }
     }
     let warnings = judge(login, schema, &facts)?;
@@ -473,7 +473,16 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
         );
         add(
             &["SELECT", "INSERT", "UPDATE"],
-            &["audit_meta", "audit_export_cursors"],
+            &["audit_meta", "audit_export_cursors", "tenant_audit_heads"],
+        );
+        add(
+            &["SELECT", "INSERT"],
+            &[
+                "chain_meta",
+                "tenant_audit",
+                "tenant_checkpoints",
+                "tenant_audit_anchors",
+            ],
         );
     }
     if prune {

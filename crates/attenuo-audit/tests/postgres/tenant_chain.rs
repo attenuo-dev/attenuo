@@ -1,0 +1,526 @@
+//! One audit chain per tenant on Postgres (ADR-0039 section 6; plan PR 5, part 5a): the
+//! triggers of schema 14, each refusing what it is there for, as the runtime role with its
+//! tenant set (so row-level security holds too) and as the superuser; verify finding a copied
+//! entry and a relabelled chain at their first seq; the version of a checkpoint held to its
+//! chain; and row-level security on the new tables.
+
+use attenuo_audit::{
+    genesis_v2, AuditChainsIn, AuditError, AuditLog, AuditSink, ChainOptions, ChainRef, Checkpoint,
+};
+use attenuo_core::TenantId;
+
+use crate::audit::{issuer, keys, log, now, refused_with, roles_ready, signed, sql};
+use crate::common::record;
+use crate::{base, sqlstate, Schema};
+
+const PLAIN: ChainOptions = ChainOptions {
+    slack: false,
+    synced: false,
+};
+
+fn t(name: &str) -> TenantId {
+    TenantId::parse(name).unwrap()
+}
+
+/// A fresh schema whose runtime role has its grants, or `None` after saying why `test` is
+/// skipped.
+fn ready(test: &str) -> Option<Schema> {
+    let config = base(test)?;
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!(
+            "{test}: skipped, it runs as the roles of roles.sql; set \
+             ATTENUO_TEST_POSTGRES_THROWAWAY=1 on a cluster made for the tests"
+        );
+        return None;
+    }
+    roles_ready(test, &config).then(|| Schema::new(config))
+}
+
+/// Run `stmts` as the runtime role with the tenant `tenant` set, in one transaction.
+fn as_tenant(schema: &Schema, tenant: &str, stmts: &str) -> Result<(), AuditError> {
+    sql(
+        schema,
+        &format!("SET LOCAL ROLE attenuo_runtime; SET LOCAL attenuo.tenant = '{tenant}'; {stmts}"),
+    )
+}
+
+/// The leader epoch now.
+const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
+
+/// A row of `to` at `seq` made from the row of `from` at `from_seq`: linked to `prev` (an SQL
+/// expression), hashed as `hash` says (`rehash`: as `audit_entry_hash` makes it; else as
+/// stored), holding the record of the row it copies, at the leader epoch.
+fn copy_row(from: &str, from_seq: u64, to: &str, seq: u64, prev: &str, rehash: bool) -> String {
+    let hash = if rehash {
+        format!("audit_entry_hash({seq}, {prev}, a.record_json)")
+    } else {
+        "a.entry_hash".to_string()
+    };
+    format!(
+        "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+         SELECT '{to}', {seq}, {prev}, {hash}, a.record_id, a.at, a.decision, a.reason, \
+         a.originating_subject, a.agents, a.chain_depth, a.chain_digest, a.leases, a.server, \
+         a.tool, a.arguments_digest, a.session_id, a.policy_ids, a.record_json, a.kind, \
+         a.chain_id, {EPOCH} FROM tenant_audit a WHERE a.tenant = '{from}' AND a.seq = {from_seq}"
+    )
+}
+
+/// The hash of the row of `tenant` at `seq`, as an SQL expression.
+fn hash_of(tenant: &str, seq: u64) -> String {
+    format!("(SELECT entry_hash FROM tenant_audit WHERE tenant = '{tenant}' AND seq = {seq})")
+}
+
+/// The head of `tenant` moved over its newest row.
+fn head_to_top(tenant: &str) -> String {
+    format!(
+        "UPDATE tenant_audit_heads SET seq = a.seq, entry_hash = a.entry_hash, epoch = a.epoch \
+         FROM (SELECT seq, entry_hash, epoch FROM tenant_audit WHERE tenant = '{tenant}' \
+         ORDER BY seq DESC LIMIT 1) a WHERE tenant = '{tenant}'"
+    )
+}
+
+/// Test 2 of the plan on Postgres: an entry of A copied into B is refused by the triggers,
+/// whether it keeps its link, takes B's link, or is hashed again for it; with the triggers
+/// off (the superuser's `session_replication_role = replica`), verify finds it at its seq.
+#[test]
+fn an_entry_copied_to_another_chain_is_refused_and_verify_finds_it() {
+    let Some(schema) = ready("an_entry_copied_to_another_chain_is_refused_and_verify_finds_it")
+    else {
+        return;
+    };
+    let log = log(&schema);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    log.chain_append(&b, record(2), PLAIN).unwrap();
+    let b1 = hash_of("chain-b", 1);
+    let rehashed = format!(
+        "{}; {}",
+        copy_row("chain-a", 2, "chain-b", 2, &b1, true),
+        head_to_top("chain-b")
+    );
+    // The runtime role of B does not even see A's rows (row-level security): it copies
+    // nothing.
+    as_tenant(&schema, "chain-b", &rehashed).unwrap();
+    assert_eq!(log.chain_head(&b).unwrap().unwrap().seq, 1);
+    // The superuser sees them; the triggers hold it. As stored: A's link, A's hash.
+    refused_with(
+        sql(
+            &schema,
+            &format!(
+                "{}; {}",
+                copy_row("chain-a", 2, "chain-b", 2, "a.prev_hash", false),
+                head_to_top("chain-b")
+            ),
+        ),
+        "P0001",
+        "does not link",
+    );
+    // B's link, A's hash.
+    refused_with(
+        sql(&schema, &copy_row("chain-a", 2, "chain-b", 2, &b1, false)),
+        "P0001",
+        "does not hash",
+    );
+    // B's link, hashed again: still A's record.
+    refused_with(
+        sql(&schema, &rehashed),
+        "P0001",
+        "names another tenant in its record",
+    );
+    assert_eq!(log.chain_head(&b).unwrap().unwrap().seq, 1);
+
+    sql(
+        &schema,
+        &format!("SET LOCAL session_replication_role = replica; {rehashed}"),
+    )
+    .unwrap();
+    let report = log.chain_verify(&b).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(2));
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
+/// Test 3 of the plan on Postgres: A's chain relabelled as B's (every row, its head and its
+/// `chain_meta` row, with the triggers off) fails verify at seq 1.
+#[test]
+fn a_chain_relabelled_to_another_tenant_fails_at_seq_1() {
+    let Some(schema) = ready("a_chain_relabelled_to_another_tenant_fails_at_seq_1") else {
+        return;
+    };
+    let log = log(&schema);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    for i in 0..3 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    refused_with(
+        sql(
+            &schema,
+            "UPDATE tenant_audit SET tenant = 'chain-b' WHERE tenant = 'chain-a'",
+        ),
+        "P0001",
+        "append-only",
+    );
+    sql(
+        &schema,
+        "SET LOCAL session_replication_role = replica; \
+         INSERT INTO chain_meta VALUES ('chain-b', 2, 1); \
+         UPDATE tenant_audit_heads SET tenant = 'chain-b' WHERE tenant = 'chain-a'; \
+         UPDATE tenant_audit SET tenant = 'chain-b' WHERE tenant = 'chain-a';",
+    )
+    .unwrap();
+    let report = log.chain_verify(&b).unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.first_bad_seq, Some(1));
+}
+
+/// The head triggers: a head starts at seq 0 at its own tenant's genesis (not the default
+/// chain's), with its `chain_meta` row, at the leader epoch; a head names its tenant's newest
+/// row at commit, so a row of B with A's head moved over it (the wrong head) is refused, and
+/// so is a head that names a row of another tenant; a head never goes back or changes tenant.
+#[test]
+fn the_head_triggers_keep_each_tenants_head_on_its_own_rows() {
+    let Some(schema) = ready("the_head_triggers_keep_each_tenants_head_on_its_own_rows") else {
+        return;
+    };
+    let log = log(&schema);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&b, record(1), PLAIN).unwrap();
+    let zeros = "0".repeat(64);
+    let meta = "INSERT INTO chain_meta VALUES ('chain-c', 2, 1)";
+    // The default chain's genesis, or seq 1, for a new head.
+    refused_with(
+        as_tenant(
+            &schema,
+            "chain-c",
+            &format!(
+                "{meta}; INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+                 VALUES ('chain-c', 0, '{zeros}', {EPOCH})"
+            ),
+        ),
+        "P0001",
+        "starts at seq 0, at its genesis",
+    );
+    refused_with(
+        as_tenant(
+            &schema,
+            "chain-c",
+            &format!(
+                "{meta}; INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+                 VALUES ('chain-c', 1, tenant_genesis('chain-c'), {EPOCH})"
+            ),
+        ),
+        "P0001",
+        "starts at seq 0, at its genesis",
+    );
+    // No chain_meta row; another epoch.
+    refused_with(
+        as_tenant(
+            &schema,
+            "chain-c",
+            &format!(
+                "INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+                 VALUES ('chain-c', 0, tenant_genesis('chain-c'), {EPOCH})"
+            ),
+        ),
+        "P0001",
+        "needs its chain_meta row",
+    );
+    refused_with(
+        as_tenant(
+            &schema,
+            "chain-c",
+            &format!(
+                "{meta}; INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+                 VALUES ('chain-c', 0, tenant_genesis('chain-c'), {EPOCH} + 1)"
+            ),
+        ),
+        "P0001",
+        "starts at the leader epoch",
+    );
+    // The genesis is the one the store computes.
+    assert_eq!(
+        schema
+            .admin
+            .with_raw_tx(|tx| tx.value_text("SELECT tenant_genesis('chain-c')"))
+            .unwrap(),
+        genesis_v2("chain-c")
+    );
+    // A good row of B (B's record, B's link, hashed for it) with A's head moved instead of
+    // B's: refused at commit, as the superuser too.
+    let wrong_head = format!(
+        "{}; UPDATE tenant_audit_heads SET seq = 2, entry_hash = {} WHERE tenant = 'chain-a'",
+        copy_row("chain-b", 1, "chain-b", 2, &hash_of("chain-b", 1), true),
+        hash_of("chain-b", 2),
+    );
+    let err = sql(&schema, &wrong_head).expect_err("the wrong head");
+    assert_eq!(sqlstate(&err).as_deref(), Some("P0001"), "{err}");
+    assert!(err.to_string().contains("audit head of tenant"), "{err}");
+    // B's row with B's head: it commits.
+    sql(
+        &schema,
+        &format!(
+            "{}; {}",
+            copy_row("chain-b", 1, "chain-b", 2, &hash_of("chain-b", 1), true),
+            head_to_top("chain-b")
+        ),
+    )
+    .unwrap();
+    assert!(log.chain_verify(&b).unwrap().ok);
+    // A head that goes back, or moves to another tenant.
+    refused_with(
+        sql(
+            &schema,
+            "UPDATE tenant_audit_heads SET seq = 1 WHERE tenant = 'chain-b'",
+        ),
+        "P0001",
+        "only moves forward",
+    );
+    refused_with(
+        sql(
+            &schema,
+            "UPDATE tenant_audit_heads SET tenant = 'chain-b' WHERE tenant = 'chain-a'",
+        ),
+        "P0001",
+        "only moves forward",
+    );
+    // A row of the default tenant's name is no tenant chain's.
+    refused_with(
+        sql(&schema, "INSERT INTO chain_meta VALUES ('default', 2, 1)"),
+        "23514",
+        "chain_meta",
+    );
+    refused_with(
+        sql(&schema, "INSERT INTO chain_meta VALUES ('chain-d', 1, 1)"),
+        "23514",
+        "chain_meta",
+    );
+}
+
+/// The append-only rules of the tenant tables, for the superuser too: no update, no delete,
+/// no truncate, no anchor; a checkpoint names a row of its tenant that is there.
+#[test]
+fn the_tenant_tables_are_append_only() {
+    let Some(schema) = ready("the_tenant_tables_are_append_only") else {
+        return;
+    };
+    let log = log(&schema);
+    let a = t("chain-a");
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&a, record(1), PLAIN).unwrap();
+    for (stmt, text) in [
+        ("UPDATE chain_meta SET v2_from_seq = 1", "append-only"),
+        ("DELETE FROM chain_meta", "append-only"),
+        ("TRUNCATE chain_meta CASCADE", "append-only"),
+        ("UPDATE tenant_audit SET tool = 'x'", "append-only"),
+        ("DELETE FROM tenant_audit", "not pruned"),
+        ("TRUNCATE tenant_audit", "append-only"),
+        ("DELETE FROM tenant_audit_heads", "append-only"),
+        ("TRUNCATE tenant_audit_heads CASCADE", "append-only"),
+        ("TRUNCATE tenant_checkpoints", "append-only"),
+        ("TRUNCATE tenant_audit_anchors", "append-only"),
+        (
+            "INSERT INTO tenant_audit_anchors VALUES ('chain-a', 1, repeat('a', 64), 2, \
+             repeat('b', 64), NULL, NULL, 'at', 'k', 's', 'done', NULL)",
+            "not pruned",
+        ),
+        (
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 2, \
+             (SELECT entry_hash FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 1), \
+             'at', 'k', 's')",
+            "another hash",
+        ),
+        (
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 3, \
+             (SELECT entry_hash FROM tenant_audit WHERE tenant = 'chain-a' AND seq = 2), \
+             'at', 'k', 's')",
+            "past the head",
+        ),
+        (
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 0, tenant_genesis('chain-a'), \
+             'at', 'k', 's')",
+            "another hash",
+        ),
+    ] {
+        refused_with(sql(&schema, stmt), "P0001", text);
+    }
+    // A record whose tenant is missing, a row past a gap, one of another record id or epoch.
+    refused_with(
+        sql(
+            &schema,
+            &copy_row("chain-a", 2, "chain-a", 4, &hash_of("chain-a", 2), true),
+        ),
+        "P0001",
+        "does not link",
+    );
+    refused_with(
+        sql(
+            &schema,
+            &copy_row("chain-a", 2, "chain-a", 3, &hash_of("chain-a", 2), true)
+                .replace(&format!(", {EPOCH} FROM"), &format!(", {EPOCH} + 1 FROM")),
+        ),
+        "P0001",
+        "leader epoch",
+    );
+    refused_with(
+        sql(
+            &schema,
+            &copy_row("chain-a", 2, "chain-a", 3, &hash_of("chain-a", 2), true)
+                .replace("a.record_id,", "'other',"),
+        ),
+        "P0001",
+        "another record id",
+    );
+}
+
+/// Test 4 of the plan on Postgres: a version 1 checkpoint is none of a tenant's chain, and a
+/// version 2 one is none of the default chain. The store refuses to sign or keep either for
+/// the wrong chain, and a row put there by someone with the insert grant does not count: not
+/// in the reads, not as the head's checkpoint, and a signed verify reports it.
+#[test]
+fn a_checkpoint_of_the_wrong_version_counts_for_nothing() {
+    let Some(schema) = ready("a_checkpoint_of_the_wrong_version_counts_for_nothing") else {
+        return;
+    };
+    let issuer = issuer();
+    let log = signed(&schema, &issuer, 1000);
+    let keys = keys(&issuer);
+    let a = t("chain-a");
+    let e = log.chain_append(&a, record(0), PLAIN).unwrap();
+    let d = log.append(record(1)).unwrap();
+    let signer = issuer.detached_signer();
+    let v1 = Checkpoint::sign(&signer, 1, &e.entry_hash, now()).unwrap();
+    let v2 = Checkpoint::sign_in(&signer, &ChainRef::of(&a), 1, &d.entry_hash, now()).unwrap();
+    // A's head with a version 1 checkpoint, the default head with a version 2 one, by the
+    // runtime role as the triggers let it.
+    as_tenant(
+        &schema,
+        "chain-a",
+        &format!(
+            "INSERT INTO tenant_checkpoints VALUES ('chain-a', 1, '{}', '{}', '{}', '{}')",
+            v1.head_hash, v1.at, v1.kid, v1.signature
+        ),
+    )
+    .unwrap();
+    sql(
+        &schema,
+        &format!(
+            "SET LOCAL ROLE attenuo_runtime; INSERT INTO checkpoints VALUES (1, '{}', '{}', \
+             '{}', '{}')",
+            v2.head_hash, v2.at, v2.kid, v2.signature
+        ),
+    )
+    .unwrap();
+    assert!(log.chain_checkpoints_between(&a, 0, 9).unwrap().is_empty());
+    assert!(log.checkpoints_between(0, 9).unwrap().is_empty());
+    let report = log.chain_verify_signed(&a, &keys).unwrap();
+    assert!(
+        !report.ok && report.bad_checkpoints.len() == 1,
+        "{report:?}"
+    );
+    let report = log.verify_chain_signed(&keys).unwrap();
+    assert!(
+        !report.ok && report.bad_checkpoints.len() == 1,
+        "{report:?}"
+    );
+    // The head's checkpoint is asked for: the row there does not verify, so it is refused,
+    // not taken.
+    let r = log.chain_checkpoint_signed(&a, now());
+    assert!(matches!(r, Err(AuditError::Corrupt { .. })), "{r:?}");
+}
+
+/// Test 5 of the plan on Postgres: A's checkpoint copied into B's chain at a seq whose head
+/// hash it names (the triggers then let it in) does not verify for B and counts for nothing.
+#[test]
+fn a_checkpoint_of_one_chain_does_not_count_for_another() {
+    let Some(schema) = ready("a_checkpoint_of_one_chain_does_not_count_for_another") else {
+        return;
+    };
+    let issuer = issuer();
+    let log = signed(&schema, &issuer, 1000);
+    let keys = keys(&issuer);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_append(&b, record(1), PLAIN).unwrap();
+    let cp = log.chain_checkpoint_signed(&a, now()).unwrap();
+    let copy = "INSERT INTO tenant_checkpoints SELECT 'chain-b', seq, head_hash, at, kid, \
+                signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 1";
+    refused_with(sql(&schema, copy), "P0001", "another hash");
+    sql(
+        &schema,
+        &format!("SET LOCAL session_replication_role = replica; {copy}"),
+    )
+    .unwrap();
+    assert!(log.chain_checkpoints_between(&b, 0, 9).unwrap().is_empty());
+    let report = log.chain_verify_signed(&b, &keys).unwrap();
+    assert!(
+        !report.ok && report.bad_checkpoints.len() == 1,
+        "{report:?}"
+    );
+    assert_eq!(log.chain_checkpoints_between(&a, 0, 9).unwrap(), vec![cp]);
+}
+
+/// Row-level security on the tables of schema 14, as the runtime role: a transaction of A
+/// reads only A's rows of each, a filter on B reads nothing, and it can make no row for B;
+/// with no tenant set it reads nothing; in platform scope it reads every row and writes none.
+#[test]
+fn the_chain_tables_keep_to_their_tenant() {
+    let Some(schema) = ready("the_chain_tables_keep_to_their_tenant") else {
+        return;
+    };
+    let issuer = issuer();
+    let log = signed(&schema, &issuer, 1000);
+    for (tenant, n) in [("chain-a", 2), ("chain-b", 3)] {
+        for i in 0..n {
+            log.chain_append(&t(tenant), record(i), PLAIN).unwrap();
+        }
+        log.chain_checkpoint_signed(&t(tenant), now()).unwrap();
+    }
+    let count = |setup: &str, table: &str, filter: &str| -> i64 {
+        schema
+            .admin
+            .with_raw_tx(|tx| {
+                tx.batch(&format!("SET LOCAL ROLE attenuo_runtime; {setup}"))?;
+                tx.value_i64(&format!("SELECT count(*) FROM {table} WHERE {filter}"))
+            })
+            .unwrap()
+    };
+    let a = "SET LOCAL attenuo.tenant = 'chain-a';";
+    let platform = "SET LOCAL attenuo.scope = 'platform';";
+    for (table, of_a, all) in [
+        ("chain_meta", 1, 2),
+        ("tenant_audit_heads", 1, 2),
+        ("tenant_audit", 2, 5),
+        ("tenant_checkpoints", 1, 2),
+    ] {
+        assert_eq!(count(a, table, "true"), of_a, "{table}");
+        assert_eq!(count(a, table, "tenant = 'chain-b'"), 0, "{table}");
+        assert_eq!(count("", table, "true"), 0, "{table}");
+        assert_eq!(count(platform, table, "true"), all, "{table}");
+    }
+    // A transaction of A makes no row of B, and moves no head of B.
+    let err = as_tenant(
+        &schema,
+        "chain-a",
+        "INSERT INTO chain_meta VALUES ('chain-c', 2, 1)",
+    )
+    .expect_err("a row of another tenant");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    as_tenant(
+        &schema,
+        "chain-a",
+        "DO $m$ BEGIN UPDATE tenant_audit_heads SET seq = seq WHERE tenant = 'chain-b'; \
+         IF FOUND THEN RAISE EXCEPTION 'moved'; END IF; END $m$",
+    )
+    .unwrap();
+    // Platform scope writes nothing.
+    let err = sql(
+        &schema,
+        &format!("SET LOCAL ROLE attenuo_runtime; {platform} INSERT INTO chain_meta VALUES ('chain-c', 2, 1)"),
+    )
+    .expect_err("platform scope writes nothing");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+}

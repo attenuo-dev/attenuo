@@ -6,7 +6,8 @@
 //! the gap a prune left once it is put back; the blind key is made once per sink.
 
 use attenuo_audit::{
-    AuditError, AuditStore, ExportProgress, ExportSinkSpec, ExportStart, PlanBound, PruneGuard,
+    AuditError, ExportProgress, ExportSinkSpec, ExportStart, PlanBound, PruneGuard,
+    TenantAuditStore,
 };
 
 use crate::cases::signed_log::{
@@ -22,12 +23,12 @@ fn spec(name: &str, lag: Option<u64>, start: ExportStart) -> ExportSinkSpec {
     }
 }
 
-fn hash_at(log: &dyn AuditStore, seq: u64) -> String {
+fn hash_at(log: &dyn TenantAuditStore, seq: u64) -> String {
     log.entry_at(seq).unwrap().unwrap().entry_hash
 }
 
 /// Commit the batch `after+1..=through` of sink `name`, every record of it sent.
-fn commit(log: &dyn AuditStore, name: &str, after: u64, through: u64) {
+fn commit(log: &dyn TenantAuditStore, name: &str, after: u64, through: u64) {
     let p = ExportProgress {
         after,
         through,
@@ -37,7 +38,7 @@ fn commit(log: &dyn AuditStore, name: &str, after: u64, through: u64) {
     log.export_commit(name, &p, now()).unwrap();
 }
 
-fn delivered(log: &dyn AuditStore, name: &str) -> u64 {
+fn delivered(log: &dyn TenantAuditStore, name: &str) -> u64 {
     log.export_cursor(name).unwrap().unwrap().delivered_seq
 }
 

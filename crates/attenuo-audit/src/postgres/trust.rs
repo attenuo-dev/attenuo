@@ -4,7 +4,9 @@
 //! check where such a row points but not its signature, so the store checks it before it
 //! relies on one.
 //!
-//! **This module is the only reader of the `checkpoints` and `audit_anchors` tables.** The
+//! **This module is the only reader of the `checkpoints` and `audit_anchors` tables**, and of
+//! their twins for the tenants' chains, `tenant_checkpoints` and `tenant_audit_anchors`
+//! (schema 14, ADR-0039 section 6). The
 //! row decoders are private to it, and what it hands out is a checkpoint or an anchor it
 //! verified, or an error (fail closed). The one exception is [`rows_for_verify`], whose rows
 //! come wrapped in [`Unverified`]: the signed verify checks each signature itself, against the
@@ -38,6 +40,7 @@ use tokio_postgres::Row;
 
 use super::log::{bound, seq_of};
 use super::{big, get, Tx};
+use crate::chain::ChainRef;
 use crate::checkpoint::{Anchor, Checkpoint, CheckpointTrust, ANCHOR_CONTEXT, CHECKPOINT_CONTEXT};
 use crate::error::AuditError;
 use crate::prune::{AnchorState, StoredAnchor};
@@ -211,6 +214,23 @@ impl Trust {
                 &cp.signing_payload(),
                 &cp.signature,
             )
+    }
+
+    /// Whether `cp` is a checkpoint of the tenant chain `chain` (a version 2 checkpoint naming
+    /// its tenant) with a valid signature by a trusted key that has no ceiling. A key's ceiling
+    /// is a seq of the default chain and says nothing of a tenant's seqs, so a key the keys
+    /// file dropped counts for no tenant checkpoint at all (fail closed until ceilings are kept
+    /// per chain).
+    pub(super) fn tenant_checkpoint(&self, chain: &ChainRef, cp: &Checkpoint) -> bool {
+        chain.tenant().is_some()
+            && crate::checkpoint::version_problem(chain, cp.tenant.as_deref()).is_none()
+            && !self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ceilings
+                .contains_key(&cp.kid)
+            && self.verifies(&cp.kid, cp.context(), &cp.signing_payload(), &cp.signature)
     }
 
     /// Whether `a` carries a valid signature by a trusted key, its prune record at or below
@@ -890,6 +910,177 @@ pub(super) fn rows_for_verify(
     Ok((checkpoints, anchors))
 }
 
+/// A checkpoint row of the chain of a tenant (`tenant_checkpoints`): a version 2 checkpoint of
+/// that tenant, as the row's `tenant` column says.
+fn tenant_checkpoint_of(chain: &ChainRef, row: &Row) -> Result<Checkpoint, AuditError> {
+    Ok(Checkpoint {
+        seq: seq_of(get(row, 0)?)?,
+        head_hash: get(row, 1)?,
+        at: get(row, 2)?,
+        kid: get(row, 3)?,
+        signature: get(row, 4)?,
+        tenant: chain.tenant().map(|t| t.as_str().to_string()),
+    })
+}
+
+/// The tenant of `chain`, which must be a tenant's chain.
+fn tenant_of(chain: &ChainRef) -> Result<&str, AuditError> {
+    chain
+        .tenant()
+        .map(attenuo_core::TenantId::as_str)
+        .ok_or_else(|| AuditError::ChainNotServed("not a tenant's chain".into()))
+}
+
+/// The checkpoint of the tenant chain `chain` at `seq` when its signature verifies
+/// ([`Trust::tenant_checkpoint`]); `None` when there is none or it does not verify.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_checkpoint_at(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    seq: u64,
+) -> Result<Option<Checkpoint>, AuditError> {
+    let t = tenant_of(chain)?;
+    let Ok(seq) = i64::try_from(seq) else {
+        return Ok(None);
+    };
+    let Some(row) = tx.query_opt(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq = $2"
+        ),
+        &[&t, &seq],
+    )?
+    else {
+        return Ok(None);
+    };
+    let cp = tenant_checkpoint_of(chain, &row)?;
+    Ok(trust.tenant_checkpoint(chain, &cp).then_some(cp))
+}
+
+/// The seq of the newest checkpoint of the tenant chain `chain` at or below `head` that
+/// verifies, among the newest [`SCAN_MAX`] rows, or 0: as [`newest_signed_seq`] for the
+/// default chain, a row nobody signed does not shorten the unsigned tail.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_newest_signed_seq(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    head: u64,
+) -> Result<u64, AuditError> {
+    let t = tenant_of(chain)?;
+    let head = big(head, "seq")?;
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq <= $2 ORDER BY seq DESC LIMIT $3"
+        ),
+        &[&t, &head, &SCAN_MAX],
+    )?;
+    for row in &rows {
+        let cp = tenant_checkpoint_of(chain, row)?;
+        if trust.tenant_checkpoint(chain, &cp) {
+            return Ok(cp.seq);
+        }
+    }
+    Ok(0)
+}
+
+/// The checkpoints of the tenant chain `chain` with `lo <= seq <= hi` that verify, in order.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_between(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+    lo: i64,
+    hi: i64,
+) -> Result<Vec<Checkpoint>, AuditError> {
+    let t = tenant_of(chain)?;
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = $1 AND seq >= $2 AND seq <= $3 ORDER BY seq"
+        ),
+        &[&t, &lo, &hi],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let cp = tenant_checkpoint_of(chain, row)?;
+        if trust.tenant_checkpoint(chain, &cp) {
+            out.push(cp);
+        }
+    }
+    Ok(out)
+}
+
+/// Every checkpoint row of the tenant chain `chain`, unverified, for a signed verify, and the
+/// number of its anchor rows (this version writes none, so any is a fault the caller reports).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_rows_for_verify(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+) -> Result<(Vec<Unverified<Checkpoint>>, i64), AuditError> {
+    let t = tenant_of(chain)?;
+    let checkpoints = tx
+        .query(
+            concat!(
+                "SELECT ",
+                checkpoint_columns!(),
+                " FROM tenant_checkpoints WHERE tenant = $1 ORDER BY seq"
+            ),
+            &[&t],
+        )?
+        .iter()
+        .map(|r| tenant_checkpoint_of(chain, r).map(Unverified))
+        .collect::<Result<Vec<_>, _>>()?;
+    let anchors: i64 = get(
+        &tx.query_one(
+            "SELECT count(*) FROM tenant_audit_anchors WHERE tenant = $1",
+            &[&t],
+        )?,
+        0,
+    )?;
+    Ok((checkpoints, anchors))
+}
+
+/// Store `cp`, a checkpoint of the tenant chain `chain`, unless its seq has one: `true` when
+/// this wrote it. What is stored at a seq that had one is the caller's to read back, through
+/// [`tenant_signed_checkpoint_at`].
+///
+/// # Errors
+///
+/// A store fault; the triggers' refusal of a checkpoint that names another hash than the row
+/// at its seq.
+pub(super) fn tenant_insert_checkpoint(
+    tx: &mut Tx<'_>,
+    chain: &ChainRef,
+    cp: &Checkpoint,
+) -> Result<bool, AuditError> {
+    let t = tenant_of(chain)?;
+    let seq = big(cp.seq, "seq")?;
+    let n = tx.execute(
+        "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant, seq) DO NOTHING",
+        &[&t, &seq, &cp.head_hash, &cp.at, &cp.kid, &cp.signature],
+    )?;
+    Ok(n == 1)
+}
+
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
 /// are for a warning only).
 const OTHER_KIDS_MAX: i64 = 64;
@@ -1075,6 +1266,7 @@ mod tests {
         "postgres/trust.rs",
         "postgres/migrations.rs",
         "postgres/triggers.sql",
+        "postgres/tenant_chains.sql",
         "postgres/roles.sql",
         "sqlite/",
     ];
@@ -1090,6 +1282,16 @@ mod tests {
         ("postgres/privileges.rs", "audit_anchors"),
         ("postgres/privileges.rs", "audit_anchors(state)"),
         ("postgres/privileges.rs", "audit_anchors(shipped_at)"),
+        // The tables of the tenants' chains (schema 14) by name: the start-up privilege check
+        // and the list of tenant tables row-level security covers. They read no row.
+        ("postgres/privileges.rs", "tenant_checkpoints"),
+        ("postgres/privileges.rs", "tenant_audit_anchors"),
+        ("postgres/mod.rs", "tenant_checkpoints"),
+        ("postgres/mod.rs", "tenant_audit_anchors"),
+        // `attenuo store import` refuses a target that holds rows of a tenant's chain: the
+        // names of those tables (`CHAIN_TABLES`), and their emptiness check (`NON_EMPTY`).
+        ("postgres/import.rs", "tenant_checkpoints"),
+        ("postgres/import.rs", "tenant_audit_anchors"),
         // `attenuo store import`: the table names of its specs, the copy's inserts, the check
         // that the target is empty, and the one trigger it turns off and on again (and checks
         // on). It reads the rows back for its verify through `rows_for_verify`.
@@ -1275,7 +1477,14 @@ mod tests {
     /// Whether `text` names either table: any case, quoted or schema-qualified.
     fn names_a_table(text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
-        ["checkpoints", "audit_anchors"].iter().any(|t| {
+        [
+            "checkpoints",
+            "audit_anchors",
+            "tenant_checkpoints",
+            "tenant_audit_anchors",
+        ]
+        .iter()
+        .any(|t| {
             lower.match_indices(t).any(|(i, _)| {
                 let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
                 let before = i.checked_sub(1).map(|k| lower.as_bytes()[k]);

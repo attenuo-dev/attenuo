@@ -30,6 +30,7 @@ pub mod audit_store;
 pub mod budget;
 pub mod chain;
 mod chain_engine;
+pub mod chains;
 pub mod checkpoint;
 pub mod console;
 pub mod error;
@@ -57,9 +58,11 @@ pub use approval::{
 };
 pub use audit_store::{
     AuditExportCursors, AuditLog, AuditRetention, AuditStore, SignerSwap, StorageFlush,
+    TenantAuditStore,
 };
 pub use budget::{ChargeOutcome, CounterSummary, HopLimit};
 pub use chain::{genesis_v2, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2};
+pub use chains::{tenant_chain, AuditChainsIn};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
     BadCheckpoint, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport, Start,

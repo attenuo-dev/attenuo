@@ -79,6 +79,21 @@ macro_rules! tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of every table of the tenants' audit chains (schema
+/// 14, ADR-0039 section 6), so that the one list makes both [`CHAIN_TENANT_TABLES`] and the
+/// row-level security statements of migration 14. Each has a `tenant` column.
+macro_rules! chain_tenant_tables {
+    ($then:ident) => {
+        $then!(
+            "chain_meta",
+            "tenant_audit_heads",
+            "tenant_audit",
+            "tenant_checkpoints",
+            "tenant_audit_anchors",
+        )
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -109,6 +124,7 @@ mod replay;
 mod replication;
 mod retention;
 mod signer;
+mod tenant_chain;
 mod tls;
 mod trust;
 
@@ -700,10 +716,38 @@ impl Manage for Connector {
     }
 }
 
+/// The lease-store tables with a `tenant` column (schema 13).
+pub(crate) const LEASE_TENANT_TABLES: &[&str] = tenant_tables!(table_names);
+
+/// The tables of the tenants' audit chains, each with a `tenant` column (schema 14).
+pub(crate) const CHAIN_TENANT_TABLES: &[&str] = chain_tenant_tables!(table_names);
+
+/// `a` then `b`, as one array of `N` names (`N` the sum of their lengths, checked when it is
+/// built).
+const fn joined<const N: usize>(a: &[&'static str], b: &[&'static str]) -> [&'static str; N] {
+    assert!(a.len() + b.len() == N, "N is the length of both lists");
+    let mut out = [""; N];
+    let mut i = 0;
+    while i < a.len() {
+        out[i] = a[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < b.len() {
+        out[a.len() + j] = b[j];
+        j += 1;
+    }
+    out
+}
+
+const ALL_TENANT_TABLES: [&str; LEASE_TENANT_TABLES.len() + CHAIN_TENANT_TABLES.len()] =
+    joined(LEASE_TENANT_TABLES, CHAIN_TENANT_TABLES);
+
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
-/// the policies of [`ROW_POLICIES`] (schema 13). The start-up check refuses a schema where
-/// one of them differs.
-pub(crate) const TENANT_TABLES: &[&str] = tenant_tables!(table_names);
+/// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
+/// tenants' audit chains from schema 14). The start-up check refuses a schema where one of
+/// them differs.
+pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
 /// The transaction setting that names the tenant whose rows a transaction may reach.
 pub(crate) const TENANT_SETTING: &str = "attenuo.tenant";

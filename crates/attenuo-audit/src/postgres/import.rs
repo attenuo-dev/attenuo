@@ -483,6 +483,17 @@ const POSTGRES_ONLY: &[&str] = &[
     "cluster_in_force",
     "audit_key_ceilings",
     "checkpoint_deliveries",
+    "tenant_audit_heads",
+];
+
+/// The tables of the tenants' audit chains that both stores have (schema 14). The import
+/// copies none of them: a source file that holds a row of one is refused (`tenant_chains`),
+/// and the target must hold none, as every other table.
+pub(crate) const CHAIN_TABLES: &[&str] = &[
+    "chain_meta",
+    "tenant_audit",
+    "tenant_checkpoints",
+    "tenant_audit_anchors",
 ];
 
 /// The tables both stores have that the import leaves empty on purpose, with no row copied:
@@ -861,7 +872,12 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END \
+     CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM chain_meta) THEN 'chain_meta' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_heads) THEN 'tenant_audit_heads' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_checkpoints) THEN 'tenant_checkpoints' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_anchors) THEN 'tenant_audit_anchors' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -1439,7 +1455,7 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
             ))
         }
     }
-    super::migrations::audit_ready(tx)?;
+    super::migrations::audit_ready(tx, super::migrations::POSTGRES_SCHEMA_VERSION)?;
     let meta = super::log::format_meta(tx)?;
     super::log::format_verdict_ignoring_import(&meta)?;
     let owner = tx.query_one(OWNER_CHECK, &[])?;
@@ -1465,6 +1481,7 @@ fn check_target(tx: &mut Tx<'_>) -> Result<(), ImportError> {
         .map(|t| t.name)
         .chain(POSTGRES_ONLY.iter().copied())
         .chain(NOT_COPIED_TABLES.iter().copied())
+        .chain(CHAIN_TABLES.iter().copied())
         .collect();
     let unknown: Vec<&str> = tables
         .iter()
@@ -1757,7 +1774,7 @@ fn copy(
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             &[&marker],
         )?;
-        super::migrations::audit_ready(&mut tx)?;
+        super::migrations::audit_ready(&mut tx, super::migrations::POSTGRES_SCHEMA_VERSION)?;
         // The leases against the clock, before the commit: a failure to read them fails the
         // copy, which commits nothing, and never an import that is done (finding D3).
         let leases = lapse(source, started.elapsed(), options)?;

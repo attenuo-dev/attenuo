@@ -236,6 +236,14 @@ impl PostgresAudit {
         bounded: bool,
         now: OffsetDateTime,
     ) -> Result<Recorded<T>, AuditError> {
+        // A pending record drains into the default chain: refused for another tenant until
+        // the drain moves that tenant's head (plan PR 5, part 5b). Nothing is written.
+        if !tenant.is_default() {
+            return Err(crate::chains::not_served(
+                tenant,
+                "a pending record (it would drain into the default chain)",
+            ));
+        }
         self.ensure_threads();
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();

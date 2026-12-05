@@ -884,7 +884,7 @@ mod tests {
     /// Plan test 4: a version 1 checkpoint for a tenant's chain, and a version 2 one for the
     /// default chain, are refused, however good their signatures are.
     #[test]
-    fn a_checkpoint_of_the_wrong_version_is_refused() {
+    fn a_checkpoint_in_the_wrong_version_is_refused() {
         let i = issuer();
         let keys = keys_of(&i);
         let v1 = Checkpoint::sign(&i.detached_signer(), 7, HASH, now()).unwrap();
@@ -907,7 +907,7 @@ mod tests {
     /// Plan test 5: a checkpoint of tenant A does not verify for tenant B, even at the same
     /// seq and head hash: the tenant is in what is signed.
     #[test]
-    fn a_checkpoint_of_one_tenant_does_not_verify_for_another() {
+    fn one_tenants_checkpoint_does_not_verify_for_another() {
         let i = issuer();
         let keys = keys_of(&i);
         let a =
@@ -972,8 +972,14 @@ mod tests {
         let genesis = acme.genesis_hash();
         let empty = std::iter::empty::<Result<AuditEntry, AuditError>>;
         let v2 = Checkpoint::sign_in(&i.detached_signer(), &acme, 0, &genesis, now()).unwrap();
-        let r = verify_with_checkpoints_in(&acme, empty(), &[v2.clone()], &keys, Start::Genesis)
-            .unwrap();
+        let r = verify_with_checkpoints_in(
+            &acme,
+            empty(),
+            std::slice::from_ref(&v2),
+            &keys,
+            Start::Genesis,
+        )
+        .unwrap();
         assert!(r.ok, "{r:?}");
         assert_eq!(r.last_signed_seq, Some(0));
         let v1 = Checkpoint::sign(&i.detached_signer(), 0, &genesis, now()).unwrap();

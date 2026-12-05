@@ -342,6 +342,7 @@ impl Source {
             .map(|t| t.name)
             .chain(["audit_meta"])
             .chain(crate::postgres::import::NOT_COPIED_TABLES.iter().copied())
+            .chain(super::tenant_chain::TENANT_CHAIN_TABLES.iter().copied())
             .collect();
         expected.sort_unstable();
         let found: Vec<&str> = tables.iter().map(String::as_str).collect();
@@ -409,6 +410,26 @@ impl Source {
                         ),
                     ));
                 }
+            }
+        }
+        // The tenants' chains (schema 14) are not imported by this version: a file that holds
+        // a row of one is refused, never imported without it.
+        for table in super::tenant_chain::TENANT_CHAIN_TABLES {
+            let rows: i64 = conn
+                .query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM {})", quoted(table)),
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if rows != 0 {
+                return Err(refuse(
+                    "tenant_chains",
+                    format!(
+                        "table {table} holds rows: the file has the audit chain of a tenant \
+                         other than the default, which this version does not import"
+                    ),
+                ));
             }
         }
         // `audit_meta`: only keys this build knows; a latch marker or an acknowledgement that

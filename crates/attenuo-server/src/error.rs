@@ -284,7 +284,7 @@ impl IntoResponse for ApiError {
 /// | `SignerLatched` | 500 | `server_error`, code `audit_signer_latched`, a fixed detail |
 /// | `OutcomeUnknown` | 500 | `server_error`, code `audit_outcome_unknown`, a fixed detail |
 /// | `SingleWriterLatched` | 500 | `server_error`, code `audit_single_writer_latched`, a fixed detail |
-/// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
+/// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
 ///
@@ -401,6 +401,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::Storage(_)
             | E::Unstorable(_)
             | E::HeldByOtherTenant(_)
+            | E::ChainNotServed(_)
             | E::Poisoned
             | E::Corrupt { .. }
             | E::Export(_)
@@ -925,6 +926,7 @@ mod tests {
             E::ReplicationRefused("synchronous_commit is off".into()),
             E::Unstorable("U+0000".into()),
             E::HeldByOtherTenant("l1".into()),
+            E::ChainNotServed("a prune of the chain of tenant `acme`".into()),
         ]
     }
 
@@ -986,6 +988,9 @@ mod tests {
                 // A 500 with no detail: ids are server-made, and the answer must not say that
                 // another tenant holds one.
                 E::HeldByOtherTenant(_) => (33, true),
+                // A 500 with no detail: what a tenant's audit chain does not serve yet is
+                // refused, and tenancy cannot be turned on, so no request reaches it.
+                E::ChainNotServed(_) => (34, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -1209,10 +1214,16 @@ mod tests {
                 "server_error",
                 None,
             ),
+            (
+                E::ChainNotServed("a prune of the chain of tenant `acme`".into()),
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 20);
+        assert_eq!(cases.len(), 21);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

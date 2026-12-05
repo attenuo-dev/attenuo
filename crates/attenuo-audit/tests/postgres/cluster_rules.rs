@@ -74,6 +74,100 @@ fn rows(db: &Bare) -> i64 {
     db.value("SELECT count(*) FROM audit")
 }
 
+const MOVED_TENANT: &str = "no takeover in a transaction that moved a tenant's audit head";
+
+/// The chain of tenant `t` started (its `chain_meta` row and its head at genesis), as the
+/// store's first append makes it, at the leader epoch.
+fn start_tenant(t: &str) -> String {
+    format!(
+        "INSERT INTO chain_meta VALUES ('{t}', 2, 1); \
+         INSERT INTO tenant_audit_heads (tenant, seq, entry_hash, epoch) \
+         VALUES ('{t}', 0, tenant_genesis('{t}'), (SELECT epoch FROM cluster_epoch));"
+    )
+}
+
+/// A row of tenant `t`'s chain past its head, of the leader epoch, and the head moved over it.
+fn tenant_append(t: &str) -> String {
+    format!(
+        "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+         SELECT '{t}', x.s, x.p, audit_entry_hash(x.s, x.p, x.j), 'r' || x.s, \
+         x.j::json ->> 'at', 'allow', 'r', 's', '[]', 0, 'd', '[]', 'srv', 'tool', 'ad', NULL, \
+         '[]', x.j, 'decision', NULL, (SELECT epoch FROM cluster_epoch) FROM (SELECT \
+         h.seq + 1 AS s, h.entry_hash AS p, '{{\"at\":\"2026-10-22T21:00:00Z\",\"id\":\"r' \
+         || (h.seq + 1) || '\",\"tenant\":\"{t}\"}}' AS j FROM tenant_audit_heads h \
+         WHERE h.tenant = '{t}') x; \
+         UPDATE tenant_audit_heads SET seq = a.seq, entry_hash = a.entry_hash, epoch = a.epoch \
+         FROM (SELECT seq, entry_hash, epoch FROM tenant_audit WHERE tenant = '{t}' \
+         ORDER BY seq DESC LIMIT 1) a WHERE tenant = '{t}';"
+    )
+}
+
+/// As for the default chain's head: a transaction of a tenant that moved its own chain's head
+/// cannot then raise the epoch, even after it switched to another tenant (whose rows hide the
+/// head it moved) or to no tenant, or ran its commit checks early. A transaction that moved
+/// no head takes over. Nothing is written by the refused ones.
+#[test]
+fn a_transaction_that_moved_a_tenant_head_cannot_take_over() {
+    let Some((db, _a)) = led("a_transaction_that_moved_a_tenant_head_cannot_take_over") else {
+        return;
+    };
+    let tenant = |t: &str| format!("SET LOCAL attenuo.tenant = '{t}';");
+    runtime(
+        &db,
+        &format!(
+            "{} {} {}",
+            tenant("aa"),
+            start_tenant("aa"),
+            tenant_append("aa")
+        ),
+    )
+    .unwrap();
+    let rows = || db.value("SELECT count(*) FROM tenant_audit");
+    assert_eq!(rows(), 1);
+    let (append, t) = (tenant_append("aa"), take("evil"));
+    for (case, stmts) in [
+        ("plain", format!("{} {append} {t}", tenant("aa"))),
+        (
+            "checks run early",
+            format!("{} {append} {EARLY} {t}", tenant("aa")),
+        ),
+        (
+            "another tenant set before the takeover",
+            format!("{} {append} {} {t}", tenant("aa"), tenant("bb")),
+        ),
+        (
+            "no tenant set before the takeover",
+            format!(
+                "{} {append} SET LOCAL attenuo.tenant TO DEFAULT; {t}",
+                tenant("aa")
+            ),
+        ),
+    ] {
+        let err = runtime(&db, &stmts).expect_err(case);
+        assert_eq!(sqlstate(&err).as_deref(), Some("P0001"), "{case}: {err}");
+        assert!(err.to_string().contains(MOVED_TENANT), "{case}: {err}");
+    }
+    assert_eq!(rows(), 1);
+    // A transaction that started a chain (its head at genesis) but moved no head takes over,
+    // and the scope the guard reads in is put back: the tenant's transaction is still its own
+    // after the check passed.
+    runtime(
+        &db,
+        &format!(
+            "{} {} {t} DO $s$ BEGIN IF current_setting('attenuo.scope', true) IS DISTINCT FROM '' \
+             AND current_setting('attenuo.scope', true) IS NOT NULL THEN \
+             RAISE EXCEPTION 'scope left as %', current_setting('attenuo.scope', true); \
+             END IF; END $s$;",
+            tenant("cc"),
+            start_tenant("cc")
+        ),
+    )
+    .unwrap();
+    assert_eq!(rows(), 1);
+}
+
 /// A transaction that wrote audit rows of the epoch and moved the head over them cannot then
 /// raise the epoch itself, however it orders its commit checks: run early (`SET CONSTRAINTS
 /// ... IMMEDIATE`, all or by name, deferred again or not), moved inside a savepoint, in one

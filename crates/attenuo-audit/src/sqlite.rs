@@ -56,6 +56,9 @@ mod single_writer;
 #[cfg(test)]
 mod single_writer_tests;
 mod span_counts;
+mod tenant_chain;
+#[cfg(test)]
+mod tenant_chain_tests;
 #[cfg(test)]
 mod tests;
 mod wal;
@@ -90,7 +93,9 @@ pub use log::{
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use migrations::{undo_console_tables_sql, undo_tenant_column, undo_tenant_column_sql};
+pub use migrations::{
+    undo_console_tables_sql, undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql,
+};
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 /// The SQLite list, for the Postgres store's check that both lists have the same versions.
 #[cfg(all(test, feature = "postgres"))]

@@ -685,6 +685,14 @@ impl ChangeUnit for PgUnit<'_> {
         if records.is_empty() {
             return Ok(Vec::new());
         }
+        // A unit of a tenant other than the default would chain its records into the
+        // default chain: refused until a unit moves its tenant's head (plan PR 5, part 5b).
+        if let Some(t) = self.tenant.as_ref().filter(|t| !t.is_default()) {
+            return Err(crate::chains::not_served(
+                t,
+                "a change unit's records (they would go to the default chain)",
+            ));
+        }
         self.ensure_begun(st)?;
         self.chain_records(st, records, opts)
     }
