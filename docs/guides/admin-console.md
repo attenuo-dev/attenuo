@@ -66,7 +66,7 @@ Each of these brings back the login screen.
 - A client registered at the provider for the console, with its client secret, and the redirect URI `https://<console host>/admin/ui/callback` (or `http://localhost:<port>/admin/ui/callback` when you reach the console over a tunnel on loopback).
 - A claim in the ID token that says who may do what, such as `groups`.
 - The console served over HTTPS (`[admin_ui.tls]` or a proxy in front of it), or reached at `http://localhost` over a tunnel: the session cookie is `Secure`.
-- On Postgres, the schema at version 12 (`attenuo store migrate`). On SQLite the server migrates the file at start.
+- On Postgres, the schema migrated to the server's version, 12 or later (`attenuo store migrate`). On SQLite the server migrates the file at start.
 
 ### Turn it on
 

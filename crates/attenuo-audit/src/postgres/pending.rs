@@ -227,10 +227,11 @@ fn insert_pending(
 }
 
 impl PostgresAudit {
-    /// One effect and its pending record, in one write transaction committed with
+    /// One effect on `tenant`'s rows and its pending record, in one write transaction committed with
     /// `synchronous_commit = on`; the drain timer is woken after the commit.
     fn recorded<T>(
         &self,
+        tenant: &TenantId,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<(T, DecisionRecord, bool), AuditError>,
         bounded: bool,
         now: OffsetDateTime,
@@ -238,7 +239,7 @@ impl PostgresAudit {
         self.ensure_threads();
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();
-        let out = self.inner.store.write(|tx| {
+        let out = self.inner.store.tenant_write(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let (value, record, slack) = f(tx)?;
             let record_id = insert_pending(self, tx, &record, slack, now)?;
@@ -265,6 +266,7 @@ impl PendingRecordsIn for PostgresAudit {
     ) -> Result<Recorded<u64>, AuditError> {
         let t = tenant.as_str();
         self.recorded(
+            tenant,
             |tx| {
                 let n = super::leases::revoke_in(tx, t, lease, reason, now)?;
                 Ok((n, record(n), n > 0))
@@ -284,6 +286,7 @@ impl PendingRecordsIn for PostgresAudit {
     ) -> Result<Recorded<SelectorRevocation>, AuditError> {
         let t = tenant.as_str();
         self.recorded(
+            tenant,
             |tx| {
                 let r = super::leases::revoke_selected_in(tx, t, selector, reason, now)?;
                 let rec = record(&r);
@@ -307,6 +310,7 @@ impl PendingRecordsIn for PostgresAudit {
         for _ in 0..2 {
             let mut retry = false;
             let out = self.recorded(
+                tenant,
                 |tx| match super::budgets::refund_in(tx, t, decision_id, &when)? {
                     super::End::Commit(Some(n)) => Ok((n, record(n), false)),
                     super::End::Commit(None) | super::End::Rollback(_) => {
@@ -339,6 +343,7 @@ impl PendingRecordsIn for PostgresAudit {
     ) -> Result<Recorded<Approval>, AuditError> {
         let t = tenant.as_str();
         self.recorded(
+            tenant,
             |tx| {
                 let a = super::approvals::decide_in(tx, t, id, true, approver, now)?;
                 let rec = record(&a);

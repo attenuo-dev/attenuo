@@ -1275,7 +1275,12 @@ impl Inner {
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
         };
         let deadline = Deadline::after(store.io_timeout());
-        let mut tx = match store.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED") {
+        let mut tx = match store.begin(
+            &mut conn,
+            deadline,
+            "ISOLATION LEVEL READ COMMITTED",
+            super::Scope::None,
+        ) {
             Ok(tx) => tx,
             Err(e) => return Err(CommitFailure::NotCommitted(e, records)),
         };

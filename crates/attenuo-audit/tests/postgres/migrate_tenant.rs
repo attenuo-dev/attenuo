@@ -1,8 +1,9 @@
 //! ADR-0039 fact 2, checked on the Postgres the tests run on: migration 11 adds the `tenant`
 //! column with a constant default to every lease-store table without rewriting any of them.
 //! A table that is rewritten gets a new file, so `pg_relation_filenode` of each table is read
-//! on a populated schema at version 10, again after migration 11, and must not change. The
-//! rows there before become the default tenant's.
+//! on a populated schema at version 10, again after migrations 11 to the current one, and must
+//! not change. The rows there before become the default tenant's. Migration 13 (row-level
+//! security) changes the catalogue only: it is checked the same way from version 12.
 //!
 //! CI runs this on Postgres 17 (the `test-postgres` job's `17-alpine` image); the version the
 //! test ran on is printed. Postgres 11 and later keep a constant default in the catalog.
@@ -108,6 +109,72 @@ fn migration_11_rewrites_no_table() {
         )),
         1
     );
+    let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
+    drop_schema(&dropper, &config);
+    drop_schema(&admin, &admin_config);
+}
+
+/// Migration 13 on a populated schema at version 12: row-level security is on and forced on
+/// every tenant table, with both policies; no table is rewritten; every row is kept with its
+/// tenant (read by the superuser, whom row-level security does not hold).
+#[test]
+fn migration_13_turns_row_level_security_on_and_keeps_every_row() {
+    let Some(base) = base("migration_13_turns_row_level_security_on_and_keeps_every_row") else {
+        return;
+    };
+    let mut admin_config = base.clone();
+    admin_config.schema = fresh("pgadmin");
+    PostgresLeaseStore::migrate(&admin_config).unwrap();
+    let admin = PostgresLeaseStore::open(&admin_config, &Fence::new()).unwrap();
+    let mut config = base;
+    config.schema = fresh("pgrls");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 12).unwrap();
+    assert_eq!(at.version, 12);
+    let s = &config.schema;
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.leases (tenant, id, parent, expires_at) \
+                 SELECT CASE WHEN g % 2 = 0 THEN 'default' ELSE 'team-a' END, 'l' || g, NULL, \
+                 '2030-01-01T00:00:00Z' FROM generate_series(1, 1000) g;"
+        ))
+        .unwrap();
+    let secured = || {
+        int(&format!(
+            "SELECT count(*) FROM pg_class c WHERE c.relnamespace = '{s}'::regnamespace \
+             AND c.relrowsecurity AND c.relforcerowsecurity"
+        ))
+    };
+    assert_eq!(secured(), 0);
+    let filenodes = || -> Vec<i64> {
+        TABLES
+            .iter()
+            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+            .collect()
+    };
+    let before = filenodes();
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(done.version, 13);
+    assert_eq!(done.migrated_from, Some(12));
+    assert_eq!(filenodes(), before, "migration 13 rewrote a table");
+    assert_eq!(secured(), i64::try_from(TABLES.len()).unwrap());
+    for t in TABLES {
+        assert_eq!(
+            int(&format!(
+                "SELECT count(*) FROM pg_policy p WHERE p.polrelid = '{s}.{t}'::regclass"
+            )),
+            2,
+            "{t}"
+        );
+    }
+    for tenant in ["default", "team-a"] {
+        assert_eq!(
+            int(&format!(
+                "SELECT count(*) FROM {s}.leases WHERE tenant = '{tenant}'"
+            )),
+            500
+        );
+    }
     let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
     drop_schema(&dropper, &config);
     drop_schema(&admin, &admin_config);

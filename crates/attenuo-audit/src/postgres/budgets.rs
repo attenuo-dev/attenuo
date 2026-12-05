@@ -179,17 +179,18 @@ fn charge_in(
         let after = big(w.after, "counter")?;
         let amount = big(w.amount, "charge")?;
         // Keyed by the lease id, unique in the whole store: a counter another tenant keeps
-        // is not updated, and the charge fails.
-        let n = tx.execute(
+        // is not updated, and the charge fails (`Tx::upsert`).
+        let done = tx.upsert(
             "INSERT INTO budget_counters (lease, cap, kind, arg, value, used, tenant) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (lease, cap, kind, arg, value) DO UPDATE SET used = excluded.used \
-             WHERE budget_counters.tenant = excluded.tenant",
+             ON CONFLICT (lease, cap, kind, arg, value) DO NOTHING",
+            "UPDATE budget_counters SET used = $6 WHERE lease = $1 AND cap = $2 AND kind = $3 \
+             AND arg = $4 AND value = $5 AND tenant = $7",
             &[
                 &key.lease, &key.cap, &key.kind, &key.arg, &key.value, &after, &t,
             ],
         )?;
-        if n == 0 {
+        if done == super::Upsert::NotMine {
             return Err(AuditError::HeldByOtherTenant(key.lease.clone()));
         }
         tx.execute(
@@ -213,13 +214,15 @@ fn charge_in(
         let after = big(after, "window counter")?;
         let amount = big(amount, "window charge")?;
         // The digest key holds the tenant for every tenant but the default, so a window of
-        // another tenant never has this key; should one have it, it is not updated.
-        let n = tx.execute(
+        // another tenant never has this key; should one have it, it is not updated
+        // (`Tx::upsert`).
+        let done = tx.upsert(
             "INSERT INTO user_windows \
              (\"user\", window_kind, window_start, tool, measure, used, tenant) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (\"user\", window_kind, window_start, tool, measure) \
-             DO UPDATE SET used = excluded.used WHERE user_windows.tenant = excluded.tenant",
+             ON CONFLICT (\"user\", window_kind, window_start, tool, measure) DO NOTHING",
+            "UPDATE user_windows SET used = $6 WHERE \"user\" = $1 AND window_kind = $2 \
+             AND window_start = $3 AND tool = $4 AND measure = $5 AND tenant = $7",
             &[
                 &key.user,
                 &key.kind,
@@ -230,7 +233,7 @@ fn charge_in(
                 &t,
             ],
         )?;
-        if n == 0 {
+        if done == super::Upsert::NotMine {
             return Err(AuditError::HeldByOtherTenant(key.user.clone()));
         }
         tx.execute(
@@ -345,13 +348,14 @@ fn refund_locks(decision_id: &str, rows: &[Logged], windows: &[LoggedWindow]) ->
 /// [`RunLimits::refund`] through `w`.
 pub(super) fn refund_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     decision_id: &str,
     at: OffsetDateTime,
 ) -> Result<u64, AuditError> {
+    let t = tenant.as_str();
     let at = fmt_time(at)?;
     for _ in 0..2 {
-        if let Some(n) = w.run_with(|tx| refund_in(tx, t, decision_id, &at))? {
+        if let Some(n) = w.run_with(tenant, |tx| refund_in(tx, t, decision_id, &at))? {
             return Ok(n);
         }
     }
@@ -363,22 +367,24 @@ pub(super) fn refund_on(
 /// [`RunLimits::record_hop_limits`] through `w`.
 pub(super) fn hop_limits_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     lease: &LeaseId,
     limits: &[HopLimit],
 ) -> Result<(), AuditError> {
+    let t = tenant.as_str();
     let json = serde_json::to_string(limits)
         .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
-    // Keyed by the lease id, unique in the whole store: another tenant's row is not updated.
-    let n = w.run(|tx| {
-        tx.execute(
+    // Keyed by the lease id, unique in the whole store: another tenant's row is not updated
+    // (`Tx::upsert`).
+    let done = w.run(tenant, |tx| {
+        tx.upsert(
             "INSERT INTO hop_limits (lease, limits, tenant) VALUES ($1, $2, $3) \
-             ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
-             WHERE hop_limits.tenant = excluded.tenant",
+             ON CONFLICT (lease) DO NOTHING",
+            "UPDATE hop_limits SET limits = $2 WHERE lease = $1 AND tenant = $3",
             &[&lease.0, &json, &t],
         )
     })?;
-    if n == 0 {
+    if done == super::Upsert::NotMine {
         return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
     }
     Ok(())
@@ -583,7 +589,7 @@ impl PostgresLeaseStore {
             .collect::<Result<Vec<_>, _>>()?;
         let at = fmt_time(at)?;
         let t = tenant.as_str();
-        w.run_with(|tx| {
+        w.run_with(tenant, |tx| {
             charge_in(
                 tx,
                 t,
@@ -606,7 +612,9 @@ impl RunLimitsIn for PostgresLeaseStore {
             .map(|c| self.value_key.counter(c))
             .collect::<Result<Vec<_>, _>>()?;
         // One snapshot, so every counter is read at the same moment.
-        self.fenced_snapshot(|tx| keys.iter().map(|k| counter_in(tx, t, k)).collect())
+        self.tenant_fenced_snapshot(tenant, |tx| {
+            keys.iter().map(|k| counter_in(tx, t, k)).collect()
+        })
     }
 
     fn charge(
@@ -638,7 +646,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         decision_id: &str,
         at: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        refund_on(self, tenant.as_str(), decision_id, at)
+        refund_on(self, tenant, decision_id, at)
     }
 
     fn window_used(
@@ -651,7 +659,9 @@ impl RunLimitsIn for PostgresLeaseStore {
             .iter()
             .map(|w| self.user_key.key_in(tenant, w))
             .collect::<Result<Vec<_>, _>>()?;
-        self.fenced_snapshot(|tx| keys.iter().map(|k| window_in(tx, t, k)).collect())
+        self.tenant_fenced_snapshot(tenant, |tx| {
+            keys.iter().map(|k| window_in(tx, t, k)).collect()
+        })
     }
 
     fn charge_windowed(
@@ -673,7 +683,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         lease: &LeaseId,
         limits: &[HopLimit],
     ) -> Result<(), AuditError> {
-        hop_limits_on(self, tenant.as_str(), lease, limits)
+        hop_limits_on(self, tenant, lease, limits)
     }
 
     fn hop_limits(
@@ -682,7 +692,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         lease: &LeaseId,
     ) -> Result<Option<Vec<HopLimit>>, AuditError> {
         let t = tenant.as_str();
-        let json: Option<String> = self.fenced_snapshot(|tx| {
+        let json: Option<String> = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query_opt(
                 "SELECT limits FROM hop_limits WHERE lease = $1 AND tenant = $2",
                 &[&lease.0, &t],
@@ -703,7 +713,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         lease: &LeaseId,
     ) -> Result<Vec<CounterSummary>, AuditError> {
         let t = tenant.as_str();
-        let rows = self.fenced_snapshot(|tx| {
+        let rows = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
                 "SELECT cap, kind, arg, value, used FROM budget_counters WHERE lease = $1 \
                  AND tenant = $2",
@@ -743,16 +753,17 @@ impl PostgresLeaseStore {
     /// advisory lock, so a charge of it is either seen by the delete's check or waits for it.
     fn prune_run_state_pass(
         &self,
-        t: &str,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<RunStatePrune, AuditError> {
+        let t = tenant.as_str();
         let max_rows = max_rows.max(1);
         let mut cursors = self.run_state_cursor.lock()?;
         let cursor = cursors.entry(t.to_owned()).or_default();
         let start = *cursor;
-        let (out, next) = self.write(|tx| {
+        let (out, next) = self.tenant_write(tenant, |tx| {
             let mut out = RunStatePrune::default();
             let mut budget = max_rows;
             let (mut phase, mut from) = start;
@@ -907,11 +918,12 @@ impl PostgresLeaseStore {
     /// ended more than `retention` ago, then the charges logged against windows that old.
     fn prune_windows_pass(
         &self,
-        t: &str,
+        tenant: &TenantId,
         now: OffsetDateTime,
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<WindowPrune, AuditError> {
+        let t = tenant.as_str();
         let max = max_rows.max(1) as u64;
         let lim = limit(max_rows.max(1));
         // The window's end as `WindowKey::end` computes it (an unknown kind counts as a day),
@@ -919,7 +931,7 @@ impl PostgresLeaseStore {
         let latest_end = now
             .unix_timestamp()
             .saturating_sub(retention.whole_seconds());
-        let (windows, charges) = self.write(|tx| {
+        let (windows, charges) = self.tenant_write(tenant, |tx| {
             let windows = tx.execute(
                 "DELETE FROM user_windows WHERE tenant = $3 AND (\"user\", window_kind, \
                  window_start, tool, measure) IN (SELECT \"user\", window_kind, window_start, \
@@ -953,7 +965,7 @@ impl StoreRetention for PostgresLeaseStore {
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<SessionPrune, AuditError> {
-        self.prune_sessions_pass(tenant.as_str(), now, retention, max_rows)
+        self.prune_sessions_pass(tenant, now, retention, max_rows)
     }
 
     fn prune_leases(
@@ -963,7 +975,7 @@ impl StoreRetention for PostgresLeaseStore {
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<LeasePrune, AuditError> {
-        self.prune_leases_pass(tenant.as_str(), now, retention, max_rows)
+        self.prune_leases_pass(tenant, now, retention, max_rows)
     }
 
     fn prune_run_state(
@@ -973,7 +985,7 @@ impl StoreRetention for PostgresLeaseStore {
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<RunStatePrune, AuditError> {
-        self.prune_run_state_pass(tenant.as_str(), now, retention, max_rows)
+        self.prune_run_state_pass(tenant, now, retention, max_rows)
     }
 
     fn prune_user_windows(
@@ -983,6 +995,6 @@ impl StoreRetention for PostgresLeaseStore {
         retention: time::Duration,
         max_rows: usize,
     ) -> Result<WindowPrune, AuditError> {
-        self.prune_windows_pass(tenant.as_str(), now, retention, max_rows)
+        self.prune_windows_pass(tenant, now, retention, max_rows)
     }
 }

@@ -21,7 +21,7 @@
 
 mod source_scan;
 
-use source_scan::{ident_byte, literals, workspace_sources};
+use source_scan::{ident_byte, lex, literals, workspace_sources};
 
 /// The lease-store tables that hold a `tenant` column (the last two on Postgres only, where
 /// the lease-prune sweep state is kept in the database).
@@ -298,6 +298,129 @@ fn every_postgres_statement_on_a_lease_store_table_names_the_tenant() {
         found.len(),
         found.len() - with_tenant
     );
+}
+
+/// Whether `s` holds `ON CONFLICT ... DO UPDATE` (any case, any spacing).
+fn updates_on_conflict(s: &str) -> bool {
+    let words: Vec<String> = s
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    words.contains(&"conflict".to_string()) && words.windows(2).any(|w| w == ["do", "update"])
+}
+
+/// No statement of the Postgres store on a tenant table is an `INSERT ... ON CONFLICT ... DO
+/// UPDATE` (plan PR 4). Under row-level security such a statement checks the row it meets
+/// against the policy, and on some Postgres versions (17 in CI) before its own `WHERE`, so a
+/// row of another tenant raised `42501` where the store must answer `HeldByOtherTenant`.
+/// Every upsert there is `Tx::upsert`: `ON CONFLICT ... DO NOTHING`, then an `UPDATE` that
+/// names the tenant, neither of which meets a row the policy hides.
+#[test]
+fn no_postgres_upsert_on_a_tenant_table_updates_on_conflict() {
+    assert!(updates_on_conflict(
+        "INSERT INTO leases (id) VALUES ($1) on conflict (id)\n do  UPDATE SET x = 1"
+    ));
+    assert!(!updates_on_conflict(
+        "INSERT INTO leases (id) VALUES ($1) ON CONFLICT (id) DO NOTHING"
+    ));
+    assert!(!updates_on_conflict(
+        "UPDATE leases SET x = 1 WHERE tenant = $1"
+    ));
+    let files = postgres_sources();
+    let found = literals(&files, |s| names_table(s) && updates_on_conflict(s)).unwrap();
+    assert!(
+        found.is_empty(),
+        "upserts on tenant tables with DO UPDATE (use Tx::upsert): {found:?}"
+    );
+    // A floor, so that a scan that stops finding them fails: 7 upserts go through
+    // `Tx::upsert` when this was written, each with its insert and its update.
+    let nothing = literals(&files, |s| {
+        names_table(s) && s.to_ascii_lowercase().contains("do nothing")
+    })
+    .unwrap();
+    assert!(
+        nothing.len() >= 7,
+        "found only {} DO NOTHING inserts",
+        nothing.len()
+    );
+}
+
+/// The code of the Postgres store that names platform scope, the row-level security scope
+/// that reads every tenant's rows (ADR-0039 section 7; plan PR 4): `(file under crates, word,
+/// times, why)`. Comments and strings do not count. Anything else that names it fails
+/// [`platform_scope_is_named_only_where_listed`].
+const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "Scope::Platform",
+        1,
+        "`attenuo store import`: its transactions check that the target is empty and read the \
+         copy back for its digest, every tenant's rows; it writes each tenant's rows under \
+         that tenant's setting, which platform scope does not replace",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "Scope::Platform",
+        3,
+        "the scope's two methods below, and a test hook built only with the `testing` feature",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "platform_fenced_snapshot",
+        1,
+        "its definition",
+    ),
+    (
+        "attenuo-audit/src/postgres/mod.rs",
+        "platform_write_with",
+        1,
+        "its definition",
+    ),
+    (
+        "attenuo-audit/src/postgres/retention.rs",
+        "platform_fenced_snapshot",
+        2,
+        "the audit prune's plan and its first step read the retention floor, the first \
+         record any live top lease of any tenant still needs: the chain is shared",
+    ),
+    (
+        "attenuo-audit/src/postgres/retention.rs",
+        "platform_write_with",
+        1,
+        "the audit prune's write, which checks the same floor again before it deletes audit \
+         rows; it writes no tenant table",
+    ),
+];
+
+/// Platform scope is named only where [`PLATFORM_SCOPE`] lists it, as many times as listed:
+/// a new caller of it is a new path that reads every tenant's rows, and must be listed with
+/// its reason.
+#[test]
+fn platform_scope_is_named_only_where_listed() {
+    let words = [
+        "Scope::Platform",
+        "platform_fenced_snapshot",
+        "platform_write_with",
+    ];
+    let mut found = Vec::new();
+    for (name, text) in postgres_sources() {
+        let code = String::from_utf8(lex(&text).unwrap().code).unwrap();
+        for w in words {
+            let n = code.matches(w).count();
+            if n > 0 {
+                found.push((name.clone(), w, n));
+            }
+        }
+    }
+    let want: Vec<(String, &str, usize)> = PLATFORM_SCOPE
+        .iter()
+        .map(|(f, w, n, why)| {
+            assert!(!why.is_empty());
+            ((*f).to_owned(), *w, *n)
+        })
+        .collect();
+    assert_eq!(found, want);
 }
 
 // ---------------------------------------------------------------------------------------

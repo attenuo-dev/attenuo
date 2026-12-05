@@ -22,7 +22,7 @@ What that means in practice:
 | 0.1.0 | 2026-11-19 | 4 |
 | 0.2.0 | tagged 2026-11-22, not released (the image build failed) | 5 |
 | 0.2.1 | 2026-11-25 | 5 |
-| Unreleased (`main` after 0.2.1) | not released | 10 |
+| Unreleased (`main` after 0.2.1) | not released | 13 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -93,6 +93,7 @@ For operators, in the order of an upgrade:
 - **Database, schema 10** (`run_span_counts`): back up the file first, as for 6 to 9. The table counts each run's span-index rows and is filled at the first start; nothing about limits or eviction changes. `audit verify` and `audit backup` now also fail (exit 2) on a span count that differs from its index; `GET /admin/audit/verify` reports it in the new members `span_counts_ok` and `span_count_mismatches`, and its `ok` stays the chain's verdict. Rust code that builds `attenuo_audit::BackupReport` literally needs its new field `span_count_problems`.
 - **Database, schema 11** (a `tenant` column on the lease-store tables): back up the file first, as for 6 to 10. Every row is the default tenant's and nothing else changes for a single-tenant server. The step does not rewrite the large tables; it rebuilds `lease_sessions` and one index of the span table. On the experimental Postgres store, run `attenuo store migrate` with the new build before it starts: the schema goes to version 11 the same way, and no table is rewritten there either. `attenuo store import` copies each row with its tenant.
 - **Database, schema 12** (`console_logins` and `console_sessions`, for console sign-in): back up the file first, as for 6 to 11. The two tables start empty and no other table changes. On the experimental Postgres store, run `attenuo store migrate` with the new build before it starts. `attenuo store import` does not copy console sessions: operators sign in to the console again after an import.
+- **Database, schema 13** (row-level security on the experimental Postgres store): back up first, as for 6 to 12. On SQLite only the version number changes. On Postgres, run `attenuo store migrate` with the new CLI before the new servers start; nodes of an older build refuse the schema afterwards, so upgrade every node together (no rolling upgrade across this step). Nothing changes in `roles.sql` or the grants. Remove any `attenuo.tenant` or `attenuo.scope` setting from the runtime login, its database and its `url`, or the server refuses to start.
 - **Database, schema 8** (`lease_cnf`): stop every server process on the file before the new one starts. Until the leases from before the upgrade end, a PEP's unsigned call that the policy gates, for a run live at the upgrade, is refused `approval_holder_required` instead of opening an approval.
 - **Helm chart** (`BREAKING (Helm chart)`): the pod now has resource requests (`cpu: 100m`, `memory: 128Mi`) and a memory limit of `1Gi`, where it had none. A pod that used more than 1 GiB is now killed: set `resources` to your own values, or to `{}` for none, before `helm upgrade`.
 - **Token format**: a token minted with `resource` has a list `aud`. Upgrade every verifier of attenuo tokens (the SDKs' `verify_token`, third parties) before any client sends `resource`, or keep `[token] resource_indicators = "off"` until then.

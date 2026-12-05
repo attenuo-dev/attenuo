@@ -150,6 +150,8 @@ Each refusal stops the server with a message that names the key to fix.
 | --- | --- |
 | `is a superuser`, `has BYPASSRLS`, `has CREATEDB`, `has CREATEROLE` | Use a login made by `roles.sql` (`attenuo_runtime_a` or `_b`) in `url`, not the owner or a superuser. |
 | `may CREATE in`, `TEMP`, `owns a table`, `owns the schema`, `session_replication_role` | Something gave the runtime login more than `roles.sql` does. Take it away (`REVOKE`, `ALTER ... OWNER TO attenuo_migrate`), or run `roles.sql` again. |
+| `row-level security ... not as the migration made it` | Someone changed a tenant table's security by hand: turned it off, removed `FORCE`, or dropped, changed or added a policy. Put the table back as migration 13 made it: row-level security enabled and forced, and the two policies `tenant_rows` and `platform_read` exactly as in [migration 13](../design/server.md#schema-versions-and-migrations). The message names the table and the policy. |
+| `has a role or database setting of attenuo.tenant or attenuo.scope`, `starts its sessions with attenuo.tenant or attenuo.scope set` | Remove the setting: `ALTER ROLE <login> RESET attenuo.tenant` (or `attenuo.scope`), the same with `ALTER DATABASE`, and take it out of `options` in `url`. The server sets both itself in each transaction. |
 | `not a member of attenuo_prune` (`[store] prune_url`) | The prune login must be a member of `attenuo_prune`: `GRANT attenuo_prune TO <login>`. |
 | `pooler in transaction mode`, `different backends` | Connect directly, or set the pooler to session mode for attenuo's database. |
 | the clock gap is past 5 times `max_clock_skew_ms` | Fix the node's time sync (NTP or chrony). |
@@ -206,7 +208,7 @@ On a leak, `ALTER ROLE ... NOLOGIN` and `pg_terminate_backend` for its sessions 
 
 The runtime login is the one the servers use. Someone who has it, and can reach the database, **can**:
 
-- read every table: the leases, approvals, run-limit counters, and the audit records (who called which tool, the decisions and their reasons; arguments only as digests);
+- read every table: the leases, approvals, run-limit counters, and the audit records (who called which tool, the decisions and their reasons; arguments only as digests). That holds for every tenant's rows. Row-level security (schema 13) does not stop it, because the login can set `attenuo.tenant` and `attenuo.scope` itself; it stops a server statement that forgot its tenant, nothing more;
 - change enforcement state: revive a revoked lease or extend one, reset a run-limit counter, clear a single-use marker so a used credential works again, change an approval;
 - append audit records at the head that link correctly. They are signed by the next checkpoint like any other record. Records added this way cannot be told apart from real ones by the chain alone;
 - release the leader lease and take it in a node's name, which makes nodes fail over again and again (a denial of service);

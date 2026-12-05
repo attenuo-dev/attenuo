@@ -176,7 +176,7 @@ fn consume(
 impl ApprovalStoreIn for PostgresLeaseStore {
     fn pending_approvals(&self, tenant: &TenantId, n: usize) -> Result<Vec<Approval>, AuditError> {
         let t = tenant.as_str();
-        let rows = self.fenced_snapshot(|tx| {
+        let rows = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
                 concat!(
                     "SELECT ",
@@ -195,13 +195,13 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         tenant: &TenantId,
         approval: &Approval,
     ) -> Result<(Approval, bool), AuditError> {
-        create_on(self, tenant.as_str(), approval)
+        create_on(self, tenant, approval)
     }
 
     fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
         let t = tenant.as_str();
         // A fenced read (plan section 2): the approval-token signing reads it.
-        self.fenced_snapshot(|tx| approval_in(tx, t, id, false))
+        self.tenant_fenced_snapshot(tenant, |tx| approval_in(tx, t, id, false))
     }
 
     fn approvals_for_call(
@@ -212,7 +212,9 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         state: ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
         let t = tenant.as_str();
-        self.fenced_snapshot(|tx| approvals_for_call(tx, t, chain_id, call_hash, state, false))
+        self.tenant_fenced_snapshot(tenant, |tx| {
+            approvals_for_call(tx, t, chain_id, call_hash, state, false)
+        })
     }
 
     fn approvals(
@@ -229,7 +231,7 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
         let chain = chain_id.map(|c| c.0.as_str());
         let state = state.as_ref().map(ApprovalState::as_str);
-        let rows = self.fenced_snapshot(|tx| {
+        let rows = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
                 concat!(
                     "SELECT ",
@@ -258,7 +260,7 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        decide_on(self, tenant.as_str(), id, grant, approver, now)
+        decide_on(self, tenant, id, grant, approver, now)
     }
 
     fn take_approval(
@@ -273,7 +275,7 @@ impl ApprovalStoreIn for PostgresLeaseStore {
     ) -> Result<ApprovalTake, AuditError> {
         take_on(
             self,
-            tenant.as_str(),
+            tenant,
             chain_id,
             lease,
             call_hash,
@@ -297,7 +299,7 @@ impl ApprovalStoreIn for PostgresLeaseStore {
     ) -> Result<ApprovalTake, AuditError> {
         take_by_id_on(
             self,
-            tenant.as_str(),
+            tenant,
             id,
             chain_id,
             lease,
@@ -314,12 +316,12 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         id: &str,
         decision_id: &str,
     ) -> Result<(), AuditError> {
-        restore_on(self, tenant.as_str(), id, decision_id)
+        restore_on(self, tenant, id, decision_id)
     }
 
     fn remove_approval(&self, tenant: &TenantId, id: &str) -> Result<(), AuditError> {
         let t = tenant.as_str();
-        self.write(|tx| {
+        self.tenant_write(tenant, |tx| {
             tx.execute(
                 "DELETE FROM approvals WHERE id = $1 AND tenant = $2",
                 &[&id, &t],
@@ -332,11 +334,12 @@ impl ApprovalStoreIn for PostgresLeaseStore {
 /// [`ApprovalStore::create_approval`] through `w`.
 pub(super) fn create_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     approval: &Approval,
 ) -> Result<(Approval, bool), AuditError> {
+    let t = tenant.as_str();
     let now = approval.created_at;
-    w.run(|tx| {
+    w.run(tenant, |tx| {
         lock_roots(tx, t, &[&approval.lease])?;
         let lease_expiry = rules::live_lease(
             &approval.lease,
@@ -405,20 +408,21 @@ pub(super) fn create_on(
 /// [`ApprovalStore::decide_approval`] through `w`.
 pub(super) fn decide_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     id: &str,
     grant: bool,
     approver: &Approver,
     now: OffsetDateTime,
 ) -> Result<Approval, AuditError> {
-    w.run(|tx| decide_in(tx, t, id, grant, approver, now))
+    let t = tenant.as_str();
+    w.run(tenant, |tx| decide_in(tx, t, id, grant, approver, now))
 }
 
 /// [`ApprovalStore::take_approval`] through `w`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn take_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     chain_id: &LeaseId,
     lease: &LeaseId,
     call_hash: &str,
@@ -426,10 +430,11 @@ pub(super) fn take_on(
     decision_id: &str,
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
+    let t = tenant.as_str();
     // Read first, in a fenced snapshot rather than a write transaction: almost every call
     // has no granted approval. A row found here is taken, or not, by the write transaction
     // below, which reads the lease and the rows again under their locks.
-    let any = w.read_first(|tx| {
+    let any = w.read_first(tenant, |tx| {
         Ok(
             approvals_for_call(tx, t, chain_id, call_hash, ApprovalState::Granted, false)?
                 .iter()
@@ -439,7 +444,7 @@ pub(super) fn take_on(
     if !any {
         return Ok(ApprovalTake::Nothing);
     }
-    w.run(|tx| {
+    w.run(tenant, |tx| {
         lock_roots(tx, t, &[lease])?;
         if rules::live_lease(lease, get_row(tx, t, lease)?.as_ref(), now).is_err() {
             return Ok(ApprovalTake::Nothing);
@@ -462,7 +467,7 @@ pub(super) fn take_on(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn take_by_id_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     id: &str,
     chain_id: &LeaseId,
     lease: &LeaseId,
@@ -471,7 +476,8 @@ pub(super) fn take_by_id_on(
     decision_id: &str,
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
-    w.run(|tx| {
+    let t = tenant.as_str();
+    w.run(tenant, |tx| {
         lock_roots(tx, t, &[lease])?;
         if rules::live_lease(lease, get_row(tx, t, lease)?.as_ref(), now).is_err() {
             return Ok(ApprovalTake::Nothing);
@@ -491,11 +497,12 @@ pub(super) fn take_by_id_on(
 /// [`ApprovalStore::restore_approval`] through `w`.
 pub(super) fn restore_on(
     w: &impl Writer,
-    t: &str,
+    tenant: &TenantId,
     id: &str,
     decision_id: &str,
 ) -> Result<(), AuditError> {
-    w.run(|tx| {
+    let t = tenant.as_str();
+    w.run(tenant, |tx| {
         tx.execute(
             "UPDATE approvals SET state = 'granted', consumed_by = NULL \
              WHERE id = $1 AND tenant = $3 AND state = 'consumed' AND consumed_by = $2",
