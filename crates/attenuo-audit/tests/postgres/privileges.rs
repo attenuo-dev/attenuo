@@ -67,6 +67,7 @@ impl<'a> TestLogin<'a> {
         let stmt = stmt
             .replace("{r}", &self.name)
             .replace("{s}", &self.schema.config.schema);
+        let _one = shared_acls();
         self.schema.admin.execute_batch(&stmt).unwrap();
     }
 
@@ -77,9 +78,20 @@ impl<'a> TestLogin<'a> {
     }
 }
 
+/// Held while a test changes the privileges of rows every test of the module shares (the
+/// database `attenuo_test`, the schema `public`, a parameter): Postgres refuses two such
+/// changes to one catalog row at once with "tuple concurrently updated", and the tests run on
+/// parallel threads.
+fn shared_acls() -> std::sync::MutexGuard<'static, ()> {
+    static ACLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ACLS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Drop for TestLogin<'_> {
     fn drop(&mut self) {
         let schema = &self.schema.config.schema;
+        let _one = shared_acls();
         let _ = self.schema.admin.execute_batch(&format!(
             "REVOKE ALL ON SCHEMA {schema} FROM {r}; \
              REVOKE ALL ON SCHEMA public FROM {r}; \
