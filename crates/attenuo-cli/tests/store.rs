@@ -16,6 +16,7 @@
 mod audit_common;
 mod common;
 
+use attenuo_audit::{ApprovalStore, LeaseRegistry, NoticeOutbox, RunLimits, RunState};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -107,7 +108,7 @@ fn id(s: &str) -> LeaseId {
 
 /// Rows in the tables no CLI command writes, through the running server's stores.
 fn fill(state: &AppState, root: &str, child: &str) {
-    let s = &state.unscoped_leases();
+    let s = &state.tenants().default_tenant().stores.leases;
     let now = OffsetDateTime::now_utc();
     s.record_resources(&id(root), &["https://api.example/".to_string()])
         .unwrap();
@@ -200,9 +201,10 @@ fn fill(state: &AppState, root: &str, child: &str) {
         now,
     )
     .unwrap();
-    s.use_all_once(&[("iss\njti-1", 4_000_000_000)], 1_000, 100)
+    let raw = state.unscoped_leases();
+    raw.use_all_once(&[("iss\njti-1", 4_000_000_000)], 1_000, 100)
         .unwrap();
-    s.extend_dpop_max_iat(4_000_000_000).unwrap();
+    raw.extend_dpop_max_iat(4_000_000_000).unwrap();
 }
 
 /// An export cursor (registered after the prune, which it would hold back).

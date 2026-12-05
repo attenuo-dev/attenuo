@@ -724,6 +724,20 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("PRAGMA user_version = 99"),
         "schema_version",
     );
+    // A row of a tenant other than the default one (schema 11, ADR-0039): the Postgres store
+    // keeps only the default tenant in this release, so the file is refused, with the table.
+    for (name, table) in [
+        ("tenant-lease.db", "leases"),
+        ("tenant-session.db", "lease_sessions"),
+        ("tenant-window.db", "user_windows"),
+    ] {
+        let why = try_copy(
+            name,
+            Some(&format!("UPDATE {table} SET tenant = 'team-a'")),
+            "other_tenant",
+        );
+        assert!(why.contains(table), "{why}");
+    }
     try_copy(
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),

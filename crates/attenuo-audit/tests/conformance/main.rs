@@ -206,6 +206,9 @@ macro_rules! with_cases {
             retention_run_state_passes_are_bounded => cases::run_state::run_state_passes_are_bounded_and_resume, [];
             retention_user_windows_by_their_end => cases::windows::windows_are_pruned_by_their_end_never_while_open, [];
             retention_a_child_ended_within_the_grace_keeps_its_run => cases::leases::a_child_ended_within_the_grace_keeps_its_run, [];
+            // Two tenants of one store (multi-tenancy plan PR 3): every method keeps to its
+            // tenant (on Postgres: a tenant other than the default one is refused).
+            tenants_each_method_keeps_to_its_tenant => cases::tenants::each_method_keeps_to_its_tenant, [];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];
@@ -245,6 +248,11 @@ macro_rules! case_table {
 with_cases!(backend_tests memory, factory::Memory);
 with_cases!(backend_tests sqlite, factory::Sqlite);
 with_cases!(backend_tests sqlite_memory, factory::SqliteMemory);
+// Every case again for a second tenant, on a database whose default tenant holds rows of its
+// own (multi-tenancy plan, PR 3).
+with_cases!(backend_tests memory_other_tenant, factory::OtherTenant(factory::Memory));
+with_cases!(backend_tests sqlite_other_tenant, factory::OtherTenant(factory::Sqlite));
+with_cases!(backend_tests sqlite_memory_other_tenant, factory::OtherTenant(factory::SqliteMemory));
 with_cases!(case_table);
 
 /// `run` runs the case it is given: a case that fails fails through `run`, on every backend
@@ -255,7 +263,12 @@ fn run_executes_the_case() {
     fn canary(_: &dyn Factory) {
         panic!("canary ran");
     }
-    let factories: [&dyn Factory; 3] = [&factory::Memory, &factory::Sqlite, &factory::SqliteMemory];
+    let factories: [&dyn Factory; 4] = [
+        &factory::Memory,
+        &factory::Sqlite,
+        &factory::SqliteMemory,
+        &factory::OtherTenant(factory::Sqlite),
+    ];
     for f in factories {
         let case = Case {
             name: "canary",

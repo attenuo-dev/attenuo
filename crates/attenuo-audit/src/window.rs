@@ -5,7 +5,10 @@
 //! from the `calls_per` value key so the two digests can never be compared), of the RFC 8785
 //! JSON of `[issuer, subject]`: the window rows never hold a subject. As with the value key,
 //! the key lives in the same store, so the digest keeps subjects off the window rows, not out
-//! of reach of someone who holds the whole store and a list of guesses.
+//! of reach of someone who holds the whole store and a list of guesses. For a tenant other than
+//! the default the digest's input is `[tenant, issuer, subject]` (ADR-0039 section 7), so the
+//! same user of the same IdP has a window of its own in each tenant; the default tenant keeps
+//! `[issuer, subject]`, so the windows of a store from before tenants keep counting.
 //!
 //! Window charges are applied with the limits and run usage of the same decision, in the same
 //! transaction ([`RunLimits::charge_windowed`](crate::RunLimits::charge_windowed)), and
@@ -15,7 +18,7 @@
 //! reset the user's day. Window rows are pruned by their own retention, counted from the
 //! window's end ([`window_prunable`]), never by the lease registry.
 
-use attenuo_core::{WindowCharge, WindowKind};
+use attenuo_core::{TenantId, WindowCharge, WindowKind};
 use ring::hmac;
 
 use crate::error::AuditError;
@@ -69,7 +72,43 @@ impl UserKey {
         Ok(hex::encode(hmac::sign(&self.0, &bytes).as_ref()))
     }
 
-    /// The counter key of `charge`.
+    /// The digest of one user of `tenant`: [`digest`](Self::digest) for the default tenant,
+    /// byte for byte as before tenants, so its existing windows keep counting; for every other
+    /// tenant, HMAC of the canonical JSON of `[tenant, issuer, subject]`. A JSON array of
+    /// three strings never has the bytes of one of two, so no window of one tenant has the key
+    /// of a window of another, whatever the issuer and subject (ADR-0039 section 7).
+    pub(crate) fn digest_in(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<String, AuditError> {
+        if tenant.is_default() {
+            return self.digest(issuer, subject);
+        }
+        let bytes =
+            attenuo_core::jcs::to_vec(&serde_json::json!([tenant.as_str(), issuer, subject]))
+                .map_err(|e| AuditError::Storage(format!("user digest: {e}")))?;
+        Ok(hex::encode(hmac::sign(&self.0, &bytes).as_ref()))
+    }
+
+    /// The counter key of `charge` of a user of `tenant` ([`digest_in`](Self::digest_in)).
+    pub(crate) fn key_in(
+        &self,
+        tenant: &TenantId,
+        charge: &WindowCharge,
+    ) -> Result<WindowKey, AuditError> {
+        Ok(WindowKey {
+            user: self.digest_in(tenant, &charge.issuer, &charge.subject)?,
+            kind: charge.kind.as_str(),
+            start: charge.start,
+            tool: charge.tool.clone(),
+            measure: charge.measure.as_str(),
+        })
+    }
+
+    /// The counter key of `charge`, for a store that keeps each tenant apart already (the
+    /// memory store's parts).
     pub(crate) fn key(&self, charge: &WindowCharge) -> Result<WindowKey, AuditError> {
         Ok(WindowKey {
             user: self.digest(&charge.issuer, &charge.subject)?,
@@ -122,4 +161,46 @@ pub fn window_prunable(
     retention: time::Duration,
 ) -> bool {
     window_end.saturating_add(retention.whole_seconds()) < now.unix_timestamp()
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use attenuo_core::TenantId;
+
+    use super::UserKey;
+
+    /// A key made at run time, the bytes 0 to 31.
+    fn key() -> UserKey {
+        let secret: Vec<u8> = (0u8..32).collect();
+        UserKey::new(&secret)
+    }
+
+    /// The default tenant's digest is the one stored before tenants, byte for byte: the HMAC
+    /// of `["https://idp.example","alice"]` under the key, worked out apart from this code
+    /// (Python's `hmac`). Its windows keep counting after the upgrade.
+    #[test]
+    fn the_default_tenant_keeps_the_digest_stored_before_tenants() {
+        let stored = "6504d95bd3b9deabe82a2c4075afb170819a346366d08ee1b29e06f98fb4609a";
+        let k = key();
+        assert_eq!(k.digest("https://idp.example", "alice").unwrap(), stored);
+        assert_eq!(
+            k.digest_in(&TenantId::default_tenant(), "https://idp.example", "alice")
+                .unwrap(),
+            stored
+        );
+    }
+
+    /// Another tenant's digest takes the tenant into its input, `[tenant, issuer, subject]`
+    /// (also worked out apart from this code), so it never equals the default tenant's.
+    #[test]
+    fn another_tenant_digests_its_name_with_the_user() {
+        let k = key();
+        let team = TenantId::parse("team-a").unwrap();
+        let got = k.digest_in(&team, "https://idp.example", "alice").unwrap();
+        assert_eq!(
+            got,
+            "aad32890eb40ba1a99739bc31a19c8db77fb506286866fc7ba6be12d9c146822"
+        );
+        assert_ne!(got, k.digest("https://idp.example", "alice").unwrap());
+    }
 }

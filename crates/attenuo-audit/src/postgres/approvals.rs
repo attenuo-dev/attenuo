@@ -2,7 +2,7 @@
 //! row of the lease's tree first ([`lock_roots`]), as a revocation does, so a revocation and an
 //! approval of the same run are ordered; the approval rows come after, `FOR UPDATE`.
 
-use attenuo_core::LeaseId;
+use attenuo_core::{LeaseId, TenantId};
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
@@ -12,7 +12,7 @@ use crate::approval::{
     rules, Approval, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
 };
 use crate::error::AuditError;
-use crate::store::ApprovalStore;
+use crate::store::ApprovalStoreIn;
 
 /// Columns of an approval row, in the order [`approval_from_row`] reads them (SQLite's).
 macro_rules! approval_columns {
@@ -160,8 +160,9 @@ fn consume(
     Ok(ApprovalTake::Consumed(Box::new(a)))
 }
 
-impl ApprovalStore for PostgresLeaseStore {
-    fn pending_approvals(&self, n: usize) -> Result<Vec<Approval>, AuditError> {
+impl ApprovalStoreIn for PostgresLeaseStore {
+    fn pending_approvals(&self, tenant: &TenantId, n: usize) -> Result<Vec<Approval>, AuditError> {
+        super::default_only(tenant)?;
         let rows = self.fenced_snapshot(|tx| {
             tx.query(
                 concat!(
@@ -175,31 +176,41 @@ impl ApprovalStore for PostgresLeaseStore {
         rows.iter().map(approval_from_row).collect()
     }
 
-    fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
+    fn create_approval(
+        &self,
+        tenant: &TenantId,
+        approval: &Approval,
+    ) -> Result<(Approval, bool), AuditError> {
+        super::default_only(tenant)?;
         create_on(self, approval)
     }
 
-    fn approval(&self, id: &str) -> Result<Option<Approval>, AuditError> {
+    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
+        super::default_only(tenant)?;
         // A fenced read (plan section 2): the approval-token signing reads it.
         self.fenced_snapshot(|tx| approval_in(tx, id, false))
     }
 
     fn approvals_for_call(
         &self,
+        tenant: &TenantId,
         chain_id: &LeaseId,
         call_hash: &str,
         state: ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| approvals_for_call(tx, chain_id, call_hash, state, false))
     }
 
     fn approvals(
         &self,
+        tenant: &TenantId,
         chain_id: Option<&LeaseId>,
         state: Option<ApprovalState>,
         before: Option<u64>,
         n: usize,
     ) -> Result<Vec<(u64, Approval)>, AuditError> {
+        super::default_only(tenant)?;
         // `position` is an identity column: it follows creation order and is never given
         // twice, even after the newest rows are deleted.
         let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
@@ -227,16 +238,19 @@ impl ApprovalStore for PostgresLeaseStore {
 
     fn decide_approval(
         &self,
+        tenant: &TenantId,
         id: &str,
         grant: bool,
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
+        super::default_only(tenant)?;
         decide_on(self, id, grant, approver, now)
     }
 
     fn take_approval(
         &self,
+        tenant: &TenantId,
         chain_id: &LeaseId,
         lease: &LeaseId,
         call_hash: &str,
@@ -244,12 +258,14 @@ impl ApprovalStore for PostgresLeaseStore {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
+        super::default_only(tenant)?;
         take_on(self, chain_id, lease, call_hash, holder, decision_id, now)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
         &self,
+        tenant: &TenantId,
         id: &str,
         chain_id: &LeaseId,
         lease: &LeaseId,
@@ -258,6 +274,7 @@ impl ApprovalStore for PostgresLeaseStore {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
+        super::default_only(tenant)?;
         take_by_id_on(
             self,
             id,
@@ -270,11 +287,18 @@ impl ApprovalStore for PostgresLeaseStore {
         )
     }
 
-    fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
+    fn restore_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        decision_id: &str,
+    ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         restore_on(self, id, decision_id)
     }
 
-    fn remove_approval(&self, id: &str) -> Result<(), AuditError> {
+    fn remove_approval(&self, tenant: &TenantId, id: &str) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         self.write(|tx| tx.execute("DELETE FROM approvals WHERE id = $1", &[&id]))?;
         Ok(())
     }

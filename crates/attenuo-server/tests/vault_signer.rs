@@ -16,6 +16,7 @@
 mod common;
 mod fake_vault;
 
+use attenuo_audit::ApprovalStore;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -1661,13 +1662,23 @@ async fn an_approval_token_is_signed_by_vault() {
         jkt: None,
         x5t_s256: None,
     };
-    let (a, _) = h.state.unscoped_leases().create_approval(&a).unwrap();
+    let (a, _) = h
+        .state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .create_approval(&a)
+        .unwrap();
     let approver = Approver {
         subject: "urn:attenuo:admin".into(),
         method: ApprovalMethod::AdminToken,
     };
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .decide_approval(&a.id, true, &approver, now)
         .unwrap();
     let (status, v) = h.get_as(&format!("/approvals/{}", a.id), &token).await;

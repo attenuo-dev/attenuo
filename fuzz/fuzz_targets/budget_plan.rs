@@ -28,6 +28,11 @@ use attenuo_core::{Charge, LeaseId, LimitKind};
 use libfuzzer_sys::fuzz_target;
 use time::OffsetDateTime;
 
+/// The tenant the target works in: the stores are raw, so each call names it.
+fn dt() -> attenuo_core::TenantId {
+    attenuo_core::TenantId::default_tenant()
+}
+
 const LEASES: &[&str] = &["root", "child"];
 const CAPS: usize = 2;
 const VALUES: u8 = 4;
@@ -440,12 +445,12 @@ fn snapshot(store: &dyn LeaseStore, maxima: &Maxima) -> (Vec<u64>, Vec<u64>) {
         .iter()
         .map(|&counter| maxima.charge(&Step { counter, amount: 0 }))
         .collect();
-    let values = store.budget_used(&charges).expect("counters read");
+    let values = store.budget_used(&dt(), &charges).expect("counters read");
     let count_probes: Vec<Charge> = counts()
         .into_iter()
         .map(|d| maxima.count_probe(d))
         .collect();
-    let totals = store.budget_used(&count_probes).expect("counts read");
+    let totals = store.budget_used(&dt(), &count_probes).expect("counts read");
     for (d, total) in counts().into_iter().zip(&totals) {
         let rows = universe()
             .iter()
@@ -535,7 +540,7 @@ fn sequence(input: &Input, maxima: &Maxima, sqlite: Option<&SqliteLeaseStore>) {
                 let charges: Vec<Charge> = steps.iter().map(|s| maxima.charge(s)).collect();
                 let outcomes: Vec<_> = stores
                     .iter()
-                    .map(|s| s.charge(&id, &charges, now()))
+                    .map(|s| s.charge(&dt(), &id, &charges, now()))
                     .collect();
                 let already = model.decisions.contains_key(&id);
                 if already && !charges.is_empty() {
@@ -594,7 +599,7 @@ fn sequence(input: &Input, maxima: &Maxima, sqlite: Option<&SqliteLeaseStore>) {
                 };
                 for s in &stores {
                     assert_eq!(
-                        refund_result(s.refund(&id, now())),
+                        refund_result(s.refund(&dt(), &id, now())),
                         expected,
                         "refund result differs from the model"
                     );
@@ -619,8 +624,8 @@ fn sequence(input: &Input, maxima: &Maxima, sqlite: Option<&SqliteLeaseStore>) {
             for i in 0..LEASES.len() {
                 let lease = maxima.lease(i);
                 assert_eq!(
-                    stores[0].budget_summary(&lease).unwrap(),
-                    stores[1].budget_summary(&lease).unwrap(),
+                    stores[0].budget_summary(&dt(), &lease).unwrap(),
+                    stores[1].budget_summary(&dt(), &lease).unwrap(),
                     "the stores summarise differently"
                 );
             }
@@ -637,7 +642,7 @@ fn sequence(input: &Input, maxima: &Maxima, sqlite: Option<&SqliteLeaseStore>) {
     for id in open {
         for s in &stores {
             assert!(matches!(
-                refund_result(s.refund(&id, now())),
+                refund_result(s.refund(&dt(), &id, now())),
                 RefundResult::Restored(_)
             ));
         }

@@ -4,7 +4,7 @@
 //! an outbound argument matched an untrusted result of the run.
 
 use super::*;
-use attenuo_audit::LeaseStore;
+use attenuo_audit::TenantLeaseStore;
 use attenuo_audit::{MemoryAudit, MemoryLeaseStore, SqliteLeaseStore};
 use attenuo_core::fingerprint::fingerprints;
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
@@ -40,7 +40,7 @@ when { context.untrusted_outbound == true && !context.approval.present };
 /// `web/fetch` (read-only, `url` outbound with `#host` unless `outbound` is empty),
 /// `web/fetch_plain` (the same tool without the flag), `mail/read` (a read-only source) and
 /// `mail/send` (destructive, `destination = "to"`, and `link#host` outbound).
-fn pipeline(leases: Arc<dyn LeaseStore>, policy: &str) -> (Pipeline, Arc<MemoryAudit>) {
+fn pipeline(leases: Arc<dyn TenantLeaseStore>, policy: &str) -> (Pipeline, Arc<MemoryAudit>) {
     let fetch = ToolAttrs::new()
         .readonly(true)
         .with_input("url", ArgType::String)
@@ -66,7 +66,7 @@ fn pipeline(leases: Arc<dyn LeaseStore>, policy: &str) -> (Pipeline, Arc<MemoryA
     (p, audit)
 }
 
-fn chain(leases: &dyn LeaseStore, now: OffsetDateTime) -> DelegationChain {
+fn chain(leases: &dyn TenantLeaseStore, now: OffsetDateTime) -> DelegationChain {
     leases
         .register(&LeaseId::new("run"), None, now + Duration::hours(1))
         .unwrap();

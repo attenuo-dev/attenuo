@@ -17,6 +17,7 @@
 
 mod common;
 
+use attenuo_audit::{ApprovalStore, LeaseRegistry};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -2777,11 +2778,17 @@ impl Harness {
             )
             .unwrap();
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .register(&issued.lease, None, issued.expires_at)
             .unwrap();
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .bind(&issued.lease, &issued.chain.digest())
             .unwrap();
         issued.token
@@ -3184,7 +3191,13 @@ impl Harness {
     /// What the lease store recorded of the `cnf` of `token`'s last hop (ADR-0033).
     fn lease_cnf(&self, token: &str) -> LeaseCnf {
         let lease = self.chain(token).hops.last().unwrap().lease.clone();
-        self.state.unscoped_leases().lease_cnf(&lease).unwrap()
+        self.state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .lease_cnf(&lease)
+            .unwrap()
     }
 
     /// Make `token`'s lease look like one issued before schema version 8: delete its
@@ -3203,12 +3216,27 @@ impl Harness {
     /// Store an unbound copy of the pending approval `of`, as a PEP's unsigned chain opened
     /// before ADR-0033 (`binding` `none`): its id.
     fn unbound_twin_of(&self, of: &str) -> String {
-        let mut twin = self.state.unscoped_leases().approval(of).unwrap().unwrap();
+        let mut twin = self
+            .state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .approval(of)
+            .unwrap()
+            .unwrap();
         twin.id = uuid::Uuid::new_v4().to_string();
         twin.decision_id = uuid::Uuid::new_v4().to_string();
         twin.jkt = None;
         twin.x5t_s256 = None;
-        let (stored, created) = self.state.unscoped_leases().create_approval(&twin).unwrap();
+        let (stored, created) = self
+            .state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .create_approval(&twin)
+            .unwrap();
         assert!(created);
         stored.id
     }

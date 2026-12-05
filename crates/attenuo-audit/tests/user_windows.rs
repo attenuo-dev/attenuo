@@ -7,17 +7,15 @@
 
 mod common;
 
-use attenuo_audit::{
-    AuditError, ChargeOutcome, LeaseStore, MemoryLeaseStore, RunLimits, SqliteLeaseStore,
-};
+use attenuo_audit::{AuditError, ChargeOutcome, MemoryLeaseStore, RunLimits, SqliteLeaseStore};
 use attenuo_core::limits::{usage_charges, MAX_LIMIT};
 use attenuo_core::windows::window_charges;
 use attenuo_core::{Charge, LeaseId, LimitKind, ToolCall, WindowCharge, WindowKind};
-use common::{t0, user};
+use common::{t0, user, TestStore};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -47,7 +45,7 @@ fn usage(run: &str, amount: u64) -> Vec<Charge> {
 }
 
 fn charge(
-    store: &dyn LeaseStore,
+    store: &dyn TestStore,
     decision: &str,
     charges: &[Charge],
     windows: &[WindowCharge],

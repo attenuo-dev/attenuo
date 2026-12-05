@@ -5,12 +5,12 @@
 //! records; session bindings; the bounded retention passes. Moved here from
 //! `tests/leases.rs`, unchanged but for the store they open.
 
-use attenuo_audit::{AuditError, LeaseCnf, LeaseSelector, LeaseStatus, LeaseStore, SessionBinding};
+use attenuo_audit::{AuditError, LeaseCnf, LeaseSelector, LeaseStatus, SessionBinding};
 use attenuo_core::LeaseId;
 use time::Duration;
 
 use crate::common::t0;
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 fn id(s: &str) -> LeaseId {
@@ -18,7 +18,7 @@ fn id(s: &str) -> LeaseId {
 }
 
 /// root -> a -> (a1, a2 -> a2x); root -> b. All expire an hour after t0.
-fn tree(store: &dyn LeaseStore) {
+fn tree(store: &dyn Leases) {
     let exp = t0() + Duration::hours(1);
     store.register(&id("root"), None, exp).unwrap();
     store.register(&id("a"), Some(&id("root")), exp).unwrap();
@@ -39,7 +39,7 @@ fn user(s: &str) -> LeaseSelector {
 /// [`tree`] for alice, every lease but `b` with its subject recorded (`b` stands for a lease
 /// registered before subjects were kept); bob's chain `broot -> bchild`; and `legacy`, a root
 /// with no subject.
-fn two_users(store: &dyn LeaseStore) {
+fn two_users(store: &dyn Leases) {
     tree(store);
     for l in ["root", "a", "a1", "a2", "a2x"] {
         store.record_subject(&id(l), "alice").unwrap();
@@ -67,7 +67,7 @@ fn session(s: &str) -> LeaseSelector {
 const GRACE: Duration = Duration::hours(24);
 
 /// Run `prune_sessions` passes of `batch` until one wraps; the total pruned.
-fn prune_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize) -> u64 {
+fn prune_all(s: &dyn Leases, now: time::OffsetDateTime, batch: usize) -> u64 {
     let mut pruned = 0;
     for _ in 0..10_000 {
         let pass = s.prune_sessions(now, GRACE, batch).unwrap();
@@ -84,7 +84,7 @@ fn prune_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize) -> u64
 pub(crate) const RETAIN: Duration = Duration::weeks(1);
 
 /// Run `prune_leases` passes of `batch` until one wraps; the total pruned.
-fn prune_leases_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize) -> u64 {
+fn prune_leases_all(s: &dyn Leases, now: time::OffsetDateTime, batch: usize) -> u64 {
     let mut pruned = 0;
     for _ in 0..10_000 {
         let pass = s.prune_leases(now, RETAIN, batch).unwrap();
@@ -98,7 +98,7 @@ fn prune_leases_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize)
 }
 
 /// Which of `leases` the store still knows.
-pub(crate) fn known(s: &dyn LeaseStore, leases: &[&str]) -> Vec<String> {
+pub(crate) fn known(s: &dyn Leases, leases: &[&str]) -> Vec<String> {
     let ids: Vec<LeaseId> = leases.iter().map(|l| id(l)).collect();
     let refs: Vec<&LeaseId> = ids.iter().collect();
     let status = s.check_all(&refs, t0()).unwrap();
@@ -113,7 +113,7 @@ pub(crate) fn known(s: &dyn LeaseStore, leases: &[&str]) -> Vec<String> {
 /// `w-cN-g0`..`w-cN-g9` (111 leases), all expiring an hour after t0; the root's subject and
 /// a session binding, a child's binding, a grandchild's hop limits. Next to it a live run
 /// `live` > `live-c`. Returns every lease of the wide run, the root first.
-pub(crate) fn wide_run(s: &dyn LeaseStore) -> Vec<String> {
+pub(crate) fn wide_run(s: &dyn Leases) -> Vec<String> {
     let exp = t0() + Duration::hours(1);
     let mut all = vec!["w".to_string()];
     s.register(&id("w"), None, exp).unwrap();
@@ -147,7 +147,7 @@ fn strs(all: &[String]) -> Vec<&str> {
 /// is there as long as any lease of the run is. Returns how many leases of the run are left.
 fn wide_run_is_consistent(
     name: &str,
-    s: &dyn LeaseStore,
+    s: &dyn Leases,
     all: &[String],
     now: time::OffsetDateTime,
 ) -> usize {
@@ -175,7 +175,7 @@ fn wide_run_is_consistent(
 }
 
 /// Passes of 7 until one deletes something (`true`) or the sweep wraps without (`false`).
-pub(crate) fn prune_until_deleting(s: &dyn LeaseStore, now: time::OffsetDateTime) -> bool {
+pub(crate) fn prune_until_deleting(s: &dyn Leases, now: time::OffsetDateTime) -> bool {
     for _ in 0..1000 {
         let pass = s.prune_leases(now, RETAIN, 7).unwrap();
         if pass.pruned > 0 {

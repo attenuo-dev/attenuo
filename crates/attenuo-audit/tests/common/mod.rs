@@ -89,3 +89,15 @@ pub fn wait_for(what: &str, timeout: std::time::Duration, mut done: impl FnMut()
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// A store as the tests written before tenants use it: the scoped traits, which every store
+/// answers for the default tenant in a test build, and the retention passes, which name their
+/// tenant ([`dt`]).
+pub trait TestStore: attenuo_audit::TenantLeaseStore + attenuo_audit::StoreRetention {}
+
+impl<T: attenuo_audit::TenantLeaseStore + attenuo_audit::StoreRetention + ?Sized> TestStore for T {}
+
+/// The default tenant, for the calls that name one.
+pub fn dt() -> attenuo_core::TenantId {
+    attenuo_core::TenantId::default_tenant()
+}

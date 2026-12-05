@@ -13,6 +13,7 @@
 
 mod common;
 
+use attenuo_audit::ApprovalStore;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -239,7 +240,10 @@ impl Harness {
     fn advance_past_expiry(&self, id: &str) {
         let expires_at = self
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .approval(id)
             .unwrap()
             .unwrap()
@@ -389,7 +393,15 @@ async fn pending_and_decided_notices_are_signed_and_carry_no_arguments() {
     let id = h.gated(&token, "alice/secret-repo").await;
 
     let pending = r.wait_for("approval.pending").await;
-    let shown = h.state.unscoped_leases().approval(&id).unwrap().unwrap();
+    let shown = h
+        .state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .approval(&id)
+        .unwrap()
+        .unwrap();
     assert_eq!(pending["approval_id"], id);
     assert_eq!(pending["decision_id"], shown.decision_id);
     assert_eq!(pending["chain_id"], shown.chain_id.0);
@@ -728,7 +740,10 @@ async fn an_approval_that_expired_while_down_gets_its_notice_on_start_once() {
     let id = h.gated(&token, "alice/site").await;
     let expires_at = h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .approval(&id)
         .unwrap()
         .unwrap()

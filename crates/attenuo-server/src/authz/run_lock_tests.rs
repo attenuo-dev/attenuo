@@ -4,7 +4,7 @@
 
 use super::*;
 use attenuo_audit::{Approval, ChargeOutcome, RunLabel};
-use attenuo_audit::{ApprovalStore, LeaseRegistry, RunLimits, RunState, StoreRetention};
+use attenuo_audit::{ApprovalStore, LeaseRegistry, RunLimits, RunState};
 use attenuo_audit::{
     Approver, AuditError, CounterSummary, HopLimit, LeaseStatus, MemoryAudit, MemoryLeaseStore,
     SpanHit,
@@ -353,35 +353,6 @@ impl RunLimits for Rendezvous {
 
     fn budget_summary(&self, l: &LeaseId) -> Result<Vec<CounterSummary>, AuditError> {
         self.inner.budget_summary(l)
-    }
-}
-
-impl StoreRetention for Rendezvous {
-    fn prune_sessions(
-        &self,
-        n: OffsetDateTime,
-        r: time::Duration,
-        m: usize,
-    ) -> Result<attenuo_audit::SessionPrune, AuditError> {
-        self.inner.prune_sessions(n, r, m)
-    }
-
-    fn prune_leases(
-        &self,
-        n: OffsetDateTime,
-        r: time::Duration,
-        m: usize,
-    ) -> Result<attenuo_audit::LeasePrune, AuditError> {
-        self.inner.prune_leases(n, r, m)
-    }
-
-    fn prune_run_state(
-        &self,
-        n: OffsetDateTime,
-        r: time::Duration,
-        m: usize,
-    ) -> Result<attenuo_audit::RunStatePrune, AuditError> {
-        self.inner.prune_run_state(n, r, m)
     }
 }
 
@@ -1161,4 +1132,33 @@ fn an_unreadable_token_binding_refuses_only_an_unsigned_chain_adr0033() {
     let d = p.decide_with(&chain, &call, &presented, now);
     assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED, "{d:#?}");
     assert!(d.approval.is_some());
+}
+
+/// ADR-0039, plan PR 3: the run and user lock stripes. The default tenant keeps the input it
+/// had before tenants (the chain id; `[issuer, subject]`), so a single-tenant server
+/// serialises the same runs and users together; any other tenant's input holds the tenant,
+/// so two tenants' runs or users of one name do not share a stripe by that name. The values
+/// are pinned against SHA-256 computed apart from this code.
+#[test]
+fn lock_stripes_keep_the_default_input_and_take_the_tenant_for_others() {
+    use super::pipeline::run_stripe;
+    use super::windows::user_stripe;
+    let default = attenuo_core::TenantId::default_tenant();
+    let team = attenuo_core::TenantId::parse("team-a").unwrap();
+    for (chain, theirs, ours) in [
+        ("chain-1", 209, 579),
+        ("chain-2", 865, 722),
+        ("run-xyz", 512, 279),
+    ] {
+        assert_eq!(run_stripe(&default, chain, 1024), theirs, "{chain}");
+        assert_eq!(run_stripe(&team, chain, 1024), ours, "{chain}");
+    }
+    let user = OriginatingUser {
+        issuer: "https://idp.example".into(),
+        subject: "alice".into(),
+        authenticated_at: OffsetDateTime::UNIX_EPOCH,
+        attributes: Default::default(),
+    };
+    assert_eq!(user_stripe(&default, &user, 1024), 259);
+    assert_eq!(user_stripe(&team, &user, 1024), 311);
 }

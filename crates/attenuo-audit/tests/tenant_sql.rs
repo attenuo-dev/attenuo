@@ -1,0 +1,265 @@
+//! Every piece of SQL in the SQLite store's code that names a lease-store table also names
+//! `tenant` (ADR-0039, plan PR 3), so that a statement cannot read or change another
+//! tenant's rows by leaving the filter out. [`NO_TENANT`] lists the few statements that work
+//! across every tenant on purpose, each with the reason.
+//!
+//! The sources are `attenuo-audit/src/sqlite.rs` and `attenuo-audit/src/sqlite/`, without
+//! test code (see `tests/source_scan/mod.rs`) and without `migrations.rs` and `schema.rs`,
+//! which make the tables. A literal is SQL that names a table when `FROM`, `JOIN`, `INTO` or
+//! `UPDATE` (any case) is followed by the name of a table of [`TABLES`], or by `{` (a table
+//! name filled in at run time). Each such literal must hold the word `tenant`, or contain the
+//! snippet of exactly one entry of [`NO_TENANT`] in that file; each entry must be found
+//! exactly once.
+//!
+//! What it cannot see: a word `tenant` that is in the literal but does not filter (a column
+//! list only); a statement split over several literals (each is checked alone); and the
+//! Postgres store, which keeps only the default tenant in this release (`postgres::default_only`
+//! refuses any other) and has no `tenant` column yet. That a filter is right, not only
+//! present, is the job of the conformance cases (`tests/conformance/cases/tenants.rs`).
+
+mod source_scan;
+
+use source_scan::{ident_byte, literals, workspace_sources};
+
+/// The lease-store tables of the SQLite store that hold a `tenant` column.
+const TABLES: &[&str] = &[
+    "leases",
+    "lease_bindings",
+    "lease_subjects",
+    "lease_resources",
+    "lease_cnf",
+    "hop_limits",
+    "run_labels",
+    "run_spans",
+    "run_span_counts",
+    "approvals",
+    "budget_counters",
+    "budget_charges",
+    "user_windows",
+    "user_window_charges",
+    "lease_sessions",
+];
+
+/// `(file under crates, snippet, why it needs no tenant)`.
+const NO_TENANT: &[(&str, &str, &str)] = &[
+    (
+        "attenuo-audit/src/sqlite/leases.rs",
+        "SELECT EXISTS (SELECT 1 FROM run_span_counts)",
+        "a check of the whole table for the `testing` hook that reports whether any run has \
+         a span count; it reads no row's data and serves no tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/retention.rs",
+        "FROM leases l WHERE l.parent IS NULL",
+        "audit retention: the oldest audit record any live top lease still needs. The audit \
+         chain is shared by every tenant, so the floor must count the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/compact.rs",
+        "SELECT * FROM {} ORDER BY {}",
+        "`attenuo store compact`: the copy of every table, row for row, into the new file. It \
+         copies the whole file, every tenant's rows with their `tenant`",
+    ),
+    (
+        "attenuo-audit/src/sqlite/compact.rs",
+        "SELECT {alias}, * FROM {} ORDER BY {alias}",
+        "`attenuo store compact`: the same copy, for a table read with its rowid",
+    ),
+    (
+        "attenuo-audit/src/sqlite/import_source.rs",
+        "SELECT {} FROM {} {filter} ORDER BY {}",
+        "`attenuo store import`: reads every row of the file for the copy to Postgres. The \
+         open has already refused a file that holds a row of any tenant but the default one \
+         (`other_tenant`), so every row read is the default tenant's",
+    ),
+    (
+        "attenuo-audit/src/sqlite/span_counts.rs",
+        "DELETE FROM run_span_counts",
+        "the repair at open of rows that are not well formed (a count that is not a positive \
+         integer); it runs before any tenant is served and is right for every tenant",
+    ),
+];
+
+/// The SQLite store's sources, as `(path under crates, text)`.
+fn sqlite_sources() -> Vec<(String, String)> {
+    workspace_sources()
+        .into_iter()
+        .filter(|(name, _)| {
+            (name == "attenuo-audit/src/sqlite.rs" || name.starts_with("attenuo-audit/src/sqlite/"))
+                && !name.ends_with("/migrations.rs")
+                && !name.ends_with("/schema.rs")
+        })
+        .collect()
+}
+
+/// Whether the word `w` starts at `at` in `lower`, as a whole word.
+fn word_at(lower: &str, at: usize, w: &str) -> bool {
+    let b = lower.as_bytes();
+    lower[at..].starts_with(w)
+        && (at == 0 || !ident_byte(b[at - 1]))
+        && b.get(at + w.len()).is_none_or(|&c| !ident_byte(c))
+}
+
+/// Whether `s` is SQL that names a table of [`TABLES`] (or one filled in at run time).
+fn names_table(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let words = ["from", "join", "into", "update"];
+    lower.char_indices().any(|(at, _)| {
+        words.iter().any(|w| {
+            if !word_at(&lower, at, w) {
+                return false;
+            }
+            let rest = lower[at + w.len()..].trim_start();
+            // A quoted name, as written in the literal: `"name"` or `\"name\"`.
+            let rest = rest.strip_prefix('\\').unwrap_or(rest);
+            let rest = rest.strip_prefix('"').unwrap_or(rest);
+            let at_rest = lower.len() - rest.len();
+            rest.starts_with('{') || TABLES.iter().any(|t| word_at(&lower, at_rest, t))
+        })
+    })
+}
+
+fn names_tenant(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower
+        .match_indices("tenant")
+        .any(|(at, _)| word_at(&lower, at, "tenant"))
+}
+
+/// The problems: literals that name a table but not `tenant` and are not listed, and entries
+/// found other than once.
+fn check(found: &[(String, usize, String)], known: &[(&str, &str, &str)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut used = vec![0usize; known.len()];
+    for (file, line, s) in found {
+        if names_tenant(s) {
+            continue;
+        }
+        let hits: Vec<usize> = known
+            .iter()
+            .enumerate()
+            .filter(|(_, (f, snippet, _))| f == file && s.contains(snippet))
+            .map(|(k, _)| k)
+            .collect();
+        match hits.as_slice() {
+            [k] => used[*k] += 1,
+            [] => problems.push(format!(
+                "{file}:{line}: SQL that names a lease-store table but not `tenant`: {s:?}. \
+                 Filter it on the tenant of the handle, or, if it must work across every \
+                 tenant, list it in NO_TENANT with the reason"
+            )),
+            _ => problems.push(format!(
+                "{file}:{line}: more than one entry of NO_TENANT matches {s:?}"
+            )),
+        }
+    }
+    for (k, (file, snippet, _)) in known.iter().enumerate() {
+        if used[k] != 1 {
+            problems.push(format!(
+                "{file}: the entry {snippet:?} was found {} times, not once",
+                used[k]
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn every_sqlite_statement_on_a_lease_store_table_names_the_tenant() {
+    let files = sqlite_sources();
+    for must in [
+        "attenuo-audit/src/sqlite/leases.rs",
+        "attenuo-audit/src/sqlite/budgets.rs",
+        "attenuo-audit/src/sqlite/approvals.rs",
+        "attenuo-audit/src/sqlite/span_counts.rs",
+        "attenuo-audit/src/sqlite/retention.rs",
+    ] {
+        assert!(files.iter().any(|(n, _)| n == must), "no source {must}");
+    }
+    let found = literals(&files, names_table).unwrap();
+    let problems = check(&found, NO_TENANT);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let with_tenant = found.iter().filter(|f| names_tenant(&f.2)).count();
+    // A floor, so that a scan that stops finding the SQL fails: 93 statements name the
+    // tenant when this was written.
+    assert!(
+        with_tenant >= 90,
+        "found only {with_tenant} statements that name the tenant ({} in all)",
+        found.len()
+    );
+    println!(
+        "{} statements on lease-store tables; {with_tenant} name the tenant, {} are listed",
+        found.len(),
+        found.len() - with_tenant
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Self-tests.
+
+fn scan(text: &str) -> Vec<(String, usize, String)> {
+    literals(&[("a.rs".to_string(), text.to_string())], names_table).unwrap()
+}
+
+#[test]
+fn the_scan_finds_table_sql_and_only_that() {
+    let text = r####"
+const A: &str = "SELECT id FROM leases WHERE id = ?1";
+const B: &str = "delete from LEASE_SESSIONS where session = ?1";
+const C: &str = "INSERT INTO \"budget_counters\" (key) VALUES (?1)";
+const D: &str = "UPDATE hop_limits SET n = 1";
+const E: &str = "SELECT 1 FROM audit WHERE seq = ?1";
+const F: &str = "SELECT x FROM leases_old";
+const G: &str = "DELETE FROM {table} WHERE id = ?1";
+const H: &str = "leases";
+const I: &str = "SELECT a FROM t JOIN run_spans s ON s.chain_id = t.id";
+"####;
+    let found: Vec<String> = scan(text).into_iter().map(|f| f.2).collect();
+    assert_eq!(
+        found,
+        [
+            "SELECT id FROM leases WHERE id = ?1",
+            "delete from LEASE_SESSIONS where session = ?1",
+            r#"INSERT INTO \"budget_counters\" (key) VALUES (?1)"#,
+            "UPDATE hop_limits SET n = 1",
+            "DELETE FROM {table} WHERE id = ?1",
+            "SELECT a FROM t JOIN run_spans s ON s.chain_id = t.id",
+        ]
+    );
+}
+
+#[test]
+fn a_statement_without_the_tenant_fails_and_a_listed_one_passes() {
+    let known = &[("a.rs", "FROM leases l WHERE l.parent IS NULL", "why")];
+    let ok = scan(
+        "const A: &str = \"SELECT id FROM leases WHERE tenant = ?2 AND id = ?1\";\n\
+         const B: &str = \"SELECT MIN(x) FROM leases l WHERE l.parent IS NULL\";",
+    );
+    assert!(check(&ok, known).is_empty());
+    // The filter left out of one statement.
+    let bad = scan(
+        "const A: &str = \"SELECT id FROM leases WHERE id = ?1\";\n\
+         const B: &str = \"SELECT MIN(x) FROM leases l WHERE l.parent IS NULL\";",
+    );
+    let p = check(&bad, known);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].starts_with("a.rs:1") && p[0].contains("not `tenant`"),
+        "{p:?}"
+    );
+    // A word that only holds `tenant` is not the word.
+    let near = scan("const A: &str = \"SELECT tenants FROM leases WHERE id = ?1\";");
+    assert_eq!(check(&near, &[]).len(), 1);
+    // The listed one gone: the entry is stale.
+    let p = check(&[], known);
+    assert!(p[0].contains("found 0 times"), "{p:?}");
+}
+
+#[test]
+fn the_scan_reads_the_sqlite_store_only() {
+    let names: Vec<String> = sqlite_sources().into_iter().map(|f| f.0).collect();
+    assert!(names.iter().any(|n| n == "attenuo-audit/src/sqlite.rs"));
+    assert!(!names.iter().any(|n| n.ends_with("sqlite/migrations.rs")));
+    assert!(!names.iter().any(|n| n.ends_with("sqlite/schema.rs")));
+    assert!(!names.iter().any(|n| n.contains("/postgres")));
+}

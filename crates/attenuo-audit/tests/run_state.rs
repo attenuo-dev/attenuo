@@ -6,15 +6,15 @@
 mod common;
 
 use attenuo_audit::{
-    Approval, ApprovalMethod, ApprovalState, Approver, AuditError, LeaseStore, MemoryLeaseStore,
-    RunStatePrune, SqliteLeaseStore,
+    Approval, ApprovalMethod, ApprovalState, Approver, AuditError, MemoryLeaseStore, RunStatePrune,
+    SqliteLeaseStore,
 };
 use attenuo_core::{Charge, LeaseId, LimitKind};
-use common::{chain, t0};
+use common::{chain, t0, TestStore};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -93,10 +93,12 @@ fn operator() -> Approver {
 }
 
 /// Run passes of `batch` until one wraps; what they deleted in total.
-fn prune_all(s: &dyn LeaseStore, now: OffsetDateTime, batch: usize) -> RunStatePrune {
+fn prune_all(s: &dyn TestStore, now: OffsetDateTime, batch: usize) -> RunStatePrune {
     let mut total = RunStatePrune::default();
     for _ in 0..10_000 {
-        let p = s.prune_run_state(now, RETAIN, batch).unwrap();
+        let p = s
+            .prune_run_state(&common::dt(), now, RETAIN, batch)
+            .unwrap();
         assert!(p.examined <= batch as u64, "{p:?}");
         total.examined += p.examined;
         total.pruned_counters += p.pruned_counters;
@@ -111,7 +113,7 @@ fn prune_all(s: &dyn LeaseStore, now: OffsetDateTime, batch: usize) -> RunStateP
 }
 
 /// (counters, charges, approvals) deleted by a full sweep.
-fn sweep(s: &dyn LeaseStore, now: OffsetDateTime) -> (u64, u64, u64) {
+fn sweep(s: &dyn TestStore, now: OffsetDateTime) -> (u64, u64, u64) {
     let p = prune_all(s, now, 1000);
     (p.pruned_counters, p.pruned_charges, p.pruned_approvals)
 }
@@ -119,7 +121,7 @@ fn sweep(s: &dyn LeaseStore, now: OffsetDateTime) -> (u64, u64, u64) {
 /// alice's run `r` -> `c` (expiring an hour after t0): two charged decisions, `d1` at t0 on
 /// both hops and `d2` ten minutes later on `c`; three approvals made by `c`, granted then
 /// consumed, declined, and granted but never used.
-fn alice_run(s: &dyn LeaseStore) {
+fn alice_run(s: &dyn TestStore) {
     let exp = t0() + Duration::hours(1);
     s.register(&id("r"), None, exp).unwrap();
     s.register(&id("c"), Some(&id("r")), exp).unwrap();
@@ -145,7 +147,7 @@ fn alice_run(s: &dyn LeaseStore) {
     assert!(used.consumed().is_some());
 }
 
-fn approval_ids(s: &dyn LeaseStore, ns: &[u32]) -> Vec<u32> {
+fn approval_ids(s: &dyn TestStore, ns: &[u32]) -> Vec<u32> {
     ns.iter()
         .copied()
         .filter(|n| {
@@ -193,6 +195,7 @@ fn state_of_a_pruned_run_is_kept_within_the_retention_and_deleted_past_it() {
         s.refund("d2", t0() + Duration::days(2)).unwrap();
         let pruned = s
             .prune_leases(
+                &common::dt(),
                 revoked + LEASE_RETAIN + Duration::seconds(1),
                 LEASE_RETAIN,
                 100,
@@ -262,7 +265,9 @@ fn a_granted_unconsumed_approval_of_a_live_run_is_kept() {
         s.decide_approval(&a.id, true, &operator(), t0() + Duration::seconds(5))
             .unwrap();
         for now in [t0() + Duration::seconds(30), t0() + Duration::weeks(1000)] {
-            let p = s.prune_run_state(now, Duration::seconds(1), 100).unwrap();
+            let p = s
+                .prune_run_state(&common::dt(), now, Duration::seconds(1), 100)
+                .unwrap();
             assert_eq!(p.pruned_approvals, 0, "{name}");
             assert!(p.wrapped, "{name}");
         }
@@ -294,7 +299,12 @@ fn a_refund_of_a_pruned_charge_is_refused_as_unknown() {
         s.charge("d1", &[calls("gone"), sum("gone", 7)], t0())
             .unwrap();
         let p = s
-            .prune_run_state(t0() + RETAIN + Duration::seconds(1), RETAIN, 100)
+            .prune_run_state(
+                &common::dt(),
+                t0() + RETAIN + Duration::seconds(1),
+                RETAIN,
+                100,
+            )
             .unwrap();
         assert_eq!((p.pruned_charges, p.pruned_counters), (1, 2), "{name}");
         for _ in 0..2 {

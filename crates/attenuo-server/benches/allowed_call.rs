@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use attenuo_audit::{
-    ApprovalStore, Durability, LeaseStore, SqliteAudit, SqliteLeaseStore,
+    ApprovalStore, Durability, SqliteAudit, SqliteLeaseStore, TenantLeaseStore,
     DEFAULT_WAL_CHECKPOINT_INTERVAL,
 };
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser, ToolCall};
@@ -45,7 +45,7 @@ fn percentile(sorted: &[StdDuration], p: f64) -> StdDuration {
 fn chains_for(
     issuer: &Issuer,
     verifier: &attenuo_token::Verifier,
-    leases: &dyn LeaseStore,
+    leases: &dyn TenantLeaseStore,
     n: usize,
     now: OffsetDateTime,
 ) -> Vec<attenuo_core::DelegationChain> {

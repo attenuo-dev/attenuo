@@ -8,7 +8,7 @@
 
 use attenuo_audit::{
     ordinary_tail_limit, Approval, ApprovalMethod, ApprovalState, Approver, AuditError,
-    LeaseSelector, LeaseStore,
+    LeaseSelector,
 };
 use attenuo_core::{Charge, LeaseId, LimitKind};
 use serde_json::json;
@@ -16,7 +16,7 @@ use time::Duration;
 
 use crate::cases::signed_log::{checkpoint_seqs, fill, fill_signed, head, signed};
 use crate::common::{chain, record, t0, wait_for};
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::support::revocation;
 
 fn id(s: &str) -> LeaseId {
@@ -68,7 +68,7 @@ fn user() -> Approver {
     }
 }
 
-fn setup(leases: &dyn LeaseStore) {
+fn setup(leases: &dyn Leases) {
     let exp = t0() + Duration::hours(1);
     leases.register(&id("l1"), None, exp).unwrap();
     leases.register(&id("l2"), Some(&id("l1")), exp).unwrap();

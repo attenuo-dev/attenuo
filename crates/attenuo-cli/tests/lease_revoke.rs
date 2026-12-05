@@ -5,6 +5,7 @@
 
 mod common;
 
+use attenuo_audit::RunState;
 use std::process::{Command, Output};
 
 use attenuo_core::LeaseId;
@@ -127,7 +128,10 @@ async fn lease_revoke_by_user_by_chain_and_by_session() {
     let (carol_root, carol_child) = &minted[2];
     let sid = "cli-test-session-1";
     let bound = state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .record_session(
             &session_digest(sid),
             "github",

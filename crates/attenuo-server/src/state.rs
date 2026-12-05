@@ -51,7 +51,7 @@ pub struct AppState {
     /// Change units over [`leases`](Self::leases) and [`audit`](Self::audit): a change and
     /// its audit records commit together on Postgres, and one after the other on SQLite
     /// (plan PR 7b-2c). Unscoped and private, as those two: [`AppState::unscoped_recorded`].
-    recorded: Arc<dyn attenuo_audit::RecordedChanges>,
+    recorded: Arc<dyn attenuo_audit::RecordedChangesIn>,
     /// `[leases] session_retention_seconds`; `None` when session bindings are never pruned.
     pub session_retention: Option<Duration>,
     /// `[leases] retention_seconds`; `None` when lease trees are never pruned.
@@ -522,6 +522,7 @@ impl AppState {
         };
         let mut pipeline = Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
             .with_recorded(stores.recorded.clone())
+            .with_tenant(stores.leases.tenant().clone())
             // Postgres cannot record U+0000: a rejection record names the caller's text
             // without it (the request is refused either way).
             .with_nul_free_rejections(leadership.has_lease())
@@ -745,7 +746,7 @@ impl AppState {
     /// The unscoped change units over [`AppState::unscoped_leases`] and
     /// [`AppState::unscoped_audit`]. For platform jobs and tests; a request handler takes
     /// [`TenantStores::recorded`].
-    pub fn unscoped_recorded(&self) -> &Arc<dyn attenuo_audit::RecordedChanges> {
+    pub fn unscoped_recorded(&self) -> &Arc<dyn attenuo_audit::RecordedChangesIn> {
         &self.recorded
     }
 
@@ -1350,7 +1351,7 @@ fn watch_db_size(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 type OpenedStores = (
     Arc<dyn AuditStore>,
     Arc<dyn ServerStore>,
-    Arc<dyn attenuo_audit::RecordedChanges>,
+    Arc<dyn attenuo_audit::RecordedChangesIn>,
     Option<attenuo_audit::WriterFence>,
     crate::cluster::Leadership,
 );
@@ -1360,7 +1361,7 @@ type OpenedStores = (
 fn two_step(
     audit: &Arc<dyn AuditStore>,
     leases: &Arc<dyn ServerStore>,
-) -> Arc<dyn attenuo_audit::RecordedChanges> {
+) -> Arc<dyn attenuo_audit::RecordedChangesIn> {
     let log: Arc<dyn attenuo_audit::AuditLog> = audit.clone();
     let leases: Arc<dyn attenuo_audit::LeaseStore> = leases.clone();
     Arc::new(attenuo_audit::TwoStep::new(leases, log))
@@ -1796,7 +1797,7 @@ fn open_postgres(
         Err(e) => tracing::debug!(error = %e, "unverified key ids not read at start"),
     }
     // Each change and its records commit in one transaction (plan PR 7b-2c).
-    let recorded: Arc<dyn attenuo_audit::RecordedChanges> = audit.clone();
+    let recorded: Arc<dyn attenuo_audit::RecordedChangesIn> = audit.clone();
     let audit: Arc<dyn AuditStore> = audit;
     let leases: Arc<dyn ServerStore> = Arc::new(leases);
     Ok((audit, leases, recorded, None, leadership))

@@ -156,6 +156,22 @@ pub(crate) fn replication_role_refused(found: &str) -> AuditError {
     ))
 }
 
+/// The tenants this store keeps: the default tenant only, until its tables carry the tenant
+/// column (multi-tenancy plan, PR 3, "As built"; the SQLite and memory stores have it). A call
+/// for any other tenant is refused before it reads or writes a row, so no other tenant's call
+/// can reach the default tenant's rows.
+pub(crate) fn default_only(tenant: &attenuo_core::TenantId) -> Result<(), AuditError> {
+    if tenant.is_default() {
+        Ok(())
+    } else {
+        Err(AuditError::Storage(format!(
+            "tenant `{}`: the Postgres store keeps the default tenant only for now (multi-tenancy \
+             plan, PR 3)",
+            tenant.as_str()
+        )))
+    }
+}
+
 /// The budget keys as one text, to compare (`key=value` lines, in key order).
 fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String {
     keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()

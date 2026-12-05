@@ -3,6 +3,7 @@
 
 mod common;
 
+use attenuo_audit::RunState;
 use std::sync::Arc;
 
 use attenuo_proxy::testing::{spawn_router, Spawned};
@@ -840,7 +841,10 @@ async fn session_revocation_on_the_console_previews_without_allow_write_and_revo
         let h = Harness::start(allow_write).await;
         let lease = h.mint_root().await;
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .record_session(
                 &session_digest(RAW),
                 "github",

@@ -11,6 +11,7 @@
 mod audit_common;
 mod common;
 
+use attenuo_audit::LeaseRegistry;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,11 +106,17 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     let now = OffsetDateTime::now_utc();
     let (root, child) = (LeaseId::new("l1"), LeaseId::new("l2"));
     state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(&root, None, now + Duration::hours(1))
         .unwrap();
     state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .register(&child, Some(&root), now + Duration::hours(1))
         .unwrap();
     for i in 0..300 {
@@ -184,10 +191,19 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
 
     // After the backup: a revocation, and the head moves on.
     state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .revoke(&root, "after the backup", now)
         .unwrap();
-    assert!(!state.unscoped_leases().is_active(&child, now).unwrap());
+    assert!(!state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .is_active(&child, now)
+        .unwrap());
     let head_before_stop = state.unscoped_audit().head().unwrap().unwrap().seq;
     assert!(head_before_stop > entries);
     assert!(written as u64 >= entries);
@@ -215,8 +231,20 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     );
     // The revocation made after the backup is not in it: both leases are live again.
     let later = OffsetDateTime::now_utc();
-    assert!(state.unscoped_leases().is_active(&root, later).unwrap());
-    assert!(state.unscoped_leases().is_active(&child, later).unwrap());
+    assert!(state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .is_active(&root, later)
+        .unwrap());
+    assert!(state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .is_active(&child, later)
+        .unwrap());
     stop(server, state).await;
 }
 
@@ -334,7 +362,10 @@ async fn a_span_count_only_mismatch_says_the_copy_is_usable() {
     stop(server, state).await;
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute("INSERT INTO run_span_counts VALUES ('run-ghost', 5)", [])
+        .execute(
+            "INSERT INTO run_span_counts (chain_id, spans) VALUES ('run-ghost', 5)",
+            [],
+        )
         .unwrap();
     let copy = dir.path().join("copy.sqlite");
     let t = assert_exit(&backup(&db, &copy, false).await, 2);

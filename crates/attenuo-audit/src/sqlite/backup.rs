@@ -358,7 +358,10 @@ fn copy_and_check(src: &Connection, tmp: &Path) -> Result<Checked, BackupError> 
         return Err(BackupError::Mismatch { mismatches });
     }
     let problems = checkpoint_problems(&dst)?;
-    let span_counts = super::span_counts::mismatches(&dst)?;
+    let span_counts: Vec<SpanCountMismatch> = super::span_counts::mismatches(&dst, None)?
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
     let newest: Option<(i64, String)> = dst
         .query_row(
             "SELECT seq, head_hash FROM checkpoints ORDER BY seq DESC LIMIT 1",

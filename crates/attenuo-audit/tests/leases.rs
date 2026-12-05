@@ -6,15 +6,16 @@ mod common;
 
 use attenuo_audit::{
     AuditError, AuditLog, AuditSink, Holder, IssuedLease, IssuedRecords, LeaseCnf, LeaseNode,
-    LeasePrune, LeaseRegistry, LeaseSelector, LeaseStore, LeaseSubtree, LeaseTree,
-    MemoryLeaseStore, RunState, SqliteAudit, SqliteLeaseStore,
+    LeasePrune, LeaseRegistry, LeaseSelector, LeaseSubtree, LeaseTree, MemoryLeaseStore, RunState,
+    SqliteAudit, SqliteLeaseStore,
 };
 use attenuo_core::LeaseId;
 use attenuo_core::{Decision, DelegationChain, RecordKind};
 use common::t0;
+use common::TestStore;
 use time::Duration;
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -29,7 +30,7 @@ fn id(s: &str) -> LeaseId {
 }
 
 /// root -> a -> (a1, a2 -> a2x); root -> b. All expire an hour after t0.
-fn tree(store: &dyn LeaseStore) {
+fn tree(store: &dyn TestStore) {
     let exp = t0() + Duration::hours(1);
     store.register(&id("root"), None, exp).unwrap();
     store.register(&id("a"), Some(&id("root")), exp).unwrap();
@@ -141,7 +142,7 @@ impl Both {
         }
     }
 
-    fn each(&self) -> [(&'static str, &dyn LeaseStore); 2] {
+    fn each(&self) -> [(&'static str, &dyn TestStore); 2] {
         [("memory", &self.memory), ("sqlite", &self.sqlite)]
     }
 
@@ -375,7 +376,7 @@ fn chain(s: &str) -> LeaseSelector {
 /// [`tree`] for alice, every lease but `b` with its subject recorded (`b` stands for a lease
 /// registered before subjects were kept); bob's chain `broot -> bchild`; and `legacy`, a root
 /// with no subject.
-fn two_users(store: &dyn LeaseStore) {
+fn two_users(store: &dyn TestStore) {
     tree(store);
     for l in ["root", "a", "a1", "a2", "a2x"] {
         store.record_subject(&id(l), "alice").unwrap();
@@ -639,10 +640,10 @@ fn sqlite_store_from_before_subjects_gains_the_table_at_open() {
             // An older server's file: no table, no replay table (schema version 3), no anchor
             // table (version 5), no resources table (version 7), no cnf table (version 8), and
             // no schema version.
-            c.execute_batch(
+            c.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
                 "DROP TABLE lease_subjects; DROP TABLE used_credentials; \
                  DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
-                 PRAGMA user_version = 0;",
+                 PRAGMA user_version = 0;"),
             )?;
             Ok(())
         })
@@ -759,10 +760,10 @@ fn sqlite_store_from_before_sessions_gains_the_table_at_open() {
             // An older server's file: no table, no replay table (schema version 3), no
             // subject issuer (version 4), no anchor table (version 5), no resources table
             // (version 7), no cnf table (version 8), and no schema version.
-            c.execute_batch(
+            c.execute_batch(&(attenuo_audit::sqlite::undo_tenant_column_sql() +
                 "DROP TABLE lease_sessions; DROP TABLE used_credentials; \
                  DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
-                 ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
+                 ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;"),
             )?;
             Ok(())
         })
@@ -785,10 +786,10 @@ fn sqlite_store_from_before_sessions_gains_the_table_at_open() {
 const GRACE: Duration = Duration::hours(24);
 
 /// Run `prune_sessions` passes of `batch` until one wraps; the total pruned.
-fn prune_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize) -> u64 {
+fn prune_all(s: &dyn TestStore, now: time::OffsetDateTime, batch: usize) -> u64 {
     let mut pruned = 0;
     for _ in 0..10_000 {
-        let pass = s.prune_sessions(now, GRACE, batch).unwrap();
+        let pass = s.prune_sessions(&common::dt(), now, GRACE, batch).unwrap();
         assert!(pass.examined <= batch as u64 && pass.pruned <= pass.examined);
         pruned += pass.pruned;
         if pass.wrapped {
@@ -818,10 +819,10 @@ fn a_session_of_an_unknown_chain_is_pruned() {
 const RETAIN: Duration = Duration::weeks(1);
 
 /// Run `prune_leases` passes of `batch` until one wraps; the total pruned.
-fn prune_leases_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize) -> u64 {
+fn prune_leases_all(s: &dyn TestStore, now: time::OffsetDateTime, batch: usize) -> u64 {
     let mut pruned = 0;
     for _ in 0..10_000 {
-        let pass = s.prune_leases(now, RETAIN, batch).unwrap();
+        let pass = s.prune_leases(&common::dt(), now, RETAIN, batch).unwrap();
         assert!(pass.examined <= batch as u64, "{pass:?}");
         pruned += pass.pruned;
         if pass.wrapped {
@@ -832,7 +833,7 @@ fn prune_leases_all(s: &dyn LeaseStore, now: time::OffsetDateTime, batch: usize)
 }
 
 /// Which of `leases` the store still knows.
-fn known(s: &dyn LeaseStore, leases: &[&str]) -> Vec<String> {
+fn known(s: &dyn TestStore, leases: &[&str]) -> Vec<String> {
     let ids: Vec<LeaseId> = leases.iter().map(|l| id(l)).collect();
     let refs: Vec<&LeaseId> = ids.iter().collect();
     let status = s.check_all(&refs, t0()).unwrap();
@@ -984,7 +985,7 @@ fn a_lease_whose_parent_is_gone_is_pruned_as_its_own_tree() {
 /// `w-cN-g0`..`w-cN-g9` (111 leases), all expiring an hour after t0; the root's subject and
 /// a session binding, a child's binding, a grandchild's hop limits. Next to it a live run
 /// `live` > `live-c`. Returns every lease of the wide run, the root first.
-fn wide_run(s: &dyn LeaseStore) -> Vec<String> {
+fn wide_run(s: &dyn TestStore) -> Vec<String> {
     let exp = t0() + Duration::hours(1);
     let mut all = vec!["w".to_string()];
     s.register(&id("w"), None, exp).unwrap();
@@ -1018,7 +1019,7 @@ fn strs(all: &[String]) -> Vec<&str> {
 /// is there as long as any lease of the run is. Returns how many leases of the run are left.
 fn wide_run_is_consistent(
     name: &str,
-    s: &dyn LeaseStore,
+    s: &dyn TestStore,
     all: &[String],
     now: time::OffsetDateTime,
 ) -> usize {
@@ -1060,7 +1061,7 @@ fn a_wide_run_is_pruned_over_several_passes_never_partly_live() {
         let mut passes: Vec<LeasePrune> = Vec::new();
         let mut walked_before_delete = 0;
         loop {
-            let pass = s.prune_leases(now, RETAIN, 7).unwrap();
+            let pass = s.prune_leases(&common::dt(), now, RETAIN, 7).unwrap();
             assert!(
                 pass.examined + pass.walked + pass.pruned <= 7,
                 "{name}: {pass:?}"
@@ -1090,9 +1091,9 @@ fn a_wide_run_is_pruned_over_several_passes_never_partly_live() {
 }
 
 /// Passes of 7 until one deletes something (`true`) or the sweep wraps without (`false`).
-fn prune_until_deleting(s: &dyn LeaseStore, now: time::OffsetDateTime) -> bool {
+fn prune_until_deleting(s: &dyn TestStore, now: time::OffsetDateTime) -> bool {
     for _ in 0..1000 {
-        let pass = s.prune_leases(now, RETAIN, 7).unwrap();
+        let pass = s.prune_leases(&common::dt(), now, RETAIN, 7).unwrap();
         if pass.pruned > 0 {
             return true;
         }
@@ -1104,9 +1105,9 @@ fn prune_until_deleting(s: &dyn LeaseStore, now: time::OffsetDateTime) -> bool {
 }
 
 /// The first pass that walks part of the wide run (and deletes nothing).
-fn start_walk(name: &str, s: &dyn LeaseStore, now: time::OffsetDateTime) {
+fn start_walk(name: &str, s: &dyn TestStore, now: time::OffsetDateTime) {
     for _ in 0..10 {
-        let pass = s.prune_leases(now, RETAIN, 7).unwrap();
+        let pass = s.prune_leases(&common::dt(), now, RETAIN, 7).unwrap();
         assert_eq!(pass.pruned, 0, "{name}");
         if pass.walked > 0 {
             return;
@@ -1154,7 +1155,7 @@ fn writes_during_a_wide_runs_walk_keep_it_whole() {
         all.push("w-late".into());
         let mut pruned = 0;
         for _ in 0..1000 {
-            let pass = s.prune_leases(now, RETAIN, 7).unwrap();
+            let pass = s.prune_leases(&common::dt(), now, RETAIN, 7).unwrap();
             pruned += pass.pruned;
             if pass.wrapped && pruned > 0 {
                 break;
