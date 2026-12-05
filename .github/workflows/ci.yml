@@ -519,6 +519,8 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
+      # The script also builds examples/console_sso (attenuo-server's test-only `testing`
+      # feature) for the console sign-in tests, tests/console/signin.test.cjs.
       - name: Console browser smoke test
         env:
           CONSOLE_SMOKE_SHOTS: ${{ runner.temp }}/console-screenshots

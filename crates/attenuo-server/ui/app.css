@@ -293,6 +293,15 @@ body::before {
 }
 .login form { display: flex; flex-direction: column; gap: var(--s3); }
 .login .note { color: var(--muted); font-size: var(--t-sm); }
+/* Console sign-in: the token form under "Sign in", only while token login is allowed. */
+.login .break-glass {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding-top: var(--s4);
+  border-top: 1px solid var(--border);
+}
+.login .break-glass h2 { margin: 0; font-size: var(--t-md); }
 
 /* ---- panels -------------------------------------------------------------------------- */
 

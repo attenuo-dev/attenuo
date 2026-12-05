@@ -171,6 +171,38 @@ async fn index_is_html_with_the_exact_security_headers() {
     assert_eq!(r.text().await.unwrap(), body);
 }
 
+/// Without `[admin_ui.oidc]` every console file, the page included, is served byte for byte as
+/// compiled in, with the SHA-256 of those bytes as its `ETag`: console sign-in changes nothing
+/// for a console that does not use it. The page has no sign-in signal.
+#[tokio::test]
+async fn without_sign_in_every_asset_is_served_byte_for_byte_as_compiled_in() {
+    let h = Harness::start(true).await;
+    for a in ASSETS {
+        let r = h.get(&format!("/admin/ui/{}", a.path)).await;
+        assert_eq!(r.status(), StatusCode::OK, "{}", a.path);
+        let etag = r.headers()["etag"].to_str().unwrap().to_owned();
+        let body = r.bytes().await.unwrap();
+        assert_eq!(
+            &body[..],
+            a.bytes,
+            "{} differs from the compiled-in file",
+            a.path
+        );
+        assert_eq!(
+            etag,
+            format!("\"{}\"", hex::encode(sha2::Sha256::digest(a.bytes)))
+        );
+    }
+    let page = h.get("/admin/ui/").await.bytes().await.unwrap();
+    let index = ASSETS.iter().find(|a| a.path == "index.html").unwrap();
+    assert_eq!(&page[..], index.bytes);
+    let text = std::str::from_utf8(&page).unwrap();
+    assert!(
+        !text.contains(attenuo_server::admin_ui::SIGN_IN_META),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn assets_have_their_content_type_and_unknown_ones_404() {
     let h = Harness::start(false).await;
