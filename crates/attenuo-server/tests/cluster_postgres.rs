@@ -1777,6 +1777,44 @@ async fn a_refused_takeover_puts_every_set_back() {
     );
 }
 
+/// A takeover refused after its agents reload swapped the agents and PEPs puts them back: the
+/// file on disk names an agent the last leader never had in force, so every reload passes and
+/// the digest check after the last one refuses the takeover. The test above is refused at the
+/// agents step, before the agents change, so it cannot see this put back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_refused_after_the_agents_reload_puts_the_agents_back() {
+    let Some(db) = Db::new("a_takeover_refused_after_the_agents_reload_puts_the_agents_back").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let clients = b.state().tenants().default_tenant().clients.snapshot();
+    // A valid agents list the leader never loaded: the agents reload takes it, and the digest
+    // check that follows the last reload refuses the takeover.
+    write_with_agents(&db, &Files::default(), &["agent-late"]);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "served agents the cluster never had in force"
+    );
+    assert_eq!(
+        b.counters().takeover_digest_mismatches[3].load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refusal is the digest check's on the agents, after every reload"
+    );
+    let state = b.state();
+    assert!(
+        Arc::ptr_eq(
+            &state.tenants().default_tenant().clients.snapshot(),
+            &clients
+        ),
+        "the refused takeover's agents and PEPs stayed in force"
+    );
+}
+
 /// No record of a takeover's own reloads: the promotion (or refusal) record lists them.
 fn assert_no_reload_record(records: &[(String, String, String)]) {
     assert!(
