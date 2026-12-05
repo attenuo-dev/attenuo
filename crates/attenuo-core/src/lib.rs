@@ -12,6 +12,7 @@
 //! - [`windows`]: per-user windows across runs (run limits phase 3), read by policies as
 //!   `context.usage.user_window`.
 //! - [`names`]: what server and tool names may contain (one rule for every boundary).
+//! - [`tenant`]: tenant names ([`TenantId`], ADR-0039).
 //! - [`fingerprint`]: fingerprints of results and arguments for argument-level taint
 //!   (ADR-0009, phase 2).
 //! - [`authorization`]: the `Bearer` / `DPoP` `Authorization` header, read one way by the
@@ -47,6 +48,7 @@ pub mod jcs;
 pub mod jsonrpc;
 pub mod limits;
 pub mod names;
+pub mod tenant;
 pub mod windows;
 
 pub use call::ToolCall;
@@ -67,4 +69,5 @@ pub use decision::{
 pub use error::{AttenuationError, ChainError, SizeError};
 pub use limits::{ArgLimit, Charge, Derive, LimitKind, Limits};
 pub use names::{NameError, NameKind};
+pub use tenant::{TenantId, TenantIdError};
 pub use windows::{WindowCharge, WindowKind, WindowMeasure};
