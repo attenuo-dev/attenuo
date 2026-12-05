@@ -24,8 +24,8 @@ mod store;
 mod tenancy;
 
 pub use console_oidc::{
-    CheckedOidc, ConsoleOidcSection, ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES,
-    MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+    check_roles, roles_from_toml, CheckedOidc, ConsoleOidcSection, ConsoleRoleMapping,
+    CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
@@ -2726,7 +2726,7 @@ pub struct AdminUiSection {
     #[serde(default)]
     pub tls: Option<ServerTlsSection>,
     /// `[admin_ui.oidc]`: console sign-in through an OpenID Connect provider (ADR-0039
-    /// section 9). Refused at start in this release ([`ConsoleOidcSection::refuse_at_start`]).
+    /// section 9), experimental: the server logs a warning at start when it is set.
     /// Never serialized when absent, so the section digests of a config without it are as
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]

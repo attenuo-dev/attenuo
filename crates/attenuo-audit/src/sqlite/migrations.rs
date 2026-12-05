@@ -33,6 +33,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::connection::{file_of, WriteGate};
+use super::console::CONSOLE_SCHEMA;
 use super::export_cursor::EXPORT_CURSOR_SCHEMA;
 use super::outbox::OUTBOX_SCHEMA;
 use super::replay::REPLAY_SCHEMA;
@@ -45,7 +46,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -140,6 +141,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       `(tenant, session, server)` as its key (ADR-0039); every existing row is the \
                       default tenant's",
         apply: v11_tenant_column,
+    },
+    Migration {
+        version: 12,
+        description: "console sign-in (ADR-0039 section 9): `console_logins` (sign-ins in \
+                      progress: SHA-256 of the `state` and of the login cookie, the client's \
+                      address key, times) and `console_sessions` (SHA-256 of the session id and \
+                      of its CSRF token, who signed in, the claims the role mappings read, the \
+                      role, times), platform tables with no `tenant` column; both empty",
+        apply: v12_console_sessions,
     },
 ];
 
@@ -491,14 +501,33 @@ fn v11_tenant_column(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 12: the console's sign-ins in progress and sessions ([`crate::console`]). New
+/// tables only; no existing row changes. They hold no tenant: console operators are platform
+/// operators.
+fn v12_console_sessions(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(CONSOLE_SCHEMA)?;
+    Ok(())
+}
+
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
-/// 10, before migration 11 (the `tenant` column dropped from each table of [`TENANT_TABLES`],
-/// `lease_sessions` rebuilt with its old key), so that a test can make a file of an older
-/// version from a new one. Every row must be the default tenant's.
+/// 11, before migration 12 (the console tables dropped), so that a test can make a file of an
+/// older version from a new one.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_console_tables_sql() -> &'static str {
+    "DROP TABLE console_logins; DROP TABLE console_sessions; "
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the tables of version
+/// 10, before migration 11 (the console tables of migration 12 dropped
+/// ([`undo_console_tables_sql`]), the `tenant` column dropped from each table of
+/// [`TENANT_TABLES`], `lease_sessions` rebuilt with its old key), so that a test can make a
+/// file of an older version from a new one. Every row must be the default tenant's.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column_sql() -> String {
-    let mut sql = String::from("DROP INDEX run_spans_seq_idx; ");
+    let mut sql = String::from(undo_console_tables_sql());
+    sql.push_str("DROP INDEX run_spans_seq_idx; ");
     sql.extend(
         TENANT_TABLES
             .iter()
@@ -523,10 +552,13 @@ pub fn undo_tenant_column_sql() -> String {
 
 /// Tests only (`testing` feature): [`undo_tenant_column_sql`] on a file that may lack some of
 /// the tables (a test's copy of an older file): only the tables there with a `tenant` column
-/// are changed.
+/// are changed, and the console tables are dropped when they are there.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;",
+    )?;
     let has = |table: &str| -> rusqlite::Result<bool> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",

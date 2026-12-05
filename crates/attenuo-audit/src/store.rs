@@ -33,7 +33,8 @@
 //! directly; a build without it, the release build, has no such methods.)
 //!
 //! [`LeaseStore`] is the four tenant-taking traits and [`StoreRetention`] together; [`ServerStore`]
-//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`] and [`NodeMarker`], and is what the
+//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`] and
+//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows), and is what the
 //! server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
 //! [`SqliteLeaseStore`](crate::SqliteLeaseStore) and the Postgres store implement every trait.
 
@@ -46,6 +47,7 @@ use time::OffsetDateTime;
 
 use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
+use crate::console::ConsoleSessionStore;
 use crate::error::AuditError;
 use crate::lease::{
     IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
@@ -1793,7 +1795,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTreeIn`], [`NoticeOutbox`] and [`NodeMarker`] together (and `Debug`, which the
+/// [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`] and [`ConsoleSessionStore`] together (and `Debug`, which the
 /// server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
@@ -1801,7 +1803,7 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + Debug
+    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + ConsoleSessionStore + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -1813,7 +1815,14 @@ pub trait ServerStore:
 
 impl<T> ServerStore for T
 where
-    T: LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutbox + NodeMarker + Debug + 'static,
+    T: LeaseStore
+        + ReplayStore
+        + LeaseTreeIn
+        + NoticeOutbox
+        + NodeMarker
+        + ConsoleSessionStore
+        + Debug
+        + 'static,
 {
     #[cfg(any(test, feature = "testing"))]
     fn as_any(&self) -> &dyn std::any::Any {

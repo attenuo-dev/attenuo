@@ -2036,7 +2036,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2075,7 +2075,67 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
     assert_eq!(tenant_answers(&store), answers);
     assert_eq!(head(&path), head_before);
     // A binary of version 10 refuses the file now: its version is newer than it knows.
-    assert_eq!(user_version(&path), 11);
+    assert_eq!(user_version(&path), 12);
+}
+
+/// A version 11 file (the current schema taken back before migration 12) is migrated: it gains
+/// the two empty console tables and nothing else, every row is kept as it was, and the store
+/// takes sign-ins and sessions at once. A binary of version 11 refuses the file then.
+#[test]
+fn a_version_11_file_gains_the_console_tables() {
+    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v11.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        tenant_answers(&store)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_console_tables_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+    }
+    let rows = dump(&path);
+    assert!(!rows.contains_key("console_sessions"));
+    let head_before = head(&path);
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().version, 12);
+    assert_eq!(store.schema().migrated_from, Some(11));
+    assert_eq!(objects(&path), current_objects());
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + 2, "only the two tables are new");
+    for table in ["console_logins", "console_sessions"] {
+        assert!(after[table].1.is_empty(), "{table} starts empty");
+    }
+    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(head(&path), head_before);
+    let limits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 4,
+        max_sessions_per_subject: 2,
+        max_pending_logins: 4,
+        max_pending_logins_per_client: 2,
+    };
+    let login = ConsoleLogin {
+        state_sha256: [1; 32],
+        binding_sha256: [2; 32],
+        client: "192.0.2.1".into(),
+        created_at: 1_000,
+        expires_at: 1_600,
+    };
+    assert_eq!(store.console_put_login(&login, &limits, 1_000).unwrap(), 0);
+    assert_eq!(
+        store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
+        Some(login)
+    );
+    assert_eq!(user_version(&path), 12);
 }
 
 /// Frames the WAL holds now, read on another connection.

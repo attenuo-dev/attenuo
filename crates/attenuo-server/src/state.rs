@@ -141,6 +141,9 @@ pub struct AppState {
     /// holder of the leader lease, or a standby, on Postgres. Every router's self-fence, the
     /// background jobs, the stream re-check and the probes read it.
     pub leadership: Arc<crate::cluster::Leadership>,
+    /// `[admin_ui.oidc]`: console sign-in, with its sign-ins and sessions in the store
+    /// ([`crate::console_oidc`]); `None` when the section is absent.
+    pub(crate) console_oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -298,11 +301,6 @@ impl AppState {
         // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
         if let Some(t) = &config.tenancy {
             t.refuse_at_start()?;
-        }
-        // `[admin_ui.oidc]` is refused until console sessions are stored in the database
-        // (ADR-0039, plan PR 14): in-memory sessions would not survive a failover.
-        if let Some(o) = &config.admin_ui.oidc {
-            o.refuse_at_start()?;
         }
         config.check_server_names()?;
         config.check_ext_authz()?;
@@ -620,6 +618,12 @@ impl AppState {
             );
         }
         metrics.watch_cluster(leadership.counters());
+        // `[admin_ui.oidc]`: console sign-in, its sign-ins and sessions in this store (platform
+        // rows, schema 12). Experimental; the constructor logs so.
+        let console_store: Arc<dyn attenuo_audit::ConsoleSessionStore> = leases.clone();
+        let console_oidc =
+            crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
+                .map(Arc::new);
 
         let default_tenant = TenantState::new(TenantParts {
             stores,
@@ -688,6 +692,7 @@ impl AppState {
             console_tls,
             forwarded,
             leadership,
+            console_oidc,
             dpop_heartbeat,
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
@@ -812,6 +817,11 @@ impl AppState {
     /// [`TenantStores::recorded`].
     pub fn unscoped_recorded(&self) -> &Arc<dyn attenuo_audit::RecordedChangesIn> {
         &self.recorded
+    }
+
+    /// `[admin_ui.oidc]`: console sign-in, when the section is set.
+    pub fn console_oidc(&self) -> Option<&Arc<crate::console_oidc::ConsoleOidc>> {
+        self.console_oidc.as_ref()
     }
 
     /// The tenants ([`crate::tenant`]). For platform jobs (the takeover, the cluster digests,

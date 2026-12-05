@@ -537,26 +537,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (12, 11, 'a later step this build can run on')",
+         VALUES (13, 12, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (13, 13, 'a later step this build cannot run on')",
+         VALUES (14, 14, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 13, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 14, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 11")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 12")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 10"), "{err}");
+    assert!(err.to_string().contains("version 11"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
@@ -601,6 +601,70 @@ fn a_wrong_password_is_never_shown() {
     let text = format!("{err} {err:?} {config:?}");
     assert!(!text.contains(&secret), "{text}");
     assert_eq!(sqlstate(&err).as_deref(), Some("28P01"), "{text}");
+}
+
+/// Migration 12 on a schema at version 11 with leases in it: the two console tables are
+/// added, empty, and the rows there before are untouched; the store takes sign-ins at once.
+#[test]
+fn migration_12_adds_the_console_tables() {
+    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore};
+    let Some(base) = base("migration_12_adds_the_console_tables") else {
+        return;
+    };
+    // A schema at the current version, only for a connection that reads the other one.
+    let mut admin_config = base.clone();
+    admin_config.schema = fresh("pgadmin");
+    PostgresLeaseStore::migrate(&admin_config).unwrap();
+    let admin = PostgresLeaseStore::open(&admin_config, &Fence::new()).unwrap();
+    let mut config = base;
+    config.schema = fresh("pgv11");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 11).unwrap();
+    assert_eq!(at.version, 11);
+    let s = config.schema.clone();
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.leases (id, parent, expires_at) \
+             VALUES ('l1', NULL, '2030-01-01T00:00:00Z')"
+        ))
+        .unwrap();
+    let err = admin
+        .execute_batch(&format!("SELECT 1 FROM {s}.console_sessions"))
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42P01"), "{err}");
+    let done = PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(done.version, 12);
+    assert_eq!(done.migrated_from, Some(11));
+    let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    assert_eq!(int(&format!("SELECT count(*) FROM {s}.leases")), 1);
+    for t in ["console_logins", "console_sessions"] {
+        assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
+    }
+    let fence = lead_for_tests(&config).unwrap();
+    let store = PostgresLeaseStore::open(&config, &fence).unwrap();
+    let limits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 4,
+        max_sessions_per_subject: 2,
+        max_pending_logins: 4,
+        max_pending_logins_per_client: 2,
+    };
+    assert_eq!(store.console_live_sessions(&limits, 1_000).unwrap(), 0);
+    let login = ConsoleLogin {
+        state_sha256: [1; 32],
+        binding_sha256: [2; 32],
+        client: "192.0.2.1".into(),
+        created_at: 1_000,
+        expires_at: 1_600,
+    };
+    assert_eq!(store.console_put_login(&login, &limits, 1_000).unwrap(), 0);
+    assert_eq!(
+        store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
+        Some(login)
+    );
+    drop_schema(&store, &config);
+    drop_schema(&admin, &admin_config);
 }
 
 /// The role script runs twice without error; the runtime login can use the lease store and
@@ -656,6 +720,55 @@ fn the_role_script_limits_the_runtime_role() {
     let lease = LeaseId::new(fresh("lease"));
     store.register(&lease, None, t0()).unwrap();
     store.revoke(&lease, "test", t0()).unwrap();
+    // Every console sign-in call works with the runtime grants alone.
+    {
+        use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore};
+        let limits = ConsoleLimits {
+            idle_seconds: 900,
+            touch_every_seconds: 60,
+            clock_step_seconds: 60,
+            max_sessions: 4,
+            max_sessions_per_subject: 2,
+            max_pending_logins: 4,
+            max_pending_logins_per_client: 2,
+        };
+        let login = ConsoleLogin {
+            state_sha256: [1; 32],
+            binding_sha256: [2; 32],
+            client: "192.0.2.1".into(),
+            created_at: 1_000,
+            expires_at: 1_600,
+        };
+        store.console_put_login(&login, &limits, 1_000).unwrap();
+        assert!(store
+            .console_take_login(&[1; 32], &limits, 1_000)
+            .unwrap()
+            .is_some());
+        let session = ConsoleSession {
+            id_sha256: [3; 32],
+            issuer: "https://idp.example".into(),
+            subject: "s".into(),
+            display: "S".into(),
+            claims: serde_json::Map::new(),
+            role: "viewer".into(),
+            csrf_sha256: [4; 32],
+            auth_time: None,
+            acr: None,
+            created_at: 1_000,
+            last_seen: 1_000,
+            expires_at: 9_000,
+        };
+        store
+            .console_create_session(&session, &limits, 1_000)
+            .unwrap();
+        assert!(store
+            .console_touch_session(&[3; 32], &limits, 1_100)
+            .unwrap()
+            .is_some());
+        assert_eq!(store.console_live_sessions(&limits, 1_100).unwrap(), 1);
+        store.console_prune(&limits, 1_100, 10).unwrap();
+        assert!(store.console_delete_session(&[3; 32]).unwrap());
+    }
     for ddl in [
         "CREATE TABLE attenuo.x (a int)",
         "CREATE TABLE public.x (a int)",

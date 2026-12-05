@@ -1,7 +1,7 @@
 // Browser test of console sign-in (`[admin_ui.oidc]`, ADR-0039 section 9). Run it with
-// scripts/console-smoke.sh, which starts two servers with sign-in on, each with the fake
-// identity provider of crates/attenuo-server/examples/console_sso.rs (a real start still
-// refuses the section, so the example turns it on through a test-only constructor):
+// scripts/console-smoke.sh, which starts two attenuo-server processes from config files with
+// sign-in on, each with the fake identity provider of
+// crates/attenuo-server/examples/console_sso.rs:
 //
 //   - CONSOLE_SMOKE_SSO_UI: token login allowed (break-glass); the provider's user is admin;
 //   - CONSOLE_SMOKE_SSO_OFF_UI: token login off; the provider's user is operator.

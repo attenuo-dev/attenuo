@@ -1248,11 +1248,11 @@ pub const ANY_NODE_ROUTES: &[(&[Listener], &str, &str)] = &[
 pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/admin/ui/login",
-        "console sign-in: the sign-in in progress is kept by the node that will take the callback",
+        "console sign-in: writes the sign-in in progress to the store",
     ),
     (
         "/admin/ui/callback",
-        "console sign-in: makes a session, which this release keeps in the leader's memory",
+        "console sign-in: takes the sign-in in progress and writes a session to the store",
     ),
     ("/admin/ui/logout", "ends a console session"),
     (
@@ -3028,6 +3028,12 @@ mod tests {
                 "the audit record of a console sign-in or logout, on the default tenant's \
                  handle, awaited by its request on the leader",
             ),
+            (
+                "console_oidc/sessions.rs",
+                1,
+                "a console sign-in or session store call, awaited by its request on the leader \
+                 or by the maintenance pass; a fenced write on Postgres",
+            ),
             ("main.rs", 1, "the process's signal wait: no store"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -3227,12 +3233,11 @@ mod tests {
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
-            ("console_oidc/mod.rs", 1, "the console's IdP discovery document, fetched from it"),
             (
-                "console_oidc/sessions.rs",
-                1,
-                "console sessions and sign-ins in progress (in memory until a later release \
-                 stores them): who is signed in to the console, not what the node enforces",
+                "console_oidc/mod.rs",
+                2,
+                "the console's IdP discovery document, fetched from it, and the role mappings \
+                 in force (changed only through change_memory, by the operators reload)",
             ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),

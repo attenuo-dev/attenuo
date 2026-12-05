@@ -341,6 +341,7 @@ impl Source {
             .chain([&AUDIT, &CHECKPOINTS, &ANCHORS])
             .map(|t| t.name)
             .chain(["audit_meta"])
+            .chain(crate::postgres::import::NOT_COPIED_TABLES.iter().copied())
             .collect();
         expected.sort_unstable();
         let found: Vec<&str> = tables.iter().map(String::as_str).collect();

@@ -1030,6 +1030,39 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
     .await
 }
 
+/// One pass over the console's sign-ins and sessions (`[admin_ui.oidc]`): deletes up to
+/// `[leases] maintenance_batch_rows` sign-ins and as many sessions that ended (by the server's
+/// clock), so rows nobody comes back for do not stay. A sign-in or a session that ended is
+/// already refused when it is used; this only clears the rows. Returns how many rows it
+/// deleted; 0 without console sign-in.
+pub async fn prune_console_sessions(state: &Arc<AppState>) -> u64 {
+    let Some(oidc) = state.console_oidc() else {
+        return 0;
+    };
+    let now = state.now().unix_timestamp();
+    match oidc
+        .sessions()
+        .prune(now, state.lease_maintenance.batch_rows)
+        .await
+    {
+        Ok(p) => {
+            let n = u64::try_from(p.logins + p.sessions).unwrap_or(u64::MAX);
+            if n > 0 {
+                tracing::info!(
+                    logins = p.logins,
+                    sessions = p.sessions,
+                    "pruned console sign-ins and sessions that ended"
+                );
+            }
+            n
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "pruning console sign-ins and sessions failed");
+            0
+        }
+    }
+}
+
 /// One run of the deletes of a committed prune of the audit log (`[audit.retention]`,
 /// ADR-0015): transactions of `[audit.retention] batch_rows` rows each, at most `[leases]
 /// maintenance_max_passes` of them, yielding between them so appends take the write gate in
@@ -1076,7 +1109,7 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
 }
 
 /// Whether [`run`] starts the lease maintenance timer: a retention or a prune is set, a
-/// prune is deleting, or the node has a lease.
+/// prune is deleting, console sign-in is on, or the node has a lease.
 ///
 /// A prune's deletes resume after a restart even if `prune` was turned off since. A node with
 /// a lease cannot read that on a standby (its stores are fenced), and may take over a prune
@@ -1099,12 +1132,13 @@ pub fn maintenance_timer_wanted(state: &AppState) -> bool {
         || state.user_window_retention.is_some()
         || state.retention.prune != config::PruneMode::Off
         || state.leadership.has_lease()
+        || state.console_oidc().is_some()
         || prune_deleting()
 }
 
 /// Start the lease maintenance ticker: every `[leases] maintenance_interval_seconds`,
 /// [`prune_session_bindings`], then [`prune_lease_registry`], then [`prune_run_state`], then
-/// [`prune_user_windows`], then [`prune_audit_log`] (each
+/// [`prune_user_windows`], then [`prune_console_sessions`], then [`prune_audit_log`] (each
 /// does nothing when its retention is 0, or when no prune of the audit log is deleting). Sessions go first, so a binding whose chain is about
 /// to be pruned is counted as a session; run state goes last, since it is only pruned once
 /// its leases are gone. Dropping the handle does not stop it; abort it to stop. [`run`] stops
@@ -1134,6 +1168,7 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
             prune_lease_registry(&state).await;
             prune_run_state(&state).await;
             prune_user_windows(&state).await;
+            prune_console_sessions(&state).await;
             prune_audit_log(&state).await;
         })
         .await;

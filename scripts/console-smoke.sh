@@ -16,10 +16,9 @@
 # the Verify page shows its automatic prune. The main server also has four `[[admin.operators]]` (viewer, operator, operator with a future
 # expiry, expired viewer); tests/console/roles.test.cjs then logs in as each, and as the admin
 # token, in a fresh page and checks the header, the buttons the role allows and the expired
-# login message. Two more servers have console sign-in on (`[admin_ui.oidc]`), each with a
-# fake identity provider of its own: examples/console_sso.rs, built with the test-only
-# `testing` feature, because a real start still refuses the section. One allows the token form
-# as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
+# login message. Two more servers have console sign-in on (`[admin_ui.oidc]`), each started
+# from its config file like the others, with a fake identity provider of its own
+# (examples/console_sso.rs). One allows the token form as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
 # a page on another origin cannot write, and signs out. All servers are stopped on exit, pass
 # or fail.
 #
@@ -67,7 +66,7 @@ else
   echo "building attenuo-server, attenuo and fake_mcp..." >&2
   cargo build --locked -q -p attenuo-server -p attenuo-cli
   cargo build --locked -q -p attenuo-proxy --features testing --example fake_mcp
-  cargo build --locked -q -p attenuo-server --features testing --example console_sso
+  cargo build --locked -q -p attenuo-server --example console_sso
   BIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 fi
 SERVER_BIN="$BIN/attenuo-server"
@@ -77,11 +76,11 @@ FAKE_BIN="$BIN/examples/fake_mcp"
 SSO_BIN="$BIN/examples/console_sso"
 [ -x "$SSO_BIN" ] || SSO_BIN="$BIN/console_sso"
 
-# Eleven distinct free ports: main, upstream, console, the read-only server's main and
-# console, the auto server's main and console, and the two sign-in servers' console and
-# identity provider.
+# Thirteen distinct free ports: main, upstream, console, the read-only server's main and
+# console, the auto server's main and console, and the two sign-in servers' console, identity
+# provider and main.
 PORTS=()
-while [ "${#PORTS[@]}" -lt 11 ]; do
+while [ "${#PORTS[@]}" -lt 13 ]; do
   p="$(free_port)"
   case " ${PORTS[*]:-} " in *" $p "*) ;; *) PORTS+=("$p") ;; esac
 done
@@ -96,6 +95,8 @@ SSO_UI_PORT="${PORTS[7]}"
 SSO_IDP_PORT="${PORTS[8]}"
 SSO_OFF_UI_PORT="${PORTS[9]}"
 SSO_OFF_IDP_PORT="${PORTS[10]}"
+SSO_MAIN_PORT="${PORTS[11]}"
+SSO_OFF_MAIN_PORT="${PORTS[12]}"
 
 # The demo policy plus a destructive tool the policy allows outright and asks about once the
 # run is tainted unless the call carries an approval, which the policy page's dry runs with
@@ -227,20 +228,21 @@ allow_write = true
 EOF
 operator_entry vera viewer "$VIEWER_TOKEN" >> "$AUTO/config.toml"
 
-# The sign-in servers (tests/console/signin.test.cjs): the demo config on loopback with
-# `[admin_ui.oidc]` for the fake provider of examples/console_sso.rs. The browser reaches the
+# The sign-in servers (tests/console/signin.test.cjs): the demo config on loopback, with its
+# log and console sessions in a database file, and `[admin_ui.oidc]` for the fake provider of
+# examples/console_sso.rs. The browser reaches the
 # console as http://localhost:<port>, which `redirect_uri` names: a `Secure` cookie comes back
 # over plain HTTP to localhost only. The display name holds markup, which the page must show
 # as text. "sso" allows the token form (break-glass) and maps its user to admin; "sso-off"
 # does not allow it and maps its user to operator. The client secret is made here, at run time.
 SSO_NAME='Ada <img src=x id=pwned> & <b>Admin</b>'
-sso_config() { # dir ui_port idp_port allow_token_login
+sso_config() { # dir ui_port idp_port allow_token_login main_port
   mkdir -p "$1"
   python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$1/client-secret"
   chmod 600 "$1/client-secret"
-  # The example serves no main listener, so the demo's main port stays as it is, unbound.
-  sed -e "s/13001/$MCP_PORT/g" \
+  sed -e "s/18080/$5/g" -e "s/13001/$MCP_PORT/g" \
       -e "s#examples/github-leak-demo/policy.cedar#$DEMO/policy.cedar#" \
+      -e "s#^sqlite_path = \":memory:\"#sqlite_path = \"$1/audit.sqlite\"#" \
       "$DEMO/config.toml" > "$1/config.toml"
   cat >> "$1/config.toml" <<EOF
 
@@ -269,8 +271,8 @@ value = "console-operators"
 role = "operator"
 EOF
 }
-sso_config "$WORK/sso" "$SSO_UI_PORT" "$SSO_IDP_PORT" true
-sso_config "$WORK/sso-off" "$SSO_OFF_UI_PORT" "$SSO_OFF_IDP_PORT" false
+sso_config "$WORK/sso" "$SSO_UI_PORT" "$SSO_IDP_PORT" true "$SSO_MAIN_PORT"
+sso_config "$WORK/sso-off" "$SSO_OFF_UI_PORT" "$SSO_OFF_IDP_PORT" false "$SSO_OFF_MAIN_PORT"
 
 "$FAKE_BIN" --port "$MCP_PORT" > "$WORK/fake-mcp.out" 2> "$WORK/fake-mcp.log" &
 PIDS+=($!)
@@ -281,10 +283,14 @@ PIDS+=($!)
 RUST_LOG=warn "$SERVER_BIN" --config "$AUTO/config.toml" > "$WORK/server-auto.log" 2>&1 &
 PIDS+=($!)
 "$SSO_BIN" --config "$WORK/sso/config.toml" --idp-port "$SSO_IDP_PORT" \
-    --name "$SSO_NAME" --group staff --group console-admins > "$WORK/server-sso.log" 2>&1 &
+    --name "$SSO_NAME" --group staff --group console-admins > "$WORK/idp-sso.log" 2>&1 &
 PIDS+=($!)
 "$SSO_BIN" --config "$WORK/sso-off/config.toml" --idp-port "$SSO_OFF_IDP_PORT" \
-    --name "$SSO_NAME" --group console-operators > "$WORK/server-sso-off.log" 2>&1 &
+    --name "$SSO_NAME" --group console-operators > "$WORK/idp-sso-off.log" 2>&1 &
+PIDS+=($!)
+RUST_LOG=warn "$SERVER_BIN" --config "$WORK/sso/config.toml" > "$WORK/server-sso.log" 2>&1 &
+PIDS+=($!)
+RUST_LOG=warn "$SERVER_BIN" --config "$WORK/sso-off/config.toml" > "$WORK/server-sso-off.log" 2>&1 &
 PIDS+=($!)
 
 for _ in $(seq 1 100); do

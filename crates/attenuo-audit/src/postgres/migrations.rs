@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 11;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 12;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -429,6 +429,37 @@ ALTER TABLE lease_prune_state DROP COLUMN id;
 ALTER TABLE lease_prune_state ADD PRIMARY KEY (tenant);
 ALTER TABLE lease_prune_runs ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default';";
 
+/// Version 12: the console's sign-ins in progress and sessions (`crate::console`), as
+/// SQLite's migration 12 has them, with `bytea` for the digests and `bigint` for the times.
+/// New tables only. The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on both
+/// ([`RUNTIME_TABLES`]); the prune role nothing.
+const V12: &str = "CREATE TABLE console_logins (
+    state_sha256   BYTEA  PRIMARY KEY CHECK (length(state_sha256) = 32),
+    binding_sha256 BYTEA  NOT NULL CHECK (length(binding_sha256) = 32),
+    client         TEXT   NOT NULL,
+    created_at     BIGINT NOT NULL,
+    expires_at     BIGINT NOT NULL
+);
+CREATE INDEX console_logins_client_idx ON console_logins (client, created_at);
+CREATE INDEX console_logins_expiry_idx ON console_logins (expires_at);
+CREATE TABLE console_sessions (
+    id_sha256   BYTEA  PRIMARY KEY CHECK (length(id_sha256) = 32),
+    issuer      TEXT   NOT NULL,
+    subject     TEXT   NOT NULL,
+    display     TEXT   NOT NULL,
+    claims      TEXT   NOT NULL,
+    role        TEXT   NOT NULL,
+    csrf_sha256 BYTEA  NOT NULL CHECK (length(csrf_sha256) = 32),
+    auth_time   BIGINT NULL,
+    acr         TEXT   NULL,
+    created_at  BIGINT NOT NULL,
+    last_seen   BIGINT NOT NULL,
+    expires_at  BIGINT NOT NULL
+);
+CREATE INDEX console_sessions_subject_idx ON console_sessions (issuer, subject, last_seen);
+CREATE INDEX console_sessions_seen_idx ON console_sessions (last_seen);
+CREATE INDEX console_sessions_expiry_idx ON console_sessions (expires_at);";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -526,6 +557,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 11,
         sql: V11,
     },
+    Migration {
+        version: 12,
+        description: "console sign-in (ADR-0039 section 9): `console_logins` and \
+                      `console_sessions`, platform tables with no `tenant` column, holding only \
+                      SHA-256 values of the session id, the CSRF token, the `state` and the \
+                      login cookie; both empty",
+        compatible_from: 12,
+        sql: V12,
+    },
 ];
 
 const _: () = assert!(
@@ -556,6 +596,8 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "notice_outbox",
     "lease_prune_state",
     "lease_prune_runs",
+    "console_logins",
+    "console_sessions",
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
@@ -1021,7 +1063,22 @@ fn role_exists(tx: &mut Tx<'_>, name: &str) -> Result<bool, AuditError> {
 /// prune anchor covers (the delete triggers).
 fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
     if role_exists(tx, "attenuo_runtime")? {
-        let tables = RUNTIME_TABLES.join(", ");
+        // The tables of the version the schema is at: a schema stopped short of the last
+        // step (the tests' `migrate_to_for_tests`) lacks the later ones.
+        let mut present = Vec::with_capacity(RUNTIME_TABLES.len());
+        for t in RUNTIME_TABLES {
+            let found: bool = get(
+                &tx.query_one(
+                    "SELECT to_regclass(quote_ident($1) || '.' || quote_ident($2)) IS NOT NULL",
+                    &[&schema, t],
+                )?,
+                0,
+            )?;
+            if found {
+                present.push(*t);
+            }
+        }
+        let tables = present.join(", ");
         // `run_spans` rows are inserted and deleted, never updated (a trigger refuses it).
         tx.batch(&format!(
             "GRANT USAGE ON SCHEMA {schema} TO attenuo_runtime;
