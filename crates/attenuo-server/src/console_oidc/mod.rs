@@ -1,0 +1,1060 @@
+//! Console sign-in through an OpenID Connect provider (`[admin_ui.oidc]`, ADR-0039 section 9,
+//! PR 14 of the multi-tenancy plan): the authorization code flow with PKCE, a server-side
+//! session in a `__Host-` cookie, and the CSRF rules for requests that the cookie
+//! authenticates.
+//!
+//! **Not reachable from a real config yet.** `[admin_ui.oidc]` is refused at start
+//! ([`crate::config::ConsoleOidcSection::refuse_at_start`]) because the sessions of this release
+//! are in memory ([`sessions::MemorySessions`]). The tests turn it on through a test-only
+//! constructor of the console router.
+//!
+//! # Routes (console listener only)
+//!
+//! - `GET /admin/ui/login` ([`login`]): makes `state`, `nonce` and a PKCE verifier (32 bytes
+//!   each from the operating system's generator), keeps them for [`LOGIN_TTL_SECONDS`] keyed by
+//!   the SHA-256 of `state`, sets [`LOGIN_COOKIE`] to a fourth random value whose SHA-256 is
+//!   kept with them, and redirects to the provider's `authorization_endpoint`.
+//! - `GET /admin/ui/callback` ([`callback`]): takes the sign-in by `state` (once), checks the
+//!   login cookie against it in constant time, redeems the code with the verifier and the
+//!   client secret, checks the ID token with the `[[idps]]` verifier (`IdpRegistry`: JWKS
+//!   signature and algorithm allow-list, `iss`, `aud`, `azp`, `exp`, `iat`), then `nonce` in
+//!   constant time, maps its claims to a role, makes a session and sets [`SESSION_COOKIE`].
+//! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
+//!   cookie and answers the provider's `end_session_endpoint` when it has one.
+//!
+//! # Where the cookies are read
+//!
+//! Only here, and only on the console listener: [`console_auth`] (the console's admin routes,
+//! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie) and
+//! [`logout`]. The main and admin listeners never read a cookie.
+//!
+//! # A request with the session cookie ([`console_auth`])
+//!
+//! A bearer wins over the cookie: with `allow_token_login = false` it is refused
+//! (`console_token_login_disabled`), otherwise it is checked as on the admin API. Without a
+//! bearer the session cookie is looked up (idle and absolute timeouts, by the server clock).
+//! Then, for a request that is not `GET` or `HEAD`: `Origin` must be the console's origin
+//! (from `redirect_uri`) and `Content-Type` JSON. Every request the cookie authenticates must
+//! carry `X-Attenuo-CSRF` equal to the session's CSRF token, but `GET /admin/whoami`, which
+//! answers the token. The CSRF token is derived from the session id
+//! ([`csrf_token_of`]), so the store keeps only its SHA-256 and `whoami` can still answer it.
+
+pub mod sessions;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::config::{CheckedOidc, Config, ConsoleOidcSection, ConsoleRoleMapping, IdpConfig};
+use crate::error::ApiError;
+use crate::idp::jwks;
+use crate::idp::{IdpRegistry, IntakeError};
+use crate::metrics::Metrics;
+use crate::operators::{AdminIdentity, AdminRole, SsoOperator, MAX_OPERATOR_NAME};
+use crate::routes::admin::{authenticate_bearer, check_role, constant_time_eq};
+use crate::routes::extract::Query;
+use crate::state::AppState;
+pub use sessions::SessionStoreError;
+use sessions::{ConsoleSessions, MemorySessions, PendingLogin, Session, SessionLimits};
+
+/// The cookie that binds the browser that started a sign-in to it.
+pub const LOGIN_COOKIE: &str = "__Host-attenuo-login";
+/// The session cookie.
+pub const SESSION_COOKIE: &str = "__Host-attenuo-session";
+/// The header a cookie-authenticated request carries its CSRF token in.
+pub const CSRF_HEADER: &str = "x-attenuo-csrf";
+/// How long a sign-in may take, from `GET /admin/ui/login` to the callback: 10 minutes.
+pub const LOGIN_TTL_SECONDS: i64 = 600;
+/// Most sign-ins in progress at once.
+pub const MAX_PENDING_LOGINS: usize = 1024;
+/// Most live console sessions.
+pub const MAX_SESSIONS: usize = 4096;
+/// Most live console sessions of one account; one more ends its least recently used one.
+pub const MAX_SESSIONS_PER_SUBJECT: usize = 8;
+/// `last_seen` is written at most this often.
+pub const TOUCH_EVERY_SECONDS: i64 = 60;
+
+/// Timeout of each request to the provider (discovery, token, keys).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the discovery document is kept.
+const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+/// Largest token endpoint answer read.
+const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+/// Most values of one list claim kept with a session.
+const MAX_CLAIM_VALUES: usize = 1024;
+/// The routes of this module; `GET /admin/whoami` is the console's own.
+pub const LOGIN_PATH: &str = "/admin/ui/login";
+/// See [`LOGIN_PATH`].
+pub const CALLBACK_ROUTE: &str = crate::config::CALLBACK_PATH;
+/// See [`LOGIN_PATH`].
+pub const LOGOUT_PATH: &str = "/admin/ui/logout";
+const WHOAMI: &str = "/admin/whoami";
+
+/// The endpoints of the provider's discovery document that sign-in uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Discovery {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    end_session_endpoint: Option<String>,
+}
+
+/// Console sign-in, as built from `[admin_ui.oidc]`.
+pub struct ConsoleOidc {
+    section: ConsoleOidcSection,
+    checked: CheckedOidc,
+    client_secret: Zeroizing<String>,
+    http: reqwest::Client,
+    /// The `[[idps]]` verifier with the provider as its only entry: the ID token checks.
+    verifier: IdpRegistry,
+    discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
+    sessions: Arc<dyn ConsoleSessions>,
+}
+
+impl ConsoleOidc {
+    /// Console sign-in from `config`'s `[admin_ui.oidc]`, or `None` without the section. Reads
+    /// the client secret file. A real start refuses the section before this is reached
+    /// ([`ConsoleOidcSection::refuse_at_start`]).
+    ///
+    /// # Errors
+    ///
+    /// A rule of [`ConsoleOidcSection::check`]; the console listener is off; the secret file
+    /// cannot be used (missing, open to group or others, empty, not printable ASCII).
+    pub fn from_config(config: &Config, metrics: Arc<Metrics>) -> anyhow::Result<Option<Self>> {
+        let Some(section) = &config.admin_ui.oidc else {
+            return Ok(None);
+        };
+        if !config.admin_ui.enabled {
+            anyhow::bail!("[admin_ui.oidc] needs the console listener: set [admin_ui] enabled");
+        }
+        let checked = section.check(config.admin_ui.listen, config.admin_ui.tls.is_some())?;
+        let client_secret = read_client_secret(section)?;
+        let idp: IdpConfig = serde_json::from_value(json!({ "issuer": section.issuer }))?;
+        let verifier = IdpRegistry::from_config(std::slice::from_ref(&idp), "")?;
+        let http = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        let idle = i64::try_from(section.session_idle_minutes * 60)?;
+        let sessions = Arc::new(MemorySessions::new(SessionLimits {
+            idle_seconds: idle,
+            touch_every_seconds: TOUCH_EVERY_SECONDS,
+            max_sessions: MAX_SESSIONS,
+            max_sessions_per_subject: MAX_SESSIONS_PER_SUBJECT,
+            max_pending_logins: MAX_PENDING_LOGINS,
+        }));
+        metrics.console_sso_on();
+        Ok(Some(Self {
+            section: section.clone(),
+            checked,
+            client_secret,
+            http,
+            verifier,
+            discovery: Mutex::new(None),
+            sessions,
+        }))
+    }
+
+    /// The store of sign-ins and sessions.
+    pub fn sessions(&self) -> &Arc<dyn ConsoleSessions> {
+        &self.sessions
+    }
+
+    /// `allow_token_login`.
+    pub fn allow_token_login(&self) -> bool {
+        self.section.allow_token_login
+    }
+
+    /// The console's origin, from `redirect_uri`.
+    pub fn origin(&self) -> &str {
+        &self.checked.origin
+    }
+
+    async fn discovery(&self) -> Result<Arc<Discovery>, Refusal> {
+        if let Some((d, at)) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if at.elapsed() < DISCOVERY_TTL {
+                return Ok(d.clone());
+            }
+        }
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            self.section.issuer.trim_end_matches('/')
+        );
+        let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
+            .await
+            .map_err(|e| {
+                tracing::warn!(detail = ?e, "console sign-in: the provider's discovery failed");
+                Refusal::IdpUnavailable
+            })?;
+        let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
+            tracing::warn!(detail = ?e, "console sign-in: the discovery document is refused");
+            Refusal::IdpUnavailable
+        })?);
+        *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((d.clone(), Instant::now()));
+        Ok(d)
+    }
+
+    /// The discovery document's endpoints, if it names the configured issuer exactly and
+    /// every endpoint is `https` (or plain `http` on loopback when the issuer itself is).
+    fn read_discovery(&self, doc: &Value) -> Result<Discovery, String> {
+        if doc.get("issuer").and_then(Value::as_str) != Some(self.section.issuer.as_str()) {
+            return Err("the discovery document names a different issuer".into());
+        }
+        let issuer_http = self.section.issuer.starts_with("http://");
+        let endpoint = |key: &str| -> Result<Option<String>, String> {
+            let Some(v) = doc.get(key) else {
+                return Ok(None);
+            };
+            let url = v.as_str().ok_or_else(|| format!("{key} is not a string"))?;
+            jwks::check_fetch_url(url).map_err(|e| format!("{key}: {e}"))?;
+            if url.starts_with("http://") && !issuer_http {
+                return Err(format!("{key} is http:// while the issuer is https://"));
+            }
+            Ok(Some(url.to_owned()))
+        };
+        Ok(Discovery {
+            authorization_endpoint: endpoint("authorization_endpoint")?
+                .ok_or("no authorization_endpoint")?,
+            token_endpoint: endpoint("token_endpoint")?.ok_or("no token_endpoint")?,
+            end_session_endpoint: endpoint("end_session_endpoint")?,
+        })
+    }
+
+    /// Redeem `code` at the token endpoint with `client_secret_basic` (RFC 6749 section
+    /// 2.3.1: the id and the secret are form-encoded first) and the PKCE verifier; the ID
+    /// token of the answer.
+    async fn redeem(&self, d: &Discovery, code: &str, verifier: &str) -> Result<String, Refusal> {
+        let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+        let secret = Zeroizing::new(enc(&self.client_secret));
+        let sent = self
+            .http
+            .post(&d.token_endpoint)
+            .basic_auth(enc(&self.section.client_id), Some(secret.as_str()))
+            .header(header::ACCEPT, "application/json")
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", self.section.redirect_uri.as_str()),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await;
+        let unavailable = |detail: String| {
+            tracing::warn!(detail = ?detail, "console sign-in: the token endpoint failed");
+            Refusal::IdpUnavailable
+        };
+        let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
+        if resp.status().is_redirection() {
+            return Err(unavailable(format!(
+                "answered with a redirect (HTTP {}); redirects are not followed",
+                resp.status()
+            )));
+        }
+        let ok = resp.status().is_success();
+        let status = resp.status();
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?
+        {
+            if body.len() + chunk.len() > MAX_TOKEN_RESPONSE_BYTES {
+                return Err(unavailable("the answer is too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !ok {
+            // The provider's `error` only, cut short and Debug-formatted; never the body.
+            let error: String = doc
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(64)
+                .collect();
+            tracing::info!(%status, error = ?error, "console sign-in: the token endpoint refused the code");
+            return Err(Refusal::CodeRefused);
+        }
+        doc.get("id_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                tracing::info!("console sign-in: the token endpoint answered no id_token");
+                Refusal::CodeRefused
+            })
+    }
+}
+
+/// Read `client_secret_file` under the rule of every secret file (a regular file of at most
+/// 4 KiB, not open to group or others), one trailing newline dropped; printable ASCII only.
+fn read_client_secret(section: &ConsoleOidcSection) -> anyhow::Result<Zeroizing<String>> {
+    let path = section
+        .client_secret_file
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("[admin_ui.oidc] client_secret_file is required"))?;
+    let at = format!("[admin_ui.oidc] client_secret_file {}", path.display());
+    let max = u64::try_from(attenuo_proxy::credential::MAX_SECRET_BYTES + 2).unwrap_or(u64::MAX);
+    let bytes = Zeroizing::new(
+        crate::tls::read_file(path, max, true).map_err(|why| anyhow::anyhow!("{at}: {why}"))?,
+    );
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow::anyhow!("{at}: the file is not UTF-8 text"))?;
+    let secret = crate::upstream_credentials::strip_one_newline(text);
+    if secret.is_empty() {
+        anyhow::bail!("{at}: the file is empty");
+    }
+    if secret.len() > attenuo_proxy::credential::MAX_SECRET_BYTES
+        || !secret.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        anyhow::bail!("{at}: the secret must be printable ASCII of at most 4096 bytes");
+    }
+    Ok(Zeroizing::new(secret.to_owned()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------------------------
+
+/// Why a sign-in or a cookie request was refused. The codes are fixed; nothing a request or the
+/// provider sent is ever part of an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// No `state`, an unknown, expired or used one, or no login cookie matching it.
+    StateInvalid,
+    /// The provider answered the authorization request with `error`.
+    IdpError,
+    /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
+    CodeRefused,
+    /// The ID token failed a check; the fixed sub-code.
+    IdTokenInvalid(&'static str),
+    /// The ID token maps to no role.
+    NoRole,
+    /// [`MAX_PENDING_LOGINS`] sign-ins are in progress.
+    LoginsFull,
+    /// [`MAX_SESSIONS`] sessions are live.
+    SessionsFull,
+    /// The provider cannot be reached, or its discovery document is refused.
+    IdpUnavailable,
+    /// The session store failed.
+    Store,
+}
+
+impl Refusal {
+    fn code(self) -> &'static str {
+        match self {
+            Refusal::StateInvalid => "console_login_state_invalid",
+            Refusal::IdpError => "console_login_idp_error",
+            Refusal::CodeRefused => "console_login_code_refused",
+            Refusal::IdTokenInvalid(_) => "console_login_id_token_invalid",
+            Refusal::NoRole => "console_login_no_role",
+            Refusal::LoginsFull => "console_login_busy",
+            Refusal::SessionsFull => "console_sessions_full",
+            Refusal::IdpUnavailable => "console_idp_unavailable",
+            Refusal::Store => "server_error",
+        }
+    }
+
+    fn into_api(self) -> ApiError {
+        match self {
+            Refusal::StateInvalid => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_login_state_invalid",
+                "the sign-in is unknown, expired or already used, or was started in another \
+                 browser; sign in again",
+            ),
+            Refusal::IdpError => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_login_idp_error",
+                "the identity provider did not sign you in; sign in again",
+            ),
+            Refusal::CodeRefused => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_login_code_refused",
+                "the identity provider refused to complete the sign-in; sign in again",
+            ),
+            Refusal::IdTokenInvalid(sub) => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_login_id_token_invalid",
+                sub,
+            ),
+            Refusal::NoRole => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_login_no_role",
+                "your account is signed in at the identity provider but maps to no console \
+                 role ([[admin_ui.oidc.roles]])",
+            ),
+            Refusal::LoginsFull => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_login_busy",
+                "too many sign-ins are in progress; try again in a few minutes",
+            ),
+            Refusal::SessionsFull => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_sessions_full",
+                "too many console sessions are live; try again later",
+            ),
+            Refusal::IdpUnavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_idp_unavailable",
+                "the identity provider cannot be reached; try again later, or log in with an \
+                 admin token",
+            ),
+            Refusal::Store => ApiError::internal("the console session store failed"),
+        }
+    }
+}
+
+impl From<SessionStoreError> for Refusal {
+    fn from(e: SessionStoreError) -> Self {
+        match e {
+            SessionStoreError::LoginsFull => Refusal::LoginsFull,
+            SessionStoreError::SessionsFull => Refusal::SessionsFull,
+            SessionStoreError::Store(m) => {
+                tracing::error!(detail = ?m, "console session store failed");
+                Refusal::Store
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cookies and tokens
+// ---------------------------------------------------------------------------------------------
+
+/// 32 bytes from the operating system's generator.
+fn random32() -> [u8; 32] {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("the operating system's random generator failed");
+    b
+}
+
+fn b64(b: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+/// The session's CSRF token: the SHA-256 of a fixed label and the session id, base64url.
+/// One way, so the token does not give the session id; the store keeps only its SHA-256.
+pub fn csrf_token_of(session_id: &[u8; 32]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"attenuo console csrf v1\0");
+    h.update(session_id);
+    b64(&h.finalize())
+}
+
+/// `Set-Cookie` of [`LOGIN_COOKIE`]: `HttpOnly; Secure; SameSite=Lax; Path=/`. Lax, so the
+/// provider's top-level redirect back to the callback carries it.
+fn login_cookie(value: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{LOGIN_COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/"
+    ))
+    .expect("base64url is a valid header value")
+}
+
+fn clear_login_cookie() -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{LOGIN_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+    ))
+    .expect("static text")
+}
+
+/// `Set-Cookie` of [`SESSION_COOKIE`]: `HttpOnly; Secure; SameSite=Strict; Path=/`, with no
+/// expiry (the server ends the session).
+fn session_cookie(value: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={value}; HttpOnly; Secure; SameSite=Strict; Path=/"
+    ))
+    .expect("base64url is a valid header value")
+}
+
+fn clear_session_cookie() -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+    ))
+    .expect("static text")
+}
+
+/// The value of the cookie `name` in the `Cookie` headers, when it is there exactly once.
+/// Twice (a planted copy) reads as absent.
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(text) = raw.to_str() else { continue };
+        for pair in text.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if k == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
+/// The 32 bytes of a random cookie value, if it is exactly that in base64url.
+fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
+    let v = URL_SAFE_NO_PAD.decode(value).ok()?;
+    v.try_into().ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claims and identity
+// ---------------------------------------------------------------------------------------------
+
+/// The claims of `claims` that `mappings` read: strings, and lists of strings (at most
+/// [`MAX_CLAIM_VALUES`] kept). Kept with the session so that new mappings can be applied.
+fn mapped_claims(
+    mappings: &[ConsoleRoleMapping],
+    claims: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for m in mappings {
+        if out.contains_key(&m.claim) {
+            continue;
+        }
+        let kept = match claims.get(&m.claim) {
+            Some(Value::String(s)) => Value::String(s.clone()),
+            Some(Value::Array(l)) => Value::Array(
+                l.iter()
+                    .filter(|v| v.is_string())
+                    .take(MAX_CLAIM_VALUES)
+                    .cloned()
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        out.insert(m.claim.clone(), kept);
+    }
+    out
+}
+
+/// The highest role a mapping gives for `claims`: a mapping matches when its claim is its
+/// value, or is a list holding it. `None` when none matches.
+pub fn role_of(mappings: &[ConsoleRoleMapping], claims: &Map<String, Value>) -> Option<AdminRole> {
+    mappings
+        .iter()
+        .filter(|m| match claims.get(&m.claim) {
+            Some(Value::String(s)) => *s == m.value,
+            Some(Value::Array(l)) => l.iter().any(|v| v.as_str() == Some(m.value.as_str())),
+            _ => false,
+        })
+        .map(|m| m.role)
+        .max()
+}
+
+/// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters
+/// removed, at most [`MAX_OPERATOR_NAME`] characters.
+fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_OPERATOR_NAME)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    ["name", "preferred_username", "email"]
+        .iter()
+        .filter_map(|k| claims.get(*k).and_then(Value::as_str))
+        .map(clean)
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| clean(sub))
+}
+
+fn identity_of(s: &Session) -> AdminIdentity {
+    AdminIdentity {
+        name: if s.display.is_empty() {
+            "oidc".into()
+        } else {
+            s.display.clone()
+        },
+        role: s.role,
+        expires_at: time::OffsetDateTime::from_unix_timestamp(s.expires_at).ok(),
+        sso: Some(Arc::new(SsoOperator {
+            issuer: s.issuer.clone(),
+            sub: s.subject.clone(),
+            display: s.display.clone(),
+        })),
+    }
+}
+
+/// Write an admin record of a sign-in event (tool `tool`) for `actor` on the default
+/// tenant's chain; a failure is logged, the event stands.
+async fn audit_event(
+    state: &Arc<AppState>,
+    actor: AdminIdentity,
+    tool: &'static str,
+    decision: attenuo_core::Decision,
+    reason: &'static str,
+    arguments: Value,
+) {
+    let state = state.clone();
+    let now = state.now();
+    let done = tokio::task::spawn_blocking(move || {
+        let tenant = state.tenants().default_tenant().clone();
+        crate::routes::audit_admin(
+            &state,
+            &tenant,
+            &actor,
+            tool,
+            decision,
+            reason,
+            Vec::new(),
+            arguments,
+            now,
+        )
+    })
+    .await;
+    match done {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited")
+        }
+        Err(e) => tracing::error!(tool, error = %e, "console sign-in event was not audited"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------------------------
+
+/// What the sign-in routes share.
+#[derive(Clone)]
+pub struct Ctx {
+    /// The server.
+    pub state: Arc<AppState>,
+    /// Console sign-in.
+    pub oidc: Arc<ConsoleOidc>,
+}
+
+/// The sign-in routes of the console listener: login, callback and logout.
+pub fn routes(ctx: Ctx) -> Router {
+    Router::new()
+        // Literal paths: the route scans of `cluster` and `forwarded` read them.
+        .route("/admin/ui/login", get(login))
+        .route("/admin/ui/callback", get(callback))
+        .route("/admin/ui/logout", post(logout))
+        .with_state(ctx)
+}
+
+/// `GET /admin/ui/login`. See the module docs.
+pub async fn login(State(ctx): State<Ctx>) -> Response {
+    match start_login(&ctx).await {
+        Ok(resp) => resp,
+        Err(r) => r.into_api().into_response(),
+    }
+}
+
+async fn start_login(ctx: &Ctx) -> Result<Response, Refusal> {
+    let d = ctx.oidc.discovery().await?;
+    let (state, nonce, verifier, binding) = (random32(), random32(), random32(), random32());
+    let (state, nonce, verifier, binding) =
+        (b64(&state), b64(&nonce), b64(&verifier), b64(&binding));
+    let now = ctx.state.now().unix_timestamp();
+    ctx.oidc.sessions.put_login(
+        PendingLogin {
+            state_sha256: sha256(state.as_bytes()),
+            binding_sha256: sha256(binding.as_bytes()),
+            nonce: nonce.clone(),
+            verifier: verifier.clone(),
+            created_at: now,
+            expires_at: now + LOGIN_TTL_SECONDS,
+        },
+        now,
+    )?;
+    let challenge = b64(&sha256(verifier.as_bytes()));
+    let mut url =
+        reqwest::Url::parse(&d.authorization_endpoint).map_err(|_| Refusal::IdpUnavailable)?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &ctx.oidc.section.client_id)
+        .append_pair("redirect_uri", &ctx.oidc.section.redirect_uri)
+        .append_pair("scope", &ctx.oidc.section.scopes.join(" "))
+        .append_pair("state", &state)
+        .append_pair("nonce", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    let location = HeaderValue::from_str(url.as_str()).map_err(|_| Refusal::IdpUnavailable)?;
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, login_cookie(&binding));
+    Ok(resp)
+}
+
+/// The query of the provider's redirect to the callback.
+#[derive(Debug, Default, Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    /// RFC 9207: when present, the issuer that answered.
+    iss: Option<String>,
+}
+
+/// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie.
+pub async fn callback(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let mut resp = match finish_login(&ctx, &headers, q).await {
+        Ok(resp) => resp,
+        Err(r) => {
+            tracing::info!(reason = r.code(), "console sign-in refused");
+            r.into_api().into_response()
+        }
+    };
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_login_cookie());
+    resp
+}
+
+async fn finish_login(
+    ctx: &Ctx,
+    headers: &HeaderMap,
+    q: CallbackQuery,
+) -> Result<Response, Refusal> {
+    let oidc = &ctx.oidc;
+    let now = ctx.state.now();
+    // `state` first, so that an `error` answer also uses up its sign-in.
+    let pending = match q.state.as_deref() {
+        Some(s) if !s.is_empty() => oidc
+            .sessions
+            .take_login(&sha256(s.as_bytes()), now.unix_timestamp())?,
+        _ => None,
+    };
+    // The provider's `error` is never shown or logged: only that there was one.
+    if q.error.is_some() {
+        return Err(Refusal::IdpError);
+    }
+    let pending = pending.ok_or(Refusal::StateInvalid)?;
+    let bound = cookie(headers, LOGIN_COOKIE)
+        .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &pending.binding_sha256));
+    if !bound {
+        return Err(Refusal::StateInvalid);
+    }
+    if q.iss
+        .as_deref()
+        .is_some_and(|iss| iss != oidc.section.issuer)
+    {
+        return Err(Refusal::IdpError);
+    }
+    let code = q
+        .code
+        .filter(|c| !c.is_empty())
+        .ok_or(Refusal::StateInvalid)?;
+    let d = oidc.discovery().await?;
+    let id_token = oidc.redeem(&d, &code, &pending.verifier).await?;
+    let verified = oidc
+        .verifier
+        .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
+        .await
+        .map_err(|e| match e {
+            IntakeError::JwksUnavailable(m) => {
+                tracing::warn!(detail = ?m, "console sign-in: the provider's keys are unavailable");
+                Refusal::IdpUnavailable
+            }
+            e => Refusal::IdTokenInvalid(e.description()),
+        })?;
+    let claims = &verified.claims;
+    let nonce_ok = claims
+        .get("nonce")
+        .and_then(Value::as_str)
+        .is_some_and(|n| constant_time_eq(n.as_bytes(), pending.nonce.as_bytes()));
+    let display = display_of(claims, &verified.subject);
+    let operator = AdminIdentity {
+        name: display.clone(),
+        role: AdminRole::Viewer,
+        expires_at: None,
+        sso: Some(Arc::new(SsoOperator {
+            issuer: verified.issuer.clone(),
+            sub: verified.subject.clone(),
+            display: display.clone(),
+        })),
+    };
+    // A refusal after the provider's signature verified is audited; earlier ones, which
+    // anyone can cause, are only logged.
+    let refuse = |r: Refusal| {
+        let args = json!({ "issuer": verified.issuer, "sub": verified.subject });
+        let operator = operator.clone();
+        async move {
+            audit_event(
+                &ctx.state,
+                operator,
+                "admin.console.login",
+                attenuo_core::Decision::Deny,
+                r.code(),
+                args,
+            )
+            .await;
+            r
+        }
+    };
+    if !nonce_ok {
+        return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
+    }
+    let kept = mapped_claims(&oidc.section.roles, claims);
+    let Some(role) = role_of(&oidc.section.roles, &kept) else {
+        return Err(refuse(Refusal::NoRole).await);
+    };
+    let id = random32();
+    let csrf = csrf_token_of(&id);
+    let now_s = now.unix_timestamp();
+    let session = Session {
+        id_sha256: sha256(&id),
+        issuer: verified.issuer.clone(),
+        subject: verified.subject.clone(),
+        display,
+        claims: kept,
+        role,
+        csrf_sha256: sha256(csrf.as_bytes()),
+        auth_time: crate::idp::numeric_date(claims, "auth_time"),
+        acr: claims.get("acr").and_then(Value::as_str).map(str::to_owned),
+        created_at: now_s,
+        last_seen: now_s,
+        expires_at: now_s
+            + i64::try_from(oidc.section.session_max_hours * 3600).unwrap_or(i64::MAX / 2),
+    };
+    let who = identity_of(&session);
+    oidc.sessions.create(session, now_s)?;
+    tracing::info!(
+        issuer = %verified.issuer,
+        sub = ?verified.subject,
+        display = ?who.name,
+        role = %role,
+        subject = %who.subject(),
+        "console sign-in"
+    );
+    audit_event(
+        &ctx.state,
+        who,
+        "admin.console.login",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        json!({ "issuer": verified.issuer, "sub": verified.subject, "role": role }),
+    )
+    .await;
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::LOCATION,
+        HeaderValue::from_str(&oidc.checked.ui_path).map_err(|_| Refusal::Store)?,
+    );
+    h.append(header::SET_COOKIE, session_cookie(&b64(&id)));
+    Ok(resp)
+}
+
+/// `POST /admin/ui/logout`: the CSRF rules of [`console_auth`], then the session is deleted
+/// and the cookie cleared. Answers `{"end_session_url": <url> | null}`: the provider's
+/// `end_session_endpoint` with `client_id` and `post_logout_redirect_uri` (the console's
+/// page), when the provider advertises one.
+pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
+    let now = ctx.state.now().unix_timestamp();
+    let session = match session_of(&ctx.oidc, &req, now) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let (id, session) = session;
+    let who = identity_of(&session);
+    if let Err(r) = ctx.oidc.sessions.delete(&sha256(&id)) {
+        return Refusal::from(r).into_api().into_response();
+    }
+    audit_event(
+        &ctx.state,
+        who,
+        "admin.console.logout",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        json!({ "issuer": session.issuer, "sub": session.subject }),
+    )
+    .await;
+    let end = match ctx.oidc.discovery().await {
+        Ok(d) => d.end_session_endpoint.as_deref().and_then(|e| {
+            let mut url = reqwest::Url::parse(e).ok()?;
+            url.query_pairs_mut()
+                .append_pair("client_id", &ctx.oidc.section.client_id)
+                .append_pair(
+                    "post_logout_redirect_uri",
+                    &format!("{}{}", ctx.oidc.checked.origin, ctx.oidc.checked.ui_path),
+                );
+            Some(url.to_string())
+        }),
+        Err(_) => None,
+    };
+    let mut resp = Json(json!({ "end_session_url": end })).into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_session_cookie());
+    resp
+}
+
+/// The session `req`'s cookie names, with the session id (the cookie's 32 bytes), after the
+/// CSRF rules for its method and route; or the refusal (boxed: a `Response` is large).
+fn session_of(
+    oidc: &ConsoleOidc,
+    req: &Request,
+    now: i64,
+) -> Result<([u8; 32], Session), Box<Response>> {
+    let headers = req.headers();
+    let refuse = |e: ApiError| Box::new(e.into_response());
+    let read = req.method() == Method::GET || req.method() == Method::HEAD;
+    if !read {
+        // Before the store is asked: a request from another origin learns nothing.
+        let origin_ok = headers
+            .get(header::ORIGIN)
+            .is_some_and(|o| o.as_bytes() == oidc.checked.origin.as_bytes());
+        if !origin_ok {
+            return Err(refuse(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_origin_mismatch",
+                "a request with the console session must come from the console's own origin",
+            )));
+        }
+        if !crate::admin_ui::is_json(headers) {
+            return Err(refuse(crate::admin_ui::not_json()));
+        }
+    }
+    let id = cookie(headers, SESSION_COOKIE).and_then(cookie_bytes);
+    let found = match id {
+        Some(id) => match oidc.sessions.touch(&sha256(&id), now) {
+            Ok(s) => s.map(|s| (id, s)),
+            Err(e) => return Err(refuse(Refusal::from(e).into_api())),
+        },
+        None => None,
+    };
+    let Some((id, session)) = found else {
+        let mut resp = ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "console_session_invalid",
+            "no live console session; sign in again",
+        )
+        .into_response();
+        resp.headers_mut()
+            .append(header::SET_COOKIE, clear_session_cookie());
+        return Err(Box::new(resp));
+    };
+    let whoami = read
+        && req
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|p| p.as_str() == WHOAMI);
+    if !whoami {
+        let csrf_ok = headers
+            .get(CSRF_HEADER)
+            .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
+        if !csrf_ok {
+            return Err(refuse(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_csrf_mismatch",
+                "a request with the console session must carry its CSRF token in \
+                 X-Attenuo-CSRF (GET /admin/whoami answers it)",
+            )));
+        }
+    }
+    Ok((id, session))
+}
+
+/// How a console request authenticated, in its extensions when sign-in is on.
+#[derive(Debug, Clone)]
+pub enum ConsoleAuth {
+    /// An admin bearer (break-glass while sign-in is on).
+    Token,
+    /// The session cookie, with the session's CSRF token for `GET /admin/whoami`.
+    Session {
+        /// The CSRF token.
+        csrf: String,
+        /// `auth_time` of the sign-in.
+        auth_time: Option<i64>,
+        /// `acr` of the sign-in.
+        acr: Option<String>,
+    },
+}
+
+/// Middleware on the console's admin routes when sign-in is on, in place of
+/// [`crate::routes::admin::require_admin`]. See the module docs.
+pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response {
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        if !ctx.oidc.allow_token_login() {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_token_login_disabled",
+                "token login is off on the console ([admin_ui.oidc] allow_token_login = \
+                 false); sign in, or use the admin API with the CLI",
+            )
+            .into_response();
+        }
+        let identity = match authenticate_bearer(&ctx.state, req.headers()) {
+            Ok(i) => i,
+            Err(resp) => return *resp,
+        };
+        if let Err(resp) = check_role(&identity, &req) {
+            return *resp;
+        }
+        let login = req.method() == Method::GET
+            && req
+                .extensions()
+                .get::<MatchedPath>()
+                .is_some_and(|p| p.as_str() == WHOAMI);
+        if login {
+            ctx.state.metrics.console_token_login();
+            tracing::warn!(
+                operator = %identity.name,
+                "console login with an admin token while console sign-in is on (break-glass)"
+            );
+        }
+        req.extensions_mut().insert(identity);
+        req.extensions_mut().insert(ConsoleAuth::Token);
+        return next.run(req).await;
+    }
+    if cookie(req.headers(), SESSION_COOKIE).is_none() {
+        // As the admin API answers a request with no credential.
+        return match authenticate_bearer(&ctx.state, req.headers()) {
+            Err(resp) => *resp,
+            Ok(_) => ApiError::internal("a request without a bearer authenticated").into_response(),
+        };
+    }
+    let now = ctx.state.now().unix_timestamp();
+    let (id, session) = match session_of(&ctx.oidc, &req, now) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let identity = identity_of(&session);
+    if let Err(resp) = check_role(&identity, &req) {
+        return *resp;
+    }
+    req.extensions_mut().insert(identity);
+    req.extensions_mut().insert(ConsoleAuth::Session {
+        csrf: csrf_token_of(&id),
+        auth_time: session.auth_time,
+        acr: session.acr,
+    });
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod flow_tests;

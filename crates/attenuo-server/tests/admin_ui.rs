@@ -125,6 +125,8 @@ fn assert_security_headers(h: &HeaderMap) {
     }
     assert_eq!(h["content-security-policy"], CSP);
     assert_no_cors(h);
+    // Without `[admin_ui.oidc]` the console sets no cookie, ever (ADR-0039 section 10).
+    assert!(h.get("set-cookie").is_none(), "{:?}", h.get("set-cookie"));
 }
 
 fn assert_no_cors(h: &HeaderMap) {
@@ -1111,4 +1113,44 @@ async fn the_prune_plan_on_the_console_answers_prune_disabled_when_prune_is_off(
     assert_no_store(r.headers());
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["code"], "prune_disabled", "{v}");
+}
+
+/// Without `[admin_ui.oidc]` the sign-in routes answer 404, no answer of any listener sets
+/// a cookie, and a cookie that looks like a console session authenticates nothing.
+#[tokio::test]
+async fn without_sign_in_no_cookie_is_set_and_none_is_read() {
+    let h = Harness::start(true).await;
+    let session = "__Host-attenuo-session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut seen = Vec::new();
+    for path in ["/admin/ui/login", "/admin/ui/callback?code=a&state=b"] {
+        let r = h.get(path).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        seen.push(r);
+    }
+    let r = Harness::client()
+        .post(h.console.url("/admin/ui/logout"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    // Not the asset route's 405: the path is mounted for `POST`, and answers 404.
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    seen.push(r);
+    for base in [&h.console, &h.main] {
+        let r = Harness::client()
+            .get(base.url("/admin/whoami"))
+            .header("cookie", session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        seen.push(r);
+    }
+    seen.push(h.get("/admin/ui/").await);
+    seen.push(h.admin_get("/admin/whoami").await);
+    seen.push(h.get("/").await);
+    for r in &seen {
+        assert!(r.headers().get("set-cookie").is_none(), "{}", r.url());
+    }
 }

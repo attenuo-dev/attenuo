@@ -299,6 +299,11 @@ impl AppState {
         if let Some(t) = &config.tenancy {
             t.refuse_at_start()?;
         }
+        // `[admin_ui.oidc]` is refused until console sessions are stored in the database
+        // (ADR-0039, plan PR 14): in-memory sessions would not survive a failover.
+        if let Some(o) = &config.admin_ui.oidc {
+            o.refuse_at_start()?;
+        }
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;

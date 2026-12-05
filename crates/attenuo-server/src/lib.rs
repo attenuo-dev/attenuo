@@ -103,6 +103,7 @@ pub(crate) mod clientauth;
 pub mod cluster;
 pub mod cluster_status;
 pub mod config;
+pub mod console_oidc;
 // Used by the fuzz targets.
 pub mod dpop;
 // Used by the integration tests (the paths).

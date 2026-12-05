@@ -1247,6 +1247,15 @@ pub const ANY_NODE_ROUTES: &[(&[Listener], &str, &str)] = &[
 /// them `503 not_leader`.
 pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
+        "/admin/ui/login",
+        "console sign-in: the sign-in in progress is kept by the node that will take the callback",
+    ),
+    (
+        "/admin/ui/callback",
+        "console sign-in: makes a session, which this release keeps in the leader's memory",
+    ),
+    ("/admin/ui/logout", "ends a console session"),
+    (
         "/token",
         "issues a token: replay markers and a lease are written",
     ),
@@ -3013,6 +3022,12 @@ mod tests {
             ("listen.rs", 1, "the accept loop: each request goes through the gate"),
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
+            (
+                "console_oidc/mod.rs",
+                1,
+                "the audit record of a console sign-in or logout, on the default tenant's \
+                 handle, awaited by its request on the leader",
+            ),
             ("main.rs", 1, "the process's signal wait: no store"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -3212,10 +3227,17 @@ mod tests {
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
+            ("console_oidc/mod.rs", 1, "the console's IdP discovery document, fetched from it"),
+            (
+                "console_oidc/sessions.rs",
+                1,
+                "console sessions and sign-ins in progress (in memory until a later release \
+                 stores them): who is signed in to the console, not what the node enforces",
+            ),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 3, "rate windows and in-flight counts: a count made late refuses more, never less"),
-            ("metrics.rs", 110, "metrics, read by no decision"),
+            ("metrics.rs", 114, "metrics, read by no decision"),
             ("notify.rs", 8, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again"),
             ("operators.rs", 1, "the operators in force: changed through change_memory"),
             ("sink.rs", 13, "the delivery thread's state: each item names its term (Workers), a new term drops what an earlier one queued and ships what the log says is owed; the gate and the rebuild are set once"),
@@ -3475,6 +3497,10 @@ mod tests {
         rs_files(&root.join("../attenuo-proxy/src"), &mut files);
         let mut found = Vec::new();
         for file in &files {
+            // A test module in a file of its own, as `mod tests` inline is skipped below.
+            if file.to_string_lossy().ends_with("_tests.rs") {
+                continue;
+            }
             let text = std::fs::read_to_string(file).unwrap();
             let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
             let code: String = text
