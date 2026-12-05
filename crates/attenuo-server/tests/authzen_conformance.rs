@@ -791,7 +791,7 @@ async fn an_action_search_that_cannot_be_recorded_answers_nothing_sr117() {
     let token = h.mint(&json!({})).await;
     // Every insert into the log fails, as on a full disk.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(
                 "CREATE TRIGGER full_disk BEFORE INSERT ON audit \

@@ -119,7 +119,7 @@ fn build() -> Server {
         )
         .expect("root token issues");
     state
-        .leases
+        .unscoped_leases()
         .register(&issued.lease, None, now + Duration::days(1))
         .expect("lease registers");
     Server {

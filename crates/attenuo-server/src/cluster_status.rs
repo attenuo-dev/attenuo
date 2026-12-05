@@ -526,8 +526,10 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
                 match p.held {
                     Held::Strict { .. } => {
                         let tool = p.record.tool.clone();
+                        // The default tenant's record (the takeover reloads its sets).
+                        let audit = &s.tenants().default_tenant().stores.audit;
                         let r = s.metrics.time_audit_append(|| {
-                            attenuo_audit::AuditSink::append(s.audit.as_ref(), p.record)
+                            attenuo_audit::AuditSink::append(audit.as_ref(), p.record)
                         });
                         if let Err(e) = r {
                             tracing::error!(tool, error = %e, "a takeover's record could not be written");
@@ -546,7 +548,13 @@ async fn write_held(state: &Arc<AppState>, held: Vec<Pending>, strict: bool) -> 
                         arguments,
                     } => {
                         let _ = crate::routes::append_taken(
-                            s, &actor, tool, &arguments, p.record, slack,
+                            s,
+                            s.tenants().default_tenant(),
+                            &actor,
+                            tool,
+                            &arguments,
+                            p.record,
+                            slack,
                         );
                     }
                 }
@@ -584,6 +592,7 @@ pub(crate) async fn reload_failed(state: &Arc<AppState>, (term, epoch): (u64, u6
             .blocking(move |s| {
                 crate::routes::audit_admin(
                     s,
+                    s.tenants().default_tenant(),
                     &crate::takeover::who(),
                     attenuo_audit::PROMOTE_TOOL,
                     attenuo_core::Decision::Deny,
@@ -766,6 +775,7 @@ async fn promote_on_postgres(
             .blocking(move |s| {
                 crate::routes::audit_admin(
                     s,
+                    s.tenants().default_tenant(),
                     &crate::takeover::who(),
                     attenuo_audit::PROMOTE_TOOL,
                     attenuo_core::Decision::Deny,
@@ -998,6 +1008,7 @@ pub(crate) fn record_reload<'a>(
     let id = match taken {
         Some(slack) => crate::routes::audit_taken_action(
             state,
+            state.tenants().default_tenant(),
             &actor,
             tool,
             Vec::new(),
@@ -1008,6 +1019,7 @@ pub(crate) fn record_reload<'a>(
         None => Some(
             crate::routes::audit_admin(
                 state,
+                state.tenants().default_tenant(),
                 &actor,
                 tool,
                 attenuo_core::Decision::Allow,

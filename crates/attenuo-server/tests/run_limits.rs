@@ -990,7 +990,7 @@ async fn dry_run_with_a_stated_budget_refuses_as_the_live_run_does() {
 
     // A fresh run, nothing spent, stated as the spent one: the same answer.
     let fresh = h.mint_root(send_money(limits)).await;
-    let audit_before = h.state.audit.len().unwrap();
+    let audit_before = h.state.unscoped_audit().len().unwrap();
     let stated = json!({"budget": {"calls_remaining": 2, "amount_remaining": 10}});
     let v: Value = h
         .admin_post(
@@ -1050,9 +1050,14 @@ async fn dry_run_with_a_stated_budget_refuses_as_the_live_run_does() {
 
     // Nothing was written: no audit record, no counter, and the fresh run's whole budget is
     // still there for a live call.
-    assert_eq!(h.state.audit.len().unwrap(), audit_before);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), audit_before);
     let lease = attenuo_core::LeaseId::new(fresh.lease.clone());
-    assert!(h.state.leases.budget_summary(&lease).unwrap().is_empty());
+    assert!(h
+        .state
+        .unscoped_leases()
+        .budget_summary(&lease)
+        .unwrap()
+        .is_empty());
     assert!(allowed(&h.pay(&fresh.token, 50).await));
 }
 
@@ -1158,7 +1163,7 @@ async fn dry_run_refuses_a_malformed_budget() {
             "names no limit of the chain",
         ),
     ];
-    let audit_before = h.state.audit.len().unwrap();
+    let audit_before = h.state.unscoped_audit().len().unwrap();
     for (budget, want) in cases {
         let resp = h
             .admin_post(
@@ -1173,7 +1178,7 @@ async fn dry_run_refuses_a_malformed_budget() {
         assert!(text.contains("`budget`: "), "{v}");
         assert!(text.contains(want), "{budget}: want {want:?} in {v}");
     }
-    assert_eq!(h.state.audit.len().unwrap(), audit_before);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), audit_before);
 }
 
 /// A harness whose `POST /admin/root-token` is limited to one `[[root_grants]]` entry for

@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditEntry, AuditError, ChainOptions, EntryFilter, LeaseNode, LeaseSelector, Order, RunLimits,
-    SelectorRevocation, SignedVerifyReport,
+    AuditEntry, AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions,
+    EntryFilter, LeaseNode, LeaseRegistry, LeaseSelector, LeaseTree, Order, RecordedChanges,
+    RunLimits, RunState, SelectorRevocation, SignedVerifyReport,
 };
 use attenuo_core::{AgentId, LeaseId, RecordKind};
 use axum::body::Bytes;
@@ -181,12 +182,12 @@ pub async fn revoke_lease(
         .unwrap_or_else(|| format!("revoked by {}", who.name));
     let lease = LeaseId::new(lease_id);
     let now = state.now();
-    state
-        .blocking(move |state| {
+    tenant
+        .blocking(&state, move |state, tenant| {
             // The revocation and its record commit together (one transaction on Postgres).
             // The revocation stands even if it cannot be recorded: undoing it would be the
             // unsafe direction. The response says whether it was audited.
-            let unit = state.recorded.begin_change();
+            let unit = tenant.stores.recorded.begin_change();
             let revoked = unit.revoke(&lease, &reason, now)?;
             let shown = |revoked: &u64| {
                 (
@@ -197,20 +198,20 @@ pub async fn revoke_lease(
             };
             let (revoked, audit_id, audit_pending) = record_revocation(
                 state,
+                tenant,
                 &who,
                 unit,
                 revoked,
                 &shown,
                 &|pending, record| pending.revoke_recorded(&lease, &reason, now, &|n| record(&n)),
-                &|| state.leases.revoke(&lease, &reason, now),
+                &|| tenant.stores.leases.revoke(&lease, &reason, now),
                 now,
             )?;
             state.metrics.leases_revoked(revoked);
             tracing::warn!(lease = ?lease.0, reason = ?reason, revoked, "lease revoked");
             let named = std::slice::from_ref(&lease);
             notify_revoked(
-                state,
-                &tenant,
+                tenant,
                 &who,
                 named,
                 &[],
@@ -240,7 +241,6 @@ pub async fn revoke_lease(
 /// revocation. Nothing is sent when `revoked` is 0 or the notifier is unset.
 #[allow(clippy::too_many_arguments)]
 fn notify_revoked(
-    state: &AppState,
     tenant: &TenantState,
     who: &AdminIdentity,
     matched: &[LeaseId],
@@ -258,7 +258,7 @@ fn notify_revoked(
         return;
     }
     let (lease_ids, chain_ids, truncated) =
-        LeaseRevocation::tops(&*state.leases, matched, revoked_ids);
+        LeaseRevocation::tops(&*tenant.stores.leases, matched, revoked_ids);
     n.revoked(&LeaseRevocation {
         lease_ids,
         chain_ids,
@@ -360,12 +360,13 @@ fn selector_of(body: &SelectorRevokeBody) -> Result<(LeaseSelector, Value), ApiE
 /// For a session selector, add the chains the session resolves to (`chain_ids`, ordered by
 /// server, one per upstream the session was opened with) to how the response shows it.
 fn resolve_shown(
-    state: &AppState,
+    tenant: &TenantState,
     selector: &LeaseSelector,
     shown: &mut Value,
 ) -> Result<(), AuditError> {
     if let LeaseSelector::Session(digest) = selector {
-        let chains: Vec<LeaseId> = state
+        let chains: Vec<LeaseId> = tenant
+            .stores
             .leases
             .sessions(digest)?
             .into_iter()
@@ -460,16 +461,16 @@ pub async fn revoke_by_selector(
         .reason
         .unwrap_or_else(|| format!("revoked by {}", who.name));
     let now = state.now();
-    state
-        .blocking(move |state| {
-            resolve_shown(state, &selector, &mut shown)?;
+    tenant
+        .blocking(&state, move |state, tenant| {
+            resolve_shown(tenant, &selector, &mut shown)?;
             if q.preview {
-                let out = state.leases.preview_selected(&selector)?;
+                let out = tenant.stores.leases.preview_selected(&selector)?;
                 return Ok(selector_response(shown, &out, None, None, false));
             }
             // The revocation and its record commit together (one transaction on Postgres).
             // It stands even if it cannot be recorded (see `revoke_lease`).
-            let unit = state.recorded.begin_change();
+            let unit = tenant.stores.recorded.begin_change();
             let out = unit.revoke_selected(&selector, &reason, now)?;
             let describe = |out: &SelectorRevocation| {
                 let revoked = out.revoked.len() as u64;
@@ -491,6 +492,7 @@ pub async fn revoke_by_selector(
             };
             let (out, audit_id, audit_pending) = record_revocation(
                 state,
+                tenant,
                 &who,
                 unit,
                 out,
@@ -498,7 +500,12 @@ pub async fn revoke_by_selector(
                 &|pending, record| {
                     pending.revoke_selected_recorded(&selector, &reason, now, record)
                 },
-                &|| state.leases.revoke_selected(&selector, &reason, now),
+                &|| {
+                    tenant
+                        .stores
+                        .leases
+                        .revoke_selected(&selector, &reason, now)
+                },
                 now,
             )?;
             let revoked = out.revoked.len() as u64;
@@ -511,8 +518,7 @@ pub async fn revoke_by_selector(
                 "leases revoked by selector"
             );
             notify_revoked(
-                state,
-                &tenant,
+                tenant,
                 &who,
                 &out.matched,
                 &out.revoked,
@@ -573,6 +579,7 @@ pub struct RefundBody {
 /// audit lookup fails.
 pub async fn refund_budget(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -582,31 +589,40 @@ pub async fn refund_budget(
         .unwrap_or_else(|| format!("refunded by {}", who.name));
     let decision_id = body.decision_id;
     let now = state.now();
-    state
-        .blocking(move |state| {
+    tenant
+        .blocking(&state, move |state, tenant| {
             // Why there is no charge is in the audit log; the rest is the central mapping
             // (409 `already_refunded` included).
             let refused = |id: &str, e: AuditError| match e {
-                AuditError::UnknownCharge(_) => no_charge_refusal(state, id),
+                AuditError::UnknownCharge(_) => no_charge_refusal(tenant, id),
                 other => ApiError::from(other),
             };
             // The refund and its record commit together (one transaction on Postgres).
-            let unit = state.recorded.begin_change();
+            let unit = tenant.stores.recorded.begin_change();
             let (decision_id, refunded) = match unit.refund(&decision_id, now) {
                 Ok(n) => (decision_id, n),
                 // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
                 // 11) charged nothing: refund the allow it names. Only a decision with no
                 // charge can be one, so no other refusal reads the audit log here.
-                Err(AuditError::UnknownCharge(_)) => match stopped_allow(state, &decision_id) {
+                Err(AuditError::UnknownCharge(_)) => match stopped_allow(tenant, &decision_id) {
                     Some(allow) => match unit.refund(&allow, now) {
                         Ok(n) => (allow, n),
                         Err(e) => return Err(refused(&allow, e)),
                     },
-                    None => return Err(no_charge_refusal(state, &decision_id)),
+                    None => return Err(no_charge_refusal(tenant, &decision_id)),
                 },
                 Err(e) => return Err(e.into()),
             };
-            let audit_id = record_refund(state, &who, unit, &decision_id, &reason, refunded, now)?;
+            let audit_id = record_refund(
+                state,
+                tenant,
+                &who,
+                unit,
+                &decision_id,
+                &reason,
+                refunded,
+                now,
+            )?;
             state.metrics.budget_refunded(RefundSource::Operator);
             tracing::warn!(decision = ?decision_id, reason = ?reason, refunded, "budget refunded");
             Ok(Json(json!({
@@ -626,8 +642,10 @@ pub async fn refund_budget(
 /// bound), with nothing refunded unless the commit's outcome is unknown. On SQLite the refund
 /// is in the store once the unit's write succeeded and stands without its record (ADR-0035):
 /// the record it would have had is logged and counted, and the id is `None`.
+#[allow(clippy::too_many_arguments)]
 fn record_refund(
     state: &AppState,
+    tenant: &TenantState,
     who: &AdminIdentity,
     unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
     decision_id: &str,
@@ -660,7 +678,7 @@ fn record_refund(
         {
             Err(ApiError::from(failed.error))
         }
-        Err(failed) if state.recorded.atomic() => {
+        Err(failed) if tenant.stores.recorded.atomic() => {
             Err(super::not_audited(TOOL, &ApiError::from(failed.error)))
         }
         Err(failed) => {
@@ -674,11 +692,15 @@ fn record_refund(
 /// re-check after the append writes for a call stopped after its allow (ADR-0037 section
 /// 11): a `decision` record whose `decision_id` names the allow. `None` for any other id,
 /// and when the audit log cannot be read.
-fn stopped_allow(state: &AppState, id: &str) -> Option<String> {
+fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
     let id = uuid::Uuid::parse_str(id).ok()?;
     // A failed read is not this refund's answer: the refusal that follows reads the log again
     // and says so.
-    let entry = state.audit.entry_by_record_id(&id.to_string()).ok()??;
+    let entry = tenant
+        .stores
+        .audit
+        .entry_by_record_id(&id.to_string())
+        .ok()??;
     let record = entry.record;
     (record.kind == RecordKind::Decision && record.decision == Decision::Deny)
         .then_some(record.decision_id)
@@ -701,17 +723,17 @@ fn stopped_allow(state: &AppState, id: &str) -> Option<String> {
 ///   prune boundary when the audit log was pruned (`[audit.retention]`).
 ///
 /// Reads only; nothing is audited for the refusal. A failed audit read is a 500.
-fn no_charge_refusal(state: &AppState, decision_id: &str) -> ApiError {
+fn no_charge_refusal(tenant: &TenantState, decision_id: &str) -> ApiError {
     let record = match uuid::Uuid::parse_str(decision_id) {
         // Records store the hyphenated lower-case form.
-        Ok(id) => match state.audit.entry_by_record_id(&id.to_string()) {
+        Ok(id) => match tenant.stores.audit.entry_by_record_id(&id.to_string()) {
             Ok(entry) => entry.map(|e| e.record),
             Err(e) => return ApiError::internal(e),
         },
         Err(_) => None,
     };
     let Some(record) = record else {
-        return match state.audit.newest_anchor() {
+        return match tenant.stores.audit.newest_anchor() {
             Ok(Some(a)) => ApiError::not_found(format!(
                 "unknown decision `{decision_id}`: no audit record has this id; nothing to \
                  refund. The audit log was pruned through seq {} at {}: a record written \
@@ -781,9 +803,10 @@ pub async fn lease_status(
     Path(lease_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let lease = LeaseId::new(lease_id);
-    state
-        .blocking(move |state| {
-            let row = state
+    tenant
+        .blocking(&state, move |state, tenant| {
+            let row = tenant
+                .stores
                 .leases
                 .get(&lease)?
                 .ok_or_else(|| AuditError::UnknownLease(lease.0.clone()))?;
@@ -792,7 +815,7 @@ pub async fn lease_status(
             // (`authz::quarantine`): together they are what the lease check sees.
             let now = state.now();
             let held = tenant.pipeline.quarantine().lease_held(&lease, now);
-            let active = state.leases.is_active(&lease, now)? && !held;
+            let active = tenant.stores.leases.is_active(&lease, now)? && !held;
             Ok(Json(json!({
                 "lease_id": lease,
                 "active": active,
@@ -835,7 +858,7 @@ pub struct TreeQuery {
 /// Each node carries its registry row, whether it is active now, `chain_id` (the chain's
 /// first-hop lease, the same as `root`; the selector `POST /admin/leases/revoke` takes),
 /// `subject` (the originating user recorded at issue,
-/// [`LeaseRegistry::subject`](attenuo_audit::LeaseRegistry::subject), read for all nodes in
+/// [`LeaseRegistry::subject`], read for all nodes in
 /// one store call; null for a lease registered before subjects were recorded),
 /// `agent`, `issued_at` and `issued_seq` from the audit record that issued it (null when none
 /// is found), and `budget`, the hop's run limits and what is left of them (see `hop_budget`;
@@ -857,9 +880,10 @@ pub async fn lease_tree(
         .unwrap_or(DEFAULT_TREE_NODES)
         .clamp(1, MAX_TREE_NODES);
     let lease = LeaseId::new(lease_id);
-    state
-        .blocking(move |state| {
-            let tree = state
+    tenant
+        .blocking(&state, move |state, tenant| {
+            let tree = tenant
+                .stores
                 .leases
                 .subtree(&lease, max_nodes)?
                 .ok_or_else(|| AuditError::UnknownLease(lease.0.clone()))?;
@@ -872,7 +896,8 @@ pub async fn lease_tree(
                 .chain(&tree.nodes)
                 .map(|n| &n.id)
                 .collect();
-            let issued: BTreeMap<LeaseId, AuditEntry> = state
+            let issued: BTreeMap<LeaseId, AuditEntry> = tenant
+                .stores
                 .audit
                 .issuance_records(&root.0, &wanted)?
                 .into_iter()
@@ -880,14 +905,14 @@ pub async fn lease_tree(
                 .collect();
             // The originating user of every listed lease, in one store call however long
             // the list is. Leases registered before subjects were recorded have none.
-            let subjects = state.leases.subjects(&wanted)?;
+            let subjects = tenant.stores.leases.subjects(&wanted)?;
             let now = state.now();
             let fmt = |t: time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
             let budgets: BTreeMap<&LeaseId, Value> = tree
                 .ancestors
                 .iter()
                 .chain(&tree.nodes)
-                .map(|n| Ok((&n.id, hop_budget(state.leases.as_ref(), &n.id)?)))
+                .map(|n| Ok((&n.id, hop_budget(tenant.stores.leases.as_ref(), &n.id)?)))
                 .collect::<Result<_, ApiError>>()?;
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
@@ -910,7 +935,7 @@ pub async fn lease_tree(
             };
             let engine = tenant.pipeline.policy_snapshot();
             let user_windows = run_user_windows(
-                state.leases.as_ref(),
+                tenant.stores.leases.as_ref(),
                 engine.user_window_kinds(),
                 &root,
                 now,
@@ -951,7 +976,7 @@ pub const MAX_TREE_WINDOWS: usize = MAX_TREE_NODES;
 /// Read only. The user's digest is never shown, and neither is the issuer: the user is the
 /// `subject` the tree's nodes already carry.
 fn run_user_windows(
-    leases: &dyn attenuo_audit::LeaseStore,
+    leases: &dyn attenuo_audit::TenantLeaseStore,
     kinds: &[attenuo_core::WindowKind],
     root: &LeaseId,
     now: OffsetDateTime,
@@ -1248,6 +1273,7 @@ fn entry_filter(q: &AuditQuery) -> Result<EntryFilter, ApiError> {
 /// log fails.
 pub async fn audit_range(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if q.before.is_some() {
@@ -1281,14 +1307,14 @@ pub async fn audit_range(
     } else {
         MAX_AUDIT_SCAN - 1
     };
-    let (entries, next, head, first) = state
-        .blocking(move |s| {
+    let (entries, next, head, first) = tenant
+        .blocking(&state, move |_, tenant| {
             // Read before the entries: entries appended after it are outside this page.
-            let head = s.audit.head()?.map_or(0, |h| h.seq);
+            let head = tenant.stores.audit.head()?.map_or(0, |h| h.seq);
             let end = hi.min(head);
             // Nothing below the first retained seq is read: a range or cursor below a prune
             // boundary starts there (ascending) or ends there (descending).
-            let first = s.audit.first_retained_seq()?;
+            let first = tenant.stores.audit.first_retained_seq()?;
             let lo = lo.max(first);
             // One more than the page, to tell whether anything follows it.
             let fetch = limit + 1;
@@ -1300,7 +1326,8 @@ pub async fn audit_range(
                         (Vec::new(), None)
                     } else {
                         let stop = start.saturating_add(span).min(end);
-                        let entries = s
+                        let entries = tenant
+                            .stores
                             .audit
                             .entries_matching(start, stop, &filter, order, fetch)?;
                         let next = match entries.get(limit) {
@@ -1317,7 +1344,8 @@ pub async fn audit_range(
                         (Vec::new(), None)
                     } else {
                         let bottom = top.saturating_sub(span).max(lo);
-                        let entries = s
+                        let entries = tenant
+                            .stores
                             .audit
                             .entries_matching(bottom, top, &filter, order, fetch)?;
                         let next = match entries.get(limit) {
@@ -1389,18 +1417,24 @@ pub async fn audit_verify(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
 ) -> Result<Json<VerifyAnswer>, ApiError> {
-    let answer = state
-        .blocking(move |s| {
+    let answer = tenant
+        .blocking(&state, move |_, tenant| {
             let keys = tenant.keys();
-            let mut report = s.audit.verify_chain_signed(&keys.checkpoint_keys)?;
+            let mut report = tenant
+                .stores
+                .audit
+                .verify_chain_signed(&keys.checkpoint_keys)?;
             // A key reload between taking the keys and reading the log can leave a checkpoint
             // signed by a key the snapshot does not hold yet: check once more with the keys
             // in force.
             let now = tenant.keys();
             if !report.ok && now.generation() != keys.generation() {
-                report = s.audit.verify_chain_signed(&now.checkpoint_keys)?;
+                report = tenant
+                    .stores
+                    .audit
+                    .verify_chain_signed(&now.checkpoint_keys)?;
             }
-            let span_count_mismatches = s.leases.span_count_mismatches()?;
+            let span_count_mismatches = tenant.stores.leases.span_count_mismatches()?;
             Ok::<_, attenuo_audit::AuditError>(VerifyAnswer {
                 report,
                 span_counts_ok: span_count_mismatches.is_empty(),
@@ -1425,9 +1459,14 @@ pub async fn audit_verify(
 /// read or written, or when a stored checkpoint disagrees with the log at the head. (The audit
 /// crate's `NoCheckpointSigner` maps there too, but the server always builds its sink with a
 /// signer, so it cannot arise in practice.)
-pub async fn audit_checkpoint(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let cp = state
-        .blocking(|s| s.audit.checkpoint_signed(s.now()))
+pub async fn audit_checkpoint(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+) -> Result<Json<Value>, ApiError> {
+    let cp = tenant
+        .blocking(&state, |s, tenant| {
+            tenant.stores.audit.checkpoint_signed(s.now())
+        })
         .await?;
     let mut v = serde_json::to_value(&cp).map_err(ApiError::internal)?;
     v["hash"] = Value::String(cp.head_hash.clone());
@@ -1447,7 +1486,7 @@ fn entry_view(
     let now = state.now();
     let mut lease_states = Vec::with_capacity(entry.record.leases.len());
     for lease in &entry.record.leases {
-        let state_of = match state.leases.get(lease)? {
+        let state_of = match tenant.stores.leases.get(lease)? {
             None => json!({
                 "lease_id": lease,
                 "known": false,
@@ -1461,7 +1500,7 @@ fn entry_view(
             Some(row) => json!({
                 "lease_id": lease,
                 "known": true,
-                "active": state.leases.is_active(lease, now)?
+                "active": tenant.stores.leases.is_active(lease, now)?
                     && !tenant.pipeline.quarantine().lease_held(lease, now),
                 "held": tenant.pipeline.quarantine().lease_held(lease, now),
                 "parent": row.parent,
@@ -1472,8 +1511,9 @@ fn entry_view(
         };
         lease_states.push(state_of);
     }
-    let covered = state.audit.checkpoint_covering(entry.seq)?;
-    let reloaded = state
+    let covered = tenant.stores.audit.checkpoint_covering(entry.seq)?;
+    let reloaded = tenant
+        .stores
         .audit
         .first_entry_after(
             entry.seq,
@@ -1514,10 +1554,10 @@ pub async fn audit_entry(
     tenant: TenantCtx,
     Path(seq): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .blocking(move |s| {
-            let Some(entry) = s.audit.entry_at(seq)? else {
-                return Err(match s.audit.newest_anchor()? {
+    tenant
+        .blocking(&state, move |s, tenant| {
+            let Some(entry) = tenant.stores.audit.entry_at(seq)? else {
+                return Err(match tenant.stores.audit.newest_anchor()? {
                     Some(a) if seq <= a.anchor.through_seq => ApiError::audit_pruned(
                         format!(
                             "the audit entry at seq {seq} was pruned: the log starts at seq {} \
@@ -1531,7 +1571,7 @@ pub async fn audit_entry(
                     _ => ApiError::not_found(format!("no audit entry at seq {seq}")),
                 });
             };
-            entry_view(s, &tenant, entry).map(Json)
+            entry_view(s, tenant, entry).map(Json)
         })
         .await
 }
@@ -1552,12 +1592,12 @@ pub async fn audit_record(
 ) -> Result<Json<Value>, ApiError> {
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError::bad_request("invalid_request", "the record id must be a UUID"))?;
-    state
-        .blocking(move |s| {
+    tenant
+        .blocking(&state, move |s, tenant| {
             // Records store the hyphenated lower-case form.
-            let Some(entry) = s.audit.entry_by_record_id(&id.to_string())? else {
+            let Some(entry) = tenant.stores.audit.entry_by_record_id(&id.to_string())? else {
                 // A record id carries no time, so a pruned id cannot be told from an unknown one.
-                return Err(match s.audit.newest_anchor()? {
+                return Err(match tenant.stores.audit.newest_anchor()? {
                     Some(a) => ApiError::not_found(format!(
                         "no audit record with id {id}; the log was pruned through seq {} at {}: \
                          a record written before then is not in the log and may be in the \
@@ -1567,7 +1607,7 @@ pub async fn audit_record(
                     None => ApiError::not_found(format!("no audit record with id {id}")),
                 });
             };
-            entry_view(s, &tenant, entry).map(Json)
+            entry_view(s, tenant, entry).map(Json)
         })
         .await
 }
@@ -1596,6 +1636,7 @@ pub struct CheckpointsQuery {
 /// and 500 `server_error` when the audit log fails.
 pub async fn audit_checkpoints(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<CheckpointsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if q.before.is_some() {
@@ -1607,9 +1648,11 @@ pub async fn audit_checkpoints(
     let dir = page::Direction::Descending;
     let limit = page::limit(q.limit, DEFAULT_AUDIT_PAGE, MAX_AUDIT_PAGE)?;
     let before = page::decode(q.cursor.as_deref(), page::List::Checkpoints, dir)?;
-    let mut checkpoints = state
-        .blocking(move |s| {
-            s.audit
+    let mut checkpoints = tenant
+        .blocking(&state, move |_, tenant| {
+            tenant
+                .stores
+                .audit
                 .checkpoints_before(before.unwrap_or(u64::MAX), limit + 1)
         })
         .await?;
@@ -1688,6 +1731,7 @@ enum ExportPhase {
 /// instead.
 pub async fn audit_export(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
     use futures_util::stream;
@@ -1698,8 +1742,13 @@ pub async fn audit_export(
             "`from` must be at least 1",
         ));
     }
-    let (head, anchor) = state
-        .blocking(|s| Ok::<_, AuditError>((s.audit.head()?, s.audit.newest_anchor()?)))
+    let (head, anchor) = tenant
+        .blocking(&state, move |_, tenant| {
+            Ok::<_, AuditError>((
+                tenant.stores.audit.head()?,
+                tenant.stores.audit.newest_anchor()?,
+            ))
+        })
         .await?;
     let head = head.map_or(0, |h| h.seq);
     let anchor = anchor.map(|a| a.anchor);
@@ -1764,6 +1813,7 @@ pub async fn audit_export(
         (state, ExportPhase::Entries { next: from }),
         move |(state, phase)| {
             let filter = filter.clone();
+            let tenant = tenant.clone();
             async move {
                 match phase {
                     ExportPhase::Done => None,
@@ -1775,10 +1825,14 @@ pub async fn audit_export(
                             .unwrap_or(EXPORT_PAGE)
                             .min(EXPORT_PAGE);
                         let f = filter.clone();
-                        let page = state
-                            .blocking(move |s| {
-                                let entries = s.audit.range_filtered(next, to, &f, want)?;
-                                Ok::<_, AuditError>((entries, s.audit.pruned_through()?))
+                        let page = tenant
+                            .blocking(&state, move |_, tenant| {
+                                let entries =
+                                    tenant.stores.audit.range_filtered(next, to, &f, want)?;
+                                Ok::<_, AuditError>((
+                                    entries,
+                                    tenant.stores.audit.pruned_through()?,
+                                ))
                             })
                             .await;
                         // A prune that commits during the export hides the rows it covers
@@ -1819,8 +1873,10 @@ pub async fn audit_export(
                         }
                     }
                     ExportPhase::Checkpoints => {
-                        let cps = state
-                            .blocking(move |s| s.audit.checkpoints_between(from, to))
+                        let cps = tenant
+                            .blocking(&state, move |_, tenant| {
+                                tenant.stores.audit.checkpoints_between(from, to)
+                            })
                             .await;
                         let item = cps
                             .map(|cps| {
@@ -1963,10 +2019,11 @@ pub async fn reload_policies(
         Ok(ok) => ok,
         Err(detail) => {
             let (p, d) = (path.clone(), digest.clone());
-            let _ = state
-                .blocking(move |state| {
+            let _ = tenant
+                .blocking(&state, move |state, tenant| {
                     audit_admin(
                         state,
+                        tenant,
                         &who,
                         "admin.policies.reload",
                         Decision::Deny,
@@ -2001,19 +2058,22 @@ pub async fn reload_policies(
 /// back. A failure to audit is logged; the refusal is answered either way.
 pub(super) async fn audited_refusal(
     state: &Arc<AppState>,
+    tenant: &TenantCtx,
     who: AdminIdentity,
     tool: &'static str,
     path: &std::path::Path,
     refusal: ApiError,
     now: OffsetDateTime,
 ) -> ApiError {
-    audited_refusal_with(state, who, tool, path, json!({}), refusal, now).await
+    audited_refusal_with(state, tenant, who, tool, path, json!({}), refusal, now).await
 }
 
 /// [`audited_refusal`], with `args` (an object of names, ids and paths, never a secret or a
 /// file's content) added to the record's arguments beside `path`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn audited_refusal_with(
     state: &Arc<AppState>,
+    tenant: &TenantCtx,
     who: AdminIdentity,
     tool: &'static str,
     path: &std::path::Path,
@@ -2023,10 +2083,11 @@ pub(super) async fn audited_refusal_with(
 ) -> ApiError {
     args["path"] = json!(path);
     let reason = refusal.stable_code().to_string();
-    let _ = state
-        .blocking(move |state| {
+    let _ = tenant
+        .blocking(state, move |state, tenant| {
             audit_admin(
                 state,
+                tenant,
                 &who,
                 tool,
                 Decision::Deny,
@@ -2060,8 +2121,12 @@ pub(super) async fn audited_refusal_with(
 /// the log); 422 `operators_invalid` when the file is not TOML or the list breaks a startup
 /// rule; 422 `operators_no_admin` for the lock-out above. The two 422s are audited as a
 /// `deny`.
+///
+/// Its records go to the chain of `tenant`, the default tenant: with tenancy off, platform
+/// records stay in the default chain (ADR-0039 section 6).
 pub async fn reload_operators(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
 ) -> Result<Json<Value>, ApiError> {
     let path = state.config_path.clone().ok_or_else(|| {
@@ -2092,6 +2157,7 @@ pub async fn reload_operators(
             );
             return Err(audited_refusal(
                 &state,
+                &tenant,
                 who,
                 "admin.operators.reload",
                 &path,
@@ -2108,9 +2174,16 @@ pub async fn reload_operators(
             "the reloaded list leaves no unexpired credential with role `admin` (no [admin] \
              token and no such operator); the operators in force are unchanged",
         );
-        return Err(
-            audited_refusal(&state, who, "admin.operators.reload", &path, refusal, now).await,
-        );
+        return Err(audited_refusal(
+            &state,
+            &tenant,
+            who,
+            "admin.operators.reload",
+            &path,
+            refusal,
+            now,
+        )
+        .await);
     }
     let changes = current.changes_to(&new);
     let args = json!({
@@ -2274,7 +2347,7 @@ pub async fn reload_agents(
                 "agents_invalid",
                 format!("{e:#}; {unchanged}"),
             );
-            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     // An empty or cut-off file parses, with no entries: refuse emptying a list unasked.
@@ -2303,7 +2376,7 @@ pub async fn reload_agents(
                     emptied.join(" and no ")
                 ),
             );
-            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     }
     // Not expected to fail: the config serialized at startup. Without the comparison the
@@ -2329,7 +2402,7 @@ pub async fn reload_agents(
                 foreign.join(" and ")
             ),
         );
-        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
     // The file's lists under its own settings: would they be accepted after a restart? Both
     // checks read each `ca_pem_path` file, so they run off the async workers.
@@ -2361,7 +2434,7 @@ pub async fn reload_agents(
                 "agents_invalid",
                 format!("{e:#}{note}; {unchanged}"),
             );
-            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     let restart_warnings: Vec<String> = match own_check {
@@ -2378,7 +2451,7 @@ pub async fn reload_agents(
             "client_crl_older",
             format!("{e}; {unchanged}"),
         );
-        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
     crate::client_crl::log_in_force(new.crl_sets());
     // A SPIFFE bundle in force stays in force across the reload, with its age.
@@ -2504,8 +2577,13 @@ pub async fn audit_export_sinks(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
 ) -> Result<Json<Value>, ApiError> {
-    let (head, cursors) = state
-        .blocking(|s| Ok::<_, AuditError>((s.audit.export_head()?, s.audit.export_cursors()?)))
+    let (head, cursors) = tenant
+        .blocking(&state, move |_, tenant| {
+            Ok::<_, AuditError>((
+                tenant.stores.audit.export_head()?,
+                tenant.stores.audit.export_cursors()?,
+            ))
+        })
         .await?;
     let live = tenant
         .audit_export

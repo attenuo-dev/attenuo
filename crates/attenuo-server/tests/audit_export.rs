@@ -304,12 +304,15 @@ impl Server {
 
     fn append(&self, n: usize, kind: RecordKind, at: OffsetDateTime) {
         for i in 0..n {
-            self.state.audit.append(record(i, kind, at)).unwrap();
+            self.state
+                .unscoped_audit()
+                .append(record(i, kind, at))
+                .unwrap();
         }
     }
 
     fn head(&self) -> u64 {
-        self.state.audit.export_head().unwrap()
+        self.state.unscoped_audit().export_head().unwrap()
     }
 
     fn status(&self) -> attenuo_server::audit_export::SinkStatus {
@@ -668,7 +671,7 @@ async fn appends_do_not_wait_for_a_sink_catching_up() {
         for i in 0..300 {
             let started = Instant::now();
             state
-                .audit
+                .unscoped_audit()
                 .append(record(i, RecordKind::Admin, now()))
                 .unwrap();
             t.push(started.elapsed());
@@ -1022,7 +1025,7 @@ async fn a_prune_waits_for_a_sink_that_has_not_delivered() {
         "{v}"
     );
     assert!(v["detail"].as_str().unwrap().contains("siem"), "{v}");
-    assert_eq!(srv.state.audit.len().unwrap(), 25);
+    assert_eq!(srv.state.unscoped_audit().len().unwrap(), 25);
     // Which sink holds retention back is visible.
     let m = srv.metrics();
     assert_eq!(
@@ -1191,7 +1194,10 @@ async fn kinds_filters_records_and_omit_arguments_leaves_out_the_digest() {
         } else {
             RecordKind::Admin
         };
-        srv.state.audit.append(record(i, kind, now())).unwrap();
+        srv.state
+            .unscoped_audit()
+            .append(record(i, kind, now()))
+            .unwrap();
     }
     // The last record is one the filter leaves out: the cursor still reaches the head.
     srv.append(1, RecordKind::Admin, now());
@@ -1205,7 +1211,14 @@ async fn kinds_filters_records_and_omit_arguments_leaves_out_the_digest() {
     let lines = c.lines();
     let want: Vec<u64> = (1..=head)
         .filter(|s| {
-            srv.state.audit.entry_at(*s).unwrap().unwrap().record.kind == RecordKind::Decision
+            srv.state
+                .unscoped_audit()
+                .entry_at(*s)
+                .unwrap()
+                .unwrap()
+                .record
+                .kind
+                == RecordKind::Decision
         })
         .collect();
     assert_eq!(seqs(&lines), want);
@@ -1275,7 +1288,12 @@ async fn omitted_arguments_blind_the_hashes_with_a_key_kept_per_sink() {
     let head = srv.head();
     wait_for(|| lines_of(&c, "a").len() as u64 >= head && lines_of(&c, "b").len() as u64 >= head)
         .await;
-    let key = srv.state.audit.export_blind_key("a").unwrap().unwrap();
+    let key = srv
+        .state
+        .unscoped_audit()
+        .export_blind_key("a")
+        .unwrap()
+        .unwrap();
     let shown = srv.sinks().await.to_string();
     srv.down().await;
     let la = lines_of(&c, "a");
@@ -1314,7 +1332,7 @@ async fn a_failed_sync_sends_nothing_and_degrades_the_sink() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir, vec![sink(&rx.url("/ingest"))]);
     let srv = up(&cfg).await;
-    srv.state.audit.fail_export_syncs(true);
+    srv.state.unscoped_audit().fail_export_syncs(true);
     srv.append(3, RecordKind::Admin, now());
     let srv_ref = &srv;
     wait_for(|| srv_ref.status().consecutive_failures >= 5).await;
@@ -1327,7 +1345,7 @@ async fn a_failed_sync_sends_nothing_and_degrades_the_sink() {
         "{st:?}"
     );
     assert_eq!(c.attempts(), 0, "nothing was sent");
-    srv.state.audit.fail_export_syncs(false);
+    srv.state.unscoped_audit().fail_export_syncs(false);
     let head = srv.head();
     wait_for(|| c.lines().len() as u64 >= head).await;
     wait_for(|| !srv_ref.status().degraded).await;
@@ -1440,8 +1458,8 @@ async fn the_automatic_prune_notes_the_sink_that_holds_it_back() {
     wait_for(|| c.lines().len() as u64 >= head).await;
     let srv_ref = &srv;
     wait_for(|| srv_ref.status().lag_records == 0).await;
-    let audit = srv.state.audit.clone();
-    srv.state.audit.on_next_prune(move || {
+    let audit = srv.state.unscoped_audit().clone();
+    srv.state.unscoped_audit().on_next_prune(move || {
         audit
             .export_register(
                 &[

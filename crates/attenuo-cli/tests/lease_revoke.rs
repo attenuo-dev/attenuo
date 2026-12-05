@@ -127,7 +127,7 @@ async fn lease_revoke_by_user_by_chain_and_by_session() {
     let (carol_root, carol_child) = &minted[2];
     let sid = "cli-test-session-1";
     let bound = state
-        .leases
+        .unscoped_leases()
         .record_session(
             &session_digest(sid),
             "github",

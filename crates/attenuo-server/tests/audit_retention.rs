@@ -105,10 +105,13 @@ impl Harness {
     /// `n` old records, then wait until the sink has delivered the newest checkpoint.
     async fn fill(&self, n: usize) {
         for i in 0..n {
-            self.state.audit.append(record(i, old())).unwrap();
+            self.state
+                .unscoped_audit()
+                .append(record(i, old()))
+                .unwrap();
             // Checkpoints are signed after the commit: wait for each one, so that every
             // boundary has its own.
-            self.state.audit.settle_checkpoints().unwrap();
+            self.state.unscoped_audit().settle_checkpoints().unwrap();
         }
         let last = (n as u64 / 10) * 10;
         let sink = self.state.checkpoint_sink.as_ref().unwrap();
@@ -177,7 +180,7 @@ async fn prune_off_answers_prune_disabled_and_changes_nothing() {
         (status, body["code"].as_str()),
         (StatusCode::CONFLICT, Some("prune_disabled"))
     );
-    assert_eq!(h.state.audit.len().unwrap(), 25);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), 25);
     let (status, body) = h.get("/admin/audit/anchors").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"anchors": [], "next_cursor": null}));
@@ -234,7 +237,14 @@ async fn a_prune_end_to_end_with_a_file_sink() {
         .keys()
         .checkpoint_keys
         .clone();
-    let pruned_id = h.state.audit.entry_at(7).unwrap().unwrap().record.id;
+    let pruned_id = h
+        .state
+        .unscoped_audit()
+        .entry_at(7)
+        .unwrap()
+        .unwrap()
+        .record
+        .id;
 
     // The plan rounds 27 down to the checkpoint at 20.
     let (status, plan) = h.get("/admin/audit/prune/plan?through=27").await;
@@ -270,7 +280,13 @@ async fn a_prune_end_to_end_with_a_file_sink() {
     assert_eq!(out["already"], false);
     assert_eq!(out["anchor"]["archive_sha256"], digest.as_str());
     assert_eq!(out["shipped"]["queued"], true);
-    let prune_entry = h.state.audit.entry_at(36).unwrap().unwrap().record;
+    let prune_entry = h
+        .state
+        .unscoped_audit()
+        .entry_at(36)
+        .unwrap()
+        .unwrap()
+        .record;
     assert_eq!(
         (
             prune_entry.tool.as_str(),
@@ -423,7 +439,7 @@ async fn a_prune_end_to_end_with_a_file_sink() {
     // The delivery is recorded and reported.
     let s = h.state.clone();
     wait_for(move || {
-        s.audit
+        s.unscoped_audit()
             .newest_anchor()
             .ok()
             .flatten()
@@ -447,14 +463,17 @@ async fn a_prune_end_to_end_with_a_file_sink() {
     // with `sink_behind`; the repeated request queues it again, and once it is delivered the
     // next prune goes through.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute("UPDATE audit_anchors SET shipped_at = NULL", [])?;
             Ok(())
         })
         .unwrap();
     for i in 0..10 {
-        h.state.audit.append(record(100 + i, old())).unwrap();
+        h.state
+            .unscoped_audit()
+            .append(record(100 + i, old()))
+            .unwrap();
     }
     wait_for(|| sink.delivered_through() >= Some(40)).await;
     let (status, body) = h.prune(40, None).await;
@@ -478,7 +497,12 @@ async fn a_prune_end_to_end_with_a_file_sink() {
     assert_eq!(again["shipped"]["queued"], false, "{again}");
     assert!(again["shipped"]["anchor_shipped_at"].is_string(), "{again}");
     assert_eq!(again["shipped"]["anchor_pending"], false, "{again}");
-    assert!(h.state.audit.unshipped_anchors().unwrap().is_empty());
+    assert!(h
+        .state
+        .unscoped_audit()
+        .unshipped_anchors()
+        .unwrap()
+        .is_empty());
     assert_eq!(parse_shipped_anchors(&h.shipped()).unwrap().len(), 1);
     let (status, body) = h.prune(40, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -500,10 +524,10 @@ async fn every_guard_refuses_through_the_route() {
     // Recent entries: 10 more written now, and the checkpoint at 30.
     for i in 0..10 {
         h.state
-            .audit
+            .unscoped_audit()
             .append(record(i, OffsetDateTime::now_utc()))
             .unwrap();
-        h.state.audit.settle_checkpoints().unwrap();
+        h.state.unscoped_audit().settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(30, None).await;
     refuse(status, &body, "prune_too_recent");
@@ -520,7 +544,7 @@ async fn every_guard_refuses_through_the_route() {
     let (status, plan) = h.get("/admin/audit/prune/plan").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(plan["guards"]["live_run_seq"], 36, "{plan}");
-    assert_eq!(h.state.audit.len().unwrap(), 37);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), 37);
     // Accepted at 20; while it deletes, another is refused; below it is gone.
     let (status, body) = h.prune(20, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -536,8 +560,8 @@ async fn every_guard_refuses_through_the_route() {
         "{body}"
     );
     for _ in 0..10 {
-        h.state.audit.append(record(0, old())).unwrap();
-        h.state.audit.settle_checkpoints().unwrap();
+        h.state.unscoped_audit().append(record(0, old())).unwrap();
+        h.state.unscoped_audit().settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(40, None).await;
     refuse(status, &body, "prune_in_progress");
@@ -555,10 +579,10 @@ async fn a_sink_that_delivered_nothing_refuses_with_sink_behind() {
     cfg.audit.sink = Some(sink);
     let h = start(dir, cfg).await;
     for i in 0..25 {
-        h.state.audit.append(record(i, old())).unwrap();
+        h.state.unscoped_audit().append(record(i, old())).unwrap();
         // The signer signs one boundary a pass (the newest it sees): settled after each
         // append, every boundary has its own checkpoint.
-        h.state.audit.settle_checkpoints().unwrap();
+        h.state.unscoped_audit().settle_checkpoints().unwrap();
     }
     let (status, body) = h.prune(20, None).await;
     assert_eq!(
@@ -590,7 +614,7 @@ async fn appends_during_a_prune_are_kept() {
             let mut i = 0;
             while !stop.load(Ordering::SeqCst) {
                 let e = state
-                    .blocking(move |s| s.audit.append(record(t * 100_000 + i, old())))
+                    .blocking(move |s| s.unscoped_audit().append(record(t * 100_000 + i, old())))
                     .await
                     .expect("an append during a prune is not denied");
                 seqs.push(e.seq);
@@ -601,7 +625,14 @@ async fn appends_during_a_prune_are_kept() {
     }
     // The appends are running before the prune.
     let s = h.state.clone();
-    wait_for(move || s.audit.head().ok().flatten().is_some_and(|e| e.seq >= 1025)).await;
+    wait_for(move || {
+        s.unscoped_audit()
+            .head()
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.seq >= 1025)
+    })
+    .await;
     let (status, body) = h.prune(1000, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let prune_seq = body["prune_seq"].as_u64().unwrap();
@@ -609,7 +640,7 @@ async fn appends_during_a_prune_are_kept() {
     // And go on after it.
     let s = h.state.clone();
     wait_for(move || {
-        s.audit
+        s.unscoped_audit()
             .head()
             .ok()
             .flatten()
@@ -632,7 +663,7 @@ async fn appends_during_a_prune_are_kept() {
     assert!(seqs.iter().any(|&s| s > prune_seq), "an append after it");
     assert!(!seqs.contains(&prune_seq));
     // Every seq above the old head: an append or the prune record.
-    let head = h.state.audit.head().unwrap().unwrap().seq;
+    let head = h.state.unscoped_audit().head().unwrap().unwrap().seq;
     let mut all = seqs.clone();
     all.push(prune_seq);
     all.sort_unstable();
@@ -640,7 +671,12 @@ async fn appends_during_a_prune_are_kept() {
     let total = deleted + attenuo_server::prune_audit_log(&h.state).await;
     assert_eq!(total, 1000);
     assert_eq!(
-        h.state.audit.newest_anchor().unwrap().unwrap().state,
+        h.state
+            .unscoped_audit()
+            .newest_anchor()
+            .unwrap()
+            .unwrap()
+            .state,
         AnchorState::Done
     );
     let (_, v) = h.get("/admin/audit/verify").await;
@@ -666,9 +702,9 @@ async fn a_live_run_refuses_through_the_route() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let minted = h.state.audit.len().unwrap() as usize;
+    let minted = h.state.unscoped_audit().len().unwrap() as usize;
     h.fill(30 - minted).await;
-    let before = h.state.audit.len().unwrap();
+    let before = h.state.unscoped_audit().len().unwrap();
     let (_, plan) = h.get("/admin/audit/prune/plan").await;
     let live = plan["guards"]["live_run_seq"].as_u64().unwrap();
     assert!(live <= 20, "{plan}");
@@ -678,8 +714,8 @@ async fn a_live_run_refuses_through_the_route() {
         (StatusCode::CONFLICT, Some("prune_live_run")),
         "{body}"
     );
-    assert_eq!(h.state.audit.len().unwrap(), before);
-    assert_eq!(h.state.audit.pruned_through().unwrap(), None);
+    assert_eq!(h.state.unscoped_audit().len().unwrap(), before);
+    assert_eq!(h.state.unscoped_audit().pruned_through().unwrap(), None);
 }
 
 /// An anchor the sink had not delivered when the server stopped is queued again at the next
@@ -691,7 +727,7 @@ async fn an_undelivered_anchor_is_shipped_after_a_restart() {
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     let running = Running::start(cfg.clone(), state.clone(), router).await;
     for i in 0..25 {
-        state.audit.append(record(i, old())).unwrap();
+        state.unscoped_audit().append(record(i, old())).unwrap();
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(20)).await;
@@ -704,7 +740,12 @@ async fn an_undelivered_anchor_is_shipped_after_a_restart() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let s = state.clone();
-    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
+    wait_for(move || {
+        s.unscoped_audit()
+            .unshipped_anchors()
+            .is_ok_and(|u| u.is_empty())
+    })
+    .await;
     running.stop(state).await;
     // As if the process had died with the anchor still queued: not delivered, not in the file.
     let path = dir.path().join("shipped.jsonl");
@@ -728,7 +769,12 @@ async fn an_undelivered_anchor_is_shipped_after_a_restart() {
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     let running = Running::start(cfg, state.clone(), router).await;
     let s = state.clone();
-    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
+    wait_for(move || {
+        s.unscoped_audit()
+            .unshipped_anchors()
+            .is_ok_and(|u| u.is_empty())
+    })
+    .await;
     let anchors = parse_shipped_anchors(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(anchors.len(), 1);
     assert_eq!(anchors[0].1.anchor.through_seq, 20);
@@ -744,7 +790,7 @@ async fn the_deletes_resume_after_a_restart() {
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     let running = Running::start(cfg.clone(), state.clone(), router).await;
     for i in 0..25 {
-        state.audit.append(record(i, old())).unwrap();
+        state.unscoped_audit().append(record(i, old())).unwrap();
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(20)).await;
@@ -764,14 +810,19 @@ async fn the_deletes_resume_after_a_restart() {
     cfg.leases.maintenance_interval_seconds = 1;
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     assert_eq!(
-        state.audit.newest_anchor().unwrap().unwrap().state,
+        state
+            .unscoped_audit()
+            .newest_anchor()
+            .unwrap()
+            .unwrap()
+            .state,
         AnchorState::Deleting
     );
-    assert_eq!(state.audit.first_retained_seq().unwrap(), 21);
+    assert_eq!(state.unscoped_audit().first_retained_seq().unwrap(), 21);
     let running = Running::start(cfg, state.clone(), router).await;
     let s = state.clone();
     wait_for(move || {
-        s.audit
+        s.unscoped_audit()
             .newest_anchor()
             .ok()
             .flatten()
@@ -780,7 +831,7 @@ async fn the_deletes_resume_after_a_restart() {
     .await;
     assert!(
         state
-            .audit
+            .unscoped_audit()
             .verify_chain_signed(&state.tenants().default_tenant().keys().checkpoint_keys)
             .unwrap()
             .ok
@@ -801,7 +852,7 @@ async fn an_export_overtaken_by_a_prune_ends_with_an_error() {
     let cfg = config(&dir, PruneMode::Manual);
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     for i in 0..1200 {
-        state.audit.append(record(i, old())).unwrap();
+        state.unscoped_audit().append(record(i, old())).unwrap();
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(1200)).await;
@@ -879,9 +930,16 @@ async fn a_prune_is_refused_when_its_archive_is_not_the_pruned_prefix() {
     let cfg = config(&dir, PruneMode::Manual);
     let h = start(dir, cfg).await;
     h.fill(35).await;
-    let hash_at = |seq: u64| h.state.audit.entry_at(seq).unwrap().unwrap().entry_hash;
+    let hash_at = |seq: u64| {
+        h.state
+            .unscoped_audit()
+            .entry_at(seq)
+            .unwrap()
+            .unwrap()
+            .entry_hash
+    };
     let digest = "ab".repeat(32);
-    let head = h.state.audit.head().unwrap().unwrap().seq;
+    let head = h.state.unscoped_audit().head().unwrap().unwrap().seq;
 
     // An archive of 11..=20 on a log that starts at 1.
     let (status, body) = h
@@ -917,8 +975,8 @@ async fn a_prune_is_refused_when_its_archive_is_not_the_pruned_prefix() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
     // Nothing was written.
-    assert_eq!(h.state.audit.head().unwrap().unwrap().seq, head);
-    assert!(h.state.audit.newest_anchor().unwrap().is_none());
+    assert_eq!(h.state.unscoped_audit().head().unwrap().unwrap().seq, head);
+    assert!(h.state.unscoped_audit().newest_anchor().unwrap().is_none());
 
     // The right archive prunes; its repeat answers `already`, and a repeat that names another
     // start or hash is refused.
@@ -955,7 +1013,7 @@ async fn a_prune_is_refused_when_its_archive_is_not_the_pruned_prefix() {
     attenuo_server::prune_audit_log(&h.state).await;
     let s = h.state.clone();
     wait_for(move || {
-        s.audit
+        s.unscoped_audit()
             .newest_anchor()
             .ok()
             .flatten()
@@ -963,7 +1021,7 @@ async fn a_prune_is_refused_when_its_archive_is_not_the_pruned_prefix() {
     })
     .await;
     let sink = h.state.checkpoint_sink.as_ref().unwrap();
-    let head = h.state.audit.head().unwrap().unwrap().seq;
+    let head = h.state.unscoped_audit().head().unwrap().unwrap().seq;
     wait_for(|| sink.delivered_through() >= Some(head)).await;
     let (status, body) = h
         .post(

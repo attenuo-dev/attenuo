@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{AuditError, ChainOptions};
+use attenuo_audit::{AuditError, ChainOptions, LeaseRegistry, LeaseTree, RecordedChanges};
 use attenuo_core::{DelegationChain, RecordKind, ToolCall};
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -203,7 +203,7 @@ fn renew_verified(
     // have lapsed, which is exactly what renewal repairs, but it may not be revoked).
     let leases = chain.leases();
     let ancestors = &leases[..leases.len() - 1];
-    let status = state.leases.check_all(ancestors, now)?;
+    let status = tenant.stores.leases.check_all(ancestors, now)?;
     if !status.active {
         let reason = if !status.revoked.is_empty() {
             REASON_LEASE_REVOKED
@@ -256,7 +256,7 @@ fn renew_verified(
         return Err(own_lease_refused(REASON_LEASE_REVOKED));
     }
 
-    let Some(previous) = state.leases.get(&hop.lease)? else {
+    let Some(previous) = tenant.stores.leases.get(&hop.lease)? else {
         return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
     };
     #[cfg(test)]
@@ -264,7 +264,7 @@ fn renew_verified(
     let mut new_expiry = tenant.initial_lease_expiry(now, hop.expires_at);
     if chain.hops.len() >= 2 {
         let parent_lease = &chain.hops[chain.hops.len() - 2].lease;
-        if let Some(parent) = state.leases.get(parent_lease)? {
+        if let Some(parent) = tenant.stores.leases.get(parent_lease)? {
             new_expiry = new_expiry.min(parent.expires_at);
         }
     }
@@ -275,7 +275,7 @@ fn renew_verified(
     // expiry until the record is appended (or the renewal undone).
     let prior = quarantine.hold_renewal(&hop.lease, previous.expires_at, new_expiry, now);
     // The renewal and its record commit together (one transaction on Postgres).
-    let unit = state.recorded.begin_change();
+    let unit = tenant.stores.recorded.begin_change();
     if let Err(e) = unit.renew(&hop.lease, new_expiry, now) {
         quarantine.restore(&hop.lease, prior, now);
         return Err(match e {
@@ -307,14 +307,18 @@ fn renew_verified(
         // wrote nothing (Postgres); a lease revoked or gone meanwhile has no time left to
         // take back either.
         let undone = if failed.applied {
-            retry_undo(
-                || match state.leases.renew(&hop.lease, previous.expires_at, now) {
+            retry_undo(|| {
+                match tenant
+                    .stores
+                    .leases
+                    .renew(&hop.lease, previous.expires_at, now)
+                {
                     Ok(()) | Err(AuditError::LeaseRevoked(_) | AuditError::UnknownLease(_)) => {
                         Ok(())
                     }
                     Err(e) => Err(e),
-                },
-            )
+                }
+            })
         } else {
             Ok(())
         };
@@ -427,7 +431,7 @@ mod tests {
             let t0 = state.now();
             let lease = LeaseId::new(name);
             state
-                .leases
+                .unscoped_leases()
                 .register(&lease, None, t0 + Duration::seconds(300))
                 .unwrap();
             let chain = DelegationChain::root(
@@ -481,7 +485,7 @@ mod tests {
         /// Every later change of the expiry fails (the undo of a renewal).
         fn fail_expiry_writes(&self) {
             self.state
-                .leases
+                .unscoped_leases()
                 .with_connection(|c| {
                     c.execute_batch(
                         "CREATE TRIGGER undo_fault BEFORE UPDATE OF expires_at ON leases \
@@ -578,7 +582,7 @@ mod tests {
         let (r1, r2) = two_renewals(&run, false, |run| {
             run.fail_expiry_writes();
             run.state
-                .audit
+                .unscoped_audit()
                 .fail_next_commit(attenuo_audit::CommitFault::AutoRolledBack, true);
         });
         assert!(r1 && !r2, "R1 recorded, R2 not: {r1} {r2}");
@@ -601,7 +605,7 @@ mod tests {
         let run = Arc::new(Run::new("race-b"));
         let (r1, r2) = two_renewals(&run, true, |run| {
             run.state
-                .audit
+                .unscoped_audit()
                 .fail_next_commit(attenuo_audit::CommitFault::AutoRolledBack, true);
         });
         assert!(r1 && !r2, "R1 recorded, R2 undone: {r1} {r2}");
@@ -661,12 +665,13 @@ mod tests {
             .join()
             .unwrap();
         assert!(r1 && r2, "{r1} {r2}");
-        let renewals: Vec<_> = attenuo_audit::AuditSink::range(run.state.audit.as_ref(), 1, 100)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.record.kind == RecordKind::LeaseRenew)
-            .map(|e| e.record.arguments_digest)
-            .collect();
+        let renewals: Vec<_> =
+            attenuo_audit::AuditSink::range(run.state.unscoped_audit().as_ref(), 1, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.record.kind == RecordKind::LeaseRenew)
+                .map(|e| e.record.arguments_digest)
+                .collect();
         let digest = |previous: f64, to: f64| {
             let args = json!({
                 "lease": run.lease,
@@ -715,7 +720,7 @@ mod tests {
         }
         assert_eq!(
             run.state
-                .leases
+                .unscoped_leases()
                 .get(&run.lease)
                 .unwrap()
                 .unwrap()
@@ -793,7 +798,7 @@ mod tests {
         let child = LeaseId::new("child");
         parent
             .state
-            .leases
+            .unscoped_leases()
             .register(&child, Some(&parent.lease), parent.at(300.0))
             .unwrap();
         let mut chain = parent.chain.clone();

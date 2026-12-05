@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use attenuo_audit::AuditLog;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -115,7 +116,7 @@ pub async fn reload_keys(
                     "keys_config_invalid",
                     format!("{e:#}; {unchanged}"),
                 );
-                return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+                return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
             }
         };
     if let Err(e) = crate::state::check_key_source(&file.issuer) {
@@ -124,7 +125,7 @@ pub async fn reload_keys(
             "keys_config_invalid",
             format!("{e:#}; {unchanged}"),
         );
-        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
     let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
         (Some(vault), _) => Source::Vault(vault.clone()),
@@ -139,7 +140,7 @@ pub async fn reload_keys(
                      {unchanged}"
                 ),
             );
-            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     // Not expected to fail: the config serialized at startup. Without the comparison the
@@ -165,7 +166,7 @@ pub async fn reload_keys(
                 foreign.join(" and ")
             ),
         );
-        return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+        return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
 
     let current = tenant.keys();
@@ -185,7 +186,9 @@ pub async fn reload_keys(
                         "keys_signer_failed",
                         format!("{e:#}; {unchanged}"),
                     );
-                    return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+                    return Err(
+                        audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await,
+                    );
                 }
             };
             crate::issuer_keys::read_previous_key_files(issuer, &file.issuer.previous_key_paths)
@@ -217,7 +220,7 @@ pub async fn reload_keys(
                     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "key_duplicate", detail)
                 }
             };
-            return Err(audited_refusal(&state, who, TOOL, &path, refusal, now).await);
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     let new = IssuerKeys::new(issuer)
@@ -246,14 +249,24 @@ pub async fn reload_keys(
                  reload --allow-drop-current) to drop it; {unchanged}"
             ),
         );
-        return Err(audited_refusal_with(&state, who, TOOL, &path, kid_args(), refusal, now).await);
+        return Err(audited_refusal_with(
+            &state,
+            &tenant,
+            who,
+            TOOL,
+            &path,
+            kid_args(),
+            refusal,
+            now,
+        )
+        .await);
     }
 
     // Keys that signed what the audit log holds, and the key that signs it now.
-    let audit_kids = state
-        .blocking(|s| {
-            let mut kids = s.audit.signing_kids()?;
-            kids.extend(s.audit.checkpoint_signer_kid());
+    let audit_kids = tenant
+        .blocking(&state, move |_, tenant| {
+            let mut kids = tenant.stores.audit.signing_kids()?;
+            kids.extend(tenant.stores.audit.checkpoint_signer_kid());
             Ok::<_, attenuo_audit::AuditError>(kids)
         })
         .await?;
@@ -276,7 +289,9 @@ pub async fn reload_keys(
                 backquoted(&dropped_audit)
             ),
         );
-        return Err(audited_refusal_with(&state, who, TOOL, &path, args, refusal, now).await);
+        return Err(
+            audited_refusal_with(&state, &tenant, who, TOOL, &path, args, refusal, now).await,
+        );
     }
 
     let changed = new_kids != old_kids;
@@ -365,8 +380,8 @@ pub async fn reload_keys(
     );
     let restart = restart_needed.clone();
     let in_tenant = tenant.clone();
-    let (audit_signing_kid, audit_id) = state
-        .blocking(move |state| {
+    let (audit_signing_kid, audit_id) = tenant
+        .blocking(&state, move |state, tenant| {
             let _reloading = reloading;
             // What the swaps wait for or read is done first, with no lock of the leadership
             // held: the signer swap waits for a checkpoint or prune transaction that holds
@@ -375,7 +390,8 @@ pub async fn reload_keys(
             // fails the reload, and nothing is swapped.
             let signer = (changed || reconnected)
                 .then(|| {
-                    state
+                    tenant
+                        .stores
                         .audit
                         .prepare_checkpoint_signer(new.issuer.detached_signer())
                 })
@@ -396,9 +412,15 @@ pub async fn reload_keys(
                 crate::cluster::Scope::current(),
                 Some(crate::cluster::Scope::Takeover { .. })
             ) {
-                state.audit.listed_checkpoint_trust(&new.checkpoint_keys)?
+                tenant
+                    .stores
+                    .audit
+                    .listed_checkpoint_trust(&new.checkpoint_keys)?
             } else {
-                state.audit.plan_checkpoint_trust(&new.checkpoint_keys)?
+                tenant
+                    .stores
+                    .audit
+                    .plan_checkpoint_trust(&new.checkpoint_keys)?
             };
             // The record, before the swap. On a leader on Postgres the digests in force with
             // these keys and the ceiling of every key the file dropped, both signed with the
@@ -443,7 +465,7 @@ pub async fn reload_keys(
                 // signed with the listed keys (a leader that rotated its key while this node
                 // stood by) verify here from now on, and new ones of a key the file dropped
                 // do not.
-                state.audit.apply_checkpoint_trust(trust);
+                tenant.stores.audit.apply_checkpoint_trust(trust);
             })?;
             if let Some(w) = in_force {
                 w.done();
@@ -458,7 +480,7 @@ pub async fn reload_keys(
                 restart_needed = ?restart,
                 "issuer keys reloaded"
             );
-            let kid = state.audit.checkpoint_signer_kid();
+            let kid = tenant.stores.audit.checkpoint_signer_kid();
             Ok::<_, ApiError>((kid, audit_id))
         })
         .await?;

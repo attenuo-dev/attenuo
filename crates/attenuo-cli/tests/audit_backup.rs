@@ -105,18 +105,21 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     let now = OffsetDateTime::now_utc();
     let (root, child) = (LeaseId::new("l1"), LeaseId::new("l2"));
     state
-        .leases
+        .unscoped_leases()
         .register(&root, None, now + Duration::hours(1))
         .unwrap();
     state
-        .leases
+        .unscoped_leases()
         .register(&child, Some(&root), now + Duration::hours(1))
         .unwrap();
     for i in 0..300 {
-        state.audit.append(audit_common::record(i)).unwrap();
+        state
+            .unscoped_audit()
+            .append(audit_common::record(i))
+            .unwrap();
     }
     // Checkpoints are signed after the commit: wait for the one at 300 before the copy.
-    state.audit.settle_checkpoints().unwrap();
+    state.unscoped_audit().settle_checkpoints().unwrap();
 
     // A writer keeps appending while the copy is taken.
     let stop_writing = Arc::new(AtomicBool::new(false));
@@ -125,7 +128,10 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
         std::thread::spawn(move || {
             let mut i = 300;
             while !stop_writing.load(Ordering::Relaxed) {
-                state.audit.append(audit_common::record(i)).unwrap();
+                state
+                    .unscoped_audit()
+                    .append(audit_common::record(i))
+                    .unwrap();
                 i += 1;
             }
             i
@@ -177,9 +183,12 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     assert_eq!(std::fs::read(&copy).unwrap(), bytes);
 
     // After the backup: a revocation, and the head moves on.
-    state.leases.revoke(&root, "after the backup", now).unwrap();
-    assert!(!state.leases.is_active(&child, now).unwrap());
-    let head_before_stop = state.audit.head().unwrap().unwrap().seq;
+    state
+        .unscoped_leases()
+        .revoke(&root, "after the backup", now)
+        .unwrap();
+    assert!(!state.unscoped_leases().is_active(&child, now).unwrap());
+    let head_before_stop = state.unscoped_audit().head().unwrap().unwrap().seq;
     assert!(head_before_stop > entries);
     assert!(written as u64 >= entries);
     stop(server, state).await;
@@ -193,7 +202,7 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     )
     .unwrap();
     let (server, state) = start(restored.path()).await;
-    let head = state.audit.head().unwrap().unwrap();
+    let head = state.unscoped_audit().head().unwrap().unwrap();
     assert_eq!(head.seq, entries);
     assert_eq!(Some(head.entry_hash.as_str()), report["head_hash"].as_str());
     let mut c = attenuo();
@@ -206,8 +215,8 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
     );
     // The revocation made after the backup is not in it: both leases are live again.
     let later = OffsetDateTime::now_utc();
-    assert!(state.leases.is_active(&root, later).unwrap());
-    assert!(state.leases.is_active(&child, later).unwrap());
+    assert!(state.unscoped_leases().is_active(&root, later).unwrap());
+    assert!(state.unscoped_leases().is_active(&child, later).unwrap());
     stop(server, state).await;
 }
 
@@ -217,7 +226,10 @@ async fn a_file_from_a_newer_schema_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
-    state.audit.append(audit_common::record(0)).unwrap();
+    state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
     stop(server, state).await;
     rusqlite::Connection::open(&db)
         .unwrap()
@@ -249,7 +261,10 @@ async fn the_databases_own_files_are_refused_as_out() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
-    state.audit.append(audit_common::record(0)).unwrap();
+    state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
     stop(server, state).await;
     for suffix in ["-journal", "-wal", "-shm", ".lock"] {
         let out = with_suffix(&db, suffix);
@@ -268,7 +283,10 @@ async fn a_checkpoint_past_the_head_exits_2_and_keeps_the_copy() {
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
     for i in 0..7 {
-        state.audit.append(audit_common::record(i)).unwrap();
+        state
+            .unscoped_audit()
+            .append(audit_common::record(i))
+            .unwrap();
     }
     stop(server, state).await;
     rusqlite::Connection::open(&db)
@@ -308,7 +326,10 @@ async fn a_span_count_only_mismatch_says_the_copy_is_usable() {
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
     for i in 0..7 {
-        state.audit.append(audit_common::record(i)).unwrap();
+        state
+            .unscoped_audit()
+            .append(audit_common::record(i))
+            .unwrap();
     }
     stop(server, state).await;
     rusqlite::Connection::open(&db)

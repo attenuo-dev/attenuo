@@ -125,7 +125,7 @@ async fn a_pruned_file_is_compacted_and_a_server_starts_on_it() {
     for i in 0..1200 {
         let mut r = audit_common::record(i);
         r.at = OffsetDateTime::now_utc() - Duration::days(200);
-        state.audit.append(r).unwrap();
+        state.unscoped_audit().append(r).unwrap();
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(1200)).await;
@@ -136,8 +136,13 @@ async fn a_pruned_file_is_compacted_and_a_server_starts_on_it() {
     assert_exit(&run(c).await, 0);
     assert_eq!(attenuo_server::prune_audit_log(&state).await, 1100);
     let s = state.clone();
-    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
-    let head = state.audit.head().unwrap().unwrap().seq;
+    wait_for(move || {
+        s.unscoped_audit()
+            .unshipped_anchors()
+            .is_ok_and(|u| u.is_empty())
+    })
+    .await;
+    let head = state.unscoped_audit().head().unwrap().unwrap().seq;
     wait_for(|| sink.delivered_through() >= Some(head)).await;
 
     // Refused while the server runs, idle or not.
@@ -196,8 +201,8 @@ async fn a_pruned_file_is_compacted_and_a_server_starts_on_it() {
 
     // A server starts on the compacted file, and the log verifies live and offline.
     let (server, state) = start(dir.path()).await;
-    assert_eq!(state.audit.first_retained_seq().unwrap(), 1101);
-    assert_eq!(state.audit.head().unwrap().unwrap().seq, head);
+    assert_eq!(state.unscoped_audit().first_retained_seq().unwrap(), 1101);
+    assert_eq!(state.unscoped_audit().head().unwrap().unwrap().seq, head);
     let mut c = cli(&server);
     c.args(["audit", "verify"]);
     let t = assert_exit(&run(c).await, 0);
@@ -222,7 +227,10 @@ async fn a_pruned_file_is_compacted_and_a_server_starts_on_it() {
         assert!(t.contains(want), "{want} not in {t}");
     }
     // And it keeps writing where the log stopped.
-    let next = state.audit.append(audit_common::record(5000)).unwrap();
+    let next = state
+        .unscoped_audit()
+        .append(audit_common::record(5000))
+        .unwrap();
     assert_eq!(next.seq, head + 1);
     stop(server, state).await;
 }
@@ -233,7 +241,10 @@ async fn another_schema_version_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let (server, state) = start(dir.path()).await;
-    state.audit.append(audit_common::record(0)).unwrap();
+    state
+        .unscoped_audit()
+        .append(audit_common::record(0))
+        .unwrap();
     stop(server, state).await;
     rusqlite::Connection::open(&db)
         .unwrap()

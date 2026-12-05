@@ -889,7 +889,7 @@ async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_excha
     let h = Harness::start().await;
     let leases = |h: &Harness| -> i64 {
         h.state
-            .leases
+            .unscoped_leases()
             .with_connection(|c| Ok(c.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get(0))?))
             .unwrap()
     };
@@ -911,9 +911,9 @@ async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_excha
         let rows = leases(&h);
         let state = h.state.clone();
         let revoked = root.lease.clone();
-        h.state.leases.before_next_register(move || {
+        h.state.unscoped_leases().before_next_register(move || {
             state
-                .leases
+                .unscoped_leases()
                 .revoke(
                     &LeaseId::new(&revoked),
                     "incident",
@@ -987,9 +987,9 @@ async fn a_revocation_by_user_during_an_issue_revokes_the_token_it_issued() {
         let (tx, rx) = std::sync::mpsc::channel();
         let state = h.state.clone();
         let who = user.to_string();
-        h.state.leases.in_next_issue(move || {
+        h.state.unscoped_leases().in_next_issue(move || {
             std::thread::spawn(move || {
-                let out = state.leases.revoke_selected(
+                let out = state.unscoped_leases().revoke_selected(
                     &attenuo_audit::LeaseSelector::Subject(who),
                     "incident",
                     OffsetDateTime::now_utc(),
@@ -1608,7 +1608,7 @@ use time::{Duration, OffsetDateTime};
 impl Harness {
     fn lease_expiry(&self, lease: &str) -> OffsetDateTime {
         self.state
-            .leases
+            .unscoped_leases()
             .get(&LeaseId::new(lease))
             .unwrap()
             .unwrap()
@@ -1618,7 +1618,7 @@ impl Harness {
     /// Force a lease's expiry, as if time had passed since the last renewal.
     fn set_lease_expiry(&self, lease: &str, at: OffsetDateTime) {
         self.state
-            .leases
+            .unscoped_leases()
             .renew(&LeaseId::new(lease), at, OffsetDateTime::now_utc())
             .unwrap();
     }
@@ -2988,7 +2988,7 @@ async fn checkpoints_are_written_automatically_every_n_entries() {
 
     // The signer signs one boundary a pass (the newest it sees): settled after each step,
     // no boundary is passed unseen.
-    h.state.audit.settle_checkpoints().unwrap();
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
     for i in 0..4 {
         h.call(
             &alice.token,
@@ -2996,7 +2996,7 @@ async fn checkpoints_are_written_automatically_every_n_entries() {
             json!({"repo": format!("alice/public-{i}")}),
         )
         .await;
-        h.state.audit.settle_checkpoints().unwrap();
+        h.state.unscoped_audit().settle_checkpoints().unwrap();
     }
     // 10 entries so far (a decision and a tool_result per call): checkpoints at 3, 6 and 9,
     // tail of 1.
@@ -3115,7 +3115,7 @@ fn append_synthetic(h: &Harness, n: usize) {
             upstream_credential: None,
             single_writer: None,
         };
-        h.state.audit.append(record).unwrap();
+        h.state.unscoped_audit().append(record).unwrap();
     }
 }
 

@@ -100,7 +100,7 @@ impl Fixture {
     }
 
     fn audit_len(&self) -> u64 {
-        self.state.audit.len().unwrap()
+        self.state.unscoped_audit().len().unwrap()
     }
 }
 
@@ -432,7 +432,7 @@ async fn repository_suites_replay_through_the_admin_dry_run_with_nothing_skipped
         let (_server, state, url) = server_for(&file, dir.path()).await;
         let admin_file = dir.path().join("admin-token");
         std::fs::write(&admin_file, ADMIN).unwrap();
-        let before = state.audit.len().unwrap();
+        let before = state.unscoped_audit().len().unwrap();
 
         let mut c = attenuo();
         c.args([
@@ -454,7 +454,12 @@ async fn repository_suites_replay_through_the_admin_dry_run_with_nothing_skipped
         assert_eq!(v["passed"], file.cases.len(), "{}: {t}", path.display());
         assert_eq!(v["failed"], 0, "{}: {t}", path.display());
         assert_eq!(v["skipped"], 0, "{}: {t}", path.display());
-        assert_eq!(state.audit.len().unwrap(), before, "{}", path.display());
+        assert_eq!(
+            state.unscoped_audit().len().unwrap(),
+            before,
+            "{}",
+            path.display()
+        );
     }
     assert!(
         budget_cases >= 6,

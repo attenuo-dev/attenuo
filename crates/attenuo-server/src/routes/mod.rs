@@ -15,7 +15,7 @@ pub mod tls_reload;
 pub mod token;
 pub mod wellknown;
 
-use attenuo_audit::HopLimit;
+use attenuo_audit::{AuditLog, HopLimit, LeaseRegistry, RecordedChanges};
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, ToolCall};
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -216,7 +216,7 @@ pub(crate) fn undo_issuance(
     now: OffsetDateTime,
 ) {
     let undone = crate::authz::quarantine::retry_undo(|| {
-        match state.leases.revoke(lease, "audit_error", now) {
+        match tenant.stores.leases.revoke(lease, "audit_error", now) {
             Ok(_) | Err(attenuo_audit::AuditError::UnknownLease(_)) => Ok(()),
             Err(e) => Err(e),
         }
@@ -322,6 +322,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_admin(
     state: &AppState,
+    tenant: &TenantState,
     actor: &AdminIdentity,
     tool: &str,
     decision: Decision,
@@ -348,9 +349,9 @@ pub(crate) fn audit_admin(
     ) else {
         return Ok(id);
     };
-    state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))?;
+    state.metrics.time_audit_append(|| {
+        attenuo_audit::AuditSink::append(tenant.stores.audit.as_ref(), record)
+    })?;
     Ok(id)
 }
 
@@ -381,8 +382,10 @@ pub(crate) enum Slack {
 /// up, or the log fails. The action stands then; the record it would have had, with its
 /// arguments and the operator, is logged at error level, and
 /// `admin_actions_unaudited_total{tool}` counts it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_taken_action(
     state: &AppState,
+    tenant: &TenantState,
     actor: &AdminIdentity,
     tool: &'static str,
     leases: Vec<LeaseId>,
@@ -413,13 +416,14 @@ pub(crate) fn audit_taken_action(
     ) else {
         return Some(id);
     };
-    append_taken(state, actor, tool, &arguments, record, slack)
+    append_taken(state, tenant, actor, tool, &arguments, record, slack)
 }
 
 /// The append of [`audit_taken_action`]: `record` with the slack `slack` allows, logged and
 /// counted when it cannot be written.
 pub(crate) fn append_taken(
     state: &AppState,
+    tenant: &TenantState,
     actor: &AdminIdentity,
     tool: &'static str,
     arguments: &Value,
@@ -429,8 +433,8 @@ pub(crate) fn append_taken(
     let id = record.id;
     let logged = serde_json::to_string(&record).unwrap_or_default();
     let appended = state.metrics.time_audit_append(|| match slack {
-        Slack::Use => state.audit.append_with_slack(record),
-        Slack::No => attenuo_audit::AuditSink::append(state.audit.as_ref(), record),
+        Slack::Use => tenant.stores.audit.append_with_slack(record),
+        Slack::No => attenuo_audit::AuditSink::append(tenant.stores.audit.as_ref(), record),
     });
     match appended {
         Ok(_) => Some(id),
@@ -511,6 +515,7 @@ pub(crate) type RevokeAgain<'a, T> =
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation<T>(
     state: &AppState,
+    tenant: &TenantState,
     actor: &AdminIdentity,
     unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
     value: T,
@@ -543,7 +548,7 @@ pub(crate) fn record_revocation<T>(
     let Err(failed) = commit_recorded(state, unit, vec![record], opts) else {
         return Ok((value, Some(id), false));
     };
-    let Some(pending) = state.recorded.as_pending() else {
+    let Some(pending) = tenant.stores.recorded.as_pending() else {
         // The revocation is in the store; its record is not.
         log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
         return Ok((value, None, false));
@@ -771,13 +776,13 @@ pub(crate) fn event_record(
 /// must not happen, or be answered, without its record (fail closed).
 pub(crate) fn append_audit(
     state: &AppState,
+    tenant: &TenantState,
     record: DecisionRecord,
 ) -> Result<uuid::Uuid, ApiError> {
     let id = record.id;
-    if let Err(e) = state
-        .metrics
-        .time_audit_append(|| attenuo_audit::AuditSink::append(state.audit.as_ref(), record))
-    {
+    if let Err(e) = state.metrics.time_audit_append(|| {
+        attenuo_audit::AuditSink::append(tenant.stores.audit.as_ref(), record)
+    }) {
         state.metrics.audit_append_error();
         return Err(e.into());
     }

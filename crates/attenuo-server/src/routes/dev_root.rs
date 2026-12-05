@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use attenuo_audit::RecordedChanges;
 use attenuo_core::{AgentId, CapabilitySet, OriginatingUser};
 use attenuo_token::{ExchangeResponse, IssueOptions, MayAct};
 use axum::extract::State;
@@ -163,7 +164,7 @@ fn mint_root_sync(
         )
         .map_err(crate::error::mint_refusal)?;
     // The lease and its issuance record commit together (one transaction on Postgres).
-    let unit = state.recorded.begin_change();
+    let unit = tenant.stores.recorded.begin_change();
     register_issued(
         tenant,
         &*unit,
@@ -197,6 +198,7 @@ fn mint_root_sync(
     // entries is one (`[audit] checkpoint_every = 1`) takes one record per commit.
     if let Err(e) = audit_admin(
         state,
+        tenant,
         who,
         "admin.root_token",
         Decision::Allow,

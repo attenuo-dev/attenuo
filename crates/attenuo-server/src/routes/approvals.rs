@@ -39,7 +39,10 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver, AuditError, ChainOptions};
+use attenuo_audit::{
+    Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError, ChainOptions,
+    LeaseRegistry, RecordedChanges,
+};
 use attenuo_core::{
     ApprovalInfo, Decision, DecisionRecord, LeaseId, RecordKind, ToolCall,
     REASON_APPROVAL_DECLINED, REASON_APPROVAL_GRANTED,
@@ -193,13 +196,14 @@ fn same_call_waiting(
 /// for the admin routes and for the originating user's ID token, never for a delegation
 /// token (a sub-agent must not learn of other holders' approvals).
 fn with_twins(
-    state: &AppState,
+    tenant: &TenantState,
     mut v: Value,
     a: &Approval,
     now: OffsetDateTime,
 ) -> Result<Value, AuditError> {
     let twins = same_call_waiting(a, now, |st| {
-        state
+        tenant
+            .stores
             .leases
             .approvals_for_call(&a.chain_id, &a.call_hash, st)
     })?;
@@ -218,7 +222,14 @@ async fn user_body(
 ) -> Result<Value, ApiError> {
     let tenant = tenant.clone();
     state
-        .blocking(move |s| Ok(with_twins(s, approval_body(&tenant, &a, now), &a, now)?))
+        .blocking(move |_| {
+            Ok(with_twins(
+                &tenant,
+                approval_body(&tenant, &a, now),
+                &a,
+                now,
+            )?)
+        })
         .await
 }
 
@@ -274,8 +285,9 @@ fn unknown_approval(id: &str) -> ApiError {
     AuditError::UnknownApproval(id.to_owned()).into()
 }
 
-fn load(state: &AppState, id: &str) -> Result<Approval, ApiError> {
-    state
+fn load(tenant: &TenantState, id: &str) -> Result<Approval, ApiError> {
+    tenant
+        .stores
         .leases
         .approval(id)?
         .ok_or_else(|| unknown_approval(id))
@@ -307,7 +319,7 @@ fn decide(
     // approval when it is dropped without the record (an error, an early return, a panic).
     let mut deciding = grant.then(|| quarantine.begin_decide(id, &state.metrics));
     // The decision and its record commit together (one transaction on Postgres).
-    let unit = state.recorded.begin_change();
+    let unit = tenant.stores.recorded.begin_change();
     let a = unit
         .decide_approval(id, grant, &approver, now)
         .map_err(|e| {
@@ -395,7 +407,7 @@ fn drop_unrecorded_grant(
     grant: bool,
     now: OffsetDateTime,
 ) {
-    let removed = retry_undo(|| state.leases.remove_approval(&a.id));
+    let removed = retry_undo(|| tenant.stores.leases.remove_approval(&a.id));
     if grant {
         tenant
             .pipeline
@@ -502,7 +514,7 @@ pub async fn user_decide(
     }
     let now = state.now();
     let id2 = id.clone();
-    let a = state.blocking(move |s| load(s, &id2)).await?;
+    let a = tenant.blocking(&state, move |_, t| load(t, &id2)).await?;
     let verified = verify_user(&tenant, &a, &token, now).await?;
     let replay_key = verified.replay_key(&token);
     let replay_until = verified
@@ -546,7 +558,7 @@ pub async fn user_get(
     let token = required_bearer(&headers)?.to_owned();
     let now = state.now();
     let id2 = id.clone();
-    let a = state.blocking(move |s| load(s, &id2)).await?;
+    let a = tenant.blocking(&state, move |_, t| load(t, &id2)).await?;
     if is_delegation_token(&tenant, &token) {
         let verified = tenant
             .keys()
@@ -584,17 +596,21 @@ pub async fn user_get(
         // another run.
         let chain = verified.chain.clone();
         let held = tenant.clone();
-        let live = state
-            .blocking(move |s| {
+        let live = tenant
+            .blocking(&state, move |_, tenant| {
                 // A lease held after an undo that failed is not live either.
-                s.leases.check_all(&chain.leases(), now).map(|st| {
-                    st.active
-                        && held
-                            .pipeline
-                            .quarantine()
-                            .lease_refusal(&chain.leases(), now)
-                            .is_none()
-                })
+                tenant
+                    .stores
+                    .leases
+                    .check_all(&chain.leases(), now)
+                    .map(|st| {
+                        st.active
+                            && held
+                                .pipeline
+                                .quarantine()
+                                .lease_refusal(&chain.leases(), now)
+                                .is_none()
+                    })
             })
             .await?;
         if !live {
@@ -644,7 +660,7 @@ pub async fn admin_decide(
             };
             let a = decide(s, &tenant, &id, grant, approver, now)?;
             Ok(Json(with_twins(
-                s,
+                &tenant,
                 approval_body(&tenant, &a, now),
                 &a,
                 now,
@@ -665,10 +681,10 @@ pub async fn admin_get(
 ) -> Result<Json<Value>, ApiError> {
     let now = state.now();
     state
-        .blocking(move |s| {
-            let a = load(s, &id)?;
+        .blocking(move |_| {
+            let a = load(&tenant, &id)?;
             Ok(Json(with_twins(
-                s,
+                &tenant,
                 approval_body(&tenant, &a, now),
                 &a,
                 now,
@@ -691,6 +707,7 @@ pub async fn admin_get(
 /// when the store fails.
 pub async fn admin_list(
     State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let want = match q.state.as_deref() {
@@ -704,18 +721,20 @@ pub async fn admin_list(
     let dir = page::Direction::Descending;
     let before = page::decode(q.cursor.as_deref(), page::List::Approvals, dir)?;
     let now = state.now();
-    state
-        .blocking(move |s| {
+    tenant
+        .blocking(&state, move |_, tenant| {
             let chain = q.chain_id.filter(|c| !c.is_empty()).map(LeaseId::new);
             // One more than the page, to tell whether anything follows it.
-            let mut listed = s
-                .leases
-                .approvals(chain.as_ref(), want, before, limit + 1)?;
+            let mut listed =
+                tenant
+                    .stores
+                    .leases
+                    .approvals(chain.as_ref(), want, before, limit + 1)?;
             let next = (listed.len() > limit).then(|| listed[limit - 1].0);
             listed.truncate(limit);
             let approvals = listed
                 .iter()
-                .map(|(_, a)| with_twins(s, approval_json(a, now), a, now))
+                .map(|(_, a)| with_twins(tenant, approval_json(a, now), a, now))
                 .collect::<Result<Vec<Value>, AuditError>>()?;
             Ok(Json(json!({
                 "approvals": approvals,
@@ -814,7 +833,7 @@ mod tests {
         let now = state.now();
         let lease = attenuo_core::LeaseId::new("run0");
         state
-            .leases
+            .unscoped_leases()
             .register(&lease, None, now + time::Duration::hours(1))
             .unwrap();
         let chain = DelegationChain::root(
@@ -897,7 +916,7 @@ mod tests {
                     }
                     if record_fails {
                         hook_state
-                            .audit
+                            .unscoped_audit()
                             .fail_next_commit(attenuo_audit::CommitFault::AutoRolledBack, true);
                     }
                     *hook_slot.lock().unwrap() = Some(worker);
@@ -929,11 +948,15 @@ mod tests {
                 assert!(d.is_allow(), "{d:#?}");
                 // The grant's record comes right before the record of the call that used it.
                 let used = state
-                    .audit
+                    .unscoped_audit()
                     .entry_by_record_id(&d.decision_id.to_string())
                     .unwrap()
                     .unwrap();
-                let before = state.audit.entry_at(used.seq - 1).unwrap().unwrap();
+                let before = state
+                    .unscoped_audit()
+                    .entry_at(used.seq - 1)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(before.record.kind, attenuo_core::RecordKind::ApprovalGrant);
             }
         }

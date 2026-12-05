@@ -392,7 +392,7 @@ const NEWEST_LOOKBACK: usize = 64;
 /// how old the rest of the log is. When the last [`NEWEST_LOOKBACK`] entries are all prune
 /// records, the oldest of them. `None` for an empty log.
 fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
-    let Some(mut e) = s.audit.head()? else {
+    let Some(mut e) = s.unscoped_audit().head()? else {
         return Ok(None);
     };
     for _ in 0..NEWEST_LOOKBACK {
@@ -404,7 +404,7 @@ fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
         match e
             .seq
             .checked_sub(1)
-            .map(|p| s.audit.entry_at(p))
+            .map(|p| s.unscoped_audit().entry_at(p))
             .transpose()?
             .flatten()
         {
@@ -457,7 +457,8 @@ async fn plan_at(
     state
         .blocking(move |s| {
             let limits = auto_limits(s, keep, cutoff);
-            s.audit.prune_plan(PlanBound::Through(bound), &limits)
+            s.unscoped_audit()
+                .prune_plan(PlanBound::Through(bound), &limits)
         })
         .await
 }
@@ -486,7 +487,10 @@ async fn capped(
     let mut after = bound;
     for _ in 0..8 {
         let next = state
-            .blocking(move |s| s.audit.checkpoint_covering(after.saturating_add(1)))
+            .blocking(move |s| {
+                s.unscoped_audit()
+                    .checkpoint_covering(after.saturating_add(1))
+            })
             .await?;
         let Some(c) = next.filter(|c| c.seq < through) else {
             break;
@@ -558,7 +562,7 @@ async fn prepare(
             let tenant = s.tenants().default_tenant();
             let keys = tenant.keys();
             let report = s
-                .audit
+                .unscoped_audit()
                 .verify_retained_through(through, &keys.checkpoint_keys)?;
             // A key reload meanwhile: check once more with the keys in force, as
             // `GET /admin/audit/verify` does.
@@ -566,10 +570,10 @@ async fn prepare(
             let report = if report.ok || now.generation() == keys.generation() {
                 report
             } else {
-                s.audit
+                s.unscoped_audit()
                     .verify_retained_through(through, &now.checkpoint_keys)?
             };
-            let boundary = s.audit.pruned_through()?;
+            let boundary = s.unscoped_audit().pruned_through()?;
             Ok::<_, AuditError>((report, boundary))
         })
         .await;
@@ -625,7 +629,8 @@ async fn prepare(
                 .blocking(move |s| {
                     let out = job.run(s);
                     // A prune that landed meanwhile: not this run's failure.
-                    let moved = out.is_err() && s.audit.pruned_through().ok() != Some(floor);
+                    let moved =
+                        out.is_err() && s.unscoped_audit().pruned_through().ok() != Some(floor);
                     (out, moved)
                 })
                 .await;
@@ -702,9 +707,12 @@ async fn attempt(state: &Arc<AppState>, started: OffsetDateTime) -> AutoPruneRun
         .blocking(move |s| {
             let limits = auto_limits(s, keep, cutoff);
             let now = limits.now;
-            let out = s
-                .audit
-                .prune_through_expecting(through, digest, &expect, &limits, &|args| {
+            let out = s.unscoped_audit().prune_through_expecting(
+                through,
+                digest,
+                &expect,
+                &limits,
+                &|args| {
                     let mut r = admin_record(
                         &AdminIdentity::legacy(),
                         PRUNE_TOOL,
@@ -717,10 +725,11 @@ async fn attempt(state: &Arc<AppState>, started: OffsetDateTime) -> AutoPruneRun
                     // Made by the server, not by an operator.
                     r.originating_subject = AUTO_PRUNE_SUBJECT.to_string();
                     r
-                });
+                },
+            );
             // A refusal because another prune committed after the archive was written.
             let moved = matches!(out, Err(AuditError::PruneRefused { .. }))
-                && s.audit.pruned_through().ok() != Some(floor);
+                && s.unscoped_audit().pruned_through().ok() != Some(floor);
             (out, moved)
         })
         .await;
@@ -779,7 +788,7 @@ impl Archive {
     /// Remove this file, which this run wrote and no prune used, unless the newest anchor
     /// names its digest after all.
     fn remove_unused(&self, s: &AppState) {
-        let named = match s.audit.newest_anchor() {
+        let named = match s.unscoped_audit().newest_anchor() {
             Ok(a) => {
                 a.is_some_and(|a| a.anchor.archive_sha256.as_deref() == Some(self.sha256.as_str()))
             }
@@ -976,7 +985,7 @@ impl ArchiveJob {
             inner: std::io::sink(),
             hasher: sha2::Sha256::new(),
         };
-        s.audit
+        s.unscoped_audit()
             .write_export(self.from, self.cp.seq, exported_at, &mut out)
             .map_err(|e| format!("the export could not be made again: {e}"))?;
         Ok(hex::encode(out.hasher.finalize()))
@@ -1011,7 +1020,7 @@ impl ArchiveJob {
                 t != through && s.auto_prune.first_look(name.clone())
             } else if t <= floor && s.auto_prune.first_look(name.clone()) {
                 // The anchor with the largest boundary at or below `t`.
-                !s.audit
+                !s.unscoped_audit()
                     .anchors_before(t.saturating_add(1), 1)
                     .ok()
                     .and_then(|a| a.into_iter().next())
@@ -1054,7 +1063,7 @@ impl ArchiveJob {
             hasher: sha2::Sha256::new(),
         };
         let exported_at = rfc3339(s.now());
-        s.audit
+        s.unscoped_audit()
             .write_export(self.from, self.cp.seq, exported_at, &mut out)
             .map_err(|e| fail(e.to_string()))?;
         out.flush().map_err(|e| io(e, "writing"))?;

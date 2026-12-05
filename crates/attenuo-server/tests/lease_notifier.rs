@@ -429,7 +429,7 @@ fn assert_matches_record(h: &Harness, notice: &Value) {
     let id = notice["audit_record_id"].as_str().unwrap();
     let entry = h
         .state
-        .audit
+        .unscoped_audit()
         .entry_by_record_id(id)
         .unwrap()
         .expect("the record exists");
@@ -518,7 +518,7 @@ async fn a_revocation_sends_one_signed_notice_and_one_that_changes_nothing_sends
     assert_matches_record(&h, s);
     assert!(h
         .state
-        .leases
+        .unscoped_leases()
         .is_active(&LeaseId::new(bob.lease), time::OffsetDateTime::now_utc())
         .unwrap());
 
@@ -567,7 +567,7 @@ async fn a_dead_receiver_never_delays_or_fails_a_revocation() {
         );
         assert!(!h
             .state
-            .leases
+            .unscoped_leases()
             .is_active(&LeaseId::new(child.lease), time::OffsetDateTime::now_utc())
             .unwrap());
     }
@@ -611,7 +611,13 @@ async fn a_failing_receiver_is_retried_then_given_up_after_max_attempts() {
         assert_signed(headers, body);
         assert_eq!(body, &requests[0].1, "the same body each time");
     }
-    assert_eq!(h.state.leases.outbox_open_count_of("lease.").unwrap(), 0);
+    assert_eq!(
+        h.state
+            .unscoped_leases()
+            .outbox_open_count_of("lease.")
+            .unwrap(),
+        0
+    );
     assert_eq!(h.metric("attenuo_lease_notify_outbox_rows"), 0);
     let text = logs();
     assert!(
@@ -636,7 +642,7 @@ async fn a_restart_delivers_an_undelivered_notice_once_and_not_a_delivered_one()
     .await;
     let root = h.mint_root("dave").await;
     let (_, resp) = h.revoke(&root.lease, "before the restart").await;
-    let open = h.state.leases.outbox_open(10).unwrap();
+    let open = h.state.unscoped_leases().outbox_open(10).unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].kind, "lease.revoked");
     assert_eq!(open[0].approval_id, root.lease);
@@ -704,8 +710,16 @@ async fn nothing_is_stored_or_sent_when_the_section_is_unset() {
     );
     let sel = h.revoke_selected(json!({"chain_id": child.lease})).await;
     assert_eq!(sel["revoked_count"], 0);
-    assert!(h.state.leases.outbox_open(10).unwrap().is_empty());
-    assert_eq!(h.state.leases.outbox_last_open_id().unwrap(), None);
+    assert!(h
+        .state
+        .unscoped_leases()
+        .outbox_open(10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        h.state.unscoped_leases().outbox_last_open_id().unwrap(),
+        None
+    );
     assert_eq!(h.metric("attenuo_lease_notify_delivered_total"), 0);
     assert_eq!(h.metric("attenuo_lease_notify_outbox_rows"), 0);
     let (status, ready) = h.readyz().await;
@@ -784,7 +798,7 @@ async fn a_chain_selector_and_a_session_selector_each_send_one_notice() {
     let root2 = h.mint_root("gina").await;
     h.exchange(&root2, "coder").await;
     h.state
-        .leases
+        .unscoped_leases()
         .record_session(
             &session_digest(RAW),
             "github",
@@ -867,7 +881,7 @@ async fn a_revocation_that_cannot_be_recorded_still_sends_a_notice_with_its_own_
     let two = h.mint_root("ines").await;
     // Every insert into the log fails from here on, as on a full disk.
     h.state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(
                 "CREATE TRIGGER full_disk BEFORE INSERT ON audit \
@@ -884,7 +898,7 @@ async fn a_revocation_that_cannot_be_recorded_still_sends_a_notice_with_its_own_
         assert_eq!(resp["audit_id"], Value::Null, "{resp}");
         assert!(!h
             .state
-            .leases
+            .unscoped_leases()
             .is_active(
                 &LeaseId::new(m.lease.clone()),
                 time::OffsetDateTime::now_utc()
@@ -917,8 +931,14 @@ async fn hundreds_of_delegated_leases_under_one_user_give_the_right_tops() {
     let mut chain = vec![LeaseId::new(root.lease.clone())];
     for i in 0..300 {
         let l = LeaseId::new(format!("deep-{i:04}-{}", root.lease));
-        h.state.leases.register(&l, chain.last(), exp).unwrap();
-        h.state.leases.record_subject(&l, "jack").unwrap();
+        h.state
+            .unscoped_leases()
+            .register(&l, chain.last(), exp)
+            .unwrap();
+        h.state
+            .unscoped_leases()
+            .record_subject(&l, "jack")
+            .unwrap();
         chain.push(l);
     }
     let middle = chain[151].0.clone();
@@ -1003,7 +1023,7 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
         let event_id = format!("00000000-0000-4000-8000-{i:012}");
         let body = json!({"type": "approval.pending", "event_id": event_id, "n": i}).to_string();
         h.state
-            .leases
+            .unscoped_leases()
             .outbox_insert(
                 NewNotice {
                     event_id: &event_id,
@@ -1026,8 +1046,20 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
         assert_eq!(status, StatusCode::OK);
         leases.push(root.lease);
     }
-    assert_eq!(h.state.leases.outbox_open_count_of("lease.").unwrap(), 3);
-    assert_eq!(h.state.leases.outbox_open_count_of("approval.").unwrap(), 3);
+    assert_eq!(
+        h.state
+            .unscoped_leases()
+            .outbox_open_count_of("lease.")
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        h.state
+            .unscoped_leases()
+            .outbox_open_count_of("approval.")
+            .unwrap(),
+        3
+    );
     hang_up(lease_task).await;
     hang_up(approval_task).await;
     let dir = h.stop().await;
@@ -1077,7 +1109,7 @@ async fn both_notifiers_deliver_only_their_own_interleaved_rows_across_a_restart
     for (headers, body) in &ra.requests() {
         assert_approval_signed(headers, body, APPROVAL_SECRET);
     }
-    assert_eq!(h.state.leases.outbox_open_count().unwrap(), 0);
+    assert_eq!(h.state.unscoped_leases().outbox_open_count().unwrap(), 0);
     assert_eq!(h.metric("attenuo_lease_notify_delivered_total"), 4);
     assert_eq!(h.metric("attenuo_approval_notify_delivered_total"), 3);
 }

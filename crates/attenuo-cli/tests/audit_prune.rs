@@ -79,11 +79,16 @@ impl Server {
     /// `n` records written 200 days ago (older than the 90-day minimum age), then wait until
     /// the sink has delivered the newest checkpoint.
     async fn fill(&self, n: usize) {
-        let first = self.state.audit.head().unwrap().map_or(0, |h| h.seq);
+        let first = self
+            .state
+            .unscoped_audit()
+            .head()
+            .unwrap()
+            .map_or(0, |h| h.seq);
         for i in 0..n {
             let mut r = audit_common::record(i);
             r.at = OffsetDateTime::now_utc() - Duration::days(200);
-            self.state.audit.append(r).unwrap();
+            self.state.unscoped_audit().append(r).unwrap();
         }
         let last = ((first + n as u64) / 10) * 10;
         let sink = self.state.checkpoint_sink.as_ref().unwrap();
@@ -96,14 +101,14 @@ impl Server {
         attenuo_server::prune_audit_log(&self.state).await;
         let s = self.state.clone();
         wait_for(move || {
-            s.audit
+            s.unscoped_audit()
                 .newest_anchor()
                 .ok()
                 .flatten()
                 .is_some_and(|a| a.shipped_at.is_some())
         })
         .await;
-        let head = self.state.audit.head().unwrap().unwrap().seq;
+        let head = self.state.unscoped_audit().head().unwrap().unwrap().seq;
         let sink = self.state.checkpoint_sink.as_ref().unwrap();
         wait_for(|| sink.delivered_through() >= Some(head)).await;
     }
@@ -121,7 +126,7 @@ impl Server {
     }
 
     fn first_retained(&self) -> u64 {
-        self.state.audit.first_retained_seq().unwrap()
+        self.state.unscoped_audit().first_retained_seq().unwrap()
     }
 }
 
@@ -261,7 +266,13 @@ async fn a_prune_through_the_cli_end_to_end() {
     // The digest signed into the anchor is the archive's.
     let bytes = std::fs::read(&archive).unwrap();
     let digest = common::sha256_hex(std::str::from_utf8(&bytes).unwrap());
-    let anchor = s.state.audit.newest_anchor().unwrap().unwrap().anchor;
+    let anchor = s
+        .state
+        .unscoped_audit()
+        .newest_anchor()
+        .unwrap()
+        .unwrap()
+        .anchor;
     assert_eq!(anchor.archive_sha256.as_deref(), Some(digest.as_str()));
     assert!(t.contains(&format!("archive sha256 {digest}")), "{t}");
 
@@ -356,7 +367,12 @@ async fn a_prune_through_the_cli_end_to_end() {
         "{t}"
     );
     assert_eq!(
-        s.state.audit.newest_anchor().unwrap().unwrap().anchor,
+        s.state
+            .unscoped_audit()
+            .newest_anchor()
+            .unwrap()
+            .unwrap()
+            .anchor,
         anchor
     );
 }
@@ -605,7 +621,7 @@ async fn a_window_archive_is_refused_before_anything_is_sent() {
     );
     assert!(t.contains("nothing was sent to the server"), "{t}");
     assert_eq!(s.first_retained(), 1);
-    assert!(s.state.audit.newest_anchor().unwrap().is_none());
+    assert!(s.state.unscoped_audit().newest_anchor().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -782,7 +798,13 @@ async fn an_archive_that_is_not_the_plan_is_refused() {
     let s = Server::start(PruneMode::Manual).await;
     s.fill(35).await;
     let (text, jwks) = real_archive(&s).await;
-    let hash20 = s.state.audit.entry_at(20).unwrap().unwrap().entry_hash;
+    let hash20 = s
+        .state
+        .unscoped_audit()
+        .entry_at(20)
+        .unwrap()
+        .unwrap()
+        .entry_hash;
     let j = jwks.to_str().unwrap();
     for (plan, want) in [
         (
@@ -1024,13 +1046,13 @@ async fn export_out_writes_links_and_devices_directly() {
 fn recent_entry(state: &AppState) {
     let mut r = audit_common::record(0);
     r.at = OffsetDateTime::now_utc() - Duration::days(10);
-    state.audit.append(r).unwrap();
+    state.unscoped_audit().append(r).unwrap();
 }
 
 /// Rows at or below seq 20 still in the table, deleted by a prune or not.
 fn rows_through_20(state: &AppState) -> i64 {
     state
-        .audit
+        .unscoped_audit()
         .with_connection(|c| {
             Ok(
                 c.query_row("SELECT COUNT(*) FROM audit WHERE seq <= 20", [], |r| {
@@ -1072,7 +1094,7 @@ async fn an_automatic_prune_and_a_restart_keep_the_files_verifiable_as_one_log()
     for i in 0..25 {
         let mut r = audit_common::record(i);
         r.at = OffsetDateTime::now_utc() - Duration::days(200);
-        state.audit.append(r).unwrap();
+        state.unscoped_audit().append(r).unwrap();
     }
     // The automatic prune measures the window back from the newest entry: one recent one.
     recent_entry(&state);
@@ -1092,11 +1114,16 @@ async fn an_automatic_prune_and_a_restart_keep_the_files_verifiable_as_one_log()
         (attenuo_server::auto_prune::OUTCOME_PRUNED, Some(20)),
         "{done:?}"
     );
-    let anchor = state.audit.newest_anchor().unwrap().unwrap();
+    let anchor = state.unscoped_audit().newest_anchor().unwrap().unwrap();
     assert_eq!(anchor.state, attenuo_audit::AnchorState::Deleting);
     assert_eq!(rows_through_20(&state), 20, "nothing deleted yet");
     let s = state.clone();
-    wait_for(move || s.audit.unshipped_anchors().is_ok_and(|u| u.is_empty())).await;
+    wait_for(move || {
+        s.unscoped_audit()
+            .unshipped_anchors()
+            .is_ok_and(|u| u.is_empty())
+    })
+    .await;
 
     let shipped = path("shipped.jsonl");
     let sp = shipped.to_str().unwrap().to_string();
@@ -1139,9 +1166,14 @@ async fn an_automatic_prune_and_a_restart_keep_the_files_verifiable_as_one_log()
         .await
         .expect("the first server let go of its state");
     let (server, state) = start(auto(7)).await;
-    assert_eq!(state.audit.first_retained_seq().unwrap(), 21);
+    assert_eq!(state.unscoped_audit().first_retained_seq().unwrap(), 21);
     assert_eq!(
-        state.audit.newest_anchor().unwrap().unwrap().state,
+        state
+            .unscoped_audit()
+            .newest_anchor()
+            .unwrap()
+            .unwrap()
+            .state,
         attenuo_audit::AnchorState::Deleting
     );
     // The automatic prune makes no second prune while the first one deletes.
@@ -1159,7 +1191,12 @@ async fn an_automatic_prune_and_a_restart_keep_the_files_verifiable_as_one_log()
     // The deletes resume and finish.
     assert_eq!(attenuo_server::prune_audit_log(&state).await, 20);
     assert_eq!(
-        state.audit.newest_anchor().unwrap().unwrap().state,
+        state
+            .unscoped_audit()
+            .newest_anchor()
+            .unwrap()
+            .unwrap()
+            .state,
         attenuo_audit::AnchorState::Done
     );
     assert_eq!(rows_through_20(&state), 0);
@@ -1209,7 +1246,11 @@ async fn two_automatic_prunes_with_archive_dir_leave_files_that_verify_as_one_lo
 
     let a1 = archive_dir.join(first.archive.unwrap());
     let a2 = archive_dir.join(second.archive.unwrap());
-    let anchors = s.state.audit.anchors_before(u64::MAX, 10).unwrap();
+    let anchors = s
+        .state
+        .unscoped_audit()
+        .anchors_before(u64::MAX, 10)
+        .unwrap();
     let digest = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
     // Newest first.
     assert_eq!(anchors[0].anchor.archive_sha256, Some(digest(&a2)));

@@ -63,7 +63,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use attenuo_audit::{Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, ServerStore};
+use attenuo_audit::{
+    Approval, ApprovalState, ApprovalStore, NewNotice, OutboxNotice, TenantServerStore,
+};
 use attenuo_core::{Clock, LeaseId};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -340,7 +342,7 @@ impl QueueItem for Notice {
 #[derive(Debug)]
 pub struct OutboxSettle {
     stream: NoticeStream,
-    store: Arc<dyn ServerStore>,
+    store: Arc<dyn TenantServerStore>,
     metrics: Arc<Metrics>,
     backlog: Arc<Backlog>,
     clock: Arc<dyn Clock>,
@@ -500,7 +502,7 @@ impl Settle<Notice> for OutboxSettle {
 struct Emitter {
     stream: NoticeStream,
     queue: QueueHandle<Notice>,
-    store: Arc<dyn ServerStore>,
+    store: Arc<dyn TenantServerStore>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
     backlog: Arc<Backlog>,
@@ -742,7 +744,7 @@ impl LeaseRevocation {
     /// lease or chain that cannot be read is logged and left out; nothing here fails the
     /// revocation.
     pub fn tops(
-        store: &dyn ServerStore,
+        store: &dyn TenantServerStore,
         matched: &[LeaseId],
         revoked: &[LeaseId],
     ) -> (Vec<LeaseId>, Vec<LeaseId>, bool) {
@@ -785,7 +787,7 @@ const TOPS_PER_READ: usize = 200;
 /// level per batched read ([`LeaseTree::parents`](attenuo_audit::LeaseTree::parents)), so
 /// the cost is the chain depth times a few queries, not one query per hop per lease. A lease
 /// whose chain cannot be read is logged and left out.
-fn chain_roots(store: &dyn ServerStore, leases: &[LeaseId]) -> Vec<LeaseId> {
+fn chain_roots(store: &dyn TenantServerStore, leases: &[LeaseId]) -> Vec<LeaseId> {
     // Each lease's current position on its way up, and the ids already passed (a cycle no
     // real tree has stops where it closes).
     let mut at: Vec<Option<LeaseId>> = leases.iter().cloned().map(Some).collect();
@@ -1065,7 +1067,7 @@ impl Channel {
         limits: SinkLimits,
         max_attempts: u32,
         metrics: Arc<Metrics>,
-        store: Arc<dyn ServerStore>,
+        store: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<&crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
@@ -1283,7 +1285,7 @@ impl ApprovalNotifier {
     pub fn start(
         cfg: &NotifySection<ForApprovals>,
         metrics: Arc<Metrics>,
-        leases: Arc<dyn ServerStore>,
+        leases: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
@@ -1319,7 +1321,7 @@ impl ApprovalNotifier {
         max_attempts: u32,
         outbox_retention: Duration,
         metrics: Arc<Metrics>,
-        store: Arc<dyn ServerStore>,
+        store: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
@@ -1426,7 +1428,7 @@ impl LeaseNotifier {
     pub fn start(
         cfg: &LeaseNotifySection,
         metrics: Arc<Metrics>,
-        leases: Arc<dyn ServerStore>,
+        leases: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
@@ -1461,7 +1463,7 @@ impl LeaseNotifier {
         max_attempts: u32,
         outbox_retention: Duration,
         metrics: Arc<Metrics>,
-        store: Arc<dyn ServerStore>,
+        store: Arc<dyn TenantServerStore>,
         clock: Arc<dyn Clock>,
         gate: Option<crate::cluster::Workers>,
     ) -> anyhow::Result<Self> {
@@ -1533,7 +1535,7 @@ impl Drop for LeaseNotifier {
 /// queue a batch at a time (SR-93), with new notices waiting behind them ([`Backlog`]). Read
 /// before the queue starts, so before any new notice is stored. A read that fails is logged
 /// and leaves the backlog empty: those rows wait for the next restart.
-fn backlog_at_start(stream: NoticeStream, store: &dyn ServerStore) -> Backlog {
+fn backlog_at_start(stream: NoticeStream, store: &dyn TenantServerStore) -> Backlog {
     let draining = match store.outbox_last_open_id_of(stream.kind_prefix()) {
         Ok(last) => last.is_some(),
         Err(e) => {

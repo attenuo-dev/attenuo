@@ -901,7 +901,12 @@ async fn a_proof_accepted_before_a_restart_is_refused_after_it() {
 
     // Restarted at once, on the same file and the same clock.
     let next = start(Duration::ZERO).await;
-    let marker = next.state.leases.dpop_max_iat().unwrap().unwrap();
+    let marker = next
+        .state
+        .unscoped_leases()
+        .dpop_max_iat()
+        .unwrap()
+        .unwrap();
     // Not ready while fenced, so a rolling deploy keeps DPoP traffic away; alive all along.
     let ready = next.client.get(next.url("/readyz")).send().await.unwrap();
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1000,7 +1005,12 @@ async fn a_new_file_or_a_slow_restart_is_not_fenced() {
         RESTART_TAKES,
     )
     .await;
-    let marker = next.state.leases.dpop_max_iat().unwrap().unwrap();
+    let marker = next
+        .state
+        .unscoped_leases()
+        .dpop_max_iat()
+        .unwrap()
+        .unwrap();
     assert!(
         marker > next.now().unix_timestamp(),
         "a new marker is written at start"
@@ -1024,7 +1034,7 @@ async fn a_stale_liveness_marker_is_a_503_with_retry_after() {
         let s = start(dir.path(), DpopMode::Optional).await;
         let key = DpopKey::generate().unwrap();
         let token = s.root_token(Some(&key)).await;
-        let before = s.state.leases.dpop_max_iat().unwrap();
+        let before = s.state.unscoped_leases().dpop_max_iat().unwrap();
         // Past the marker; the heartbeat (every 5 s) has not run yet.
         s.clock.advance(Duration::from_secs(60));
         let resp = if proxy {
@@ -1056,7 +1066,7 @@ async fn a_stale_liveness_marker_is_a_503_with_retry_after() {
         }
         // The marker is written by the heartbeat (woken now), never by the request; a
         // heartbeat write that has already happened can only have moved it forward.
-        assert!(s.state.leases.dpop_max_iat().unwrap() >= before);
+        assert!(s.state.unscoped_leases().dpop_max_iat().unwrap() >= before);
         assert_eq!(s.upstream.recorded_calls().len(), 0);
         s.stop().await;
     }

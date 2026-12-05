@@ -137,7 +137,7 @@ async fn take_dpop_fence(state: &Arc<AppState>) -> Result<(), String> {
     state
         .blocking(|s| {
             let marker = s
-                .leases
+                .unscoped_leases()
                 .dpop_max_iat()
                 .map_err(|e| format!("the DPoP liveness marker could not be read: {e}"))?;
             if let Some(b) = marker {
@@ -205,7 +205,7 @@ impl InForce {
             operators: state.admin_credentials.snapshot(),
             clients: tenant.clients.snapshot(),
             keys: tenant.keys.snapshot(),
-            trust: state.audit.checkpoint_trust(),
+            trust: state.unscoped_audit().checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
         }
@@ -218,20 +218,21 @@ impl InForce {
         let kid = self.keys.issuer.key_id();
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
         // the leadership's lock, and committed under it. The undo runs on the blocking pool.
-        let signer = if state.audit.checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
-            None
-        } else {
-            match state
-                .audit
-                .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
-            {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    tracing::error!(error = %e, "the audit checkpoint signer was not put back");
-                    None
+        let signer =
+            if state.unscoped_audit().checkpoint_signer_kid().as_deref() == Some(kid.as_str()) {
+                None
+            } else {
+                match state
+                    .unscoped_audit()
+                    .prepare_checkpoint_signer(self.keys.issuer.detached_signer())
+                {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::error!(error = %e, "the audit checkpoint signer was not put back");
+                        None
+                    }
                 }
-            }
-        };
+            };
         let tenant = state.tenants().default_tenant();
         let put_back = state.leadership.put_back_memory(|c| {
             tenant.pipeline.policy().swap(self.policy, c);
@@ -244,7 +245,7 @@ impl InForce {
             }
             // The checkpoint keys trusted before, as they were, and no key the failed
             // reload's file added.
-            state.audit.apply_checkpoint_trust(self.trust);
+            state.unscoped_audit().apply_checkpoint_trust(self.trust);
             if let (Some(tls), Some(material)) = (&state.main_tls, self.tls) {
                 let not_after = material.not_after_unix();
                 tls.put_back(material, c);
@@ -290,7 +291,7 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     outcome(
         "operators",
-        admin::reload_operators(State(state.clone()), Extension(who())).await,
+        admin::reload_operators(State(state.clone()), tenant(), Extension(who())).await,
     )?;
     outcome(
         "agents",
@@ -304,7 +305,7 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     outcome(
         "tls",
-        tls_reload::reload_tls(State(state.clone()), Extension(who())).await,
+        tls_reload::reload_tls(State(state.clone()), tenant(), Extension(who())).await,
     )?;
     tracing::info!("takeover reload: every file set is the one on disk");
     Ok(())

@@ -840,7 +840,7 @@ async fn session_revocation_on_the_console_previews_without_allow_write_and_revo
         let h = Harness::start(allow_write).await;
         let lease = h.mint_root().await;
         h.state
-            .leases
+            .unscoped_leases()
             .record_session(
                 &session_digest(RAW),
                 "github",
@@ -1052,7 +1052,7 @@ async fn the_prune_plan_is_a_read_route_of_the_console_for_the_admin_role() {
             }
         };
         let before = head(&console).await;
-        assert!(state.audit.newest_anchor().unwrap().is_none());
+        assert!(state.unscoped_audit().newest_anchor().unwrap().is_none());
         for method in [
             reqwest::Method::POST,
             reqwest::Method::PUT,
@@ -1077,8 +1077,8 @@ async fn the_prune_plan_is_a_read_route_of_the_console_for_the_admin_role() {
             before,
             "a refused method wrote to the log"
         );
-        assert!(state.audit.newest_anchor().unwrap().is_none());
-        assert_eq!(state.audit.pruned_through().unwrap(), None);
+        assert!(state.unscoped_audit().newest_anchor().unwrap().is_none());
+        assert_eq!(state.unscoped_audit().pruned_through().unwrap(), None);
 
         // Never the prune, never the anchors.
         let r = Harness::client()

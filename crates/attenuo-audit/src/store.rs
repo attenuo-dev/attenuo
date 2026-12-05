@@ -65,7 +65,7 @@ use crate::{
 /// row cannot be read back. The refusals a method makes on purpose (an unknown lease, a
 /// conflicting binding, an approval that is not pending) are listed on that method.
 pub trait LeaseStore:
-    LeaseRegistry + RunState + ApprovalStore + RunLimits + StoreRetention
+    TenantLeaseStore + LeaseRegistry + RunState + ApprovalStore + RunLimits + StoreRetention
 {
 }
 
@@ -73,6 +73,21 @@ impl<T> LeaseStore for T where
     T: LeaseRegistry + RunState + ApprovalStore + RunLimits + StoreRetention + ?Sized
 {
 }
+
+/// The part of the lease store a request reaches for one tenant: [`LeaseRegistry`],
+/// [`RunState`], [`ApprovalStore`] and [`RunLimits`], without the retention passes of
+/// [`StoreRetention`], which are platform work. Implemented for every type that implements the
+/// four, so there is nothing to implement here. A [`LeaseStore`] is one, and so is a
+/// [`TenantScoped`](crate::TenantScoped) handle on a store (ADR-0039 section 7): the decision
+/// pipeline takes `Arc<dyn TenantLeaseStore>`.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait TenantLeaseStore: LeaseRegistry + RunState + ApprovalStore + RunLimits {}
+
+impl<T> TenantLeaseStore for T where T: LeaseRegistry + RunState + ApprovalStore + RunLimits + ?Sized
+{}
 
 /// Registry of leases and their revocation state: the revocation half of accountability
 /// (see [`crate::lease`]). Leases form a tree through their parent link; revoking one revokes
@@ -1119,6 +1134,21 @@ pub trait NodeMarker: Send + Sync {
     fn extend_dpop_max_iat(&self, until: i64) -> Result<i64, AuditError>;
 }
 
+/// The part of [`ServerStore`] a request reaches for one tenant: [`TenantLeaseStore`] with
+/// [`LeaseTree`] and [`NoticeOutbox`] (and `Debug`), without the platform's [`StoreRetention`],
+/// [`ReplayStore`] and [`NodeMarker`]. Implemented for every type that implements them, so
+/// there is nothing to implement here. A [`ServerStore`] is one, and so is a
+/// [`TenantScoped`](crate::TenantScoped) handle on one (ADR-0039 section 7): the notifiers take
+/// `Arc<dyn TenantServerStore>`.
+///
+/// # Errors
+///
+/// Store faults are listed on [`LeaseStore`].
+pub trait TenantServerStore: TenantLeaseStore + LeaseTree + NoticeOutbox + Debug {}
+
+impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOutbox + Debug + ?Sized
+{}
+
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
 /// [`LeaseTree`], [`NoticeOutbox`] and [`NodeMarker`] together (and `Debug`, which the
 /// server's notifiers print). Implemented for every type that implements all of them, so
@@ -1128,7 +1158,7 @@ pub trait NodeMarker: Send + Sync {
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug
+    LeaseStore + TenantServerStore + ReplayStore + LeaseTree + NoticeOutbox + NodeMarker + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the

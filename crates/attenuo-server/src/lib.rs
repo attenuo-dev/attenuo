@@ -505,7 +505,7 @@ pub use authz::{Pipeline, PipelineDecision, ServerAuthorizer, SharedPolicy};
 pub use auto_prune::auto_prune_once;
 pub use config::Config;
 pub use state::AppState;
-pub use tenant::{TenantCtx, TenantRegistry, TenantState};
+pub use tenant::{TenantCtx, TenantRegistry, TenantState, TenantStores};
 
 /// Build the state and the full router from a config.
 ///
@@ -822,7 +822,10 @@ async fn checkpoint_ticks(
             .job_ran(cluster::Job::Checkpoint);
         let result = cluster::scoped(
             scope,
-            state.blocking(|s| s.audit.checkpoint_if_new(time::OffsetDateTime::now_utc())),
+            state.blocking(|s| {
+                s.unscoped_audit()
+                    .checkpoint_if_new(time::OffsetDateTime::now_utc())
+            }),
         )
         .await;
         match result {
@@ -903,7 +906,7 @@ pub async fn prune_session_bindings(state: &Arc<AppState>) -> u64 {
         "session bindings",
         move |s, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.leases.prune_sessions(now, retention, batch)?;
+            let p = s.unscoped_leases().prune_sessions(now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
         },
         |m, n| {
@@ -931,7 +934,7 @@ pub async fn prune_lease_registry(state: &Arc<AppState>) -> u64 {
         "leases",
         move |s, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.leases.prune_leases(now, retention, batch)?;
+            let p = s.unscoped_leases().prune_leases(now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
         },
         |m, n| {
@@ -958,7 +961,7 @@ pub async fn prune_run_state(state: &Arc<AppState>) -> u64 {
         "run-limit counters, charges and approvals",
         move |s, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.leases.prune_run_state(now, retention, batch)?;
+            let p = s.unscoped_leases().prune_run_state(now, retention, batch)?;
             Ok((p, p.wrapped))
         },
         |m, p| {
@@ -984,7 +987,9 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
         "per-user windows",
         move |s, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.leases.prune_user_windows(now, retention, batch)?;
+            let p = s
+                .unscoped_leases()
+                .prune_user_windows(now, retention, batch)?;
             Ok((p, p.wrapped))
         },
         |m, p| {
@@ -1007,7 +1012,10 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
     let mut total = 0;
     let mut through = None;
     for _ in 0..state.lease_maintenance.max_passes {
-        match state.blocking(move |s| s.audit.prune_step(batch)).await {
+        match state
+            .blocking(move |s| s.unscoped_audit().prune_step(batch))
+            .await
+        {
             Ok(step) => {
                 total += step.deleted;
                 state.metrics.audit_pruned_entries(step.deleted);
@@ -1050,7 +1058,7 @@ pub async fn prune_audit_log(state: &Arc<AppState>) -> u64 {
 pub fn maintenance_timer_wanted(state: &AppState) -> bool {
     let prune_deleting = || {
         state
-            .audit
+            .unscoped_audit()
             .newest_anchor()
             .ok()
             .flatten()
@@ -1406,7 +1414,7 @@ pub async fn run(
     }
     // Requests have drained: fold the WAL into the database file before exiting (the SQLite
     // store's flush; the log line names it as before).
-    match state.blocking(|s| s.audit.flush_storage()).await {
+    match state.blocking(|s| s.unscoped_audit().flush_storage()).await {
         Ok(Some(done)) if !done.complete() => {
             tracing::warn!(?done, "final WAL checkpoint was incomplete")
         }
@@ -1874,7 +1882,10 @@ mod maintenance_tests {
         let expired = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
         for n in 0..30 {
             let id = LeaseId::new(format!("run{n:02}"));
-            state.leases.register(&id, None, expired).unwrap();
+            state
+                .unscoped_leases()
+                .register(&id, None, expired)
+                .unwrap();
         }
         Arc::new(state)
     }

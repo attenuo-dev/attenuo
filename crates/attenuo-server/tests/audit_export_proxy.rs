@@ -117,9 +117,9 @@ async fn the_proxy_variables_of_the_environment_are_not_used() {
     cfg.audit.export = vec![s];
     let (_router, state) = attenuo_server::build(&cfg).unwrap();
     for i in 0..3 {
-        state.audit.append(record(i)).unwrap();
+        state.unscoped_audit().append(record(i)).unwrap();
     }
-    let head = state.audit.export_head().unwrap();
+    let head = state.unscoped_audit().export_head().unwrap();
     let lines = || -> usize {
         got.lock()
             .unwrap()

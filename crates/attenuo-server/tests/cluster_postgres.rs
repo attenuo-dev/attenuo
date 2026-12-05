@@ -1698,7 +1698,7 @@ async fn a_refused_takeover_puts_every_set_back() {
         .snapshot();
     let operators = b.state().admin_credentials.snapshot();
     let keys = b.state().tenants().default_tenant().keys.snapshot();
-    let kid = b.state().audit.checkpoint_signer_kid();
+    let kid = b.state().unscoped_audit().checkpoint_signer_kid();
     // New keys, a new policy and a new operator, then agents that fail the reload: the agents
     // reload comes after the keys, policies and operators.
     db.write_policy("forbid(principal, action, resource);");
@@ -1742,7 +1742,7 @@ async fn a_refused_takeover_puts_every_set_back() {
         "the keys stayed"
     );
     assert_eq!(
-        state.audit.checkpoint_signer_kid(),
+        state.unscoped_audit().checkpoint_signer_kid(),
         kid,
         "the signer stayed"
     );
@@ -1774,6 +1774,44 @@ async fn a_refused_takeover_puts_every_set_back() {
             .unwrap_or_default()
             .ends_with(".reload")),
         "{takeover:#?}"
+    );
+}
+
+/// A takeover refused after its agents reload swapped the agents and PEPs puts them back: the
+/// file on disk names an agent the last leader never had in force, so every reload passes and
+/// the digest check after the last one refuses the takeover. The test above is refused at the
+/// agents step, before the agents change, so it cannot see this put back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_refused_after_the_agents_reload_puts_the_agents_back() {
+    let Some(db) = Db::new("a_takeover_refused_after_the_agents_reload_puts_the_agents_back").await
+    else {
+        return;
+    };
+    let (a, b) = two_paused(&db).await;
+    let clients = b.state().tenants().default_tenant().clients.snapshot();
+    // A valid agents list the leader never loaded: the agents reload takes it, and the digest
+    // check that follows the last reload refuses the takeover.
+    write_with_agents(&db, &Files::default(), &["agent-late"]);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(
+        b.ready().await,
+        None,
+        "served agents the cluster never had in force"
+    );
+    assert_eq!(
+        b.counters().takeover_digest_mismatches[3].load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refusal is the digest check's on the agents, after every reload"
+    );
+    let state = b.state();
+    assert!(
+        Arc::ptr_eq(
+            &state.tenants().default_tenant().clients.snapshot(),
+            &clients
+        ),
+        "the refused takeover's agents and PEPs stayed in force"
     );
 }
 
@@ -2155,9 +2193,9 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
     );
     let (in_force, signer, clients, trust) = (
         a.state().tenants().default_tenant().keys.snapshot(),
-        a.state().audit.checkpoint_signer_kid(),
+        a.state().unscoped_audit().checkpoint_signer_kid(),
         a.state().tenants().default_tenant().clients.snapshot(),
-        a.state().audit.checkpoint_trust(),
+        a.state().unscoped_audit().checkpoint_trust(),
     );
     for (what, held) in [("keys", keys), ("agents", agents)] {
         let (status, v) = held.finish().await;
@@ -2175,12 +2213,12 @@ async fn a_reload_admitted_in_one_term_changes_nothing_in_another() {
         "keys swapped"
     );
     assert_eq!(
-        a.state().audit.checkpoint_signer_kid(),
+        a.state().unscoped_audit().checkpoint_signer_kid(),
         signer,
         "signer swapped"
     );
     assert_eq!(
-        a.state().audit.checkpoint_trust(),
+        a.state().unscoped_audit().checkpoint_trust(),
         trust,
         "the trusted checkpoint keys changed"
     );
@@ -2307,7 +2345,11 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
     assert_eq!(status, StatusCode::OK, "{v}");
     a.mint_root().await;
     assert!(
-        !a.state().audit.checkpoint_trust().kids().any(|k| k == k1),
+        !a.state()
+            .unscoped_audit()
+            .checkpoint_trust()
+            .kids()
+            .any(|k| k == k1),
         "k1 signed nothing the log holds"
     );
     // Planted with k1: copies of the head row at h + 1 and h + 2, the head at h + 2,
@@ -2389,12 +2431,17 @@ async fn a_node_that_takes_over_does_not_trust_a_key_the_leader_dropped() {
     let (_, v) = a.get("/admin/audit?order=asc&limit=1").await;
     assert_eq!(first(&v), Some(1), "the leader: {v}");
     // Failover to the standby, which trusted k1 until its takeover.
-    assert!(b.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    assert!(b
+        .state()
+        .unscoped_audit()
+        .checkpoint_trust()
+        .kids()
+        .any(|k| k == k1));
     let _stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(eventually_serving(&b).await, Some(2));
-    let trust = b.state().audit.checkpoint_trust();
+    let trust = b.state().unscoped_audit().checkpoint_trust();
     assert_eq!(trust.kids().collect::<Vec<_>>(), [k2.as_str()]);
     assert_eq!(trust.ceiling(&k1), None);
     assert!(
@@ -2432,8 +2479,8 @@ async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
     checkpoint_every(&db, 1000);
     let (keys, signer, trust) = (
         a.state().tenants().default_tenant().keys.snapshot(),
-        a.state().audit.checkpoint_signer_kid(),
-        a.state().audit.checkpoint_trust(),
+        a.state().unscoped_audit().checkpoint_signer_kid(),
+        a.state().unscoped_audit().checkpoint_trust(),
     );
     let rename = |from: &str, to: &str| {
         db.admin
@@ -2460,8 +2507,8 @@ async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
         Arc::ptr_eq(&a.state().tenants().default_tenant().keys.snapshot(), &keys),
         "keys swapped"
     );
-    assert_eq!(a.state().audit.checkpoint_signer_kid(), signer);
-    assert_eq!(a.state().audit.checkpoint_trust(), trust);
+    assert_eq!(a.state().unscoped_audit().checkpoint_signer_kid(), signer);
+    assert_eq!(a.state().unscoped_audit().checkpoint_trust(), trust);
     assert_eq!(reload_records_after(&a, head).await, Vec::<String>::new());
     // Readable again: the same reload goes through.
     let (status, v) = a
@@ -2475,7 +2522,7 @@ async fn a_keys_reload_that_cannot_read_the_logs_keys_changes_nothing() {
         .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
-        a.state().audit.checkpoint_signer_kid(),
+        a.state().unscoped_audit().checkpoint_signer_kid(),
         Some(kid_of(&db, "k2.pem"))
     );
 }
@@ -2552,7 +2599,7 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
     );
     let (keys, signer) = (
         b.state().tenants().default_tenant().keys.snapshot(),
-        b.state().audit.checkpoint_signer_kid(),
+        b.state().unscoped_audit().checkpoint_signer_kid(),
     );
     let stalled = a.stall();
     db.run_out();
@@ -2570,7 +2617,7 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
     assert!(gone.is_err(), "the caller waited for the reload to end");
     // The keys step ran: the file's key is in force while the reload waits.
     assert_eq!(
-        b.state().audit.checkpoint_signer_kid(),
+        b.state().unscoped_audit().checkpoint_signer_kid(),
         Some(kid_of(&db, "k2.pem"))
     );
     assert!(eventually(|| takeover_count(&b, false) == 1).await);
@@ -2587,7 +2634,7 @@ async fn a_takeover_whose_caller_goes_away_still_ends() {
         Arc::ptr_eq(&b.state().tenants().default_tenant().keys.snapshot(), &keys),
         "the keys were not put back"
     );
-    assert_eq!(b.state().audit.checkpoint_signer_kid(), signer);
+    assert_eq!(b.state().unscoped_audit().checkpoint_signer_kid(), signer);
     assert_eq!(b.serving(), None);
     // The lease was given up: the other node takes it at once.
     drop(stalled);
@@ -2794,7 +2841,7 @@ async fn a_node_with_a_lease_starts_the_maintenance_timer() {
         attenuo_server::config::PruneMode::Off
     );
     assert!(
-        b.state().audit.newest_anchor().is_err(),
+        b.state().unscoped_audit().newest_anchor().is_err(),
         "a standby read it"
     );
     assert!(attenuo_server::maintenance_timer_wanted(b.state()));
@@ -2855,7 +2902,7 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
     };
     checkpoint_every(&db, 1);
     let (a, b) = two_paused(&db).await;
-    let before = b.state().audit.checkpoint_trust();
+    let before = b.state().unscoped_audit().checkpoint_trust();
     let k2 = kid_of(&db, "k2.pem");
     assert!(!before.kids().any(|k| k == k2));
     // b's file: signs with k2, then agents that fail the takeover after the keys, policies
@@ -2890,7 +2937,7 @@ async fn a_refused_takeover_trusts_no_key_its_file_added() {
         .unwrap();
     assert_eq!(signed, 0, "the refused takeover's key signed a checkpoint");
     assert_eq!(
-        b.state().audit.checkpoint_trust(),
+        b.state().unscoped_audit().checkpoint_trust(),
         before,
         "the trusted checkpoint keys were not put back as they were"
     );
@@ -3574,7 +3621,7 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
     assert_eq!(status, StatusCode::OK, "{v}");
     let ceiling = a
         .state()
-        .audit
+        .unscoped_audit()
         .checkpoint_trust()
         .ceiling(&k1)
         .expect("the leader keeps k1 under a ceiling");
@@ -3601,12 +3648,17 @@ async fn dropped_key_after_failover(test: &str, plant: bool) {
     assert!(planted > ceiling);
     // A node started now, from the file without k1.
     let c = db.node("c").await;
-    assert!(!c.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    assert!(!c
+        .state()
+        .unscoped_audit()
+        .checkpoint_trust()
+        .kids()
+        .any(|k| k == k1));
     let _stalled = a.stall();
     db.run_out();
     assert_eq!(c.tick().await, Role::Leader { epoch: 2 });
     assert_eq!(eventually_serving(&c).await, Some(2));
-    let trust = c.state().audit.checkpoint_trust();
+    let trust = c.state().unscoped_audit().checkpoint_trust();
     let listed = signed_by(&c, &k1).await;
     assert_eq!(trust.ceiling(&k1), Some(ceiling));
     let expected: Vec<u64> = by_k1.iter().copied().filter(|s| *s <= ceiling).collect();
@@ -4339,7 +4391,7 @@ async fn store_rows(db: &Db, labels_only: bool) -> i64 {
 fn lose_the_lead_before_the_record(node: &Node, pair: Pair) {
     let audit = node
         .state()
-        .audit
+        .unscoped_audit()
         .as_any()
         .downcast_ref::<attenuo_audit::PostgresAudit>()
         .expect("a Postgres audit log");
@@ -4696,8 +4748,16 @@ async fn a_reload_whose_record_fails_leaves_no_digests_in_force_and_no_key_ceili
         before,
         "digests in force without their reload's record"
     );
-    assert_eq!(a.state().audit.checkpoint_trust().ceiling(&k1), None);
-    assert!(a.state().audit.checkpoint_trust().kids().any(|k| k == k1));
+    assert_eq!(
+        a.state().unscoped_audit().checkpoint_trust().ceiling(&k1),
+        None
+    );
+    assert!(a
+        .state()
+        .unscoped_audit()
+        .checkpoint_trust()
+        .kids()
+        .any(|k| k == k1));
     unrefuse(&db, "audit");
 
     // The same reload once its record can be written: all three.

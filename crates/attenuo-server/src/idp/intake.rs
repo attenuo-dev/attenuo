@@ -57,6 +57,7 @@
 //! entry in the record's arguments, and, under `[idps.id_jag_ceiling]`, the record's
 //! `id_jag_ceiling` member (the claims that narrowed and a digest of their values, SR-126).
 
+use attenuo_audit::RecordedChanges;
 use attenuo_core::{AgentId, CapabilitySet, CeilingInfo};
 use attenuo_token::{ExchangeResponse, AUTHORIZATION_DETAILS_TYPE, TOKEN_EXCHANGE_GRANT_TYPE};
 use axum::http::HeaderMap;
@@ -429,10 +430,8 @@ pub(crate) async fn handle(
         .map(|(v, _)| (v.subject.clone(), v.trust.clone()));
     let (agent_id, idp, kind_str) = (agent.clone(), verified.issuer.clone(), kind.as_str());
     // Everything from here on touches SQLite; run it on the blocking pool.
-    let in_tenant = Arc::clone(tenant.state());
-    let issued = state
-        .blocking(move |state| {
-            let tenant = &*in_tenant;
+    let issued = tenant
+        .blocking(state, move |state, tenant| {
             // One snapshot of the issuer's keys to sign and register the token with.
             let issuer_keys = tenant.keys();
             let issued = issuer_keys
@@ -461,7 +460,7 @@ pub(crate) async fn handle(
             }
             state.replay.use_all_once(&keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
-            let unit = state.recorded.begin_change();
+            let unit = tenant.stores.recorded.begin_change();
             register_issued(
                 tenant,
                 &*unit,

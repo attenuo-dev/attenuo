@@ -132,7 +132,7 @@ impl Harness {
     fn rows(&self, leases: &[&str]) -> Vec<Option<attenuo_audit::lease::LeaseRow>> {
         leases
             .iter()
-            .map(|l| self.state.leases.get(&LeaseId::new(*l)).unwrap())
+            .map(|l| self.state.unscoped_leases().get(&LeaseId::new(*l)).unwrap())
             .collect()
     }
 }
@@ -254,7 +254,7 @@ async fn the_tree_changes_nothing() {
     ];
 
     let rows = h.rows(&leases);
-    let audit_len = h.state.audit.len().unwrap();
+    let audit_len = h.state.unscoped_audit().len().unwrap();
     for lease in leases {
         h.tree(lease, "").await;
     }
@@ -263,7 +263,11 @@ async fn the_tree_changes_nothing() {
         rows,
         "revoked_at and every other column unchanged"
     );
-    assert_eq!(h.state.audit.len().unwrap(), audit_len, "nothing audited");
+    assert_eq!(
+        h.state.unscoped_audit().len().unwrap(),
+        audit_len,
+        "nothing audited"
+    );
     let t = h.tree(&root.lease, "").await;
     assert_eq!(t["would_revoke"], 2);
     assert!(t["nodes"][2]["revoked_at"].is_string());
@@ -335,7 +339,7 @@ async fn a_lease_without_an_issuance_record_has_null_issuance_fields() {
     let root = h.mint_root("planner").await;
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     h.state
-        .leases
+        .unscoped_leases()
         .register(
             &LeaseId::new("orphan"),
             Some(&LeaseId::new(&root.lease)),
@@ -415,7 +419,7 @@ async fn a_lease_registered_before_subjects_has_a_null_subject() {
     let root = h.mint_root("planner").await;
     let exp = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     h.state
-        .leases
+        .unscoped_leases()
         .register(
             &LeaseId::new("legacy-child"),
             Some(&LeaseId::new(&root.lease)),
@@ -423,7 +427,7 @@ async fn a_lease_registered_before_subjects_has_a_null_subject() {
         )
         .unwrap();
     h.state
-        .leases
+        .unscoped_leases()
         .register(&LeaseId::new("legacy-root"), None, exp)
         .unwrap();
 
