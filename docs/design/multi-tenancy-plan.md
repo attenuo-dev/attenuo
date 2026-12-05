@@ -133,6 +133,44 @@ PR 0 (console TLS) --> PR 14 --> PR 15 --> PR 16 (needs PR 10)
 - **Tests.** A statement with no tenant condition returns only the tenant's rows. With no setting it returns nothing. Platform scope sees all. A pooled connection reused by another tenant's transaction sees nothing of the first.
 - **Mutations.** Standard 4: the scoped tests fail. Drop one policy: a test per table fails.
 - **Must not break.** The Postgres fault suite; the lock tests of the HA plan.
+- **As built.** Schema 13 on both stores ([migration 13](server.md#schema-versions-and-migrations)). On SQLite the step changes only the version; SQLite has no row-level security.
+  - **Policies.** Migration 13 turns row-level security on and forces it on all 17 tenant tables (`postgres::TENANT_TABLES`: the 14 of PR 3 plus `lease_sessions`, `lease_prune_state` and `lease_prune_runs`). Each table gets two permissive policies for `PUBLIC`:
+    - `tenant_rows`, for all commands: `USING` and `WITH CHECK` are both `tenant = NULLIF(current_setting('attenuo.tenant', true), '')`.
+    - `platform_read`, for `SELECT` only: `current_setting('attenuo.scope', true) = 'platform'`.
+  - **No tenant set.** A transaction that set no tenant sees no row and can write none. `current_setting(name, true)` is `NULL` for a setting never set in the session (ADR fact 4, checked in `raw_sql_as_the_runtime_role_stays_in_its_tenant`). Once a transaction-local value has ended, Postgres reads the same setting as `''` for the rest of the session, not `NULL`, so the policy turns `''` into `NULL` with `NULLIF`. `NULL` equals no tenant, `default` included. There is no fallback to the default tenant.
+  - **Setting the tenant.** The store adds `SET LOCAL attenuo.tenant = '<tenant>'; SET LOCAL attenuo.scope = '<scope>';` to the batch that opens the transaction (`postgres::Scope`), so the values come from the scoped handle's `TenantId` and end with the transaction (ADR fact 5). The ADR says "after the fence". The settings come before it in the same batch, which is the same thing in practice: the fence reads `cluster_epoch`, a platform table with no policy. The tenant is written into the SQL text, not bound, because `SET` takes no parameters. `TenantId` allows only `a-z`, `0-9` and `-`, and `Scope` checks that again before it writes the text. Every transaction states its scope:
+    - a tenant for the scoped store calls, change units and pending records;
+    - none for the audit log, the leader fence, takeover, node reports and the other platform tables;
+    - platform for the reads listed below.
+    `check_session` refuses a login whose sessions start with either setting already set. The privilege check refuses a role or database setting of either.
+  - **The cross-tenant path.** Chosen: the `platform_read` policy, keyed on `attenuo.scope = 'platform'`, as ADR R2 names. It lets a transaction read, never write. Rejected: a `BYPASSRLS` role for the migrator and for import. Reasons:
+    - `BYPASSRLS` skips every policy for every command on every table, so a bug in import could then write any tenant's rows.
+    - It is one more role to make, and only a superuser can give it.
+    - The start-up check would then have to accept `BYPASSRLS` on some logins while it refuses it on the runtime one.
+    Only three places use the platform scope, and `tests/tenant_sql.rs` (`PLATFORM_SCOPE`) fails when another place names it:
+    - the audit prune's read of the run-state retention floor (`live_run_seq`, in `PG_NO_TENANT`), which spans tenants because the audit chain is shared;
+    - its plan scan;
+    - the reads of `attenuo store import`.
+    Import writes each tenant's rows under that tenant's own setting. `copy_table` sends the rows in batches of one tenant and runs `set_config('attenuo.tenant', $1, true)` when the tenant changes, so `WITH CHECK` holds for every row. The import's other cross-tenant statements (`PG_NO_TENANT`) only read, under the platform scope. As the ADR says, the runtime login can set the platform scope itself, so this does not protect against a compromised server. It catches a statement that forgot its tenant.
+  - **Owner and roles.** `FORCE` puts the owner under the policies too, as the brief asked (ADR fact 3: without `FORCE` the owner skips them; `a_weakened_table_is_refused_at_open` drops `FORCE` on each table in turn). `roles.sql` does not change. The privilege check already refused a runtime login that is a superuser, has `BYPASSRLS` or owns an object of the schema. It now also refuses, for the runtime login and at every open, a tenant table:
+    - with row-level security off or not forced;
+    - with a policy missing;
+    - with a policy whose command, kind, roles or expression differs from the migration's (compared with `pg_get_expr`);
+    - with a policy the migration did not make.
+    `postgres::migrations::row_security_ready` runs that check after a migration and in `check()`, and the privilege check runs it too.
+  - **`ON CONFLICT` across tenants.** The upserts keep `WHERE <table>.tenant = excluded.tenant`. Postgres evaluates that `WHERE` before the policy, so a write under another tenant's id still changes no row and is refused with `HeldByOtherTenant`. The lease issue used to look up the holder of an id with `ON CONFLICT DO NOTHING` followed by a read across tenants. It now reasons the other way: when the insert did nothing and the tenant's own row is not visible, another tenant holds the id, and the issue is refused with `HeldByOtherTenant`.
+  - **Reviewed.** The two `SECURITY DEFINER` functions (`cluster_fence`, `cluster_node_report`) read and write platform tables only, and return no tenant row. No table has a foreign key, so no constraint check reads across tenants. Advisory lock keys are unchanged and are not rows. Import writes with batched `INSERT`s, not `COPY`, so the policy checks every row it writes. Its digest check reads each table back through a cursor. The policy is checked at each `FETCH` with the settings of that moment, so `copy_table` sets the tenant back to empty when the table is done, and the reads then see every row through the platform scope only.
+  - **Tests.**
+    - `tests/postgres/row_security.rs` runs raw SQL as a role that is not a superuser, has no `BYPASSRLS` and is a member of the owner, on every tenant table: A cannot see, count, update, delete or insert B's rows; with no tenant set, or an empty one, nothing is seen and every write is refused; the platform scope reads every row and writes none.
+    - It also opens a store with a pool of one connection as `attenuo_runtime`, and checks that the connection carries no tenant after each transaction and that the next tenant sees only its own rows.
+    - It weakens each table in turn and checks that the open is refused.
+    - It runs the audit prune with a log handle and a prune login that row-level security holds, and checks that a live run of a tenant other than the default still stops the prune (`prune_live_run`), in the plan, at the prune's first look and when the run starts between its first look and its write.
+    - The conformance suite runs on Postgres as such a role (`attenuo_conformance`), so every case, the cross-tenant cases of both tenants included, runs with the policies in force: 238 Postgres cases, none failed. `factory.rs` checks `row_security_active('leases')` at connect.
+    - `tests/postgres/import.rs` imports two tenants' rows as that kind of role.
+    - `migration_13_turns_row_level_security_on_and_keeps_every_row` checks that the step rewrites no table.
+    - Every `tenant = $n` filter stays, so the policy is a second layer.
+  - **Plans.** `EXPLAIN ANALYZE` on Postgres 16 with 200,000 leases across 20 tenants, before (as a superuser, so with no policy) and after (as `attenuo_runtime` with the tenant set), on three hot statements: the lease read by id, the run-limit counter read and the approvals of one call with the subtree walk. The plans are the same: `leases_pkey`, `budget_counters_pkey`, and a bitmap scan of `approvals_call_idx` with `leases_pkey` and `leases_parent_idx` for the walk. The policy only adds a filter on the rows the index returned. The approvals statement took 0.054 ms against 0.041 ms. No bench was run.
+  - The tests were run locally on Postgres 16; CI runs Postgres 17. The Postgres store stays experimental. Row-level security is a second layer inside one database. A tenant that needs hard isolation needs a deployment of its own (ADR-0039, M3).
 
 ### PR 5. One audit chain per tenant. Security review.
 
