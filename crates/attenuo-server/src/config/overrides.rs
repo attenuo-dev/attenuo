@@ -20,7 +20,7 @@
 //!   review sees it, or not at all.
 //! - `[server.tls]` keys are refused, also when the file has the section: the certificate, the
 //!   key and whether clients are asked for certificates are set in the file, where a review
-//!   sees them; `[admin_ui.tls]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
+//!   sees them; `[admin_ui.tls]` and `[admin_ui.oidc]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
@@ -219,6 +219,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[admin_ui.tls] keys cannot be set from the environment: the console listener's \
              TLS settings are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("admin_ui")
+        && segments[1].eq_ignore_ascii_case("oidc")
+    {
+        return Err(
+            "[admin_ui.oidc] keys cannot be set from the environment: the provider, the \
+             client, its secret file and the role mappings are set in the config file, where \
+             a review sees them"
                 .into(),
         );
     }
@@ -894,6 +905,24 @@ mod tests {
             assert!(
                 e.contains(&format!(
                     "{var}: [admin_ui.tls] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains("/tmp/b.pem"), "{e}");
+        }
+        // `[admin_ui.oidc]` the same.
+        const OIDC: &str = "[admin_ui.oidc]\nissuer = \"https://idp.example\"\n\
+                            client_id = \"c\"\nredirect_uri = \"https://c.example/admin/ui/callback\"\n";
+        for (file, var) in [
+            (OIDC, "ATTENUO__ADMIN_UI__OIDC__CLIENT_SECRET_FILE"),
+            (OIDC, "attenuo__admin_ui__oidc__issuer"),
+            (OIDC, "ATTENUO__ADMIN_UI__OIDC__ALLOW_TOKEN_LOGIN"),
+            ("", "ATTENUO__ADMIN_UI__OIDC__CLIENT_ID"),
+        ] {
+            let e = refused(file, &[(var, "/tmp/b.pem")]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [admin_ui.oidc] keys cannot be set from the environment"
                 )),
                 "{e}"
             );

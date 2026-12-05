@@ -135,6 +135,19 @@ Two candidates:
 
 The cost, stated plainly: a script injected into the console could read the static token and send it out, while with an `HttpOnly` cookie it could only act during the session. The mitigations are the strict CSP below (no inline script, `connect-src 'self'`, Trusted Types), rendering by `textContent` only, a short idle timeout, and the fact that the token is already rotatable through `ATTENUO_ADMIN_TOKEN`. When operators log in through an identity provider (OIDC or similar; ADR-0016 added named operator tokens with roles, but no login), the console should switch to a short-lived server session in a `__Host-`, `HttpOnly`, `SameSite=Strict` cookie with CSRF token and Origin check. Only the console's single `api()` fetch wrapper changes.
 
+### Cookie mode: console sign-in (not accepted at start yet)
+
+[ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 adds the session the paragraph above asks for once operators log in through an identity provider: `[admin_ui.oidc]`. The server half is built (PR 14 of the [multi-tenancy plan](multi-tenancy-plan.md), first part) but the section refuses to start until sessions are stored in the database, so a running console still uses the token in page memory only and sets no cookie.
+
+How it works once accepted:
+
+- `GET /admin/ui/login` sends the browser to the provider (authorization code, PKCE `S256`, fresh `state` and `nonce`) and sets `__Host-attenuo-login` (`HttpOnly; Secure; SameSite=Lax; Path=/`), which binds the browser to that sign-in. `GET /admin/ui/callback` checks the state against the cookie, redeems the code, checks the ID token, maps its claims to a role and sets `__Host-attenuo-session` (`HttpOnly; Secure; SameSite=Strict; Path=/`). The server keeps only the SHA-256 of the session id.
+- The cookie works on the console listener only. The main and admin listeners never read cookies, and the proxy forwards no `Cookie` header to an upstream.
+- `SameSite=Strict` does not stop the main listener on the same host, which serves upstream content: cookies ignore the port, so it is the same site. So every request with the cookie that is not a `GET` needs `Origin` equal to the console's origin, `Content-Type: application/json`, and the session's CSRF token in `X-Attenuo-CSRF`; every other request with the cookie needs the CSRF header too, but `GET /admin/whoami`, which answers the token. The custom header makes a browser send a preflight, which the console never answers with CORS headers, so a script on another origin cannot send it. A script injected into the console itself can still act during the session, but it cannot read the cookie.
+- The token form stays (`allow_token_login = true`, the default) as break-glass when the provider is down; each use is logged as a warning and counted.
+
+Not built yet: the page's half (a "Sign in" button, the cookie mode of `api()` that sends the CSRF header and no bearer, "Sign out"), and the browser test of it.
+
 ### CORS
 
 None. The console listener serves the page and the API from one origin. The server sends no `Access-Control-Allow-Origin` on any admin route, and a test asserts that (a cross-origin `Origin` header gets no CORS headers back). The `cors` feature of `tower-http` can stay unused.

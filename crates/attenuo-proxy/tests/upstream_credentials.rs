@@ -391,3 +391,69 @@ fn the_configs_debug_never_shows_the_secret() {
     assert!(!json.contains("UNUSED_IN_THE_PROXY"), "{json}");
     assert!(json.contains("\"secret_env\":\"sha256:"), "{json}");
 }
+
+/// ADR-0039 section 9: a browser sends the console's session cookie to the main listener when
+/// both are on one host (cookies are not scoped by port). The proxy forwards only the request
+/// headers it lists, so no `Cookie` header of the agent, the console's or any other, reaches
+/// the upstream: not on a call, not on the listen stream, not on a session's `DELETE`.
+#[tokio::test]
+async fn no_cookie_of_the_agent_reaches_the_upstream() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
+    let up = fake.spawn().await.unwrap();
+    let url = up.url("/mcp");
+    let proxy = spawn(
+        config(&url, CredentialKind::Bearer, None, &url),
+        authorizer(),
+    )
+    .await;
+    let cookies = [
+        (
+            "cookie",
+            "__Host-attenuo-session=c2Vzc2lvbg; __Host-attenuo-login=bG9naW4",
+        ),
+        ("cookie", "app=other"),
+    ];
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let resp = post(&proxy, init, &cookies).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = resp.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        post(&proxy, call(2, "read_file"), &cookies).await.status(),
+        StatusCode::OK
+    );
+    let mut listen = reqwest::Client::new()
+        .get(proxy.url(&format!("/mcp/{SERVER}")))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .bearer_auth(TOKEN);
+    let mut delete = reqwest::Client::new()
+        .delete(proxy.url(&format!("/mcp/{SERVER}")))
+        .header("mcp-session-id", &sid)
+        .bearer_auth(TOKEN);
+    for (name, value) in cookies {
+        listen = listen.header(name, value);
+        delete = delete.header(name, value);
+    }
+    let resp = listen.send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    assert!(delete.send().await.unwrap().status().is_success());
+    let requests = fake.recorded_requests();
+    let methods: Vec<String> = requests.iter().map(|r| r.method.to_string()).collect();
+    for m in ["POST", "GET", "DELETE"] {
+        assert!(
+            methods.iter().any(|x| x == m),
+            "{m} not recorded: {methods:?}"
+        );
+    }
+    assert!(values(&requests, "cookie").is_empty());
+    for r in &requests {
+        for (name, value) in &r.headers {
+            let text = String::from_utf8_lossy(value.as_bytes());
+            assert!(!text.contains("attenuo-session"), "{} {name}", r.method);
+        }
+    }
+}

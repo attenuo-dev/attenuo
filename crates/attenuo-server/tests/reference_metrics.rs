@@ -2,7 +2,8 @@
 //! server writes, with its type, and no series it does not write.
 //!
 //! The series are read from a fresh [`attenuo_server::metrics::Metrics`]'s text and from the
-//! `audit_wal_*` series, which appear only when the WAL checkpointer runs (the page says so in
+//! `audit_wal_*` series, which appear only when the WAL checkpointer runs, and
+//! `console_token_logins_total`, which appears only with console sign-in (the page says so in
 //! prose). A row is a table line whose first cell is a backticked name.
 
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("audit_wal_presyncs_total", "counter"),
     ("audit_wal_frames", "gauge"),
     ("audit_wal_last_complete_timestamp_seconds", "gauge"),
+    ("console_token_logins_total", "counter"),
 ];
 
 /// `name -> type` of the page's metrics table.

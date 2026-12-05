@@ -98,6 +98,37 @@ pub struct AdminIdentity {
     /// When the credential stops authenticating (`expires_at` of its entry); `None` for one
     /// that does not expire, `[admin] token` included.
     pub expires_at: Option<OffsetDateTime>,
+    /// The identity provider's account behind a console sign-in session
+    /// (`[admin_ui.oidc]`); `None` for every bearer credential.
+    pub sso: Option<Arc<SsoOperator>>,
+}
+
+/// The provider account of an operator signed in to the console (ADR-0039 section 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsoOperator {
+    /// The provider's issuer, as configured.
+    pub issuer: String,
+    /// The ID token's `sub`.
+    pub sub: String,
+    /// A name to show: `name`, `preferred_username` or `email` of the ID token, else `sub`,
+    /// without control characters and cut to [`MAX_OPERATOR_NAME`] characters.
+    pub display: String,
+}
+
+impl SsoOperator {
+    /// The digest in the operator's subject: the first 32 hex characters of the SHA-256 of
+    /// the issuer and `sub`, each prefixed by its length in bytes as 8 bytes big-endian, so
+    /// that no two pairs give the same input (`("a", "bc")` and `("ab", "c")` differ).
+    pub fn digest(issuer: &str, sub: &str) -> String {
+        let mut h = Sha256::new();
+        for part in [issuer, sub] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        let mut out = hex::encode(h.finalize());
+        out.truncate(32);
+        out
+    }
 }
 
 impl AdminIdentity {
@@ -107,14 +138,23 @@ impl AdminIdentity {
             name: LEGACY_OPERATOR.to_string(),
             role: AdminRole::Admin,
             expires_at: None,
+            sso: None,
         }
     }
 
     /// The subject the audit log and approvals record for this operator: `urn:attenuo:admin`
     /// for `[admin] token` (as before operators existed, so old and new records of it read
-    /// the same), `urn:attenuo:admin:<name>` for a named operator. Both are under the reserved
-    /// `urn:attenuo:` prefix, which no user can have (SR-34).
+    /// the same), `urn:attenuo:admin:<name>` for a named operator, and
+    /// `urn:attenuo:admin:oidc:<digest>` for a console sign-in ([`SsoOperator::digest`]). All
+    /// are under the reserved `urn:attenuo:` prefix, which no user can have (SR-34). An
+    /// operator name cannot hold `:`, so no named operator has an SSO operator's subject.
     pub fn subject(&self) -> String {
+        if let Some(sso) = &self.sso {
+            return format!(
+                "{ADMIN_SUBJECT}:oidc:{}",
+                SsoOperator::digest(&sso.issuer, &sso.sub)
+            );
+        }
         if self.name == LEGACY_OPERATOR {
             ADMIN_SUBJECT.to_string()
         } else {
@@ -328,6 +368,7 @@ impl AdminCredentials {
                     name: op.name.clone(),
                     role: op.role,
                     expires_at: op.expires_at,
+                    sso: None,
                 },
                 sha256,
             });
@@ -1037,9 +1078,38 @@ mod tests {
             name: "alice".into(),
             role: AdminRole::Viewer,
             expires_at: None,
+            sso: None,
         };
         assert_eq!(alice.subject(), "urn:attenuo:admin:alice");
         assert!(crate::routes::is_reserved_subject(&alice.subject()));
+    }
+
+    #[test]
+    fn an_sso_subject_is_a_length_prefixed_digest_of_issuer_and_sub() {
+        let sso = |issuer: &str, sub: &str| AdminIdentity {
+            name: "Alice".into(),
+            role: AdminRole::Viewer,
+            expires_at: None,
+            sso: Some(Arc::new(SsoOperator {
+                issuer: issuer.into(),
+                sub: sub.into(),
+                display: "Alice".into(),
+            })),
+        };
+        let a = sso("https://idp.example", "alice");
+        // The exact bytes hashed: 8-byte big-endian length, then the text, for each.
+        let mut input = Vec::new();
+        for part in ["https://idp.example", "alice"] {
+            input.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            input.extend_from_slice(part.as_bytes());
+        }
+        let want = &hex::encode(Sha256::digest(&input))[..32];
+        assert_eq!(a.subject(), format!("urn:attenuo:admin:oidc:{want}"));
+        assert!(crate::routes::is_reserved_subject(&a.subject()));
+        // The name is not part of it, and the split between the two parts is.
+        assert_eq!(sso("https://idp.example", "alice").subject(), a.subject());
+        assert_ne!(sso("ab", "c").subject(), sso("a", "bc").subject());
+        assert_ne!(sso("https://other.example", "alice").subject(), a.subject());
     }
 
     #[test]

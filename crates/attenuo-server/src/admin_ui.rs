@@ -205,15 +205,25 @@ fn asset_table() -> AssetTable {
 pub struct ConsoleSettings {
     /// `[admin_ui] allow_write`.
     pub allow_write: bool,
+    /// With console sign-in (`[admin_ui.oidc]`): its `allow_token_login`. `None` without it.
+    pub sso_allow_token_login: Option<bool>,
 }
 
 /// `GET /admin/whoami` on the console listener: [`admin::whoami`] plus
 /// `"console": {"allow_write": bool, "audit_prune": "off" | "manual" | "auto"}`.
+///
+/// With console sign-in on, also `"auth": "token" | "session"` and `console.sso`
+/// (`{"allow_token_login": bool}`); for a session, `"csrf_token"` (the token every other
+/// request of the session must carry in `X-Attenuo-CSRF`) and `"sso": {"issuer", "sub",
+/// "display", "auth_time", "acr"}`. A bearer never gets a CSRF token. Without sign-in the
+/// answer is as it always was.
 async fn console_whoami(
     State(state): State<Arc<AppState>>,
     axum::Extension(settings): axum::Extension<ConsoleSettings>,
+    auth: Option<axum::Extension<crate::console_oidc::ConsoleAuth>>,
     who: axum::Extension<AdminIdentity>,
 ) -> axum::Json<serde_json::Value> {
+    let sso = who.sso.clone();
     let axum::Json(mut body) = admin::whoami(who).await;
     let prune = match state.retention.prune {
         PruneMode::Off => "off",
@@ -224,6 +234,30 @@ async fn console_whoami(
         "allow_write": settings.allow_write,
         "audit_prune": prune,
     });
+    let Some(allow_token_login) = settings.sso_allow_token_login else {
+        return axum::Json(body);
+    };
+    body["console"]["sso"] = serde_json::json!({ "allow_token_login": allow_token_login });
+    match auth.map(|a| a.0) {
+        Some(crate::console_oidc::ConsoleAuth::Session {
+            csrf,
+            auth_time,
+            acr,
+        }) => {
+            body["auth"] = "session".into();
+            body["csrf_token"] = csrf.into();
+            if let Some(op) = sso {
+                body["sso"] = serde_json::json!({
+                    "issuer": op.issuer,
+                    "sub": op.sub,
+                    "display": op.display,
+                    "auth_time": auth_time,
+                    "acr": acr,
+                });
+            }
+        }
+        _ => body["auth"] = "token".into(),
+    }
     axum::Json(body)
 }
 
@@ -305,7 +339,36 @@ pub fn write_routes() -> Router<Arc<AppState>> {
 
 /// The console listener's router over an existing state. See the module docs for what it
 /// mounts; `config.admin_ui.allow_write` decides whether [`write_routes`] are included.
+///
+/// `[admin_ui.oidc]` is not read here: a real start refuses it, and console sign-in is turned
+/// on only by the tests' constructor (`router_with_oidc_for_tests`).
 pub fn router(state: Arc<AppState>, config: &Config) -> Router {
+    router_with(state, config, None)
+}
+
+/// Tests: [`router`] with console sign-in built from `config`'s `[admin_ui.oidc]`, as the
+/// server will at start once sessions are stored in the database. `state` is built from a
+/// config without the section (a real start refuses it).
+///
+/// # Errors
+///
+/// As [`crate::console_oidc::ConsoleOidc::from_config`], or no `[admin_ui.oidc]`.
+#[cfg(test)]
+pub(crate) fn router_with_oidc_for_tests(
+    state: Arc<AppState>,
+    config: &Config,
+) -> anyhow::Result<(Router, Arc<crate::console_oidc::ConsoleOidc>)> {
+    let oidc = crate::console_oidc::ConsoleOidc::from_config(config, state.metrics.clone())?
+        .ok_or_else(|| anyhow::anyhow!("the test config has no [admin_ui.oidc]"))?;
+    let oidc = Arc::new(oidc);
+    Ok((router_with(state, config, Some(oidc.clone())), oidc))
+}
+
+fn router_with(
+    state: Arc<AppState>,
+    config: &Config,
+    oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
+) -> Router {
     let mut api = read_routes();
     if config.admin_ui.allow_write {
         api = api.merge(write_routes());
@@ -321,12 +384,37 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
     }
     let forwarded = state.forwarded.as_ref().map(|f| f.pki.clone());
     // `require_admin` is added last so it runs first: no bearer is 401 before anything else.
-    let api = api
-        .layer(axum::Extension(ConsoleSettings {
-            allow_write: config.admin_ui.allow_write,
-        }))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
-        .with_state(state.clone());
+    // With console sign-in, `console_auth` takes its place: the session cookie or a bearer.
+    let api = api.layer(axum::Extension(ConsoleSettings {
+        allow_write: config.admin_ui.allow_write,
+        sso_allow_token_login: oidc.as_ref().map(|o| o.allow_token_login()),
+    }));
+    let api = match &oidc {
+        Some(oidc) => {
+            let ctx = crate::console_oidc::Ctx {
+                state: state.clone(),
+                oidc: oidc.clone(),
+            };
+            api.route_layer(middleware::from_fn_with_state(
+                ctx.clone(),
+                crate::console_oidc::console_auth,
+            ))
+            .with_state(state.clone())
+            .merge(crate::console_oidc::routes(ctx))
+        }
+        None => api
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
+            .with_state(state.clone())
+            // Mounted without sign-in too, with the methods sign-in uses, so that the leadership gate classes them as it
+            // does with sign-in (a standby answers 503) and they never reach the asset route.
+            // No cookie is read or set.
+            .merge(
+                Router::new()
+                    .route("/admin/ui/login", get(sign_in_off))
+                    .route("/admin/ui/callback", get(sign_in_off))
+                    .route("/admin/ui/logout", post(sign_in_off)),
+            ),
+    };
 
     let assets = Router::new()
         .route("/", get(redirect_to_ui))
@@ -379,6 +467,10 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
 
 async fn redirect_to_ui() -> Redirect {
     Redirect::to(UI_PREFIX)
+}
+
+async fn sign_in_off() -> ApiError {
+    ApiError::not_found("console sign-in is not configured")
 }
 
 async fn not_found() -> ApiError {
@@ -463,17 +555,22 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
 /// form or `no-cors` request from another page never reaches a handler.
 pub async fn require_json(req: Request, next: Next) -> Response {
     if req.method() == Method::POST && !is_json(req.headers()) {
-        return ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
-            "console requests must have Content-Type: application/json",
-        )
-        .into_response();
+        return not_json().into_response();
     }
     next.run(req).await
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+/// The 415 of a console request without a JSON `Content-Type`.
+pub(crate) fn not_json() -> ApiError {
+    ApiError::new(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_media_type",
+        "console requests must have Content-Type: application/json",
+    )
+}
+
+/// Whether `headers` say `Content-Type: application/json` (parameters allowed).
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

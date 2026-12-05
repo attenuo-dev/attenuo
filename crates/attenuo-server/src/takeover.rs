@@ -168,6 +168,7 @@ pub(crate) fn who() -> AdminIdentity {
         name: TAKEOVER_OPERATOR.to_owned(),
         role: AdminRole::Admin,
         expires_at: None,
+        sso: None,
     }
 }
 

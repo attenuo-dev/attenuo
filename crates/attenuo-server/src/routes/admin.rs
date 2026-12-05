@@ -72,60 +72,83 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let identity = match authenticate_bearer(&state, req.headers()) {
+        Ok(identity) => identity,
+        Err(resp) => return *resp,
+    };
+    if let Err(resp) = check_role(&identity, &req) {
+        return *resp;
+    }
+    req.extensions_mut().insert(identity);
+    next.run(req).await
+}
+
+/// The bearer half of [`require_admin`]: the identity of the admin credential whose token
+/// `headers` carry, or the answer that refuses the request (403 `admin_disabled`, or 401 with
+/// `WWW-Authenticate`). Reads `Authorization` and nothing else: never a cookie.
+pub(crate) fn authenticate_bearer(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<AdminIdentity, Box<Response>> {
     // One snapshot per request: a reload that swaps the set meanwhile does not affect it.
     let creds = state.admin_credentials.snapshot();
     if creds.is_empty() {
-        return ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin_disabled",
-            "no admin credential is configured ([admin] token or [[admin.operators]])",
-        )
-        .into_response();
+        return Err(Box::new(
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "admin_disabled",
+                "no admin credential is configured ([admin] token or [[admin.operators]])",
+            )
+            .into_response(),
+        ));
     }
-    let identity = match bearer_of(req.headers()) {
+    let identity = match bearer_of(headers) {
         Ok(Some(token)) => creds.authenticate(token, state.now()),
         _ => Err(AuthFailure::Unknown),
     };
     drop(creds);
-    let identity = match identity {
-        Ok(identity) => identity,
-        Err(failure) => {
-            let reason = match (&failure, bearer_of(req.headers())) {
-                (AuthFailure::Expired { name }, _) => {
-                    tracing::info!(operator = %name, "an expired admin credential was presented");
-                    REASON_ADMIN_CREDENTIAL_EXPIRED
-                }
-                (AuthFailure::Unknown, Ok(None)) => crate::error::REASON_MISSING_TOKEN,
-                (AuthFailure::Unknown, _) => crate::error::REASON_INVALID_TOKEN,
-            };
-            let mut resp =
-                ApiError::unauthorized(reason, "admin bearer token required").into_response();
-            resp.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"attenuo-admin\""),
-            );
-            return resp;
-        }
-    };
+    identity.map_err(|failure| {
+        let reason = match (&failure, bearer_of(headers)) {
+            (AuthFailure::Expired { name }, _) => {
+                tracing::info!(operator = %name, "an expired admin credential was presented");
+                REASON_ADMIN_CREDENTIAL_EXPIRED
+            }
+            (AuthFailure::Unknown, Ok(None)) => crate::error::REASON_MISSING_TOKEN,
+            (AuthFailure::Unknown, _) => crate::error::REASON_INVALID_TOKEN,
+        };
+        let mut resp =
+            ApiError::unauthorized(reason, "admin bearer token required").into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"attenuo-admin\""),
+        );
+        Box::new(resp)
+    })
+}
+
+/// The role half of [`require_admin`]: 403 `admin_role_insufficient` when `identity`'s role is
+/// below [`required_role`] of the route `req` matched.
+pub(crate) fn check_role(identity: &AdminIdentity, req: &Request) -> Result<(), Box<Response>> {
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned());
     let needed = required_role(req.method(), route.as_deref());
     if identity.role < needed {
-        return ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin_role_insufficient",
-            format!(
-                "this route needs the `{needed}` role; the credential presented has the `{}` \
+        return Err(Box::new(
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "admin_role_insufficient",
+                format!(
+                    "this route needs the `{needed}` role; the credential presented has the `{}` \
                  role",
-                identity.role
-            ),
-        )
-        .into_response();
+                    identity.role
+                ),
+            )
+            .into_response(),
+        ));
     }
-    req.extensions_mut().insert(identity);
-    next.run(req).await
+    Ok(())
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
