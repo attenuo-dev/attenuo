@@ -289,3 +289,188 @@ impl FromRequestParts<Arc<AppState>> for TenantCtx {
         Ok(Self(Arc::clone(state.tenants().default_tenant())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// The fields that moved from `AppState` to [`super::TenantState`] (PR 1 of the
+    /// multi-tenancy plan). None may be declared on `AppState` again.
+    const MOVED: &[&str] = &[
+        "keys",
+        "keys_reload",
+        "pipeline",
+        "policies_path",
+        "loaded_policies",
+        "policy_reload",
+        "agents_reload",
+        "client_rules",
+        "root_grants",
+        "idps",
+        "clients",
+        "actor_trust",
+        "oauth_discovery",
+        "resource_indicators",
+        "lease_interval",
+        "audit_export",
+        "approvals_client_id",
+        "approval_notifier",
+        "lease_notifier",
+        "upstream_credentials",
+    ];
+
+    /// Modules outside `routes/` whose code runs for a request and reads tenant state: the
+    /// discovery documents, the console's routes, the route span of `[telemetry]`, the hop-0
+    /// intake of `POST /token` and the proxy's authorizer. Every file of `routes/` is a handler
+    /// module too.
+    const HANDLER_MODULES: &[&str] = &[
+        "discovery.rs",
+        "admin_ui.rs",
+        "telemetry.rs",
+        "idp/intake.rs",
+        "authz/authorizer.rs",
+    ];
+
+    /// Modules that serve or call handlers but are platform code, and so may reach the
+    /// registry: the router and shutdown, the takeover (which calls the reload handlers with
+    /// the default tenant's context), the cluster digests and `GET /admin/cluster` (a platform
+    /// route), the state itself and this module.
+    const PLATFORM_MODULES: &[&str] = &[
+        "lib.rs",
+        "takeover.rs",
+        "cluster_status.rs",
+        "state.rs",
+        "tenant.rs",
+    ];
+
+    /// What a handler module must not name: the registry, its default entry, or the
+    /// constructor of a context that the extractor did not make.
+    const REGISTRY_WAYS: &[&str] = &[
+        ".tenants()",
+        "default_tenant",
+        "TenantRegistry",
+        "TenantCtx::of",
+        "tenant::Tenants",
+    ];
+
+    fn src() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    }
+
+    /// Every `.rs` file under `src/`, as a path relative to it with `/` separators.
+    fn rust_files(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("src/ is readable") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path.strip_prefix(src()).expect("under src/");
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    /// The file's code without its unit tests (`#[cfg(test)] mod ...` to the end), which may
+    /// reach the registry to look at what a handler did.
+    fn code(rel: &str) -> String {
+        let text = std::fs::read_to_string(src().join(rel)).expect("a source file");
+        match text.find("#[cfg(test)]\nmod ") {
+            Some(at) => text[..at].to_owned(),
+            None => text,
+        }
+    }
+
+    fn handler_modules() -> Vec<String> {
+        let mut all = Vec::new();
+        rust_files(&src(), &mut all);
+        let mut handlers: Vec<String> = all
+            .into_iter()
+            .filter(|f| f.starts_with("routes/"))
+            .collect();
+        handlers.extend(HANDLER_MODULES.iter().map(|s| (*s).to_owned()));
+        handlers.sort();
+        handlers
+    }
+
+    /// No request handler reads tenant state but through the [`super::TenantCtx`] it is given:
+    /// a handler module that names the registry, its default entry or a hand-made context
+    /// fails. The compiler is the first line (the moved fields are not on `AppState`); this
+    /// catches a handler that goes around the extractor to the registry.
+    #[test]
+    fn no_handler_module_reaches_the_registry() {
+        let handlers = handler_modules();
+        assert!(
+            handlers.iter().any(|f| f == "routes/token.rs"),
+            "{handlers:?}"
+        );
+        for rel in &handlers {
+            let code = code(rel);
+            for way in REGISTRY_WAYS {
+                assert!(
+                    !code.contains(way),
+                    "{rel} names `{way}`: a request handler reaches its tenant through the \
+                     `TenantCtx` extractor only"
+                );
+            }
+        }
+    }
+
+    /// Every module with a handler over the server's state is listed, as a handler module or
+    /// as platform code, so a new handler module cannot escape the check above unseen.
+    #[test]
+    fn every_module_with_handlers_is_listed() {
+        let mut all = Vec::new();
+        rust_files(&src(), &mut all);
+        let handlers = handler_modules();
+        let marks = [
+            "State<Arc<AppState>>",
+            "State<Arc<crate::AppState>>",
+            "State<std::sync::Arc<AppState>>",
+            "State<std::sync::Arc<crate::AppState>>",
+            ": TenantCtx",
+            ": crate::tenant::TenantCtx",
+        ];
+        for rel in all {
+            let code = code(&rel);
+            if marks.iter().any(|m| code.contains(m)) {
+                assert!(
+                    handlers.contains(&rel) || PLATFORM_MODULES.contains(&rel.as_str()),
+                    "{rel} has a handler over the server's state: list it in HANDLER_MODULES \
+                     (or, for platform code, in PLATFORM_MODULES)"
+                );
+            }
+        }
+    }
+
+    /// `AppState` declares none of the fields that moved to `TenantState`, so a handler that
+    /// reads one there does not build.
+    #[test]
+    fn app_state_declares_no_tenant_field() {
+        let code = code("state.rs");
+        let start = code.find("pub struct AppState {").expect("the struct");
+        let body = &code[start..start + code[start..].find("\n}\n").expect("its end")];
+        let declared: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("///") && !l.starts_with("//"))
+            .filter_map(|l| {
+                let l = l
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| l.strip_prefix("pub "))
+                    .unwrap_or(l);
+                let (name, _) = l.split_once(':')?;
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .then_some(name)
+            })
+            .collect();
+        assert!(declared.contains(&"tenants"), "{declared:?}");
+        assert!(declared.contains(&"leadership"), "{declared:?}");
+        for field in MOVED {
+            assert!(
+                !declared.contains(field),
+                "AppState declares `{field}`, which is tenant state (TenantState)"
+            );
+        }
+    }
+}
