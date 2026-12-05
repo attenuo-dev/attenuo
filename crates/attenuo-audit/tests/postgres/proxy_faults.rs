@@ -172,8 +172,10 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
     };
     let proxy = Proxy::new(&db.config);
     let mut via = proxy.route(&db.config);
-    via.idle_in_transaction_timeout = Duration::from_secs(1);
-    via.io_timeout = Duration::from_secs(4);
+    // Long enough for the test to see the takeover blocked before the database ends the
+    // cut-off transaction: everything between the hold and that look runs inside it.
+    via.idle_in_transaction_timeout = Duration::from_secs(3);
+    via.io_timeout = Duration::from_secs(8);
     // So that only `idle_in_transaction_timeout` ends the cut-off transaction (Postgres 17).
     via.transaction_timeout = Duration::from_secs(60);
     let mut lease = {
@@ -197,6 +199,10 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
     );
     let scope = FenceScope::Term { term: 1, epoch: 1 };
     scope.run(|| log.append(record(1))).unwrap();
+
+    // Opened before the hold, so that connecting takes no part of the cut-off transaction's
+    // idle time.
+    let watcher = db.store(&Fence::new());
 
     // The second append is cut off after its rows, holding the share lock.
     let (held_tx, held) = mpsc::channel();
@@ -237,7 +243,6 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
             }
         }
     });
-    let watcher = db.store(&Fence::new());
     assert!(
         wait_blocked(&watcher, pid, 1, || other.is_finished()),
         "the takeover did not wait for the cut-off transaction"
@@ -246,7 +251,7 @@ fn a_cut_off_leader_holding_the_share_lock_delays_the_takeover_only_until_the_da
     assert_eq!(epoch, 2);
     let waited = started.elapsed();
     assert!(
-        waited < Duration::from_secs(6),
+        waited < Duration::from_secs(10),
         "the takeover waited {waited:?} for a cut-off transaction"
     );
 
