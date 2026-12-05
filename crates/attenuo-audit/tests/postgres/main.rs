@@ -9,7 +9,7 @@
 //! leader fence: the lease, takeovers, and every write and fenced read refused on a node that
 //! does not lead (`cluster.rs`); the cluster tables of plan PR 7b-2a and the clock check
 //! (`cluster_tables.rs`); and change units, each store change committed with its records or
-//! not at all (`recorded.rs`).
+//! not at all (`recorded.rs`); and that migration 11 rewrites no table (`migrate_tenant.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -35,6 +35,7 @@ mod fault_matrix;
 mod import;
 mod lock_facts;
 mod locks;
+mod migrate_tenant;
 mod privileges;
 mod proxy_faults;
 mod recorded;
@@ -536,26 +537,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (11, 10, 'a later step this build can run on')",
+         VALUES (12, 11, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (12, 12, 'a later step this build cannot run on')",
+         VALUES (13, 13, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 12, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 13, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 10")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 11")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 9"), "{err}");
+    assert!(err.to_string().contains("version 10"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the

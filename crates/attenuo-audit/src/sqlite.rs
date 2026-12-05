@@ -87,13 +87,13 @@ pub use log::{
     SignerStats, SqliteAudit, CHECKPOINT_SLACK_MAX, DEFAULT_APPEND_QUEUE, DEFAULT_APPEND_TIMEOUT,
     MAX_BATCH, PROMOTE_NO_DRIFT, PROMOTE_TOOL, SIGNING_BUDGET, SLACK_TOOLS,
 };
-/// The SQLite list, for the Postgres store's check that both lists have the same versions.
-#[cfg(all(test, feature = "postgres"))]
-pub(crate) use migrations::MIGRATIONS;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use migrations::{undo_tenant_column, undo_tenant_column_sql};
 pub use migrations::{SchemaState, SCHEMA_VERSION};
+/// The SQLite list, for the Postgres store's check that both lists have the same versions.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) use migrations::{MIGRATIONS, TENANT_TABLES};
 pub use outbox::{NewNotice, OutboxNotice};
 pub use single_writer::SingleWriterLatch;
 pub use span_counts::SpanCountMismatch;

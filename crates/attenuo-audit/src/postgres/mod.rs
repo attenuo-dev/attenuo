@@ -66,6 +66,7 @@ mod signer;
 mod tls;
 mod trust;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -154,22 +155,6 @@ pub(crate) fn replication_role_refused(found: &str) -> AuditError {
          the audit triggers would not fire; remove the setting (ALTER ROLE or ALTER DATABASE \
          ... RESET session_replication_role, or postgresql.conf) (ADR-0037 section 8)"
     ))
-}
-
-/// The tenants this store keeps: the default tenant only, until its tables carry the tenant
-/// column (multi-tenancy plan, PR 3, "As built"; the SQLite and memory stores have it). A call
-/// for any other tenant is refused before it reads or writes a row, so no other tenant's call
-/// can reach the default tenant's rows.
-pub(crate) fn default_only(tenant: &attenuo_core::TenantId) -> Result<(), AuditError> {
-    if tenant.is_default() {
-        Ok(())
-    } else {
-        Err(AuditError::Storage(format!(
-            "tenant `{}`: the Postgres store keeps the default tenant only for now (multi-tenancy \
-             plan, PR 3)",
-            tenant.as_str()
-        )))
-    }
 }
 
 /// The budget keys as one text, to compare (`key=value` lines, in key order).
@@ -862,11 +847,12 @@ pub struct PostgresLeaseStore {
     value_key: ValueKey,
     span_key: SpanKey,
     user_key: UserKey,
-    /// Where the next `prune_sessions` pass starts (`lease_sessions.pos`). Per handle, as
-    /// the plan's inventory says: it starts over at a takeover.
-    session_cursor: Mutex<i64>,
-    /// Where the next `prune_run_state` pass starts: the table and the position in it.
-    run_state_cursor: Mutex<(u8, i64)>,
+    /// Where the next `prune_sessions` pass of each tenant starts (`lease_sessions.pos`). Per
+    /// handle, as the plan's inventory says: it starts over at a takeover.
+    session_cursor: Mutex<HashMap<String, i64>>,
+    /// Where the next `prune_run_state` pass of each tenant starts: the table and the
+    /// position in it.
+    run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
     /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
@@ -923,6 +909,34 @@ impl PostgresLeaseStore {
             &mut conn,
             &config.schema,
             config.io_timeout.max(Duration::from_secs(60)),
+        )
+    }
+
+    /// Tests: [`migrate`](Self::migrate), stopping at schema `version`, to check a later step
+    /// on a schema of an older version (ADR-0039 fact 2).
+    ///
+    /// # Errors
+    ///
+    /// As [`migrate`](Self::migrate); [`AuditError::Storage`] for a `version` above
+    /// [`POSTGRES_SCHEMA_VERSION`].
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn migrate_to_for_tests(
+        config: &PostgresConfig,
+        version: u32,
+    ) -> Result<SchemaVersion, AuditError> {
+        if version > POSTGRES_SCHEMA_VERSION {
+            return Err(AuditError::Storage(format!(
+                "schema version {version} is past this build's {POSTGRES_SCHEMA_VERSION}"
+            )));
+        }
+        let connector = Connector::new(config)?;
+        let mut conn = connector.connect()?;
+        migrations::migrate_to(
+            &mut conn,
+            &config.schema,
+            config.io_timeout.max(Duration::from_secs(60)),
+            version,
         )
     }
 
@@ -1113,8 +1127,8 @@ impl PostgresLeaseStore {
             user_key: UserKey::new(&key("user_key")?),
             schema: config.schema.clone(),
             pool,
-            session_cursor: Mutex::new(0),
-            run_state_cursor: Mutex::new((0, 0)),
+            session_cursor: Mutex::default(),
+            run_state_cursor: Mutex::default(),
             fence: fence.clone(),
             budget_keys: None,
             #[cfg(any(test, feature = "testing"))]
@@ -1843,7 +1857,7 @@ impl TestTx<'_, '_> {
         self.0.lock_keys([("subject", vec![subject])])
     }
 
-    /// Lock the roots of the trees of `leases`, as a write to them does.
+    /// Lock the roots of the default tenant's trees of `leases`, as a write to them does.
     ///
     /// # Errors
     ///
@@ -1854,7 +1868,7 @@ impl TestTx<'_, '_> {
             .map(|l| attenuo_core::LeaseId::new(*l))
             .collect();
         let refs: Vec<&attenuo_core::LeaseId> = ids.iter().collect();
-        leases::lock_roots(self.0, &refs).map(|_| ())
+        leases::lock_roots(self.0, attenuo_core::tenant::DEFAULT_TENANT, &refs).map(|_| ())
     }
 
     /// The backend process id of the transaction's connection.

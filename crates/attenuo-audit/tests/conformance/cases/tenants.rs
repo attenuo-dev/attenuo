@@ -9,10 +9,7 @@
 //! gives for an id nobody holds, and the second tenant's state must be as it was. A write under
 //! an id the other tenant holds is refused as [`AuditError::HeldByOtherTenant`] and changes
 //! nothing. `coverage.rs` checks that this file calls every method of the traits it names.
-//!
-//! On a backend that keeps the default tenant only (Postgres, until plan PR 3b), the case
-//! checks instead that a handle of another tenant is refused on a read, a write and a change
-//! unit, and writes nothing.
+//! It runs on every backend: memory, SQLite and Postgres.
 
 use std::fmt::Debug;
 
@@ -27,7 +24,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use crate::common::{chain, t0, user};
-use crate::factory::{Db, Factory, Leases};
+use crate::factory::{Factory, Leases};
 
 const SESSION: &str = "5e55101100000000000000000000000000000000000000000000000000000009";
 const ISSUER: &str = "https://idp.example";
@@ -224,9 +221,6 @@ fn snapshot(s: &dyn Leases, p: &str, n: u32) -> String {
 pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
     let db = f.open();
     let theirs_db = db.in_tenant("tenant-x");
-    if !f.keeps_every_tenant() {
-        return refused_off_the_default_tenant(&db, &theirs_db);
-    }
     let (a, b) = (&*db.leases, &*theirs_db.leases);
     fill(a, "a", 1);
     fill(b, "b", 2);
@@ -596,6 +590,12 @@ pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
         unit.renew(&id(NOBODY), far(), now),
     );
     same(
+        "unit hold_run",
+        b_root,
+        unit.hold_run(&id(b_root)),
+        unit.hold_run(&id(NOBODY)),
+    );
+    same(
         "unit add_label",
         b_root,
         unit.add_label(&id(b_root), &label()),
@@ -645,29 +645,30 @@ pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
         "the second tenant's ended session is its own to prune"
     );
     let _ = b_old;
+    window_of_a_tenant_with_no_rows(f);
 }
 
-/// Postgres keeps the default tenant only: a handle of another tenant is refused on a read,
-/// a write and a change unit, and nothing is written.
-fn refused_off_the_default_tenant(db: &Db, theirs: &Db) {
-    let (a, b) = (&*db.leases, &*theirs.leases);
-    a.register(&id("a-root"), None, far()).unwrap();
-    let refused = |what: &str, r: Result<(), AuditError>| {
-        assert!(
-            matches!(&r, Err(AuditError::Storage(m)) if m.contains("default tenant only")),
-            "{what}: {r:?}"
-        );
-    };
-    refused("read", b.is_active(&id("a-root"), t0()).map(|_| ()));
-    refused("write", b.register(&id("b-root"), None, far()));
-    let unit = theirs.recorded.begin_change();
-    refused(
-        "unit write",
-        unit.revoke(&id("a-root"), "r", t0()).map(|_| ()),
+/// A retention pass of a tenant that holds no row looks at no row, however many ended rows
+/// another tenant of the store holds: each pass's window reads its own tenant's rows only
+/// (it does not lock the other tenant's rows or start a sweep on its runs either).
+fn window_of_a_tenant_with_no_rows(f: &dyn Factory) {
+    let db = f.open();
+    let full = &*db.leases;
+    fill(full, "w", 3);
+    let empty = db.in_tenant("tenant-y");
+    let e = &*empty.leases;
+    let later = far() + Duration::days(800);
+    let keep = Duration::seconds(1);
+    let sessions = e.prune_sessions(later, keep, 100).unwrap();
+    assert_eq!((sessions.examined, sessions.pruned), (0, 0), "{sessions:?}");
+    let leases = e.prune_leases(later, keep, 100).unwrap();
+    assert_eq!(
+        (leases.examined, leases.walked, leases.pruned),
+        (0, 0, 0),
+        "{leases:?}"
     );
-    assert!(unit.commit_with(vec![], ChainOptions::default()).is_err());
-    // Nothing was written: the lease the refused write named is not there, and the default
-    // tenant's lease is as it was.
-    assert!(!a.is_active(&id("b-root"), t0()).unwrap());
-    assert!(a.is_active(&id("a-root"), t0()).unwrap());
+    let state = e.prune_run_state(later, keep, 100).unwrap();
+    assert_eq!(state.examined, 0, "{state:?}");
+    // The other tenant's rows are still there.
+    assert!(full.check_all(&[&id("w-root")], t0()).is_ok());
 }

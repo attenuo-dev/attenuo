@@ -432,3 +432,60 @@ fn a_table_privilege_beyond_the_grants_is_refused() {
     let e = prune.check(Login::Prune).unwrap_err();
     assert!(e.contains("UPDATE audit_anchors"), "{e}");
 }
+
+/// The `tenant` column of schema 11 (ADR-0039, plan PR 3b) needs no grant of its own: a
+/// runtime login made as `roles.sql` makes them passes the check, and writes, reads and
+/// prunes the rows of a second tenant through the store (the first prune pass of a tenant adds
+/// its row of `lease_prune_state`). A grant on the column beyond the migration's, to the
+/// prune login, refuses the start, named with the column.
+#[test]
+fn the_tenant_column_is_covered_by_the_runtime_grants() {
+    use std::sync::Arc;
+
+    use attenuo_audit::{LeaseRegistry, RunState, StoreRetention, TenantScoped};
+    use attenuo_core::{LeaseId, TenantId};
+    use time::{Duration, OffsetDateTime};
+
+    let Some(schema) = ready("the_tenant_column_is_covered_by_the_runtime_grants") else {
+        return;
+    };
+    let runtime = TestLogin::new(&schema, "IN ROLE attenuo_runtime", &[]);
+    assert_eq!(runtime.check(Login::Runtime), Ok(vec![]));
+    let raw = Arc::new(PostgresLeaseStore::open(&runtime.config, &schema.fence).unwrap());
+    let team_id = TenantId::parse("team-a").unwrap();
+    let team = TenantScoped::new(team_id.clone(), raw.clone());
+    let now = OffsetDateTime::now_utc();
+    let lease = LeaseId::new("team-a-root");
+    team.register(&lease, None, now + Duration::hours(1))
+        .unwrap();
+    assert!(team.record_session("5e55", "github", &lease, now).unwrap());
+    assert!(team.is_active(&lease, now).unwrap());
+    assert_eq!(team.sessions("5e55").unwrap().len(), 1);
+    let default = TenantScoped::new(TenantId::default_tenant(), raw.clone());
+    assert!(!default.is_active(&lease, now).unwrap());
+    let (later, keep) = (now + Duration::days(400), Duration::days(1));
+    let count = |sql: &str| schema.admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
+    assert_eq!(
+        raw.prune_sessions(&team_id, later, keep, 100)
+            .unwrap()
+            .pruned,
+        1
+    );
+    for _ in 0..10 {
+        raw.prune_leases(&team_id, later, keep, 100).unwrap();
+    }
+    raw.prune_run_state(&team_id, later, keep, 100).unwrap();
+    raw.prune_user_windows(&team_id, later, keep, 100).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM leases WHERE tenant = 'team-a'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM lease_prune_state WHERE tenant = 'team-a'"),
+        1
+    );
+    let prune = TestLogin::new(&schema, "IN ROLE attenuo_prune", &[]);
+    prune.sql("GRANT SELECT (tenant) ON {s}.leases TO {r}");
+    let e = prune.check(Login::Prune).unwrap_err();
+    assert!(e.contains("SELECT leases(tenant)"), "{e}");
+}

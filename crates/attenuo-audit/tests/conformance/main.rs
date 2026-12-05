@@ -249,7 +249,8 @@ with_cases!(backend_tests memory, factory::Memory);
 with_cases!(backend_tests sqlite, factory::Sqlite);
 with_cases!(backend_tests sqlite_memory, factory::SqliteMemory);
 // Every case again for a second tenant, on a database whose default tenant holds rows of its
-// own (multi-tenancy plan, PR 3).
+// own (multi-tenancy plan, PR 3). The Postgres backend makes the same second run
+// (`postgres.rs`).
 with_cases!(backend_tests memory_other_tenant, factory::OtherTenant(factory::Memory));
 with_cases!(backend_tests sqlite_other_tenant, factory::OtherTenant(factory::Sqlite));
 with_cases!(backend_tests sqlite_memory_other_tenant, factory::OtherTenant(factory::SqliteMemory));

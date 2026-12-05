@@ -131,18 +131,23 @@ fn postgres_backend() {
         Plan::Fail(e) => panic!("{e}"),
     };
     let mut failed = Vec::new();
-    // The default tenant only: Postgres keeps no other until plan PR 3b, so the second run of
-    // every case for another tenant (`factory::OtherTenant`) is not made here, and
-    // `cases::tenants` checks that another tenant is refused.
-    for case in CASES {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&*f, case)));
-        if outcome.is_err() {
-            failed.push(case.name);
+    // Every case twice, as on the other backends (`main.rs`): for the default tenant, then for
+    // another tenant while the default tenant of the same schema holds rows of its own
+    // (`factory::OtherTenant`).
+    let other = crate::factory::OtherTenant(&*f);
+    let runs: [(&str, &dyn Factory); 2] = [("default", &*f), ("other tenant", &other)];
+    for (tenant, factory) in runs {
+        for case in CASES {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(factory, case)));
+            if outcome.is_err() {
+                failed.push(format!("{} ({tenant})", case.name));
+            }
         }
     }
     eprintln!(
         "conformance: {} Postgres cases run, {} failed",
-        CASES.len(),
+        2 * CASES.len(),
         failed.len()
     );
     assert!(failed.is_empty(), "Postgres cases failed: {failed:?}");

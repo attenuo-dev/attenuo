@@ -19,10 +19,9 @@
 //!    knows (a single-writer latch marker or an acknowledgement not yet in the log is refused:
 //!    ADR-0038), `budget_meta` holds exactly the three keys, and every value has the type its
 //!    column must have (see [`Source::rows`]).
-//! 5. Every lease-store row is the default tenant's. The SQLite file has a `tenant` column on
-//!    each lease-store table (schema 11, ADR-0039); the Postgres store keeps only the default
-//!    tenant in this release and has no such column, so a file that holds any other tenant's
-//!    row is refused (`other_tenant`) and the column itself is not copied.
+//! 5. The `tenant` column of each lease-store table (schema 11, ADR-0039) is copied as any
+//!    other column: the Postgres tables have it too (its schema 11), with the same keys, so
+//!    every tenant's rows land as they were.
 //!
 //! No size or count is taken from the file: rows are streamed and counted as they are read,
 //! and one value larger than [`MAX_VALUE_BYTES`] is refused.
@@ -33,7 +32,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
 use super::filesystem::{self, Filesystem};
-use super::migrations::{SCHEMA_VERSION, TENANT_TABLES};
+use super::migrations::SCHEMA_VERSION;
 use super::WriterFence;
 use crate::checkpoint::Anchor;
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
@@ -107,12 +106,6 @@ fn sql(e: rusqlite::Error) -> ImportError {
         }
         other => ImportError::from(AuditError::from(other)),
     }
-}
-
-/// The tables that hold a `tenant` column in the SQLite file (schema 11): the import checks
-/// that every row there is the default tenant's and does not copy the column.
-fn is_tenant_table(name: &str) -> bool {
-    name == "lease_sessions" || TENANT_TABLES.contains(&name)
 }
 
 fn quoted(name: &str) -> String {
@@ -379,10 +372,6 @@ impl Source {
                 .map_err(sql)?;
             have.sort_unstable();
             let mut want: Vec<&str> = spec.columns.iter().map(|(c, _)| *c).collect();
-            let has_tenant = is_tenant_table(spec.name);
-            if has_tenant {
-                want.push("tenant");
-            }
             want.sort_unstable();
             if have != want {
                 return Err(refuse(
@@ -395,24 +384,26 @@ impl Source {
                     ),
                 ));
             }
-            if has_tenant {
-                let others: i64 = conn
-                    .query_row(
-                        &format!(
-                            "SELECT COUNT(*) FROM {} WHERE tenant != 'default'",
-                            quoted(spec.name)
-                        ),
-                        [],
-                        |r| r.get(0),
-                    )
+            if spec.columns.iter().any(|(c, _)| *c == "tenant") {
+                // Every tenant named is a name a server could have written: the default tenant
+                // (a reserved name) or a name `TenantId::parse` takes.
+                let tenants: Vec<String> = conn
+                    .prepare(&format!(
+                        "SELECT DISTINCT CAST(tenant AS TEXT) FROM {} WHERE tenant IS NOT NULL",
+                        quoted(spec.name)
+                    ))
+                    .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
                     .map_err(sql)?;
-                if others > 0 {
+                if let Some(Err(e)) = tenants
+                    .iter()
+                    .filter(|t| *t != attenuo_core::tenant::DEFAULT_TENANT)
+                    .map(|t| attenuo_core::TenantId::parse(t))
+                    .find(Result::is_err)
+                {
                     return Err(refuse(
-                        "other_tenant",
+                        "bad_value",
                         format!(
-                            "table {} holds {others} rows of a tenant other than the default \
-                             one; the Postgres store keeps only the default tenant in this \
-                             release, so this file cannot be imported",
+                            "table {} holds a tenant that is not a tenant name: {e}",
                             spec.name
                         ),
                     ));
