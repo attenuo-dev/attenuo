@@ -29,6 +29,10 @@ pub struct AppState {
     /// The tenants, each with its keys, policy, clients, IdPs and the rest
     /// ([`crate::tenant`]). Private: platform code reads it through [`AppState::tenants`].
     tenants: TenantRegistry,
+    /// `[tenancy]` with tenancy on ([`crate::tenancy`]); `None` without it, and always at a
+    /// real start until a later release accepts `enabled = true`. The tenant routes are
+    /// mounted only when it is set.
+    tenancy: Option<Arc<crate::tenancy::Tenancy>>,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
     pub startup_kid: String,
@@ -290,6 +294,11 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
+        // `[tenancy] enabled = true` is refused until a later release turns tenancy on
+        // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
+        if let Some(t) = &config.tenancy {
+            t.refuse_at_start()?;
+        }
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
@@ -630,6 +639,7 @@ impl AppState {
 
         Ok(Self {
             tenants: TenantRegistry::with_default(default_tenant),
+            tenancy: None,
             startup_kid,
             startup_key_uses,
             audit,
@@ -677,6 +687,55 @@ impl AppState {
             store_fence,
             released: tokio::sync::watch::Sender::new(()),
         })
+    }
+
+    /// Tests: [`AppState::from_config`] with `config`'s `[tenancy]` (which must have
+    /// `enabled = true`) turned on, as the server will at start once tenancy is accepted: the
+    /// state is built from the config without the section, then the tenants directory is read
+    /// and every tenant that loads is put in the registry. A tenant that is refused is
+    /// recorded with its reason, and the others load.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`]; a `[tenancy]` section its checks refuse; a tenants
+    /// directory that cannot be read.
+    #[cfg(test)]
+    pub(crate) fn from_config_with_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
+        let mut base = config.clone();
+        base.tenancy = None;
+        Self::from_config(&base)?.with_tenancy_for_tests(config)
+    }
+
+    /// Tests: `self`, built from a config without `[tenancy]`, with `config`'s `[tenancy]`
+    /// turned on (see [`AppState::from_config_with_tenancy_for_tests`]); for a node on
+    /// Postgres too.
+    ///
+    /// # Errors
+    ///
+    /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read.
+    #[cfg(test)]
+    pub(crate) fn with_tenancy_for_tests(self, config: &Config) -> anyhow::Result<Self> {
+        let mut state = self;
+        let tenancy = crate::tenancy::Tenancy::from_config(config)?
+            .context("the test config has no [tenancy] with enabled = true")?;
+        let now = state.now();
+        let scan = tenancy.scan(now).map_err(|e| anyhow::anyhow!(e))?;
+        let (tenants, changes) =
+            crate::tenancy::merge(&crate::tenancy::Tenants::default(), scan, now);
+        for r in &changes.refused {
+            tracing::warn!(tenant = %r.name, reason = %r.reason, "tenant refused at start");
+        }
+        state
+            .tenants
+            .replace_others(&crate::in_force::Changing::for_tests(), tenants);
+        state.tenancy = Some(Arc::new(tenancy));
+        Ok(state)
+    }
+
+    /// `[tenancy]` with tenancy on, `None` otherwise (always, at a real start, until tenancy
+    /// is accepted).
+    pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
+        self.tenancy.as_ref()
     }
 
     /// Write the DPoP liveness marker now, as the heartbeat thread does (`crate::dpop`,
@@ -819,7 +878,7 @@ pub struct LoadedPolicies {
     pub loaded_at: OffsetDateTime,
 }
 
-fn lease_interval(config: &Config) -> anyhow::Result<Duration> {
+pub(crate) fn lease_interval(config: &Config) -> anyhow::Result<Duration> {
     let secs = i64::try_from(config.issuer.lease_interval_seconds)
         .context("issuer.lease_interval_seconds is too large")?;
     if secs <= 0 {
@@ -828,7 +887,7 @@ fn lease_interval(config: &Config) -> anyhow::Result<Duration> {
     Ok(Duration::seconds(secs))
 }
 
-fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
+pub(crate) fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
     let ttl = i64::try_from(config.issuer.default_ttl_seconds)
         .context("issuer.default_ttl_seconds is too large")?;
     if ttl <= 0 {
@@ -1004,7 +1063,7 @@ fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 ///
 /// The file is read here (not by the builder) so the digest is of exactly the text the engine
 /// holds.
-fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
+pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
     let catalog = config.policy.load_catalog()?;
     let mut builder = PolicyEngineBuilder::new()
         .with_catalog(catalog)

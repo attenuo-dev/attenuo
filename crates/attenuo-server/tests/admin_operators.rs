@@ -132,13 +132,31 @@ async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
     assert!(checked > 10, "only {checked} routes checked");
 }
 
+/// The routes mounted only with `[tenancy]` on, which a real start refuses in this release:
+/// absent from every listener here. Their roles are checked by the library's tenancy tests.
+fn tenancy_only(path: &str) -> bool {
+    path.starts_with("/admin/tenants")
+}
+
 #[tokio::test]
 async fn every_route_answers_each_role_as_the_table_says_main_listener() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path(), true);
     let (router, _state) = attenuo_server::build(&cfg).unwrap();
     let server = spawn_router(router).await.unwrap();
-    check_every_route(&server.url(""), |_, _| true).await;
+    check_every_route(&server.url(""), |_, p| !tenancy_only(p)).await;
+    // Without tenancy they are not there at all, for any credential.
+    let client = reqwest::Client::new();
+    for (method, path) in [("GET", "/admin/tenants"), ("POST", "/admin/tenants/reload")] {
+        for token in [None, Some(LEGACY)] {
+            let (status, body) = send(&client, &server.url(""), method, path, token).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {path} without tenancy with {token:?}: {body}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -158,6 +176,7 @@ async fn every_route_answers_each_role_as_the_table_says_console_listener() {
             && p != "/admin/audit/prune"
             && p != "/admin/audit/anchors"
             && p != "/admin/cluster"
+            && !tenancy_only(p)
     };
     check_every_route(&console.url(""), |_, p| on_console(p)).await;
     // The routes left out are not there at all, for any credential.

@@ -22,6 +22,9 @@
 //!   key and whether clients are asked for certificates are set in the file, where a review
 //!   sees them; `[admin_ui.tls]` keys too. So are `[server.forwarded_client_cert]` keys: turning on trust in forwarded
 //!   certificate headers is always in the reviewed file.
+//! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
+//!   where their keys are and which hosts their URLs may reach are set in the file, where a
+//!   review sees them.
 //! - Anything else is an error that stops the server and names the variable, never its value:
 //!   an unknown key, a value of the wrong type, an empty value, two variables for one key, and
 //!   a variable that sets the same key as `ATTENUO_ADMIN_TOKEN` or `ATTENUO_LOG_FORMAT`.
@@ -198,6 +201,14 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[server.tls] keys cannot be set from the environment: the listener's TLS \
              settings are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments[0].eq_ignore_ascii_case("tenancy") {
+        return Err(
+            "[tenancy] keys cannot be set from the environment: whether tenancy is on, where \
+             the tenants and their keys are and which hosts tenant URLs may reach are set in \
+             the config file, where a review sees them"
                 .into(),
         );
     }
@@ -813,6 +824,40 @@ mod tests {
             &[("ATTENUO__DEV__ALLOW_ROOT_MINT", "false")]
         )
         .is_err());
+    }
+
+    /// `[tenancy]` keys cannot be set from the environment, with the section in the file or
+    /// not: which tenants exist and what they may reach is decided in the reviewed file.
+    #[test]
+    fn tenancy_keys_are_refused_even_when_the_file_has_the_section() {
+        const TENANCY: &str = "[tenancy]\nenabled = false\ndirectory = \"/srv/tenants\"\n\
+                               egress_allow = [\"10.0.0.0/8\"]\n[tenancy.vault]\n\
+                               key_prefix = \"t-\"\n";
+        for (file, var, value) in [
+            (TENANCY, "ATTENUO__TENANCY__ENABLED", "true"),
+            (TENANCY, "attenuo__tenancy__directory", "/tmp/elsewhere"),
+            (TENANCY, "ATTENUO__TENANCY__KEYS_DIRECTORY", "/tmp/keys"),
+            (TENANCY, "ATTENUO__TENANCY__VAULT__KEY_PREFIX", "other-"),
+            (TENANCY, "ATTENUO__TENANCY__MAX_POLICY_BYTES", "9"),
+            (TENANCY, "ATTENUO__TENANCY__NO_SUCH_KEY", "x"),
+            ("", "ATTENUO__TENANCY__ENABLED", "true"),
+            ("", "ATTENUO__TENANCY__GUARD_POLICIES", "/tmp/guard.cedar"),
+        ] {
+            let e = refused(file, &[(var, value)]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [tenancy] keys cannot be set from the environment"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains(value) || value == "x", "{e}");
+        }
+        // The file's section loads as written.
+        let (cfg, applied) = load(TENANCY, &[]).unwrap();
+        assert!(applied.is_empty());
+        let t = cfg.tenancy.expect("the section");
+        assert!(!t.enabled);
+        assert_eq!(t.egress_allow, ["10.0.0.0/8"]);
     }
 
     #[test]

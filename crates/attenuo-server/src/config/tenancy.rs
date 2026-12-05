@@ -1,0 +1,509 @@
+//! `[tenancy]`: many tenants in one deployment (ADR-0039, PR 6 of the multi-tenancy plan).
+//!
+//! **Not accepted at start yet.** `enabled = true` is refused when the server starts, until
+//! PR 13 of the plan turns tenancy on: nothing half built is reachable from a real config. The
+//! section is parsed and checked here so that later PRs and the tests (through a test-only
+//! constructor) share one definition. With `enabled = false`, or no section at all, nothing
+//! changes.
+//!
+//! Which keys do what today:
+//!
+//! - `directory`: one subdirectory per tenant, each with a `tenant.toml` (`crate::tenancy`).
+//!   Read by the tenant registry.
+//! - `egress_allow`: the hosts and CIDR ranges a tenant's URLs may use, checked at load and
+//!   again at connect (`crate::tenancy::egress`). Required when tenancy is on.
+//! - `guard_policies` (PR 9), `keys_directory` and `[tenancy.vault] key_prefix` (PR 7): parsed
+//!   and checked only.
+//! - The caps of ADR-0039 section 8: parsed and checked only; PR 11 enforces them.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Default `[tenancy] max_policy_bytes`: 1 MiB.
+pub const DEFAULT_MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+/// Largest `[tenancy] max_policy_bytes`: 64 MiB.
+pub const MAX_POLICY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest `[tenancy.vault] key_prefix`, so that the prefix and the longest tenant name stay
+/// a short Vault key name.
+pub const MAX_KEY_PREFIX: usize = 64;
+
+/// `[tenancy]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenancySection {
+    /// Turn tenancy on. Default `false`. `true` is refused at start until PR 13 of the
+    /// multi-tenancy plan.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The directory of tenant directories: each subdirectory is one tenant, named after it,
+    /// with a `tenant.toml` and the files it names. Required when tenancy is on.
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    /// One Cedar file of `forbid` policies that applies to every tenant (ADR-0039 section 5).
+    /// Checked to be a readable file outside `directory`; PR 9 loads it.
+    #[serde(default)]
+    pub guard_policies: Option<PathBuf>,
+    /// The directory that holds one subdirectory of signing keys per tenant, outside
+    /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"). Checked
+    /// only; PR 7 reads it. Exactly one of this and `[tenancy.vault]` when tenancy is on.
+    #[serde(default)]
+    pub keys_directory: Option<PathBuf>,
+    /// `[tenancy.vault]`: each tenant's signing key is the Vault Transit key
+    /// `<key_prefix><tenant>`. Checked only; PR 7 uses it.
+    #[serde(default)]
+    pub vault: Option<TenancyVaultSection>,
+    /// The hosts and CIDR ranges a tenant's URLs may use: a host name (`idp.example.com`), a
+    /// wildcard for its subdomains (`*.example.com`), an IP address, or a CIDR range
+    /// (`10.20.0.0/16`). Every URL a `tenant.toml` names is checked against it at load, by
+    /// host name or literal IP, and every address a tenant client connects to is checked
+    /// against the CIDR ranges after DNS resolution. Required, and not empty, when tenancy is
+    /// on. The default tenant is not subject to it.
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+    /// Requests of one tenant in flight at once on the main listener (ADR-0039 section 8).
+    /// Default half of `[limits] max_in_flight`, at least 1; at most `[limits] max_in_flight`.
+    /// Checked only; PR 11 enforces it.
+    #[serde(default)]
+    pub max_in_flight: Option<u64>,
+    /// Callers each rate-limit table of one tenant tracks. Default `[limits]
+    /// rate_limit_max_keys`; at most that. Checked only.
+    #[serde(default)]
+    pub rate_limit_max_keys: Option<u64>,
+    /// Replay markers one tenant may hold. Default the server's replay capacity (100000); at
+    /// most that. Checked only.
+    #[serde(default)]
+    pub replay_capacity: Option<u64>,
+    /// Audit records of one tenant waiting for the writer. Default `[audit]
+    /// append_queue_max`; at most that. Checked only.
+    #[serde(default)]
+    pub audit_queue_max: Option<u64>,
+    /// Live leases one tenant may hold. Default: no cap. Checked only.
+    #[serde(default)]
+    pub max_live_leases: Option<u64>,
+    /// Pending approvals one tenant may hold. Default: no cap. Checked only.
+    #[serde(default)]
+    pub max_pending_approvals: Option<u64>,
+    /// Largest policy file of one tenant, in bytes. Default 1 MiB, at most 64 MiB. Checked
+    /// only; PR 9 enforces it.
+    #[serde(default = "default_max_policy_bytes")]
+    pub max_policy_bytes: u64,
+}
+
+fn default_max_policy_bytes() -> u64 {
+    DEFAULT_MAX_POLICY_BYTES
+}
+
+impl Default for TenancySection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: None,
+            guard_policies: None,
+            keys_directory: None,
+            vault: None,
+            egress_allow: Vec::new(),
+            max_in_flight: None,
+            rate_limit_max_keys: None,
+            replay_capacity: None,
+            audit_queue_max: None,
+            max_live_leases: None,
+            max_pending_approvals: None,
+            max_policy_bytes: DEFAULT_MAX_POLICY_BYTES,
+        }
+    }
+}
+
+/// `[tenancy.vault]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenancyVaultSection {
+    /// The start of every tenant's Vault Transit key name: tenant `acme` signs with
+    /// `<key_prefix>acme`. 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`.
+    pub key_prefix: String,
+}
+
+/// The caps of one tenant (ADR-0039 section 8), as `[tenancy]` sets them for every tenant and
+/// a `tenant.toml` `[limits]` may lower them. `None`: no cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TenantCaps {
+    /// Requests in flight.
+    pub max_in_flight: u64,
+    /// Callers per rate-limit table.
+    pub rate_limit_max_keys: u64,
+    /// Replay markers.
+    pub replay_capacity: u64,
+    /// Audit records waiting for the writer.
+    pub audit_queue_max: u64,
+    /// Live leases.
+    pub max_live_leases: Option<u64>,
+    /// Pending approvals.
+    pub max_pending_approvals: Option<u64>,
+    /// Bytes of the policy file.
+    pub max_policy_bytes: u64,
+}
+
+impl TenancySection {
+    /// The caps every tenant gets, from this section and the platform's own limits.
+    ///
+    /// # Errors
+    ///
+    /// When a cap is 0 or above the platform limit it is bounded by; the message names the key
+    /// and the bound.
+    pub fn caps(&self, platform: &super::Config) -> anyhow::Result<TenantCaps> {
+        let global_in_flight = platform.limits.max_in_flight;
+        let global_keys = platform.limits.rate_limit_max_keys;
+        let global_replay = crate::replay::DEFAULT_REPLAY_CAPACITY as u64;
+        let global_queue = platform.audit.append_queue_max;
+        let bounded = |key: &str, value: Option<u64>, default: u64, max: u64, of: &str| {
+            let v = value.unwrap_or(default);
+            if v == 0 {
+                anyhow::bail!("[tenancy] {key} must be at least 1");
+            }
+            if v > max {
+                anyhow::bail!(
+                    "[tenancy] {key} = {v} is above {of} ({max}): a tenant's cap may not be \
+                     larger than the platform's"
+                );
+            }
+            Ok(v)
+        };
+        // `[limits] max_in_flight = 0` turns the global cap off; a tenant then gets no bound
+        // from it.
+        let in_flight_max = if global_in_flight == 0 {
+            super::MAX_LIMITS_COUNT
+        } else {
+            global_in_flight
+        };
+        let caps = TenantCaps {
+            max_in_flight: bounded(
+                "max_in_flight",
+                self.max_in_flight,
+                (in_flight_max / 2).max(1),
+                in_flight_max,
+                "[limits] max_in_flight",
+            )?,
+            rate_limit_max_keys: bounded(
+                "rate_limit_max_keys",
+                self.rate_limit_max_keys,
+                global_keys,
+                global_keys,
+                "[limits] rate_limit_max_keys",
+            )?,
+            replay_capacity: bounded(
+                "replay_capacity",
+                self.replay_capacity,
+                global_replay,
+                global_replay,
+                "the server's replay capacity",
+            )?,
+            audit_queue_max: bounded(
+                "audit_queue_max",
+                self.audit_queue_max,
+                global_queue,
+                global_queue,
+                "[audit] append_queue_max",
+            )?,
+            max_live_leases: self.max_live_leases,
+            max_pending_approvals: self.max_pending_approvals,
+            max_policy_bytes: self.max_policy_bytes,
+        };
+        for (key, v) in [
+            ("max_live_leases", caps.max_live_leases),
+            ("max_pending_approvals", caps.max_pending_approvals),
+        ] {
+            if v == Some(0) {
+                anyhow::bail!("[tenancy] {key} must be at least 1; leave it out for no cap");
+            }
+        }
+        if !(1..=MAX_POLICY_BYTES).contains(&caps.max_policy_bytes) {
+            anyhow::bail!(
+                "[tenancy] max_policy_bytes must be between 1 and {MAX_POLICY_BYTES}, not {}",
+                caps.max_policy_bytes
+            );
+        }
+        Ok(caps)
+    }
+
+    /// The start-up check: `enabled = true` is refused until PR 13 of the multi-tenancy plan
+    /// accepts it. With `enabled = false` the section is accepted and nothing reads it.
+    ///
+    /// # Errors
+    ///
+    /// When `enabled = true`.
+    pub fn refuse_at_start(&self) -> anyhow::Result<()> {
+        if self.enabled {
+            anyhow::bail!(
+                "[tenancy] enabled = true is not accepted yet: tenancy is being built (ADR-0039) \
+                 and a server cannot run with it until a later release turns it on. Remove the \
+                 section or set enabled = false"
+            );
+        }
+        Ok(())
+    }
+
+    /// The checks of a section with tenancy on (for the test-only constructor until PR 13):
+    /// `directory` an existing directory; `egress_allow` set and valid; exactly one of
+    /// `keys_directory` and `[tenancy.vault]`; `keys_directory` and `guard_policies` outside
+    /// `directory`; the caps within the platform's limits. Returns the canonical `directory`.
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken; the message names the key.
+    pub fn check_enabled(&self, platform: &super::Config) -> anyhow::Result<PathBuf> {
+        let dir = self
+            .directory
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("[tenancy] directory is required when tenancy is on"))?;
+        let dir = canonical_dir("directory", dir)?;
+        if self.egress_allow.is_empty() {
+            anyhow::bail!(
+                "[tenancy] egress_allow is required when tenancy is on: list the hosts and CIDR \
+                 ranges tenant URLs may use"
+            );
+        }
+        crate::tenancy::egress::EgressAllow::parse(&self.egress_allow)
+            .map_err(|e| anyhow::anyhow!("[tenancy] egress_allow: {e}"))?;
+        match (&self.keys_directory, &self.vault) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("[tenancy] set one of keys_directory and [tenancy.vault], not both")
+            }
+            (None, None) => anyhow::bail!(
+                "[tenancy] needs keys_directory or [tenancy.vault]: the platform says where each \
+                 tenant's signing key is, never the tenant's own file"
+            ),
+            (Some(keys), None) => {
+                let keys = canonical_dir("keys_directory", keys)?;
+                if keys.starts_with(&dir) || dir.starts_with(&keys) {
+                    anyhow::bail!(
+                        "[tenancy] keys_directory must be outside directory, and directory \
+                         outside it: a private key must never sit in a directory a tenant writes"
+                    );
+                }
+            }
+            (None, Some(v)) => check_key_prefix(&v.key_prefix)?,
+        }
+        if let Some(guard) = &self.guard_policies {
+            let meta = std::fs::metadata(guard).map_err(|e| {
+                anyhow::anyhow!(
+                    "[tenancy] guard_policies {} cannot be used: {e}",
+                    guard.display()
+                )
+            })?;
+            if !meta.is_file() {
+                anyhow::bail!("[tenancy] guard_policies {} is not a file", guard.display());
+            }
+            let guard = std::fs::canonicalize(guard).map_err(|e| {
+                anyhow::anyhow!(
+                    "[tenancy] guard_policies {} cannot be used: {e}",
+                    guard.display()
+                )
+            })?;
+            if guard.starts_with(&dir) {
+                anyhow::bail!(
+                    "[tenancy] guard_policies must be outside directory: a tenant must not be \
+                     able to write the platform guard"
+                );
+            }
+        }
+        self.caps(platform)?;
+        Ok(dir)
+    }
+}
+
+/// `path` canonical, when it is an existing directory.
+fn canonical_dir(key: &str, path: &Path) -> anyhow::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| anyhow::anyhow!("[tenancy] {key} {} cannot be used: {e}", path.display()))?;
+    if !canonical.is_dir() {
+        anyhow::bail!("[tenancy] {key} {} is not a directory", path.display());
+    }
+    Ok(canonical)
+}
+
+/// `[tenancy.vault] key_prefix`: 1 to [`MAX_KEY_PREFIX`] of `A-Z`, `a-z`, `0-9`, `-`, `_`.
+fn check_key_prefix(prefix: &str) -> anyhow::Result<()> {
+    let ok = (1..=MAX_KEY_PREFIX).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!(
+            "[tenancy.vault] key_prefix must be 1 to {MAX_KEY_PREFIX} of A-Z, a-z, 0-9, '-' and \
+             '_'"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn section(dir: &Path) -> TenancySection {
+        TenancySection {
+            enabled: true,
+            directory: Some(dir.to_path_buf()),
+            egress_allow: vec!["10.0.0.0/8".into()],
+            vault: Some(TenancyVaultSection {
+                key_prefix: "tenant-".into(),
+            }),
+            ..TenancySection::default()
+        }
+    }
+
+    /// `[tenancy] enabled = true` stops a real start; `enabled = false` does not.
+    #[test]
+    fn enabled_is_refused_at_start() {
+        let e = TenancySection {
+            enabled: true,
+            ..TenancySection::default()
+        }
+        .refuse_at_start()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("[tenancy] enabled = true is not accepted yet"),
+            "{e}"
+        );
+        TenancySection::default().refuse_at_start().unwrap();
+    }
+
+    #[test]
+    fn the_enabled_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Config::default();
+        let mut s = section(tmp.path());
+        assert_eq!(
+            s.check_enabled(&platform).unwrap(),
+            std::fs::canonicalize(tmp.path()).unwrap()
+        );
+        // egress_allow is required.
+        s.egress_allow.clear();
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("egress_allow is required"), "{e}");
+        s.egress_allow = vec!["not a host!".into()];
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("[tenancy] egress_allow"), "{e}");
+        s.egress_allow = vec!["10.0.0.0/8".into()];
+        // A key location is required, and only one.
+        s.vault = None;
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("needs keys_directory or [tenancy.vault]"), "{e}");
+        let inside = tmp.path().join("keys");
+        std::fs::create_dir(&inside).unwrap();
+        s.keys_directory = Some(inside);
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(
+            e.contains("keys_directory must be outside directory"),
+            "{e}"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        s.keys_directory = Some(outside.path().to_path_buf());
+        s.check_enabled(&platform).unwrap();
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "x".into(),
+        });
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("not both"), "{e}");
+        s.keys_directory = None;
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "bad/prefix".into(),
+        });
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("key_prefix"), "{e}");
+        s.vault = Some(TenancyVaultSection {
+            key_prefix: "ok_prefix-".into(),
+        });
+        // The guard must be a file outside the tenants' directory.
+        let guard = tmp.path().join("guard.cedar");
+        std::fs::write(&guard, "").unwrap();
+        s.guard_policies = Some(guard);
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(
+            e.contains("guard_policies must be outside directory"),
+            "{e}"
+        );
+        let guard = outside.path().join("guard.cedar");
+        std::fs::write(&guard, "").unwrap();
+        s.guard_policies = Some(guard);
+        s.check_enabled(&platform).unwrap();
+        s.guard_policies = Some(outside.path().join("missing.cedar"));
+        assert!(s.check_enabled(&platform).is_err());
+        s.guard_policies = None;
+        // No directory: refused.
+        s.directory = Some(tmp.path().join("missing"));
+        assert!(s.check_enabled(&platform).is_err());
+        s.directory = None;
+        let e = s.check_enabled(&platform).unwrap_err().to_string();
+        assert!(e.contains("directory is required"), "{e}");
+    }
+
+    #[test]
+    fn the_caps_stay_within_the_platform() {
+        let mut platform = Config::default();
+        let s = TenancySection::default();
+        let caps = s.caps(&platform).unwrap();
+        assert_eq!(caps.max_in_flight, platform.limits.max_in_flight / 2);
+        assert_eq!(
+            caps.rate_limit_max_keys,
+            platform.limits.rate_limit_max_keys
+        );
+        assert_eq!(caps.audit_queue_max, platform.audit.append_queue_max);
+        assert_eq!(caps.max_live_leases, None);
+        for (s, key) in [
+            (
+                TenancySection {
+                    max_in_flight: Some(platform.limits.max_in_flight + 1),
+                    ..TenancySection::default()
+                },
+                "max_in_flight",
+            ),
+            (
+                TenancySection {
+                    rate_limit_max_keys: Some(0),
+                    ..TenancySection::default()
+                },
+                "rate_limit_max_keys",
+            ),
+            (
+                TenancySection {
+                    replay_capacity: Some(u64::MAX),
+                    ..TenancySection::default()
+                },
+                "replay_capacity",
+            ),
+            (
+                TenancySection {
+                    audit_queue_max: Some(platform.audit.append_queue_max + 1),
+                    ..TenancySection::default()
+                },
+                "audit_queue_max",
+            ),
+            (
+                TenancySection {
+                    max_live_leases: Some(0),
+                    ..TenancySection::default()
+                },
+                "max_live_leases",
+            ),
+            (
+                TenancySection {
+                    max_policy_bytes: MAX_POLICY_BYTES + 1,
+                    ..TenancySection::default()
+                },
+                "max_policy_bytes",
+            ),
+        ] {
+            let e = s.caps(&platform).unwrap_err().to_string();
+            assert!(e.contains(key), "{key}: {e}");
+        }
+        // With the global in-flight cap off, a tenant still gets a bound.
+        platform.limits.max_in_flight = 0;
+        let caps = TenancySection::default().caps(&platform).unwrap();
+        assert_eq!(caps.max_in_flight, super::super::MAX_LIMITS_COUNT / 2);
+    }
+}

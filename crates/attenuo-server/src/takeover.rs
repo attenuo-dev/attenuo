@@ -6,7 +6,8 @@
 //!
 //! Each reload runs as its route would, with its audit record, as the operator
 //! [`TAKEOVER_OPERATOR`]: the `[issuer]` keys first, then policies, `[[admin.operators]]`,
-//! `[[agents]]` and `[[peps]]` (with their CRLs), and the `[server.tls]` certificate. The
+//! `[[agents]]` and `[[peps]]` (with their CRLs), the `[server.tls]` certificate, and, with
+//! `[tenancy]` on, the tenants directory (`POST /admin/tenants/reload`). The
 //! keys come first so that the checkpoints of the takeover's own records, and of everything
 //! after, are signed with the key the file names, and so that the node trusts the keys the
 //! file lists (current and previous), and no others (a key the file dropped vouches only for
@@ -193,11 +194,14 @@ struct InForce {
     tls: Option<Arc<crate::tls::Material>>,
     /// The `[admin_ui.tls]` certificate in force (the same TLS reload swaps it).
     console_tls: Option<Arc<crate::tls::Material>>,
+    /// The tenants other than the default (the tenants reload, with `[tenancy]` on).
+    tenants: Arc<crate::tenancy::Tenants>,
 }
 
 impl InForce {
     fn take(state: &AppState) -> Self {
-        // The default tenant's sets: the reloads of `reload_files` change only its.
+        // The default tenant's sets, and the snapshot of the others the tenants reload
+        // replaces.
         let tenant = state.tenants().default_tenant();
         Self {
             policy: tenant.pipeline.policy().snapshot(),
@@ -208,6 +212,7 @@ impl InForce {
             trust: state.unscoped_audit().checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
+            tenants: state.tenants().others(),
         }
     }
 
@@ -254,6 +259,7 @@ impl InForce {
             if let (Some(tls), Some(material)) = (&state.console_tls, self.console_tls) {
                 tls.put_back(material, c);
             }
+            state.tenants().put_back_others(c, self.tenants);
         });
         if put_back.is_some() {
             tracing::warn!(
@@ -307,6 +313,16 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
         "tls",
         tls_reload::reload_tls(State(state.clone()), tenant(), Extension(who())).await,
     )?;
+    // The tenants other than the default, with `[tenancy]` on: a tenant whose files are
+    // refused keeps what it had, as in `POST /admin/tenants/reload`, so this step fails only
+    // when the directory cannot be read or the record cannot be written. The digest check
+    // after the reload compares each tenant's digest.
+    if state.tenancy().is_some() {
+        outcome(
+            "tenants",
+            crate::tenancy::admin::reload_tenants(State(state.clone()), Extension(who())).await,
+        )?;
+    }
     tracing::info!("takeover reload: every file set is the one on disk");
     Ok(())
 }

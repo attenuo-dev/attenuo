@@ -140,6 +140,8 @@ pub(crate) mod state;
 pub mod takeover;
 pub mod telemetry;
 pub mod tenant;
+// The tenant registry from files (ADR-0039, PR 6 of the multi-tenancy plan).
+pub mod tenancy;
 pub(crate) mod tls;
 // Used by the integration tests.
 pub mod upstream_credentials;
@@ -747,6 +749,16 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         );
     if state.dev_allow_root_mint {
         admin_routes = admin_routes.route("/admin/root-token", post(dev_root::mint_root));
+    }
+    // The platform routes of the tenant registry: only with tenancy on (ADR-0039, plan PR 6).
+    // Without it the paths are unknown, as before.
+    if state.tenancy().is_some() {
+        admin_routes = admin_routes
+            .route("/admin/tenants", get(tenancy::admin::list_tenants))
+            .route(
+                "/admin/tenants/reload",
+                post(tenancy::admin::reload_tenants),
+            );
     }
     admin_routes
         .route_layer(axum::middleware::from_fn_with_state(

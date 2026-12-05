@@ -88,7 +88,6 @@
 //! }
 //! ```
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -294,13 +293,16 @@ impl TenantState {
     }
 }
 
-/// The tenants, by name.
-pub(crate) type Tenants = BTreeMap<String, Arc<TenantState>>;
+/// The tenants other than the default, as loaded from `[tenancy] directory`
+/// ([`crate::tenancy`]).
+pub(crate) type Tenants = crate::tenancy::Tenants;
 
 /// The tenants a server holds. The default tenant lives as long as the server: it is built
 /// from the top-level config, and its reloads change what it holds, never which tenant it is.
-/// The others are a snapshot, read whole, that a later reload can swap (PR 6 of the plan);
-/// today there are none.
+/// The others are a snapshot, read whole, that `POST /admin/tenants/reload` swaps (PR 6 of the
+/// plan). Each of them is a checked description ([`crate::tenancy::spec::TenantSpec`]), not a
+/// [`TenantState`]: no keys, pipeline or routes until PR 7 and PR 8. Without tenancy the
+/// snapshot is empty.
 pub struct TenantRegistry {
     default: Arc<TenantState>,
     others: InForce<Tenants>,
@@ -309,13 +311,10 @@ pub struct TenantRegistry {
 impl std::fmt::Debug for TenantRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantRegistry")
+            .field("default", &self.default.name())
             .field(
-                "tenants",
-                &self
-                    .all()
-                    .iter()
-                    .map(|t| t.name().to_owned())
-                    .collect::<Vec<_>>(),
+                "others",
+                &self.others.snapshot().entries.keys().collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -327,7 +326,7 @@ impl TenantRegistry {
         debug_assert_eq!(default.name(), DEFAULT_TENANT);
         Self {
             default: Arc::new(default),
-            others: InForce::new(Arc::new(Tenants::new())),
+            others: InForce::new(Arc::new(Tenants::default())),
         }
     }
 
@@ -338,11 +337,34 @@ impl TenantRegistry {
         &self.default
     }
 
-    /// Every tenant, the default first: for platform jobs that act on each (shutdown).
+    /// Every tenant with state in memory, the default first: for platform jobs that act on
+    /// each (shutdown). The other tenants have none yet (see the type's docs).
     pub fn all(&self) -> Vec<Arc<TenantState>> {
-        let mut all = vec![Arc::clone(&self.default)];
-        all.extend(self.others.snapshot().values().cloned());
-        all
+        vec![Arc::clone(&self.default)]
+    }
+
+    /// The tenants other than the default, as loaded last: for the tenant routes and the
+    /// cluster digests.
+    pub fn others(&self) -> Arc<Tenants> {
+        self.others.snapshot()
+    }
+
+    /// Put `tenants` in force in place of the others; returns what it replaces.
+    pub(crate) fn replace_others(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        tenants: Tenants,
+    ) -> Arc<Tenants> {
+        self.others.replace(changing, Arc::new(tenants))
+    }
+
+    /// Put back `tenants`, a snapshot [`others`](Self::others) gave (a failed takeover).
+    pub(crate) fn put_back_others(
+        &self,
+        changing: &crate::in_force::Changing<'_>,
+        tenants: Arc<Tenants>,
+    ) {
+        self.others.replace(changing, tenants);
     }
 }
 
@@ -439,13 +461,15 @@ mod tests {
     /// Modules that serve or call handlers but are platform code, and so may reach the
     /// registry: the router and shutdown, the takeover (which calls the reload handlers with
     /// the default tenant's context), the cluster digests and `GET /admin/cluster` (a platform
-    /// route), the state itself and this module.
+    /// route), the state itself, this module, and the platform routes of the tenant registry
+    /// (`GET /admin/tenants`, `POST /admin/tenants/reload`).
     const PLATFORM_MODULES: &[&str] = &[
         "lib.rs",
         "takeover.rs",
         "cluster_status.rs",
         "state.rs",
         "tenant.rs",
+        "tenancy/admin.rs",
     ];
 
     /// What a handler module must not name: the registry, its default entry, or the

@@ -1,0 +1,827 @@
+//! `tenant.toml`: what one tenant's file may hold, and how it is loaded into a
+//! [`TenantSpec`] (ADR-0039 section 2, "What a `tenant.toml` may hold").
+//!
+//! The file may hold these top-level keys and nothing else:
+//!
+//! - `enabled` (default `true`) and `display_name`;
+//! - `[issuer]` with lifetimes only (`default_ttl_seconds`, `lease_interval_seconds`): the
+//!   issuer URL and audience are derived from the tenant's name, and the key location is set
+//!   by the platform (`[tenancy] keys_directory` or `[tenancy.vault]`), so `issuer`,
+//!   `audience`, `private_key_pem_path`, `previous_key_paths` and `[issuer.vault]` are
+//!   refused;
+//! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
+//!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
+//!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
+//! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's.
+//!
+//! Every platform-only section (`[server]`, `[store]`, `[admin]`, `[admin_ui]`, `[dev]`,
+//! `[metrics]`, `[telemetry]`, `[logging]`, `[proxy]`, `[token]`, `[authzen]`,
+//! `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is refused, and
+//! so is any unknown key. `[[operators]]`, `[[console_roles]]` and `[audit.retention]` are in
+//! the ADR's list but are refused until the PRs that define them (PR 10, PR 14, PR 5).
+//!
+//! **No secret from the platform's environment.** A key that names an environment variable
+//! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
+//! `[approvals.notify]` and `[leases.notify]` `secret_env` and `headers`) is refused: the
+//! variables are the platform's, and a tenant naming `ATTENUO_ADMIN_TOKEN` as its upstream's
+//! credential would send it to a host of its choice. The `*_path` keys, inside the tenant's
+//! directory, are the way. A notifier of a tenant has no secret source yet: PR 12 gives it one.
+//!
+//! **Loading.** The file is read through its checked path; every path it names passes the
+//! path rule ([`crate::tenancy::paths`]) and is replaced by its canonical path; every URL
+//! passes the load-time egress check ([`crate::tenancy::egress`]); then the sections are
+//! checked by the same code that checks the platform's own (`Config::check_server_names`, the
+//! policy engine build, `ClientRules::check`, the IdP and actor-trust registries, the
+//! upstream-credential and export checks), on a copy of the platform config with the tenant's
+//! sections in place. Nothing is started: no client, notifier or sink.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use attenuo_core::TenantId;
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+
+use crate::config::{
+    ActorTrustConfig, AgentConfig, ApprovalsSection, Config, IdpConfig, LeaseNotifySection,
+    PepConfig, PolicySection, RootGrant, TenantCaps,
+};
+use crate::tenancy::egress::EgressAllow;
+use crate::tenancy::paths::TenantDir;
+
+/// The file of a tenant, in its directory.
+pub const TENANT_FILE: &str = "tenant.toml";
+
+/// The top-level keys a `tenant.toml` may hold.
+pub const ALLOWED: &[&str] = &[
+    "enabled",
+    "display_name",
+    "issuer",
+    "policy",
+    "idps",
+    "agents",
+    "peps",
+    "actor_trust",
+    "root_grants",
+    "upstreams",
+    "ext_authz",
+    "approvals",
+    "leases",
+    "audit",
+    "limits",
+];
+
+/// Sections of the platform config a `tenant.toml` may not set.
+pub const PLATFORM_ONLY: &[&str] = &[
+    "server",
+    "store",
+    "admin",
+    "admin_ui",
+    "dev",
+    "metrics",
+    "telemetry",
+    "logging",
+    "proxy",
+    "token",
+    "authzen",
+    "oauth_discovery",
+    "tenancy",
+];
+
+/// Sections ADR-0039 lists for a `tenant.toml` that no PR has defined yet, with the PR.
+const LATER: &[(&str, &str)] = &[
+    ("operators", "[[operators]] (tenant operators, plan PR 10)"),
+    (
+        "console_roles",
+        "[[console_roles]] (console SSO, plan PR 14)",
+    ),
+];
+
+/// `[issuer]` of a tenant: lifetimes only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantIssuer {
+    /// As the platform's `[issuer] default_ttl_seconds`; the platform's when unset.
+    #[serde(default)]
+    pub default_ttl_seconds: Option<u64>,
+    /// As the platform's `[issuer] lease_interval_seconds`; the platform's when unset.
+    #[serde(default)]
+    pub lease_interval_seconds: Option<u64>,
+}
+
+/// `[leases]` of a tenant: its notifier only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantLeases {
+    /// `[leases.notify]`.
+    #[serde(default)]
+    pub notify: Option<LeaseNotifySection>,
+}
+
+/// `[audit]` of a tenant: its export sinks only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantAudit {
+    /// `[[audit.export]]`.
+    #[serde(default)]
+    pub export: Vec<crate::audit_export::config::ExportSinkConfig>,
+}
+
+/// `[limits]` of a tenant: caps that may only lower the platform's (ADR-0039 section 8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantLimits {
+    /// Requests in flight.
+    #[serde(default)]
+    pub max_in_flight: Option<u64>,
+    /// Callers per rate-limit table.
+    #[serde(default)]
+    pub rate_limit_max_keys: Option<u64>,
+    /// Replay markers.
+    #[serde(default)]
+    pub replay_capacity: Option<u64>,
+    /// Audit records waiting for the writer.
+    #[serde(default)]
+    pub audit_queue_max: Option<u64>,
+    /// Live leases.
+    #[serde(default)]
+    pub max_live_leases: Option<u64>,
+    /// Pending approvals.
+    #[serde(default)]
+    pub max_pending_approvals: Option<u64>,
+    /// Bytes of the policy file.
+    #[serde(default)]
+    pub max_policy_bytes: Option<u64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A parsed `tenant.toml`. After [`load`], every path in it is the canonical path inside the
+/// tenant's directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantFile {
+    /// `false`: the tenant is recorded and reported, and serves nothing (ADR-0039 section 2,
+    /// "Disabling"). Default `true`.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// A name to show; may change.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// `[issuer]`: lifetimes only.
+    #[serde(default)]
+    pub issuer: TenantIssuer,
+    /// `[policy]`.
+    #[serde(default)]
+    pub policy: PolicySection,
+    /// `[[idps]]`.
+    #[serde(default)]
+    pub idps: Vec<IdpConfig>,
+    /// `[[agents]]`.
+    #[serde(default)]
+    pub agents: Vec<AgentConfig>,
+    /// `[[peps]]`.
+    #[serde(default)]
+    pub peps: Vec<PepConfig>,
+    /// `[[actor_trust]]`.
+    #[serde(default)]
+    pub actor_trust: Vec<ActorTrustConfig>,
+    /// `[[root_grants]]`.
+    #[serde(default)]
+    pub root_grants: Vec<RootGrant>,
+    /// `[[upstreams]]`.
+    #[serde(default)]
+    pub upstreams: Vec<attenuo_proxy::UpstreamConfig>,
+    /// `[[ext_authz]]`.
+    #[serde(default)]
+    pub ext_authz: Vec<attenuo_proxy::ExtAuthzRoute>,
+    /// `[approvals]` and `[approvals.notify]`.
+    #[serde(default)]
+    pub approvals: ApprovalsSection,
+    /// `[leases.notify]`.
+    #[serde(default)]
+    pub leases: TenantLeases,
+    /// `[[audit.export]]`.
+    #[serde(default)]
+    pub audit: TenantAudit,
+    /// `[limits]`.
+    #[serde(default)]
+    pub limits: TenantLimits,
+}
+
+/// A loaded, validated tenant: what the registry holds for a tenant other than the default
+/// until PR 7 and PR 8 of the plan build its keys, pipeline and routes from it.
+#[derive(Debug, Clone)]
+pub struct TenantSpec {
+    /// The tenant.
+    pub id: TenantId,
+    /// `enabled` of its file.
+    pub enabled: bool,
+    /// The file, with canonical paths.
+    pub file: TenantFile,
+    /// The caps in force: the platform's, lowered by the file's `[limits]`.
+    pub caps: TenantCaps,
+    /// The SHA-256 (hex) of the tenant's files ([`digest`]).
+    pub digest: String,
+    /// Each file the digest covers, relative to the tenant directory, `tenant.toml` first,
+    /// with the SHA-256 (hex) of its content.
+    pub files: Vec<(String, String)>,
+}
+
+/// What [`load`] needs from the platform.
+pub struct LoadContext<'a> {
+    /// The platform config: the sections a tenant cannot set, and the base of the checks.
+    pub platform: &'a Config,
+    /// `[tenancy] egress_allow`.
+    pub egress: &'a EgressAllow,
+    /// The caps of `[tenancy]`.
+    pub caps: TenantCaps,
+    /// The time the checks of time-bound files (CRLs) use.
+    pub now: time::OffsetDateTime,
+}
+
+/// Load the tenant `id` from its directory under `parent` (canonical).
+///
+/// # Errors
+///
+/// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
+/// section and the rule; never a file's contents.
+pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
+    load_inner(parent, id, cx).map_err(|e| format!("tenant `{id}`: {e}"))
+}
+
+/// The digest of the tenant `id`'s files as they are on disk now, for the periodic cluster
+/// report: `tenant.toml` and every file it names, read through the path rule, as [`load`]
+/// digests them. Nothing else is checked and nothing is built (no policy engine, registry or
+/// client list), so it is cheap enough to run every few seconds. A file that a load would
+/// refuse for its content gives a digest all the same: the report compares bytes.
+///
+/// # Errors
+///
+/// When `tenant.toml` or a file it names cannot be found or read through the path rule, or
+/// `tenant.toml` does not parse; the text starts with ``tenant `<name>`:``.
+pub fn files_digest(parent: &Path, id: &TenantId) -> Result<String, String> {
+    let inner = || -> Result<String, String> {
+        let mut dir = TenantDir::open(parent, id.clone())?;
+        let (file_path, bytes, text) = read_tenant_file(&dir)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+            format!(
+                "{TENANT_FILE}: {}",
+                crate::config::toml_error_text(&text, &e)
+            )
+        })?;
+        let written = check_paths(&mut dir, &mut file)?;
+        Ok(digest(&digest_files(&dir, &file_path, &bytes, &written)?))
+    };
+    inner().map_err(|e| format!("tenant `{id}`: {e}"))
+}
+
+/// The tenant's `tenant.toml`: its path, bytes and text. Refused when it is a link, not a
+/// regular file, unreadable or not UTF-8.
+fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
+    let file_path = dir.root().join(TENANT_FILE);
+    match std::fs::symlink_metadata(&file_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "{TENANT_FILE} is a symbolic link, which is refused"
+            ));
+        }
+        Ok(m) if !m.is_file() => return Err(format!("{TENANT_FILE} is not a regular file")),
+        Ok(_) => {}
+        Err(e) => return Err(format!("{TENANT_FILE} cannot be read: {e}")),
+    }
+    let bytes = dir
+        .read(&file_path)
+        .map_err(|e| format!("{TENANT_FILE} {e}"))?;
+    let text =
+        String::from_utf8(bytes.clone()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
+    Ok((file_path, bytes, text))
+}
+
+fn load_inner(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
+    let mut dir = TenantDir::open(parent, id.clone())?;
+    let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    let table: toml::Table = text.parse().map_err(|e| {
+        format!(
+            "{TENANT_FILE}: {}",
+            crate::config::toml_error_text(&text, &e)
+        )
+    })?;
+    check_keys(&table)?;
+    let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+        format!(
+            "{TENANT_FILE}: {}",
+            crate::config::toml_error_text(&text, &e)
+        )
+    })?;
+    if let Some(name) = &file.display_name {
+        if name.is_empty() || name.chars().count() > 200 || name.chars().any(char::is_control) {
+            return Err(
+                "display_name must be 1 to 200 characters with no control character".into(),
+            );
+        }
+    }
+    let caps = tenant_caps(&cx.caps, &file.limits)?;
+    let written = check_paths(&mut dir, &mut file)?;
+    for (field, url) in urls(&file) {
+        cx.egress
+            .check_url(&url)
+            .map_err(|e| format!("{field}: the URL is refused: {e}"))?;
+    }
+    check_sections(cx, &file)?;
+    dir.recheck()?;
+    let files = digest_files(&dir, &file_path, &bytes, &written)?;
+    Ok(TenantSpec {
+        id: id.clone(),
+        enabled: file.enabled,
+        digest: digest(&files),
+        files,
+        file,
+        caps,
+    })
+}
+
+/// The top-level keys and the sub-keys with a rule of their own, before the file is
+/// deserialized, so that a refusal names the section and the rule.
+fn check_keys(table: &toml::Table) -> Result<(), String> {
+    for key in table.keys() {
+        if ALLOWED.contains(&key.as_str()) {
+            continue;
+        }
+        if PLATFORM_ONLY.contains(&key.as_str()) {
+            return Err(format!(
+                "[{key}] is platform-only: a {TENANT_FILE} may not set it (ADR-0039 section 2)"
+            ));
+        }
+        if let Some((_, what)) = LATER.iter().find(|(k, _)| k == key) {
+            return Err(format!(
+                "{what} is not accepted in a {TENANT_FILE} yet: no release defines it"
+            ));
+        }
+        return Err(format!(
+            "`{key}` is not a section a {TENANT_FILE} may hold (it may hold {})",
+            ALLOWED.join(", ")
+        ));
+    }
+    if let Some(issuer) = table.get("issuer").and_then(toml::Value::as_table) {
+        for key in issuer.keys() {
+            match key.as_str() {
+                "default_ttl_seconds" | "lease_interval_seconds" => {}
+                "issuer" | "audience" => {
+                    return Err(format!(
+                        "[issuer] {key} is refused: a tenant's issuer URL and audience are \
+                         derived from its name"
+                    ));
+                }
+                "private_key_pem_path" | "previous_key_paths" | "vault" => {
+                    return Err(format!(
+                        "[issuer] {key} is refused: a {TENANT_FILE} cannot say where its \
+                         signing key is; the platform does ([tenancy] keys_directory or \
+                         [tenancy.vault])"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "[issuer] {other} is refused: a tenant's [issuer] holds lifetimes only \
+                         (default_ttl_seconds, lease_interval_seconds)"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(leases) = table.get("leases").and_then(toml::Value::as_table) {
+        if let Some(key) = leases.keys().find(|k| *k != "notify") {
+            return Err(format!(
+                "[leases] {key} is platform-only: a tenant's [leases] holds [leases.notify] only"
+            ));
+        }
+        refuse_env_notify("[leases.notify]", leases.get("notify"))?;
+    }
+    if let Some(approvals) = table.get("approvals").and_then(toml::Value::as_table) {
+        refuse_env_notify("[approvals.notify]", approvals.get("notify"))?;
+    }
+    if let Some(audit) = table.get("audit").and_then(toml::Value::as_table) {
+        for key in audit.keys() {
+            match key.as_str() {
+                "export" => {}
+                "retention" => {
+                    return Err(format!(
+                        "[audit.retention] is not accepted in a {TENANT_FILE} yet: a tenant's \
+                         retention comes with its own audit chain (plan PR 5)"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "[audit] {other} is platform-only: a tenant's [audit] holds \
+                         [[audit.export]] only"
+                    ));
+                }
+            }
+        }
+        for (i, sink) in array_tables(audit.get("export")).enumerate() {
+            for key in ["token_env", "hmac_secret_env"] {
+                if sink.contains_key(key) {
+                    return Err(format!(
+                        "[[audit.export]] entry {i}: {key} is refused: a tenant may not read \
+                         the platform's environment; use the matching *_path key with a file \
+                         in the tenant's directory"
+                    ));
+                }
+            }
+        }
+    }
+    for (i, upstream) in array_tables(table.get("upstreams")).enumerate() {
+        let credential = upstream.get("credential").and_then(toml::Value::as_table);
+        if credential.is_some_and(|c| c.contains_key("secret_env")) {
+            return Err(format!(
+                "[[upstreams]] entry {i}: [upstreams.credential] secret_env is refused: a \
+                 tenant may not read the platform's environment; use secret_path with a file \
+                 in the tenant's directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The tables of an array of tables, or none.
+fn array_tables(v: Option<&toml::Value>) -> impl Iterator<Item = &toml::Table> {
+    v.and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+}
+
+/// A tenant notifier may not name the platform's environment variables.
+fn refuse_env_notify(section: &str, notify: Option<&toml::Value>) -> Result<(), String> {
+    let Some(notify) = notify.and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for key in ["secret_env", "headers"] {
+        if notify.contains_key(key) {
+            return Err(format!(
+                "{section} {key} is refused: it names environment variables, which are the \
+                 platform's; a tenant notifier's secret source comes with the per-tenant \
+                 notifiers (plan PR 12)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The platform's caps lowered by the file's `[limits]`.
+fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCaps, String> {
+    let lower = |key: &str, own: Option<u64>, max: u64| -> Result<u64, String> {
+        match own {
+            None => Ok(max),
+            Some(0) => Err(format!("[limits] {key} must be at least 1")),
+            Some(v) if v > max => Err(format!(
+                "[limits] {key} = {v} is above the platform's cap ({max}): a tenant may only \
+                 lower its caps"
+            )),
+            Some(v) => Ok(v),
+        }
+    };
+    let lower_opt = |key: &str, own: Option<u64>, max: Option<u64>| match max {
+        Some(m) => lower(key, own, m).map(Some),
+        None => match own {
+            Some(0) => Err(format!("[limits] {key} must be at least 1")),
+            v => Ok(v),
+        },
+    };
+    Ok(TenantCaps {
+        max_in_flight: lower(
+            "max_in_flight",
+            limits.max_in_flight,
+            platform.max_in_flight,
+        )?,
+        rate_limit_max_keys: lower(
+            "rate_limit_max_keys",
+            limits.rate_limit_max_keys,
+            platform.rate_limit_max_keys,
+        )?,
+        replay_capacity: lower(
+            "replay_capacity",
+            limits.replay_capacity,
+            platform.replay_capacity,
+        )?,
+        audit_queue_max: lower(
+            "audit_queue_max",
+            limits.audit_queue_max,
+            platform.audit_queue_max,
+        )?,
+        max_live_leases: lower_opt(
+            "max_live_leases",
+            limits.max_live_leases,
+            platform.max_live_leases,
+        )?,
+        max_pending_approvals: lower_opt(
+            "max_pending_approvals",
+            limits.max_pending_approvals,
+            platform.max_pending_approvals,
+        )?,
+        max_policy_bytes: lower(
+            "max_policy_bytes",
+            limits.max_policy_bytes,
+            platform.max_policy_bytes,
+        )?,
+    })
+}
+
+/// How a path field is checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// A file the server reads.
+    Read,
+    /// A file the server writes (a SPIFFE bundle state file): not in the digest.
+    Written,
+}
+
+/// Every path a tenant file names, with its field. One list, so that the path rule cannot
+/// miss a field another function knows.
+fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
+    let mut out: Vec<(String, &mut PathBuf, Use)> = Vec::new();
+    let p = &mut file.policy;
+    for (key, v) in [
+        ("policies_path", &mut p.policies_path),
+        ("catalog_path", &mut p.catalog_path),
+        ("schema_path", &mut p.schema_path),
+    ] {
+        if let Some(v) = v.as_mut() {
+            out.push((format!("[policy] {key}"), v, Use::Read));
+        }
+    }
+    for idp in &mut file.idps {
+        if let Some(v) = idp.ca_pem_path.as_mut() {
+            out.push((
+                format!("[[idps]] `{}` ca_pem_path", idp.issuer),
+                v,
+                Use::Read,
+            ));
+        }
+    }
+    for (section, list) in [
+        ("[[agents]]", &mut file.agents),
+        ("[[peps]]", &mut file.peps),
+    ] {
+        for a in list.iter_mut() {
+            let at = |k: &str| format!("{section} `{}` {k}", a.id);
+            let mut fields: Vec<(String, &mut PathBuf, Use)> = Vec::new();
+            let at_ca = at("ca_pem_path");
+            let at_tls_ca = at("tls_client_ca_pem_path");
+            let at_crl_issuer = at("tls_client_crl_issuer_pem_path");
+            let at_bundle_ca = at("tls_client_spiffe_bundle_ca_pem_path");
+            let at_bootstrap = at("tls_client_spiffe_bundle_bootstrap_path");
+            let at_state = at("tls_client_spiffe_bundle_state_path");
+            let at_crl = at("tls_client_crl_paths");
+            if let Some(v) = a.ca_pem_path.as_mut() {
+                fields.push((at_ca, v, Use::Read));
+            }
+            if let Some(v) = a.tls_client_ca_pem_path.as_mut() {
+                fields.push((at_tls_ca, v, Use::Read));
+            }
+            if let Some(v) = a.tls_client_crl_issuer_pem_path.as_mut() {
+                fields.push((at_crl_issuer, v, Use::Read));
+            }
+            if let Some(v) = a.tls_client_spiffe_bundle_ca_pem_path.as_mut() {
+                fields.push((at_bundle_ca, v, Use::Read));
+            }
+            if let Some(v) = a.tls_client_spiffe_bundle_bootstrap_path.as_mut() {
+                fields.push((at_bootstrap, v, Use::Read));
+            }
+            if let Some(v) = a.tls_client_spiffe_bundle_state_path.as_mut() {
+                fields.push((at_state, v, Use::Written));
+            }
+            for v in a.tls_client_crl_paths.iter_mut().flatten() {
+                fields.push((at_crl.clone(), v, Use::Read));
+            }
+            out.extend(fields);
+        }
+    }
+    for t in &mut file.actor_trust {
+        let label = t
+            .issuer
+            .clone()
+            .or_else(|| t.spiffe_trust_domain.clone())
+            .unwrap_or_default();
+        if let Some(v) = t.ca_pem_path.as_mut() {
+            out.push((
+                format!("[[actor_trust]] `{label}` ca_pem_path"),
+                v,
+                Use::Read,
+            ));
+        }
+    }
+    for u in &mut file.upstreams {
+        if let Some(v) = u.credential.as_mut().and_then(|c| c.secret_path.as_mut()) {
+            out.push((
+                format!("[[upstreams]] `{}` credential secret_path", u.name),
+                v,
+                Use::Read,
+            ));
+        }
+    }
+    for s in &mut file.audit.export {
+        let name = s.name.clone();
+        for (key, v) in [
+            ("token_path", &mut s.token_path),
+            ("hmac_secret_path", &mut s.hmac_secret_path),
+            ("ca_pem_path", &mut s.ca_pem_path),
+            ("client_cert_pem_path", &mut s.client_cert_pem_path),
+            ("client_key_pem_path", &mut s.client_key_pem_path),
+        ] {
+            if let Some(v) = v.as_mut() {
+                out.push((format!("[[audit.export]] `{name}` {key}"), v, Use::Read));
+            }
+        }
+    }
+    out
+}
+
+/// Apply the path rule to every path of `file`, replacing each with its canonical path.
+/// Returns the canonical paths of the files the server writes (left out of the digest).
+fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Vec<PathBuf>, String> {
+    let mut written = Vec::new();
+    for (field, path, usage) in path_fields(file) {
+        let canonical = match usage {
+            Use::Read => dir.file(&field, path)?,
+            Use::Written => {
+                let c = dir.written_file(&field, path)?;
+                written.push(c.clone());
+                c
+            }
+        };
+        *path = canonical;
+    }
+    Ok(written)
+}
+
+/// Every URL a tenant file names that the server fetches or calls, with its field. Not
+/// `[[ext_authz]] dpop_url` (compared with a proof's `htu`, never fetched), nor identifiers
+/// that are not fetched (`[idps.id_jag_ceiling] resources`, `tls_client_auth_san_uri`).
+pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for idp in &file.idps {
+        match &idp.jwks_url {
+            Some(u) => out.push((format!("[[idps]] `{}` jwks_url", idp.issuer), u.clone())),
+            // Without `jwks_url` the keys are found through the issuer's discovery document,
+            // fetched from the issuer's own URL.
+            None => out.push((
+                format!("[[idps]] `{}` issuer (its discovery document)", idp.issuer),
+                idp.issuer.clone(),
+            )),
+        }
+    }
+    for (section, list) in [("[[agents]]", &file.agents), ("[[peps]]", &file.peps)] {
+        for a in list {
+            if let Some(u) = &a.jwks_url {
+                out.push((format!("{section} `{}` jwks_url", a.id), u.clone()));
+            }
+            if let Some(u) = &a.tls_client_spiffe_bundle_url {
+                out.push((
+                    format!("{section} `{}` tls_client_spiffe_bundle_url", a.id),
+                    u.clone(),
+                ));
+            }
+        }
+    }
+    for t in &file.actor_trust {
+        let label = t
+            .issuer
+            .clone()
+            .or_else(|| t.spiffe_trust_domain.clone())
+            .unwrap_or_default();
+        if let Some(u) = &t.jwks_url {
+            out.push((format!("[[actor_trust]] `{label}` jwks_url"), u.clone()));
+        }
+        if let Some(u) = &t.spiffe_bundle_url {
+            out.push((
+                format!("[[actor_trust]] `{label}` spiffe_bundle_url"),
+                u.clone(),
+            ));
+        }
+    }
+    for u in &file.upstreams {
+        out.push((format!("[[upstreams]] `{}` url", u.name), u.url.clone()));
+    }
+    if let Some(n) = &file.approvals.notify {
+        out.push(("[approvals.notify] url".into(), n.url.clone()));
+    }
+    if let Some(n) = &file.leases.notify {
+        out.push(("[leases.notify] url".into(), n.url.clone()));
+    }
+    for s in &file.audit.export {
+        out.push((format!("[[audit.export]] `{}` url", s.name), s.url.clone()));
+    }
+    out
+}
+
+/// The platform config with the tenant's sections in place: what the platform's own checks
+/// of those sections run on.
+fn as_config(platform: &Config, file: &TenantFile) -> Config {
+    let mut c = platform.clone();
+    c.policy = file.policy.clone();
+    c.idps = file.idps.clone();
+    c.agents = file.agents.clone();
+    c.peps = file.peps.clone();
+    c.actor_trust = file.actor_trust.clone();
+    c.root_grants = file.root_grants.clone();
+    c.upstreams = file.upstreams.clone();
+    c.ext_authz = file.ext_authz.clone();
+    c.approvals = file.approvals.clone();
+    c.leases.notify = file.leases.notify.clone();
+    c.audit.export = file.audit.export.clone();
+    if let Some(v) = file.issuer.default_ttl_seconds {
+        c.issuer.default_ttl_seconds = v;
+    }
+    if let Some(v) = file.issuer.lease_interval_seconds {
+        c.issuer.lease_interval_seconds = v;
+    }
+    c.tenancy = None;
+    c.source_path = None;
+    c
+}
+
+/// The platform's checks of the sections a tenant may set, on [`as_config`]. Builds what
+/// they build (the policy engine, the client lists, the registries) and drops it.
+fn check_sections(cx: &LoadContext<'_>, file: &TenantFile) -> Result<(), String> {
+    let c = as_config(cx.platform, file);
+    let run = || -> anyhow::Result<()> {
+        crate::state::issuer_config(&c)?;
+        crate::state::lease_interval(&c)?;
+        c.check_server_names()?;
+        c.check_ext_authz()?;
+        c.check_upstream_credentials()?;
+        // The secret files only: no variable of the platform is read.
+        crate::upstream_credentials::resolve(&c, |_| None)?;
+        c.approvals.check()?;
+        if let Some(n) = &c.approvals.notify {
+            n.validate()?;
+        }
+        if let Some(n) = &c.leases.notify {
+            n.validate()?;
+        }
+        crate::audit_export::config::check(&c.audit.export)?;
+        crate::state::build_engine(&c)?;
+        crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+        let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+        if c.token.actor_auth == crate::config::ActorAuth::ActorToken && actor_trust.is_empty() {
+            anyhow::bail!(
+                "[token] actor_auth = \"actor_token\" (the platform's) needs at least one \
+                 [[actor_trust]] entry"
+            );
+        }
+        crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        Ok(())
+    };
+    run().map_err(|e| format!("{e:#}"))
+}
+
+/// Each file the digest covers, relative name and SHA-256 hex: `tenant.toml` first, then every
+/// file the server reads, by name, each once. Files the server writes are left out (they
+/// change as it runs).
+fn digest_files(
+    dir: &TenantDir,
+    file_path: &Path,
+    toml_bytes: &[u8],
+    written: &[PathBuf],
+) -> Result<Vec<(String, String)>, String> {
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for (written_as, canonical) in dir.checked().to_vec() {
+        if written.contains(&canonical) {
+            continue;
+        }
+        let name = dir.relative_name(&canonical);
+        if named.contains_key(&name) {
+            continue;
+        }
+        let bytes = dir
+            .read(&canonical)
+            .map_err(|e| format!("`{}` {e}", written_as.display()))?;
+        named.insert(name, hex::encode(sha2::Sha256::digest(&bytes)));
+    }
+    let mut out = vec![(
+        dir.relative_name(file_path),
+        hex::encode(sha2::Sha256::digest(toml_bytes)),
+    )];
+    out.extend(named.into_iter().filter(|(n, _)| n != TENANT_FILE));
+    Ok(out)
+}
+
+/// The digest of a tenant's files: the SHA-256 (hex) of `attenuo-tenant-v1`, then a line
+/// `<length of name>:<name> <sha256>` per file in the order of `files` (`tenant.toml` first,
+/// then by name). The length makes a name that holds a space or a line break unambiguous.
+pub fn digest(files: &[(String, String)]) -> String {
+    let mut h = sha2::Sha256::new();
+    h.update(b"attenuo-tenant-v1\n");
+    for (name, sha) in files {
+        h.update(name.len().to_string().as_bytes());
+        h.update(b":");
+        h.update(name.as_bytes());
+        h.update(b" ");
+        h.update(sha.as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
