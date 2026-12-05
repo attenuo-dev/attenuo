@@ -431,7 +431,10 @@ mod tests {
             let t0 = state.now();
             let lease = LeaseId::new(name);
             state
-                .unscoped_leases()
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
                 .register(&lease, None, t0 + Duration::seconds(300))
                 .unwrap();
             let chain = DelegationChain::root(
@@ -720,7 +723,10 @@ mod tests {
         }
         assert_eq!(
             run.state
-                .unscoped_leases()
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
                 .get(&run.lease)
                 .unwrap()
                 .unwrap()
@@ -798,7 +804,10 @@ mod tests {
         let child = LeaseId::new("child");
         parent
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .register(&child, Some(&parent.lease), parent.at(300.0))
             .unwrap();
         let mut chain = parent.chain.clone();

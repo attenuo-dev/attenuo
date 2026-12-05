@@ -54,11 +54,15 @@ pub(super) fn approval_from_row(r: &Row<'_>) -> Result<Approval, AuditError> {
     })
 }
 
-pub(super) fn approval_in(conn: &Connection, id: &str) -> Result<Option<Approval>, AuditError> {
+pub(super) fn approval_in(
+    conn: &Connection,
+    t: &str,
+    id: &str,
+) -> Result<Option<Approval>, AuditError> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1"
+        "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1 AND tenant = ?2"
     ))?;
-    let mut rows = stmt.query([id])?;
+    let mut rows = stmt.query([id, t])?;
     match rows.next()? {
         Some(r) => Ok(Some(approval_from_row(r)?)),
         None => Ok(None),
@@ -69,15 +73,16 @@ pub(super) fn approval_in(conn: &Connection, id: &str) -> Result<Option<Approval
 /// stored times are RFC 3339 text, which does not sort as time across offsets.
 pub(super) fn approvals_for_call(
     conn: &Connection,
+    t: &str,
     chain_id: &LeaseId,
     call_hash: &str,
     state: ApprovalState,
 ) -> Result<Vec<Approval>, AuditError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {APPROVAL_COLUMNS} FROM approvals \
-         WHERE chain_id = ?1 AND call_hash = ?2 AND state = ?3"
+         WHERE chain_id = ?1 AND call_hash = ?2 AND state = ?3 AND tenant = ?4"
     ))?;
-    let mut rows = stmt.query(params![chain_id.0, call_hash, state.as_str()])?;
+    let mut rows = stmt.query(params![chain_id.0, call_hash, state.as_str(), t])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         out.push(approval_from_row(r)?);
@@ -91,14 +96,16 @@ pub(super) fn approvals_for_call(
 /// [`approvals_for_call`].
 pub(super) fn pending_of_run(
     conn: &Connection,
+    t: &str,
     chain_id: &LeaseId,
     now: OffsetDateTime,
 ) -> Result<usize, AuditError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT a.expires_at FROM approvals a JOIN leases l ON l.id = a.lease \
-         WHERE a.chain_id = ?1 AND a.state = 'pending' AND l.revoked_at IS NULL",
+        "SELECT a.expires_at FROM approvals a JOIN leases l \
+         ON l.id = a.lease AND l.tenant = a.tenant \
+         WHERE a.chain_id = ?1 AND a.tenant = ?2 AND a.state = 'pending' AND l.revoked_at IS NULL",
     )?;
-    let mut rows = stmt.query(params![chain_id.0])?;
+    let mut rows = stmt.query(params![chain_id.0, t])?;
     let mut n = 0;
     while let Some(r) = rows.next()? {
         if parse_time(&r.get::<_, String>(0)?)? > now {

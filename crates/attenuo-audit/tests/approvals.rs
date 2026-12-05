@@ -7,14 +7,14 @@ mod common;
 
 use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
-    LeaseStore, MemoryLeaseStore, SqliteLeaseStore, MAX_PENDING_APPROVALS_PER_RUN,
+    MemoryLeaseStore, SqliteLeaseStore, MAX_PENDING_APPROVALS_PER_RUN,
 };
 use attenuo_core::{LeaseId, UntrustedArg, UntrustedKind};
-use common::{chain, t0};
+use common::{chain, t0, TestStore};
 use serde_json::json;
 use time::Duration;
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -29,7 +29,7 @@ fn id(s: &str) -> LeaseId {
 }
 
 /// `l1` (root) and `l2` (the calling hop), both live for an hour after t0.
-fn leases(store: &dyn LeaseStore) {
+fn leases(store: &dyn TestStore) {
     let exp = t0() + Duration::hours(1);
     store.register(&id("l1"), None, exp).unwrap();
     store.register(&id("l2"), Some(&id("l1")), exp).unwrap();
@@ -333,7 +333,7 @@ fn a_revoked_child_frees_the_runs_pending_places_sr97() {
 /// Every page of `approvals(chain, state, before, limit)` from the top, following the position
 /// of each page's last approval, as the ids in the order listed.
 fn page_all(
-    store: &dyn LeaseStore,
+    store: &dyn TestStore,
     chain: Option<&LeaseId>,
     state: Option<ApprovalState>,
     limit: usize,
@@ -440,7 +440,7 @@ fn approvals_page_by_position_each_exactly_once() {
 }
 
 /// Every position of a store, newest first.
-fn positions(store: &dyn LeaseStore) -> Vec<(u64, String)> {
+fn positions(store: &dyn TestStore) -> Vec<(u64, String)> {
     store
         .approvals(None, None, None, 1000)
         .unwrap()

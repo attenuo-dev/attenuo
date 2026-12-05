@@ -159,7 +159,12 @@ fn the_prune_deletes_the_runs_counts() {
         .unwrap();
     store.add_spans(&later, 1, &fps("l", 2)).unwrap();
     while !store
-        .prune_leases(t0() + Duration::hours(3), Duration::seconds(1), 100)
+        .prune_leases(
+            &common::dt(),
+            t0() + Duration::hours(3),
+            Duration::seconds(1),
+            100,
+        )
         .unwrap()
         .wrapped
     {}
@@ -334,7 +339,7 @@ fn orphan_counts_and_uncounted_runs_are_found_and_repaired_at_open() {
         store.add_spans(&a, 1, &fps("a", 3)).unwrap();
         sql(
             &store,
-            "INSERT INTO run_span_counts VALUES ('run-gone', 9);
+            "INSERT INTO run_span_counts (chain_id, spans) VALUES ('run-gone', 9);
              DELETE FROM run_span_counts WHERE chain_id = 'run-a';",
         );
         assert_eq!(
@@ -488,7 +493,7 @@ fn the_table_refuses_a_count_that_is_not_a_positive_integer() {
         let err = store
             .with_connection(|c| {
                 Ok(c.execute(
-                    &format!("INSERT INTO run_span_counts VALUES ('run-x', {v})"),
+                    &format!("INSERT INTO run_span_counts (chain_id, spans) VALUES ('run-x', {v})"),
                     [],
                 )?)
             })
@@ -496,7 +501,10 @@ fn the_table_refuses_a_count_that_is_not_a_positive_integer() {
         assert!(err.to_string().contains("constraint failed"), "{v}: {err}");
     }
     // A text that is a whole number takes the column's integer affinity, and is kept.
-    sql(&store, "INSERT INTO run_span_counts VALUES ('run-x', '7')");
+    sql(
+        &store,
+        "INSERT INTO run_span_counts (chain_id, spans) VALUES ('run-x', '7')",
+    );
     assert_eq!(
         recorded_and_counted(&store).0,
         vec![("run-x".to_string(), 7)]
@@ -610,7 +618,12 @@ fn a_dropped_count_table_is_made_again_at_open() {
     assert!(err.to_string().contains("never updated"), "{err}");
     // And the check is back too.
     let err = store
-        .with_connection(|c| Ok(c.execute("INSERT INTO run_span_counts VALUES ('z', 'abc')", [])?))
+        .with_connection(|c| {
+            Ok(c.execute(
+                "INSERT INTO run_span_counts (chain_id, spans) VALUES ('z', 'abc')",
+                [],
+            )?)
+        })
         .unwrap_err();
     assert!(err.to_string().contains("constraint failed"), "{err}");
 }

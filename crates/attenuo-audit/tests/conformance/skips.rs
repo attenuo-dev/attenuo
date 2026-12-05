@@ -34,8 +34,6 @@ const NOT_ATOMIC: &str = "the lease store and the audit log write through separa
                           (SQLite) or separate locks (memory): a unit applies each write and \
                           appends its records after it (TwoStep), so it is not all or nothing";
 
-const NO_LEASE_TREE: &str = "MemoryLeaseStore implements no LeaseTree (the console's tree \
-                             reads are the server's, on its SQLite store)";
 const NO_NODE_MARKER: &str = "MemoryLeaseStore implements no NodeMarker (the DPoP restart \
                               fence reads a marker only a database outlives the process with)";
 const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
@@ -190,11 +188,6 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
-        case: "leases_tree_rows_parents_and_subtrees",
-        reason: NO_LEASE_TREE,
-    },
-    Skip {
-        backend: "memory",
         case: "node_marker_never_goes_back",
         reason: NO_NODE_MARKER,
     },
@@ -344,7 +337,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 35),
+            ("memory", 34),
             ("sqlite", 3),
             ("sqlite-memory", 12),
             ("postgres", 0)
@@ -352,7 +345,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 50);
+    assert_eq!(SKIPS.len(), 49);
 }
 
 /// The list is exact for every backend, Postgres included in every build (by its

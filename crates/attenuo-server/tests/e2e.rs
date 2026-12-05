@@ -3,6 +3,7 @@
 
 mod common;
 
+use attenuo_audit::{LeaseRegistry, LeaseTree};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -913,7 +914,10 @@ async fn a_revocation_between_the_chain_check_and_the_register_refuses_the_excha
         let revoked = root.lease.clone();
         h.state.unscoped_leases().before_next_register(move || {
             state
-                .unscoped_leases()
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
                 .revoke(
                     &LeaseId::new(&revoked),
                     "incident",
@@ -989,11 +993,16 @@ async fn a_revocation_by_user_during_an_issue_revokes_the_token_it_issued() {
         let who = user.to_string();
         h.state.unscoped_leases().in_next_issue(move || {
             std::thread::spawn(move || {
-                let out = state.unscoped_leases().revoke_selected(
-                    &attenuo_audit::LeaseSelector::Subject(who),
-                    "incident",
-                    OffsetDateTime::now_utc(),
-                );
+                let out = state
+                    .tenants()
+                    .default_tenant()
+                    .stores
+                    .leases
+                    .revoke_selected(
+                        &attenuo_audit::LeaseSelector::Subject(who),
+                        "incident",
+                        OffsetDateTime::now_utc(),
+                    );
                 tx.send(out).unwrap();
             });
             Ok(())
@@ -1608,7 +1617,10 @@ use time::{Duration, OffsetDateTime};
 impl Harness {
     fn lease_expiry(&self, lease: &str) -> OffsetDateTime {
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .get(&LeaseId::new(lease))
             .unwrap()
             .unwrap()
@@ -1618,7 +1630,10 @@ impl Harness {
     /// Force a lease's expiry, as if time had passed since the last renewal.
     fn set_lease_expiry(&self, lease: &str, at: OffsetDateTime) {
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .renew(&LeaseId::new(lease), at, OffsetDateTime::now_utc())
             .unwrap();
     }

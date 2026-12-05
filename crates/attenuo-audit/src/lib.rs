@@ -81,7 +81,8 @@ pub use log::{
 };
 pub use memory::MemoryAudit;
 pub use pending::{
-    ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, Recorded, RecordedChanges, TwoStep,
+    ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
+    RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
@@ -132,7 +133,8 @@ pub use sqlite::{
 pub use sqlite::{CommitFault, WalRound, WalTimings};
 pub use sqlite::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};
 pub use store::{
-    ApprovalStore, LeaseRegistry, LeaseStore, LeaseTree, NodeMarker, NoticeOutbox, RunLimits,
-    RunState, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
+    ApprovalStore, ApprovalStoreIn, LeaseRegistry, LeaseRegistryIn, LeaseStore, LeaseTree,
+    LeaseTreeIn, NodeMarker, NoticeOutbox, RunLimits, RunLimitsIn, RunState, RunStateIn,
+    ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
 pub use window::{window_prunable, WindowPrune};

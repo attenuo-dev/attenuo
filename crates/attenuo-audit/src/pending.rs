@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use attenuo_core::fingerprint::Fingerprint;
-use attenuo_core::{Charge, DecisionRecord, LeaseId, WindowCharge};
+use attenuo_core::{Charge, DecisionRecord, LeaseId, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use crate::approval::{Approval, ApprovalTake, Approver, Holder};
@@ -44,7 +44,8 @@ use crate::budget::{ChargeOutcome, HopLimit};
 use crate::error::AuditError;
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::{AuditEntry, AuditSink};
-use crate::store::TenantLeaseStore;
+use crate::scoped::TenantScoped;
+use crate::store::{LeaseStore, TenantLeaseStore};
 
 /// What a [`PendingRecords`] method did, and the id of the record it wrote with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +146,85 @@ pub trait PendingRecords: Send + Sync {
     ) -> Result<Option<AuditEntry>, AuditError>;
 }
 
+/// [`PendingRecords`] as a store implements it: each write takes the tenant first and acts
+/// within it, as the lease-store method it wraps does ([`crate::store`]). The pending records
+/// themselves are of the store's one chain (plan PR 5 gives each tenant its own).
+///
+pub trait PendingRecordsIn: Send + Sync {
+    /// [`PendingRecords::revoke_recorded`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::revoke_recorded`].
+    fn revoke_recorded(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        reason: &str,
+        now: OffsetDateTime,
+        record: &dyn Fn(u64) -> DecisionRecord,
+    ) -> Result<Recorded<u64>, AuditError>;
+
+    /// [`PendingRecords::revoke_selected_recorded`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::revoke_selected_recorded`].
+    fn revoke_selected_recorded(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+        reason: &str,
+        now: OffsetDateTime,
+        record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
+    ) -> Result<Recorded<SelectorRevocation>, AuditError>;
+
+    /// [`PendingRecords::refund_recorded`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::refund_recorded`].
+    fn refund_recorded(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        at: OffsetDateTime,
+        record: &dyn Fn(u64) -> DecisionRecord,
+    ) -> Result<Recorded<u64>, AuditError>;
+
+    /// [`PendingRecords::grant_approval_recorded`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::grant_approval_recorded`].
+    fn grant_approval_recorded(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        approver: &Approver,
+        now: OffsetDateTime,
+        record: &dyn Fn(&Approval) -> DecisionRecord,
+    ) -> Result<Recorded<Approval>, AuditError>;
+
+    /// [`PendingRecords::pending_records`]: the store's chain, the same for every tenant.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::pending_records`].
+    fn pending_records(&self) -> Result<u64, AuditError>;
+
+    /// [`PendingRecords::wait_recorded`]: the store's chain, the same for every tenant.
+    ///
+    /// # Errors
+    ///
+    /// As [`PendingRecords::wait_recorded`].
+    fn wait_recorded(
+        &self,
+        record_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<AuditEntry>, AuditError>;
+}
+
 /// How the records of a [`ChangeUnit`] are chained.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainOptions {
@@ -179,9 +259,12 @@ impl std::fmt::Display for ChangeFailed {
 }
 
 /// Stores that write a change of the lease store and the records of that change together (see
-/// the module docs).
+/// the module docs), as a request reaches them for one tenant: through a
+/// [`TenantScoped`] handle on a [`RecordedChangesIn`], or a
+/// [`TenantTwoStep`].
 pub trait RecordedChanges: Send + Sync {
-    /// A new unit. Nothing is written until its first write; it holds nothing until then.
+    /// A new unit, bound to the tenant of the handle. Nothing is written until its first
+    /// write; it holds nothing until then.
     fn begin_change(&self) -> Box<dyn ChangeUnit + '_>;
 
     /// The writes of a unit and its records commit together (Postgres), or the writes apply
@@ -195,7 +278,25 @@ pub trait RecordedChanges: Send + Sync {
     }
 }
 
-/// One change of the lease store and its records (see the module docs). The writes are those
+/// [`RecordedChanges`] as a store implements it: a unit is begun for one tenant, and every
+/// write it makes is within that tenant ([`crate::store`]).
+pub trait RecordedChangesIn: Send + Sync {
+    /// A new unit bound to `tenant`: each of its writes acts within `tenant`, as the
+    /// tenant-taking lease-store method of the same name does. Nothing is written until its
+    /// first write; it holds nothing until then.
+    fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_>;
+
+    /// [`RecordedChanges::atomic`].
+    fn atomic(&self) -> bool;
+
+    /// [`RecordedChanges::as_pending`], for every tenant.
+    fn as_pending(&self) -> Option<&dyn PendingRecordsIn> {
+        None
+    }
+}
+
+/// One change of the lease store and its records (see the module docs), bound to the tenant it
+/// was begun for: every write is within that tenant. The writes are those
 /// of the lease-store traits, with the same answers and errors; a write that fails changes
 /// nothing, and the unit goes on. [`chain`](Self::chain) puts the records in the chain; writes
 /// after it are allowed (a run label names its record's seq). [`commit`](Self::commit) ends
@@ -404,12 +505,26 @@ pub trait ChangeUnit {
     }
 }
 
-/// [`RecordedChanges`] over a lease store and an audit log that write through separate
+/// [`RecordedChangesIn`] over a lease store and an audit log that write through separate
 /// connections (SQLite) or separate locks (the memory stores): each write applies at once,
 /// and the records are appended after it. Not atomic: a crash between the two leaves the
-/// change without its record.
+/// change without its record. A unit begun for a tenant writes through a
+/// [`TenantScoped`] handle of that tenant on the lease store.
 pub struct TwoStep {
+    leases: Arc<dyn LeaseStore>,
+    log: TwoStepLog,
+}
+
+/// [`RecordedChanges`] for one tenant over a lease store already bound to it (a
+/// [`TenantScoped`] handle, as a pipeline built in a test or a bench holds): [`TwoStep`]'s
+/// units, writing through `leases`.
+pub struct TenantTwoStep {
     leases: Arc<dyn TenantLeaseStore>,
+    log: TwoStepLog,
+}
+
+/// The log side of [`TwoStep`] and [`TenantTwoStep`].
+struct TwoStepLog {
     log: Arc<dyn AuditSink>,
     /// The log, for [`ChainOptions::slack`]; `None` for a log with no bound (the memory log).
     slack_log: Option<Arc<dyn AuditLog>>,
@@ -417,62 +532,102 @@ pub struct TwoStep {
     one_at_a_time: Option<Mutex<()>>,
 }
 
+impl TwoStepLog {
+    fn unit(&self, leases: Arc<dyn TenantLeaseStore>) -> Box<dyn ChangeUnit + '_> {
+        let held = self
+            .one_at_a_time
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Box::new(TwoStepUnit {
+            leases,
+            log: self,
+            applied: std::cell::Cell::new(false),
+            _held: held,
+        })
+    }
+}
+
 impl std::fmt::Debug for TwoStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TwoStep")
-            .field("locked", &self.one_at_a_time.is_some())
+            .field("locked", &self.log.one_at_a_time.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for TenantTwoStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantTwoStep")
+            .field("locked", &self.log.one_at_a_time.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl TwoStep {
     /// Units over `leases` and `log` (the SQLite stores of one file).
-    pub fn new(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditLog>) -> Self {
+    pub fn new(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditLog>) -> Self {
         let sink: Arc<dyn AuditSink> = log.clone();
         Self {
             leases,
-            log: sink,
-            slack_log: Some(log),
-            one_at_a_time: None,
+            log: TwoStepLog {
+                log: sink,
+                slack_log: Some(log),
+                one_at_a_time: None,
+            },
         }
     }
 
-    /// Units over `leases` and a log reached only as a sink (a pipeline built over its own
-    /// stores, as the tests and benches build one): no lock, and [`ChainOptions::slack`] is a
-    /// plain append.
-    pub fn over_sink(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditSink>) -> Self {
+    /// Units over `leases` and a log reached only as a sink: no lock, and
+    /// [`ChainOptions::slack`] is a plain append.
+    pub fn over_sink(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditSink>) -> Self {
         Self {
             leases,
-            log,
-            slack_log: None,
-            one_at_a_time: None,
+            log: TwoStepLog {
+                log,
+                slack_log: None,
+                one_at_a_time: None,
+            },
         }
     }
 
     /// Units over `leases` and `log` (the memory stores), one at a time: each holds one lock
     /// from its start to its end, so no other unit's writes or records come between its own.
     /// The log has no bound: [`ChainOptions::slack`] is a plain append.
-    pub fn locked(leases: Arc<dyn TenantLeaseStore>, log: Arc<dyn AuditSink>) -> Self {
+    pub fn locked(leases: Arc<dyn LeaseStore>, log: Arc<dyn AuditSink>) -> Self {
         Self {
             leases,
-            log,
-            slack_log: None,
-            one_at_a_time: Some(Mutex::new(())),
+            log: TwoStepLog {
+                log,
+                slack_log: None,
+                one_at_a_time: Some(Mutex::new(())),
+            },
+        }
+    }
+
+    /// Units over `leases`, a store already bound to one tenant, and a log reached only as a
+    /// sink (a pipeline built over its own stores, as the tests and benches build one): no
+    /// lock, and [`ChainOptions::slack`] is a plain append.
+    pub fn over_tenant(
+        leases: Arc<dyn TenantLeaseStore>,
+        log: Arc<dyn AuditSink>,
+    ) -> TenantTwoStep {
+        TenantTwoStep {
+            leases,
+            log: TwoStepLog {
+                log,
+                slack_log: None,
+                one_at_a_time: None,
+            },
         }
     }
 }
 
-impl RecordedChanges for TwoStep {
-    fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
-        let held = self
-            .one_at_a_time
-            .as_ref()
-            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        Box::new(TwoStepUnit {
-            store: self,
-            applied: std::cell::Cell::new(false),
-            _held: held,
-        })
+impl RecordedChangesIn for TwoStep {
+    fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
+        self.log.unit(Arc::new(TenantScoped::new(
+            tenant.clone(),
+            self.leases.clone(),
+        )))
     }
 
     fn atomic(&self) -> bool {
@@ -480,9 +635,21 @@ impl RecordedChanges for TwoStep {
     }
 }
 
-/// A unit of [`TwoStep`].
+impl RecordedChanges for TenantTwoStep {
+    fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
+        self.log.unit(self.leases.clone())
+    }
+
+    fn atomic(&self) -> bool {
+        false
+    }
+}
+
+/// A unit of [`TwoStep`] or [`TenantTwoStep`]: its writes go through `leases`, a handle of the
+/// unit's tenant.
 struct TwoStepUnit<'a> {
-    store: &'a TwoStep,
+    leases: Arc<dyn TenantLeaseStore>,
+    log: &'a TwoStepLog,
     /// A write of the unit succeeded.
     applied: std::cell::Cell<bool>,
     _held: Option<MutexGuard<'a, ()>>,
@@ -499,11 +666,11 @@ impl TwoStepUnit<'_> {
 
 impl ChangeUnit for TwoStepUnit<'_> {
     fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.register_issued(issued))
+        self.wrote(self.leases.register_issued(issued))
     }
 
     fn record_hop_limits(&self, lease: &LeaseId, limits: &[HopLimit]) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.record_hop_limits(lease, limits))
+        self.wrote(self.leases.record_hop_limits(lease, limits))
     }
 
     fn renew(
@@ -512,7 +679,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.renew(lease, new_expires_at, now))
+        self.wrote(self.leases.renew(lease, new_expires_at, now))
     }
 
     fn revoke(
@@ -521,7 +688,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
-        self.wrote(self.store.leases.revoke(lease, reason, now))
+        self.wrote(self.leases.revoke(lease, reason, now))
     }
 
     fn revoke_selected(
@@ -530,7 +697,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
-        self.wrote(self.store.leases.revoke_selected(selector, reason, now))
+        self.wrote(self.leases.revoke_selected(selector, reason, now))
     }
 
     fn hold_run(&self, _chain_id: &LeaseId) -> Result<(), AuditError> {
@@ -538,7 +705,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
     }
 
     fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.add_label(chain_id, label))
+        self.wrote(self.leases.add_label(chain_id, label))
     }
 
     fn add_spans(
@@ -547,11 +714,11 @@ impl ChangeUnit for TwoStepUnit<'_> {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.add_spans(chain_id, seq, spans))
+        self.wrote(self.leases.add_spans(chain_id, seq, spans))
     }
 
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
-        self.wrote(self.store.leases.create_approval(approval))
+        self.wrote(self.leases.create_approval(approval))
     }
 
     fn decide_approval(
@@ -561,7 +728,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         approver: &Approver,
         now: OffsetDateTime,
     ) -> Result<Approval, AuditError> {
-        self.wrote(self.store.leases.decide_approval(id, grant, approver, now))
+        self.wrote(self.leases.decide_approval(id, grant, approver, now))
     }
 
     fn take_approval(
@@ -573,14 +740,10 @@ impl ChangeUnit for TwoStepUnit<'_> {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        self.wrote(self.store.leases.take_approval(
-            chain_id,
-            lease,
-            call_hash,
-            holder,
-            decision_id,
-            now,
-        ))
+        self.wrote(
+            self.leases
+                .take_approval(chain_id, lease, call_hash, holder, decision_id, now),
+        )
     }
 
     fn take_approval_by_id(
@@ -593,7 +756,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         decision_id: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
-        self.wrote(self.store.leases.take_approval_by_id(
+        self.wrote(self.leases.take_approval_by_id(
             id,
             chain_id,
             lease,
@@ -605,7 +768,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
     }
 
     fn restore_approval(&self, id: &str, decision_id: &str) -> Result<(), AuditError> {
-        self.wrote(self.store.leases.restore_approval(id, decision_id))
+        self.wrote(self.leases.restore_approval(id, decision_id))
     }
 
     fn charge_windowed(
@@ -617,14 +780,13 @@ impl ChangeUnit for TwoStepUnit<'_> {
         defer: bool,
     ) -> Result<(ChargeOutcome, bool), AuditError> {
         self.wrote(
-            self.store
-                .leases
+            self.leases
                 .charge_windowed(decision_id, charges, windows, at, defer),
         )
     }
 
     fn refund(&self, decision_id: &str, at: OffsetDateTime) -> Result<u64, AuditError> {
-        self.wrote(self.store.leases.refund(decision_id, at))
+        self.wrote(self.leases.refund(decision_id, at))
     }
 
     fn chain(
@@ -634,10 +796,10 @@ impl ChangeUnit for TwoStepUnit<'_> {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let mut entries = Vec::with_capacity(records.len());
         for record in records {
-            let entry = match (&self.store.slack_log, opts) {
+            let entry = match (&self.log.slack_log, opts) {
                 (Some(log), ChainOptions { slack: true, .. }) => log.append_with_slack(record),
-                (_, ChainOptions { synced: true, .. }) => self.store.log.append_synced(record),
-                _ => self.store.log.append(record),
+                (_, ChainOptions { synced: true, .. }) => self.log.log.append_synced(record),
+                _ => self.log.log.append(record),
             }?;
             entries.push(entry);
         }
@@ -652,6 +814,106 @@ impl ChangeUnit for TwoStepUnit<'_> {
         ChangeFailed {
             error,
             applied: self.applied.get(),
+        }
+    }
+}
+
+/// Tests only (`testing` feature): every store's change units and pending records also answer
+/// the scoped traits, for the default tenant, as [`crate::store`]'s lease-store traits do. A
+/// build without the feature has none of this. [`RecordedChanges::as_pending`] answers `None`
+/// here: a test that needs the pending records of a store takes a
+/// [`TenantScoped`] handle on it, or calls [`RecordedChangesIn::as_pending`].
+#[cfg(any(test, feature = "testing"))]
+mod default_tenant {
+    use super::*;
+
+    impl<S: RecordedChangesIn + ?Sized> RecordedChanges for S {
+        fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
+            <S as RecordedChangesIn>::begin_change(self, &TenantId::default_tenant())
+        }
+
+        fn atomic(&self) -> bool {
+            <S as RecordedChangesIn>::atomic(self)
+        }
+    }
+
+    impl<S: PendingRecordsIn + ?Sized> PendingRecords for S {
+        fn revoke_recorded(
+            &self,
+            lease: &LeaseId,
+            reason: &str,
+            now: OffsetDateTime,
+            record: &dyn Fn(u64) -> DecisionRecord,
+        ) -> Result<Recorded<u64>, AuditError> {
+            <S as PendingRecordsIn>::revoke_recorded(
+                self,
+                &TenantId::default_tenant(),
+                lease,
+                reason,
+                now,
+                record,
+            )
+        }
+
+        fn revoke_selected_recorded(
+            &self,
+            selector: &LeaseSelector,
+            reason: &str,
+            now: OffsetDateTime,
+            record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
+        ) -> Result<Recorded<SelectorRevocation>, AuditError> {
+            <S as PendingRecordsIn>::revoke_selected_recorded(
+                self,
+                &TenantId::default_tenant(),
+                selector,
+                reason,
+                now,
+                record,
+            )
+        }
+
+        fn refund_recorded(
+            &self,
+            decision_id: &str,
+            at: OffsetDateTime,
+            record: &dyn Fn(u64) -> DecisionRecord,
+        ) -> Result<Recorded<u64>, AuditError> {
+            <S as PendingRecordsIn>::refund_recorded(
+                self,
+                &TenantId::default_tenant(),
+                decision_id,
+                at,
+                record,
+            )
+        }
+
+        fn grant_approval_recorded(
+            &self,
+            id: &str,
+            approver: &Approver,
+            now: OffsetDateTime,
+            record: &dyn Fn(&Approval) -> DecisionRecord,
+        ) -> Result<Recorded<Approval>, AuditError> {
+            <S as PendingRecordsIn>::grant_approval_recorded(
+                self,
+                &TenantId::default_tenant(),
+                id,
+                approver,
+                now,
+                record,
+            )
+        }
+
+        fn pending_records(&self) -> Result<u64, AuditError> {
+            <S as PendingRecordsIn>::pending_records(self)
+        }
+
+        fn wait_recorded(
+            &self,
+            record_id: &str,
+            timeout: Duration,
+        ) -> Result<Option<AuditEntry>, AuditError> {
+            <S as PendingRecordsIn>::wait_recorded(self, record_id, timeout)
         }
     }
 }

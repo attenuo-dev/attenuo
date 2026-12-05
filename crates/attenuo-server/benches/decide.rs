@@ -50,7 +50,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditSink, Durability, LeaseStore, RunLimits, SqliteAudit, SqliteLeaseStore,
+    AuditSink, Durability, RunLimits, SqliteAudit, SqliteLeaseStore, TenantLeaseStore,
     DEFAULT_WAL_CHECKPOINT_INTERVAL,
 };
 use attenuo_core::limits::{charges_for, usage_charges, ArgLimit, Derive, Limits};
@@ -212,14 +212,19 @@ fn issue_call(kind: &str, n: u128) -> ToolCall {
 }
 
 /// A token with `depth` hops, its leases registered in `leases`.
-fn token(issuer: &Issuer, leases: &dyn LeaseStore, depth: usize, now: OffsetDateTime) -> String {
+fn token(
+    issuer: &Issuer,
+    leases: &dyn TenantLeaseStore,
+    depth: usize,
+    now: OffsetDateTime,
+) -> String {
     token_with(issuer, leases, depth, now, read_file)
 }
 
 /// [`token`] with the capabilities `caps` gives, in every hop.
 fn token_with(
     issuer: &Issuer,
-    leases: &dyn LeaseStore,
+    leases: &dyn TenantLeaseStore,
     depth: usize,
     now: OffsetDateTime,
     caps: impl Fn() -> CapabilitySet,

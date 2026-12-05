@@ -139,3 +139,56 @@ fn every_store_method_is_called_by_a_case_or_owed() {
         .iter()
         .any(|(t, m)| *t == "AuditExportCursors" && m == "export_head"));
 }
+
+/// The traits whose every method `cases/tenants.rs` must call across two tenants (ADR-0039,
+/// multi-tenancy plan PR 3): a new method of one of them fails here until the case calls it
+/// through one tenant's handle on the other tenant's rows.
+const CROSS_TENANT: &[(&str, &[&str])] = &[
+    (
+        "store.rs",
+        &[
+            "LeaseRegistry",
+            "RunState",
+            "ApprovalStore",
+            "RunLimits",
+            "StoreRetention",
+            "LeaseTree",
+        ],
+    ),
+    ("pending.rs", &["RecordedChanges"]),
+];
+
+/// The methods of [`CROSS_TENANT`] that `text` does not call.
+fn missing_cross_tenant(text: &str) -> Vec<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let called = called_in(text);
+    let mut missing = Vec::new();
+    for (file, traits) in CROSS_TENANT {
+        let source = std::fs::read_to_string(src.join(file)).unwrap();
+        for t in *traits {
+            for m in methods(&source, t) {
+                if !called.contains(&m) {
+                    missing.push(format!("{t}::{m}"));
+                }
+            }
+        }
+    }
+    missing
+}
+
+#[test]
+fn every_store_method_has_a_cross_tenant_case() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/cases/tenants.rs");
+    let text = std::fs::read_to_string(path).unwrap();
+    let missing = missing_cross_tenant(&text);
+    assert!(
+        missing.is_empty(),
+        "cases/tenants.rs calls none of these across two tenants: {missing:?}"
+    );
+    // The check reads what it should: without one call, that method is missing.
+    let without = text.replace(".budget_summary(", ".budget_summary_gone(");
+    assert_eq!(
+        missing_cross_tenant(&without),
+        ["RunLimits::budget_summary".to_string()]
+    );
+}

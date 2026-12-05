@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use attenuo_audit::{AuditError, ChargeOutcome, LeaseStore, MemoryLeaseStore, SqliteLeaseStore};
+use attenuo_audit::{
+    AuditError, ChargeOutcome, MemoryLeaseStore, SqliteLeaseStore, TenantLeaseStore as TestStore,
+};
 use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind};
 use proptest::prelude::*;
@@ -276,7 +278,7 @@ enum Refund {
     Again,
 }
 
-fn refund(store: &dyn LeaseStore, id: &str) -> Refund {
+fn refund(store: &dyn TestStore, id: &str) -> Refund {
     match store.refund(id, t0()) {
         Ok(n) => Refund::Restored(n),
         Err(AuditError::UnknownCharge(_)) => Refund::Unknown,
@@ -287,7 +289,7 @@ fn refund(store: &dyn LeaseStore, id: &str) -> Refund {
 
 /// Every counter of the universe and each lease's `distinct` count, with the store's own
 /// invariants checked.
-fn snapshot(store: &dyn LeaseStore, maxima: &Maxima) -> (Vec<u64>, Vec<u64>) {
+fn snapshot(store: &dyn TestStore, maxima: &Maxima) -> (Vec<u64>, Vec<u64>) {
     let probes: Vec<Charge> = universe()
         .iter()
         .map(|&counter| charge(maxima, &Step { counter, amount: 0 }))
@@ -320,7 +322,7 @@ fn snapshot(store: &dyn LeaseStore, maxima: &Maxima) -> (Vec<u64>, Vec<u64>) {
     (values, counts)
 }
 
-fn run(maxima: &Maxima, ops: &[Op], stores: &[&dyn LeaseStore]) {
+fn run(maxima: &Maxima, ops: &[Op], stores: &[&dyn TestStore]) {
     let mut model = Model::default();
     let mut ids: Vec<String> = Vec::new();
     for (n, op) in ops.iter().enumerate() {

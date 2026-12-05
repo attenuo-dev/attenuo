@@ -894,10 +894,10 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
         // schema versions, before the replay table of version 3, the subject issuer of 4, the
         // anchor table of 5, the resources table of 7, the cnf table of 8 and the export cursors of 9).
         log.with_connection(|c| {
-            Ok(c.execute_batch(
+            Ok(c.execute_batch(&(super::migrations::undo_tenant_column_sql() +
                 "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
                  DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
-                 ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;",
+                 ALTER TABLE lease_subjects DROP COLUMN issuer; PRAGMA user_version = 0;"),
             )?)
         })
         .unwrap();
@@ -911,12 +911,12 @@ fn the_record_id_index_is_added_to_an_existing_log_without_touching_rows() {
     assert_eq!(log.entry_by_record_id(&id).unwrap().unwrap().seq, 4);
     // A row whose JSON was damaged while the index did not exist.
     log.with_connection(|c| {
-        c.execute_batch(
+        c.execute_batch(&(super::migrations::undo_tenant_column_sql() +
             "DROP INDEX audit_record_id_idx; DROP TABLE used_credentials; \
              DROP TABLE audit_anchors; DROP TABLE lease_resources; DROP TABLE lease_cnf; DROP TABLE audit_export_cursors; DROP TABLE run_span_counts; DROP TRIGGER run_spans_no_update; \
              ALTER TABLE lease_subjects DROP COLUMN issuer; \
              UPDATE audit SET record_json = '{not json' WHERE seq = 2; \
-             PRAGMA user_version = 0;",
+             PRAGMA user_version = 0;"),
         )?;
         Ok(())
     })
@@ -2648,12 +2648,13 @@ fn add_spans_reads_and_writes_by_key_and_index() {
     let run: &dyn rusqlite::ToSql = &"run";
     let seq: &dyn rusqlite::ToSql = &1_i64;
     let hash: &dyn rusqlite::ToSql = &vec![0_u8; 32];
+    let t: &dyn rusqlite::ToSql = &"default";
     assert_eq!(
-        plan(READ_COUNT, &[run]),
+        plan(READ_COUNT, &[run, t]),
         ["SEARCH run_span_counts USING PRIMARY KEY (chain_id=?)"]
     );
     assert_eq!(
-        plan(HAS_ROWS, &[run]),
+        plan(HAS_ROWS, &[run, t]),
         [
             "SCAN CONSTANT ROW",
             "SCALAR SUBQUERY 1",
@@ -2661,24 +2662,26 @@ fn add_spans_reads_and_writes_by_key_and_index() {
         ]
     );
     assert_eq!(
-        plan(RECOUNT, &[run]),
+        plan(RECOUNT, &[run, t]),
         ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"]
     );
     assert_eq!(
-        plan(OLDEST_RESULTS, &[run]),
+        plan(OLDEST_RESULTS, &[run, t]),
         ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=?)"]
     );
+    // The tenant is the index's last column (migration 11), so one result's rows are found
+    // by the whole index key.
     assert_eq!(
-        plan(DELETE_RESULT, &[run, seq]),
-        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=? AND seq=?)"]
+        plan(DELETE_RESULT, &[run, seq, t]),
+        ["SEARCH run_spans USING COVERING INDEX run_spans_seq_idx (chain_id=? AND seq=? AND tenant=?)"]
     );
     assert_eq!(
-        plan(DELETE_COUNT, &[run]),
+        plan(DELETE_COUNT, &[run, t]),
         ["SEARCH run_span_counts USING PRIMARY KEY (chain_id=?)"]
     );
     // An insert has no plan rows; it must at least prepare against the schema.
-    assert!(plan(INSERT_SPAN, &[run, hash, seq]).is_empty());
-    assert!(plan(WRITE_COUNT, &[run, seq]).is_empty());
+    assert!(plan(INSERT_SPAN, &[run, hash, seq, t]).is_empty());
+    assert!(plan(WRITE_COUNT, &[run, seq, t]).is_empty());
 }
 
 /// A database fault reads as it did before it was made backend-neutral: `sqlite error: `
@@ -2708,4 +2711,191 @@ fn a_database_fault_reads_as_an_sqlite_error_with_its_source() {
         d.downcast_ref::<rusqlite::Error>(),
         Some(rusqlite::Error::QueryReturnedNoRows)
     ));
+}
+
+/// The source of the SQLite store's statements as Rust reads its string literals: a `\` at a
+/// line's end drops the line break and the next line's leading spaces.
+fn store_source() -> String {
+    let mut text = String::new();
+    for src in [
+        include_str!("leases.rs"),
+        include_str!("budgets.rs"),
+        include_str!("approvals.rs"),
+    ] {
+        let mut rest = src;
+        while let Some(at) = rest.find("\\\n") {
+            text.push_str(&rest[..at]);
+            rest = rest[at + 2..].trim_start_matches([' ', '\t']);
+        }
+        text.push_str(rest);
+    }
+    text
+}
+
+/// ADR-0039, plan PR 3: the tenant filter keeps each hot statement of the SQLite store on the
+/// index it used without it. The ids of leases, approvals and counters are unique across the
+/// store, so a read by id searches its key and checks the tenant on the one row; the key of
+/// `lease_sessions` starts with the tenant. The prune walks page through the rowid and skip
+/// the rows of other tenants: each tenant's pass reads every tenant's rows of the table once
+/// per sweep (the cost is in docs/design/server.md, migration 11). Each statement is checked against the
+/// store's source, so a change to one there fails here until its plan is checked again.
+#[test]
+fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
+    let source = store_source();
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "is_active and get: one lease by id",
+            "SELECT parent, expires_at, revoked_at, revoke_reason FROM leases \
+             WHERE id = ?1 AND tenant = ?2",
+            &["SEARCH leases USING INDEX sqlite_autoindex_leases_1 (id=?)"],
+        ),
+        (
+            "approval by id",
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1 AND tenant = ?2",
+            &["SEARCH approvals USING INDEX sqlite_autoindex_approvals_1 (id=?)"],
+        ),
+        (
+            "budget charge: the counter",
+            "SELECT used FROM budget_counters WHERE lease = ?1 AND cap = ?2 AND kind = ?3 \
+             AND arg = ?4 AND value = ?5 AND tenant = ?6",
+            &[
+                "SEARCH budget_counters USING INDEX sqlite_autoindex_budget_counters_1 \
+               (lease=? AND cap=? AND kind=? AND arg=? AND value=?)",
+            ],
+        ),
+        (
+            "budget refund: the counter written back",
+            "UPDATE budget_counters SET used = ?6 WHERE lease = ?1 AND cap = ?2 AND kind = ?3 \
+             AND arg = ?4 AND value = ?5 AND tenant = ?7",
+            &[
+                "SEARCH budget_counters USING INDEX sqlite_autoindex_budget_counters_1 \
+               (lease=? AND cap=? AND kind=? AND arg=? AND value=?)",
+            ],
+        ),
+        (
+            "user window charge: the counter",
+            "SELECT used FROM user_windows WHERE user = ?1 AND window_kind = ?2 \
+             AND window_start = ?3 AND tool = ?4 AND measure = ?5 AND tenant = ?6",
+            &["SEARCH user_windows USING PRIMARY KEY \
+               (user=? AND window_kind=? AND window_start=? AND tool=? AND measure=?)"],
+        ),
+        (
+            "session binding lookup",
+            "SELECT server, chain_id, bound_at FROM lease_sessions WHERE tenant = ?1 \
+             AND session = ?2 ORDER BY server",
+            &[
+                "SEARCH lease_sessions USING INDEX sqlite_autoindex_lease_sessions_1 \
+               (tenant=? AND session=?)",
+            ],
+        ),
+        (
+            "prune walk: leases",
+            "SELECT l.rowid, l.id, (l.parent IS NULL OR NOT EXISTS (SELECT 1 FROM leases p \
+             WHERE p.id = l.parent AND p.tenant = l.tenant)), l.parent, l.expires_at, \
+             l.revoked_at FROM leases l WHERE l.rowid > ?1 AND l.tenant = ?3 \
+             ORDER BY l.rowid LIMIT ?2",
+            &[
+                "SEARCH l USING INTEGER PRIMARY KEY (rowid>?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH p USING INDEX sqlite_autoindex_leases_1 (id=?)",
+            ],
+        ),
+        (
+            "prune walk: a lease's children",
+            "SELECT l.id, l.expires_at, l.revoked_at, EXISTS (SELECT 1 FROM leases c \
+             WHERE c.parent = l.id AND c.tenant = l.tenant) FROM leases l \
+             INDEXED BY leases_parent_idx WHERE l.parent = ?1 AND l.tenant = ?4 \
+             AND l.rowid > coalesce((SELECT rowid FROM leases WHERE id = ?2 AND tenant = ?4), 0) \
+             ORDER BY l.rowid",
+            &[
+                "SEARCH l USING INDEX leases_parent_idx (parent=? AND rowid>?)",
+                "SCALAR SUBQUERY 2",
+                "SEARCH leases USING INDEX sqlite_autoindex_leases_1 (id=?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH c USING INDEX leases_parent_idx (parent=?)",
+            ],
+        ),
+        (
+            "prune walk: session bindings, on the rowid and with no sort",
+            "SELECT s.rowid, l.expires_at, l.revoked_at FROM lease_sessions s \
+             LEFT JOIN leases l ON l.id = s.chain_id AND l.tenant = s.tenant \
+             WHERE s.rowid > ?1 AND +s.tenant = ?3 ORDER BY s.rowid LIMIT ?2",
+            &[
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid>?)",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?) LEFT-JOIN",
+            ],
+        ),
+        (
+            "prune walk: budget charges",
+            "SELECT rowid, decision_id FROM budget_charges WHERE rowid > ?1 AND tenant = ?3 \
+             ORDER BY rowid LIMIT ?2",
+            &["SEARCH budget_charges USING INTEGER PRIMARY KEY (rowid>?)"],
+        ),
+        (
+            "prune walk: budget counters",
+            "SELECT b.rowid, EXISTS (SELECT 1 FROM leases l WHERE l.id = b.lease \
+             AND l.tenant = b.tenant) OR EXISTS (SELECT 1 FROM budget_charges c \
+             WHERE c.lease = b.lease AND c.tenant = b.tenant) FROM budget_counters b \
+             WHERE b.rowid > ?1 AND b.tenant = ?3 ORDER BY b.rowid LIMIT ?2",
+            &[
+                "SEARCH b USING INTEGER PRIMARY KEY (rowid>?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH c USING INDEX budget_charges_counter_idx (lease=?)",
+            ],
+        ),
+        (
+            "prune walk: approvals",
+            "SELECT a.rowid, a.created_at, a.decided_at, a.expires_at, EXISTS (SELECT 1 \
+             FROM leases l WHERE l.tenant = a.tenant AND (l.id = a.lease OR l.id = a.chain_id)) \
+             FROM approvals a WHERE a.rowid > ?1 AND a.tenant = ?3 ORDER BY a.rowid LIMIT ?2",
+            &[
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid>?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH l USING INDEX sqlite_autoindex_leases_1 (id=?)",
+            ],
+        ),
+    ];
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    for (what, sql, want) in cases {
+        assert!(
+            source.contains(sql),
+            "{what}: not in the store's source: {sql}"
+        );
+        let sql = sql.replace("{APPROVAL_COLUMNS}", super::approvals::APPROVAL_COLUMNS);
+        let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
+        assert_eq!(&got, want, "{what}");
+        assert!(
+            !got.iter()
+                .any(|l| l.starts_with("SCAN") || l.contains("TEMP B-TREE")),
+            "{what}: {got:?}"
+        );
+    }
+    // The subtree walk of a revocation (`subtree_ids!`, built with `concat!`): the root by its
+    // id, then each level by `leases_parent_idx`.
+    let subtree = "SELECT id FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (\
+         WITH RECURSIVE sub(id) AS ( SELECT id FROM leases WHERE id = ?1 AND tenant = ?2 UNION \
+         SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = ?2 ) \
+         SELECT id FROM sub)";
+    for piece in [
+        "SELECT id FROM leases WHERE revoked_at IS NULL AND tenant = ?2 AND id IN (",
+        "SELECT id FROM leases WHERE id = ?1 AND tenant = ?2 ",
+        "SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = ?2 ",
+    ] {
+        assert!(source.contains(piece), "not in the store's source: {piece}");
+    }
+    let got = store.with_connection(|c| Ok(plan_of(c, subtree))).unwrap();
+    assert!(
+        got.contains(&"SEARCH l USING INDEX leases_parent_idx (parent=?)".to_string())
+            && got
+                .iter()
+                .filter(|l| l.starts_with("SEARCH leases USING INDEX sqlite_autoindex_leases_1"))
+                .count()
+                == 2
+            && !got
+                .iter()
+                .any(|l| l.contains("SCAN leases") || l.contains("SCAN l ")),
+        "{got:?}"
+    );
 }

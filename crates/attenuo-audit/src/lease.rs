@@ -5,11 +5,11 @@
 //! reported as `unknown` and counts as inactive: a store that lost rows fails closed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use attenuo_core::fingerprint::Fingerprint;
 use attenuo_core::limits::MAX_LIMIT;
-use attenuo_core::{Charge, LeaseId, LimitKind, WindowCharge};
+use attenuo_core::{Charge, LeaseId, LimitKind, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
@@ -21,12 +21,16 @@ use crate::error::AuditError;
 use crate::spans::{
     distinct_hashes, evictions, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
+use crate::sqlite::SpanCountMismatch;
 use crate::window::{plan_windows, window_prunable, UserKey, WindowKey, WindowPrune};
 
 /// The store traits live in [`crate::store`]; re-exported so `attenuo_audit::lease::LeaseStore`
 /// keeps resolving.
 pub use crate::store::LeaseStore;
-use crate::store::{ApprovalStore, LeaseRegistry, RunLimits, RunState, StoreRetention};
+use crate::store::{
+    ApprovalStore, ApprovalStoreIn, LeaseRegistry, LeaseRegistryIn, LeaseTreeIn, RunLimits,
+    RunLimitsIn, RunState, RunStateIn, StoreRetention,
+};
 
 /// Outcome of checking a set of leases together (typically every lease in a chain).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -929,9 +933,118 @@ pub(crate) fn classify(
     Ok(status)
 }
 
-/// In-memory lease store.
+/// In-memory lease store: one part per tenant, made on first use. Every method of
+/// the tenant-taking traits picks the tenant's own part and works on it alone, so nothing of one
+/// tenant is visible to another; only the single-use credential markers, which are global on
+/// purpose ([`crate::replay`]), are shared.
 #[derive(Debug, Default)]
 pub struct MemoryLeaseStore {
+    /// Each tenant's part.
+    tenants: Mutex<BTreeMap<TenantId, Arc<MemoryTenant>>>,
+    /// The key `calls_per` values are hashed under, one for the whole store as on SQLite, so
+    /// that two tenants' counters of one charge have one key (for [`MemoryLeaseStore::claim`]).
+    value_key: Mutex<Option<ValueKey>>,
+    /// Single-use credential markers ([`crate::replay`]).
+    used_credentials: crate::replay::MemoryReplay,
+}
+
+impl MemoryLeaseStore {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The part of `tenant`, made empty on first use.
+    fn part(&self, tenant: &TenantId) -> Result<Arc<MemoryTenant>, AuditError> {
+        let mut parts = self.tenants.lock()?;
+        self.part_in(&mut parts, tenant)
+    }
+
+    fn part_in(
+        &self,
+        parts: &mut BTreeMap<TenantId, Arc<MemoryTenant>>,
+        tenant: &TenantId,
+    ) -> Result<Arc<MemoryTenant>, AuditError> {
+        if let Some(part) = parts.get(tenant) {
+            return Ok(part.clone());
+        }
+        let key = {
+            let mut slot = self.value_key.lock()?;
+            match &mut *slot {
+                Some(key) => key.clone(),
+                slot => slot.insert(ValueKey::random()?).clone(),
+            }
+        };
+        let part = Arc::new(MemoryTenant::default());
+        part.budgets.lock()?.key = Some(key);
+        parts.insert(tenant.clone(), part.clone());
+        Ok(part)
+    }
+
+    /// The part of `tenant` for a write under store-wide ids, as SQLite keys them: refused
+    /// with [`AuditError::HeldByOtherTenant`] when another tenant's part holds one of `ids` in
+    /// the same table. The parts stay locked (the guard) until the caller's write is done, so
+    /// two tenants cannot take one id at once.
+    fn claim<'a>(
+        &'a self,
+        tenant: &TenantId,
+        held: impl Fn(&MemoryTenant) -> Result<Option<String>, AuditError>,
+    ) -> Result<Claimed<'a>, AuditError> {
+        let mut parts = self.tenants.lock()?;
+        for (other, part) in parts.iter() {
+            if other != tenant {
+                if let Some(id) = held(part)? {
+                    return Err(AuditError::HeldByOtherTenant(id));
+                }
+            }
+        }
+        let part = self.part_in(&mut parts, tenant)?;
+        Ok((parts, part))
+    }
+
+    /// [`MemoryLeaseStore::claim`] for a lease id (the `leases` table's key).
+    fn claim_lease(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Claimed<'_>, AuditError> {
+        self.claim(tenant, |p| {
+            Ok(p.rows.lock()?.contains_key(lease).then(|| lease.0.clone()))
+        })
+    }
+
+    /// [`MemoryLeaseStore::claim`] for the counters of `charges` (the `budget_counters` key).
+    fn claim_counters(
+        &self,
+        tenant: &TenantId,
+        charges: &[Charge],
+    ) -> Result<Claimed<'_>, AuditError> {
+        let keys = {
+            let key = self.part(tenant)?.budgets.lock()?.key.clone();
+            match key {
+                Some(key) => charges
+                    .iter()
+                    .map(|c| key.counter(c))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            }
+        };
+        self.claim(tenant, |p| {
+            let budgets = p.budgets.lock()?;
+            Ok(keys
+                .iter()
+                .find(|k| budgets.counters.contains_key(*k))
+                .map(|k| k.lease.clone()))
+        })
+    }
+}
+
+/// What [`MemoryLeaseStore::claim`] holds for the caller's write: the tenants' parts, locked,
+/// and the caller's own part.
+type Claimed<'a> = (
+    std::sync::MutexGuard<'a, BTreeMap<TenantId, Arc<MemoryTenant>>>,
+    Arc<MemoryTenant>,
+);
+
+/// One tenant's part of a [`MemoryLeaseStore`]: a whole single-tenant store.
+#[derive(Debug, Default)]
+struct MemoryTenant {
     rows: Mutex<BTreeMap<LeaseId, LeaseRow>>,
     bindings: Mutex<BTreeMap<LeaseId, String>>,
     /// The originating user's subject of each lease (`record_subject`).
@@ -966,8 +1079,6 @@ pub struct MemoryLeaseStore {
     resources: Mutex<BTreeMap<LeaseId, Vec<String>>>,
     /// The `cnf` of each lease's token, `None` for a bearer token (`record_cnf`, ADR-0033).
     cnf: Mutex<BTreeMap<LeaseId, Option<attenuo_token::Confirmation>>>,
-    /// Single-use credential markers ([`crate::replay`]).
-    used_credentials: crate::replay::MemoryReplay,
     /// Tests: run once by `register_issued` after the lease row is written.
     #[cfg(any(test, feature = "testing"))]
     issue_hook: IssueHook,
@@ -1069,12 +1180,7 @@ impl RunSpans {
     }
 }
 
-impl MemoryLeaseStore {
-    /// An empty store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl MemoryTenant {
     /// `record_subject` (`issuer` `None`: a recorded issuer is kept and not compared) or
     /// `record_originating_user` (`issuer` set: it must be the one recorded, and none
     /// recorded counts as a different one).
@@ -1180,23 +1286,14 @@ impl MemoryLeaseStore {
     }
 
     /// Copy of one lease's row, if known.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked while holding the lease table's lock.
-    pub fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+    fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
         Ok(self.rows.lock()?.get(lease).cloned())
     }
 
     /// What revoking `lease` would touch, without changing anything; `None` for an unknown
     /// lease. `nodes` holds at most `max_nodes` leases (at least 1); `would_revoke` counts
     /// the whole subtree. See [`LeaseSubtree`]; the SQLite store answers the same way.
-    ///
-    /// # Errors
-    ///
-    /// [`AuditError::Poisoned`] when a writer panicked while holding the lease table's lock. An
-    /// unknown lease is `Ok(None)`.
-    pub fn subtree(
+    fn subtree(
         &self,
         lease: &LeaseId,
         max_nodes: usize,
@@ -1245,7 +1342,9 @@ impl MemoryLeaseStore {
     /// wait for it). An `Err` from `f` fails the call there. For tests.
     #[doc(hidden)]
     pub fn in_next_issue(&self, f: impl FnOnce() -> Result<(), AuditError> + Send + 'static) {
-        self.issue_hook.set(move |_: &()| f());
+        if let Ok(part) = self.part(&TenantId::default_tenant()) {
+            part.issue_hook.set(move |_: &()| f());
+        }
     }
 
     /// Run `f` once, in the next [`register_issued`](LeaseRegistry::register_issued) that
@@ -1257,13 +1356,15 @@ impl MemoryLeaseStore {
         &self,
         f: impl FnOnce(&IssuedRecords) -> Result<(), AuditError> + Send + 'static,
     ) {
-        self.commit_hook.set(f);
+        if let Ok(part) = self.part(&TenantId::default_tenant()) {
+            part.commit_hook.set(f);
+        }
     }
 }
 
 /// The memory store's side of [`prune_pass`], with its rows lock held.
 struct MemoryPrune<'a> {
-    store: &'a MemoryLeaseStore,
+    store: &'a MemoryTenant,
     rows: &'a mut BTreeMap<LeaseId, LeaseRow>,
 }
 
@@ -1332,7 +1433,7 @@ impl PruneOps for MemoryPrune<'_> {
     }
 }
 
-impl LeaseRegistry for MemoryLeaseStore {
+impl LeaseRegistry for MemoryTenant {
     fn register(
         &self,
         lease: &LeaseId,
@@ -1635,7 +1736,7 @@ impl LeaseRegistry for MemoryLeaseStore {
     }
 }
 
-impl RunState for MemoryLeaseStore {
+impl RunState for MemoryTenant {
     fn record_session(
         &self,
         session: &str,
@@ -1762,7 +1863,7 @@ impl RunState for MemoryLeaseStore {
     }
 }
 
-impl ApprovalStore for MemoryLeaseStore {
+impl ApprovalStore for MemoryTenant {
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
         // Lock order as in `add_label`: rows, then approvals.
         let rows = self.rows.lock()?;
@@ -1956,7 +2057,7 @@ impl ApprovalStore for MemoryLeaseStore {
     }
 }
 
-impl RunLimits for MemoryLeaseStore {
+impl RunLimits for MemoryTenant {
     fn budget_used(&self, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
         let mut b = self.budgets.lock()?;
         let keys = b.keys(charges)?;
@@ -2186,6 +2287,489 @@ impl RunLimits for MemoryLeaseStore {
     }
 }
 
+impl LeaseRegistryIn for MemoryLeaseStore {
+    fn register(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        parent: Option<&LeaseId>,
+        expires_at: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let (_parts, part) = self.claim_lease(tenant, lease)?;
+        LeaseRegistry::register(&*part, lease, parent, expires_at)
+    }
+
+    fn register_issued(&self, tenant: &TenantId, issued: &IssuedLease) -> Result<(), AuditError> {
+        let (_parts, part) = self.claim_lease(tenant, &issued.lease)?;
+        LeaseRegistry::register_issued(&*part, issued)
+    }
+
+    fn revoke(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, AuditError> {
+        LeaseRegistry::revoke(&*self.part(tenant)?, lease, reason, now)
+    }
+
+    fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        new_expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        LeaseRegistry::renew(&*self.part(tenant)?, lease, new_expires_at, now)
+    }
+
+    fn is_active(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        LeaseRegistry::is_active(&*self.part(tenant)?, lease, now)
+    }
+
+    fn bind(&self, tenant: &TenantId, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
+        LeaseRegistry::bind(&*self.part(tenant)?, lease, binding)
+    }
+
+    fn binding(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+        LeaseRegistry::binding(&*self.part(tenant)?, lease)
+    }
+
+    fn record_resources(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        resources: &[String],
+    ) -> Result<(), AuditError> {
+        LeaseRegistry::record_resources(&*self.part(tenant)?, lease, resources)
+    }
+
+    fn resources(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+        LeaseRegistry::resources(&*self.part(tenant)?, lease)
+    }
+
+    fn record_cnf(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        cnf: Option<&attenuo_token::Confirmation>,
+    ) -> Result<(), AuditError> {
+        LeaseRegistry::record_cnf(&*self.part(tenant)?, lease, cnf)
+    }
+
+    fn lease_cnf(&self, tenant: &TenantId, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+        LeaseRegistry::lease_cnf(&*self.part(tenant)?, lease)
+    }
+
+    fn record_subject(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        subject: &str,
+    ) -> Result<(), AuditError> {
+        LeaseRegistry::record_subject(&*self.part(tenant)?, lease, subject)
+    }
+
+    fn record_originating_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), AuditError> {
+        LeaseRegistry::record_originating_user(&*self.part(tenant)?, lease, issuer, subject)
+    }
+
+    fn originating_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<(String, String)>, AuditError> {
+        LeaseRegistry::originating_user(&*self.part(tenant)?, lease)
+    }
+
+    fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+        LeaseRegistry::subject(&*self.part(tenant)?, lease)
+    }
+
+    fn subjects(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+        LeaseRegistry::subjects(&*self.part(tenant)?, leases)
+    }
+
+    fn preview_selected(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+    ) -> Result<SelectorRevocation, AuditError> {
+        LeaseRegistry::preview_selected(&*self.part(tenant)?, selector)
+    }
+
+    fn revoke_selected(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<SelectorRevocation, AuditError> {
+        LeaseRegistry::revoke_selected(&*self.part(tenant)?, selector, reason, now)
+    }
+
+    fn check_all(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+        now: OffsetDateTime,
+    ) -> Result<LeaseStatus, AuditError> {
+        LeaseRegistry::check_all(&*self.part(tenant)?, leases, now)
+    }
+}
+
+impl RunStateIn for MemoryLeaseStore {
+    fn record_session(
+        &self,
+        tenant: &TenantId,
+        session: &str,
+        server: &str,
+        chain_id: &LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        RunState::record_session(&*self.part(tenant)?, session, server, chain_id, now)
+    }
+
+    fn sessions(
+        &self,
+        tenant: &TenantId,
+        session: &str,
+    ) -> Result<Vec<SessionBinding>, AuditError> {
+        RunState::sessions(&*self.part(tenant)?, session)
+    }
+
+    fn add_label(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        label: &RunLabel,
+    ) -> Result<(), AuditError> {
+        RunState::add_label(&*self.part(tenant)?, chain_id, label)
+    }
+
+    fn labels(&self, tenant: &TenantId, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
+        RunState::labels(&*self.part(tenant)?, chain_id)
+    }
+
+    fn add_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<(), AuditError> {
+        RunState::add_spans(&*self.part(tenant)?, chain_id, seq, spans)
+    }
+
+    fn find_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        probes: &[Fingerprint],
+    ) -> Result<Vec<SpanHit>, AuditError> {
+        RunState::find_spans(&*self.part(tenant)?, chain_id, probes)
+    }
+
+    fn span_count_mismatches(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SpanCountMismatch>, AuditError> {
+        RunState::span_count_mismatches(&*self.part(tenant)?)
+    }
+}
+
+impl ApprovalStoreIn for MemoryLeaseStore {
+    fn create_approval(
+        &self,
+        tenant: &TenantId,
+        approval: &Approval,
+    ) -> Result<(Approval, bool), AuditError> {
+        ApprovalStore::create_approval(&*self.part(tenant)?, approval)
+    }
+
+    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
+        ApprovalStore::approval(&*self.part(tenant)?, id)
+    }
+
+    fn approvals_for_call(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        ApprovalStore::approvals_for_call(&*self.part(tenant)?, chain_id, call_hash, state)
+    }
+
+    fn approvals(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, Approval)>, AuditError> {
+        ApprovalStore::approvals(&*self.part(tenant)?, chain_id, state, before, limit)
+    }
+
+    fn decide_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        grant: bool,
+        approver: &Approver,
+        now: OffsetDateTime,
+    ) -> Result<Approval, AuditError> {
+        ApprovalStore::decide_approval(&*self.part(tenant)?, id, grant, approver, now)
+    }
+
+    fn take_approval(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        ApprovalStore::take_approval(
+            &*self.part(tenant)?,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_approval_by_id(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        ApprovalStore::take_approval_by_id(
+            &*self.part(tenant)?,
+            id,
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            decision_id,
+            now,
+        )
+    }
+
+    fn restore_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        decision_id: &str,
+    ) -> Result<(), AuditError> {
+        ApprovalStore::restore_approval(&*self.part(tenant)?, id, decision_id)
+    }
+
+    fn remove_approval(&self, tenant: &TenantId, id: &str) -> Result<(), AuditError> {
+        ApprovalStore::remove_approval(&*self.part(tenant)?, id)
+    }
+
+    fn pending_approvals(
+        &self,
+        tenant: &TenantId,
+        limit: usize,
+    ) -> Result<Vec<Approval>, AuditError> {
+        ApprovalStore::pending_approvals(&*self.part(tenant)?, limit)
+    }
+}
+
+impl RunLimitsIn for MemoryLeaseStore {
+    fn budget_used(&self, tenant: &TenantId, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
+        RunLimits::budget_used(&*self.part(tenant)?, charges)
+    }
+
+    fn charge(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        at: OffsetDateTime,
+    ) -> Result<ChargeOutcome, AuditError> {
+        let (_parts, part) = self.claim_counters(tenant, charges)?;
+        RunLimits::charge(&*part, decision_id, charges, at)
+    }
+
+    fn charge_sync_deferred(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        at: OffsetDateTime,
+    ) -> Result<(ChargeOutcome, bool), AuditError> {
+        let (_parts, part) = self.claim_counters(tenant, charges)?;
+        RunLimits::charge_sync_deferred(&*part, decision_id, charges, at)
+    }
+
+    fn sync_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    fn refund(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<u64, AuditError> {
+        RunLimits::refund(&*self.part(tenant)?, decision_id, at)
+    }
+
+    fn window_used(
+        &self,
+        tenant: &TenantId,
+        windows: &[WindowCharge],
+    ) -> Result<Vec<u64>, AuditError> {
+        RunLimits::window_used(&*self.part(tenant)?, windows)
+    }
+
+    fn charge_windowed(
+        &self,
+        tenant: &TenantId,
+        decision_id: &str,
+        charges: &[Charge],
+        windows: &[WindowCharge],
+        at: OffsetDateTime,
+        defer: bool,
+    ) -> Result<(ChargeOutcome, bool), AuditError> {
+        let (_parts, part) = self.claim_counters(tenant, charges)?;
+        RunLimits::charge_windowed(&*part, decision_id, charges, windows, at, defer)
+    }
+
+    fn record_hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        limits: &[HopLimit],
+    ) -> Result<(), AuditError> {
+        let (_parts, part) = self.claim(tenant, |p| {
+            Ok(p.hop_limits
+                .lock()?
+                .contains_key(lease)
+                .then(|| lease.0.clone()))
+        })?;
+        RunLimits::record_hop_limits(&*part, lease, limits)
+    }
+
+    fn hop_limits(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<Vec<HopLimit>>, AuditError> {
+        RunLimits::hop_limits(&*self.part(tenant)?, lease)
+    }
+
+    fn budget_summary(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Vec<CounterSummary>, AuditError> {
+        RunLimits::budget_summary(&*self.part(tenant)?, lease)
+    }
+}
+
+impl StoreRetention for MemoryLeaseStore {
+    fn prune_sessions(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<SessionPrune, AuditError> {
+        self.part(tenant)?.prune_sessions(now, retention, max_rows)
+    }
+
+    fn prune_leases(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<LeasePrune, AuditError> {
+        self.part(tenant)?.prune_leases(now, retention, max_rows)
+    }
+
+    fn prune_run_state(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<RunStatePrune, AuditError> {
+        self.part(tenant)?.prune_run_state(now, retention, max_rows)
+    }
+
+    fn prune_user_windows(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+        retention: time::Duration,
+        max_rows: usize,
+    ) -> Result<WindowPrune, AuditError> {
+        self.part(tenant)?
+            .prune_user_windows(now, retention, max_rows)
+    }
+}
+
+impl LeaseTreeIn for MemoryLeaseStore {
+    fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+        self.part(tenant)?.get(lease)
+    }
+
+    fn parents(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
+        let part = self.part(tenant)?;
+        let rows = part.rows.lock()?;
+        Ok(leases
+            .iter()
+            .filter_map(|l| rows.get(*l).map(|r| ((*l).clone(), r.parent.clone())))
+            .collect())
+    }
+
+    fn subtree(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        max_nodes: usize,
+    ) -> Result<Option<LeaseSubtree>, AuditError> {
+        self.part(tenant)?.subtree(lease, max_nodes)
+    }
+}
+
 impl crate::replay::ReplayStore for MemoryLeaseStore {
     fn use_all_once(
         &self,
@@ -2205,7 +2789,8 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
     }
 }
 
-impl StoreRetention for MemoryLeaseStore {
+/// The retention passes of one tenant's part ([`StoreRetention`], which the store forwards).
+impl MemoryTenant {
     fn prune_sessions(
         &self,
         now: OffsetDateTime,

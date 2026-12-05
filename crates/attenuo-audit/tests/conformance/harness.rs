@@ -4,11 +4,11 @@
 
 use std::ops::Deref;
 
-use attenuo_audit::{AuditSink, LeaseStore};
+use attenuo_audit::AuditSink;
 
 use crate::factory::{Cap, Db, Factory, Leases};
 
-/// A lease store opened by a factory, used as the moved cases used a `Box<dyn LeaseStore>`.
+/// A lease store opened by a factory, used as the moved cases used a `Box<dyn LeaseStore>` (now one tenant's handle).
 pub struct Store(Db);
 
 impl Deref for Store {
@@ -19,8 +19,8 @@ impl Deref for Store {
     }
 }
 
-impl AsRef<dyn LeaseStore> for Store {
-    fn as_ref(&self) -> &(dyn LeaseStore + 'static) {
+impl AsRef<dyn Leases> for Store {
+    fn as_ref(&self) -> &(dyn Leases + 'static) {
         &*self.0.leases
     }
 }

@@ -4,7 +4,7 @@
 //! holder fields are new.
 
 use attenuo_audit::{
-    Approval, ApprovalLabel, ApprovalMethod, ApprovalState, Approver, AuditError, LeaseStore,
+    Approval, ApprovalLabel, ApprovalMethod, ApprovalState, Approver, AuditError,
     MAX_PENDING_APPROVALS_PER_RUN,
 };
 use attenuo_core::{LeaseId, UntrustedArg, UntrustedKind};
@@ -12,7 +12,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use crate::common::{chain, t0};
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 fn id(s: &str) -> LeaseId {
@@ -20,7 +20,7 @@ fn id(s: &str) -> LeaseId {
 }
 
 /// `l1` (root) and `l2` (the calling hop), both live for an hour after t0.
-fn leases(store: &dyn LeaseStore) {
+fn leases(store: &dyn Leases) {
     let exp = t0() + Duration::hours(1);
     store.register(&id("l1"), None, exp).unwrap();
     store.register(&id("l2"), Some(&id("l1")), exp).unwrap();
@@ -64,12 +64,7 @@ fn user() -> Approver {
     }
 }
 
-fn take(
-    store: &dyn LeaseStore,
-    hash: &str,
-    decision: &str,
-    now: OffsetDateTime,
-) -> Option<Approval> {
+fn take(store: &dyn Leases, hash: &str, decision: &str, now: OffsetDateTime) -> Option<Approval> {
     store
         .take_approval(
             &id("l1"),

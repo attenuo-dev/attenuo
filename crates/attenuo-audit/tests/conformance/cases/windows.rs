@@ -1,7 +1,7 @@
 //! Plan items 6 (windows charge and refund) and 14 (window retention): per-user windows. Moved
 //! here from `tests/user_windows.rs`, unchanged but for the store they open.
 
-use attenuo_audit::{window_prunable, AuditError, ChargeOutcome, LeaseStore};
+use attenuo_audit::{window_prunable, AuditError, ChargeOutcome};
 use attenuo_core::limits::{usage_charges, MAX_LIMIT};
 use attenuo_core::windows::window_charges;
 use attenuo_core::{Charge, LeaseId, ToolCall, WindowCharge, WindowKind};
@@ -9,7 +9,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use crate::common::{t0, user};
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 fn pay(amount: u64) -> ToolCall {
@@ -32,7 +32,7 @@ fn usage(run: &str, amount: u64) -> Vec<Charge> {
 }
 
 fn charge(
-    store: &dyn LeaseStore,
+    store: &dyn Leases,
     decision: &str,
     charges: &[Charge],
     windows: &[WindowCharge],

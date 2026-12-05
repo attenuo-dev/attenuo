@@ -31,6 +31,11 @@ use libfuzzer_sys::fuzz_target;
 use serde_json::{json, Map, Value};
 use time::Duration;
 
+/// The tenant the target works in: the stores are raw, so each call names it.
+fn dt() -> attenuo_core::TenantId {
+    attenuo_core::TenantId::default_tenant()
+}
+
 const JKT: &str = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I";
 const APPROVAL_ID: &str = "00000000-0000-4000-8000-000000000001";
 
@@ -260,9 +265,9 @@ fn take_in(store: &dyn LeaseStore, retry: &ToolCall, other_lease: bool) -> (bool
         LeaseId::new("lease-other"),
     );
     let exp = f.now + Duration::minutes(10);
-    store.register(&root, None, exp).unwrap();
-    store.register(&hop, Some(&root), exp).unwrap();
-    store.register(&other, Some(&root), exp).unwrap();
+    store.register(&dt(), &root, None, exp).unwrap();
+    store.register(&dt(), &hop, Some(&root), exp).unwrap();
+    store.register(&dt(), &other, Some(&root), exp).unwrap();
     let call = base_call();
     let pending = Approval {
         id: APPROVAL_ID.into(),
@@ -285,35 +290,53 @@ fn take_in(store: &dyn LeaseStore, retry: &ToolCall, other_lease: bool) -> (bool
         jkt: None,
         x5t_s256: None,
     };
-    store.create_approval(&pending).unwrap();
+    store.create_approval(&dt(), &pending).unwrap();
     let approver = Approver {
         subject: "user:mudit".into(),
         method: ApprovalMethod::IdToken,
     };
     store
-        .decide_approval(APPROVAL_ID, true, &approver, f.now)
+        .decide_approval(&dt(), APPROVAL_ID, true, &approver, f.now)
         .unwrap();
     let lease = if other_lease { &other } else { &hop };
     let hash = retry.call_hash();
     let by_scan = store
-        .take_approval(&root, lease, &hash, Holder::NONE, "d-1", f.now)
+        .take_approval(&dt(), &root, lease, &hash, Holder::NONE, "d-1", f.now)
         .unwrap()
         .consumed();
     // Single use: a second take finds nothing.
     assert!(store
-        .take_approval(&root, lease, &hash, Holder::NONE, "d-2", f.now)
+        .take_approval(&dt(), &root, lease, &hash, Holder::NONE, "d-2", f.now)
         .unwrap()
         .consumed()
         .is_none());
     if by_scan.is_some() {
-        store.restore_approval(APPROVAL_ID, "d-1").unwrap();
+        store.restore_approval(&dt(), APPROVAL_ID, "d-1").unwrap();
     }
     let by_id = store
-        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, Holder::NONE, "d-3", f.now)
+        .take_approval_by_id(
+            &dt(),
+            APPROVAL_ID,
+            &root,
+            lease,
+            &hash,
+            Holder::NONE,
+            "d-3",
+            f.now,
+        )
         .unwrap()
         .consumed();
     assert!(store
-        .take_approval_by_id(APPROVAL_ID, &root, lease, &hash, Holder::NONE, "d-4", f.now)
+        .take_approval_by_id(
+            &dt(),
+            APPROVAL_ID,
+            &root,
+            lease,
+            &hash,
+            Holder::NONE,
+            "d-4",
+            f.now,
+        )
         .unwrap()
         .consumed()
         .is_none());

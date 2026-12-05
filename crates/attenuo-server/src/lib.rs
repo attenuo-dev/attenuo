@@ -875,28 +875,38 @@ async fn prune_in_passes<F, P>(
     count: fn(&metrics::Metrics, P) -> u64,
 ) -> u64
 where
-    F: Fn(&AppState, time::OffsetDateTime) -> Result<(P, bool), attenuo_audit::AuditError>
+    F: Fn(
+            &AppState,
+            &attenuo_core::TenantId,
+            time::OffsetDateTime,
+        ) -> Result<(P, bool), attenuo_audit::AuditError>
         + Copy
         + Send
         + 'static,
     P: Send + 'static,
 {
     let mut total = 0;
-    for _ in 0..state.lease_maintenance.max_passes {
-        let now = state.now();
-        match state.blocking(move |s| pass(s, now)).await {
-            Ok((pruned, wrapped)) => {
-                total += count(&state.metrics, pruned);
-                if wrapped {
+    // Each tenant's rows in passes of their own: a pass names its tenant (ADR-0039 section 7),
+    // and one tenant's passes never reach another's rows.
+    for tenant in state.tenants().all() {
+        let id = tenant.id().clone();
+        for _ in 0..state.lease_maintenance.max_passes {
+            let now = state.now();
+            let t = id.clone();
+            match state.blocking(move |s| pass(s, &t, now)).await {
+                Ok((pruned, wrapped)) => {
+                    total += count(&state.metrics, pruned);
+                    if wrapped {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, tenant = %id.as_str(), "pruning {what} failed");
                     break;
                 }
             }
-            Err(e) => {
-                tracing::error!(error = %e, "pruning {what} failed");
-                break;
-            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
     }
     if total > 0 {
         tracing::info!(pruned = total, "pruned {what} of ended chains");
@@ -916,9 +926,11 @@ pub async fn prune_session_bindings(state: &Arc<AppState>) -> u64 {
     prune_in_passes(
         state,
         "session bindings",
-        move |s, now| {
+        move |s, tenant, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.unscoped_leases().prune_sessions(now, retention, batch)?;
+            let p = s
+                .unscoped_leases()
+                .prune_sessions(tenant, now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
         },
         |m, n| {
@@ -944,9 +956,11 @@ pub async fn prune_lease_registry(state: &Arc<AppState>) -> u64 {
     prune_in_passes(
         state,
         "leases",
-        move |s, now| {
+        move |s, tenant, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.unscoped_leases().prune_leases(now, retention, batch)?;
+            let p = s
+                .unscoped_leases()
+                .prune_leases(tenant, now, retention, batch)?;
             Ok((p.pruned, p.wrapped))
         },
         |m, n| {
@@ -971,9 +985,11 @@ pub async fn prune_run_state(state: &Arc<AppState>) -> u64 {
     prune_in_passes(
         state,
         "run-limit counters, charges and approvals",
-        move |s, now| {
+        move |s, tenant, now| {
             let batch = s.lease_maintenance.batch_rows;
-            let p = s.unscoped_leases().prune_run_state(now, retention, batch)?;
+            let p = s
+                .unscoped_leases()
+                .prune_run_state(tenant, now, retention, batch)?;
             Ok((p, p.wrapped))
         },
         |m, p| {
@@ -997,11 +1013,11 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
     prune_in_passes(
         state,
         "per-user windows",
-        move |s, now| {
+        move |s, tenant, now| {
             let batch = s.lease_maintenance.batch_rows;
             let p = s
                 .unscoped_leases()
-                .prune_user_windows(now, retention, batch)?;
+                .prune_user_windows(tenant, now, retention, batch)?;
             Ok((p, p.wrapped))
         },
         |m, p| {
@@ -1805,6 +1821,7 @@ mod shutdown_tests {
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+    use attenuo_audit::LeaseRegistry;
     use attenuo_core::LeaseId;
 
     /// The leader-only jobs (checkpoint timer, lease maintenance, automatic prune) run nothing
@@ -1895,7 +1912,10 @@ mod maintenance_tests {
         for n in 0..30 {
             let id = LeaseId::new(format!("run{n:02}"));
             state
-                .unscoped_leases()
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
                 .register(&id, None, expired)
                 .unwrap();
         }

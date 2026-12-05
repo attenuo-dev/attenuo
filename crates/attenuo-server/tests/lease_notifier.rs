@@ -15,6 +15,7 @@
 
 mod common;
 
+use attenuo_audit::{LeaseRegistry, RunState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -518,7 +519,10 @@ async fn a_revocation_sends_one_signed_notice_and_one_that_changes_nothing_sends
     assert_matches_record(&h, s);
     assert!(h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .is_active(&LeaseId::new(bob.lease), time::OffsetDateTime::now_utc())
         .unwrap());
 
@@ -567,7 +571,10 @@ async fn a_dead_receiver_never_delays_or_fails_a_revocation() {
         );
         assert!(!h
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .is_active(&LeaseId::new(child.lease), time::OffsetDateTime::now_utc())
             .unwrap());
     }
@@ -798,7 +805,10 @@ async fn a_chain_selector_and_a_session_selector_each_send_one_notice() {
     let root2 = h.mint_root("gina").await;
     h.exchange(&root2, "coder").await;
     h.state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .record_session(
             &session_digest(RAW),
             "github",
@@ -898,7 +908,10 @@ async fn a_revocation_that_cannot_be_recorded_still_sends_a_notice_with_its_own_
         assert_eq!(resp["audit_id"], Value::Null, "{resp}");
         assert!(!h
             .state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .is_active(
                 &LeaseId::new(m.lease.clone()),
                 time::OffsetDateTime::now_utc()
@@ -932,11 +945,17 @@ async fn hundreds_of_delegated_leases_under_one_user_give_the_right_tops() {
     for i in 0..300 {
         let l = LeaseId::new(format!("deep-{i:04}-{}", root.lease));
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .register(&l, chain.last(), exp)
             .unwrap();
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .record_subject(&l, "jack")
             .unwrap();
         chain.push(l);

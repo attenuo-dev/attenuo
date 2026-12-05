@@ -39,7 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use attenuo_core::fingerprint::Fingerprint;
-use attenuo_core::LeaseId;
+use attenuo_core::{LeaseId, TenantId};
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
@@ -54,7 +54,7 @@ use crate::lease::{
 };
 use crate::spans::{distinct_hashes, evictions, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 use crate::sqlite::SpanCountMismatch;
-use crate::store::{LeaseRegistry, LeaseTree, RunState};
+use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
 
 /// `lease` and its ancestors, nearest first, up to a root or a parent the store does not
 /// know; a cycle stops at its first repeat.
@@ -593,13 +593,15 @@ fn issue_in(
     Ok(End::Commit(Some(())))
 }
 
-impl LeaseRegistry for PostgresLeaseStore {
+impl LeaseRegistryIn for PostgresLeaseStore {
     fn register(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         parent: Option<&LeaseId>,
         expires_at: OffsetDateTime,
     ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         let expires = fmt_time(expires_at)?;
         let parent_id = parent.map(|p| p.0.as_str());
         self.write(|tx| {
@@ -616,46 +618,65 @@ impl LeaseRegistry for PostgresLeaseStore {
         })
     }
 
-    fn register_issued(&self, issued: &IssuedLease) -> Result<(), AuditError> {
+    fn register_issued(&self, tenant: &TenantId, issued: &IssuedLease) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         register_issued_on(self, issued)
     }
 
     fn revoke(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
+        super::default_only(tenant)?;
         revoke_on(self, lease, reason, now)
     }
 
     fn renew(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         new_expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         renew_on(self, lease, new_expires_at, now)
     }
 
-    fn is_active(&self, lease: &LeaseId, now: OffsetDateTime) -> Result<bool, AuditError> {
+    fn is_active(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        super::default_only(tenant)?;
         // A fenced read (plan section 2): from PR 7 a node that is no longer the leader
         // answers no lease check.
         self.fenced_snapshot(|tx| Ok(get_row(tx, lease)?.is_some_and(|r| r.is_active(now))))
     }
 
-    fn bind(&self, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
+    fn bind(&self, tenant: &TenantId, lease: &LeaseId, binding: &str) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         self.write(|tx| {
             known(tx, lease)?;
             bind_in(tx, lease, binding)
         })
     }
 
-    fn binding(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+    fn binding(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+        super::default_only(tenant)?;
         self.read(|tx| binding_of(tx, lease))
     }
 
-    fn record_resources(&self, lease: &LeaseId, resources: &[String]) -> Result<(), AuditError> {
+    fn record_resources(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        resources: &[String],
+    ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         if resources.is_empty() {
             return Ok(());
         }
@@ -665,15 +686,18 @@ impl LeaseRegistry for PostgresLeaseStore {
         })
     }
 
-    fn resources(&self, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+    fn resources(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Vec<String>, AuditError> {
+        super::default_only(tenant)?;
         self.read(|tx| resources_of(tx, lease))
     }
 
     fn record_cnf(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         cnf: Option<&attenuo_token::Confirmation>,
     ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         crate::approval::check_cnf(cnf)?;
         self.write(|tx| {
             known(tx, lease)?;
@@ -681,11 +705,18 @@ impl LeaseRegistry for PostgresLeaseStore {
         })
     }
 
-    fn lease_cnf(&self, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+    fn lease_cnf(&self, tenant: &TenantId, lease: &LeaseId) -> Result<LeaseCnf, AuditError> {
+        super::default_only(tenant)?;
         self.read(|tx| cnf_of(tx, lease))
     }
 
-    fn record_subject(&self, lease: &LeaseId, subject: &str) -> Result<(), AuditError> {
+    fn record_subject(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        subject: &str,
+    ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         self.write(|tx| {
             known(tx, lease)?;
             user_in(tx, lease, None, subject)
@@ -694,26 +725,39 @@ impl LeaseRegistry for PostgresLeaseStore {
 
     fn record_originating_user(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         issuer: &str,
         subject: &str,
     ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         self.write(|tx| {
             known(tx, lease)?;
             user_in(tx, lease, Some(issuer), subject)
         })
     }
 
-    fn originating_user(&self, lease: &LeaseId) -> Result<Option<(String, String)>, AuditError> {
+    fn originating_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<(String, String)>, AuditError> {
+        super::default_only(tenant)?;
         let user = self.read(|tx| user_of(tx, lease))?;
         Ok(user.and_then(|(issuer, subject)| Some((issuer?, subject))))
     }
 
-    fn subject(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+    fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+        super::default_only(tenant)?;
         Ok(self.read(|tx| user_of(tx, lease))?.map(|(_, s)| s))
     }
 
-    fn subjects(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+    fn subjects(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+        super::default_only(tenant)?;
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         self.read(|tx| {
             tx.query(
@@ -726,24 +770,33 @@ impl LeaseRegistry for PostgresLeaseStore {
         })
     }
 
-    fn preview_selected(&self, selector: &LeaseSelector) -> Result<SelectorRevocation, AuditError> {
+    fn preview_selected(
+        &self,
+        tenant: &TenantId,
+        selector: &LeaseSelector,
+    ) -> Result<SelectorRevocation, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| selected(tx, selector))
     }
 
     fn revoke_selected(
         &self,
+        tenant: &TenantId,
         selector: &LeaseSelector,
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
+        super::default_only(tenant)?;
         revoke_selected_on(self, selector, reason, now)
     }
 
     fn check_all(
         &self,
+        tenant: &TenantId,
         leases: &[&LeaseId],
         now: OffsetDateTime,
     ) -> Result<LeaseStatus, AuditError> {
+        super::default_only(tenant)?;
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         // Behind the fence: the lease check of a node that is no longer the leader must fail
         // (ADR-0037 section 11).
@@ -1019,15 +1072,18 @@ pub(super) fn revoke_selected_in(
     Ok(out)
 }
 
-impl LeaseTree for PostgresLeaseStore {
-    fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+impl LeaseTreeIn for PostgresLeaseStore {
+    fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| get_row(tx, lease))
     }
 
     fn parents(
         &self,
+        tenant: &TenantId,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, Option<LeaseId>>, AuditError> {
+        super::default_only(tenant)?;
         let mut out = BTreeMap::new();
         // One query per chunk, each on its own, so a long list holds nothing back.
         for chunk in leases.chunks(1000) {
@@ -1048,9 +1104,11 @@ impl LeaseTree for PostgresLeaseStore {
 
     fn subtree(
         &self,
+        tenant: &TenantId,
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| {
             let Some(row) = get_row(tx, lease)? else {
                 return Ok(None);
@@ -1085,14 +1143,16 @@ impl LeaseTree for PostgresLeaseStore {
     }
 }
 
-impl RunState for PostgresLeaseStore {
+impl RunStateIn for PostgresLeaseStore {
     fn record_session(
         &self,
+        tenant: &TenantId,
         session: &str,
         server: &str,
         chain_id: &LeaseId,
         now: OffsetDateTime,
     ) -> Result<bool, AuditError> {
+        super::default_only(tenant)?;
         let at = fmt_time(now)?;
         self.write(|tx| {
             known(tx, chain_id)?;
@@ -1105,15 +1165,27 @@ impl RunState for PostgresLeaseStore {
         })
     }
 
-    fn sessions(&self, session: &str) -> Result<Vec<SessionBinding>, AuditError> {
+    fn sessions(
+        &self,
+        tenant: &TenantId,
+        session: &str,
+    ) -> Result<Vec<SessionBinding>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| sessions_of(tx, session))
     }
 
-    fn add_label(&self, chain_id: &LeaseId, label: &RunLabel) -> Result<(), AuditError> {
+    fn add_label(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        label: &RunLabel,
+    ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         add_label_on(self, chain_id, label)
     }
 
-    fn labels(&self, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
+    fn labels(&self, tenant: &TenantId, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT source, decision_id, seq, at FROM run_labels WHERE chain_id = $1 \
@@ -1139,18 +1211,22 @@ impl RunState for PostgresLeaseStore {
 
     fn add_spans(
         &self,
+        tenant: &TenantId,
         chain_id: &LeaseId,
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
+        super::default_only(tenant)?;
         self.add_spans_on(self, chain_id, seq, spans)
     }
 
     fn find_spans(
         &self,
+        tenant: &TenantId,
         chain_id: &LeaseId,
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
+        super::default_only(tenant)?;
         let hashes: Vec<Vec<u8>> = probes
             .iter()
             .map(|f| self.span_key.hash(f).to_vec())
@@ -1179,7 +1255,11 @@ impl RunState for PostgresLeaseStore {
         })
     }
 
-    fn span_count_mismatches(&self) -> Result<Vec<SpanCountMismatch>, AuditError> {
+    fn span_count_mismatches(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SpanCountMismatch>, AuditError> {
+        super::default_only(tenant)?;
         self.fenced_snapshot(|tx| {
             tx.query(
                 "SELECT coalesce(c.chain_id, r.chain_id), coalesce(r.n, 0), c.spans \

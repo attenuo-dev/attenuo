@@ -21,7 +21,7 @@ use attenuo_audit::{
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
-    Charge, Decision, LeaseId, LimitKind, Limits, RecordKind, WindowCharge, WindowKind,
+    Charge, Decision, LeaseId, LimitKind, Limits, RecordKind, TenantId, WindowCharge, WindowKind,
     WindowMeasure,
 };
 use serde_json::json;
@@ -1158,10 +1158,18 @@ fn call(
         ("RunLimits", "record_hop_limits") => unit(s.record_hop_limits(l, &[hop])),
         ("RunLimits", "hop_limits") => unit(s.hop_limits(l)),
         ("RunLimits", "budget_summary") => unit(s.budget_summary(l)),
-        ("StoreRetention", "prune_sessions") => unit(s.prune_sessions(t, ret, 10)),
-        ("StoreRetention", "prune_leases") => unit(s.prune_leases(t, ret, 10)),
-        ("StoreRetention", "prune_run_state") => unit(s.prune_run_state(t, ret, 10)),
-        ("StoreRetention", "prune_user_windows") => unit(s.prune_user_windows(t, ret, 10)),
+        ("StoreRetention", "prune_sessions") => {
+            unit(s.prune_sessions(&TenantId::default_tenant(), t, ret, 10))
+        }
+        ("StoreRetention", "prune_leases") => {
+            unit(s.prune_leases(&TenantId::default_tenant(), t, ret, 10))
+        }
+        ("StoreRetention", "prune_run_state") => {
+            unit(s.prune_run_state(&TenantId::default_tenant(), t, ret, 10))
+        }
+        ("StoreRetention", "prune_user_windows") => {
+            unit(s.prune_user_windows(&TenantId::default_tenant(), t, ret, 10))
+        }
         ("LeaseTree", "get") => unit(LeaseTree::get(s, l)),
         ("LeaseTree", "parents") => unit(s.parents(&[l])),
         ("LeaseTree", "subtree") => unit(s.subtree(l, 10)),
@@ -1199,7 +1207,9 @@ fn call(
             Ok(())
         }
         ("RecordedChanges", "atomic") => unit(Ok(log.atomic())),
-        ("RecordedChanges", "as_pending") => unit(Ok(log.as_pending().is_some())),
+        ("RecordedChanges", "as_pending") => unit(Ok(
+            attenuo_audit::RecordedChangesIn::as_pending(log).is_some(),
+        )),
         ("ChangeUnit", "register_issued") => in_unit(log, |u| u.register_issued(&issued)),
         ("ChangeUnit", "record_hop_limits") => {
             in_unit(log, |u| u.record_hop_limits(l, std::slice::from_ref(&hop)))

@@ -833,7 +833,10 @@ mod tests {
         let now = state.now();
         let lease = attenuo_core::LeaseId::new("run0");
         state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .register(&lease, None, now + time::Duration::hours(1))
             .unwrap();
         let chain = DelegationChain::root(

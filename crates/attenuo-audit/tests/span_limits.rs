@@ -13,12 +13,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use attenuo_audit::{
-    AuditError, LeaseRegistry, LeaseStore, MemoryLeaseStore, RunState, SpanHit, SqliteLeaseStore,
+    AuditError, LeaseRegistry, MemoryLeaseStore, RunState, SpanHit, SqliteLeaseStore,
     MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use common::t0;
+use common::TestStore;
 use time::Duration;
 
 const MAX: usize = MAX_SPANS_PER_RUN;
@@ -31,7 +32,7 @@ fn texts(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}-{i}")).collect()
 }
 
-fn run(store: &dyn LeaseStore, id: &str) -> LeaseId {
+fn run(store: &dyn TestStore, id: &str) -> LeaseId {
     let lease = LeaseId::new(id);
     store
         .register(&lease, None, t0() + Duration::hours(1))
@@ -39,7 +40,7 @@ fn run(store: &dyn LeaseStore, id: &str) -> LeaseId {
     lease
 }
 
-fn stores() -> Vec<(&'static str, Box<dyn LeaseStore>)> {
+fn stores() -> Vec<(&'static str, Box<dyn TestStore>)> {
     vec![
         ("memory", Box::new(MemoryLeaseStore::new())),
         (
@@ -119,7 +120,7 @@ impl Model {
     }
 }
 
-fn add(store: &dyn LeaseStore, model: &mut Model, r: &LeaseId, seq: u64, spans: &[String]) {
+fn add(store: &dyn TestStore, model: &mut Model, r: &LeaseId, seq: u64, spans: &[String]) {
     let fps: Vec<Fingerprint> = spans.iter().map(|t| fp(t)).collect();
     store.add_spans(r, seq, &fps).unwrap();
     model.add(seq, spans);
@@ -127,7 +128,7 @@ fn add(store: &dyn LeaseStore, model: &mut Model, r: &LeaseId, seq: u64, spans: 
 
 /// The store's index of `r` is the model's: every text ever added is found under exactly the
 /// results the model holds it in (lowest `seq`s first, at most [`MAX_SEQS_PER_PROBE`]).
-fn check(store: &dyn LeaseStore, model: &Model, r: &LeaseId, what: &str) {
+fn check(store: &dyn TestStore, model: &Model, r: &LeaseId, what: &str) {
     let probes: Vec<&String> = model.seen.iter().collect();
     let mut found = Vec::new();
     for (i, chunk) in probes.chunks(20_000).enumerate() {
@@ -464,9 +465,10 @@ fn the_limits_hold_on_a_file_whose_index_an_older_schema_wrote() {
     across_reopens(&dir.path().join("a.sqlite"), |path| {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
-            "DROP TRIGGER IF EXISTS run_spans_no_update;
+            &(attenuo_audit::sqlite::undo_tenant_column_sql()
+                + "DROP TRIGGER IF EXISTS run_spans_no_update;
              DROP TABLE IF EXISTS run_span_counts;
-             PRAGMA user_version = 9;",
+             PRAGMA user_version = 9;"),
         )
         .unwrap();
     });

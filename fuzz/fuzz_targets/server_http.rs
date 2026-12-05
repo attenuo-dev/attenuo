@@ -118,9 +118,12 @@ fn build() -> Server {
             now,
         )
         .expect("root token issues");
-    state
-        .unscoped_leases()
-        .register(&issued.lease, None, now + Duration::days(1))
+    attenuo_audit::LeaseRegistry::register(
+        &*state.tenants().default_tenant().stores.leases,
+        &issued.lease,
+        None,
+        now + Duration::days(1),
+    )
         .expect("lease registers");
     Server {
         router,

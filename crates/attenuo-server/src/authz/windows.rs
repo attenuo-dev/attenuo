@@ -5,7 +5,7 @@
 use attenuo_audit::RunLimits;
 use attenuo_core::windows::window_charges;
 use attenuo_core::{
-    OriginatingUser, RecordUserWindow, RecordWindow, ToolCall, WindowKind, WindowMeasure,
+    OriginatingUser, RecordUserWindow, RecordWindow, TenantId, ToolCall, WindowKind, WindowMeasure,
 };
 use attenuo_policy::{UsageContext, WindowFigures};
 use time::OffsetDateTime;
@@ -25,11 +25,16 @@ pub const UNREADABLE_WINDOW: WindowFigures = WindowFigures {
     amount: i64::MAX,
 };
 
-/// The stripe of `user`'s lock: SHA-256 of the canonical `[issuer, subject]`, as the run
-/// stripe is of the chain id. In process only, like the run lock.
-pub(super) fn user_stripe(user: &OriginatingUser, stripes: usize) -> usize {
-    let bytes = attenuo_core::jcs::to_vec(&serde_json::json!([user.issuer, user.subject]))
-        .unwrap_or_default();
+/// The stripe of `user`'s lock: SHA-256 of the canonical `[issuer, subject]`, or for a tenant
+/// other than the default one `[tenant, issuer, subject]`, as the run stripe is of the chain
+/// id. In process only, like the run lock.
+pub(super) fn user_stripe(tenant: &TenantId, user: &OriginatingUser, stripes: usize) -> usize {
+    let key = if tenant.is_default() {
+        serde_json::json!([user.issuer, user.subject])
+    } else {
+        serde_json::json!([tenant.as_str(), user.issuer, user.subject])
+    };
+    let bytes = attenuo_core::jcs::to_vec(&key).unwrap_or_default();
     let digest = attenuo_core::digest::sha256_bytes(&bytes);
     usize::from_str_radix(&digest[..8], 16).unwrap_or(0) % stripes.max(1)
 }

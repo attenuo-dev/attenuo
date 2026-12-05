@@ -34,7 +34,7 @@ use std::sync::RwLockReadGuard;
 use std::time::Instant;
 
 use attenuo_core::fingerprint::Fingerprint;
-use attenuo_core::{Charge, DecisionRecord, LeaseId, WindowCharge};
+use attenuo_core::{Charge, DecisionRecord, LeaseId, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
 use super::log::{PgChainTx, PostgresAudit};
@@ -46,14 +46,20 @@ use crate::chain_engine::{self, ChainTx};
 use crate::error::AuditError;
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::AuditEntry;
-use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, RecordedChanges};
+use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
 
-impl RecordedChanges for PostgresAudit {
-    fn begin_change(&self) -> Box<dyn ChangeUnit + '_> {
+impl RecordedChangesIn for PostgresAudit {
+    /// A unit for a tenant other than the default one is broken from the start: each of its
+    /// writes and its commit fail, and nothing of it is written (`postgres::default_only`).
+    fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
         self.ensure_threads();
+        let st = UnitState {
+            broken: super::default_only(tenant).err().map(|e| e.to_string()),
+            ..UnitState::default()
+        };
         Box::new(PgUnit {
             audit: self,
-            st: RefCell::new(UnitState::default()),
+            st: RefCell::new(st),
         })
     }
 
@@ -61,7 +67,7 @@ impl RecordedChanges for PostgresAudit {
         true
     }
 
-    fn as_pending(&self) -> Option<&dyn PendingRecords> {
+    fn as_pending(&self) -> Option<&dyn PendingRecordsIn> {
         Some(self)
     }
 }

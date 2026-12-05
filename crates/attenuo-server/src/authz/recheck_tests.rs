@@ -113,7 +113,7 @@ fn pipeline(
 
 /// The pipeline over any lease store, which must hold `l1` already.
 fn pipeline_over(
-    leases: Arc<dyn attenuo_audit::LeaseStore>,
+    leases: Arc<dyn attenuo_audit::TenantLeaseStore>,
     audit: Arc<dyn AuditSink>,
 ) -> Pipeline {
     let catalog = ["send", "close", "balance", "history"]
@@ -568,7 +568,10 @@ impl Server {
 
     /// Revoke `lease` once the `n`th decision (counting from 1) is written.
     fn revoke_at_decision(&self, n: usize, lease: &str) {
-        let (leases, lease) = (self.state.unscoped_leases().clone(), LeaseId::new(lease));
+        let (leases, lease) = (
+            self.state.tenants().default_tenant().stores.leases.clone(),
+            LeaseId::new(lease),
+        );
         let seen = AtomicUsize::new(0);
         self.state
             .tenants()
@@ -693,7 +696,10 @@ impl Server {
     fn expire_in_a_minute(&self, lease: &str) {
         let now = self.clock.now_utc();
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .renew(&LeaseId::new(lease), now + Duration::minutes(1), now)
             .unwrap();
     }
@@ -930,7 +936,10 @@ async fn a_get_whose_lease_is_revoked_during_its_body_is_not_forwarded() {
     let (status, answer) = s
         .paced("GET", "/mcp/github", &auth, "{}", || {
             s.state
-                .unscoped_leases()
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
                 .revoke(&LeaseId::new(&lease), "test", OffsetDateTime::now_utc())
                 .unwrap();
         })

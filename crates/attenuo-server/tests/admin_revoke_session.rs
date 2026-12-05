@@ -4,6 +4,7 @@
 
 mod common;
 
+use attenuo_audit::{LeaseRegistry, LeaseTree, RunState};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -195,7 +196,10 @@ impl Harness {
 
     fn active(&self, lease: &str) -> bool {
         self.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .is_active(&LeaseId::new(lease), time::OffsetDateTime::now_utc())
             .unwrap()
     }
@@ -237,7 +241,10 @@ async fn revoke_by_session_revokes_the_chain_that_opened_it() {
     // Bound as a digest, to the chain id (the root's lease), for the proxied server.
     let bindings = h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .sessions(&session_digest(&sid))
         .unwrap();
     assert_eq!(bindings.len(), 1);
@@ -333,14 +340,24 @@ async fn the_raw_session_id_is_not_stored() {
     assert_eq!(sid, "raw-session-secret-1");
     assert!(h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .sessions(&session_digest("raw-session-secret-2"))
         .unwrap()
         .is_empty());
 
     let digest = session_digest(&sid);
     assert_eq!(
-        h.state.unscoped_leases().sessions(&digest).unwrap().len(),
+        h.state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .sessions(&digest)
+            .unwrap()
+            .len(),
         1
     );
     let mut bytes = Vec::new();
@@ -398,13 +415,19 @@ async fn bindings_of_revoked_chains_are_pruned() {
     let digest = |s: &str| session_digest(s);
     assert!(h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .sessions(&digest(&sid))
         .unwrap()
         .is_empty());
     assert_eq!(
         h.state
-            .unscoped_leases()
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
             .sessions(&digest(&bob_sid))
             .unwrap()
             .len(),
@@ -476,13 +499,43 @@ async fn lease_trees_of_ended_chains_are_pruned() {
     );
     for lease in [&root.lease, &coder.lease] {
         let l = LeaseId::new(lease);
-        assert_eq!(h.state.unscoped_leases().get(&l).unwrap(), None);
-        assert_eq!(h.state.unscoped_leases().subject(&l).unwrap(), None);
-        assert_eq!(h.state.unscoped_leases().binding(&l).unwrap(), None);
+        assert_eq!(
+            h.state
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
+                .get(&l)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            h.state
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
+                .subject(&l)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            h.state
+                .tenants()
+                .default_tenant()
+                .stores
+                .leases
+                .binding(&l)
+                .unwrap(),
+            None
+        );
     }
     assert!(h
         .state
-        .unscoped_leases()
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
         .sessions(&session_digest(&sid))
         .unwrap()
         .is_empty());

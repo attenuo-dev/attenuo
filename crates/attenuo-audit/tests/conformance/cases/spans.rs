@@ -3,20 +3,20 @@
 //! the index ending with a revoked run. Moved here from `tests/spans.rs`, unchanged but for
 //! the store they open.
 
-use attenuo_audit::{AuditError, LeaseStore, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+use attenuo_audit::{AuditError, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use time::Duration;
 
 use crate::common::t0;
-use crate::factory::Factory;
+use crate::factory::{Factory, Leases};
 use crate::harness::stores;
 
 fn fp(text: &str) -> Fingerprint {
     Fingerprint::of(FingerprintKind::Leaf, text)
 }
 
-fn run(store: &dyn LeaseStore, id: &str) -> LeaseId {
+fn run(store: &dyn Leases, id: &str) -> LeaseId {
     let lease = LeaseId::new(id);
     store
         .register(&lease, None, t0() + Duration::hours(1))
