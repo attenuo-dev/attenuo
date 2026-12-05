@@ -1134,6 +1134,10 @@ mod tests {
         assert!(files.len() > 20, "{files:?}");
         let mut found = Vec::new();
         for file in &files {
+            // A test module in a file of its own, as `mod tests` inline is skipped below.
+            if file.to_string_lossy().ends_with("_tests.rs") {
+                continue;
+            }
             let text = std::fs::read_to_string(file).unwrap();
             // Not the test modules, not comments.
             let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();

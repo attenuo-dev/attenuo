@@ -16,14 +16,20 @@
 # the Verify page shows its automatic prune. The main server also has four `[[admin.operators]]` (viewer, operator, operator with a future
 # expiry, expired viewer); tests/console/roles.test.cjs then logs in as each, and as the admin
 # token, in a fresh page and checks the header, the buttons the role allows and the expired
-# login message. All servers are stopped on exit, pass or fail.
+# login message. Two more servers have console sign-in on (`[admin_ui.oidc]`), each with a
+# fake identity provider of its own: examples/console_sso.rs, built with the test-only
+# `testing` feature, because a real start still refuses the section. One allows the token form
+# as break-glass and one does not; tests/console/signin.test.cjs signs in, writes, shows that
+# a page on another origin cannot write, and signs out. All servers are stopped on exit, pass
+# or fail.
 #
 # Needs Node 20 or later and Playwright with its Chromium: `npm ci` in tests/console, then
 # `npx playwright install --with-deps chromium` (CI does both). A machine with Playwright
 # installed globally works without the `npm ci`.
 #
 # Environment:
-#   ATTENUO_BIN_DIR=DIR      use prebuilt attenuo-server, attenuo and examples/fake_mcp from DIR
+#   ATTENUO_BIN_DIR=DIR      use prebuilt attenuo-server, attenuo, examples/fake_mcp and
+#                            examples/console_sso from DIR
 #   CONSOLE_SMOKE_SHOTS=DIR  write the screenshots (one per page per theme) to DIR; by default
 #                            they go to a temp dir that is removed unless KEEP=1
 #   KEEP=1                   keep the temp dir (config, logs, screenshots) after the run
@@ -61,17 +67,21 @@ else
   echo "building attenuo-server, attenuo and fake_mcp..." >&2
   cargo build --locked -q -p attenuo-server -p attenuo-cli
   cargo build --locked -q -p attenuo-proxy --features testing --example fake_mcp
+  cargo build --locked -q -p attenuo-server --features testing --example console_sso
   BIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 fi
 SERVER_BIN="$BIN/attenuo-server"
 CLI_BIN="$BIN/attenuo"
 FAKE_BIN="$BIN/examples/fake_mcp"
 [ -x "$FAKE_BIN" ] || FAKE_BIN="$BIN/fake_mcp"
+SSO_BIN="$BIN/examples/console_sso"
+[ -x "$SSO_BIN" ] || SSO_BIN="$BIN/console_sso"
 
-# Seven distinct free ports: main, upstream, console, the read-only server's main and console,
-# and the auto server's main and console.
+# Eleven distinct free ports: main, upstream, console, the read-only server's main and
+# console, the auto server's main and console, and the two sign-in servers' console and
+# identity provider.
 PORTS=()
-while [ "${#PORTS[@]}" -lt 7 ]; do
+while [ "${#PORTS[@]}" -lt 11 ]; do
   p="$(free_port)"
   case " ${PORTS[*]:-} " in *" $p "*) ;; *) PORTS+=("$p") ;; esac
 done
@@ -82,6 +92,10 @@ RO_MAIN_PORT="${PORTS[3]}"
 RO_UI_PORT="${PORTS[4]}"
 AUTO_MAIN_PORT="${PORTS[5]}"
 AUTO_UI_PORT="${PORTS[6]}"
+SSO_UI_PORT="${PORTS[7]}"
+SSO_IDP_PORT="${PORTS[8]}"
+SSO_OFF_UI_PORT="${PORTS[9]}"
+SSO_OFF_IDP_PORT="${PORTS[10]}"
 
 # The demo policy plus a destructive tool the policy allows outright and asks about once the
 # run is tainted unless the call carries an approval, which the policy page's dry runs with
@@ -213,6 +227,51 @@ allow_write = true
 EOF
 operator_entry vera viewer "$VIEWER_TOKEN" >> "$AUTO/config.toml"
 
+# The sign-in servers (tests/console/signin.test.cjs): the demo config on loopback with
+# `[admin_ui.oidc]` for the fake provider of examples/console_sso.rs. The browser reaches the
+# console as http://localhost:<port>, which `redirect_uri` names: a `Secure` cookie comes back
+# over plain HTTP to localhost only. The display name holds markup, which the page must show
+# as text. "sso" allows the token form (break-glass) and maps its user to admin; "sso-off"
+# does not allow it and maps its user to operator. The client secret is made here, at run time.
+SSO_NAME='Ada <img src=x id=pwned> & <b>Admin</b>'
+sso_config() { # dir ui_port idp_port allow_token_login
+  mkdir -p "$1"
+  python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$1/client-secret"
+  chmod 600 "$1/client-secret"
+  # The example serves no main listener, so the demo's main port stays as it is, unbound.
+  sed -e "s/13001/$MCP_PORT/g" \
+      -e "s#examples/github-leak-demo/policy.cedar#$DEMO/policy.cedar#" \
+      "$DEMO/config.toml" > "$1/config.toml"
+  cat >> "$1/config.toml" <<EOF
+
+[admin_ui]
+enabled = true
+listen = "127.0.0.1:$2"
+allow_write = true
+
+[admin_ui.oidc]
+issuer = "http://127.0.0.1:$3"
+client_id = "attenuo-console"
+client_secret_file = "$1/client-secret"
+redirect_uri = "http://localhost:$2/admin/ui/callback"
+scopes = ["openid", "profile", "groups"]
+allow_token_login = $4
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "console-admins"
+scope = "platform"
+role = "admin"
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "console-operators"
+role = "operator"
+EOF
+}
+sso_config "$WORK/sso" "$SSO_UI_PORT" "$SSO_IDP_PORT" true
+sso_config "$WORK/sso-off" "$SSO_OFF_UI_PORT" "$SSO_OFF_IDP_PORT" false
+
 "$FAKE_BIN" --port "$MCP_PORT" > "$WORK/fake-mcp.out" 2> "$WORK/fake-mcp.log" &
 PIDS+=($!)
 RUST_LOG=warn "$SERVER_BIN" --config "$WORK/config.toml" > "$WORK/server.log" 2>&1 &
@@ -221,16 +280,24 @@ RUST_LOG=warn "$SERVER_BIN" --config "$WORK/config-ro.toml" > "$WORK/server-ro.l
 PIDS+=($!)
 RUST_LOG=warn "$SERVER_BIN" --config "$AUTO/config.toml" > "$WORK/server-auto.log" 2>&1 &
 PIDS+=($!)
+"$SSO_BIN" --config "$WORK/sso/config.toml" --idp-port "$SSO_IDP_PORT" \
+    --name "$SSO_NAME" --group staff --group console-admins > "$WORK/server-sso.log" 2>&1 &
+PIDS+=($!)
+"$SSO_BIN" --config "$WORK/sso-off/config.toml" --idp-port "$SSO_OFF_IDP_PORT" \
+    --name "$SSO_NAME" --group console-operators > "$WORK/server-sso-off.log" 2>&1 &
+PIDS+=($!)
 
 for _ in $(seq 1 100); do
   curl -sf -o /dev/null "http://127.0.0.1:$MAIN_PORT/healthz" \
     && curl -sf -o /dev/null "http://127.0.0.1:$UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$RO_UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$AUTO_UI_PORT/admin/ui/" \
+    && curl -sf -o /dev/null "http://127.0.0.1:$SSO_UI_PORT/admin/ui/" \
+    && curl -sf -o /dev/null "http://127.0.0.1:$SSO_OFF_UI_PORT/admin/ui/" \
     && grep -q listening "$WORK/fake-mcp.out" 2>/dev/null && break
   sleep 0.1
 done
-for port in "$UI_PORT" "$RO_UI_PORT" "$AUTO_UI_PORT"; do
+for port in "$UI_PORT" "$RO_UI_PORT" "$AUTO_UI_PORT" "$SSO_UI_PORT" "$SSO_OFF_UI_PORT"; do
   curl -sf -o /dev/null "http://127.0.0.1:$port/admin/ui/" || { echo "server on $port did not start" >&2; exit 1; }
 done
 
@@ -257,5 +324,9 @@ CONSOLE_SMOKE_OPERATOR_TOKEN="$OPERATOR_TOKEN" \
 CONSOLE_SMOKE_EXPIRING_TOKEN="$EXPIRING_TOKEN" \
 CONSOLE_SMOKE_EXPIRING_AT="$EXPIRING_AT" \
 CONSOLE_SMOKE_EXPIRED_TOKEN="$EXPIRED_TOKEN" \
-  node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs"
+CONSOLE_SMOKE_SSO_UI="http://localhost:$SSO_UI_PORT" \
+CONSOLE_SMOKE_SSO_OFF_UI="http://localhost:$SSO_OFF_UI_PORT" \
+CONSOLE_SMOKE_SSO_NAME="$SSO_NAME" \
+  node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs" \
+    "$ROOT/tests/console/signin.test.cjs"
 echo "console browser smoke test passed in $(( $(date +%s) - start ))s; screenshots in $SHOTS" >&2

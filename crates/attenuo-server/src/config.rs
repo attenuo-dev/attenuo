@@ -18,10 +18,15 @@ use attenuo_token::MayAct;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod console_oidc;
 mod overrides;
 mod store;
 mod tenancy;
 
+pub use console_oidc::{
+    CheckedOidc, ConsoleOidcSection, ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES,
+    MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
@@ -2720,6 +2725,12 @@ pub struct AdminUiSection {
     /// for no client certificate: `client_certificates = "optional"` is refused at start.
     #[serde(default)]
     pub tls: Option<ServerTlsSection>,
+    /// `[admin_ui.oidc]`: console sign-in through an OpenID Connect provider (ADR-0039
+    /// section 9). Refused at start in this release ([`ConsoleOidcSection::refuse_at_start`]).
+    /// Never serialized when absent, so the section digests of a config without it are as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<ConsoleOidcSection>,
 }
 
 impl AdminUiSection {
@@ -2784,6 +2795,7 @@ impl Default for AdminUiSection {
             allow_public: false,
             allow_write: false,
             tls: None,
+            oidc: None,
         }
     }
 }
@@ -6145,6 +6157,7 @@ mod tests {
             allow_public,
             allow_write: false,
             tls: None,
+            oidc: None,
         };
         for ok in [
             at("127.0.0.1:9101", true, false),

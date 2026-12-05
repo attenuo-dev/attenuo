@@ -1020,6 +1020,38 @@ It takes the keys of [`[server.tls]`](#servertls) with the same rules: `cert_pem
 | `key_pem_path` | required | As in `[server.tls]`: exactly one private key, with the same owner and mode rule. |
 | `client_certificates` | `"off"` | Only `"off"`. `"optional"` refuses to start: the console takes no client certificates. |
 
+### `[admin_ui.oidc]`
+
+**Not accepted at start yet.** Console sign-in through an OpenID Connect provider ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9) is being built in steps ([the plan](../design/multi-tenancy-plan.md), PR 14). This release keeps console sessions in memory, where they would not survive a restart or a failover, so the section refuses to start (`[admin_ui.oidc] is not accepted yet`). A later release stores sessions in the database and accepts it. Without the section nothing changes: the console logs in with an admin token and sets no cookie. The keys below are what the section will take; this table is their reference.
+
+With sign-in on, the console's "Sign in" sends the browser to the provider (authorization code with PKCE) and back to `redirect_uri`, and the server keeps a session in a `__Host-attenuo-session` cookie (`HttpOnly; Secure; SameSite=Strict; Path=/`). The cookie works on the console listener only; the main and admin listeners never read cookies. A request made with the cookie that is not a `GET` must send `Origin` equal to the console's origin, `Content-Type: application/json`, and the session's CSRF token in `X-Attenuo-CSRF` ([Console sign-in](http-api.md#console-sign-in)).
+
+The start-up checks: `issuer` is `https://` (or `http://` on a loopback host, for tests); exactly one client credential (`client_secret_file`; `client_key_path` refuses to start as not supported yet); `scopes` holds `openid`; at least one role mapping; and the transport rule. A `Secure` cookie only comes back over HTTPS or to a loopback host, so `redirect_uri` must be `https://` (TLS at the listener with `[admin_ui.tls]`, or at a proxy in front of it), or `http://` with a loopback host while `[admin_ui] listen` is on loopback and there is no `[admin_ui.tls]` (the console reached over a tunnel at `http://localhost`). No key of this section can be set from an environment override.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `issuer` | required | The provider's issuer URL, exactly as its discovery document and ID tokens name it. Its discovery document must name the same issuer, and its endpoints must be `https://`. |
+| `client_id` | required | The console's client id at the provider; the ID token's `aud` must hold it, and `azp`, when present or when `aud` has several values, must equal it. |
+| `client_secret_file` | required | A file holding the client secret, sent to the token endpoint with `client_secret_basic`. Read once at start, under the rule of every secret file: a regular file of at most 4 KiB, not open to its group or others. One trailing newline is dropped. |
+| `client_key_path` | unset | A private key for `private_key_jwt`. Not supported yet: setting it refuses to start. |
+| `redirect_uri` | required | The console's callback as the browser reaches it, registered at the provider: an absolute URL ending in `/admin/ui/callback`, with no query. The console's origin (for the `Origin` check) is taken from it. |
+| `scopes` | `["openid", "profile"]` | The scopes asked for. Must hold `openid`; add the one that makes the provider send the claims the mappings read (`groups`, say). |
+| `session_idle_minutes` | `15` | A session with no request for this long ends. 1 to 1440, at most `session_max_hours`. The server writes the last use at most once a minute. |
+| `session_max_hours` | `8` | A session ends this long after its sign-in, used or not. 1 to 168. |
+| `step_up_max_age_seconds` | `300` | How recent a sign-in sensitive actions will need (step-up, a later release). Checked only: 1 to 86400. |
+| `allow_token_login` | `true` | Keep the console's token form working (break-glass when the provider is down). Each token login on the console is logged as a warning and counted in `console_token_logins_total`. With `false`, a bearer on the console listener is refused with `403 console_token_login_disabled`; the admin listener and the CLI are not affected. |
+
+#### `[[admin_ui.oidc.roles]]`
+
+Which claim values give which role. A sign-in gets the highest role of the entries that match; one that matches none is refused (`403 console_login_no_role`) and gets no session.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `claim` | required | The ID token claim to read (`groups`, `roles`, `email`, ...). |
+| `value` | required | The value it must have, compared exactly; a claim that is a list matches when it holds the value. |
+| `scope` | unset | Only `"platform"`, or no key: without tenancy there is one scope. |
+| `role` | required | `viewer`, `operator` or `admin`, as for `[[admin.operators]]`. |
+
 ## `[tenancy]`
 
 **Not accepted at start yet.** Multi-tenancy ([ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md), proposed) is being built in steps ([the plan](../design/multi-tenancy-plan.md)). This release reads and checks the section, but `enabled = true` refuses to start (`[tenancy] enabled = true is not accepted yet`) until the step that serves tenants lands. `enabled = false`, or no section, changes nothing: the server runs one tenant, `default`, from this file, as before, and `GET /admin/tenants` is not mounted. The keys below are what the section will take; this table is their reference.

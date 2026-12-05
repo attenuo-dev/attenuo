@@ -126,6 +126,8 @@ fn assert_security_headers(h: &HeaderMap) {
     }
     assert_eq!(h["content-security-policy"], CSP);
     assert_no_cors(h);
+    // Without `[admin_ui.oidc]` the console sets no cookie, ever (ADR-0039 section 10).
+    assert!(h.get("set-cookie").is_none(), "{:?}", h.get("set-cookie"));
 }
 
 fn assert_no_cors(h: &HeaderMap) {
@@ -167,6 +169,38 @@ async fn index_is_html_with_the_exact_security_headers() {
     let r = h.get("/admin/ui/index.html").await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.text().await.unwrap(), body);
+}
+
+/// Without `[admin_ui.oidc]` every console file, the page included, is served byte for byte as
+/// compiled in, with the SHA-256 of those bytes as its `ETag`: console sign-in changes nothing
+/// for a console that does not use it. The page has no sign-in signal.
+#[tokio::test]
+async fn without_sign_in_every_asset_is_served_byte_for_byte_as_compiled_in() {
+    let h = Harness::start(true).await;
+    for a in ASSETS {
+        let r = h.get(&format!("/admin/ui/{}", a.path)).await;
+        assert_eq!(r.status(), StatusCode::OK, "{}", a.path);
+        let etag = r.headers()["etag"].to_str().unwrap().to_owned();
+        let body = r.bytes().await.unwrap();
+        assert_eq!(
+            &body[..],
+            a.bytes,
+            "{} differs from the compiled-in file",
+            a.path
+        );
+        assert_eq!(
+            etag,
+            format!("\"{}\"", hex::encode(sha2::Sha256::digest(a.bytes)))
+        );
+    }
+    let page = h.get("/admin/ui/").await.bytes().await.unwrap();
+    let index = ASSETS.iter().find(|a| a.path == "index.html").unwrap();
+    assert_eq!(&page[..], index.bytes);
+    let text = std::str::from_utf8(&page).unwrap();
+    assert!(
+        !text.contains(attenuo_server::admin_ui::SIGN_IN_META),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -1115,4 +1149,44 @@ async fn the_prune_plan_on_the_console_answers_prune_disabled_when_prune_is_off(
     assert_no_store(r.headers());
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["code"], "prune_disabled", "{v}");
+}
+
+/// Without `[admin_ui.oidc]` the sign-in routes answer 404, no answer of any listener sets
+/// a cookie, and a cookie that looks like a console session authenticates nothing.
+#[tokio::test]
+async fn without_sign_in_no_cookie_is_set_and_none_is_read() {
+    let h = Harness::start(true).await;
+    let session = "__Host-attenuo-session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut seen = Vec::new();
+    for path in ["/admin/ui/login", "/admin/ui/callback?code=a&state=b"] {
+        let r = h.get(path).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        seen.push(r);
+    }
+    let r = Harness::client()
+        .post(h.console.url("/admin/ui/logout"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    // Not the asset route's 405: the path is mounted for `POST`, and answers 404.
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    seen.push(r);
+    for base in [&h.console, &h.main] {
+        let r = Harness::client()
+            .get(base.url("/admin/whoami"))
+            .header("cookie", session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        seen.push(r);
+    }
+    seen.push(h.get("/admin/ui/").await);
+    seen.push(h.admin_get("/admin/whoami").await);
+    seen.push(h.get("/").await);
+    for r in &seen {
+        assert!(r.headers().get("set-cookie").is_none(), "{}", r.url());
+    }
 }

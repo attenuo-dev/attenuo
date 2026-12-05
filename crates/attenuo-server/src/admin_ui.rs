@@ -11,7 +11,9 @@
 //! - `GET /admin/ui/` and `GET /admin/ui/{file}`: the files of `crates/attenuo-server/ui/`,
 //!   compiled in with `include_bytes!` ([`ASSETS`]). `/` and `/admin/ui` redirect to
 //!   `/admin/ui/`. Assets carry `Cache-Control: no-cache` and a SHA-256 `ETag`, and answer
-//!   `If-None-Match` with 304, so a server upgrade never leaves a stale script running.
+//!   `If-None-Match` with 304, so a server upgrade never leaves a stale script running. With
+//!   console sign-in on, `index.html` is served with one more element, [`SIGN_IN_META`];
+//!   without it every file is served byte for byte as compiled in.
 //! - `GET /favicon.svg`: the brand favicon (`ui/favicon.svg`, a copy of
 //!   `assets/brand/favicon.svg` kept in the crate so it packages), the same asset as
 //!   `/admin/ui/favicon.svg` with the same headers.
@@ -171,25 +173,80 @@ pub const ASSETS: &[Asset] = &[
 #[derive(Debug, Clone, Copy)]
 struct AssetResponse;
 
-/// An [`Asset`] with its precomputed strong `ETag`.
+/// An asset as served: its bytes (for `index.html` with console sign-in, the page with
+/// [`SIGN_IN_META`] added) and their precomputed strong `ETag`.
 struct Served {
-    asset: Asset,
+    path: &'static str,
+    content_type: &'static str,
+    bytes: axum::body::Bytes,
     etag: HeaderValue,
 }
 
 type AssetTable = Arc<Vec<Served>>;
 
-fn asset_table() -> AssetTable {
+/// The `name` of the `<meta>` element that tells the page console sign-in is on, before it
+/// holds any credential. Its `content` is [`SIGN_IN_TOKEN_LOGIN_ALLOWED`] or
+/// [`SIGN_IN_TOKEN_LOGIN_OFF`] (`[admin_ui.oidc] allow_token_login`). Without sign-in the page
+/// has no such element and is served byte for byte as compiled in.
+///
+/// It is the smallest signal that lets the page choose between "Sign in" and the token form
+/// without a credential, and it says nothing new: `GET /admin/ui/login` already tells anyone
+/// whether sign-in is on (a redirect or 404), and any bearer on a console without token login
+/// already gets 403 `console_token_login_disabled`. Both values are fixed text chosen by the
+/// server; nothing from the provider, the config's strings or a request is put in the page.
+/// A `<meta>` element, not an inline script, so the CSP stays as it is.
+pub const SIGN_IN_META: &str = "attenuo-console-sign-in";
+/// See [`SIGN_IN_META`]: sign-in is on and the token form is offered as break-glass.
+pub const SIGN_IN_TOKEN_LOGIN_ALLOWED: &str = "token-login-allowed";
+/// See [`SIGN_IN_META`]: sign-in is on and token login is off.
+pub const SIGN_IN_TOKEN_LOGIN_OFF: &str = "token-login-off";
+
+/// Where [`SIGN_IN_META`] goes in `index.html`: right after this line, which is there once.
+const SIGN_IN_ANCHOR: &str = "<meta name=\"referrer\" content=\"no-referrer\">\n";
+
+/// `index.html` with [`SIGN_IN_META`] for `allow_token_login`.
+fn index_with_sign_in(page: &[u8], allow_token_login: bool) -> Vec<u8> {
+    let text = std::str::from_utf8(page).expect("the console page is UTF-8");
+    let at = text
+        .find(SIGN_IN_ANCHOR)
+        .expect("the console page has the referrer <meta> line")
+        + SIGN_IN_ANCHOR.len();
+    let value = if allow_token_login {
+        SIGN_IN_TOKEN_LOGIN_ALLOWED
+    } else {
+        SIGN_IN_TOKEN_LOGIN_OFF
+    };
+    let meta = format!("<meta name=\"{SIGN_IN_META}\" content=\"{value}\">\n");
+    let mut out = String::with_capacity(text.len() + meta.len());
+    out.push_str(&text[..at]);
+    out.push_str(&meta);
+    out.push_str(&text[at..]);
+    out.into_bytes()
+}
+
+/// The served assets. `sign_in` is `Some(allow_token_login)` with console sign-in on, which
+/// changes `index.html` only ([`SIGN_IN_META`]); `None` serves every file as compiled in.
+fn asset_table(sign_in: Option<bool>) -> AssetTable {
     Arc::new(
         ASSETS
             .iter()
-            .map(|a| Served {
-                asset: *a,
-                etag: HeaderValue::from_str(&format!(
-                    "\"{}\"",
-                    hex::encode(sha2::Sha256::digest(a.bytes))
-                ))
-                .expect("hex is a valid header value"),
+            .map(|a| {
+                let bytes = match (a.path, sign_in) {
+                    ("index.html", Some(allow)) => {
+                        axum::body::Bytes::from(index_with_sign_in(a.bytes, allow))
+                    }
+                    _ => axum::body::Bytes::from_static(a.bytes),
+                };
+                Served {
+                    path: a.path,
+                    content_type: a.content_type,
+                    etag: HeaderValue::from_str(&format!(
+                        "\"{}\"",
+                        hex::encode(sha2::Sha256::digest(&bytes))
+                    ))
+                    .expect("hex is a valid header value"),
+                    bytes,
+                }
             })
             .collect(),
     )
@@ -205,15 +262,25 @@ fn asset_table() -> AssetTable {
 pub struct ConsoleSettings {
     /// `[admin_ui] allow_write`.
     pub allow_write: bool,
+    /// With console sign-in (`[admin_ui.oidc]`): its `allow_token_login`. `None` without it.
+    pub sso_allow_token_login: Option<bool>,
 }
 
 /// `GET /admin/whoami` on the console listener: [`admin::whoami`] plus
 /// `"console": {"allow_write": bool, "audit_prune": "off" | "manual" | "auto"}`.
+///
+/// With console sign-in on, also `"auth": "token" | "session"` and `console.sso`
+/// (`{"allow_token_login": bool}`); for a session, `"csrf_token"` (the token every other
+/// request of the session must carry in `X-Attenuo-CSRF`) and `"sso": {"issuer", "sub",
+/// "display", "auth_time", "acr"}`. A bearer never gets a CSRF token. Without sign-in the
+/// answer is as it always was.
 async fn console_whoami(
     State(state): State<Arc<AppState>>,
     axum::Extension(settings): axum::Extension<ConsoleSettings>,
+    auth: Option<axum::Extension<crate::console_oidc::ConsoleAuth>>,
     who: axum::Extension<AdminIdentity>,
 ) -> axum::Json<serde_json::Value> {
+    let sso = who.sso.clone();
     let axum::Json(mut body) = admin::whoami(who).await;
     let prune = match state.retention.prune {
         PruneMode::Off => "off",
@@ -224,6 +291,30 @@ async fn console_whoami(
         "allow_write": settings.allow_write,
         "audit_prune": prune,
     });
+    let Some(allow_token_login) = settings.sso_allow_token_login else {
+        return axum::Json(body);
+    };
+    body["console"]["sso"] = serde_json::json!({ "allow_token_login": allow_token_login });
+    match auth.map(|a| a.0) {
+        Some(crate::console_oidc::ConsoleAuth::Session {
+            csrf,
+            auth_time,
+            acr,
+        }) => {
+            body["auth"] = "session".into();
+            body["csrf_token"] = csrf.into();
+            if let Some(op) = sso {
+                body["sso"] = serde_json::json!({
+                    "issuer": op.issuer,
+                    "sub": op.sub,
+                    "display": op.display,
+                    "auth_time": auth_time,
+                    "acr": acr,
+                });
+            }
+        }
+        _ => body["auth"] = "token".into(),
+    }
     axum::Json(body)
 }
 
@@ -305,7 +396,40 @@ pub fn write_routes() -> Router<Arc<AppState>> {
 
 /// The console listener's router over an existing state. See the module docs for what it
 /// mounts; `config.admin_ui.allow_write` decides whether [`write_routes`] are included.
+///
+/// `[admin_ui.oidc]` is not read here: a real start refuses it, and console sign-in is turned
+/// on only by the tests' constructor (`router_with_oidc_for_tests`).
 pub fn router(state: Arc<AppState>, config: &Config) -> Router {
+    router_with(state, config, None)
+}
+
+/// Tests: [`router`] with console sign-in built from `config`'s `[admin_ui.oidc]`, as the
+/// server will at start once sessions are stored in the database. `state` is built from a
+/// config without the section (a real start refuses it).
+///
+/// Compiled into the crate's own unit tests, and into builds with the `testing` feature only,
+/// which the console browser test's server (`examples/console_sso.rs`) needs. No release build
+/// turns that feature on, so a released server can never serve sign-in this way.
+///
+/// # Errors
+///
+/// As [`crate::console_oidc::ConsoleOidc::from_config`], or no `[admin_ui.oidc]`.
+#[cfg(any(test, feature = "testing"))]
+pub fn router_with_oidc_for_tests(
+    state: Arc<AppState>,
+    config: &Config,
+) -> anyhow::Result<(Router, Arc<crate::console_oidc::ConsoleOidc>)> {
+    let oidc = crate::console_oidc::ConsoleOidc::from_config(config, state.metrics.clone())?
+        .ok_or_else(|| anyhow::anyhow!("the test config has no [admin_ui.oidc]"))?;
+    let oidc = Arc::new(oidc);
+    Ok((router_with(state, config, Some(oidc.clone())), oidc))
+}
+
+fn router_with(
+    state: Arc<AppState>,
+    config: &Config,
+    oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
+) -> Router {
     let mut api = read_routes();
     if config.admin_ui.allow_write {
         api = api.merge(write_routes());
@@ -321,12 +445,37 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
     }
     let forwarded = state.forwarded.as_ref().map(|f| f.pki.clone());
     // `require_admin` is added last so it runs first: no bearer is 401 before anything else.
-    let api = api
-        .layer(axum::Extension(ConsoleSettings {
-            allow_write: config.admin_ui.allow_write,
-        }))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
-        .with_state(state.clone());
+    // With console sign-in, `console_auth` takes its place: the session cookie or a bearer.
+    let api = api.layer(axum::Extension(ConsoleSettings {
+        allow_write: config.admin_ui.allow_write,
+        sso_allow_token_login: oidc.as_ref().map(|o| o.allow_token_login()),
+    }));
+    let api = match &oidc {
+        Some(oidc) => {
+            let ctx = crate::console_oidc::Ctx {
+                state: state.clone(),
+                oidc: oidc.clone(),
+            };
+            api.route_layer(middleware::from_fn_with_state(
+                ctx.clone(),
+                crate::console_oidc::console_auth,
+            ))
+            .with_state(state.clone())
+            .merge(crate::console_oidc::routes(ctx))
+        }
+        None => api
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
+            .with_state(state.clone())
+            // Mounted without sign-in too, with the methods sign-in uses, so that the leadership gate classes them as it
+            // does with sign-in (a standby answers 503) and they never reach the asset route.
+            // No cookie is read or set.
+            .merge(
+                Router::new()
+                    .route("/admin/ui/login", get(sign_in_off))
+                    .route("/admin/ui/callback", get(sign_in_off))
+                    .route("/admin/ui/logout", post(sign_in_off)),
+            ),
+    };
 
     let assets = Router::new()
         .route("/", get(redirect_to_ui))
@@ -334,7 +483,7 @@ pub fn router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/favicon.svg", get(favicon))
         .route(UI_PREFIX, get(index))
         .route("/admin/ui/{file}", get(asset))
-        .with_state(asset_table());
+        .with_state(asset_table(oidc.as_ref().map(|o| o.allow_token_login())));
 
     // The self-fence ([`crate::cluster::gate`]): the static files are served on every node,
     // the admin routes only by the leader.
@@ -381,6 +530,10 @@ async fn redirect_to_ui() -> Redirect {
     Redirect::to(UI_PREFIX)
 }
 
+async fn sign_in_off() -> ApiError {
+    ApiError::not_found("console sign-in is not configured")
+}
+
 async fn not_found() -> ApiError {
     ApiError::not_found("no such route on the console listener")
 }
@@ -402,7 +555,7 @@ async fn asset(
 }
 
 fn serve_asset(table: &[Served], path: &str, headers: &HeaderMap) -> Response {
-    let Some(served) = table.iter().find(|s| s.asset.path == path) else {
+    let Some(served) = table.iter().find(|s| s.path == path) else {
         return ApiError::not_found(format!("no console asset `{path}`")).into_response();
     };
     let not_modified = headers
@@ -415,9 +568,9 @@ fn serve_asset(table: &[Served], path: &str, headers: &HeaderMap) -> Response {
         (
             [(
                 header::CONTENT_TYPE,
-                HeaderValue::from_static(served.asset.content_type),
+                HeaderValue::from_static(served.content_type),
             )],
-            served.asset.bytes,
+            served.bytes.clone(),
         )
             .into_response()
     };
@@ -463,17 +616,22 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
 /// form or `no-cors` request from another page never reaches a handler.
 pub async fn require_json(req: Request, next: Next) -> Response {
     if req.method() == Method::POST && !is_json(req.headers()) {
-        return ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
-            "console requests must have Content-Type: application/json",
-        )
-        .into_response();
+        return not_json().into_response();
     }
     next.run(req).await
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+/// The 415 of a console request without a JSON `Content-Type`.
+pub(crate) fn not_json() -> ApiError {
+    ApiError::new(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_media_type",
+        "console requests must have Content-Type: application/json",
+    )
+}
+
+/// Whether `headers` say `Content-Type: application/json` (parameters allowed).
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -625,6 +783,74 @@ mod tests {
                 unsafe_markup(path, text)
             );
         }
+    }
+
+    /// With console sign-in the page gets one `<meta>` with a fixed value after the referrer
+    /// line, and nothing else changes; without it every file is served as compiled in.
+    #[test]
+    fn the_sign_in_signal_is_one_meta_element_in_the_page_only() {
+        let index = ASSETS.iter().find(|a| a.path == "index.html").unwrap();
+        let text = std::str::from_utf8(index.bytes).unwrap();
+        assert_eq!(text.matches(SIGN_IN_ANCHOR).count(), 1);
+        assert!(!text.contains(SIGN_IN_META));
+        let plain = asset_table(None);
+        for (served, a) in plain.iter().zip(ASSETS) {
+            assert_eq!(&served.bytes[..], a.bytes, "{}", a.path);
+        }
+        for (allow, value) in [
+            (true, SIGN_IN_TOKEN_LOGIN_ALLOWED),
+            (false, SIGN_IN_TOKEN_LOGIN_OFF),
+        ] {
+            let table = asset_table(Some(allow));
+            for (served, a) in table.iter().zip(ASSETS) {
+                if a.path != "index.html" {
+                    assert_eq!(&served.bytes[..], a.bytes, "{}", a.path);
+                    continue;
+                }
+                let page = std::str::from_utf8(&served.bytes).unwrap();
+                let meta = format!("<meta name=\"{SIGN_IN_META}\" content=\"{value}\">\n");
+                assert_eq!(page.matches(SIGN_IN_META).count(), 1, "{page}");
+                assert!(page.contains(&format!("{SIGN_IN_ANCHOR}{meta}")), "{page}");
+                assert_eq!(page.replacen(&meta, "", 1), text);
+                assert!(unsafe_markup("index.html", page).is_empty());
+                let plain_index = plain.iter().find(|s| s.path == "index.html").unwrap();
+                assert_ne!(served.etag, plain_index.etag);
+                assert_eq!(
+                    served.etag.to_str().unwrap(),
+                    format!("\"{}\"", hex::encode(sha2::Sha256::digest(&served.bytes)))
+                );
+            }
+        }
+    }
+
+    /// No console script touches Web Storage, IndexedDB or `document.cookie`: the admin token
+    /// and the session's CSRF token live in page memory only, and the session cookie is
+    /// `HttpOnly` (the browser test checks that too).
+    #[test]
+    fn no_asset_uses_browser_storage_or_reads_cookies() {
+        const STORAGE: &[&str] = &[
+            "localStorage.",
+            "localStorage[",
+            "sessionStorage.",
+            "sessionStorage[",
+            "indexedDB",
+            "document.cookie",
+            "cookieStore",
+        ];
+        let mut found = Vec::new();
+        for a in ASSETS
+            .iter()
+            .filter(|a| a.path.ends_with(".js") || a.path.ends_with(".html"))
+        {
+            let text = std::str::from_utf8(a.bytes).unwrap();
+            found.extend(
+                STORAGE
+                    .iter()
+                    .filter(|f| text.contains(**f))
+                    .map(|f| format!("{}: `{f}`", a.path)),
+            );
+        }
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     /// The embedded favicon is the brand file, byte for byte (the crate keeps its own copy so

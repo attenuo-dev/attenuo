@@ -360,6 +360,11 @@ pub struct Metrics {
     /// Operator actions that took effect without their audit record, by tool
     /// ([`attenuo_audit::SLACK_TOOLS`]).
     admin_actions_unaudited: [AtomicU64; UNAUDITED_TOOLS.len()],
+    /// Console sign-in (`[admin_ui.oidc]`) is on: `console_token_logins_total` is written
+    /// only then, so a server without it writes the series it always wrote.
+    console_sso: std::sync::atomic::AtomicBool,
+    /// Logins to the console with an admin token while sign-in is on (break-glass).
+    console_token_logins: AtomicU64,
     /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
     /// 2 it failed (for `/readyz`).
     signer_last: std::sync::atomic::AtomicU8,
@@ -467,6 +472,8 @@ impl Default for Metrics {
             signer_duration: Histogram::new(&BUCKETS),
             signer_fail_fast: AtomicU64::new(0),
             admin_actions_unaudited: Default::default(),
+            console_sso: std::sync::atomic::AtomicBool::new(false),
+            console_token_logins: AtomicU64::new(0),
             signer_last: std::sync::atomic::AtomicU8::new(0),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
@@ -693,6 +700,16 @@ impl Metrics {
         if let Some(i) = UNAUDITED_TOOLS.iter().position(|t| *t == tool) {
             self.admin_actions_unaudited[i].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Console sign-in is on: write `console_token_logins_total` from now on.
+    pub fn console_sso_on(&self) {
+        self.console_sso.store(true, Ordering::Relaxed);
+    }
+
+    /// Count one console login with an admin token while sign-in is on.
+    pub fn console_token_login(&self) {
+        self.console_token_logins.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one signature refused in the external signer's fail-fast window.
@@ -1596,6 +1613,17 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
+        if self.console_sso.load(Ordering::Relaxed) {
+            header_lines(
+                &mut out,
+                "console_token_logins_total",
+                "Console logins with an admin token while console sign-in ([admin_ui.oidc]) \
+                 is on (break-glass, allow_token_login). Written only when sign-in is on.",
+                "counter",
+            );
+            let n = self.console_token_logins.load(Ordering::Relaxed);
+            let _ = writeln!(out, "{PREFIX}_console_token_logins_total {n}");
+        }
         out
     }
 

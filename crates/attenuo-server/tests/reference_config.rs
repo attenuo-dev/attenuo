@@ -69,6 +69,24 @@ cert_pem_path = "console.crt"
 key_pem_path = "console.key"
 client_certificates = "off"
 
+[admin_ui.oidc]
+issuer = "https://idp.example.com"
+client_id = "attenuo-console"
+client_secret_file = "console-oidc-secret"
+client_key_path = "console-oidc.pem"
+redirect_uri = "https://console.example.com/admin/ui/callback"
+scopes = ["openid", "profile"]
+session_idle_minutes = 15
+session_max_hours = 8
+step_up_max_age_seconds = 300
+allow_token_login = true
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "attenuo-admins"
+scope = "platform"
+role = "admin"
+
 [server.forwarded_client_cert]
 listen = "127.0.0.1:8444"
 trusted_peers = ["127.0.0.1/32"]
